@@ -1,0 +1,908 @@
+{
+  "schemaVersion": 1,
+  "about": "Shared vectors for the source list words and the preferred audio language. Each case is one list of add-on streams and one set of Streams settings; expect holds which streams every platform keeps and, when given, the order it ranks the kept ones in. Apple, Android and the web run every case listed for them, so the three read the words and the audio language the same way. Data only.",
+  "conventions": {
+    "settings": {
+      "excludeKeywords": "Hide words (Apple and Android Avoid words, web hideWords). Comma separated plain words, any one hides a source; one pattern when keywordsAreRegex is on",
+      "includeKeywords": "Require words (Apple and Android Only words, web requireWords). Comma separated plain words, a source needs any one of them to stay; one pattern when keywordsAreRegex is on",
+      "keywordsAreRegex": "read Hide and Require words as one case-insensitive pattern each; a pattern that does not compile filters nothing",
+      "preferKeywords": "Prefer words: always comma separated plain words, never a pattern; any one lifts a source within its type and never hides it",
+      "preferredAudioOnly": "Only my audio language: hides a release that clearly has one audio language other than the viewer's",
+      "audioLanguages": "the viewer's audio languages (Apple TrackPreferences, Android SourcePrefsSnapshot.audioLanguages, web audioLang, which holds one)",
+      "maxResolution": "the highest resolution to show (web maxQuality); a source over it is hidden, judged on the resolution the add-on states",
+      "minResolution": "the lowest stated resolution to show; a source that states none is kept",
+      "hideUnknownResolution": "hide a source that states no resolution",
+      "unset": "every other filter is off, Avoid behaviour is hide, the source type order is the default and the profile is not a Kids profile"
+    },
+    "streamMapping": {
+      "apple": "decode stream as CoreStream",
+      "android": "StreamSource(id = case id + / + stream id, addon = Fixture, title = name or empty, description, url, infoHash, isTorrent = url == null && infoHash != null)",
+      "web": "Stream { name, description, url, infoHash }"
+    },
+    "expect": {
+      "kept": "ids of the streams that pass the Streams filters, in the given order",
+      "order": "ids of the kept streams best first, when given. Every stream in such a case is the same source type, so only the words, the audio language, quality and file size decide"
+    }
+  },
+  "cases": [
+    {
+      "id": "hide-any-word",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "any one Hide word hides a source, matched anywhere in its text",
+      "settings": {
+        "excludeKeywords": "cam, kestrel"
+      },
+      "streams": [
+        {
+          "id": "kestrel",
+          "stream": {
+            "url": "https://media.invalid/words/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-KESTREL"
+          }
+        },
+        {
+          "id": "hdcam",
+          "stream": {
+            "url": "https://media.invalid/words/2",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.HDCAM.x264-QUARRY"
+          }
+        },
+        {
+          "id": "plain",
+          "stream": {
+            "url": "https://media.invalid/words/3",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "plain"
+        ]
+      }
+    },
+    {
+      "id": "require-any-word",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a source needs any one Require word to stay, not every word",
+      "settings": {
+        "includeKeywords": "remux, 2160p"
+      },
+      "streams": [
+        {
+          "id": "remux-1080p",
+          "stream": {
+            "url": "https://media.invalid/words/4",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC-KESTREL"
+          }
+        },
+        {
+          "id": "web-2160p",
+          "stream": {
+            "url": "https://media.invalid/words/5",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.HEVC-QUARRY"
+          }
+        },
+        {
+          "id": "remux-2160p",
+          "stream": {
+            "url": "https://media.invalid/words/6",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.BluRay.REMUX.HEVC-KESTREL"
+          }
+        },
+        {
+          "id": "web-1080p",
+          "stream": {
+            "url": "https://media.invalid/words/7",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "remux-1080p",
+          "web-2160p",
+          "remux-2160p"
+        ]
+      }
+    },
+    {
+      "id": "require-words-trim-and-case",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "spaces, empty entries and capitals in the list change nothing",
+      "settings": {
+        "includeKeywords": "  REMUX ,, "
+      },
+      "streams": [
+        {
+          "id": "remux",
+          "stream": {
+            "url": "https://media.invalid/words/8",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC-KESTREL"
+          }
+        },
+        {
+          "id": "web",
+          "stream": {
+            "url": "https://media.invalid/words/9",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.HEVC-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "remux"
+        ]
+      }
+    },
+    {
+      "id": "hide-wins-over-require",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a source with a Require word still goes when it has a Hide word",
+      "settings": {
+        "excludeKeywords": "kestrel",
+        "includeKeywords": "remux, 2160p"
+      },
+      "streams": [
+        {
+          "id": "remux-kestrel",
+          "stream": {
+            "url": "https://media.invalid/words/10",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC-KESTREL"
+          }
+        },
+        {
+          "id": "web-2160p",
+          "stream": {
+            "url": "https://media.invalid/words/11",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.HEVC-QUARRY"
+          }
+        },
+        {
+          "id": "remux-2160p-kestrel",
+          "stream": {
+            "url": "https://media.invalid/words/12",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.BluRay.REMUX.HEVC-KESTREL"
+          }
+        },
+        {
+          "id": "web-1080p",
+          "stream": {
+            "url": "https://media.invalid/words/13",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "web-2160p"
+        ]
+      }
+    },
+    {
+      "id": "pattern-require-alternatives",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "in pattern mode the Require field is one pattern, and it ignores case",
+      "settings": {
+        "keywordsAreRegex": true,
+        "includeKeywords": "2160p|4K"
+      },
+      "streams": [
+        {
+          "id": "2160p",
+          "stream": {
+            "url": "https://media.invalid/pattern/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.HEVC"
+          }
+        },
+        {
+          "id": "4k-name",
+          "stream": {
+            "url": "https://media.invalid/pattern/2",
+            "name": "Lantern 4k",
+            "description": "Saltwater.Meridian.2026.WEB-DL.HEVC"
+          }
+        },
+        {
+          "id": "1080p",
+          "stream": {
+            "url": "https://media.invalid/pattern/3",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "2160p",
+          "4k-name"
+        ]
+      }
+    },
+    {
+      "id": "pattern-hide-comma-list-is-one-pattern",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "in pattern mode a comma list is never split into words, so no release holds the text cam, kestrel",
+      "settings": {
+        "keywordsAreRegex": true,
+        "excludeKeywords": "cam, kestrel"
+      },
+      "streams": [
+        {
+          "id": "hdcam",
+          "stream": {
+            "url": "https://media.invalid/pattern/4",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.HDCAM.x264-QUARRY"
+          }
+        },
+        {
+          "id": "kestrel",
+          "stream": {
+            "url": "https://media.invalid/pattern/5",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-KESTREL"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "hdcam",
+          "kestrel"
+        ]
+      }
+    },
+    {
+      "id": "pattern-require-comma-list-is-one-pattern",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the same comma list as one Require pattern keeps nothing",
+      "settings": {
+        "keywordsAreRegex": true,
+        "includeKeywords": "remux, 2160p"
+      },
+      "streams": [
+        {
+          "id": "remux-2160p",
+          "stream": {
+            "url": "https://media.invalid/pattern/6",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.BluRay.REMUX.HEVC-KESTREL"
+          }
+        },
+        {
+          "id": "web-1080p",
+          "stream": {
+            "url": "https://media.invalid/pattern/7",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": []
+      }
+    },
+    {
+      "id": "pattern-that-does-not-compile-filters-nothing",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a broken Hide or Require pattern hides nothing",
+      "settings": {
+        "keywordsAreRegex": true,
+        "excludeKeywords": "(",
+        "includeKeywords": "["
+      },
+      "streams": [
+        {
+          "id": "1080p",
+          "stream": {
+            "url": "https://media.invalid/pattern/8",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264"
+          }
+        },
+        {
+          "id": "720p",
+          "stream": {
+            "url": "https://media.invalid/pattern/9",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.720p.WEB-DL.x264"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "1080p",
+          "720p"
+        ]
+      }
+    },
+    {
+      "id": "prefer-off-quality-decides",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "with no Prefer words the remux ranks first",
+      "settings": {},
+      "streams": [
+        {
+          "id": "web-kestrel",
+          "stream": {
+            "url": "https://media.invalid/prefer/1",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-KESTREL"
+          }
+        },
+        {
+          "id": "remux-quarry",
+          "stream": {
+            "url": "https://media.invalid/prefer/2",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "web-kestrel",
+          "remux-quarry"
+        ],
+        "order": [
+          "remux-quarry",
+          "web-kestrel"
+        ]
+      }
+    },
+    {
+      "id": "prefer-lifts-within-type",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "any one Prefer word, in any case, lifts a source within its type and hides nothing",
+      "settings": {
+        "preferKeywords": "imax, Kestrel"
+      },
+      "streams": [
+        {
+          "id": "web-kestrel",
+          "stream": {
+            "url": "https://media.invalid/prefer/1",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-KESTREL"
+          }
+        },
+        {
+          "id": "remux-quarry",
+          "stream": {
+            "url": "https://media.invalid/prefer/2",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "web-kestrel",
+          "remux-quarry"
+        ],
+        "order": [
+          "web-kestrel",
+          "remux-quarry"
+        ]
+      }
+    },
+    {
+      "id": "prefer-is-plain-in-pattern-mode",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "Prefer words stay plain words in pattern mode, so a bar is just a character and lifts nothing",
+      "settings": {
+        "keywordsAreRegex": true,
+        "preferKeywords": "kestrel|imax"
+      },
+      "streams": [
+        {
+          "id": "web-kestrel",
+          "stream": {
+            "url": "https://media.invalid/prefer/1",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264-KESTREL"
+          }
+        },
+        {
+          "id": "remux-quarry",
+          "stream": {
+            "url": "https://media.invalid/prefer/2",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC-QUARRY"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "web-kestrel",
+          "remux-quarry"
+        ],
+        "order": [
+          "remux-quarry",
+          "web-kestrel"
+        ]
+      }
+    },
+    {
+      "id": "audio-only-hides-a-single-foreign-release",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "Only my audio language hides a release that clearly has one other audio language, and keeps the viewer's language, several languages, two flags, no language, and subtitle tags",
+      "settings": {
+        "preferredAudioOnly": true,
+        "audioLanguages": [
+          "en"
+        ]
+      },
+      "streams": [
+        {
+          "id": "italian",
+          "stream": {
+            "url": "https://media.invalid/audio/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.ITALIAN.x264"
+          }
+        },
+        {
+          "id": "english",
+          "stream": {
+            "url": "https://media.invalid/audio/2",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.ENGLISH.x264"
+          }
+        },
+        {
+          "id": "multi",
+          "stream": {
+            "url": "https://media.invalid/audio/3",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.MULTI.ITALIAN.x264"
+          }
+        },
+        {
+          "id": "two-languages",
+          "stream": {
+            "url": "https://media.invalid/audio/4",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.Italian.German.x264"
+          }
+        },
+        {
+          "id": "two-flags",
+          "stream": {
+            "url": "https://media.invalid/audio/5",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.ITALIAN.x264 🇮🇹 🇫🇷"
+          }
+        },
+        {
+          "id": "unlabelled",
+          "stream": {
+            "url": "https://media.invalid/audio/6",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264"
+          }
+        },
+        {
+          "id": "korean-subtitles",
+          "stream": {
+            "url": "https://media.invalid/audio/7",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.KORSUB.x264"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "english",
+          "multi",
+          "two-languages",
+          "two-flags",
+          "unlabelled",
+          "korean-subtitles"
+        ]
+      }
+    },
+    {
+      "id": "audio-only-keeps-all-for-a-language-the-parser-cannot-read",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a viewer language with no tokens (Turkish) can never be judged, so nothing is hidden",
+      "settings": {
+        "preferredAudioOnly": true,
+        "audioLanguages": [
+          "tr"
+        ]
+      },
+      "streams": [
+        {
+          "id": "italian",
+          "stream": {
+            "url": "https://media.invalid/audio/8",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.ITALIAN.x264"
+          }
+        },
+        {
+          "id": "english",
+          "stream": {
+            "url": "https://media.invalid/audio/9",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.ENGLISH.x264"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "italian",
+          "english"
+        ]
+      }
+    },
+    {
+      "id": "audio-only-add-on-quality-line",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "an add-on name that carries only the quality ahead of the release name: the title words between the two are no audio claim, tags in the name after its quality and in the release after its year still count, and a release with no year or resolution of its own is read as one text",
+      "settings": {
+        "preferredAudioOnly": true,
+        "audioLanguages": [
+          "en"
+        ]
+      },
+      "streams": [
+        {
+          "id": "title-word",
+          "stream": {
+            "url": "https://media.invalid/audio/10",
+            "name": "Lantern\n1080p",
+            "description": "The.French.Harbor.2026.1080p.WEBRip.x264"
+          }
+        },
+        {
+          "id": "title-word-in-file-name",
+          "stream": {
+            "url": "https://media.invalid/audio/11",
+            "name": "Lantern 2160p",
+            "description": "The Italian Harbor 2026 2160p WEB-DL HEVC"
+          }
+        },
+        {
+          "id": "name-tag-after-quality",
+          "stream": {
+            "url": "https://media.invalid/audio/12",
+            "name": "Lantern\n1080p Italian",
+            "description": "The.Harbor.2026.1080p.WEB-DL.x264"
+          }
+        },
+        {
+          "id": "release-tag-after-year",
+          "stream": {
+            "url": "https://media.invalid/audio/13",
+            "name": "Lantern\n1080p",
+            "description": "The.Harbor.2026.1080p.WEB-DL.FRENCH.x264"
+          }
+        },
+        {
+          "id": "release-without-marker",
+          "stream": {
+            "url": "https://media.invalid/audio/14",
+            "name": "Lantern\n1080p",
+            "description": "The French Harbor WEB-DL x264"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "title-word",
+          "title-word-in-file-name"
+        ]
+      }
+    },
+    {
+      "id": "title-word-is-not-demoted",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "with the add-on quality line a language word in the title does not sink a source below a lower resolution",
+      "settings": {
+        "audioLanguages": [
+          "en"
+        ]
+      },
+      "streams": [
+        {
+          "id": "plain-720p",
+          "stream": {
+            "url": "https://media.invalid/audio/15",
+            "name": "[RD+] Lantern\n720p",
+            "description": "The.Harbor.2026.720p.WEB-DL.x264"
+          }
+        },
+        {
+          "id": "french-title-1080p",
+          "stream": {
+            "url": "https://media.invalid/audio/16",
+            "name": "[RD+] Lantern\n1080p",
+            "description": "The.French.Harbor.2026.1080p.WEB-DL.x264"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "plain-720p",
+          "french-title-1080p"
+        ],
+        "order": [
+          "french-title-1080p",
+          "plain-720p"
+        ]
+      }
+    },
+    {
+      "id": "single-foreign-release-sinks-below-lower-resolution",
+      "platforms": [
+        "apple",
+        "android"
+      ],
+      "note": "the apps rank a release with one other audio language below a lower resolution in the viewer's; the web ranks without the audio language",
+      "settings": {
+        "audioLanguages": [
+          "en"
+        ]
+      },
+      "streams": [
+        {
+          "id": "italian-1080p",
+          "stream": {
+            "url": "https://media.invalid/audio/17",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.ITALIAN.x264"
+          }
+        },
+        {
+          "id": "plain-720p",
+          "stream": {
+            "url": "https://media.invalid/audio/18",
+            "name": "[RD+] Lantern",
+            "description": "Saltwater.Meridian.2026.720p.WEB-DL.x264"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "italian-1080p",
+          "plain-720p"
+        ],
+        "order": [
+          "plain-720p",
+          "italian-1080p"
+        ]
+      }
+    },
+    {
+      "id": "max-resolution-reads-a-tiny-4k-tag-as-stated",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the quality cap judges the resolution the add-on states, so a 2160p tag on a file too small for it is still over a 1080p cap",
+      "settings": {
+        "maxResolution": 1080
+      },
+      "streams": [
+        {
+          "id": "tiny-2160p",
+          "stream": {
+            "url": "https://media.invalid/size/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.x264.AAC\n200 MB"
+          }
+        },
+        {
+          "id": "real-1080p",
+          "stream": {
+            "url": "https://media.invalid/size/2",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.AAC\n4.1 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "real-1080p"
+        ]
+      }
+    },
+    {
+      "id": "min-resolution-and-unstated-read-a-tiny-4k-tag-as-stated",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the resolution floor and Hide sources without a stated quality judge the stated resolution too, so the doubted 2160p file stays and the 720p and the unstated one go",
+      "settings": {
+        "minResolution": 1080,
+        "hideUnknownResolution": true
+      },
+      "streams": [
+        {
+          "id": "tiny-2160p",
+          "stream": {
+            "url": "https://media.invalid/size/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.x264.AAC\n200 MB"
+          }
+        },
+        {
+          "id": "real-720p",
+          "stream": {
+            "url": "https://media.invalid/size/3",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC\n1.2 GB"
+          }
+        },
+        {
+          "id": "no-resolution",
+          "stream": {
+            "url": "https://media.invalid/size/4",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.WEB-DL.x264.AAC\n2.3 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "tiny-2160p"
+        ]
+      }
+    },
+    {
+      "id": "tiny-4k-file-ranks-below-a-real-1080p",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a file far too small for the 4K it claims ranks below every real release, so Watch never picks it over a real 1080p",
+      "settings": {},
+      "streams": [
+        {
+          "id": "tiny-2160p",
+          "stream": {
+            "url": "https://media.invalid/size/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.x264.AAC\n200 MB"
+          }
+        },
+        {
+          "id": "real-1080p",
+          "stream": {
+            "url": "https://media.invalid/size/2",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.AAC\n4.1 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "tiny-2160p",
+          "real-1080p"
+        ],
+        "order": [
+          "real-1080p",
+          "tiny-2160p"
+        ]
+      }
+    },
+    {
+      "id": "tiny-1080p-file-ranks-below-a-real-720p",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a 1080p tag on a file far too small for it ranks below a real lower resolution",
+      "settings": {},
+      "streams": [
+        {
+          "id": "tiny-1080p",
+          "stream": {
+            "url": "https://media.invalid/size/5",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.AAC\n90 MB"
+          }
+        },
+        {
+          "id": "real-720p",
+          "stream": {
+            "url": "https://media.invalid/size/6",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC\n1.2 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "tiny-1080p",
+          "real-720p"
+        ],
+        "order": [
+          "real-720p",
+          "tiny-1080p"
+        ]
+      }
+    }
+  ]
+}

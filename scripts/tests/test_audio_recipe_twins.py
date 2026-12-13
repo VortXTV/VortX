@@ -331,6 +331,23 @@ class HonestPlayerNote(unittest.TestCase):
         self.assertRegex(self.swift, r"static let avPlayerUnavailable = otherPlayerNote\b",
                          "the menus' current name for the note carries the honest text until they pass their lane")
 
+    def test_apple_menus_pass_the_player_the_source_is_on(self):
+        lane = ("PlayerSessionAudioPresetState.unavailableNote(on: isAetherEngineActive ? .aetherEngine : "
+                "(isAVPlayerActive ? .avPlayer : .vortxPlayer))")
+        for path, rows in ((APPLE_PHONE_PLAYER, r"private var audioPresetRows: \[Row\] \{"),
+                           (APPLE_TV_PLAYER, r"private var audioPresetRows: \[OptionRow\] \{")):
+            menu = block(read(path), rows)
+            self.assertIsNotNone(menu, f"{path.name} has its preset rows")
+            self.assertTrue(lane in menu, f"{path.name} names AVPlayer, AetherEngine or a VortX Player that is not ready")
+            self.assertFalse("avPlayerUnavailable" in menu, f"{path.name} no longer shows the note that names no player")
+
+    def test_apple_menus_never_call_a_player_the_dolby_vision_player(self):
+        for path in (APPLE_PHONE_PLAYER, APPLE_TV_PLAYER):
+            source = read(path)
+            self.assertFalse("Dolby Vision player" in source, f"{path.name} calls AVPlayer by its menu name")
+            self.assertTrue("\"Audio sync isn't available on AVPlayer\"" in source,
+                            f"{path.name} says audio sync is missing on AVPlayer")
+
     def test_apple_menus_use_the_same_player_names(self):
         apple = self.t["players"]["apple"]
         phone, tv = read(APPLE_PHONE_PLAYER), read(APPLE_TV_PLAYER)

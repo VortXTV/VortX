@@ -12,6 +12,12 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Player progress can arrive several times per second. A failed preload therefore needs bounded retry
  * state rather than returning to an idle shape that launches again on every tick.
+ *
+ * Preparation starts at 40 percent. A ready value keeps for thirty minutes ([PreparedEpisodeSlot]), so it is
+ * warmed again in place ([AttemptKind.REWARM]) rather than prepared again: once at 75 percent (or in the last
+ * three minutes), once more in the last 150 s when its final link may change, and once in the credits when it is
+ * a raw torrent. Only a value that got a warm when it became ready is warmed again ([Retained]); a debrid link
+ * never is. Apple `PreparedEpisodeAttemptPolicy`.
  */
 internal class NextEpisodePreloadPolicy {
     data class Target(
@@ -22,6 +28,18 @@ internal class NextEpisodePreloadPolicy {
     enum class AttemptKind {
         REGULAR,
         NEAR_CREDITS,
+        /** The same ready value warmed again in place; it never resolves again. */
+        REWARM,
+    }
+
+    /** The warm a ready value got when it became ready, so the only one it may get again. */
+    enum class Retained {
+        /** No warm, or a debrid link: never warmed again. */
+        NONE,
+        /** A raw torrent, warmed through the streaming server. */
+        RAW_TORRENT,
+        /** A link the slot probed for its final URL. */
+        TRANSPORT,
     }
 
     data class Attempt(
@@ -51,6 +69,15 @@ internal class NextEpisodePreloadPolicy {
         private set
     var nextRetryAtMs: Long? = null
         private set
+    /** When the ready value last became ready or was warmed again, on the policy clock. */
+    var readyAtMs: Long? = null
+        private set
+    var transportRewarmSettled: Boolean = false
+        private set
+    var torrentKeepWarmSettled: Boolean = false
+        private set
+    var transportRefreshSettled: Boolean = false
+        private set
 
     private var nextSequence = 0L
     private var replacingExpiredValue = false
@@ -61,9 +88,11 @@ internal class NextEpisodePreloadPolicy {
         durationMs: Long,
         nowMs: Long,
         attemptTimeoutMs: Long = ATTEMPT_TIMEOUT_MS,
+        retained: Retained = Retained.NONE,
     ): Attempt? {
         if (target != requestedTarget) reset(requestedTarget)
-        if (ready || !isCommitted(positionMs, durationMs)) return null
+        if (!isCommitted(positionMs, durationMs)) return null
+        if (ready) return rewarmIfDue(positionMs, durationMs, nowMs, retained)
 
         activeAttempt?.let { active ->
             if (
@@ -88,8 +117,8 @@ internal class NextEpisodePreloadPolicy {
 
         if (regularAttempts == 0) return launchRegular(nowMs, attemptTimeoutMs)
 
-        // A successful regular pick expires after 120s of wall time. Refresh a little later
-        // than a failed attempt, leaving room for a pause and the phone's Up Next countdown.
+        // A successful regular pick expires after thirty minutes of wall time, or its link is found gone. Refresh a
+        // little later than a failed attempt, leaving room for a pause and the phone's Up Next countdown.
         if (replacingExpiredValue && durationMs > 0 && durationMs - positionMs > REFRESH_REMAINING_MS) return null
         if (isNearCredits(positionMs, durationMs) && !nearCreditsAttempted) {
             nearCreditsAttempted = true
@@ -108,6 +137,7 @@ internal class NextEpisodePreloadPolicy {
         activeAttempt = null
         if (success) {
             ready = true
+            readyAtMs = nowMs
             nextRetryAtMs = null
             return Completion.READY
         }
@@ -141,6 +171,50 @@ internal class NextEpisodePreloadPolicy {
 
     fun isReady(requestedTarget: Target): Boolean = target == requestedTarget && ready
 
+    /**
+     * The ready value's link cannot change again before the advance: no attempt or re-warm runs, the 75 percent
+     * window has been decided and, for a probed link, so has its refresh in the last 150 s. The prefetch arm waits
+     * for this, so the link it freezes is the one the advance opens.
+     */
+    fun isTransportSettled(requestedTarget: Target, retained: Retained): Boolean =
+        target == requestedTarget && ready && activeAttempt == null && transportRewarmSettled &&
+            (retained != Retained.TRANSPORT || transportRefreshSettled)
+
+    /**
+     * Each re-warm window is decided by its first evaluation. A value ready (or warmed) moments ago is already the
+     * fresh link the window wants, so it is not warmed twice in a row; a raw torrent's credits warm always runs, as
+     * its peers idle once a warm read ends.
+     */
+    private fun rewarmIfDue(positionMs: Long, durationMs: Long, nowMs: Long, retained: Retained): Attempt? {
+        activeAttempt?.let { active ->
+            if (nowMs < active.deadlineMs) return null
+            activeAttempt = null
+        }
+        val keepsTorrentWarm = retained == Retained.RAW_TORRENT && !torrentKeepWarmSettled &&
+            isNearCredits(positionMs, durationMs)
+        val refreshesTransport = retained == Retained.TRANSPORT && !transportRefreshSettled &&
+            isTransportRefreshWindow(positionMs, durationMs)
+        val warmedMomentsAgo = readyAtMs?.let { nowMs - it < TRANSPORT_REWARM_MIN_AGE_MS } ?: false
+        if (!transportRewarmSettled && isTransportRewarmEligible(positionMs, durationMs)) {
+            transportRewarmSettled = true
+            if (refreshesTransport) transportRefreshSettled = true
+            if (retained == Retained.NONE || warmedMomentsAgo) return null
+            // Reached first inside the credits (a seek), this one re-warm is also the credits warm or the refresh.
+            if (keepsTorrentWarm) torrentKeepWarmSettled = true
+            return launch(AttemptKind.REWARM, nowMs, REWARM_TIMEOUT_MS)
+        }
+        if (keepsTorrentWarm) {
+            torrentKeepWarmSettled = true
+            return launch(AttemptKind.REWARM, nowMs, REWARM_TIMEOUT_MS)
+        }
+        if (refreshesTransport) {
+            transportRefreshSettled = true
+            if (warmedMomentsAgo) return null
+            return launch(AttemptKind.REWARM, nowMs, REWARM_TIMEOUT_MS)
+        }
+        return null
+    }
+
     fun invalidate() {
         target = null
         activeAttempt = null
@@ -150,6 +224,7 @@ internal class NextEpisodePreloadPolicy {
         nextRetryAtMs = null
         nextSequence = 0L
         replacingExpiredValue = false
+        clearRewarmState()
     }
 
     private fun reset(requestedTarget: Target) {
@@ -161,6 +236,14 @@ internal class NextEpisodePreloadPolicy {
         nextRetryAtMs = null
         nextSequence = 0L
         replacingExpiredValue = false
+        clearRewarmState()
+    }
+
+    private fun clearRewarmState() {
+        readyAtMs = null
+        transportRewarmSettled = false
+        torrentKeepWarmSettled = false
+        transportRefreshSettled = false
     }
 
     private fun launchRegular(nowMs: Long, attemptTimeoutMs: Long): Attempt {
@@ -203,12 +286,44 @@ internal class NextEpisodePreloadPolicy {
             else attemptTimeoutMs
         val RETRY_DELAYS_MS = listOf(20_000L, 60_000L)
 
+        /** The same window as Apple: the last quarter, or the last three minutes, or four minutes in without a duration. */
+        const val TRANSPORT_REWARM_REMAINING_MS = 180_000L
+        const val DURATIONLESS_TRANSPORT_REWARM_MS = 240_000L
+        /** A probed link is refreshed once this close to the end, so the final URL the advance opens is minutes old. */
+        const val TRANSPORT_REFRESH_REMAINING_MS = 150_000L
+        /** A value that became ready (or was warmed) this recently is already fresh for a re-warm window. */
+        const val TRANSPORT_REWARM_MIN_AGE_MS = 120_000L
+        /** A re-warm is one bounded read; the probe itself gives up after 8 s. */
+        const val REWARM_TIMEOUT_MS = 15_000L
+
+        /** 40 percent, rounded up, in whole milliseconds with no overflow; two minutes without a duration. */
         fun isCommitted(positionMs: Long, durationMs: Long): Boolean {
             if (positionMs < 0L || durationMs < 0L) return false
             return if (durationMs > 0L) {
-                positionMs >= durationMs / 2L + durationMs % 2L
+                positionMs >= durationMs / 5L * 2L + (durationMs % 5L * 2L + 4L) / 5L
             } else {
                 positionMs >= DURATIONLESS_START_MS
+            }
+        }
+
+        /** 75 percent (rounded up) or the last three minutes; four minutes in without a duration. */
+        fun isTransportRewarmEligible(positionMs: Long, durationMs: Long): Boolean {
+            if (positionMs < 0L || durationMs < 0L) return false
+            return if (durationMs > 0L) {
+                positionMs >= durationMs / 4L * 3L + (durationMs % 4L * 3L + 3L) / 4L ||
+                    durationMs - positionMs <= TRANSPORT_REWARM_REMAINING_MS
+            } else {
+                positionMs >= DURATIONLESS_TRANSPORT_REWARM_MS
+            }
+        }
+
+        /** The last 150 s, or the five minute credits gate without a duration. */
+        fun isTransportRefreshWindow(positionMs: Long, durationMs: Long): Boolean {
+            if (positionMs < 0L || durationMs < 0L) return false
+            return if (durationMs > 0L) {
+                durationMs - positionMs <= TRANSPORT_REFRESH_REMAINING_MS
+            } else {
+                positionMs >= DURATIONLESS_NEAR_CREDITS_MS
             }
         }
 

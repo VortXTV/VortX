@@ -104,6 +104,9 @@ private func runSourceRowBadgeContracts() throws {
             if compactLabels { compactLine }
             #endif
 """), "the Mac shows the facts line on every row (option A); iPhone and iPad keep the Compact labels line (option C)")
+    let compact = section(phone, from: "@ViewBuilder private var compactLine: some View {", to: "\n}\n")
+    expect(compact.contains("SourceRowFactsLine(facts: facts)") && !compact.contains("flavorTags"),
+           "the iPhone and iPad Compact labels line is the facts line, so it never repeats the range and audio pills")
 
     // The three pill styles.
     let neutral = section(badges, from: "case .neutral:", to: "case .status:")

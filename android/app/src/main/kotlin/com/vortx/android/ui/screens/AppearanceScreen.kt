@@ -1,5 +1,6 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.badges.SourceBadgeSettings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -52,6 +53,7 @@ fun AppearanceScreen(
     onCustomizeHome: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    isTv: Boolean = false,
 ) {
     val appearance by prefs.state.collectAsStateWithLifecycle()
     val percent = (appearance.textScale * 100).roundToInt()
@@ -97,6 +99,8 @@ fun AppearanceScreen(
                     }
                 }
             }
+
+            SourceBadgeSettings(isTv)
 
             SettingsSection(
                 title = "Background",

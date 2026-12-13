@@ -13,6 +13,7 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.DebridService
+import com.vortx.android.debrid.TorBoxWaitShownOnRow
 import com.vortx.android.catalog.DetailMetaRecoveryPolicy
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
@@ -225,11 +226,12 @@ internal class PlaybackResolveFence {
         ): () -> Boolean = { routeIsCurrent() && admission() && sourceIsCurrent(sourceRequest) }
     }
 
-    private var nextAttemptGeneration = 0L
+    var attemptGeneration = 0L
+        private set
     private var activeLease: Lease? = null
 
     fun begin(request: SourceRequestFence.Token, admission: () -> Boolean = { true }): Lease =
-        Lease(request, ++nextAttemptGeneration, admission).also { activeLease = it }
+        Lease(request, ++attemptGeneration, admission).also { activeLease = it }
 
     fun accepts(lease: Lease): Boolean = activeLease == lease && runCatching(lease.admission).getOrDefault(false)
 
@@ -593,6 +595,8 @@ class DetailViewModel(
     // (top pick dead -> next cached, honouring the label-authoritative quality gate), and the 20-min
     // fresh-link resume replay. Both were built + build-green in the prior wave; this class makes them live.
     private val debridKeys = DebridKeys(app)
+    // The TorBox waits this page began for tapped NZB rows (set up before any play can start).
+    private val torBoxWaits = DetailTorBoxWaits()
     private val debrid = DebridCoordinator(DebridResolver(debridKeys), debridKeys)
     private val torbox = TorBoxSearchSource(debridKeys)
     private val singularity = SourceIndexServeSource()
@@ -1889,19 +1893,21 @@ class DetailViewModel(
     /// silently doing nothing.
     fun play(source: StreamSource) {
         clearRandomEpisodePick()
-        play(source, manualPick = true, startPositionOverrideMs = null)
+        play(source, manualPick = true, startPositionOverrideMs = linkStartOverrideMs())
     }
 
     private fun playAutomatically(source: StreamSource, startPositionOverrideMs: Long? = null,
                                   preserveAudioIntent: Boolean = false, bingeQualityFloor: Int? = null,
-                                  fallbacks: List<StreamSource> = emptyList()) {
+                                  fallbacks: List<StreamSource> = emptyList(),
+                                  preparedAdmission: ((SeriesSourceSticky.WatchedClass?) -> Boolean)? = null) {
         val randomLease = randomEpisodePlayLease
         if (randomLease != null && !acceptsRandomEpisodePlayback(randomLease)) {
             retireRandomEpisodePlayback()
             return
         }
         play(source, manualPick = false, startPositionOverrideMs = startPositionOverrideMs,
-            freshPlayback = !preserveAudioIntent, bingeQualityFloor = bingeQualityFloor, fallbacks = fallbacks)
+            freshPlayback = !preserveAudioIntent, bingeQualityFloor = bingeQualityFloor, fallbacks = fallbacks,
+            preparedAdmission = preparedAdmission)
     }
 
     private fun play(
@@ -1912,6 +1918,7 @@ class DetailViewModel(
         bingeQualityFloor: Int? = null,
         // The ranked rows behind an automatic binge pick, tried when the binge transport refuses its hash.
         fallbacks: List<StreamSource> = emptyList(),
+        preparedAdmission: ((SeriesSourceSticky.WatchedClass?) -> Boolean)? = null,
     ) {
         if (!isRouteAdmissionCurrent()) {
             _playback.value = Playback.Failed("This Continue Watching request expired. Open the title again from Home.")
@@ -1940,8 +1947,10 @@ class DetailViewModel(
         // Capture, rather than re-read a nullable guard: retiring a random intent must never turn
         // a late resolver into an ordinary, unguarded one.
         val randomAdmission = randomEpisodePlayLease?.takeIf { it.request === request }
+        var publishedClass: SeriesSourceSticky.WatchedClass? = null
         val resolveLease = playbackResolveFence.begin(request) {
-            randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)
+            (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
+                preparedAdmission?.invoke(publishedClass) != false
         }
         playbackResolveJob = viewModelScope.launch {
             if (!canPublishPlaybackResolve(resolveLease)) {
@@ -1989,7 +1998,8 @@ class DetailViewModel(
                         )
                     }
                 },
-                onFailure = { Playback.Failed(it.message ?: "Could not start this source.") },
+                // A stopped or still preparing TorBox wait is already said on its source row.
+                onFailure = { if (it is TorBoxWaitShownOnRow) Playback.Idle else Playback.Failed(it.message ?: "Could not start this source.") },
             )
             if (!publishPlaybackResolve(resolveLease, nextPlayback)) return@launch
             // Persistence follows successful publication. A failed resolve, blank URL, superseded target, or
@@ -2001,6 +2011,7 @@ class DetailViewModel(
             // A class change retires a warm ranked under the old class (phone or TV re-admits a fresh one).
             if (nextPlayback is Playback.Ready && rememberWatchedClass(classWrite, nextPlayback.playable, explicit = manualPick,
                     continuation = !manualPick && bingeQualityFloor != null)) {
+                publishedClass = SeriesSourceSticky.watchedClass(servedPeerToPeer = nextPlayback.playable.isTorrent)
                 invalidateWarmNextSource()
             }
         }
@@ -2470,7 +2481,7 @@ class DetailViewModel(
     /// three legs below by not reading [resumeOffsetMs]; nothing engine/account state is written.
     fun playBest(fromStart: Boolean = false) {
         clearRandomEpisodePick()
-        playBest(fromStart, startPositionOverrideMs = null)
+        playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart })
     }
 
     /** A queued Library Play carries its immutable route/profile witness into the real resolver. */
@@ -2597,16 +2608,52 @@ class DetailViewModel(
         // True only for the source row the viewer tapped on the detail page.
         explicitPick: Boolean = false,
     ): Result<Playable> {
-        val budget = automaticEpisodeBudget?.takeIf { it.first === sourceRequestFence.currentToken() }?.second ?: EpisodeResolutionBudget()
-        return budget.candidate(discard = { it.getOrNull()?.playbackLease?.close() }) {
-            com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission, discard = { it.playbackLease?.close() }) {
-                ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
-                    discard = { it.playbackLease?.close() }) {
-                    if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+        // A tapped NZB row on an account with TorBox waits for TorBox (up to ten minutes) with its own budget.
+        val torBoxWait = if (explicitPick) beginTorBoxWait(source, owner) else null
+        val budget = torBoxWait?.let(torBoxWaits::budget)
+            ?: automaticEpisodeBudget?.takeIf { it.first === sourceRequestFence.currentToken() }?.second ?: EpisodeResolutionBudget()
+        return torBoxWaits.run(torBoxWait, discard = { it.getOrNull()?.playbackLease?.close() }) {
+            budget.candidate(discard = { it.getOrNull()?.playbackLease?.close() }) {
+                com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission, discard = { it.playbackLease?.close() }) {
+                    ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
+                        discard = { it.playbackLease?.close() }) {
+                        if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                    }
                 }
             }
         } ?: Result.failure(IllegalStateException("Source preparation timed out. Try another source."))
     }
+
+    // TorBox usenet waits: the detail page shows each one on its source row. Nothing reaches TorBox through a wait
+    // without the viewer's tap, and leaving the page stops waiting while TorBox keeps the job.
+    private suspend fun beginTorBoxWait(source: StreamSource, owner: DebridOwnerToken?) =
+        torBoxWaits.begin(source, owner?.let(com.vortx.android.debrid.TorBoxUsenetWaitBoard::ownerTag)) {
+            owner != null && kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                debridKeys.isConfigured(DebridService.TOR_BOX, owner)
+            }
+        }
+
+    private fun torBoxWaitOwner(): String? =
+        debridKeys.ownerToken()?.let(com.vortx.android.debrid.TorBoxUsenetWaitBoard::ownerTag)
+
+    /** The detail page is on screen: a tapped NZB row may wait for TorBox. */
+    fun showTorBoxWaits() = torBoxWaits.show()
+
+    /** Back, the player taking over, or another page: stop waiting. TorBox keeps every job it started. */
+    fun leaveTorBoxWaits() = torBoxWaits.leave()
+
+    /** This account's TorBox waits by release key, for the source rows. */
+    internal fun torBoxWaitStatuses() =
+        torBoxWaits.statuses(DebridKeys.credentialRevision, ::torBoxWaitOwner)
+
+    /** The releases whose tapped play is still starting, so TalkBack says their Ready only if it outlives the play. */
+    internal val torBoxWaitStarting get() = torBoxWaits.starting
+
+    /** A row's Stop waiting. */
+    fun stopTorBoxWait(key: String) = torBoxWaits.stop(key, torBoxWaitOwner())
+
+    /** A row's Dismiss. */
+    fun dismissTorBoxWait(key: String) = torBoxWaits.dismiss(key, torBoxWaitOwner())
 
     private fun currentModelEpisode(): Episode? {
         if (type != MediaType.SERIES) return null
@@ -2690,7 +2737,37 @@ class DetailViewModel(
     /// Whether the source about to play has a saved resume position (DET-14): true only when
     /// [resumeOffsetMs] would seek forward, so the "Play from start" secondary action is offered for a
     /// resumed title and hidden for a fresh one. Read-only; mirrors Apple's `movieResumeSeconds != nil`.
-    fun resumeAvailable(): Boolean = resumeOffsetMs() > 0L
+    fun resumeAvailable(): Boolean = linkStartOverrideMs() != null || resumeOffsetMs() > 0L
+
+    // ---- The time a VortX link names ----
+
+    /** The time the VortX link that opened this page names, for its movie or linked episode. Main thread only. */
+    private var linkStart: com.vortx.android.deeplink.VortXLinkStart? = null
+
+    /**
+     * Offers the time [link] names as the start of this page's movie or linked episode, the Android twin of Apple's
+     * link `initialResumeSeconds`. Nothing plays here: Play and Watch stay the viewer's tap, and "Play from start"
+     * still starts at 0:00. A link for another title, or a second offer, changes nothing. The progress the page first
+     * loads with is the offer's starting point, so the offer ends once the title's own progress moves.
+     */
+    internal fun offerLinkStart(link: com.vortx.android.deeplink.VortXDeepLink) {
+        if (link.type != type || link.id != id || linkStart != null) return
+        val offer = com.vortx.android.deeplink.VortXLinkStart.of(link) ?: return
+        linkStart = offer
+        viewModelScope.launch {
+            val loaded = _meta.first { it is UiState.Success } as? UiState.Success ?: return@launch
+            offer.settle(com.vortx.android.deeplink.VortXLinkStart.progressOf(loaded.data.libraryItem))
+        }
+    }
+
+    /** Where Play would start the movie or episode on screen because of a link's time, or null for no link time. */
+    private fun linkStartOverrideMs(): Long? {
+        val offer = linkStart ?: return null
+        val detail = (_meta.value as? UiState.Success)?.data ?: return null
+        val episode = currentModelEpisode()
+        return offer.startMs(episode?.season, episode?.episode,
+            com.vortx.android.deeplink.VortXLinkStart.progressOf(detail.libraryItem))
+    }
 
     /** WHY audit R01: Home's first CW hero restores the persisted exact source through CWResume. */
     fun playLastStream(expectedEpisode: PreferredEpisode? = null): Boolean {
@@ -2740,6 +2817,67 @@ class DetailViewModel(
             } else {
                 play(saved.source, manualPick = false, startPositionOverrideMs = saved.positionMs)
             }
+        }
+        return true
+    }
+
+    /**
+     * Continue Watching's Up next starts the next episode this device prepared ([PreparedEpisodePick]) as the binge
+     * would have: that exact row, found again in the episode's fresh list and resolved now through the binge
+     * transport, so an instant binge never lands on a raw swarm or a lower resolution. When the row is not listed in
+     * time, the viewer moves to another episode or starts a source, or the route expires, Detail simply stays open.
+     */
+    internal fun playPreparedUpNext(pick: PreparedEpisodePick): Boolean {
+        if (type != MediaType.SERIES || pick.seriesId != id || !isRouteAdmissionCurrent()) return false
+        val access = pick.access ?: return false
+        fun choiceIsCurrent(publishedClass: SeriesSourceSticky.WatchedClass? = null): Boolean =
+            access.accepts(PreparedEpisodeAccess.capture(app) { sourceSticky.preference(id) }, publishedClass) &&
+                PreparedEpisodePickPolicy.upNextDecision(pick, id, pick.originVideoId, access.sticky,
+                    access.directOnly, access.kids, System.currentTimeMillis()).start
+        if (!choiceIsCurrent() || _playback.value is Playback.Resolving || _playback.value is Playback.Ready) return false
+        val attempt = playbackResolveFence.attemptGeneration
+        var request = sourceRequestFence.currentToken()?.takeIf { it.targetId == pick.videoId }
+        val target = DiagnosticRedaction.identityToken(pick.videoId)
+        viewModelScope.launch {
+            var reachedTarget = false
+            val seen = com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission) {
+                Result.success(withTimeoutOrNull(PreparedEpisodePickPolicy.SOURCE_WAIT_MS) {
+                    kotlinx.coroutines.flow.combine(_selectedEpisodeId, streams, _playback) { selected, state, playback ->
+                        Triple(selected, state, playback)
+                    }.first { (selected, state, playback) ->
+                        if (selected == pick.videoId) {
+                            reachedTarget = true
+                            if (request == null) request = sourceRequestFence.currentToken()?.takeIf { it.targetId == selected }
+                        }
+                        val movedOn = (reachedTarget && selected != pick.videoId) ||
+                            (request != null && request !== sourceRequestFence.currentToken()) ||
+                            playbackResolveFence.attemptGeneration != attempt || !choiceIsCurrent() ||
+                            playback is Playback.Resolving || playback is Playback.Ready
+                        movedOn || (selected == pick.videoId && state is UiState.Success &&
+                            PreparedEpisodePickPolicy.sourceToStart(state.data, pick, bingePreference()) != null)
+                    }
+                })
+            }.getOrNull()
+            val state = seen?.second as? UiState.Success
+            val stillOnTarget = seen != null && seen.first == pick.videoId && seen.third !is Playback.Resolving &&
+                seen.third !is Playback.Ready
+            val source = state?.takeIf { stillOnTarget }
+                ?.let { PreparedEpisodePickPolicy.sourceToStart(it.data, pick, bingePreference()) }
+            if (source == null || !isRouteAdmissionCurrent() || _selectedEpisodeId.value != pick.videoId ||
+                request == null || request !== sourceRequestFence.currentToken() ||
+                playbackResolveFence.attemptGeneration != attempt || !choiceIsCurrent() ||
+                streams.value !== state || _playback.value is Playback.Resolving || _playback.value is Playback.Ready) {
+                DiagnosticsLog.log("binge", "upNext:${if (seen == null) "notListed" else "movedOn"} target=$target")
+                return@launch
+            }
+            DiagnosticsLog.log("binge", "upNextPrepared target=$target")
+            playAutomatically(source, preserveAudioIntent = true, bingeQualityFloor = access.sticky?.resolution,
+                preparedAdmission = { publishedClass ->
+                    val rows = (streams.value as? UiState.Success)?.data
+                    _selectedEpisodeId.value == pick.videoId && request === sourceRequestFence.currentToken() &&
+                        choiceIsCurrent(publishedClass) && rows != null &&
+                        PreparedEpisodePickPolicy.sourceToStart(rows, pick, access.sticky) == source
+                })
         }
         return true
     }
@@ -2798,14 +2936,15 @@ class DetailViewModel(
     }
 
     /** Read all mutable owner/fence state atomically with the warm generation. */
-    private fun preparationAuthority(episodeId: String): PreparedEpisodeAuthority = synchronized(warmNextLock) {
+    private fun preparationAuthority(episodeId: String): PreparedEpisodeAuthority? = synchronized(warmNextLock) {
+        val access = PreparedEpisodeAccess.capture(app, ::bingePreference) ?: return null
         PreparedEpisodeAuthority(episodeId, sourceSticky.currentProfileId(), repo.continueWatchingOwner(),
             sourceRequestFence.currentToken(), warmNextGeneration, debridKeys.ownerToken(),
-            debridKeys.currentCredentialRevision(), playbackAudioPreference.revision)
+            debridKeys.currentCredentialRevision(), playbackAudioPreference.revision, access)
     }
 
     private fun isCurrentWarmNextCapture(capture: PreparedEpisodeAuthority): Boolean =
-        isRouteAdmissionCurrent() && capture.accepts(preparationAuthority(capture.episodeId))
+        isRouteAdmissionCurrent() && preparationAuthority(capture.episodeId)?.let(capture::accepts) == true
 
     /** Semantic audio intent only; local engine track ids never cross episode boundaries. */
     fun notePlaybackAudioIntent(language: String?) {
@@ -2859,6 +2998,17 @@ class DetailViewModel(
         hasWantedAddon = !bingePreference()?.addon.isNullOrBlank(),
     )
 
+    /** The warm the prepared next episode got when it became ready: the only one a re-warm repeats. */
+    internal fun preparedNextRetained(episodeId: String): NextEpisodePreloadPolicy.Retained =
+        if (type != MediaType.SERIES) NextEpisodePreloadPolicy.Retained.NONE else preparedEpisodeSlot.retained(episodeId)
+
+    /** Warms the prepared next episode again in place: never a new preparation, a new resolve or a debrid link. */
+    suspend fun rewarmPreparedNextEpisode(episodeId: String): Boolean {
+        if (type != MediaType.SERIES) return false
+        currentCoroutineContext().ensureActive()
+        return preparedEpisodeSlot.rewarm(episodeId)
+    }
+
     /// Attempt numbering for the wanted-add-on diagnostics line, per prepared target.
     private var warmAttemptTarget: String? = null
     private var warmAttempts = 0
@@ -2871,15 +3021,16 @@ class DetailViewModel(
         val detail = (_meta.value as? UiState.Success)?.data ?: return false
         val target = detail.videos.firstOrNull { it.id == episodeId } ?: return false
         invalidateWarmNextSource()
-        val capture = preparationAuthority(episodeId)
+        val capture = preparationAuthority(episodeId) ?: return false
+        val prefs = playbackSourcePreferences()
+        if (prefs.isKids != capture.access.kids || !isCurrentWarmNextCapture(capture)) return false
         val ticket = preparedEpisodeSlot.begin(capture)
         val preparation = repo.openSourcePreparation(type, metaId, target) ?: return false
         val continuity = lastPlayedSource?.let(StreamRanking::signature)
         val binge = lastPlayedSource?.bingeGroup
         val pin = currentPin()
-        val sticky = bingePreference()
-        val prefs = playbackSourcePreferences()
-        val directOnly = PlaybackBehaviorSettings.directLinksOnly(app)
+        val sticky = capture.access.sticky
+        val directOnly = capture.access.directOnly
         val displayContext = SourceListModel.Context(prefs = prefs, directLinksOnly = directOnly,
             titleMatch = SourceTitleMatch.Target(detail.name, season = target.season, episode = target.episode),
             titleMatchThreshold = sourcePrefs.titleMatchThreshold)
@@ -2923,7 +3074,30 @@ class DetailViewModel(
             throw cancelled
         }
         logWanted(wantedRows?.let { if (it > 0) "rows:$it" else "empty" } ?: "timeout")
-        return prepared
+        if (!prepared || !preparedEpisodeSlot.accepts(ticket)) return false
+        recordPreparedPick(target, ticket, prefs.isKids)
+        return preparedEpisodeSlot.accepts(ticket)
+    }
+
+    /**
+     * Remembers the prepared next episode on this device ([PreparedEpisodePickStore]), so Continue Watching's Up
+     * next can start this same source. Names the row only, never its resolved link.
+     */
+    private fun recordPreparedPick(target: Episode, ticket: PreparedEpisodeSlot.Ticket<PreparedEpisodeAuthority>,
+                                   rankedForKids: Boolean) {
+        val value = preparedEpisodeSlot.peek(target.id) ?: return
+        val sticky = ticket.capture.access.sticky
+        val origin = _selectedEpisodeId.value?.takeIf { it != target.id } ?: return
+        runCatching {
+            PreparedEpisodePickStore(app).record(PreparedEpisodePick(seriesId = id, originVideoId = origin,
+                videoId = target.id, season = target.season, episode = target.episode, source = value.source,
+                torrent = value.playable.isTorrent, preparedAtMs = System.currentTimeMillis(),
+                stickyAddon = sticky?.addon, stickyBingeGroup = sticky?.bingeGroup, stickyResolution = sticky?.resolution,
+                watchedClass = sticky?.watchedClass?.storageValue,
+                preparedForKids = rankedForKids)) {
+                preparedEpisodeSlot.accepts(ticket) && _selectedEpisodeId.value == origin
+            }
+        }.onFailure { DiagnosticsLog.log("binge", "upNext pick record=none reason=${it.javaClass.simpleName}") }
     }
 
     fun playNextEpisode() {

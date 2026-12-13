@@ -886,9 +886,12 @@ class MpvPlayer private constructor(
         var opened: String? = null
         val issuedLine = synchronized(subtitleGenerationGate) {
             if (released.get() || subtitleLoadGeneration.get() != loadGeneration) return
-            // `sub-visibility` is a global option: start each file visible, as before Off became a visibility
-            // switch, so an Off in the previous file cannot hide what this one selects.
-            mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
+            // `sub-visibility` is deliberately NOT written here. Off keeps the track selected and hides it, and mpv
+            // keeps `sid` and `sub-visibility` across `loadfile`, exactly as an Off `sid=no` used to survive. A reload
+            // of the same source (the add-on link's one reopen, a carried engine before its decision lands) does not
+            // run the subtitle decision again, so a reset here would draw the hidden track. A new file therefore
+            // starts visible only when no Off is held; every path that brings a subtitle writes visibility itself:
+            // the load decision, a viewer's pick, and an added file's `sub-add select` (Apple b62a940d1).
             // Stamped before the command: START_FILE and FILE_LOADED can arrive before it returns. A trailer
             // reloads often and is not narrated.
             // A prepared final URL is opened in place of the add-on link; the add-on link stays the identity.
@@ -1040,7 +1043,12 @@ class MpvPlayer private constructor(
         mpv.command(arrayOf("seek", (deltaMs / 1000.0).toString(), "relative"))
     }
 
-    override fun setPlaybackSpeed(speed: Float) { mpv.setPropertyString(PROP_SPEED, speed.toString()) }
+    override fun setPlaybackSpeed(speed: Float) {
+        // A held picture restores the viewer's speed when the finger lifts, which can land just after the
+        // player closed this engine; a released mpv handle must not be touched.
+        if (released.get()) return
+        mpv.setPropertyString(PROP_SPEED, speed.toString())
+    }
 
     override fun selectAudioTrack(id: Int) { mpv.setPropertyString(PROP_AID, id.toString()) }
 

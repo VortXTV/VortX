@@ -59,6 +59,24 @@ class VortxRankingShadowTest {
         assertTrue(reports.isEmpty())
     }
 
+    @Test fun remoteOptInAloneCannotStartDiagnostics() = runBlocking {
+        val snapshot = RemoteConfig::class.java.getDeclaredField("snapshot").apply { isAccessible = true }
+        val validate = RemoteConfig::class.java.getDeclaredMethod("validate", JSONObject::class.java).apply { isAccessible = true }
+        val original = RemoteConfig.current()
+        val fake = Fake { good }
+        try {
+            val config = JSONObject().put("features", JSONObject().put(VortxRankingShadow.FLAG_KEY, true))
+            snapshot.set(RemoteConfig, validate.invoke(RemoteConfig, config))
+            assertTrue(RemoteConfig.isFeatureOn(VortxRankingShadow.FLAG_KEY, false))
+            val shadow = VortxRankingShadow(bindings = fake)
+            assertFalse(shadow.enabled())
+            assertNull(shadow.compare(this, input()) { true })
+            assertEquals(0, fake.opens)
+        } finally {
+            snapshot.set(RemoteConfig, original)
+        }
+    }
+
     @Test fun malformedTrialSwitchesDoNotOverrideOtherFeaturesOrMaster() {
         val validate = RemoteConfig::class.java.getDeclaredMethod("validate", JSONObject::class.java).apply { isAccessible = true }
         val disabled = RemoteConfig::class.java.getDeclaredMethod("masterDisabled", JSONObject::class.java).apply { isAccessible = true }

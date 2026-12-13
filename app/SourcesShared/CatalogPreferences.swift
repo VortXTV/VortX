@@ -1109,15 +1109,30 @@ enum ImportedCatalogsStore {
 final class ImportedCatalogs: ObservableObject {
     static let shared = ImportedCatalogs()
     @Published private var storedCatalogs: [ImportedListCatalog]
+    /// Rows read live from the viewer's own MDBList lists with their saved key (`MDBListMyListsModel`).
+    /// Memory only: never persisted, never in a backup, and never shown on a Kids profile.
+    @Published private(set) var mdblistLive: [ImportedListCatalog] = []
 
     var catalogs: [ImportedListCatalog] {
-        storedCatalogs.filter { catalog in
+        let stored = storedCatalogs.filter { catalog in
             guard catalog.provider == .trakt,
                   catalog.requiresConnection == true else { return true }
             guard let sessionID = catalog.connectionSessionID else { return false }
             return TraktAuth.storedSessionID == sessionID
         }
+        guard !mdblistLive.isEmpty, !ProfileStore.activeIsKids() else { return stored }
+        // A list the viewer also pasted as a public link keeps its pasted row; the live copy is not painted twice.
+        let storedSources = Set(stored.map(\.sourceURL))
+        return stored + mdblistLive.filter { !storedSources.contains($0.sourceURL) }
     }
+
+    /// Replace the live MDBList rows. Only `MDBListMyListsModel` calls this.
+    func publishMDBListLive(_ rows: [ImportedListCatalog]) {
+        let live = rows.filter { Self.isMDBListLive($0.id) && !$0.isEmpty }
+        if live != mdblistLive { mdblistLive = live }
+    }
+
+    static func isMDBListLive(_ id: String) -> Bool { id.hasPrefix(MDBListUserLists.rowIDPrefix) }
 
     private init() {
         let currentSession = TraktAuth.storedSessionID
@@ -1132,6 +1147,8 @@ final class ImportedCatalogs: ObservableObject {
                 ImportedCatalogs.shared.removeConnectionScoped(provider: .trakt)
             }
         }
+        // Paint the viewer's chosen MDBList lists (no request at all until one is chosen).
+        Task { @MainActor in MDBListMyListsModel.shared.start() }
     }
 
     /// Whether a list from this exact source URL is already imported (drives the paste screen's "already
@@ -1144,7 +1161,7 @@ final class ImportedCatalogs: ObservableObject {
     /// failed resolve never registers a blank row. Returns false when nothing was stored.
     @discardableResult
     func register(_ catalog: ImportedListCatalog) -> Bool {
-        guard !catalog.isEmpty else { return false }
+        guard !catalog.isEmpty, !Self.isMDBListLive(catalog.id) else { return false }
         if catalog.provider == .trakt, catalog.requiresConnection == true {
             guard let sessionID = catalog.connectionSessionID,
                   TraktAuth.storedSessionID == sessionID else { return false }
@@ -1155,7 +1172,16 @@ final class ImportedCatalogs: ObservableObject {
         return true
     }
 
-    func remove(id: String) { persist(storedCatalogs.filter { $0.id != id }) }
+    func remove(id: String) {
+        if Self.isMDBListLive(id) {
+            // A live MDBList row goes by hiding its list; the list on MDBList is never touched.
+            if let listID = Int(id.dropFirst(MDBListUserLists.rowIDPrefix.count)) {
+                MDBListMyListsModel.shared.setShown(listID, false)
+            }
+            return
+        }
+        persist(storedCatalogs.filter { $0.id != id })
+    }
 
     /// Drop every row from `provider` whose titles were only readable while signed in to it (a private or
     /// friends-only list). Called on disconnect. Public rows from the same provider survive: they were
@@ -1185,8 +1211,10 @@ final class ImportedCatalogs: ObservableObject {
     func reorder(_ ordered: [ImportedListCatalog]) { persist(ordered) }
 
     private func persist(_ next: [ImportedListCatalog]) {
-        storedCatalogs = next
-        ImportedCatalogsStore.save(next)
+        // Live MDBList rows are never stored, even if a manager screen hands back the whole painted order.
+        let stored = next.filter { !Self.isMDBListLive($0.id) }
+        storedCatalogs = stored
+        ImportedCatalogsStore.save(stored)
     }
 }
 #endif

@@ -3,7 +3,19 @@ import { icon } from "./icons";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
+import {
+  advanceAutoSkip,
+  autoSkipState,
+  cancelAutoSkip,
+  cancelAutoSkipLabel,
+  completeAutoSkip,
+  invalidatePendingAutoSkip,
+  isAutoSkipSuppressed,
+  skipButtonView,
+  type AutoSkipState,
+} from "./autoSkip";
 import { skipLabel } from "./skip";
+import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
 import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, nextTimeLabelMode, timeLabel } from "./playerTimeLabel";
@@ -91,6 +103,9 @@ export interface PlayerControlsCtx {
   onNextEpisode?: () => void;
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
+  /** The play session's automatic skip memory (player.ts), so a source fallback keeps the segments the viewer
+   *  cancelled or that were skipped. Absent: these controls keep their own. */
+  autoSkipMemory?: { get(): AutoSkipState; set(state: AutoSkipState): void };
   onSelectSubtitle: (track: TextTrack | null) => void;
   /** The subtitle timing for the Timing group: the machine, its status line and the app file it times. */
   timing?: () => TimingSnapshot | null;
@@ -115,8 +130,8 @@ export interface PlayerController {
    *  replaces the one showing and gets its own full time. */
   timingNotice(text: string): void;
   /** Close the innermost open player surface, as Escape does: the ear bar, else a Timing view inside the
-   *  Subtitles menu (back to its main list), else an open menu. False when none was open. For a key that is not
-   *  Escape, such as a TV remote's BACK. */
+   *  Subtitles menu (back to its main list), else an open menu, else a running automatic skip countdown (which
+   *  it cancels). False when none was open. For a key that is not Escape, such as a TV remote's BACK. */
   dismissSurface(): boolean;
   /** Update the Timing group's status line, and close a timing tool opened for a subtitle no longer showing. */
   setTimingStatus(text: string): void;
@@ -125,6 +140,8 @@ export interface PlayerController {
   /** Replace the intro/outro skip segments after mount (they are fetched off the click -> play gesture path
    *  so autoplay-with-sound isn't broken, then fed in here once resolved). */
   setSkipSegments(segments: SkipSegment[]): void;
+  /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
+  atEpisodeEnd(next: () => void): void;
   /** Remove listeners + timers. */
   dispose(): void;
 }
@@ -192,8 +209,20 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
       <button class="pl-unmute" id="pl-unmute" hidden aria-label="Tap for sound">${icon("volume-x") || "🔇"}<span>Tap for sound</span></button>
 
+      <div class="pl-still" id="pl-still" role="dialog" aria-modal="true" aria-labelledby="pl-still-title" aria-describedby="pl-still-text" hidden>
+        <div class="pl-still-card">
+          <h2 class="pl-still-title" id="pl-still-title">Still watching?</h2>
+          <p class="pl-still-text" id="pl-still-text"></p>
+          <div class="pl-still-actions">
+            <button class="pl-still-stop" id="pl-still-stop" aria-label="Stop watching">Stop</button>
+            <button class="pl-still-go" id="pl-still-go" aria-label="Continue watching">${icon("play")}<span>Continue</span></button>
+          </div>
+        </div>
+      </div>
+
       <div class="pl-corner">
         <button class="pl-skipseg" id="pl-skipseg" hidden aria-keyshortcuts="S" title="Skip segment (S)"></button>
+        <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" aria-keyshortcuts="Escape" hidden>${icon("close")}</button>
         ${ctx.hasNextEpisode ? `<button class="pl-next" id="pl-next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">${icon("fast-forward") || "⟳"}<span>Next Episode</span></button>` : ""}
       </div>
 
@@ -435,28 +464,138 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
 
   // ---- skip intro / outro ----
-  // The button is shown only while playback is inside a known segment; clicking it jumps past the segment.
+  // The button is shown only while playback is inside a known segment; clicking it jumps past the segment. With
+  // automatic skip on (Settings > Playback), it counts down through real playback only and then skips by itself;
+  // the cancel button beside it, Escape or the TV remote's Back stops that for this segment (autoSkip.ts, the apps'
+  // countdown policy). The memory lives with the play session, so a source fallback keeps it; a countdown that was
+  // running starts again on the new source.
   const skipBtn = $("pl-skipseg");
+  const skipCancel = $("pl-skipseg-cancel");
+  const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let activeSeg: SkipSegment | null = null;
+  let skipDisposed = false;
+  let autoSkip = invalidatePendingAutoSkip(ctx.autoSkipMemory?.get() ?? autoSkipState(ctx.title), null);
+  const keepAutoSkip = (next: AutoSkipState): void => {
+    autoSkip = next;
+    if (!skipDisposed) ctx.autoSkipMemory?.set(next);
+  };
+  let shownSkip = "";
+  const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
     if (!skipBtn) return;
     const t = video.currentTime;
-    const seg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
-    if (seg === activeSeg) return;
-    activeSeg = seg;
-    if (seg) {
-      skipBtn.textContent = skipLabel(seg.kind);
-      skipBtn.setAttribute("aria-label", `${skipLabel(seg.kind)} (S)`);
-      skipBtn.title = `${skipLabel(seg.kind)} (S)`;
-      skipBtn.hidden = false;
-    } else {
-      skipBtn.hidden = true;
+    activeSeg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
+    const step = advanceAutoSkip(autoSkip, {
+      mediaId: ctx.title,
+      segment: activeSeg,
+      position: t,
+      duration: video.duration,
+      playbackActive: playbackActive(),
+      delaySeconds: getSettings().autoSkipDelaySeconds,
+    });
+    keepAutoSkip(step.state);
+    if (step.decision.kind === "skip") {
+      video.currentTime = step.decision.targetSeconds;
+      activeSeg = null;
     }
+    const view = activeSeg
+      ? skipButtonView(activeSeg, skipLabel(activeSeg.kind), step.decision, isAutoSkipSuppressed(autoSkip, activeSeg))
+      : skipButtonView(null, "", step.decision, false);
+    const shown = JSON.stringify(view);
+    if (shown === shownSkip) return;
+    shownSkip = shown;
+    skipBtn.hidden = view.hidden;
+    if (!view.hidden) {
+      skipBtn.textContent = view.text;
+      skipBtn.setAttribute("aria-label", view.ariaLabel);
+      skipBtn.title = view.ariaLabel;
+    }
+    if (skipCancel) {
+      skipCancel.hidden = !view.cancel;
+      if (view.cancel && activeSeg) {
+        skipCancel.setAttribute("aria-label", cancelAutoSkipLabel(activeSeg));
+        skipCancel.title = cancelAutoSkipLabel(activeSeg);
+      }
+    }
+    // A running countdown keeps its corner on screen while the rest of the chrome hides, so a skip never comes
+    // unannounced. A class, not :has(), which the browsers in older TVs drop.
+    skipCorner?.classList.toggle("counting", view.cancel);
+  };
+  /** Cancel a running countdown for the segment playback is in. False when none is running. */
+  const cancelCountdown = (): boolean => {
+    if (!activeSeg || !skipCancel || skipCancel.hidden) return false;
+    const hadFocus = document.activeElement === skipCancel;
+    keepAutoSkip(cancelAutoSkip(autoSkip, activeSeg));
+    renderSkip();
+    if (hadFocus) $("pl-play")?.focus();
+    return true;
   };
   skipBtn?.addEventListener("click", () => {
-    if (activeSeg) video.currentTime = activeSeg.end;
+    if (activeSeg) {
+      keepAutoSkip(completeAutoSkip(autoSkip, activeSeg));
+      video.currentTime = activeSeg.end;
+    }
     renderSkip();
   });
+  skipCancel?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    cancelCountdown();
+  });
+  // A seek the viewer makes starts any countdown again from where playback lands.
+  video.addEventListener("seeking", () => {
+    keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
+  });
+
+  // ---- still watching? ----
+  // The guard (stillWatching.ts) decides; this block only draws its dialog and feeds it presses and the idle poll.
+  const stillDialog = $("pl-still");
+  const stillGo = $<HTMLButtonElement>("pl-still-go");
+  const stillWatching = createStillWatchingGuard({
+    settings: () => ({ enabled: getSettings().stillWatchingPrompt, afterEpisodes: getSettings().stillWatchingAfterEpisodes }),
+    now: () => Date.now(),
+    isPlaying: playbackActive,
+    pause: () => video.pause(),
+    resume: () => void video.play().catch(() => undefined),
+    show: (reason) => {
+      const text = $("pl-still-text");
+      if (text) setText(text, STILL_WATCHING_COPY[reason]);
+      if (stillDialog) stillDialog.hidden = false;
+      stillGo?.focus();
+    },
+    hide: () => {
+      if (stillDialog) stillDialog.hidden = true;
+    },
+    leave: () => host.querySelector<HTMLElement>(".pl-back")?.click(),
+  });
+  const noteStillHere = () => stillWatching.noteInteraction();
+  host.addEventListener("pointerdown", noteStillHere);
+  document.addEventListener("keydown", noteStillHere);
+  // One chained timeout, the same timer idiom as the rest of the controls; dispose stops the chain.
+  let stillPoll = 0;
+  const pollStillWatching = () => {
+    stillWatching.tick();
+    stillPoll = window.setTimeout(pollStillWatching, STILL_WATCHING_POLL_MS);
+  };
+  stillPoll = window.setTimeout(pollStillWatching, STILL_WATCHING_POLL_MS);
+  $("pl-still-go")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stillWatching.continueWatching();
+  });
+  $("pl-still-stop")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stillWatching.stop();
+  });
+  // The dialog keeps focus on its two buttons: arrows and Tab move between Stop and Continue (keyboards and TV
+  // remotes alike), and a click on the scrim neither moves focus nor reaches the picture's tap to pause.
+  stillDialog?.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Tab") return;
+    e.preventDefault();
+    (document.activeElement === stillGo ? $("pl-still-stop") : stillGo)?.focus();
+  });
+  stillDialog?.addEventListener("pointerdown", (e) => {
+    if (e.target === stillDialog) e.preventDefault();
+  });
+  stillDialog?.addEventListener("click", (e) => e.stopPropagation());
 
   // ---- tap-to-unmute pill (D6 autoplay) ----
   const unmuteBtn = $("pl-unmute");
@@ -602,10 +741,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
 
   // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
-  // the Subtitles menu, then a menu.
+  // the Subtitles menu, then a menu, then a running automatic skip countdown.
   const dismissSurface = (): boolean => {
     if (timing.escape()) return true;
-    if (!openMenu) return false;
+    if (!openMenu) return cancelCountdown();
     closeMenus();
     return true;
   };
@@ -1029,6 +1168,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     notice(message: string) {
       showNotice(message);
     },
+    atEpisodeEnd(next: () => void) {
+      stillWatching.atEpisodeEnd(next);
+    },
     setSkipSegments(segments: SkipSegment[]) {
       skipSegments = segments;
       renderSkip(); // re-evaluate against the current time so a Skip button can appear right away
@@ -1039,6 +1181,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);
       window.clearTimeout(clockTimer);
+      window.clearTimeout(stillPoll);
+      skipDisposed = true;
+      host.removeEventListener("pointerdown", noteStillHere);
+      document.removeEventListener("keydown", noteStillHere);
       endHold();
       offSettings();
       if (hideActiveControls === hideNow) hideActiveControls = null;

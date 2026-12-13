@@ -66,6 +66,7 @@ function closePlayer() {
     releaseNative,
     el: () => null,
     teardownMedia: () => undefined,
+    endSessionMemory: () => undefined,
     document: { fullscreenElement: null },
     PLAYER_HOST_ID: "player",
     playToken: 0,
@@ -89,6 +90,7 @@ function httpSourcePlayer(played) {
     getSettings: () => ({ sourceOrder: ["debrid", "usenet", "torrent", "direct"] }),
     play: (...args) => { played.push(args); return Promise.resolve(); },
     currentPlayToken: () => 0,
+    useLinkOffer: () => undefined,
   }, "playStream");
 }
 

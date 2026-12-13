@@ -149,6 +149,19 @@ export function hashFor(route: Route): string {
   }
 }
 
+/**
+ * Put `route` in the address in place of the current one: no new history entry and no route change, so the page
+ * keeps what it shows while a refresh or a later redraw reads the new address. The title page uses it to drop a
+ * link's time once Play has used it. A browser that refuses the change leaves the address as it was.
+ */
+export function replaceRoute(route: Route): void {
+  try {
+    history.replaceState(null, "", hashFor(route));
+  } catch {
+    // The page works the same; only a refresh would offer the link's time again.
+  }
+}
+
 /** Navigate to a route (updates the hash, which triggers the onRouteChange listener). */
 export function navigate(route: Route): void {
   location.hash = hashFor(route);
