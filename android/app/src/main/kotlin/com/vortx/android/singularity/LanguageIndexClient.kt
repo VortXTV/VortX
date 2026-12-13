@@ -6,8 +6,8 @@ import com.vortx.android.config.RemoteConfigDefaults
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.net.VortXEdgeAuth
+import com.vortx.android.player.TrackSelector
 import com.vortx.android.player.subtitles.SubtitleReleaseFingerprint
-import com.vortx.android.sources.VerifiedTrackFacts
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -15,7 +15,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -88,6 +91,9 @@ object LanguageIndexClient {
     @Volatile internal var http: Http = UrlConnectionHttp
 
     private val ledger = ContributionLedger()
+
+    /** Contributions run here, not on the page that found them, so leaving the page never cuts a send off half way. */
+    private val contributions = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // MARK: - Gates
 
@@ -170,7 +176,7 @@ object LanguageIndexClient {
             val tag = raw.trim().lowercase()
             if (!languageTag.matches(tag)) continue
             val count = wholeCount(entries.opt(raw)) ?: continue
-            out[tag] = (out[tag] ?: 0).let { it + minOf(count, Int.MAX_VALUE - it) }
+            out[tag] = saturatingSum(out[tag] ?: 0, count)
         }
         if (out.size <= MAX_INDEX_LANGUAGES) return out
         return out.entries
@@ -178,6 +184,9 @@ object LanguageIndexClient {
             .take(MAX_INDEX_LANGUAGES)
             .associate { it.key to it.value }
     }
+
+    /** Two non-negative counts added, stopping at [Int.MAX_VALUE] rather than wrapping round to a negative. */
+    private fun saturatingSum(a: Int, b: Int): Int = if (b > Int.MAX_VALUE - a) Int.MAX_VALUE else a + b
 
     /** A whole, non-negative JSON number as an Int (capped); anything else (a fraction, a string) is null. */
     private fun wholeCount(value: Any?): Int? {
@@ -188,7 +197,7 @@ object LanguageIndexClient {
     // MARK: - Contribute: POST /lang/contribute
 
     /**
-     * Tell the index which languages [contentKey] is available in. Codes are canonical base codes, each told once
+     * Tell the index which languages [contentKey] is available in. Codes are folded ([foldLanguage]), each told once
      * per title and provenance while the app runs ([ContributionLedger]): Apple re-sends the whole growing set
      * every time more sources arrive, which counts the first languages again and again. Fire and forget.
      */
@@ -200,6 +209,30 @@ object LanguageIndexClient {
         provenance: String,
     ) {
         contribute(contentKey, audioLangs, subLangs, provenance, liveGates(context), baseUrl(), http, ledger)
+    }
+
+    /**
+     * [contribute] on the app's own scope, for a caller that must neither wait on the network nor be able to cut
+     * the send off: a detail page's effect restarts each time more sources arrive, and the page can close at any
+     * moment. Never throws.
+     */
+    fun contributeLater(
+        context: Context,
+        contentKey: String,
+        audioLangs: List<String>,
+        subLangs: List<String>,
+        provenance: String,
+    ) {
+        val app = context.applicationContext
+        contributions.launch {
+            try {
+                contribute(app, contentKey, audioLangs, subLangs, provenance)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Fail-soft by contract: a contribution that cannot be made is simply not made.
+            }
+        }
     }
 
     /** Returns whether a contribution was accepted (a 2xx reply). */
@@ -217,8 +250,8 @@ object LanguageIndexClient {
         if (provenance !in provenances) return false
         val url = langUrl(base, CONTRIBUTE_SEGMENT) ?: return false
         if (langUrl(base, contentKey) == null) return false
-        val audio = ledger.unsent(contentKey, provenance, AUDIO, normalize(audioLangs))
-        val subs = ledger.unsent(contentKey, provenance, SUB, normalize(subLangs))
+        val audio = ledger.reserve(contentKey, provenance, AUDIO, normalize(audioLangs))
+        val subs = ledger.reserve(contentKey, provenance, SUB, normalize(subLangs))
         if (audio.isEmpty() && subs.isEmpty()) return false
         val body = JSONObject()
             .put("content_key", contentKey)
@@ -226,11 +259,12 @@ object LanguageIndexClient {
             .put("subLangs", JSONArray(subs))
             .put("provenance", provenance)
             .toString()
+        // A cancellation leaves this call with the codes still reserved: the POST may already have landed.
         val response = send(http, signed("POST", url, mapOf("content-type" to "application/json"), body))
-        if (response == null || response.status !in 200..299) return false
-        ledger.markSent(contentKey, provenance, AUDIO, audio)
-        ledger.markSent(contentKey, provenance, SUB, subs)
-        return true
+        if (response != null && response.status in 200..299) return true
+        ledger.release(contentKey, provenance, AUDIO, audio)
+        ledger.release(contentKey, provenance, SUB, subs)
+        return false
     }
 
     private const val CONTRIBUTE_SEGMENT = "contribute"
@@ -238,30 +272,75 @@ object LanguageIndexClient {
     private const val SUB = "s"
 
     /**
-     * The codes each title has already told the index, per provenance and channel, for this run of the app.
-     * Bounded: the least recently used titles are forgotten first, which at worst repeats one contribution.
+     * The codes each title has told the index, or is telling it right now, per provenance and channel, for this run
+     * of the app. A code is reserved BEFORE it is sent, so two overlapping sends never carry it twice, and a send
+     * cut off after it left (the page closed mid-flight) is not repeated, since the worker may already have counted
+     * it. Only a send that definitely did not land (an error status, no reply) gives its codes back. Bounded: the
+     * least recently used titles are forgotten first, which at worst repeats one contribution.
      */
     internal class ContributionLedger(private val capacity: Int = 256) {
-        private val sent = object : LinkedHashMap<String, MutableSet<String>>(16, 0.75f, true) {
+        private val told = object : LinkedHashMap<String, MutableSet<String>>(16, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MutableSet<String>>?): Boolean =
                 size > capacity
         }
 
-        fun unsent(contentKey: String, provenance: String, channel: String, codes: List<String>): List<String> =
-            synchronized(sent) {
-                val told = sent["$contentKey|$provenance|$channel"].orEmpty()
-                codes.filterNot { it in told }
+        /** The [codes] not yet told for this title, now reserved for the caller's send. */
+        fun reserve(contentKey: String, provenance: String, channel: String, codes: List<String>): List<String> =
+            synchronized(told) {
+                val already = told.getOrPut(key(contentKey, provenance, channel)) { HashSet() }
+                codes.filter(already::add)
             }
 
-        fun markSent(contentKey: String, provenance: String, channel: String, codes: List<String>) {
+        /** Gives back [codes] a send reserved but definitely did not deliver, so a later send tries them again. */
+        fun release(contentKey: String, provenance: String, channel: String, codes: List<String>) {
             if (codes.isEmpty()) return
-            synchronized(sent) { sent.getOrPut("$contentKey|$provenance|$channel") { HashSet() } += codes }
+            synchronized(told) { told[key(contentKey, provenance, channel)]?.removeAll(codes.toSet()) }
         }
+
+        private fun key(contentKey: String, provenance: String, channel: String) = "$contentKey|$provenance|$channel"
     }
 
-    /** Canonical base codes, each once, sorted; an empty or undetermined code says nothing. */
+    /** Folded codes ([foldLanguage]), each once, sorted; an empty or undetermined code says nothing. */
     private fun normalize(codes: List<String>): List<String> =
-        codes.mapNotNull(VerifiedTrackFacts::canonicalLanguage).distinct().sorted()
+        codes.mapNotNull(::foldLanguage).distinct().sorted()
+
+    // MARK: - Language codes
+
+    /** Codes that name no particular language: undetermined, several, none, not yet coded. */
+    private val noParticularLanguage = setOf("und", "mul", "zxx", "mis")
+
+    /** Withdrawn two letter codes and the ones that replaced them; some devices still report the old ones. */
+    private val withdrawnCodes = mapOf("iw" to "he", "in" to "id", "ji" to "yi")
+
+    /** The device's own three letter (ISO 639-2/T) code for every two letter language it knows: `tat` is `tt`. */
+    private val twoLetterByThree: Map<String, String> by lazy {
+        val out = HashMap<String, String>()
+        for (two in Locale.getISOLanguages()) {
+            val three = runCatching { Locale.forLanguageTag(two).isO3Language }.getOrNull()?.lowercase(Locale.ROOT)
+            if (three != null && three.length == 3) out.putIfAbsent(three, withdrawnCodes[two] ?: two)
+        }
+        out
+    }
+
+    /**
+     * One code per language, for the chips and for the index: lower case, region and script dropped, and a three
+     * letter code folded into its two letter code where one exists. The shared player table
+     * ([TrackSelector.twoLetterFromTable]) is asked first, so the spellings Matroska writes (`fre`, `ger`) and the
+     * legacy subtitle codes (`pob`) fold exactly as the player folds them; then the device's own language list
+     * (`tat` to `tt`, `jav` to `jv`). A three letter code with no two letter form (`yue`, `cmn`) keeps its own code
+     * rather than being cut to its first two letters, which would name another language (`ta` is Tamil, not
+     * Tatar). Withdrawn codes take their current spelling (`iw` to `he`). Null for an empty, undetermined or
+     * malformed code.
+     */
+    fun foldLanguage(raw: String?): String? {
+        val base = raw?.trim()?.lowercase(Locale.ROOT)?.split('-', '_')?.first() ?: return null
+        if (base.length !in 2..3 || !base.all { it in 'a'..'z' } || base in noParticularLanguage) return null
+        val folded = when (base.length) {
+            2 -> base
+            else -> TrackSelector.twoLetterFromTable(base) ?: twoLetterByThree[base] ?: base
+        }
+        return withdrawnCodes[folded] ?: folded
+    }
 
     // MARK: - Transport
 
@@ -384,8 +463,8 @@ object LanguageIndexClient {
     /**
      * The "Also available in" chips: every language the sources name, this device played, or the community has
      * seen, once each, ordered by how often the community has seen it and then by name, capped at [limit].
-     * Apple's `availabilityChips`, with codes folded to their canonical base first so `eng`, `en` and `en-US` are
-     * one English chip, and the community counts folded the same way.
+     * Apple's `availabilityChips`, with codes folded first ([foldLanguage]) so `eng`, `en` and `en-US` are one
+     * English chip, and the community counts folded the same way.
      */
     fun availabilityChips(
         observedAudio: List<String>,
@@ -408,7 +487,7 @@ object LanguageIndexClient {
         label: (String) -> String,
     ): List<Chip> {
         val codes = LinkedHashSet<String>()
-        observed.mapNotNullTo(codes, VerifiedTrackFacts::canonicalLanguage)
+        observed.mapNotNullTo(codes, ::foldLanguage)
         weights.keys.filterNotTo(codes) { it in contradicted }
         val labels = codes.associateWith(label)
         return codes
@@ -441,10 +520,10 @@ object LanguageIndexClient {
         verifiedSub: List<String> = emptyList(),
         label: (String) -> String = { displayLabel(it) },
     ): List<Chip> {
-        val spoken = tmdbSpoken?.mapNotNull(VerifiedTrackFacts::canonicalLanguage)?.toSet()
+        val spoken = tmdbSpoken?.mapNotNull(::foldLanguage)?.toSet()
         val community = communityCounts(availability)
-        val heard = verifiedAudio.mapNotNull(VerifiedTrackFacts::canonicalLanguage).toSet()
-        val (surviving, dropped) = observedAudio.mapNotNull(VerifiedTrackFacts::canonicalLanguage).partition { code ->
+        val heard = verifiedAudio.mapNotNull(::foldLanguage).toSet()
+        val (surviving, dropped) = observedAudio.mapNotNull(::foldLanguage).partition { code ->
             val tmdbContradicts = spoken != null && code !in spoken
             val communityContradicts = availability != null && (community[code] ?: 0) < minSeen
             code in heard || !(tmdbContradicts && communityContradicts)
@@ -458,13 +537,13 @@ object LanguageIndexClient {
         )
     }
 
-    /** Community counts per canonical base code, audio and subtitles together. */
+    /** Community counts per folded code ([foldLanguage]), audio and subtitles together, never wrapping round. */
     private fun communityCounts(availability: LanguageAvailability?): Map<String, Int> {
         availability ?: return emptyMap()
         val out = HashMap<String, Int>()
         for ((raw, count) in availability.audioLangs.entries + availability.subLangs.entries) {
-            val code = VerifiedTrackFacts.canonicalLanguage(raw) ?: continue
-            out[code] = (out[code] ?: 0) + count
+            val code = foldLanguage(raw) ?: continue
+            out[code] = saturatingSum(out[code] ?: 0, count.coerceAtLeast(0))
         }
         return out
     }

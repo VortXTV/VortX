@@ -72,7 +72,8 @@ private data class TitleLanguageWitnesses(
  * [SOURCE_SETTLE_MS]) and each time the page comes back into view (a file may have just been played), it reads the
  * sources: a file this device played speaks through its verified tracks, every other source through its name
  * ([TitleLanguageObservations]). The row is Apple's `verifiedAvailabilityChips`, and the name claims are told to
- * the index (deduplicated, only with the community switch on).
+ * the index (deduplicated, only with the community switch on) on the app's own scope, so a send is never cut off
+ * by the page.
  *
  * Only a real IMDb title id has a row. [groups] null means the sources are not in yet.
  */
@@ -111,15 +112,13 @@ fun rememberTitleLanguageChips(
         val (row, observed) = withContext(Dispatchers.IO) { titleLanguageRow(appContext, sources, known, limit) }
         chips = row
         if (observed.claimedAudio.isNotEmpty() || observed.claimedSub.isNotEmpty()) {
-            quietly {
-                LanguageIndexClient.contribute(
-                    appContext,
-                    key,
-                    observed.claimedAudio,
-                    observed.claimedSub,
-                    LanguageIndexClient.PROVENANCE_NAME,
-                )
-            }
+            LanguageIndexClient.contributeLater(
+                appContext,
+                key,
+                observed.claimedAudio,
+                observed.claimedSub,
+                LanguageIndexClient.PROVENANCE_NAME,
+            )
         }
     }
     return chips

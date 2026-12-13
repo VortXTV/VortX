@@ -12,7 +12,7 @@ import com.vortx.android.sources.VerifiedTrackFacts
  * verified tracks ([VerifiedTrackFacts], the batch 2 store) replace what its name claims, so a release named
  * "English" that played with Korean audio adds Korean, not English. Verified wins over claimed.
  *
- * All codes are canonical base codes, sorted, each once.
+ * All codes are folded ([LanguageIndexClient.foldLanguage]), sorted, each once.
  */
 internal data class TitleLanguageObservations(
     val claimedAudio: List<String>,
@@ -42,8 +42,8 @@ internal data class TitleLanguageObservations(
                 for (source in group.streams) {
                     val verified = fileKey(source)?.let(facts)
                     if (verified != null) {
-                        verified.audioLanguages.mapNotNullTo(heardAudio, VerifiedTrackFacts::canonicalLanguage)
-                        verified.subtitleLanguages.mapNotNullTo(heardSubs, VerifiedTrackFacts::canonicalLanguage)
+                        verified.audioLanguages.mapNotNullTo(heardAudio, LanguageIndexClient::foldLanguage)
+                        verified.subtitleLanguages.mapNotNullTo(heardSubs, LanguageIndexClient::foldLanguage)
                     } else {
                         names += claimTexts(source)
                     }
@@ -51,8 +51,8 @@ internal data class TitleLanguageObservations(
             }
             val claims = LanguageIndexClient.audioSubCodes(names)
             return TitleLanguageObservations(
-                claimedAudio = claims.audio.mapNotNull(VerifiedTrackFacts::canonicalLanguage).distinct().sorted(),
-                claimedSub = claims.sub.mapNotNull(VerifiedTrackFacts::canonicalLanguage).distinct().sorted(),
+                claimedAudio = claims.audio.mapNotNull(LanguageIndexClient::foldLanguage).distinct().sorted(),
+                claimedSub = claims.sub.mapNotNull(LanguageIndexClient::foldLanguage).distinct().sorted(),
                 verifiedAudio = heardAudio.toList(),
                 verifiedSub = heardSubs.toList(),
             )
