@@ -44,7 +44,7 @@ saved.set(sessionKey, synthetic);
 const vault = await import("./vault.ts");
 vault.startSessionAuthority();
 const changed = key => window.dispatchEvent(new FakeEvent("storage", { key }));
-const { renderDiscoverShell, loadDiscover, loadMoreDiscover, selectDiscoverCatalog } = await import("../views/discover.ts");
+const { discoverTypes, renderDiscoverShell, loadDiscover, loadMoreDiscover, selectDiscoverCatalog } = await import("../views/discover.ts");
 const { activeProfile, mergeSyncedProfiles, setNativeProfiles } = await import("./profiles.ts");
 const store = await import("./store.ts");
 const { controllerNavigate, initTvPlatform } = await import("./tvnav.ts");
@@ -458,6 +458,258 @@ test("a blocked account loses its synopsis immediately, even without a storage e
     saved.set(sessionKey, synthetic);
     changed(sessionKey);
   }
+});
+
+const channel = { type: "tv", id: "ch:1/east", name: "East & West" };
+const station = (path) => ({
+  transportUrl: "https://tv.invalid/" + path + "/manifest.json",
+  manifest: { id: "shared", name: "Live", resources: ["catalog", { name: "meta", types: ["tv"], idPrefixes: ["ch:"] }],
+    catalogs: [{ id: "news", type: "tv", name: "News" }] },
+});
+const guides = () => host.querySelectorAll(".discover-guide-trigger");
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const video = (day, hour, title) => {
+  const at = new Date();
+  at.setDate(at.getDate() + day);
+  at.setHours(hour, 30, 0, 0);
+  return { title, released: at.toISOString() };
+};
+async function liveGrid(addons = [station("one")], metas = [channel], routeType = "tv") {
+  location.hash = "#/discover/" + routeType;
+  requests.length = 0;
+  saved.set("vortx.web.addons.v1", JSON.stringify(addons.map(a => a.transportUrl)));
+  globalThis.fetch = async url => { requests.push(url); return Response.json({ metas }); };
+  const types = discoverTypes(addons);
+  const type = types.includes(routeType) ? routeType : (types[0] ?? "movie");
+  renderDiscoverShell(host, addons, type);
+  await loadDiscover(addons, type);
+  writes.length = 0;
+}
+
+test("the default Discover link opens the only live catalogue but a later hash change retires its Guide", async () => {
+  await liveGrid([station("only")], [channel], "movie");
+  const button = guides()[0];
+  assert.ok(button, "the rendered TV catalogue owns the Guide, even at the default movie URL");
+  const response = Promise.withResolvers();
+  globalThis.fetch = async url => { requests.push(url); return response.promise; };
+  button.click();
+  assert.ok(modal());
+  assert.equal(requests[1], "https://tv.invalid/only/meta/tv/ch:1%2Feast.json");
+  assert.equal(location.hash, "#/discover/movie");
+  location.hash = "#/discover/tv"; // Before the hashchange callback, the old request is already stale.
+  response.resolve(Response.json({ meta: { ...channel, videos: [video(0, 10, "Old listing")] } }));
+  await settle();
+  assert.equal(modal(), null);
+  button.click();
+  assert.equal(modal(), null);
+  assert.equal(requests.length, 2);
+});
+
+test("Guide follows the selected installation, not a duplicate channel, and Back preserves the loaded page", async () => {
+  const a = station("one"), b = station("two");
+  await liveGrid([a, b]);
+  const chip = host.querySelectorAll(".catalog-switch .chip")[1];
+  await selectDiscoverCatalog(chip.dataset.key);
+  const late = { ...channel, id: "ch:2/east" };
+  globalThis.fetch = async url => { requests.push(url); return Response.json({ metas: [late] }); };
+  await loadMoreDiscover();
+  const grid = document.getElementById("discover-grid");
+  const button = guides()[1];
+  assert.ok(button, "each admitted live channel has a separate Guide button");
+  assert.equal(button.closest("a"), null);
+  assert.match(button.getAttribute("aria-label"), /East & West/);
+  host.scrollTop = 580;
+  button.focus();
+  assert.equal(requests.length, 3);
+  const poster = grid.querySelectorAll("a.poster")[1];
+  const listing = [video(0, 23, "Overnight <news>"), video(1, 1, "Morning"), video(2, 1, "Later")];
+  let options;
+  globalThis.fetch = async (url, init) => {
+    requests.push(url); options = init;
+    return Response.json({ meta: { ...late, videos: listing } });
+  };
+  const history = globalThis.history = {
+    state: null, pushState(state) { this.state = state; },
+    back() { this.state = null; window.dispatchEvent(new FakeEvent("popstate")); },
+  };
+  try {
+    button.click();
+    await settle();
+    assert.deepEqual(requests.slice(3), ["https://tv.invalid/two/meta/tv/ch:2%2Feast.json"]);
+    assert.equal(options.redirect, "error");
+    assert.equal(options.credentials, "omit");
+    assert.ok(history.state);
+    assert.doesNotMatch(JSON.stringify(history.state), /tv.invalid|east|one|two|news/);
+    assert.equal(document.activeElement, back());
+    assert.match(modal().textContent, /Overnight <news>/);
+    assert.doesNotMatch(modal().textContent, /Morning|Later/);
+    assert.equal(modal().querySelector("a, img, news, iframe, video, audio"), null);
+    assert.doesNotMatch(modal().innerHTML, /tv.invalid|\/meta\//);
+    key("ArrowRight");
+    key("ArrowRight");
+    key("Enter");
+    assert.match(modal().textContent, /Overnight <news>/);
+    assert.match(modal().textContent, /Morning/);
+    assert.doesNotMatch(modal().textContent, /Later/);
+    modal().querySelector('[data-day="0"]').click();
+    assert.doesNotMatch(modal().textContent, /Morning/);
+    history.back();
+    assert.equal(modal(), null);
+    assert.equal(document.activeElement, button);
+    assert.equal(host.scrollTop, 580);
+    assert.equal(grid.querySelectorAll("a.poster")[1], poster);
+    assert.ok(chip.classList.contains("selected"));
+    assert.equal(requests.length, 4);
+    assert.equal(location.hash, "#/discover/tv");
+    assert.deepEqual(writes, []);
+  } finally { delete globalThis.history; }
+});
+
+test("Guide requires the live catalogue, channel type, declared metadata scope and a current unrestricted viewer", async () => {
+  const a = station("one");
+  await liveGrid([a], [{ ...channel, type: "movie" }, { ...channel, id: "other" }]);
+  assert.equal(guides().length, 0);
+  await liveGrid([a]);
+  assert.equal(guides().length, 1);
+  const stale = guides()[0];
+  window.dispatchEvent(new FakeEvent("vortx:addons-changed"));
+  stale.click();
+  assert.equal(modal(), null);
+  assert.equal(requests.length, 1);
+  const duplicate = station("two");
+  duplicate.manifest.catalogs.push({ ...duplicate.manifest.catalogs[0] });
+  await liveGrid([duplicate]);
+  assert.equal(guides().length, 0);
+  const catalogOnly = station("catalog-only");
+  catalogOnly.manifest.resources = ["catalog"];
+  await liveGrid([catalogOnly]);
+  assert.equal(guides().length, 0);
+  activeProfile().kids = true;
+  await liveGrid([a]);
+  assert.equal(guides().length, 0);
+  assert.ok(host.querySelector("a.poster"));
+});
+
+test("missing and mismatched listings cannot imply availability or borrow another provider, and retry is deliberate", async () => {
+  await liveGrid([station("one"), station("two")]);
+  const responses = [
+    new Response(null, { status: 503 }),
+    ...[{ ...channel, id: "wrong" }, { ...channel, type: "channel" }, channel,
+      { ...channel, videos: [{ released: "invalid" }] }, { ...channel, videos: [video(0, 18, "Real listing")] }]
+      .map(meta => Response.json({ meta: { videos: [video(0, 12, "Wrong listing")], ...meta,
+        ...(meta === channel ? { videos: [] } : {}) } })),
+  ];
+  globalThis.fetch = async url => { requests.push(url); return responses.shift(); };
+  const button = guides()[0];
+  assert.ok(button);
+  button.click();
+  for (let i = 0; i < 5; i++) {
+    await settle();
+    assert.equal(requests.length, i + 2);
+    assert.doesNotMatch(modal().textContent, /Wrong listing|Watch|Play|Real listing/);
+    assert.equal(modal().querySelector("a"), null);
+    modal().querySelector("[data-guide-retry]").click();
+  }
+  await settle();
+  assert.match(modal().textContent, /Real listing/);
+  assert.ok(requests.slice(1).every(url => url === "https://tv.invalid/one/meta/tv/ch:1%2Feast.json"));
+  assert.equal(controllerNavigate("back"), true);
+  assert.equal(document.activeElement, button);
+  assert.equal(modal(), null);
+  assert.deepEqual(writes, []);
+});
+
+test("a pending Guide retires on Back, catalogue change and viewer changes, including a late successful response", async () => {
+  for (const retire of [
+    () => key("Escape"),
+    () => { account++; },
+    () => window.dispatchEvent(new FakeEvent("vortx:profile-changed")),
+    () => { saved.delete("vortx.web.addons.v1"); changed("vortx.web.addons.v1"); },
+    () => selectDiscoverCatalog(host.querySelector(".catalog-switch .chip:not(.selected)").dataset.key),
+  ]) {
+    await liveGrid([station("one"), station("two")]);
+    const response = Promise.withResolvers();
+    globalThis.fetch = async url => String(url).includes("/meta/") ? response.promise : Response.json({ metas: [channel] });
+    assert.equal(guides().length, 1);
+    guides()[0].click();
+    const previous = modal();
+    assert.ok(previous);
+    await retire();
+    response.resolve(Response.json({ meta: { ...channel, videos: [video(0, 7, "Retired")] } }));
+    await settle();
+    assert.equal(modal(), null);
+    assert.doesNotMatch(previous.textContent, /Retired/);
+    assert.deepEqual(writes, []);
+  }
+});
+
+test("a replaced installation cannot publish into a newer Guide for the same channel", async () => {
+  const a = station("retiring"), b = station("new");
+  await liveGrid([a, b]);
+  const old = Promise.withResolvers();
+  let signal;
+  globalThis.fetch = async (url, options) => {
+    if (url.includes("/catalog/")) return Response.json({ metas: [channel] });
+    if (url.includes("/retiring/")) { signal = options.signal; return old.promise; }
+    return Response.json({ meta: { ...channel, videos: [video(0, 10, "Current channel")] } });
+  };
+  guides()[0].click();
+  await selectDiscoverCatalog(host.querySelectorAll(".catalog-switch .chip")[1].dataset.key);
+  assert.equal(signal.aborted, true);
+  guides()[0].click();
+  await settle();
+  old.resolve(Response.json({ meta: { ...channel, videos: [video(0, 7, "Retired channel")] } }));
+  await settle();
+  assert.match(modal().textContent, /Current channel/);
+  assert.doesNotMatch(modal().textContent, /Retired channel/);
+  window.dispatchEvent(new FakeEvent("vortx:profile-changed"));
+  assert.equal(modal(), null);
+});
+
+test("date-only, nameless and malformed entries cannot create listings or suppress a valid neighbour", async () => {
+  await liveGrid();
+  const valid = video(0, 23, "One late show");
+  globalThis.fetch = async () => Response.json({ meta: { ...channel, videos: [
+    { ...video(0, 11, "Cancelled"), released: valid.released.slice(0, 10) }, video(0, 10, "  "),
+    { ...video(0, 12, "Afternoon"), overview: {} }, valid, { ...valid, title: "Simulcast" },
+  ] } });
+  guides()[0].click();
+  await settle();
+  assert.match(modal().textContent, /Afternoon/);
+  assert.match(modal().textContent, /One late show/);
+  assert.doesNotMatch(modal().textContent, /Cancelled|Programme/);
+  modal().querySelector('[data-day="1"]').click();
+  assert.match(modal().textContent, /Nothing listed/);
+  assert.doesNotMatch(modal().textContent, /One late show|Simulcast/);
+});
+
+test("sparse event lists cannot turn an old start into today's or tomorrow's schedule", async () => {
+  await liveGrid();
+  globalThis.fetch = async () => Response.json({ meta: { ...channel, videos: [
+    video(-4, 19, "Last week"), video(2, 21, "Later"),
+  ] } });
+  guides()[0].click();
+  await settle();
+  for (const day of [0, 1]) {
+    modal().querySelector(`[data-day="${day}"]`).click();
+    assert.match(modal().textContent, /Nothing listed/);
+    assert.doesNotMatch(modal().textContent, /Last week|Later/);
+  }
+});
+
+test("an old retry button cannot request the schedule again after success", async () => {
+  await liveGrid();
+  let calls = 0;
+  globalThis.fetch = async () => ++calls === 1 ? Response.json({}) :
+    Response.json({ meta: { ...channel, videos: [video(0, 6, "Morning")] } });
+  guides()[0].click();
+  await settle();
+  const retry = modal().querySelector("[data-guide-retry]");
+  retry.click();
+  await settle();
+  assert.match(modal().textContent, /Morning/);
+  retry.click();
+  assert.equal(calls, 2);
 });
 
 test("same-tab logout hides the synopsis synchronously before any replacement manifests arrive", async () => {

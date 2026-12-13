@@ -1,4 +1,5 @@
 import { escapeHtml } from "../lib/dom";
+import { mountGuide } from "./discoverGuide";
 import { icon } from "../lib/icons";
 import { activeProfile, canPreviewDiscover, onProfilesChange } from "../lib/profiles";
 import { navigate, parseRoute } from "../lib/router";
@@ -44,8 +45,8 @@ function summary(item: MetaItem): string {
     ${description ? `<p>${escapeHtml(description)}</p>` : ""}`;
 }
 
-/** Only the text already in the grid's catalogue response. Details is a separate, deliberate route. */
-export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowed: () => boolean): void {
+/** A title preview uses only existing catalogue text. The separate TV guide button can request one schedule. */
+export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowed: () => boolean, guide: string | null): void {
   const slot = document.getElementById("discover-preview-slot");
   if (dismiss || !slot || !trigger.isConnected || !allowed()) return;
   const dialog = document.createElement("dialog");
@@ -55,14 +56,18 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
   dialog.setAttribute("aria-labelledby", "discover-preview-title");
   dialog.innerHTML = `
     <div class="discover-preview-panel">
-      ${summary(item)}
+      ${guide ? `<h2 id="discover-preview-title">${escapeHtml(item.name)}</h2>` : summary(item)}
       <div class="discover-preview-actions">
         <button type="button" class="chip" data-preview="back">${icon("back")} Back to Discover</button>
-        <button type="button" class="btn-primary" data-preview="details">View details</button>
+        ${guide ? `<button type="button" class="chip selected" data-day="0" aria-pressed="true">Today</button>
+          <button type="button" class="chip" data-day="1" aria-pressed="false">Tomorrow</button>`
+        : `<button type="button" class="btn-primary" data-preview="details">View details</button>`}
       </div>
+      ${guide ? '<div class="discover-guide" role="status"></div>' : ""}
     </div>`;
   const back = dialog.querySelector<HTMLButtonElement>('[data-preview="back"]')!;
-  const details = dialog.querySelector<HTMLButtonElement>('[data-preview="details"]')!;
+  const details = dialog.querySelector<HTMLButtonElement>('[data-preview="details"]');
+  let disposeGuide: (() => void) | undefined;
   const retire = ["hashchange", "pagehide", "vortx:profile-changed", "vortx:addons-changed"];
   const current = () => dismiss === close && dialog.isConnected && trigger.isConnected && allowed();
   function checkAccess(): void {
@@ -79,6 +84,7 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
     window.removeEventListener("storage", checkAccess);
     for (const event of retire) window.removeEventListener(event, close);
     dialog.remove();
+    disposeGuide?.();
   }
   function returnToGrid(): void {
     const restore = current();
@@ -95,16 +101,19 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
     event.preventDefault();
     event.stopPropagation();
     if (leave || !current()) return returnToGrid();
-    const atBack = document.activeElement === back;
+    const controls = [...dialog.querySelectorAll<HTMLElement>('button, [tabindex="0"]')];
+    const index = controls.findIndex(control => control === document.activeElement);
     if (activate) {
-      if (!event.repeat && (atBack || document.activeElement === details)) (atBack ? back : details).click();
+      if (!event.repeat && controls[index]?.tagName === "BUTTON") controls[index].click();
       return;
     }
-    const toDetails = key === "Tab" ? atBack : key === "ArrowRight" || key === "ArrowDown";
-    (toDetails ? details : back).focus();
+    const next = key === "Tab" ? !event.shiftKey : key === "ArrowRight" || key === "ArrowDown";
+    const target = index + (next ? 1 : -1);
+    const count = controls.length;
+    controls[key === "Tab" ? (target + count) % count : Math.max(0, Math.min(target, count - 1))].focus();
   }
   back.addEventListener("click", returnToGrid);
-  details.addEventListener("click", () => {
+  details?.addEventListener("click", () => {
     const open = current();
     close();
     if (open) navigate({ name: "detail", type: item.type, id: item.id });
@@ -119,4 +128,5 @@ export function showDiscoverPreview(trigger: HTMLElement, item: MetaItem, allowe
   window.addEventListener("storage", checkAccess);
   for (const event of retire) window.addEventListener(event, close);
   back.focus({ preventScroll: true });
+  if (guide && current()) disposeGuide = mountGuide(dialog, guide, item, current, returnToGrid);
 }
