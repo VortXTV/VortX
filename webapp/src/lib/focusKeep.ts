@@ -11,8 +11,10 @@ export interface FocusMark {
 
 const ENABLED_CONTROL = "button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href]";
 
-/** The focused control inside `root` when it is one that acts (it carries data-action); null otherwise. */
+/** The focused control inside `root` when it is one that acts (it carries data-action); null otherwise, and null
+ *  outside a page, where nothing has focus. */
 export function markFocus(root: HTMLElement): FocusMark | null {
+  if (typeof document === "undefined") return null;
   const focused = document.activeElement;
   if (!(focused instanceof HTMLElement) || !root.contains(focused) || !focused.dataset.action) return null;
   const data = Object.entries(focused.dataset).filter((entry): entry is [string, string] => typeof entry[1] === "string");
