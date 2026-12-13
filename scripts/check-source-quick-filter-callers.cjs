@@ -21,8 +21,12 @@ function contract(s) {
   const rebuild = between(s.model, 'private func rebuild()', 'func sourceIndexLifecycleDidClose(');
   has(rebuild, ['let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,',
     'reportedTags: StreamRanking.flavorTags', 'searchLabel: StreamRanking.qualityLabel', 'quickFilterSession.index : .empty',
+    'let quickFilterSearchTyped = quickFilterSession.selection.search.isActive',
+    'if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }',
     'publicationOwner.installQuickFilterIndex(quickFilterIndex)', 'publicationOwner.publishedGroups = ranked', 'publicationOwner.publishedBest = rankedBest'], 'real ranked/display split');
   need(rebuild.indexOf('let quickFilterIndex =') < rebuild.indexOf('await MainActor.run'), 'tag parsing stays detached');
+  need(rebuild.indexOf('quickFilterIndex.prepareSearch()') > rebuild.indexOf('let quickFilterIndex =')
+    && rebuild.indexOf('quickFilterIndex.prepareSearch()') < rebuild.indexOf('await MainActor.run'), 'search words for a typed search are built detached');
   has(rebuild, ['let owner = self', 'let originalCoreIdentity = ObjectIdentifier(core)',
     'Task.detached(priority: .userInitiated) { [weak owner] in',
     'guard let publicationOwner = owner else { return }', 'await MainActor.run { [publicationOwner] in',
@@ -90,9 +94,15 @@ function contract(s) {
   need(!/firstIndex|removeFirst|remove\(at:|contains\(.*\.id|usedIDs/.test(identity), 'duplicate buckets use O(1) cursor consumption, never repeated scans or shifts');
   need(!/UserDefaults|SourcePreferences|TrackPreferences|StreamRanking\.isCached|playableURL|JSONEncoder|JSONSerialization|SourceQuickFilterMemory/.test(s.policy), 'policy cannot persist/rank/resolve/serialize or treat URL as cache proof');
   has(s.policy, ['codec != nil || search.isActive }', 'if resetSelection { selection = restoring.pills }',
-    '&& (!selection.search.isActive || SourceSearch.matches(selection.search, row.search))',
-    'search: SourceSearch.document(addon: group.addon, stream: stream,', 'qualityLabel: searchLabel(stream), tags: reported))'],
+    'let words = selection.search.isActive ? searchWords.documents(for: groups) : [:]',
+    '|| words[row.id].map { SourceSearch.matches(selection.search, $0) } == true)',
+    'cacheURLs: stream.isUsenet ? stream.usenetURLs : [], tags: reported)',
+    'if occurrence < previous.count, let words = priorWords[id] { keptWords[id] = words }',
+    'qualityLabel: label(row.stream), tags: row.tags)', 'private final class SearchWords: @unchecked Sendable {',
+    'if !complete {', 'complete = true'],
     'search is a list filter over parse-once rows, and a reset never restores it');
+  // The rank rebuild runs on every source that arrives: it builds no search words while nobody searches.
+  need(!/SourceSearch\.document|searchLabel\(/.test(identity), 'the rank rebuild builds no search words');
   const projected = between(s.policy, 'func project(', '    /// The actual model');
   need(!/\.sort(?:ed)?\(/.test(projected), 'projection preserves admitted source order');
   has(s.policy, ['struct Session: Sendable', 'groups = index.project(selection,', 'mutating func invalidate() { self = Session() }',
@@ -168,7 +178,9 @@ const mutations = [
   ['model', 'SourceQuickFilterMemory.remember(selection, profile: quickFilterProfileID)', ''],
   ['model', 'let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()', 'let restoring = SourceQuickFilterMemory.restored(profile: profileID)'],
   ['policy', 'if resetSelection { selection = restoring.pills }', 'if resetSelection { selection = restoring }'],
-  ['policy', '|| SourceSearch.matches(selection.search, row.search))', '|| true)'],
+  ['policy', '|| words[row.id].map { SourceSearch.matches(selection.search, $0) } == true)', '|| true)'],
+  ['policy', 'let words = selection.search.isActive ? searchWords.documents(for: groups) : [:]', 'let words = searchWords.documents(for: groups)'],
+  ['model', 'if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }', ''],
   ['policy', 'codec != nil || search.isActive }', 'codec != nil }'],
   ['memory', 'guard isEnabled(defaults: defaults) else { return }', ''],
   ['memory', 'let pills = selection.pills', 'let pills = selection'],

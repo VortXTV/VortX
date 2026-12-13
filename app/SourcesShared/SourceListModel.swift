@@ -464,6 +464,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let gen = generation
         let previousQuickFilterIndex = quickFilterIdentity == outputIdentity(for: ctx)
             && quickFilterProfileID == ProfileStore.shared.activeID ? quickFilterSession.index : .empty
+        // A typed search stays through a same-title rebuild, so the rebuild builds the new list's search words
+        // off the main actor. With no search typed they wait for the first keystroke.
+        let quickFilterSearchTyped = quickFilterSession.selection.search.isActive
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
@@ -608,6 +611,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
+            if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
 
             // Freeze the weak actor reference before the nested Sendable hop;
             // MainActor.run never closes over mutable weak-capture storage.
