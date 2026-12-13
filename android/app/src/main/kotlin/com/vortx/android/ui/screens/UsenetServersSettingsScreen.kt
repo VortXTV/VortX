@@ -192,7 +192,12 @@ internal fun UsenetServersSettingsScreen(
                 if (editingId != null) TextButton(onClick = { if (isRenderedCurrent()) clearEditor() }) { Text("Cancel") }
             }
             UsenetReleaseMemory.installed()?.let { memory ->
-                RememberedReleasesSection(memory) { message = "Remembered releases forgotten." }
+                RememberedReleasesSection(memory, renderedOwner, renderedRead.revision, {
+                    isRenderedCurrent() && renderedOwner != null && store.isCurrent(renderedOwner, renderedRead.revision)
+                }) {
+                    message = if (com.vortx.android.engine.VortxServer.protectedRuntime != null)
+                        "Local release list cleared." else "Remembered releases forgotten."
+                }
             }
         }
     }
@@ -200,21 +205,28 @@ internal fun UsenetServersSettingsScreen(
 
 /** What this device remembers about usenet releases, and the one way to forget it. */
 @Composable
-private fun RememberedReleasesSection(memory: UsenetReleaseMemory, onForgotten: () -> Unit) {
+private fun RememberedReleasesSection(memory: UsenetReleaseMemory,
+    owner: com.vortx.android.debrid.DebridOwnerToken?, providerRevision: Long,
+    current: () -> Boolean, onForgotten: () -> Unit) {
     val revision by memory.changesFlow.collectAsState()
     val remembered = remember(revision) { memory.recordCount }
     // The local engine keeps its own book, which this screen cannot count, so the control stays available
     // while one runs.
     val lookups = com.vortx.android.usenet.UsenetOutcomeLookups.installed()
+    val forget = lookups?.captureForget(owner, providerRevision)
     val engineMayRemember = remember(revision) { lookups?.engineMayRemember == true }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     Text("Remembered releases")
     // Missing releases are promised only once the local engine said it marks them.
     Text(UsenetReleaseMemory.rememberedReleasesNote(marksMissing = memory.engineMarksMissing))
     TextButton(enabled = remembered > 0 || engineMayRemember, onClick = {
-        memory.forgetAll()
-        lookups?.forgetOnEngine(scope)
-        onForgotten()
+        if (com.vortx.android.engine.VortxServer.protectedRuntime != null) {
+            if (current() && forget?.invoke(scope) != null) onForgotten()
+        } else {
+            memory.forgetAll()
+            lookups?.forgetOnEngine(scope)
+            onForgotten()
+        }
     }) {
         Text("Forget remembered releases")
     }

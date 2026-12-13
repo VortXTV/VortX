@@ -1816,7 +1816,7 @@ internal class NativeCatalogRepository(
             com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
                 playbackResolver.resolve(source, episode, isCurrent = sourceCurrent,
                     // A handed-off lease outlives its resolve Job and subsequent source loads.
-                    playbackIsCurrent = { try { sessionProvider() === session && session.accepts(read.owner) } catch (_: Exception) { false } },
+                    playbackIsCurrent = NativePlaybackLifetime(sessionProvider, session, read.owner),
                     permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
             }
         } catch (cancelled: CancellationException) {

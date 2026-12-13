@@ -1,5 +1,8 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.player.PlaybackOwnerEpoch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -112,6 +115,7 @@ internal class UsenetOutcomeLookups(
     private val servers: () -> List<String>,
     /** Where the account boundary asks the engine to forget its book (the application scope). */
     private val boundary: CoroutineScope? = null,
+    private val protectedRuntime: ProtectedNzbRuntime? = null,
 ) {
     private val lock = Any()
     private var list: Any? = null
@@ -124,6 +128,8 @@ internal class UsenetOutcomeLookups(
 
     /** Ask about the links of [list] not asked yet for it, or that a play attempt may have changed. */
     fun ask(urls: List<String>, list: Any, scope: CoroutineScope): Job? {
+        val session = protectedRuntime?.current()
+        if (protectedRuntime != null && session?.readable() != true) return null
         val generation = memory.engineGeneration
         val stale = memory.staleEngineLinks()
         val wanted = ArrayList<String>()
@@ -149,7 +155,7 @@ internal class UsenetOutcomeLookups(
         return scope.launch(Dispatchers.IO) {
             var answer: UsenetOutcomeEngine.Answer = UsenetOutcomeEngine.Answer.Unreachable
             try {
-                answer = lookUp(wanted, generation)
+                answer = if (session != null) session.lookup(memory, generation, wanted) else lookUp(wanted, generation)
             } finally {
                 finished(keys, answer, list, generation)
             }
@@ -157,7 +163,28 @@ internal class UsenetOutcomeLookups(
     }
 
     /** A local engine runs that may remember releases this screen cannot count. */
-    val engineMayRemember: Boolean get() = runCatching(engine::isAvailable).getOrDefault(false)
+    val engineMayRemember: Boolean get() = if (protectedRuntime != null) protectedRuntime.current() != null
+        else runCatching(engine::isAvailable).getOrDefault(false)
+
+    /** Capture at render, not when a queued callback finally reaches the worker. */
+    fun captureForget(owner: DebridOwnerToken?, revision: Long): ((CoroutineScope) -> Job?)? {
+        val runtime = protectedRuntime ?: return null
+        val epoch = PlaybackOwnerEpoch.capture() ?: return null
+        owner ?: return null
+        val generation = memory.engineGeneration
+        val expected = UsenetReleaseMemory.ownerOf((owner.scope as? DebridOwnerScope.Account)?.id)
+        val session = runtime.current()
+        if (session != null && (session.authority.account != owner || session.authority.epoch !== epoch ||
+                session.authority.revision != revision)) return null
+        return action@{ scope ->
+            var forget: (suspend () -> Unit)? = null
+            val accepted = memory.forgetProtected(expected, generation,
+                admit = { PlaybackOwnerEpoch.isCurrent(epoch) && runtime.current() === session },
+                fence = { forget = session?.beginForget() })
+            if (!accepted) return@action null
+            scope.launch(Dispatchers.IO) { forget?.invoke() }
+        }
+    }
 
     /**
      * The viewer's "Forget remembered releases", for the engine's own book: once it forgot, whatever the open
@@ -166,11 +193,14 @@ internal class UsenetOutcomeLookups(
      * engine's outcome epoch, under which the engine records nothing after a forget for a create admitted before
      * it or for that create's stream.
      */
-    fun forgetOnEngine(scope: CoroutineScope): Job = scope.launch(Dispatchers.IO) {
-        val owed = memory.owedEngineForget
-        if (askEngineToForget()) {
-            owed?.let(memory::engineForgot)
-            memory.forgetAll()
+    fun forgetOnEngine(scope: CoroutineScope): Job {
+        check(protectedRuntime == null)
+        return scope.launch(Dispatchers.IO) {
+            val owed = memory.owedEngineForget
+            if (askEngineToForget()) {
+                owed?.let(memory::engineForgot)
+                memory.forgetAll()
+            }
         }
     }
 
@@ -179,7 +209,8 @@ internal class UsenetOutcomeLookups(
      * stream of the previous owner is closed, so none of them is still running when the engine forgets.
      */
     fun retireOperations() {
-        runCatching { engine.retireOperations() }
+        if (protectedRuntime != null) protectedRuntime.invalidate()
+        else runCatching { engine.retireOperations() }
     }
 
     /**
@@ -198,6 +229,7 @@ internal class UsenetOutcomeLookups(
      * that create's stream. Returns whether nothing is owed now.
      */
     private suspend fun payEngineForget(): Boolean {
+        if (protectedRuntime != null) return false
         val owed = memory.owedEngineForget ?: return true
         settleOperations()
         // A newer account boundary may owe another forget: that one stays owed.
