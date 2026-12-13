@@ -28,6 +28,9 @@ WEB_TEST = ROOT / "webapp/src/lib/vortxLink.test.mjs"
 RUNNER = ROOT / "scripts/test-vortx-link.sh"
 IOS_APP = ROOT / "app/SourcesiOS/VortXiOSApp.swift"
 IOS_HOST = ROOT / "app/SourcesiOS/iOSDeepLinkHost.swift"
+ADMISSION = ROOT / "app/SourcesShared/VortXLinkAdmission.swift"
+ADMISSION_TEST = ROOT / "app/Tests/VortXLinkAdmissionTests.swift"
+CI_RUNNER = ROOT / "scripts/test-apple-parity-contracts.sh"
 IOS_ROOT = ROOT / "app/SourcesiOS/iOSRootView.swift"
 IOS_DETAIL = ROOT / "app/SourcesiOS/iOSDetailView.swift"
 TV_ROUTER = ROOT / "app/SourcesTV/DeepLinkRouter.swift"
@@ -42,7 +45,8 @@ INFUSE_RETURN = ROOT / "app/SourcesShared/InfuseReturnCoordinator.swift"
 IOS_EXTERNAL = ROOT / "app/Sources/ExternalPlayer.swift"
 TV_EXTERNAL = ROOT / "app/SourcesTV/ExternalPlayers.swift"
 ANDROID_HANDOFF = ROOT / "android/app/src/main/kotlin/com/vortx/android/player/extras/PlayerHandoff.kt"
-NEW_FILES = [VECTORS, SWIFT, KOTLIN, WEB, SWIFT_TEST, KOTLIN_TEST, WEB_TEST, RUNNER, IOS_HOST, Path(__file__).resolve()]
+NEW_FILES = [VECTORS, SWIFT, KOTLIN, WEB, SWIFT_TEST, KOTLIN_TEST, WEB_TEST, RUNNER, IOS_HOST, ADMISSION,
+             ADMISSION_TEST, Path(__file__).resolve()]
 
 SCHEME_NAMES = {"season": "season", "episode": "episode", "t": "t", "play": "play"}
 WEB_NAMES = {"season": "s", "episode": "e", "t": "t", "play": "play"}
@@ -53,6 +57,19 @@ KEEP = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:"
 
 def read(path):
     return path.read_text(encoding="utf-8")
+
+
+def squeeze(text):
+    """`text` with every run of white space made one space, for comparing a call with its exact arguments."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def between(text, start, end):
+    """The text from the one occurrence of `start` up to the next `end`."""
+    if text.count(start) != 1:
+        raise AssertionError("expected exactly one %r" % start)
+    head = text[text.index(start):]
+    return head[:head.index(end)]
 
 
 def vectors():
@@ -287,15 +304,46 @@ class RoutingTests(unittest.TestCase):
         self.assertIn(".modifier(iOSDeepLinkHost(pickerOwed: pickerOwed))", read(IOS_ROOT))
         host = read(IOS_HOST)
         self.assertIn("VortXLink.parse(", host)
-        self.assertIn("TopShelfPlan.linkDecision(", host)
-        self.assertIn("profiles.needsPicker", host)
-        self.assertIn("linkEpisode:", host)
-        self.assertNotIn("autoPlayOnAppear: true", host)
+        self.assertNotIn("autoPlayOnAppear", host)
+
+    def test_iphone_ipad_and_mac_decide_through_the_shared_admission_with_what_the_shell_knows(self):
+        # The picker and PIN, a playing title, the playback queue's page and the Kids profile each reach the one
+        # tested decision; the host takes no decision of its own.
+        host = read(IOS_HOST)
+        self.assertNotIn("linkDecision", host)
+        sync = squeeze(between(host, "private func synchronize()", "\n    }\n"))
+        self.assertIn("VortXLinkAdmission.decide(pickerOwed: pickerOwed, needsPicker: profiles.needsPicker, "
+                      "playerActive: gate.playerActive, queueBusy: queue.route != nil || queue.editorID != nil, "
+                      "isKids: profiles.active?.isKids == true)", sync)
+        self.assertEqual(squeeze(host).count("VortXLinkAdmission.decide("), 1)
+        for outcome in ("unchanged", "wait", "present", "hold", "drop"):
+            self.assertIn("case .%s" % outcome, sync)
+
+    def test_iphone_ipad_and_mac_open_the_page_on_the_linked_episode_and_time(self):
+        host = squeeze(read(IOS_HOST))
+        self.assertIn('iOSDetailView(id: parked.link.id, type: parked.link.type, title: "", '
+                      "initialResumeSeconds: parked.link.startSeconds.map(Double.init), "
+                      "linkEpisode: parked.link.episode)", host)
+        # The page reports that it is on screen, so a page another sheet refused is never waited on.
+        self.assertIn(".onAppear { sheet.didAppear(parked.id) }", host)
+        self.assertIn("sheet: VortXLinkSheet<VortXLinkInbox.Parked>", host)
+
+    def test_mac_and_ipad_take_a_link_in_the_open_window(self):
+        # Without this a window scene opens a second window for every link that arrives.
+        app = read(IOS_APP)
+        content = between(app, "private func windowContent() -> some View {", "\n    }\n")
+        self.assertIn('.handlesExternalEvents(preferring: ["*"], allowing: ["*"])', content)
 
     def test_apple_tv_routes_through_the_shared_parser_and_keeps_the_trailer(self):
         router = read(TV_ROUTER)
         self.assertIn("VortXLink.parse(", router)
         self.assertIn("case let .trailer(", router)
+        # An open link the shared reader refuses opens nothing, as on every other device; the shelf reader is
+        # kept for its trailer link only.
+        fallback = router[router.index("TopShelfSnapshot.parse(url)"):]
+        refused = fallback[fallback.index("case let .open("):fallback.index("case let .trailer(")]
+        self.assertNotIn("detailTarget", refused)
+        self.assertEqual(router.count("action: .open"), 1)
         root = read(TV_ROOT)
         cover = root[root.index(".fullScreenCover(item: shellCoverBinding"):]
         cover = cover[cover.index("case .deepLink(let target, let action):"):]
@@ -332,10 +380,29 @@ class SubtitleHandoffTests(unittest.TestCase):
         for path in (INFUSE_RETURN, IOS_EXTERNAL, TV_EXTERNAL):
             self.assertIn("subtitle: ExternalSubtitle? = nil", read(path), path.name)
 
+    def test_every_infuse_link_carries_the_chosen_subtitle(self):
+        # With or without the callbacks that report back, the link Infuse receives names the chosen subtitle.
+        coordinator = squeeze(read(INFUSE_RETURN))
+        links = re.findall(r"InfuseDeepLink\.playURL\(([^()]*)\)", coordinator)
+        self.assertEqual(len(links), 3)
+        for arguments in links:
+            self.assertIn("subtitle: subtitle", arguments)
+        self.assertIn("InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start, "
+                      "subtitle: subtitle, success: success, failure: failure)", coordinator)
+
     def test_android_uses_only_documented_extras(self):
         handoff = read(ANDROID_HANDOFF)
         for extra in ('"subs"', '"subs.name"', '"subs.enable"', '"subtitles_location"'):
             self.assertIn(extra, handoff)
+
+
+class RunnerTests(unittest.TestCase):
+    def test_a_runner_ci_already_runs_replays_the_links(self):
+        # The workflows are not edited here, so the Apple checks ride a runner the source contracts job runs.
+        runner = read(CI_RUNNER)
+        self.assertIn("bash scripts/test-vortx-link.sh", runner)
+        self.assertIn("python3 scripts/tests/test_vortx_link_twins.py", runner)
+        self.assertIn("app/Tests/VortXLinkAdmissionTests.swift", read(RUNNER))
 
 
 class WordingTests(unittest.TestCase):

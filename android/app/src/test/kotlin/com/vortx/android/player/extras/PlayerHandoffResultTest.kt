@@ -83,9 +83,18 @@ class PlayerHandoffResultTest {
             assertTrue("missing $it", source.contains(it))
         }
         val chrome = File("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt").readText()
+            .replace(Regex("\\s+"), " ")
         assertTrue(
             "the player's Open in another player row passes the chosen subtitle",
-            chrome.contains("openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = "),
+            chrome.contains("openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen)"),
+        )
+        assertTrue(
+            "the chosen subtitle is the add-on subtitle on screen, named as its row",
+            chrome.contains(
+                "val chosen = addonSubtitles " +
+                    ".firstOrNull { subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) } " +
+                    "?.let { HandoffSubtitle(it.url, \"\${it.lang} · \${it.displayTitle}\") }",
+            ),
         )
     }
 }
