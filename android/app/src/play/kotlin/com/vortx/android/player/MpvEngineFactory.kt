@@ -10,11 +10,11 @@ import android.content.Context
 object MpvEngineFactory {
     const val isBundled: Boolean = false
 
-    /// No prepared final URL on this flavor: the binge final transport is a libmpv lane (it reopens the add-on
-    /// link inside the engine when the final URL fails before the first frame), and Media3 opens the add-on link
-    /// with its own request identity, which a probe cannot stand in for. Null means the next episode is never
-    /// probed here; the shared `bingeFinalTransport` switch still exists and simply has nothing to turn on.
-    val transportUserAgent: String? = null
+    /// The identity a prepared final URL is captured with on this flavor: the agent Media3's HTTP stack sends
+    /// when no agent is set (the platform `http.agent`). [ExoPlayerEngine] sets exactly this agent when it opens a
+    /// captured final URL, so the probe and the open carry the same identity, and it reopens the add-on link once
+    /// when that URL fails before anything played. Null (no agent on this runtime) never probes.
+    val transportUserAgent: String? get() = System.getProperty("http.agent")?.takeIf { it.isNotBlank() }
 
     fun create(context: Context): PlayerEngine? = null
 }

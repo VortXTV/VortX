@@ -45,6 +45,8 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
+import com.vortx.android.player.warm.PreparedTransportFallback
+import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.model.Playable
 import com.vortx.android.communityjs.CommunityJsMedia3DataSourceFactory
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
@@ -139,6 +141,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private var embeddedReference: Media3EmbeddedReferenceCapture? = null
     private var embeddedReferenceLoad: Any? = null
+    /// The binge final transport of the current load: the playable whose captured final URL Media3 opened, and
+    /// the one-shot reopen of its add-on link ([PreparedTransportFallback]).
+    private var transportOrigin: Playable? = null
+    private val transportFallback = PreparedTransportFallback<Any>()
     private val alignmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var alignmentJob: Job? = null
     // The app-drawn overlay: add-on, community and own files, in every format the add-on parser reads. It is
@@ -225,6 +231,16 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // Surface an unrecoverable decode/network error so the chrome can fall back to the ranked source
         // list instead of leaving a dead black frame (error-to-sources fallback).
         override fun onPlayerError(error: PlaybackException) {
+            // The prepared final URL did not open: reopen the add-on link once, before any error is shown, and
+            // only while nothing of this load has played.
+            val origin = transportOrigin
+            val failedLoad = embeddedReferenceLoad
+            if (origin != null && failedLoad != null && transportFallback.takeFallback(failedLoad,
+                    _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING)) {
+                DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
+                load(origin.copy(transportUrl = null))
+                return
+            }
             retireOwnedSubtitle()
             embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
             metadataInputs.fail()
@@ -442,6 +458,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val metadataLoad = metadataInputs.begin()
         val reference = Media3EmbeddedReferenceCapture(metadataLoad, requireNotNull(originalPlaybackOwner).nativeLiveness)
         embeddedReferenceLoad = metadataLoad
+        transportOrigin = null
+        transportFallback.clear()
         embeddedReference = reference
         // A request scoped to a provider-selected byte range is not a complete reference resource.
         // Playback keeps the exact existing headers; only the optional timing witness is refused.
@@ -519,12 +537,18 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // DefaultHttpDataSource factory so both the manifest and media requests carry them. A muxed trailer /
         // worker-fallback trailer (single [url], [userAgent] possibly set) rides this path; fold its UA in.
         val trailerUa = playable.userAgent?.takeIf { it.isNotEmpty() }
-        val videoDataSource = media3DataSourceFactory(playable.url, requestHeaderPlan.videoHeaders(), trailerUa, playable.communityJsTransport)
+        // The binge final transport: a prepared next episode opens the final URL its probe captured, carrying
+        // exactly the agent that probe sent, and reopens the add-on link once if that URL fails before playing.
+        val transport = media3TransportTarget(playable, MpvEngineFactory.transportUserAgent)
+        transportOrigin = playable.takeIf { transport != null }
+        if (transport != null) transportFallback.arm(metadataLoad) else transportFallback.clear()
+        val videoDataSource = media3DataSourceFactory(transport ?: playable.url, requestHeaderPlan.videoHeaders(),
+            if (transport != null) MpvEngineFactory.transportUserAgent else trailerUa, playable.communityJsTransport)
         val mediaSourceFactory = DefaultMediaSourceFactory(appContext, Media3ReferenceExtractorsFactory(reference))
             .setDataSourceFactory(Media3ReferenceDataSourceFactory(videoDataSource, reference))
 
         val item = MediaItem.Builder()
-            .setUri(playable.url)
+            .setUri(transport ?: playable.url)
             .setTag(metadataLoad)
             .build()
 
@@ -585,6 +609,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             },
         )
     }
+
+    override fun opensFinalTransport(playable: Playable): Boolean =
+        media3TransportTarget(playable, MpvEngineFactory.transportUserAgent) != null
 
     override fun play() { if (originalPlaybackOwner?.isActive == true) player.play() }
     override fun pause() { if (originalPlaybackOwner?.isActive == true) player.pause() }
@@ -1322,6 +1349,17 @@ internal fun ExoMuteState.withRequestedVolume(requestedVolume: Float): ExoMuteTr
 }
 
 /** Resume admission shared by every Exo media-source route. */
+/**
+ * The final media URL Media3 opens for [playable] (the binge final transport), or null to open the add-on link.
+ * Only a headerless link with no bound agent, no separate audio leg and no community transport adopts it, and only
+ * when the build has the identity the capturing probe sent ([identity]); the open then carries exactly that agent.
+ */
+internal fun media3TransportTarget(playable: Playable, identity: String?): String? =
+    playable.transportUrl?.takeIf {
+        it.isNotBlank() && !identity.isNullOrBlank() && playable.headers.isEmpty() && playable.userAgent == null &&
+            playable.audioUrl == null && !playable.communityJsTransport && !playable.isTrailer
+    }
+
 internal fun admittedResumePosition(startPositionMs: Long): Long? =
     startPositionMs.takeIf { it > EXO_RESUME_FLOOR_MS }
 

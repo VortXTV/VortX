@@ -14,6 +14,7 @@ object MpvEngineFactory {
 
     /// The user agent libmpv sends for a headerless link ([com.vortx.android.player.mpv.MpvPlayer.streamHttpPropertyWrites]).
     /// The prepared next episode's probe sends exactly this, so the final URL it captures is the one libmpv would reach.
+    /// When Media3 opens a captured final URL on this flavor (its fallback route), it sends this same agent.
     val transportUserAgent: String? = MpvConfig.USER_AGENT
 
     fun create(context: Context): PlayerEngine? = recoverNativeFailure("native-linkage") {
