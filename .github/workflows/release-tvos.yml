@@ -680,9 +680,9 @@ jobs:
 
       - name: Install XcodeGen (pinned release artifact, sha256-verified)
         env:
-          XCODEGEN_VERSION: "2.46.0"
-          # sha256 of yonaskolb/XcodeGen 2.46.0's xcodegen.zip (computed from the release asset).
-          XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+          XCODEGEN_VERSION: "2.49.1"
+          # sha256 of yonaskolb/XcodeGen 2.49.1's xcodegen.zip (computed from the release asset).
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
           set -euo pipefail
           # `brew install xcodegen` installs whatever the formula's HEAD resolves to -- a MOVING
@@ -2894,7 +2894,7 @@ jobs:
         if: github.event.release.tag_name != 'v0.5.6-beta.11'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0"
       - name: Verify original CI handoffs and all public beta bytes without feed writes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -2946,8 +2946,8 @@ jobs:
             https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
             --output "$WORK_DIR/bundletool.jar"
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $WORK_DIR/bundletool.jar" | shasum -a 256 --check
-          export APKSIGNER_BIN="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          export AAPT2_BIN="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          export APKSIGNER_BIN="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          export AAPT2_BIN="$ANDROID_HOME/build-tools/37.0.0/aapt2"
           python3 scripts/verify-ci-direct-beta.py verify-published \
             --tag "$EVENT_TAG" --source-commit "$GITHUB_SHA" --release-id "$RELEASE_ID" \
             --repo-root "$GITHUB_WORKSPACE" --work-dir "$WORK_DIR" \

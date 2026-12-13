@@ -135,13 +135,13 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.0 build-tools;36.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
 
       # No gradle-version here: the committed wrapper (android/gradle/wrapper/gradle-wrapper.properties)
       # is the single Gradle-version truth. setup-gradle is kept only for its build cache; the build
       # runs via ./gradlew below.
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       # Android artifacts cross-compile vortx-ffi from the reviewed VortX workspace. The pinned NDK,
       # Rust nightly Android targets and cargo-ndk are required for that output.
@@ -167,7 +167,7 @@ jobs:
       # if the files pin a different date, rustup auto-installs that toolchain WITHOUT the Android
       # targets and the cargo-ndk build dies with a missing-target error.
       - name: Install Rust nightly + Android targets
-        uses: dtolnay/rust-toolchain@4fd1da8b0805d2d2e936788875a7d65dbd677dc2 # nightly branch, 2026-07-19
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly branch, 2026-12-10
         with:
           toolchain: nightly-2026-07-19
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
@@ -196,12 +196,10 @@ jobs:
           workspaces: |
             vortx-core -> target-andx
 
-      # Pinned EXACTLY: "^3" is a moving target (a new 3.x release would swap the build tool under
-      # this runtime-proven lane with no diff here). =3.5.4 is what "^3" resolves to at pin time,
-      # i.e. the version the proven runs actually installed. cargo-ndk 4.x exists (4.1.2 today);
-      # that major bump is a deliberate future change with its own verifying run, not a pin.
+      # Keep the exact version in sync with android-release.yml. The Gradle JNI task
+      # passes --platform to cargo-ndk and reserves -p for Cargo package selection.
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version "=3.5.4" --locked
+        run: cargo install cargo-ndk --version "=4.1.2" --locked
 
       # Host JNI is distinct from Android APK libraries: do not load an Android .so in the JVM.
       # Only the authenticated normal private pin is built; no private sources/binaries are uploaded.

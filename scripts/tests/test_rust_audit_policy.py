@@ -12,14 +12,13 @@ SPEC.loader.exec_module(guard)
 
 class RustAuditPolicyTests(unittest.TestCase):
     def policy(self):
-        return {"advisories": {"version": 2, "unmaintained": "workspace", "yanked": "deny",
-                               "ignore": ["RUSTSEC-2024-0429"]}}
+        return {"advisories": {"version": 2, "unmaintained": "workspace", "yanked": "deny", "ignore": []}}
 
     def report(self, name="transitive", *, vulnerability=False):
         warnings = [{"kind": "unmaintained", "package": {"name": name, "version": "1.0.0"},
                      "advisory": {"id": "RUSTSEC-2025-0001", "package": name, "informational": "unmaintained"}}]
         return {"database": {"advisory-count": 1}, "lockfile": {"dependency-count": 2},
-                "settings": {"ignore": ["RUSTSEC-2024-0429"], "target_arch": [], "target_os": [], "severity": None,
+                "settings": {"ignore": [], "target_arch": [], "target_os": [], "severity": None,
                              "informational_warnings": ["unmaintained", "unsound", "notice"]},
                 "vulnerabilities": {"found": vulnerability, "count": int(vulnerability),
                                      "list": [{"advisory": {"id": "RUSTSEC-2026-0194"}}] if vulnerability else []},
@@ -48,7 +47,7 @@ class RustAuditPolicyTests(unittest.TestCase):
         before = copy.deepcopy(report)
         self.assertEqual(guard.direct_unmaintained(report, {"dependencies": {"direct": "1"}}, self.policy()), [])
         self.assertEqual(report, before)
-        self.assertEqual(report["settings"]["ignore"], ["RUSTSEC-2024-0429"])
+        self.assertEqual(report["settings"]["ignore"], [])
 
     def test_empty_warning_map_is_valid_and_actual_vulnerabilities_are_untouched(self):
         report = self.report(vulnerability=True)
@@ -74,18 +73,30 @@ class RustAuditPolicyTests(unittest.TestCase):
 
     def test_unknown_policy_additional_ignores_and_report_filters_fail_closed(self):
         for key, value in (("version", 3), ("unmaintained", "all"), ("yanked", "warn"),
-                           ("ignore", ["RUSTSEC-2024-0429", "RUSTSEC-2026-0194"])):
+                           ("ignore", ["RUSTSEC-2026-0194"])):
             policy = self.policy()
             policy["advisories"][key] = value
             with self.subTest(key=key), self.assertRaises(guard.PolicyError):
                 guard.direct_unmaintained(self.report(), {}, policy)
-        for key, value in (("ignore", ["RUSTSEC-2024-0429", "RUSTSEC-2026-0194"]),
+        for key, value in (("ignore", ["RUSTSEC-2026-0194"]),
                            ("target_os", ["macos"]), ("target_arch", ["aarch64"]), ("severity", "high"),
                            ("informational_warnings", ["unsound", "notice"])):
             report = self.report()
             report["settings"][key] = value
             with self.subTest(key=key), self.assertRaises(guard.PolicyError):
                 guard.direct_unmaintained(report, {}, self.policy())
+
+    def test_retired_glib_waiver_cannot_return_in_policy_or_report(self):
+        # Tauri 2.13 moved the Linux webview to glib 0.22, so RUSTSEC-2024-0429 no longer matches the
+        # desktop lock and its exception was removed. Restoring it on either side must fail closed.
+        policy = self.policy()
+        policy["advisories"]["ignore"] = ["RUSTSEC-2024-0429"]
+        with self.assertRaises(guard.PolicyError):
+            guard.direct_unmaintained(self.report(), {}, policy)
+        report = self.report()
+        report["settings"]["ignore"] = ["RUSTSEC-2024-0429"]
+        with self.assertRaises(guard.PolicyError):
+            guard.direct_unmaintained(report, {}, self.policy())
 
     def test_malformed_warning_identity_and_unknown_manifest_inheritance_fail_closed(self):
         report = self.report()

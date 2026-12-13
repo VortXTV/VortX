@@ -17,6 +17,7 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicReference
 
 /** Device-local evidence from an exact canonical TV season pair. No account or playback credential. */
+@ConsistentCopyVisibility
 data class DownloadedSeasonBoundary internal constructor(
     val contentId: String,
     val originVideoId: String,

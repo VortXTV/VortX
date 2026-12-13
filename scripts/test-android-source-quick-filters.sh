@@ -65,15 +65,14 @@ compiler="$(jar org.jetbrains.kotlin kotlin-compiler-embeddable "$kotlin_version
 stdlib="$(jar org.jetbrains.kotlin kotlin-stdlib "$kotlin_version")"
 test "$(dependency_version "$compiler_pom" kotlin-stdlib)" = "$kotlin_version"
 build_tools="$(jar org.jetbrains.kotlin kotlin-build-tools-api "$(dependency_version "$compiler_pom" kotlin-build-tools-api)")"
-script_runtime="$(jar org.jetbrains.kotlin kotlin-script-runtime "$(dependency_version "$compiler_pom" kotlin-script-runtime)")"
 reflect="$(jar org.jetbrains.kotlin kotlin-reflect "$(dependency_version "$compiler_pom" kotlin-reflect)")"
 daemon="$(jar org.jetbrains.kotlin kotlin-daemon-embeddable "$(dependency_version "$compiler_pom" kotlin-daemon-embeddable)")"
 compiler_coroutines="$(jar org.jetbrains.kotlinx kotlinx-coroutines-core-jvm "$(dependency_version "$compiler_pom" kotlinx-coroutines-core-jvm)")"
 annotations="$(jar org.jetbrains annotations "$(dependency_version "$stdlib_pom" annotations)")"
-compiler_cp="$compiler:$build_tools:$stdlib:$script_runtime:$reflect:$daemon:$compiler_coroutines:$annotations"
+compiler_cp="$compiler:$build_tools:$stdlib:$reflect:$daemon:$compiler_coroutines:$annotations"
 runtime_cp="$stdlib:$annotations"
 shasum -a 256 "$catalog" "$compiler_pom" "$stdlib_pom" "$compiler" "$build_tools" "$stdlib" \
-    "$script_runtime" "$reflect" "$daemon" "$compiler_coroutines" "$annotations" "$java_bin" "$jdk/release" \
+    "$reflect" "$daemon" "$compiler_coroutines" "$annotations" "$java_bin" "$jdk/release" \
     "$repo/scripts/test-android-source-quick-filters.sh" "$repo/scripts/tests/android-source-quick-filters.mjs" \
     > "$receipt/dependencies.sha256"
 printf 'Kotlin=%s; JDK=%s; JVM CPU1/Xmx512MiB/backendthreads1/nice15; no downloads or Android SDK.\n' \
