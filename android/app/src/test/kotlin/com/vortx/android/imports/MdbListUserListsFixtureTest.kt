@@ -192,7 +192,7 @@ class MdbListUserListsFixtureTest {
             assertEquals(vector.getString("expected"), MdbListUserLists.itemCountText(vector.getInt("count")))
         }
         val all = MdbListFailure.entries.map { it.message } + MdbListUserLists.KIDS_MESSAGE + MdbListUserLists.NO_LISTS_MESSAGE
-        assertFalse(all.any { it.contains('–') || it.contains('—') })
+        assertFalse(all.any { it.contains('\u2013') || it.contains('\u2014') })
     }
 
     @Test fun `the key fingerprint is short, stable and not the key`() {
