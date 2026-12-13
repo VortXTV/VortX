@@ -21,14 +21,32 @@ enum PlayerSessionAudioPreset: String, CaseIterable, Sendable {
         }
     }
 
-    /// No channel mixing, volume/mute write, or manual audio-delay adjustment.
-    var filter: String? {
+    /// The lavfi graph, byte for byte the one in scripts/tests/fixtures/audio-recipes-v1.json, which also pins
+    /// the Android mpv seam's copy. No channel mixing, volume/mute write, or manual audio-delay adjustment.
+    var graph: String? {
         switch self {
         case .normal: nil
-        case .dialogue:
-            "lavfi=[equalizer=f=1800:t=q:w=1:g=3,alimiter=limit=0.95:level=0]"
-        case .night:
-            "lavfi=[acompressor=threshold=0.125:ratio=4:attack=20:release=250:makeup=1]"
+        case .dialogue: "equalizer=f=1800:t=q:w=1:g=3,alimiter=limit=0.95:level=0"
+        case .night: "acompressor=threshold=0.125:ratio=4:attack=20:release=250:makeup=1"
+        }
+    }
+
+    /// mpv's af entry for the preset, built from the one graph literal above so there is no second copy.
+    var filter: String? {
+        graph.map { "lavfi=[\($0)]" }
+    }
+}
+
+/// The player a source is playing on, named the way the Player Engine menu names it. Session presets run only
+/// on the VortX Player (libmpv); a preset row on any other player says which player that is.
+enum PlayerSessionAudioLane: String, CaseIterable, Sendable {
+    case vortxPlayer, avPlayer, aetherEngine
+
+    var playerName: String {
+        switch self {
+        case .vortxPlayer: "VortX Player"
+        case .avPlayer: "AVPlayer"
+        case .aetherEngine: "AetherEngine"
         }
     }
 }
@@ -38,8 +56,25 @@ enum PlayerSessionAudioPreset: String, CaseIterable, Sendable {
 /// exact node on rejection; it never rebuilds custom filters from a lossy string representation.
 struct PlayerSessionAudioPresetState: Sendable {
     static let filterLabel = "@vortx-session-audio-preset"
-    static let avPlayerUnavailable = "Audio presets aren't available on the Dolby Vision player"
     static let unknownState = "Audio processing state is unavailable. Close and reopen the player."
+    static let notReady = "Audio processing isn't ready"
+    /// For a preset row when the player is not the VortX Player and the caller cannot say which one it is.
+    /// It names no player rather than risk naming the wrong one. Every note on another player leads with
+    /// "VortX Player only." and stays short: the iPhone, iPad and Mac panel shows it on one line beside the
+    /// preset name and cuts the rest, so the limit comes first and the player name still fits.
+    static let otherPlayerNote = "VortX Player only. Now playing on another player."
+    /// The name both player menus use today. It carries the honest lane-free note until they pass their lane
+    /// to `unavailableNote(on:)`.
+    static let avPlayerUnavailable = otherPlayerNote
+
+    /// The note for a preset row when no VortX Player controller is mounted. `lane` is the player the source
+    /// is on (nil when unknown). A source routed to the VortX Player whose controller has not mounted yet is
+    /// simply not ready, never "on another player".
+    static func unavailableNote(on lane: PlayerSessionAudioLane?) -> String {
+        guard let lane else { return otherPlayerNote }
+        if lane == .vortxPlayer { return notReady }
+        return "VortX Player only. Now playing on \(lane.playerName)."
+    }
 
     /// A checkmark means native command acceptance, not measured/audible effect. nil is unknown after
     /// a failed rollback; do not claim either the requested or previous preset then.
