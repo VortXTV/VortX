@@ -23,6 +23,7 @@ import com.vortx.android.profile.DashboardProfileEdits
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
@@ -5206,15 +5207,46 @@ class VortXSyncManager internal constructor(
     /**
      * Sync now's own merge upload, waited for until [deadline] only. It runs in the manager's scope, so the limit
      * or leaving Settings never cuts it off. Null when it is still sending at the limit: this device's data is
-     * then recorded as pending, durably, so its worker uploads again after that upload (or on the next launch)
-     * whatever its answer.
+     * then recorded as pending, durably, so its worker uploads it after that upload fails (or on the next launch).
      */
     private suspend fun syncUpUntil(lease: SyncSessionLease, deadline: Long): Boolean? {
         val upload = scope.async { syncUp(lease) }
         val pushed = withTimeoutOrNull((deadline - uploadClockMs()).coerceAtLeast(0L)) { upload.await() }
-        if (pushed == null && isSyncLeaseCurrent(lease)) armPendingSync(lease, recordEdit = true)
+        if (pushed == null && isSyncLeaseCurrent(lease)) queueBehindSlowUpload(lease, upload)
         return pushed
     }
+
+    /**
+     * Record this device's data as pending behind Sync now's still-sending [upload]. When nothing else was pending,
+     * that record holds no edit of its own, so the upload covers it: the upload holds the worker's slot until it
+     * ends and, when it lands before any newer edit, settles the record, so the worker does not send the same
+     * data a second time. A failed upload, or an edit made meanwhile, leaves the record to the worker.
+     */
+    private fun queueBehindSlowUpload(lease: SyncSessionLease, upload: Deferred<Boolean>) {
+        val owner = pendingOwner(lease)
+        val alreadyPending = pendingState.hasPendingUpload(lease.accountId)
+        armPendingSync(lease, recordEdit = true)
+        if (alreadyPending) return
+        val attempt = pendingState.queuedAttempt(owner) ?: return
+        val worker = attempt.job ?: return
+        val queued = pendingState.captureEditGeneration(attempt, worker) ?: return
+        if (!attempt.uploadSlot.tryLock()) return
+        // Undispatched, so the slot is released even if the scope is already cancelled.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (upload.await()) settleQueuedBehindUpload(lease, attempt, worker, queued)
+            } finally { attempt.uploadSlot.unlock() }
+        }
+    }
+
+    /** The upload Sync now left sending landed: it covers the record queued behind it unless an edit came since. */
+    private fun settleQueuedBehindUpload(lease: SyncSessionLease, attempt: PendingSyncAttempt, worker: Job, queued: Long) =
+        accountFileManagedWriter(Unit) {
+            if (!isSyncLeaseCurrent(lease)) return@accountFileManagedWriter
+            pendingState.acknowledgeUpload(attempt, worker, queued)
+            if (pendingState.completeAccepted(attempt, worker, queued) { isSyncLeaseCurrentSnapshot(lease) })
+                _uploadReceipts.update { it + 1 }
+        }
 
     // MARK: - Session adoption + persistence
 
