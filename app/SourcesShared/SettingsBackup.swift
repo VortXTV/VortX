@@ -99,6 +99,11 @@ enum SettingsBackup {
         // The recommended titles the Apple TV Top Shelf last published, which a trailer link from the shelf is
         // checked against. It describes this television's shelf only.
         "vortx.topShelf.trailerLedger",
+        // Remember filters for the source list, and the chips it keeps per profile on this device. The account
+        // engine does not know these keys yet, so syncing them would leave a change that can never settle, and
+        // the kept chips name this device's profiles. Android lists the same two keys.
+        "vortx.streams.rememberQuickFilters",
+        "vortx.streams.savedQuickFilters",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
