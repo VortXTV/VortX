@@ -2753,6 +2753,7 @@ struct iOSLibraryView: View {
     /// Non-detail Library pushes (value-routed so they work alongside the typed detail destinations).
     enum LibraryRoute: Hashable {
         case downloads
+        case readyDownloads(ReadyDownloadsViewer)
         case queue        // the download-queue manager (reorder / pause / concurrency), pushed from Downloads
         case watchlist
         case smartCollections
@@ -2997,6 +2998,7 @@ struct iOSLibraryView: View {
                 switch route {
                 case .downloads: iOSDownloadsScreen()
                 case .queue: DownloadQueueView()
+                case .readyDownloads(let viewer): iOSDownloadsScreen(readyViewer: viewer)
                 case .watchlist: CinemaWatchlist(onOpen: handleTap, onWatch: watchFromQuickView)
                 case .smartCollections: iOSSmartCollectionsView(onOpen: handleTap)
                 case .networkShares: iOSNetworkSharesView(onPlay: { downloadPlayer = $0 })
@@ -3503,9 +3505,11 @@ private struct iOSLibraryHubCardSurface: View {
 struct DownloadsView: View {
     /// The presenter owns resume lookup and account/profile fencing before opening the local file.
     let onPlay: (DownloadRecord) -> Void
+    var readyOnly = false
+    @State private var readyGroups: [DownloadGroup] = []
 
     @ObservedObject private var store = DownloadStore.shared
-    private let manager = DownloadManager.shared
+    @ObservedObject private var manager = DownloadManager.shared
     #if os(macOS)
     @State private var showsUnavailableExternalDownload = false
     @ObservedObject private var downloadLocations = MacDownloadLocations.shared
@@ -3514,28 +3518,43 @@ struct DownloadsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack {
-                Text("Downloads")
+                Text(readyOnly ? "Ready to watch" : "Downloads")
                     .font(Theme.Typography.cardTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                 Spacer(minLength: 0)
                 #if os(macOS)
-                MacDownloadFolderButton()
-                    .buttonStyle(.bordered)
+                if !readyOnly {
+                    MacDownloadFolderButton()
+                        .buttonStyle(.bordered)
+                }
                 #endif
-                Text(store.formattedTotalSize())
-                    .font(Theme.Typography.label)
-                    .foregroundStyle(Theme.Palette.textTertiary)
+                if !readyOnly {
+                    Text(store.formattedTotalSize())
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textTertiary)
+                }
             }
             // Grouped: each series is ONE folder holding its episodes sorted season-then-episode (regardless
             // of download order); a movie renders as a standalone row. The grouping is derived from the shared
             // store, so this iOS/Mac screen renders the SAME per-show folders as the Apple TV downloads screen.
-            ForEach(store.groupedDownloads()) { group in
+            if readyOnly && readyGroups.isEmpty {
+                Text("No downloads are ready to watch on this device.")
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
+            ForEach(readyOnly ? readyGroups : store.groupedDownloads()) { group in
                 if group.isShow {
                     showFolder(group)
                 } else if let movie = group.records.first {
                     row(movie)
                 }
             }
+        }
+        // Check local files on entry and completed-list changes, never on each progress tick.
+        .task(id: readyOnly ? store.records.filter { $0.state == .completed } : []) {
+            guard readyOnly else { return }
+            let available = await store.readyDownloads()
+            guard !Task.isCancelled else { return }
+            readyGroups = available
         }
         #if os(macOS)
         .alert("Download unavailable", isPresented: $showsUnavailableExternalDownload) {
@@ -3621,7 +3640,11 @@ struct DownloadsView: View {
                 }
             }
             Spacer(minLength: 0)
-            controls(record)
+            if readyOnly {
+                iconButton("play.fill", "Play") { onPlay(record) }
+            } else {
+                controls(record)
+            }
         }
         .padding(Theme.Space.sm)
         // glass-Browse: a bespoke card row, not routed through a shared row style, so it flips straight
@@ -3689,6 +3712,12 @@ struct DownloadsView: View {
                 .foregroundStyle(Theme.Palette.textTertiary)
                 .lineLimit(1)
         }
+        if let note = manager.retryAction(for: record)?.note {
+            Text(note)
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder private func controls(_ record: DownloadRecord) -> some View {
@@ -3697,7 +3726,11 @@ struct DownloadsView: View {
             case .downloading:
                 iconButton("pause.fill", "Pause") { manager.pause(id: record.id) }
             case .paused, .failed:
-                iconButton("arrow.clockwise", "Resume") { manager.resume(id: record.id) }
+                if let action = manager.retryAction(for: record) {
+                    iconButton("arrow.clockwise", action.rawValue) {
+                        manager.perform(action, for: record)
+                    }
+                }
             case .completed:
                 iconButton("play.fill", "Play") { play(record) }
             case .queued:
@@ -3791,6 +3824,15 @@ struct iOSLibraryDownloadsPill: View {
 /// pushed from the Library tab's Downloads pill. Pulls account/core from the environment to host the
 /// local-file player.
 struct iOSDownloadsScreen: View {
+    var readyViewer: ReadyDownloadsViewer?
+    @State private var readyRetired = false
+    @ObservedObject private var profiles = ProfileStore.shared
+
+    private var readyViewerIsCurrent: Bool {
+        guard let readyViewer else { return true } // existing manual Downloads route
+        return !readyRetired && ReadyDownloadsViewer.capture(profiles: profiles, core: core) == readyViewer
+    }
+
     @EnvironmentObject private var account: StremioAccount
     @VisibleCore private var core   // not observed while the player covers it (EngineObservation.swift)
     @State private var downloadPlayer: iOSPlayerLaunch?
@@ -3800,36 +3842,44 @@ struct iOSDownloadsScreen: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                // Header entry into the download-queue manager (reorder / pause / concurrency). VALUE-based
-                // link (#25): routes through iOSLibraryView's navigationDestination(for: LibraryRoute.self),
-                // never a view-destination NavigationLink (silently disabled under the explicit typed path).
-                NavigationLink(value: iOSLibraryView.LibraryRoute.queue) {
-                    HStack(spacing: Theme.Space.sm) {
-                        Image(systemName: "arrow.up.arrow.down.circle.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(Theme.Palette.accent)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Download Queue")
-                                .font(Theme.Typography.cardTitle)
-                                .foregroundStyle(Theme.Palette.textPrimary)
-                            Text("Reorder, pause, and set how many run at once")
-                                .font(.system(size: 12, weight: .medium))
+                if readyViewer != nil {
+                    if readyViewerIsCurrent {
+                        DownloadsView(onPlay: playDownload, readyOnly: true)
+                    } else {
+                        Text("Return to the queue to check downloads for this profile.")
+                    }
+                } else {
+                    // Header entry into the download-queue manager (reorder / pause / concurrency). VALUE-based
+                    // link (#25): routes through iOSLibraryView's navigationDestination(for: LibraryRoute.self),
+                    // never a view-destination NavigationLink (silently disabled under the explicit typed path).
+                    NavigationLink(value: iOSLibraryView.LibraryRoute.queue) {
+                        HStack(spacing: Theme.Space.sm) {
+                            Image(systemName: "arrow.up.arrow.down.circle.fill")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(Theme.Palette.accent)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Download Queue")
+                                    .font(Theme.Typography.cardTitle)
+                                    .foregroundStyle(Theme.Palette.textPrimary)
+                                Text("Reorder, pause, and set how many run at once")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Theme.Palette.textSecondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(Theme.Palette.textSecondary)
                         }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.Palette.textSecondary)
+                        .padding(.horizontal, Theme.Space.md)
+                        .padding(.vertical, Theme.Space.sm)
+                        .frame(maxWidth: .infinity)
+                        .vortxSettingsCard()
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, Theme.Space.md)
-                    .padding(.vertical, Theme.Space.sm)
-                    .frame(maxWidth: .infinity)
-                    .vortxSettingsCard()
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
 
-                DownloadsView(onPlay: playDownload)
+                    DownloadsView(onPlay: playDownload)
+                }
             }
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.lg)
@@ -3841,6 +3891,17 @@ struct iOSDownloadsScreen: View {
         #endif
         .macBackAffordance()   // macOS in-content Back + Esc / Cmd-[ (no toolbar back exists)
         .iOSPlayerCover($downloadPlayer, account: account, core: core)
+        .onReceive(profiles.$activeID) { id in
+            checkReadyViewer(id, kids: profiles.active?.isKids, needsPicker: profiles.needsPicker)
+        }
+        .onReceive(profiles.$profiles) { incoming in
+            let viewer = incoming.first { $0.id == profiles.activeID }
+            checkReadyViewer(viewer?.id, kids: viewer?.isKids, needsPicker: profiles.needsPicker)
+        }
+        .onReceive(profiles.$pickedThisLaunch.dropFirst()) { picked in
+            // A manual picker also publishes false for a single-profile device.
+            checkReadyViewer(profiles.activeID, kids: profiles.active?.isKids, needsPicker: !picked)
+        }
         .onDisappear {
             downloadLaunchTask?.cancel()
             downloadLaunchTask = nil
@@ -3848,7 +3909,24 @@ struct iOSDownloadsScreen: View {
         }
     }
 
+    // Consume the published value, even when a rapid A → B → A switch coalesces into a single render.
+    @MainActor private func checkReadyViewer(_ id: UUID?, kids: Bool?, needsPicker: Bool) {
+        guard let readyViewer, !readyViewer.accepts(profileID: id, kids: kids, needsPicker: needsPicker) else { return }
+        readyRetired = true
+        downloadLaunchTask?.cancel()
+        downloadLaunchTask = nil
+        downloadLaunchRequest = nil
+    }
+
+    @MainActor private func readyFileIsCurrent(_ item: AppleDownloadedPlayback) async -> Bool {
+        guard readyViewer != nil else { return true }
+        guard await DownloadStore.shared.isAvailableInReady(item.record) else { return false }
+        return !Task.isCancelled && readyViewerIsCurrent && item.revalidated()?.url == item.url
+    }
+
     @MainActor private func playDownload(_ record: DownloadRecord) {
+        guard readyViewerIsCurrent,
+              readyViewer == nil || DownloadStore.shared.record(id: record.id) == record else { return }
         downloadLaunchTask?.cancel()
         let request = UUID()
         downloadLaunchRequest = request
@@ -3857,12 +3935,14 @@ struct iOSDownloadsScreen: View {
         let meta = record.playbackMeta
         downloadLaunchTask = Task { @MainActor in
             guard !Task.isCancelled, downloadLaunchRequest == request,
-                  ProfileStore.shared.activeID == activeProfileID,
+                  readyViewerIsCurrent, ProfileStore.shared.activeID == activeProfileID,
                   owner.stillOwnsCurrentContext(core: core) else { return }
             guard let candidate = DownloadStore.shared.playableDownload(id: record.id, expected: meta),
+                  await readyFileIsCurrent(candidate),
                   let prepared = await candidate.prepareForPlayback(core: core),
+                  await readyFileIsCurrent(prepared.copy),
                   !Task.isCancelled, downloadLaunchRequest == request,
-                  ProfileStore.shared.activeID == activeProfileID,
+                  readyViewerIsCurrent, ProfileStore.shared.activeID == activeProfileID,
                   owner.stillOwnsCurrentContext(core: core) else { return }
             downloadPlayer = iOSPlayerLaunch.downloaded(prepared.copy, resume: prepared.resume)
             downloadLaunchTask = nil

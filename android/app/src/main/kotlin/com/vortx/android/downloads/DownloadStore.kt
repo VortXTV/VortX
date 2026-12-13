@@ -130,6 +130,16 @@ object DownloadStore {
         managedFilesFor(record)?.media?.takeIf { it.isFile && it.length() > 0L }
     }
 
+    /** Display only. Check the worker's managed partial off the UI thread, never the progress estimate alone. */
+    internal fun retryAction(record: DownloadRecord): DownloadRetryAction? {
+        if (this.record(record.id) != record) return null
+        val part = managedFilesFor(record)?.part?.takeIf { it.name == "${record.localFilename}.part" }
+        val partialBytes = part?.let { if (it.isFile) it.length() else 0L }
+        return DownloadRetryAction.forTransfer(
+            record.state, record.bytesDone, record.bytesTotal, partialBytes, record.representationETag,
+        )
+    }
+
     // MARK: Persistence
 
     private fun loadLocked(): DownloadIndexHydration.Receipt<List<DownloadRecord>> {
@@ -392,10 +402,10 @@ object DownloadStore {
      * sinking to the end (tie-broken oldest-first) so the folder always reads S1E1, S1E2, S2E1... A movie (or a
      * series record carrying no season/episode) forms its own single-item group and renders as a plain row.
      */
-    fun groupedDownloads(): List<DownloadGroup> {
+    fun groupedDownloads(snapshot: List<DownloadRecord> = _records.value): List<DownloadGroup> {
         val order = mutableListOf<String>()
         val byKey = LinkedHashMap<String, MutableList<DownloadRecord>>()
-        for (record in _records.value) {
+        for (record in snapshot) {
             val key = groupKey(record)
             if (byKey[key] == null) {
                 order.add(key)
@@ -410,6 +420,12 @@ object DownloadStore {
             DownloadGroup(id = key, title = head.name, poster = head.poster, type = head.type, records = sorted)
         }
     }
+
+    /** Validate local copies before grouping, so a series folder never pulls active siblings into Ready. */
+    internal fun readyDownloads(
+        snapshot: List<DownloadRecord>,
+        available: (DownloadRecord) -> Boolean = { completedPlaybackFile(it) != null },
+    ): List<DownloadGroup> = groupedDownloads(snapshot.filter { it.state == DownloadState.COMPLETED && available(it) })
 
     /**
      * Grouping key: a series collects ALL its episodes under the series id ([DownloadRecord.contentId]), so every

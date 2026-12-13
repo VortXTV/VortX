@@ -391,6 +391,25 @@ object DownloadManager {
         }
     }
 
+    /** A failed unsupported playlist must never be restarted as a single media file. */
+    internal fun supportsRowRetry(record: DownloadRecord): Boolean =
+        DownloadTransferStatePolicy.mayResume(record.state) && (record.isTorrent || !isHLSPlaylistURL(record.remoteURL))
+
+    /** A stale UI action must never fail, park or restart a different owner's transfer. */
+    internal fun retryFromRow(
+        record: DownloadRecord,
+        observed: DownloadRetryAction?,
+        tapped: DownloadRetryAction?,
+    ): DownloadRetryAction? = synchronized(lock) {
+        if (DownloadStore.record(record.id) != record || !supportsRowRetry(record)) {
+            return@synchronized null
+        }
+        val owner = debridOwnerStatus(record)
+        DownloadRetryAction.review(observed = observed, tapped = tapped, owner = owner) {
+            resumeLocked(record, owner)
+        }
+    }
+
     private fun resumeLocked(record: DownloadRecord, owner: DownloadDebridOwnerPolicy.Status) {
         val id = record.id
         when (owner) {

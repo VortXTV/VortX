@@ -45,6 +45,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -89,6 +90,8 @@ import com.vortx.android.deeplink.VortXDeepLink
 import com.vortx.android.deeplink.VortXDeepLinkEvent
 import com.vortx.android.deeplink.admit
 import com.vortx.android.downloads.DownloadManager
+import com.vortx.android.downloads.DownloadedPolicyWitness
+import com.vortx.android.downloads.readyDownloadsAccess
 import com.vortx.android.downloads.WatchedDownloadReclaimRequest
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.library.LibraryAutoAdd
@@ -514,6 +517,7 @@ fun VortXApp(
         // Nested under Downloads: the queue manager (reorder / concurrency / storage). Checked BEFORE the
         // showDownloads overlay so it renders on top, and cleared on Back to reveal Downloads underneath.
         var showDownloadQueue by remember { mutableStateOf(false) }
+        var readyDownloadsViewer by remember { mutableStateOf<DownloadedPolicyWitness?>(null) }
         var showPlayback by remember { mutableStateOf(false) }
         var showSources by remember { mutableStateOf(false) }
         var showUsenetServers by remember { mutableStateOf(false) }
@@ -724,6 +728,7 @@ fun VortXApp(
             quickViewItem = null
             quickWatchIdentity = null
             showDownloadQueue = false
+            readyDownloadsViewer = null
             showPlayback = false
             showSources = false
             showUsenetServers = false
@@ -1675,7 +1680,20 @@ fun VortXApp(
             // showDownloads overlay so it renders on top; Back clears it and reveals Downloads underneath.
             // Self-contained like Downloads (drives the DownloadManager / DownloadStore singletons directly).
             BackHandler { showDownloadQueue = false }
-            DownloadQueueScreen(onBack = { showDownloadQueue = false })
+            val access by produceState<DownloadedPolicyWitness?>(null, activeProfile, vortxSessionUi) {
+                value = null
+                value = readyDownloadsAccess(appContext)
+            }
+            val viewer = access?.takeIf { it.isCurrent() }
+            DownloadQueueScreen(
+                onBack = { showDownloadQueue = false },
+                onShowReady = if (viewer == null) null else ({
+                    if (showDownloads && showDownloadQueue && viewer.isCurrent()) {
+                        showDownloadQueue = false
+                        readyDownloadsViewer = viewer
+                    }
+                }),
+            )
             return@VortXTheme
         }
 
@@ -1684,21 +1702,41 @@ fun VortXApp(
             // servers (it drives the DownloadManager / DownloadStore singletons directly), so it needs no
             // repository or ViewModel. Play-from-local hands a Playable up to the same `playing` slot a streamed
             // source uses, so a downloaded title opens the ordinary player rather than a parallel one.
-            BackHandler { showDownloads = false }
+            val readyViewer = readyDownloadsViewer
+            val closeDownloads: () -> Unit = {
+                if (readyViewer != null) {
+                    readyDownloadsViewer = null
+                    showDownloadQueue = true
+                } else {
+                    showDownloads = false
+                }
+            }
+            BackHandler(onBack = closeDownloads)
+            if (readyViewer?.isCurrent() == false) {
+                LaunchedEffect(readyViewer) { closeDownloads() }
+                return@VortXTheme
+            }
             DownloadsScreen(
-                onBack = { showDownloads = false },
+                readyOnly = readyViewer != null,
+                readyViewerIsCurrent = { readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() == true },
+                onBack = closeDownloads,
                 // A local download carries no catalog meta here, so the played title has no library
                 // identity: clear the binding rather than let the previous play's meta ride along. Auto-add
                 // then skips this play (Apple's `let m = curMeta` skip).
                 onPlay = {
-                    if (showDownloads && !showDownloadQueue && playing == null && isDownloadedPlaybackAdmissionCurrent(it)) {
+                    if (showDownloads && !showDownloadQueue && playing == null && isDownloadedPlaybackAdmissionCurrent(it)
+                        && readyDownloadsViewer === readyViewer && readyViewer?.isCurrent() != false
+                    ) {
                         playingEngineOverride = automaticEngineFor(it)
                         playingMeta = null
                         autoAdvanceStreak[0] = 0
                         playing = it
                     }
                 },
-                onManageQueue = { showDownloadQueue = true },
+                onManageQueue = {
+                    readyDownloadsViewer = null
+                    showDownloadQueue = true
+                },
             )
             return@VortXTheme
         }

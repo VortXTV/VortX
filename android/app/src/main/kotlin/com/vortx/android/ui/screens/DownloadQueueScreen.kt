@@ -61,6 +61,7 @@ import com.vortx.android.ui.theme.vortxGlassStrip
 @Composable
 fun DownloadQueueScreen(
     onBack: () -> Unit,
+    onShowReady: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val records by DownloadStore.records.collectAsStateWithLifecycle()
@@ -98,6 +99,9 @@ fun DownloadQueueScreen(
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             contentPadding = PaddingValues(vertical = VortXTheme.spacing.sm),
         ) {
+            if (onShowReady != null) {
+                item { Chip(label = "Ready to watch", selected = false, onClick = onShowReady) }
+            }
             item {
                 ConcurrencyCard(
                     max = maxConcurrent,
@@ -247,6 +251,7 @@ private fun SectionHeader(title: String, icon: ImageVector, count: Int) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Boolean = true) {
+    val retry = rememberDownloadRetryAction(record)
     val colors = VortXTheme.colors
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -281,6 +286,7 @@ private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Bo
                     )
                 }
             }
+            retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
             if (record.state == DownloadState.DOWNLOADING || record.state == DownloadState.PAUSED) {
                 // An unknown total (bytesTotal == 0: every torrent loopback transfer, and any debrid link
                 // that streams without a Content-Length) renders INDETERMINATE. A determinate bar pinned at
@@ -300,7 +306,7 @@ private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Bo
                     )
                 }
             }
-            QueueRowActions(record, isFirst, isLast)
+            QueueRowActions(record, isFirst, isLast, retry)
         }
     }
 }
@@ -312,7 +318,7 @@ private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Bo
 /// removes the on-disk file - never a raw store delete that would strand a running transfer.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QueueRowActions(record: DownloadRecord, isFirst: Boolean, isLast: Boolean) {
+private fun QueueRowActions(record: DownloadRecord, isFirst: Boolean, isLast: Boolean, retry: DownloadRetryButton?) {
     val colors = VortXTheme.colors
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -348,16 +354,9 @@ private fun QueueRowActions(record: DownloadRecord, isFirst: Boolean, isLast: Bo
                     onClick = { DownloadManager.pause(record.id) },
                 )
             }
-            DownloadState.PAUSED -> Chip(
-                label = "Resume",
-                selected = false,
-                onClick = { DownloadManager.resume(record.id) },
-            )
-            DownloadState.FAILED -> Chip(
-                label = "Retry",
-                selected = false,
-                onClick = { DownloadManager.resume(record.id) },
-            )
+            DownloadState.PAUSED, DownloadState.FAILED -> if (retry != null) {
+                Chip(label = retry.action.label, selected = false, onClick = retry.onClick)
+            }
             DownloadState.COMPLETED -> Unit
         }
         Chip(

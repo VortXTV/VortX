@@ -18,7 +18,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,17 +35,22 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.downloads.DownloadGroup
 import com.vortx.android.downloads.DownloadManager
+import com.vortx.android.downloads.DownloadRetryAction
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.Playable
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassStrip
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /// Settings > Downloads: the device's offline downloads with per-item state (Downloading %, Queued, Paused,
 /// Downloaded, Failed + error), a play-from-local action, a delete action, and the total storage used. Kotlin/Compose
@@ -64,10 +72,35 @@ fun DownloadsScreen(
     // Opens the download QUEUE manager (reorder / pause / concurrency cap / storage), the Android port of
     // Apple's `DownloadQueueView`. Additive default keeps every existing call site unchanged.
     onManageQueue: () -> Unit = {},
+    readyOnly: Boolean = false,
+    readyViewerIsCurrent: () -> Boolean = { false },
 ) {
     val records by DownloadStore.records.collectAsStateWithLifecycle()
-    // groupedDownloads() derives from the record list, so re-derive whenever it changes and not on every recomposition.
-    val groups = remember(records) { DownloadStore.groupedDownloads() }
+    // A local capability probe can update the index and replace the row that started it.
+    // Keep this explicit launch alive for the screen, never past a viewer change or departure.
+    val readyScope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var readyLaunch by remember { mutableStateOf<Job?>(null) }
+    val openReady: ((DownloadRecord) -> Unit)? = if (!readyOnly) null else ({ record ->
+        readyLaunch?.cancel()
+        readyLaunch = readyScope.launch {
+            if (!readyViewerIsCurrent() || DownloadStore.record(record.id) != record) return@launch
+            openDownloadedPlayback(context, record)?.takeIf { readyViewerIsCurrent() }?.let(onPlay)
+        }
+    })
+    val groups = if (readyOnly) {
+        // Recheck on entry and completed-list changes, never on each active progress tick.
+        val completed = remember(records) { records.filter { it.state == DownloadState.COMPLETED } }
+        key(completed) {
+            val ready by produceState<List<DownloadGroup>?>(initialValue = null) {
+                val grouped = withContext(Dispatchers.IO) { DownloadStore.readyDownloads(completed) }
+                value = if (readyViewerIsCurrent()) grouped else emptyList()
+            }
+            ready
+        }
+    } else {
+        remember(records) { DownloadStore.groupedDownloads(records) }
+    }
     val totalSize = remember(records) { DownloadStore.formattedTotalSize() }
     val colors = VortXTheme.colors
 
@@ -75,14 +108,14 @@ fun DownloadsScreen(
         modifier = modifier,
         topBar = {
             TopAppBar(
-                title = { Text("Downloads", style = VortXTheme.type.screenTitle) },
+                title = { Text(if (readyOnly) "Ready to watch" else "Downloads", style = VortXTheme.type.screenTitle) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(VortXIcons.back, contentDescription = "Back")
                     }
                 },
                 actions = {
-                    if (records.isNotEmpty()) {
+                    if (!readyOnly && records.isNotEmpty()) {
                         Text(
                             totalSize,
                             style = VortXTheme.type.label,
@@ -105,6 +138,18 @@ fun DownloadsScreen(
             )
         },
     ) { padding ->
+        if (groups == null) {
+            LinearProgressIndicator(modifier = Modifier.padding(padding).fillMaxWidth())
+            return@Scaffold
+        }
+        if (groups.isEmpty() && readyOnly) {
+            Text(
+                "No downloads are ready to watch on this device.",
+                modifier = Modifier.padding(padding).padding(VortXTheme.spacing.edge),
+                color = colors.textSecondary,
+            )
+            return@Scaffold
+        }
         if (groups.isEmpty()) {
             // Keep the auto-delete policy reachable even with an empty list: enabling it can EMPTY the list,
             // so hiding the toggle when empty would trap a viewer who wanted to turn it back off.
@@ -121,7 +166,7 @@ fun DownloadsScreen(
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = VortXTheme.spacing.sm),
         ) {
-            item { AutoDeleteWatchedToggle() }
+            if (!readyOnly) item { AutoDeleteWatchedToggle() }
             item {
                 // The eviction caption, always visible: Android reclaims app storage under pressure, so a saved
                 // download is not guaranteed to persist. Apple shows the same warning on tvOS for the same reason.
@@ -135,9 +180,9 @@ fun DownloadsScreen(
             }
             items(groups, key = { it.id }) { group ->
                 if (group.isShow) {
-                    ShowFolder(group, onPlay)
+                    ShowFolder(group, onPlay, openReady)
                 } else {
-                    group.records.firstOrNull()?.let { DownloadRow(it, title = null, onPlay = onPlay) }
+                    group.records.firstOrNull()?.let { DownloadRow(it, title = null, onPlay = onPlay, openReady = openReady) }
                 }
             }
         }
@@ -196,7 +241,7 @@ private fun EmptyDownloads(modifier: Modifier) {
 /// already sorted by season then episode. Always expanded, matching the Apple TV view: a collapsed section would hide
 /// the per-episode actions behind an extra tap, and on a TV remote behind an extra focus stop.
 @Composable
-private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit) {
+private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit, openReady: ((DownloadRecord) -> Unit)?) {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         Row(
@@ -231,7 +276,7 @@ private fun ShowFolder(group: DownloadGroup, onPlay: (Playable) -> Unit) {
             modifier = Modifier.padding(start = VortXTheme.spacing.md),
         ) {
             group.records.forEach { record ->
-                DownloadRow(record, title = episodeTitle(record), onPlay = onPlay)
+                DownloadRow(record, title = episodeTitle(record), onPlay = onPlay, openReady = openReady)
             }
         }
     }
@@ -250,12 +295,47 @@ private fun episodeTitle(record: DownloadRecord): String {
     }
 }
 
+internal class DownloadRetryButton(val action: DownloadRetryAction, val onClick: () -> Unit)
+
+/** Keep a non-destructive primary chip in place, including while the TV remote has focus on it. */
+@Composable
+internal fun rememberDownloadRetryAction(record: DownloadRecord): DownloadRetryButton? {
+    if (!DownloadManager.supportsRowRetry(record)) return null
+    val token = PlaybackOwnerEpoch.capture()
+    return key(record, token) {
+        var action by remember { mutableStateOf(DownloadRetryAction.CHECKING) }
+        val scope = rememberCoroutineScope()
+        suspend fun check(tapped: DownloadRetryAction?) {
+            val observed = withContext(Dispatchers.IO) { DownloadStore.retryAction(record) }
+            action = if (token != null && PlaybackOwnerEpoch.isCurrent(token)) {
+                DownloadManager.retryFromRow(record, observed, tapped) ?: DownloadRetryAction.CHECKING
+            } else {
+                DownloadRetryAction.CHECK_ACCOUNT
+            }
+        }
+        LaunchedEffect(Unit) { check(null) }
+        val displayed = action
+        DownloadRetryButton(displayed) {
+            if (displayed != DownloadRetryAction.CHECKING && displayed == action) {
+                action = DownloadRetryAction.CHECKING
+                scope.launch { check(displayed) }
+            }
+        }
+    }
+}
+
 /// One download row: a state glyph, the title + subtitle (quality / progress / error), a progress bar while active,
 /// then the per-state action bar. Play for a completed row, Pause for an in-flight one, Resume for a paused or failed
 /// one; Delete is always available.
 @Composable
-private fun DownloadRow(record: DownloadRecord, title: String?, onPlay: (Playable) -> Unit) {
+private fun DownloadRow(
+    record: DownloadRecord,
+    title: String?,
+    onPlay: (Playable) -> Unit,
+    openReady: ((DownloadRecord) -> Unit)?,
+) {
     val colors = VortXTheme.colors
+    val retry = rememberDownloadRetryAction(record)
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -283,6 +363,7 @@ private fun DownloadRow(record: DownloadRecord, title: String?, onPlay: (Playabl
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
+                retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
                 if (record.state == DownloadState.DOWNLOADING || record.state == DownloadState.PAUSED) {
                     // An unknown total (bytesTotal == 0: every torrent loopback transfer, and any debrid link that
                     // streams without a Content-Length) renders INDETERMINATE. A determinate bar pinned at 0% would
@@ -303,13 +384,17 @@ private fun DownloadRow(record: DownloadRecord, title: String?, onPlay: (Playabl
                     }
                 }
             }
-            DownloadRowActions(record, onPlay)
+            if (openReady != null) {
+                Chip(label = "Play", selected = false, leadingIcon = VortXIcons.playFill, onClick = { openReady(record) })
+            } else {
+                DownloadRowActions(record, retry, onPlay)
+            }
         }
     }
 }
 
 @Composable
-private fun DownloadRowActions(record: DownloadRecord, onPlay: (Playable) -> Unit) {
+private fun DownloadRowActions(record: DownloadRecord, retry: DownloadRetryButton?, onPlay: (Playable) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
@@ -325,11 +410,9 @@ private fun DownloadRowActions(record: DownloadRecord, onPlay: (Playable) -> Uni
                 selected = false,
                 onClick = { DownloadManager.pause(record.id) },
             )
-            DownloadState.PAUSED, DownloadState.FAILED -> Chip(
-                label = "Resume",
-                selected = false,
-                onClick = { DownloadManager.resume(record.id) },
-            )
+            DownloadState.PAUSED, DownloadState.FAILED -> if (retry != null) {
+                Chip(label = retry.action.label, selected = false, onClick = retry.onClick)
+            }
             DownloadState.QUEUED -> Unit
         }
         Chip(

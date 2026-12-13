@@ -48,6 +48,7 @@ import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.Playable
+import com.vortx.android.ui.screens.rememberDownloadRetryAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -275,6 +276,7 @@ private fun tvEpisodeTitle(record: DownloadRecord): String {
 /// `SurfaceCard`); focus lands only on the action pills, so the D-pad steps action -> action -> next row.
 @Composable
 private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playable) -> Unit) {
+    val retry = rememberDownloadRetryAction(record)
     val context = LocalContext.current
     val colors = VortXTheme.colors
     val scope = rememberCoroutineScope()
@@ -313,6 +315,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                     )
                 }
             }
+            retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
             if (record.state == DownloadState.DOWNLOADING || record.state == DownloadState.PAUSED) {
                 // An unknown total (bytesTotal == 0: a torrent loopback transfer, or any debrid link streamed
                 // without a Content-Length) renders INDETERMINATE. A determinate bar pinned at 0% would claim we
@@ -345,11 +348,9 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                         onClick = { DownloadManager.pause(record.id) },
                     )
                     // resume() covers both PAUSED and FAILED (it re-queues a failed transfer), matching the phone.
-                    DownloadState.PAUSED, DownloadState.FAILED -> TvFilterChip(
-                        label = "Resume",
-                        selected = false,
-                        onClick = { DownloadManager.resume(record.id) },
-                    )
+                    DownloadState.PAUSED, DownloadState.FAILED -> if (retry != null) {
+                        TvFilterChip(label = retry.action.label, selected = false, onClick = retry.onClick)
+                    }
                     DownloadState.QUEUED -> Unit
                 }
                 // cancel() IS the delete action: it stops any transfer, removes the row, and frees the queue slot.

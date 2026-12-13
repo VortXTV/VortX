@@ -33,7 +33,26 @@ private extension View {
     }
 }
 
+/// The queue shortcut projects titles from a device-wide index without source metadata.
+struct ReadyDownloadsViewer: Hashable {
+    let profileID: UUID
+    let owner: PlaybackMutationTarget
+
+    func accepts(profileID: UUID?, kids: Bool?, needsPicker: Bool) -> Bool {
+        self.profileID == profileID && kids == false && !needsPicker
+    }
+
+    @MainActor static func capture(profiles: ProfileStore, core: CoreBridge) -> Self? {
+        guard !profiles.needsPicker, let profile = profiles.active, !profile.isKids else { return nil }
+        let owner = PlaybackMutationTarget.capture(core: core)
+        guard owner.stillOwnsCurrentContext(core: core), !profiles.needsPicker,
+              profiles.activeID == profile.id, profiles.active?.isKids == false else { return nil }
+        return Self(profileID: profile.id, owner: owner)
+    }
+}
+
 struct DownloadQueueView: View {
+    @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var store = DownloadStore.shared
     @ObservedObject private var manager = DownloadManager.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -59,6 +78,12 @@ struct DownloadQueueView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: usesWideQueueLayout ? Theme.Space.md : Theme.Space.sm) {
+                if let viewer = ReadyDownloadsViewer.capture(profiles: profiles, core: .shared) {
+                    NavigationLink(value: iOSLibraryView.LibraryRoute.readyDownloads(viewer)) {
+                        Label("Ready to watch", systemImage: "play.circle")
+                    }
+                    .buttonStyle(.bordered)
+                }
                 concurrencyCard(active: downloading.count, queued: queued.count)
 
                 if isEmpty {
@@ -272,6 +297,12 @@ struct DownloadQueueView: View {
                 .foregroundStyle(Theme.Palette.textTertiary)
                 .lineLimit(2)
         }
+        if let note = manager.retryAction(for: record)?.note {
+            Text(note)
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// Per-state controls. Queued rows get the reorder arrows (disabled at the ends); the terminal states
@@ -287,10 +318,12 @@ struct DownloadQueueView: View {
                 iconButton("chevron.up", "Move up", disabled: isFirst) { manager.moveQueuedEarlier(id: record.id) }
                 iconButton("chevron.down", "Move down", disabled: isLast) { manager.moveQueuedLater(id: record.id) }
                 iconButton("pause.fill", "Pause") { manager.pause(id: record.id) }
-            case .paused:
-                iconButton("arrow.clockwise", "Resume") { manager.resume(id: record.id) }
-            case .failed:
-                iconButton("arrow.clockwise", "Retry") { manager.resume(id: record.id) }
+            case .paused, .failed:
+                if let action = manager.retryAction(for: record) {
+                    iconButton("arrow.clockwise", LocalizedStringKey(action.rawValue)) {
+                        manager.perform(action, for: record)
+                    }
+                }
             case .completed:
                 EmptyView()
             }

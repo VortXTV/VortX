@@ -232,7 +232,7 @@ final class DownloadManager: NSObject, ObservableObject {
         "\(session.configuration.identifier ?? "fg"):\(taskIdentifier)"
     }
     /// Resume data captured on pause / recoverable failure, so resume() can continue instead of restart.
-    private var resumeData: [UUID: Data] = [:]
+    @Published private var resumeData: [UUID: Data] = [:]
     private var pauseGenerations: [UUID: UUID] = [:]
 
     /// Admission remains closed while any selected background-session reconciliation callback is outstanding.
@@ -498,6 +498,7 @@ final class DownloadManager: NSObject, ObservableObject {
         // A new owner may run what the last one could not: an account's transfer that waited because the
         // launch could not read the saved session. That alone asks for the free slots to be filled.
         let ownerChanged = boundaryOwner != owner
+        if ownerChanged { objectWillChange.send() }
         boundaryOwner = owner
         guard !plan.isEmpty else {
             if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }
@@ -645,6 +646,8 @@ final class DownloadManager: NSObject, ObservableObject {
     /// starts: what that boundary left held for the account, the retry after an unlock, and the queue. Before
     /// that, nothing changes.
     private func credentialOwnerDidChange() {
+        // A manually paused row can gain or lose its action without a persisted state change.
+        objectWillChange.send()
         guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return }
         if let boundaryOwner {
             // Restarted like at the boundary: no slot is filled until the one admission below.
@@ -679,7 +682,7 @@ final class DownloadManager: NSObject, ObservableObject {
             store.update(id: id) {
                 $0.state = .paused
                 $0.bytesDone = 0
-                $0.errorText = String(localized: "Resume starts this download again.")
+                $0.errorText = String(localized: "Paused")
             }
             task.transfer.cancel()
             return
@@ -718,6 +721,39 @@ final class DownloadManager: NSObject, ObservableObject {
         clearTask(id: id)
     }
 
+    func retryAction(for record: DownloadRecord) -> DownloadRetryAction? {
+        guard record.state == .paused || record.state == .failed, mayTransfer(record) else { return nil }
+        if record.remoteURL == Self.nativeSourceMarker,
+           nativeSources[record.id]?.lease.isClosed != false || nativeSources[record.id]?.owner.isCurrent != true {
+            return nil
+        }
+        let canResume: Bool
+        if transport(for: record) == .hls {
+            #if os(iOS)
+            if let task = assetTaskForRecord[record.id] {
+                // The scheduler can reuse only this handle until the old task retires.
+                guard record.state == .paused, task.state == .suspended else { return nil }
+                canResume = true
+            } else {
+                canResume = false
+            }
+            #else
+            return nil
+            #endif
+        } else {
+            canResume = resumeData[record.id]?.isEmpty == false
+        }
+        return DownloadRetryAction.forTransfer(
+            state: record.state, bytesDone: record.bytesDone, canResume: canResume,
+            external: record.macDownloadLocationID != nil, held: record.heldForOwner == true)
+    }
+
+    /// A stale button must not requeue a replacement or turn a displayed Resume into a known restart.
+    func perform(_ action: DownloadRetryAction, for record: DownloadRecord) {
+        guard store.record(id: record.id) == record, retryAction(for: record) == action else { return }
+        resume(id: record.id)
+    }
+
     func resume(id: UUID) {
         settleLaunchBoundary()
         guard let record = store.record(id: id), mayTransfer(record) else { return }
@@ -736,7 +772,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if var task = macExternalTasks[id] {
             task.removeWhenClosed = true
             macExternalTasks[id] = task
-            parkMacDownload(id, message: String(localized: "This download was interrupted. Resume starts it again."))
+            parkMacDownload(id, message: String(localized: "This download was interrupted."))
             task.transfer.cancel()
             return
         }
@@ -1488,7 +1524,7 @@ final class DownloadManager: NSObject, ObservableObject {
             #if os(macOS)
             if record.macDownloadLocationID != nil {
                 if macExternalTasks[record.id] != nil { continue }
-                parkMacDownload(record.id, message: String(localized: "This download stopped when VortX closed. Resume starts it again."))
+                parkMacDownload(record.id, message: String(localized: "This download stopped when VortX closed."))
                 continue
             }
             #endif
