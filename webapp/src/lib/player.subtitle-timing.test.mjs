@@ -17,9 +17,11 @@ const mocks = {
   "./nativePlayer": "export const releaseNative = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
     const state = globalThis.__playerSubtitleTiming;
-    const control = { ctx, video, refreshes: 0, disposed: false, setHls() {}, dispose() { this.disposed = true; },
-      refreshSubtitles() { this.refreshes += 1; }, setAutoMuted() {}, consumeAutoMuted() { return false; },
-      toast(message) { state.toasts.push(message); }, timingNotice(message) { state.notices.push(message); },
+    const changes = new EventTarget();
+    const control = { ctx, video, changes, refreshes: 0, disposed: false, setHls() {}, dispose() { this.disposed = true; },
+      refreshSubtitles() { this.refreshes += 1; changes.dispatchEvent(new Event("change")); }, setAutoMuted() {}, consumeAutoMuted() { return false; },
+      toast(message) { state.toasts.push(message); },
+      timingNotice(message) { state.notices.push(message); changes.dispatchEvent(new Event("change")); },
       setTimingStatus(text) { this.status = text; }, notice() {}, setSkipSegments() {} };
     state.controls.push(control);
     return control;
@@ -129,7 +131,19 @@ const deferred = () => {
   return { promise, resolve };
 };
 const waitFor = async (ready, what) => {
-  for (let turn = 0; turn < 500 && !ready(); turn++) await new Promise((done) => setImmediate(done));
+  // A file's SHA-256 digest can still be queued after hundreds of event-loop turns. Wait for this
+  // control to refresh the tracks or answer the file request, then check the actual player state.
+  if (!ready()) {
+    const { changes } = state.controls.at(-1);
+    const observed = deferred();
+    const check = () => { if (ready()) observed.resolve(true); };
+    changes.addEventListener("change", check);
+    const timeout = setTimeout(() => observed.resolve(false), 5_000);
+    const signalled = await observed.promise;
+    clearTimeout(timeout);
+    changes.removeEventListener("change", check);
+    assert.ok(signalled, what);
+  }
   assert.ok(ready(), what);
 };
 
@@ -593,10 +607,17 @@ test("the same file again shows its one track, and the same bytes restore their 
 test("a title keeps at most eight own files; one more is refused with the limit notice, a known one still shows", async () => {
   await player.play("https://media.test/n.mp4", "N", {});
   const { ctx, video } = state.controls.at(-1);
-  const file = (n) => ownFile(`own-${n}.srt`, srt([[1_000 + n, 2_000 + n, `Line ${n}`]]));
+  const file = (n, gate) => ownFile(`own-${n}.srt`, srt([[1_000 + n, 2_000 + n, `Line ${n}`]]), { gate });
   for (let n = 0; n < 8; n += 1) {
-    ctx.onSubtitleFile(file(n));
+    const held = deferred();
+    const before = state.notices.length;
+    ctx.onSubtitleFile(file(n, held.promise));
+    await new Promise((done) => setImmediate(done));
+    assert.equal(video.children.length, n, "a pending read has not attached a track");
+    assert.equal(state.notices.length, before, "a pending read has not been answered");
+    held.resolve();
     await waitFor(() => video.trackLabelled(`own-${n}.srt`)?.track.mode === "showing", `file ${n} shows`);
+    assert.deepEqual(state.notices.slice(before), [TIMING_COPY.N_FILE_ADDED]);
   }
   const notices = state.notices.length;
   ctx.onSubtitleFile(file(8));

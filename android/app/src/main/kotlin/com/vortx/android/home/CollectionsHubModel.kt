@@ -527,7 +527,7 @@ internal class CollectionsHubModel internal constructor(
         loadFirstPage(target, categories, categories.first())
     }
 
-    suspend fun selectCategory(category: CollectionsHubCategory) = browseMutex.withLock {
+    suspend fun selectCategory(category: CollectionsHubCategory): Unit = browseMutex.withLock {
         val current = synchronized(stateLock) {
             _browse.value.takeUnless { closed || !featureEnabled }
         } ?: return@withLock

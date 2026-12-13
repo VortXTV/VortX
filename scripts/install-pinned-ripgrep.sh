@@ -4,19 +4,19 @@
 # Homebrew no longer builds bottles for Intel macOS runners, so `brew install ripgrep` there builds
 # ripgrep, Rust and their dependencies from source and outlives the job. This fetches the official
 # release binary by exact version and admits it only when its SHA-256 matches the pin below. The
-# digests are the ones GitHub publishes for the 15.2.0 release assets; change the version and both
+# digests are the ones GitHub publishes for the 16.0.0 release assets; change the version and both
 # digests together, in review.
 set -euo pipefail
 
-RIPGREP_VERSION="15.2.0"
+RIPGREP_VERSION="16.0.0"
 case "$(uname -s)-$(uname -m)" in
   Darwin-x86_64)
     target="x86_64-apple-darwin"
-    sha256="af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1"
+    sha256="aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa"
     ;;
   Darwin-arm64)
     target="aarch64-apple-darwin"
-    sha256="3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4"
+    sha256="5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1"
     ;;
   *)
     echo "install-pinned-ripgrep: no pinned ripgrep for $(uname -s) $(uname -m)" >&2

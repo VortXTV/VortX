@@ -2,6 +2,7 @@ package com.vortx.android.player.mpv
 
 /** Caller owns subtitleGenerationGate. Native events arrive in FIFO order. */
 internal class MpvMetadataLoadIdentity {
+    @ConsistentCopyVisibility
     data class Read internal constructor(val generation: Long, val entryID: Long)
     private var generation: Long? = null
     private var expected: Long? = null

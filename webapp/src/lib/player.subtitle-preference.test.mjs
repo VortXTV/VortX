@@ -73,17 +73,26 @@ function fakeVideo() {
   };
 }
 
-test("real subtitle append path shows the persisted preferred language", async () => {
+test("real subtitle append path shows the persisted preferred language", async (t) => {
   const video = fakeVideo();
+  // Hold the first file until the preferred one has attached, regardless of machine speed.
+  const frenchAttached = Promise.withResolvers();
+  const respond = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.endsWith("/en.vtt")) await frenchAttached.promise;
+    return respond();
+  });
 
   assert.equal(typeof player.__playerTestHooks?.addSubtitleTracks, "function");
   await player.__playerTestHooks.addSubtitleTracks(video, [
     { lang: "en", url: "https://example.test/en.vtt" },
     { lang: "fr", url: "https://example.test/fr.vtt" },
-  ]);
+  ], undefined, undefined, () => frenchAttached.resolve());
 
+  assert.deepEqual(createdTracks.map((track) => track.srclang), ["fr", "en"]);
+  assert.deepEqual(video.children.map((track) => track.srclang), ["en", "fr"]);
   assert.deepEqual(
-    createdTracks.map((track) => track.track.mode),
+    video.children.map((track) => track.track.mode),
     ["disabled", "showing"],
   );
 });
