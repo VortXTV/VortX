@@ -115,7 +115,7 @@ import Foundation
         var input = try object(c["input"])
         if let pad = c["pad"] as? [String: Any], let key = pad["key"] as? String, let char = pad["char"] as? String,
            let count = pad["count"] as? Int {
-            input[key] = String(repeating: char, count: count)
+            input[key] = (pad["before"] as? String ?? "") + String(repeating: char, count: count) + (pad["after"] as? String ?? "")
         }
         return ThemeFile.validate(String(decoding: try JSONSerialization.data(withJSONObject: input), as: UTF8.self))
     }
@@ -164,8 +164,10 @@ import Foundation
             if let canonical = expect["canonical"] as? String {
                 check(ThemeFile.encode(theme) == canonical, "\(name): canonical text")
             }
-            // Written out by VortX and read again, a theme is unchanged and has nothing to say.
-            if case .accepted(let again, let againNotes) = ThemeFile.validate(ThemeFile.encode(theme)) {
+            // Written out by VortX and read again, a theme stays under the file cap, is unchanged and has nothing to say.
+            let written = ThemeFile.encode(theme)
+            check(written.utf8.count <= ThemeFile.maxFileBytes, "\(name): written out within the file cap")
+            if case .accepted(let again, let againNotes) = ThemeFile.validate(written) {
                 check(again == theme && againNotes.isEmpty, "\(name): reads back unchanged")
             } else {
                 check(false, "\(name): reads back unchanged")

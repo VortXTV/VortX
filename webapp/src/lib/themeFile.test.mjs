@@ -22,7 +22,7 @@ const fixture = JSON.parse(readFileSync(new URL("../../../scripts/fixtures/theme
 function caseText(c) {
   if (typeof c.text === "string") return c.text;
   const input = structuredClone(c.input);
-  if (c.pad) input[c.pad.key] = c.pad.char.repeat(c.pad.count);
+  if (c.pad) input[c.pad.key] = (c.pad.before ?? "") + c.pad.char.repeat(c.pad.count) + (c.pad.after ?? "");
   return JSON.stringify(input);
 }
 
@@ -121,11 +121,13 @@ test("every theme case reads, corrects and notes exactly as the shared file says
   }
 });
 
-test("a theme written out by VortX reads back unchanged with no notes", () => {
+test("a theme written out by VortX stays under the file cap and reads back unchanged with no notes", () => {
   for (const c of fixture.cases) {
     if (c.expect.refused) continue;
     const first = readCase(c);
-    const again = themes.validateTheme(themes.encodeTheme(first.theme));
+    const written = themes.encodeTheme(first.theme);
+    assert.ok(Buffer.byteLength(written, "utf8") <= fixture.limits.maxFileBytes, `${c.name}: written out within the file cap`);
+    const again = themes.validateTheme(written);
     assert.equal(again.ok, true, c.name);
     assert.deepEqual(plainTheme(again.theme), plainTheme(first.theme), c.name);
     assert.deepEqual(again.notes, [], `${c.name}: no notes the second time`);

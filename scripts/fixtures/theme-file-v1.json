@@ -1,7 +1,7 @@
 {
  "schema": "vortx.theme-file.fixture",
  "version": 1,
- "about": "Shared vectors for the version 1 theme file. The Apple checks (scripts/test-theme-file.sh), the Android unit tests (ThemeFileTest) and the web tests (themeFile.test.mjs) all replay this file, so every device reads, corrects and writes a theme the same way. Inputs given as objects are written out with each platform's own JSON encoder first; inputs given as text are read exactly as written.",
+ "about": "Shared vectors for the version 1 theme file. The Apple checks (scripts/test-theme-file.sh), the Android unit tests (ThemeFileTest) and the web tests (themeFile.test.mjs) all replay this file, so every device reads, corrects and writes a theme the same way. Inputs given as objects are written out with each platform's own JSON encoder first; inputs given as text are read exactly as written. A pad sets one field to its before text, then char repeated count times, then its after text, before the file is written out. Inputs given as base64 are read as bytes.",
  "format": "vortx-theme",
  "themeVersion": 1,
  "limits": {
@@ -1714,6 +1714,230 @@
     },
     "notes": [],
     "webCssLength": 16384
+   }
+  },
+  {
+   "name": "web styles that grow to the cap when cleaned",
+   "about": "Cleaning writes each < in quotes as \\3c, four bytes for one. Styles that come out at exactly 16 KB once cleaned are kept.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Growing styles",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "webCss",
+    "before": ".a:after{content:\"",
+    "char": "<",
+    "count": 4091,
+    "after": "\"}"
+   },
+   "expect": {
+    "theme": {
+     "name": "Growing styles",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [],
+    "webCssLength": 16384
+   }
+  },
+  {
+   "name": "web styles that grow past the cap when cleaned",
+   "about": "The 16 KB cap applies to the cleaned styles too, so styles under 16 KB as written that come out one byte over are left out.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Overgrown styles",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "webCss",
+    "before": ".a:after{content:\"a",
+    "char": "<",
+    "count": 4091,
+    "after": "\"}"
+   },
+   "expect": {
+    "theme": {
+     "name": "Overgrown styles",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "webCssTooLarge",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "quotes full of < stay within the file cap",
+   "about": "Styles that would grow to four times their size are left out, so a theme VortX writes out always stays under 64 KB.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Many hearts",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "webCss",
+    "before": ".a:after{content:\"",
+    "char": "<",
+    "count": 16000,
+    "after": "\"}"
+   },
+   "expect": {
+    "theme": {
+     "name": "Many hearts",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "webCssTooLarge",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "built in image that grows past the cap when cleaned",
+   "about": "Each < in a built in image becomes %3C. Styles left out for size get only the size note, not notes for what cleaning would have removed.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Big picture",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "webCss",
+    "before": ".a{background:url(https://example.invalid/a.png)}.b{background:url(data:image/svg+xml,",
+    "char": "<",
+    "count": 8000,
+    "after": ")}"
+   },
+   "expect": {
+    "theme": {
+     "name": "Big picture",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "webCssTooLarge",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "unclosed strings that grow past the cap when cleaned",
+   "about": "Every quote left open at a line end gets a closing quote, so many of them grow the styles past 16 KB.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Open quotes",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "webCss",
+    "char": "\"\n",
+    "count": 8000
+   },
+   "expect": {
+    "theme": {
+     "name": "Open quotes",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "webCssTooLarge",
+      "field": null
+     }
+    ]
    }
   },
   {
