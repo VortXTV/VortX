@@ -120,6 +120,34 @@ enum TorBoxUsenetWaitPresentation {
 
     static func announcement(for phase: Phase) -> String { word("announce.\(phase.rawValue)") }
 
+    /// What a page watching its waits says as they change, and the stage it has now said for each release.
+    struct News: Equatable, Sendable {
+        let said: [String: Phase]
+        let lines: [String]
+    }
+
+    /// What VoiceOver says when a page watching `statuses` sees them change. `said` is the stage last said for each
+    /// release, nil when the page has just opened, which says nothing about rows already showing. `starting` are the
+    /// releases whose tapped play is still starting: their Ready is held back, because that play nearly always starts
+    /// by itself and clears the row, so the offer is said only when it outlives the play.
+    static func news(said: [String: Phase]?, statuses: [String: TorBoxUsenetWaitBoard.Status],
+                     starting: Set<String>) -> News {
+        var next: [String: Phase] = [:]
+        var lines: [String] = []
+        for key in statuses.keys.sorted() {
+            guard let status = statuses[key] else { continue }
+            let now = phase(status)
+            if now == .ready, starting.contains(key) {
+                // Held: keep the stage said before, so the offer is said once the play returns without playing.
+                next[key] = said?[key]
+                continue
+            }
+            next[key] = now
+            if let said, said[key] != now { lines.append(announcement(for: now)) }
+        }
+        return News(said: next, lines: lines)
+    }
+
     /// The release a row's wait belongs to: the NZB's own hash when the source carried one, else the md5 of its first
     /// link. Nil for a row with no NZB link, which never waits.
     static func key(usenetURLs: [String], knownHash: String?) -> String? {
@@ -230,19 +258,74 @@ enum TorBoxUsenetWaitPresentation {
     func isSame(as other: TorBoxUsenetWaitTicket?) -> Bool { other?.wait.token === wait.token }
 }
 
-/// The TorBox waits one detail page began, so leaving that page stops exactly those and no other page's.
-@MainActor struct TorBoxUsenetWaitPage {
-    private(set) var tickets: [String: TorBoxUsenetWaitTicket] = [:]
+// MARK: - What every watching page says
+
+/// The VoiceOver side of every page watching this device's waits. Each new stage is said once however many pages
+/// watch (a pushed episode page and the series page under it both do), and a Ready offer waits until the tapped play
+/// that waited has returned, so VoiceOver never points at a Play now button that is about to go away.
+@MainActor final class TorBoxUsenetWaitAnnouncements: ObservableObject {
+    static let shared = TorBoxUsenetWaitAnnouncements()
+
+    struct Starting {
+        let token: TorBoxUsenetWaitToken
+        let key: String
+    }
+
+    /// The tapped plays still resolving or starting, on any page, by their wait.
+    @Published private(set) var starting: [ObjectIdentifier: Starting] = [:]
+    private var said: [String: TorBoxUsenetWaitPresentation.Phase] = [:]
+    private var watchers = 0
 
     init() {}
 
+    var startingKeys: Set<String> { Set(starting.values.map(\.key)) }
+
+    func began(_ ticket: TorBoxUsenetWaitTicket) {
+        starting[ObjectIdentifier(ticket.wait.token)] = Starting(token: ticket.wait.token, key: ticket.key)
+    }
+
+    func settled(_ ticket: TorBoxUsenetWaitTicket) {
+        starting[ObjectIdentifier(ticket.wait.token)] = nil
+    }
+
+    /// A page started watching. The first one takes what is showing as already said; a page opening while another
+    /// watches keeps what that page has said, so no stage is swallowed.
+    func attach(_ statuses: [String: TorBoxUsenetWaitBoard.Status]) {
+        if watchers == 0 {
+            said = TorBoxUsenetWaitPresentation.news(said: nil, statuses: statuses, starting: startingKeys).said
+        }
+        watchers += 1
+    }
+
+    func detach() { watchers = max(0, watchers - 1) }
+
+    /// What to say now, or nil when nothing is new or another watching page has said it already.
+    func news(_ statuses: [String: TorBoxUsenetWaitBoard.Status]) -> String? {
+        let news = TorBoxUsenetWaitPresentation.news(said: said, statuses: statuses, starting: startingKeys)
+        said = news.said
+        return news.lines.isEmpty ? nil : news.lines.joined(separator: " ")
+    }
+}
+
+/// The TorBox waits one detail page began, so leaving that page stops exactly those and no other page's.
+@MainActor struct TorBoxUsenetWaitPage {
+    private(set) var tickets: [String: TorBoxUsenetWaitTicket] = [:]
+    private let announcements: TorBoxUsenetWaitAnnouncements
+
+    init(announcements: TorBoxUsenetWaitAnnouncements = .shared) {
+        self.announcements = announcements
+    }
+
     /// An explicit NZB play: begins its wait when the account has TorBox, else returns nil and the play keeps the
-    /// short bounded check.
+    /// short bounded check. The play counts as starting until `finished`, so its Ready is not said too early.
     mutating func begin(key: String?, owner: String, torBoxConfigured: Bool,
                         board: TorBoxUsenetWaitBoard = .shared) -> TorBoxUsenetWaitTicket? {
         guard let ticket = TorBoxUsenetWaitTicket.begin(key: key, owner: owner, torBoxConfigured: torBoxConfigured,
                                                         board: board) else { return nil }
+        // A newer tap on the same release replaced the older wait, so the older play can no longer offer Ready.
+        if let older = tickets[ticket.key] { announcements.settled(older) }
         tickets[ticket.key] = ticket
+        announcements.began(ticket)
         return ticket
     }
 
@@ -252,15 +335,20 @@ enum TorBoxUsenetWaitPresentation {
         key.map { tickets[$0] != nil } ?? false
     }
 
-    /// The play's resolve returned: this page no longer needs to stop it. A final word stays on the row.
+    /// The play returned, having started or not: this page no longer needs to stop it, and a Ready offer still on
+    /// the row is said now. A final word stays on the row.
     mutating func finished(_ ticket: TorBoxUsenetWaitTicket?) {
         guard let ticket, ticket.isSame(as: tickets[ticket.key]) else { return }
         tickets[ticket.key] = nil
+        announcements.settled(ticket)
     }
 
     /// Back, or any other way off the page: stop every wait this page began. TorBox keeps the jobs.
     mutating func leave() {
-        tickets.values.forEach { $0.leavePage() }
+        tickets.values.forEach {
+            $0.leavePage()
+            announcements.settled($0)
+        }
         tickets = [:]
     }
 }

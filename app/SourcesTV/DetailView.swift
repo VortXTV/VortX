@@ -4830,6 +4830,8 @@ struct CoreStreamList: View {
         let ref: DebridPlaybackRef?
         // The viewer's own tap on an NZB row waits for TorBox with progress on the row; nothing else does.
         var torBoxWait: TorBoxUsenetWaitTicket?
+        // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
+        defer { torBoxWaits.finished(torBoxWait) }
         if explicit, stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=tv \(UsenetPlaybackDiagnostics.routes(stream))")
@@ -4839,7 +4841,6 @@ struct CoreStreamList: View {
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
                 for: stream, episode: targetHint, titleID: meta?.libraryId,
                 torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
-            torBoxWaits.finished(torBoxWait)
             DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             switch result {
             case .ready(let resolved):

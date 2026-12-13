@@ -4031,6 +4031,8 @@ struct iOSDetailView: View {
         // A tapped NZB row waits for TorBox with progress and Stop waiting on its own row instead of the page's
         // preparing state, so the rest of the page stays usable while TorBox prepares it.
         let torBoxWait = stream.isUsenet ? torBoxWaits.begin(for: stream) : nil
+        // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
+        defer { torBoxWaits.finished(torBoxWait) }
         let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
         defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
         let permitsUncachedResolution = canResolveMovieWithoutURL(stream)
@@ -4042,7 +4044,6 @@ struct iOSDetailView: View {
             DiagnosticsLog.log("usenet", "explicit play begin surface=movie_row \(UsenetPlaybackDiagnostics.routes(stream))")
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
                 for: stream, titleID: id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
-            torBoxWaits.finished(torBoxWait)
             DiagnosticsLog.log("usenet", "explicit play surface=movie_row \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             switch result {
             case .ready(let resolved):
@@ -6544,6 +6545,8 @@ struct iOSEpisodeStreams: View {
         // A tapped NZB row waits for TorBox with progress and Stop waiting on its own row instead of the page's
         // preparing state, so the rest of the page stays usable. Automatic picks never wait.
         let torBoxWait = explicit && stream.isUsenet && quickWatchScope == nil ? torBoxWaits.begin(for: stream) : nil
+        // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
+        defer { torBoxWaits.finished(torBoxWait) }
         let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
         defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
         let ep = debridHint(for: target)
@@ -6558,7 +6561,6 @@ struct iOSEpisodeStreams: View {
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
                 for: stream, episode: ep, titleID: meta.id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs,
                 wait: torBoxWait?.wait)
-            torBoxWaits.finished(torBoxWait)
             DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             guard episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
                 if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }

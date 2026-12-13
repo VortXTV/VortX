@@ -107,24 +107,32 @@ private struct TorBoxUsenetWaitRowView: View {
 
 /// Says each new stage of this account's TorBox waits once, for VoiceOver: started, queued, downloading, checking,
 /// ready, still preparing, stopped or failed. A new percent or time is never announced, and rows already showing
-/// when the page opens are not repeated. Invisible and never focusable.
+/// when the page opens are not repeated. Every page shares one desk, so a pushed episode page and the series page
+/// under it say each stage once between them, and Ready waits until the tapped play that waited has returned.
+/// Invisible and never focusable.
 struct TorBoxUsenetWaitAnnouncer: View {
     @ObservedObject private var board: TorBoxUsenetWaitBoard
+    @ObservedObject private var desk: TorBoxUsenetWaitAnnouncements
 
-    init(board: TorBoxUsenetWaitBoard = .shared) {
+    init(board: TorBoxUsenetWaitBoard = .shared, desk: TorBoxUsenetWaitAnnouncements = .shared) {
         _board = ObservedObject(wrappedValue: board)
+        _desk = ObservedObject(wrappedValue: desk)
+    }
+
+    private struct Watched: Equatable {
+        let statuses: [String: TorBoxUsenetWaitBoard.Status]
+        let starting: Set<String>
     }
 
     var body: some View {
+        let statuses = board.statuses(owner: TorBoxUsenetWaitBoard.currentOwner())
         Color.clear
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
-            .onValueChange(of: board.statuses(owner: TorBoxUsenetWaitBoard.currentOwner())) { old, new in
-                let said = new.keys.sorted().compactMap {
-                    TorBoxUsenetWaitPresentation.announcement(from: old[$0], to: new[$0])
-                }
-                guard !said.isEmpty else { return }
-                Self.post(said.joined(separator: " "))
+            .onAppear { desk.attach(statuses) }
+            .onDisappear { desk.detach() }
+            .onValueChange(of: Watched(statuses: statuses, starting: desk.startingKeys)) { now in
+                if let said = desk.news(now.statuses) { Self.post(said) }
             }
     }
 
