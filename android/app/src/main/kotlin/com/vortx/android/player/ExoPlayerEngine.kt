@@ -390,14 +390,37 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         )
     }
 
-    private fun activeMetadata(): PlaybackMetadata {
+    private fun activeInputFormats(): Pair<Format?, Format?> {
+        if (metadataInputs.isReleased) return null to null
         val timeline = player.currentTimeline
         val periodIndex = player.currentPeriodIndex
-        if (player.isPlayingAd || periodIndex !in 0 until timeline.periodCount) return PlaybackMetadata()
+        if (player.isPlayingAd || periodIndex !in 0 until timeline.periodCount) return null to null
         val period = timeline.getPeriod(periodIndex, Timeline.Period(), true)
-        if (period.windowIndex !in 0 until timeline.windowCount) return PlaybackMetadata()
+        if (period.windowIndex !in 0 until timeline.windowCount) return null to null
         val tag = timeline.getWindow(period.windowIndex, Timeline.Window()).mediaItem.localConfiguration?.tag
-        val (video, audio) = metadataInputs.snapshot(tag, period.uid)
+        return metadataInputs.snapshot(tag, period.uid)
+    }
+
+    // Decoder input and track selection arrive independently. Match the decoder to one selected
+    // group entry, never by title, language or index alone. Duplicate identities are inconclusive.
+    private fun matchingAudioTrackId(input: Format): Int? {
+        var selector: Int? = null
+        player.currentTracks.groups.forEachIndexed { groupIndex, group ->
+            if (group.type != C.TRACK_TYPE_AUDIO) return@forEachIndexed
+            for (trackIndex in 0 until group.length) {
+                val candidate = group.getTrackFormat(trackIndex)
+                val sameId = !input.id.isNullOrBlank() && input.id == candidate.id &&
+                    input.sampleMimeType == candidate.sampleMimeType
+                if (!sameId && candidate != input) continue
+                if (selector != null || !group.isTrackSelected(trackIndex)) return null
+                selector = encodeTrackId(groupIndex, trackIndex)
+            }
+        }
+        return selector
+    }
+
+    private fun activeMetadata(): PlaybackMetadata {
+        val (video, audio) = activeInputFormats()
         val range = when {
             video?.sampleMimeType == androidx.media3.common.MimeTypes.VIDEO_DOLBY_VISION ->
                 PlaybackDynamicRange.DOLBY_VISION
@@ -408,6 +431,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         }
         return PlaybackMetadata(video?.width ?: 0, video?.height ?: 0, range,
             audioSelected = audio != null, audioLanguage = audio?.language,
+            audioTrackId = audio?.let(::matchingAudioTrackId),
             audioCodec = audio?.sampleMimeType, audioChannels = audio?.channelCount ?: 0)
     }
 
@@ -1199,24 +1223,26 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         placeCaptions()
     }
 
-    // Live playback stats from the current formats (ExoPlayer's equivalent of mpv's property reads): only
-    // the fields Media3 surfaces. Empty entries are dropped so the overlay shows just what is known.
+    // Ordinary format getters can still describe a previous load or a prebuffered successor.
+    // Use the same attributed playing period as the metadata feeding the Info sheet.
     override fun playbackStats(): List<Pair<String, String>> {
+        val (video, audio) = activeInputFormats()
+        if (video == null && audio == null) return emptyList()
         val stats = mutableListOf<Pair<String, String>>()
-        player.videoFormat?.let { v: Format ->
+        video?.let { v ->
             if (v.width > 0 && v.height > 0) stats += "Resolution" to "${v.width}x${v.height}"
             v.codecs?.let { stats += "Video codec" to it }
             if (v.frameRate > 0f) stats += "Frame rate" to String.format("%.3f fps", v.frameRate)
             if (v.bitrate != Format.NO_VALUE) stats += "Video bitrate" to "${v.bitrate / 1000} kbps"
         }
-        player.audioFormat?.let { a: Format ->
+        audio?.takeIf { matchingAudioTrackId(it) != null }?.let { a ->
             a.codecs?.let { stats += "Audio codec" to it }
             if (a.channelCount != Format.NO_VALUE) stats += "Channels" to a.channelCount.toString()
             if (a.sampleRate != Format.NO_VALUE) stats += "Sample rate" to "${a.sampleRate} Hz"
         }
         // Performance rows: dropped video frames (from Media3's decoder counters) and how many seconds of
         // buffer sit ahead of the playhead, the ExoPlayer analogue of the mpv frame-drop / cache readout.
-        player.videoDecoderCounters?.let { counters ->
+        if (video != null && video.width > 0 && video.height > 0) player.videoDecoderCounters?.let { counters ->
             counters.ensureUpdated()
             if (counters.droppedBufferCount >= 0) stats += "Dropped frames" to counters.droppedBufferCount.toString()
         }

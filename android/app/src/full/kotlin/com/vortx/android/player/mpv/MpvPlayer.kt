@@ -2210,9 +2210,11 @@ class MpvPlayer private constructor(
                 width = mpv.getPropertyInt("video-params/w") ?: 0,
                 height = mpv.getPropertyInt("video-params/h") ?: 0,
                 dynamicRange = com.vortx.android.player.PlaybackMetadata.mpvRange(
-                    mpv.getPropertyString("video-out-params/gamma")
-                        ?: mpv.getPropertyString("video-params/gamma")),
-                audioSelected = selected != null, audioLanguage = selected?.lang,
+                    mpv.getPropertyString("video-params/gamma")),
+                filterOutputRange = mpv.getPropertyString("video-out-params/gamma")?.let {
+                    com.vortx.android.player.PlaybackMetadata.mpvRange(it)
+                },
+                audioSelected = selected != null, audioLanguage = selected?.lang, audioTrackId = selected?.id,
                 audioCodec = if (selected != null) mpv.getPropertyString("audio-codec-name") else null,
                 audioChannels = if (selected != null) mpv.getPropertyInt("audio-params/channel-count") ?: 0 else 0)
             val admitted = if (metadataRead != null && metadataLoadIdentity.accepts(
@@ -2221,7 +2223,7 @@ class MpvPlayer private constructor(
             // Selection can change between independent libmpv property reads. Retain video facts but
             // omit audio rather than combine the old language with the new track's codec/channels.
             val metadata = if (selectedAudioID == mpv.getPropertyString("aid")?.toIntOrNull()) admitted
-                else admitted.copy(audioSelected = false, audioLanguage = null,
+                else admitted.copy(audioSelected = false, audioLanguage = null, audioTrackId = null,
                     audioCodec = null, audioChannels = 0)
             _state.update {
                 if (metadataOnly) it.copy(metadata = metadata)
