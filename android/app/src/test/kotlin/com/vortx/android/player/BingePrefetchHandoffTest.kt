@@ -93,13 +93,13 @@ class BingePrefetchHandoffTest {
         val fake = FakeMpv()
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
         assertTrue(machine.canArm(1))
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), machine.arm(1, next, requestIdentityMatches = true, sink = fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), machine.arm(1, next, requestIdentityMatches = true, diskCacheArmed = false, sink = fake))
         assertFalse(machine.canArm(1) || machine.canArm(2))
         assertEquals(armSequence, fake.commands)
         assertEquals(MpvPrefetchHandoff.Armed(1, next, 7L), machine.armed)
         assertTrue(machine.keepsOpen(1))
         assertFalse(machine.keepsOpen(2))
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("armed"), machine.arm(1, other, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("armed"), machine.arm(1, other, true, diskCacheArmed = false, sink = fake))
         assertEquals(armSequence, fake.commands)
         assertEquals(next, machine.armed?.url)
     }
@@ -107,28 +107,28 @@ class BingePrefetchHandoffTest {
     @Test fun `different request headers refuse without spending the file's arm`() {
         val fake = FakeMpv()
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("headers"), machine.arm(1, next, false, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("headers"), machine.arm(1, next, false, diskCacheArmed = false, sink = fake))
         assertTrue(fake.commands.isEmpty())
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), machine.arm(1, next, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), machine.arm(1, next, true, diskCacheArmed = false, sink = fake))
     }
 
     @Test fun `a refused append rolls the options back and spends the arm`() {
         val fake = FakeMpv().apply { refuseAppend = true }
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("append"), machine.arm(1, next, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("append"), machine.arm(1, next, true, diskCacheArmed = false, sink = fake))
         assertEquals(armSequence + optionsOff, fake.commands)
         assertNull(machine.armed)
         fake.refuseAppend = false
         fake.commands.clear()
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("once"), machine.arm(1, next, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("once"), machine.arm(1, next, true, diskCacheArmed = false, sink = fake))
         assertTrue(fake.commands.isEmpty())
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), machine.arm(2, next, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), machine.arm(2, next, true, diskCacheArmed = false, sink = fake))
     }
 
     @Test fun `a refused option never appends and rolls back`() {
         val fake = FakeMpv().apply { refuseOption = "keep-open" }
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("option"), machine.arm(1, next, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("option"), machine.arm(1, next, true, diskCacheArmed = false, sink = fake))
         assertFalse(fake.commands.any { it.startsWith("append") })
         assertEquals(optionsOff, fake.commands.takeLast(2))
     }
@@ -136,7 +136,7 @@ class BingePrefetchHandoffTest {
     @Test fun `the same-URL replace comes first, then keep-open and the playlist prefetch go off`() {
         val fake = FakeMpv()
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        machine.arm(1, next, true, fake)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = fake)
         assertEquals(MpvPrefetchHandoff.CapChange.LOWER, machine.observeCache(1, demuxerEof = true))
         fake.commands.clear()
         assertEquals(MpvPrefetchReplaceOutcome.Matched(prefetchStarted = true), machine.completeReplace(next, fake))
@@ -148,14 +148,14 @@ class BingePrefetchHandoffTest {
     @Test fun `a replace before the cache end matches without a started prefetch, another URL mismatches`() {
         val fake = FakeMpv()
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        machine.arm(1, next, true, fake)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = fake)
         assertEquals(MpvPrefetchReplaceOutcome.Matched(prefetchStarted = false), machine.completeReplace(next, fake))
         val second = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        second.arm(1, next, true, fake)
+        second.arm(1, next, true, diskCacheArmed = false, sink = fake)
         fake.commands.clear()
         assertEquals(MpvPrefetchReplaceOutcome.Mismatched, second.completeReplace(other, fake))
         assertEquals(optionsOff, fake.commands)
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), second.arm(2, next, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Armed(7L), second.arm(2, next, true, diskCacheArmed = false, sink = fake))
         val unarmed = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
         fake.commands.clear()
         assertEquals(MpvPrefetchReplaceOutcome.NotArmed, unarmed.completeReplace(next, fake))
@@ -165,7 +165,7 @@ class BingePrefetchHandoffTest {
     @Test fun `a non-advance disarm removes the entry FIRST, then turns the options off`() {
         val fake = FakeMpv()
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        machine.arm(1, next, true, fake)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = fake)
         fake.commands.clear()
         assertFalse(machine.disarm(2, fake))
         assertTrue(fake.commands.isEmpty())
@@ -173,13 +173,26 @@ class BingePrefetchHandoffTest {
         assertEquals(listOf("remove 7") + optionsOff, fake.commands)
         assertNull(machine.armed)
         assertFalse(machine.disarm(null, fake))
-        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("once"), machine.arm(1, next, true, fake))
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("once"), machine.arm(1, next, true, diskCacheArmed = false, sink = fake))
     }
 
-    @Test fun `a disarm after the prefetch started keeps the clamp until the next replace`() {
+    @Test fun `a core running the disk cache refuses to arm and spends the arm`() {
         val fake = FakeMpv()
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        machine.arm(1, next, true, fake)
+        assertEquals(MpvPrefetchHandoff.ArmOutcome.Refused("disk-cache"),
+            machine.arm(1, next, requestIdentityMatches = true, diskCacheArmed = true, sink = fake))
+        assertTrue("with cache-on-disk the byte cap counts only metadata, so nothing is sent", fake.commands.isEmpty())
+        assertNull(machine.armed)
+        assertFalse(machine.canArm(1))
+        assertTrue(BingePrefetchConfig.diskCacheArmed(listOf("cache-on-disk" to "yes", "cache-dir" to "/data/c")))
+        assertFalse(BingePrefetchConfig.diskCacheArmed(emptyList()))
+        assertFalse(BingePrefetchConfig.diskCacheArmed(listOf("cache-on-disk" to "no")))
+    }
+
+    @Test fun `a disarm after the prefetch started keeps it bounded until the next replace`() {
+        val fake = FakeMpv()
+        val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = fake)
         machine.observeCache(1, demuxerEof = true)
         machine.disarm(1, fake)
         assertTrue(machine.capLowered)
@@ -188,13 +201,38 @@ class BingePrefetchHandoffTest {
         assertEquals(MpvPrefetchReplaceOutcome.Matched(prefetchStarted = true), machine.completeReplace(next, fake))
         assertTrue(fake.commands.isEmpty())
         assertFalse(machine.capLowered)
+        assertEquals(256 * mib, machine.clamp(256 * mib))
     }
 
-    @Test fun `the cap lowers once at the cache end and a seek out of cache restores it`() {
+    @Test fun `a seek out of cache after the prefetch started shares the cap, never the full cap for both`() {
+        val fake = FakeMpv()
+        val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = fake)
+        assertNull("no started prefetch, nothing to share", machine.observeSeek(1_300.0, cachedStart = 1_325.5))
+        assertEquals(256 * mib, machine.clamp(256 * mib))
+        assertEquals(MpvPrefetchHandoff.CapChange.LOWER, machine.observeCache(1, demuxerEof = true))
+        assertEquals(MpvPrefetchHandoff.CapChange.SHARE, machine.observeSeek(1_300.0, cachedStart = 1_325.5))
+        assertFalse(machine.capLowered)
+        assertEquals("each demuxer gets half the request", 128 * mib, machine.clamp(256 * mib))
+        assertEquals(192 * mib, machine.clamp(384 * mib))
+        assertEquals("never under the prefetch cap", 64 * mib, machine.clamp(96 * mib))
+        assertEquals(48 * mib, machine.clamp(48 * mib))
+        for (baseline in listOf(48 * mib, 96 * mib, 256 * mib, 384 * mib, 1_024 * mib)) {
+            assertTrue("$baseline", machine.clamp(baseline) <= maxOf(baseline / 2, 64 * mib))
+            assertTrue("$baseline", 2 * machine.clamp(baseline) <= maxOf(baseline, 2 * 64 * mib))
+        }
+        assertNull(machine.observeSeek(10.0, cachedStart = null))
+        machine.disarm(1, fake)
+        assertEquals("a disarm while shared keeps the share", 128 * mib, machine.clamp(256 * mib))
+        assertEquals(MpvPrefetchReplaceOutcome.Matched(prefetchStarted = true), machine.completeReplace(next, fake))
+        assertEquals(256 * mib, machine.clamp(256 * mib))
+    }
+
+    @Test fun `the cap lowers once at the cache end and only a seek before the cache shares it`() {
         val fake = FakeMpv()
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
         assertNull(machine.observeCache(1, demuxerEof = true))
-        machine.arm(1, next, true, fake)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = fake)
         assertNull(machine.observeCache(1, demuxerEof = false))
         assertNull(machine.observeCache(2, demuxerEof = true))
         assertEquals(256 * mib, machine.clamp(256 * mib))
@@ -202,18 +240,32 @@ class BingePrefetchHandoffTest {
         assertNull(machine.observeCache(1, demuxerEof = true))
         assertEquals(64 * mib, machine.clamp(256 * mib))
         assertEquals(48 * mib, machine.clamp(48 * mib))
-        assertEquals(MpvPrefetchHandoff.CapChange.RESTORE, machine.observeSeekOutOfCache())
-        assertEquals(256 * mib, machine.clamp(256 * mib))
-        assertNull(machine.observeSeekOutOfCache())
+        assertNull("a forward seek inside the cache reads nothing again", machine.observeSeek(1_400.0, cachedStart = 1_325.5))
+        assertNull("the cache's own start is inside it", machine.observeSeek(1_325.5, cachedStart = 1_325.5))
+        assertNull(machine.observeSeek(Double.NaN, cachedStart = 1_325.5))
+        assertNull(machine.observeSeek(Double.NEGATIVE_INFINITY, cachedStart = 1_325.5))
+        assertTrue(machine.capLowered)
+        assertEquals(MpvPrefetchHandoff.CapChange.SHARE, machine.observeSeek(1_300.0, cachedStart = 1_325.5))
+        assertNull(machine.observeSeek(10.0, cachedStart = 1_325.5))
         assertEquals(MpvPrefetchHandoff.CapChange.LOWER, machine.observeCache(1, demuxerEof = true))
+        assertEquals(64 * mib, machine.clamp(256 * mib))
         assertEquals(next, machine.prefetchedUrl)
         machine.reset()
         assertTrue(machine.armed == null && !machine.capLowered && machine.prefetchedUrl == null)
+        assertEquals(256 * mib, machine.clamp(256 * mib))
+        assertTrue("a destroyed core forgets the spent arm", machine.canArm(1))
+    }
+
+    @Test fun `with no cached range reported every seek leaves the cache`() {
+        val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = FakeMpv())
+        machine.observeCache(1, demuxerEof = true)
+        assertEquals(MpvPrefetchHandoff.CapChange.SHARE, machine.observeSeek(0.0, cachedStart = null))
     }
 
     @Test fun `mpv starting the appended entry by itself ends the arm`() {
         val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
-        machine.arm(1, next, true, FakeMpv())
+        machine.arm(1, next, true, diskCacheArmed = false, sink = FakeMpv())
         assertNull(machine.unexpectedAdvance(3L))
         assertEquals(7L, machine.unexpectedAdvance(7L))
         assertNull(machine.armed)
@@ -225,19 +277,52 @@ class BingePrefetchHandoffTest {
         assertFalse(dedupe.claim(1))
         assertTrue(dedupe.claim(2))
         assertFalse(dedupe.claim(2))
-        assertTrue(MpvEofDedupe.synthesizes(eofReached = true, keptOpenOwner = 1, owner = 1))
-        assertFalse(MpvEofDedupe.synthesizes(eofReached = false, keptOpenOwner = 1, owner = 1))
-        assertFalse(MpvEofDedupe.synthesizes(eofReached = true, keptOpenOwner = null, owner = 1))
-        assertFalse(MpvEofDedupe.synthesizes(eofReached = true, keptOpenOwner = 2, owner = 1))
+        val kept = MpvEofDedupe<Int>()
+        assertFalse("eof-reached cleared (a seek back from the end) is no end",
+            kept.keptOpenEnd(eofReached = false, keptOpenOwner = 1, owner = 1))
+        assertFalse(kept.keptOpenEnd(eofReached = true, keptOpenOwner = null, owner = 1))
+        assertFalse(kept.keptOpenEnd(eofReached = true, keptOpenOwner = 2, owner = 1))
+        assertNull("nothing ignored claims the load", kept.claimed)
+        assertTrue(kept.keptOpenEnd(eofReached = true, keptOpenOwner = 1, owner = 1))
+        assertFalse("a second eof-reached of the same load is not a second end",
+            kept.keptOpenEnd(eofReached = true, keptOpenOwner = 1, owner = 1))
+        assertTrue(kept.keptOpenEnd(eofReached = true, keptOpenOwner = 3, owner = 3))
     }
 
-    @Test fun `the demuxer cache state answers its end and its seekable start`() {
-        val state = "{\"bof-cached\":false,\"eof\":true,\"seekable-start\":1325.5,\"debug-byte-level-seeks\":3}"
+    @Test fun `a real end of file after the synthesized one is swallowed, nothing else is`() {
+        val dedupe = MpvEofDedupe<Int>()
+        assertFalse(dedupe.swallowsTerminal(isEof = true, owner = 1))
+        assertTrue(dedupe.keptOpenEnd(eofReached = true, keptOpenOwner = 1, owner = 1))
+        assertTrue(dedupe.swallowsTerminal(isEof = true, owner = 1))
+        assertFalse("an error end of the same load still runs", dedupe.swallowsTerminal(isEof = false, owner = 1))
+        assertFalse("the next load's end still runs", dedupe.swallowsTerminal(isEof = true, owner = 2))
+    }
+
+    @Test fun `the demuxer cache state answers its end and the earliest start of its seekable ranges`() {
+        // Shaped as mpv's own node-to-string output: `seekable-ranges` holds the cached spans; there is no top
+        // level seekable start.
+        val state = "{\"seekable-ranges\":[{\"start\":1325.500000,\"end\":1410.000000}],\"bof-cached\":false," +
+            "\"eof-cached\":true,\"fw-bytes\":52428800,\"file-cache-bytes\":0,\"cache-end\":1410.000000," +
+            "\"reader-pts\":1400.000000,\"cache-duration\":10.000000,\"eof\":true,\"underrun\":false," +
+            "\"idle\":true,\"total-bytes\":104857600,\"debug-low-level-seeks\":0,\"debug-byte-level-seeks\":3," +
+            "\"ts-per-stream\":[{\"type\":\"video\",\"cache-duration\":10.000000,\"reader-pts\":1400.000000," +
+            "\"cache-end\":1410.000000}]}"
         assertTrue(MpvDemuxerCacheState.atEof(state))
-        assertEquals(1325.5, MpvDemuxerCacheState.seekableStart(state) ?: -1.0, 0.0)
+        val start = MpvDemuxerCacheState.seekableStart(state)
+        assertEquals(1325.5, start ?: -1.0, 0.0)
+        val two = "{\"seekable-ranges\":[{\"start\":1325.5,\"end\":1410.0},{\"start\":12.25,\"end\":60.0}],\"eof\":true}"
+        assertEquals(12.25, MpvDemuxerCacheState.seekableStart(two) ?: -1.0, 0.0)
+        assertNull(MpvDemuxerCacheState.seekableStart("{\"seekable-ranges\":[],\"eof\":false}"))
+        assertNull("a top-level key mpv never sends is not read",
+            MpvDemuxerCacheState.seekableStart("{\"seekable-start\":1325.5,\"eof\":true}"))
         assertFalse(MpvDemuxerCacheState.atEof("{\"eof\":false}"))
         assertFalse(MpvDemuxerCacheState.atEof(null))
-        assertNull(MpvDemuxerCacheState.seekableStart("{\"eof\":false}"))
+        assertNull(MpvDemuxerCacheState.seekableStart(null))
+        val machine = MpvPrefetchHandoff<Int>(capBytes = 64 * mib)
+        machine.arm(1, next, true, diskCacheArmed = false, sink = FakeMpv())
+        machine.observeCache(1, MpvDemuxerCacheState.atEof(state))
+        assertNull("a forward seek inside the parsed cache keeps the cap", machine.observeSeek(1_400.0, start))
+        assertEquals(MpvPrefetchHandoff.CapChange.SHARE, machine.observeSeek(1_200.0, start))
     }
 
     @Test fun `the prefetch label claims used only for a started prefetch that opened fast`() {
@@ -250,16 +335,63 @@ class BingePrefetchHandoffTest {
         assertEquals(BingeHandoffPrefetch.MISSED, BingePrefetchLabel.label(MpvPrefetchReplaceOutcome.Matched(true), null))
     }
 
-    @Test fun `the frozen arm record opens the armed URL for the armed episode and link only`() {
+    @Test fun `the frozen arm record opens the armed URL only while mpv can reuse it and it is fresh`() {
         val addon = "https://addon.example.net/resolve/abc"
         val final = "https://cdn.example.net/final.mkv?sig=1"
-        val record = BingePrefetchArmRecord(episodeId = "tt1:1:2", sourceUrl = addon, armedUrl = final)
-        assertEquals(final, record.target("tt1:1:2", addon) { "https://cdn.example.net/refreshed.mkv" })
-        assertEquals("open", record.target("tt1:1:3", addon) { "open" })
-        assertEquals("open", record.target("tt1:1:2", final) { "open" })
-        val addonOnly = BingePrefetchArmRecord(episodeId = "tt1:1:2", sourceUrl = addon, armedUrl = addon)
-        assertEquals(addon, addonOnly.target("tt1:1:2", addon) { final })
+        val resolvedAt = 50_000L
+        val maxAge = com.vortx.android.player.warm.PreparedTransportPolicy.MAX_AGE_MS
+        val record = BingePrefetchArmRecord(episodeId = "tt1:1:2", sourceUrl = addon, armedUrl = final,
+            resolvedAtMs = resolvedAt)
+        fun target(rec: BingePrefetchArmRecord, episode: String = "tt1:1:2", source: String = addon,
+                   reusable: String? = rec.armedUrl, now: Long = resolvedAt + 1_000L) =
+            rec.target(episode, source, reusable, now) { "open" }
+        assertEquals(final, target(record))
+        assertEquals(final, target(record, now = resolvedAt + maxAge - 1))
+        assertTrue(record.adopts("tt1:1:2", addon, final, resolvedAt + 1_000L))
+        assertEquals("past the age limit a long pause or prompt opens fresh", "open", target(record, now = resolvedAt + maxAge))
+        assertFalse(record.adopts("tt1:1:2", addon, final, resolvedAt + maxAge))
+        assertEquals("a clock that moved backwards", "open", target(record, now = resolvedAt - 1))
+        assertEquals("open", target(record, episode = "tt1:1:3"))
+        assertEquals("open", target(record, source = final))
+        assertFalse(record.adopts("tt1:1:3", addon, final, resolvedAt + 1_000L))
+        assertEquals("no open to reuse", "open", target(record, reusable = null))
+        assertFalse(record.adopts("tt1:1:2", addon, null, resolvedAt + 1_000L))
+        assertEquals("another reusable URL", "open", target(record, reusable = "https://cdn.example.net/other.mkv"))
+        assertFalse(record.adopts("tt1:1:2", addon, "https://cdn.example.net/other.mkv", resolvedAt + 1_000L))
+        val undated = record.copy(resolvedAtMs = null)
+        assertEquals("an undated final URL is never trusted", "open", target(undated))
+        val addonOnly = BingePrefetchArmRecord(episodeId = "tt1:1:2", sourceUrl = addon, armedUrl = addon, resolvedAtMs = null)
+        assertEquals("an add-on link arm keeps its link at any age", addon, target(addonOnly, now = resolvedAt + 10 * maxAge))
+        assertTrue(addonOnly.adopts("tt1:1:2", addon, addon, resolvedAt + 10 * maxAge))
         assertTrue(record.opensFinal && !addonOnly.opensFinal)
+        assertFalse("the record prints its host only", record.toString().contains("sig=1"))
+    }
+
+    @Test fun `the engine arms only a different file once its own first frame played`() {
+        val playing = "https://addon.example.net/resolve/e1"
+        assertTrue(BingePrefetchArmGate.engineAdmits(released = false, playbackStarted = true, playingUrl = playing, nextUrl = next))
+        assertFalse(BingePrefetchArmGate.engineAdmits(released = true, playbackStarted = true, playingUrl = playing, nextUrl = next))
+        assertFalse(BingePrefetchArmGate.engineAdmits(released = false, playbackStarted = false, playingUrl = playing, nextUrl = next))
+        assertFalse(BingePrefetchArmGate.engineAdmits(released = false, playbackStarted = true, playingUrl = null, nextUrl = next))
+        assertFalse("the playing file is never appended to itself",
+            BingePrefetchArmGate.engineAdmits(released = false, playbackStarted = true, playingUrl = next, nextUrl = next))
+    }
+
+    @Test fun `the arm's advance input is the end-of-episode branch's own way out`() {
+        fun advances(sleep: Boolean = false, local: Boolean = false, trailer: Boolean = false, cast: Boolean = false,
+                     runtime: Boolean = false, audio: Boolean = false, quality: Boolean = false, error: Boolean = false) =
+            BingePrefetchArmTick.autoplayAdvances(sleepAtEpisodeEnd = sleep, localSession = local, trailer = trailer,
+                castOwned = cast, runtimeMismatch = runtime, knownAudioMismatch = audio, qualityMismatch = quality,
+                hasError = error)
+        assertTrue(advances())
+        assertFalse("the end-of-episode sleep timer stops", advances(sleep = true))
+        assertFalse("a downloaded episode finishes through its own path", advances(local = true))
+        assertFalse(advances(trailer = true))
+        assertFalse("a cast session advances on the receiver", advances(cast = true))
+        assertFalse(advances(runtime = true))
+        assertFalse(advances(audio = true))
+        assertFalse(advances(quality = true))
+        assertFalse(advances(error = true))
     }
 
     @Test fun `the handoff line carries the prefetch label of its own load and a new end resets it`() {

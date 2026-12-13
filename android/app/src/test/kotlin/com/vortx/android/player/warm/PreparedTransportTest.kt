@@ -67,6 +67,28 @@ class PreparedTransportTest {
     }
 
     @Test
+    fun `capture boundaries match the Apple policy`() {
+        assertEquals("a token in the user name alone is a credential",
+            R.CREDENTIALS, capture(receipt(finalUrl = "https://secret@cdn.example/media")).rejection)
+        assertEquals(R.CREDENTIALS, capture(receipt(finalUrl = "https://:secret@cdn.example/media")).rejection)
+        assertEquals("a longer body than the size hint is another file",
+            R.SIZE, capture(receipt(total = 4_001L), size = 4_000L).rejection)
+        for (status in listOf(301, 303, 307, 308)) {
+            assertNull("$status", capture(receipt(hops = listOf(TransportReceipt.Hop(status, "addon.example", "cdn.example")))).rejection)
+        }
+        assertEquals("a 304 is not a redirect", R.NO_REDIRECT,
+            capture(receipt(hops = listOf(TransportReceipt.Hop(304, "addon.example", "cdn.example")))).rejection)
+    }
+
+    @Test
+    fun `one age rule for adoption and for the frozen prefetch URL`() {
+        assertTrue(PreparedTransportPolicy.isFresh(resolvedAtMs = 1_000L, nowMs = 1_000L))
+        assertTrue(PreparedTransportPolicy.isFresh(resolvedAtMs = 1_000L, nowMs = 1_000L + 599_999L))
+        assertFalse(PreparedTransportPolicy.isFresh(resolvedAtMs = 1_000L, nowMs = 1_000L + 600_000L))
+        assertFalse("a clock that moved backwards", PreparedTransportPolicy.isFresh(resolvedAtMs = 1_000L, nowMs = 999L))
+    }
+
+    @Test
     fun `the advance adopts only a fresh capture of the consumed episode and link while the switch is on`() {
         val transport = requireNotNull(capture(receipt()).transport)
         fun adopted(t: PreparedTransport? = transport, ep: String = "ep2", src: String = source,
@@ -133,6 +155,21 @@ class PreparedTransportTest {
         fallback.arm(4L)
         fallback.clear()
         assertFalse(fallback.takeFallback(4L, hasStartedPlaying = false))
+    }
+
+    @Test
+    fun `only this load's own error end of the final URL spends the fallback`() {
+        val fallback = PreparedTransportFallback<Long>()
+        fun take(error: Boolean = true, opensFinal: Boolean = true, started: Boolean = true, played: Boolean = false) =
+            fallback.takeFallback(5L, hasStartedPlaying = played, errorEnd = error, opensFinal = opensFinal, fileStarted = started)
+        fallback.arm(5L)
+        assertFalse("the previous file's END_FILE, queued before this START_FILE, never spends it", take(started = false))
+        assertFalse("an end of file is not a failed open", take(error = false))
+        assertFalse("an add-on link load has nothing to fall back from", take(opensFinal = false))
+        assertTrue("none of those spent the arm", take())
+        assertFalse(take())
+        fallback.arm(6L)
+        assertFalse(fallback.takeFallback(6L, hasStartedPlaying = true, errorEnd = true, opensFinal = true, fileStarted = true))
     }
 
     @Test

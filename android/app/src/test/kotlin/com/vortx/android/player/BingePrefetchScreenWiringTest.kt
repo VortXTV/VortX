@@ -36,8 +36,11 @@ class BingePrefetchScreenWiringTest {
 
     @Test fun `the advance input mirrors the end-of-episode branch, the host owning the queue and the resolver`() {
         val tick = screen.substringAfter("// NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt)").substringBefore("\n            }\n")
-        listOf("!sleepAtEpisodeEnd", "!isLocalSession", "!currentPlayable.isTrailer", "!castOwned", "!runtimeMismatch",
-            "!knownAudioMismatch", "!qualityMismatch", "!s.hasError").forEach { assertTrue(it, tick.contains(it)) }
+        assertTrue(tick.contains("autoplayAdvances = BingePrefetchArmTick.autoplayAdvances("))
+        listOf("sleepAtEpisodeEnd = sleepAtEpisodeEnd", "localSession = isLocalSession",
+            "trailer = currentPlayable.isTrailer", "castOwned = castOwned", "runtimeMismatch = runtimeMismatch",
+            "knownAudioMismatch = knownAudioMismatch", "qualityMismatch = qualityMismatch", "hasError = s.hasError",
+        ).forEach { assertTrue(it, tick.contains(it)) }
         // Android's binge boundary prompt pauses the next episode after it opened, so it never stops the advance.
         val gate = File("src/main/kotlin/com/vortx/android/player/BingePrefetchHandoff.kt").readText()
             .substringAfter("object BingePrefetchArmTick")
@@ -66,9 +69,9 @@ class BingePrefetchScreenWiringTest {
     @Test fun `an accepted episode the engine already opens parks the engine before the new session key`() {
         val accept = screen.substringAfter("publishState = { accepted, acknowledgePublished ->")
             .substringBefore("acknowledgePublished()")
-        val carry = accept.indexOf("engine.adoptsNextEpisodePrefetch(it.playable)")
+        val carry = accept.indexOf("if (BingePrefetchCarry.parks(engine.adoptsNextEpisodePrefetch(it.playable)) {\n" +
+            "                        engineHolder.compareAndSet(engine, null)\n                    }) {")
         assertTrue(carry >= 0)
-        assertTrue(accept.contains("engineHolder.compareAndSet(engine, null)"))
         assertTrue(accept.contains("resourceReleaseGate.park(accepted.sessionKey, engine) { engine.release() }"))
         assertTrue("the holder is emptied before the old key's release runs",
             carry < accept.indexOf("sourceSwitchState = accepted"))
@@ -80,9 +83,10 @@ class BingePrefetchScreenWiringTest {
         assertTrue("the claim sits inside the construction reservation",
             build.indexOf("resourceReleaseGate.beginConstruction()") < build.indexOf("resourceReleaseGate.claimParked(playbackSessionKey)"))
         val claim = build.substringAfter("resourceReleaseGate.claimParked(playbackSessionKey)").substringBefore("} else if (wantsMpv)")
-        assertTrue(claim.contains("(it !is ExoPlayerEngine) == wantsMpv"))
-        assertTrue(claim.contains("resumeAt < 0L"))
-        assertTrue(claim.contains("it.adoptsNextEpisodePrefetch(currentPlayable)"))
+        assertTrue(claim.contains("if (BingePrefetchCarry.takes(routeMatches = (it !is ExoPlayerEngine) == wantsMpv, " +
+            "resumeAtMs = resumeAt,\n                    admitted = downloadAdmissionCurrent()) { it.adoptsNextEpisodePrefetch(currentPlayable) }"))
+        assertTrue("a carried engine starts from this mount's 1.0x, 0 s and Hardware before its load",
+            claim.indexOf("BingePrefetchCarry.resetPlaybackState(carried)") in 0 until claim.indexOf("prepareAndLoadEngine("))
         assertTrue("a stale carry is released and accounted", claim.contains("resourceReleaseGate.decoderReleased()"))
         assertFalse("the carried decoder is already bound", claim.contains("decoderBound()"))
         assertFalse("the carried engine keeps its mount's owner", claim.contains("bindPlaybackOwner"))

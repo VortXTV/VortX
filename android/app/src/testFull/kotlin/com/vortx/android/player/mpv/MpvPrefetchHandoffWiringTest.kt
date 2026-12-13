@@ -34,9 +34,28 @@ class MpvPrefetchHandoffWiringTest {
         assertTrue(player.contains("arrayOf(\"playlist-remove\", index.toString())"))
         val arm = player.substringAfter("override fun armNextEpisodePrefetch(next: Playable): Boolean {")
             .substringBefore("\n    }\n")
-        assertTrue(arm.contains("prefetchHandoff.arm(owner, target, prefetchRequestIdentityMatches(playing, next), prefetchCommands)"))
-        assertTrue(arm.contains("BingePrefetchArmRecord(next.watchPartyVideoId, next.url, target)"))
-        assertTrue("the arm waits for the playing file's first frame", arm.contains("!playbackStarted"))
+        assertTrue(arm.contains("prefetchHandoff.arm(owner, target, prefetchRequestIdentityMatches(playing, next),\n" +
+            "                diskCacheArmed = diskCacheArmed, sink = prefetchCommands)"))
+        assertTrue("the record keeps when its final URL was captured",
+            arm.contains("BingePrefetchArmRecord(next.watchPartyVideoId, next.url, target,\n" +
+                "                        resolvedAtMs = if (target != next.url) next.transportResolvedAtMs else null)"))
+        assertTrue("the arm waits for the playing file's first frame and never appends the playing file",
+            arm.contains("if (!BingePrefetchArmGate.engineAdmits(released.get(), playbackStarted, playing?.url, next.url)) return false"))
+    }
+
+    @Test fun `the disk cache flag is the option set this core was built with`() {
+        val init = player.substringAfter("    init {").substringBefore("for ((name, value) in SubtitleStyle.current(appContext)")
+        assertTrue(init.contains("val diskCache = MpvConfig.diskCacheOptions(appContext)"))
+        assertTrue(init.contains("for ((name, value) in diskCache)"))
+        assertTrue(init.contains("diskCacheArmed = BingePrefetchConfig.diskCacheArmed(diskCache)"))
+    }
+
+    @Test fun `the carry asks the frozen record whether mpv can still adopt its fresh open`() {
+        val adopts = player.substringAfter("override fun adoptsNextEpisodePrefetch(next: Playable): Boolean {")
+            .substringBefore("\n    }\n")
+        assertTrue(adopts.contains("record.adopts(next.watchPartyVideoId, next.url, reusable, transportNowMs())"))
+        assertTrue(adopts.contains("val reusable = prefetchHandoff.armed?.url ?: prefetchHandoff.prefetchedUrl"))
+        assertTrue(player.contains("private fun transportNowMs(): Long = System.nanoTime() / 1_000_000L"))
     }
 
     @Test fun `the advance opens the frozen armed URL, then completes the replace before restoring its cap`() {
@@ -46,7 +65,9 @@ class MpvPrefetchHandoffWiringTest {
         assertTrue(replace.indexOf("completeReplace") < replace.indexOf("reapplyDemuxerMaxBytes()"))
         val targetFn = player.substringAfter("private fun prefetchTarget(playable: Playable): String")
             .substringBefore("\n    }\n")
-        assertTrue(targetFn.contains("prefetchRecord?.target(playable.watchPartyVideoId, playable.url) { loadTarget(playable) }"))
+        assertTrue(targetFn.contains("prefetchRecord?.target(playable.watchPartyVideoId, playable.url, reusable, transportNowMs()) {\n" +
+            "                loadTarget(playable)\n            }"))
+        assertTrue(targetFn.contains("val reusable = prefetchHandoff.armed?.url ?: prefetchHandoff.prefetchedUrl"))
         assertTrue(player.contains("override fun opensFinalTransport(playable: Playable): Boolean = prefetchTarget(playable) != playable.url"))
     }
 
@@ -56,7 +77,8 @@ class MpvPrefetchHandoffWiringTest {
 
     @Test fun `every demuxer-max-bytes write passes through the clamp`() {
         val cap = player.substringAfter("private fun applyReadAheadCap(bytes: Long) {").substringBefore("\n    }\n")
-        assertTrue(cap.contains("prefetchHandoff.clamp(bytes)"))
+        assertTrue(cap.contains("requestedDemuxerMaxBytes = bytes\n            prefetchHandoff.clamp(bytes)\n        }.toString()"))
+        assertTrue(cap.contains("runCatching { mpv.setPropertyString(OPT_DEMUXER_MAX_BYTES, value) }"))
         assertEquals(2, Regex("setPropertyString\\(OPT_DEMUXER_MAX_BYTES").findAll(player).count())
     }
 
@@ -67,8 +89,9 @@ class MpvPrefetchHandoffWiringTest {
         assertTrue(player.contains("PROP_TIME_POS -> {") && player.contains("observePrefetchCache()"))
         val seek = player.substringAfter("private fun seekLeavesPrefetchCache(targetSeconds: Double) {")
             .substringBefore("\n    }\n")
-        assertTrue(seek.contains("MpvDemuxerCacheState.seekableStart("))
-        assertTrue(seek.contains("prefetchHandoff.observeSeekOutOfCache()"))
+        assertTrue("the handoff decides from the target and the parsed cached start",
+            seek.contains("prefetchHandoff.observeSeek(targetSeconds,\n" +
+                "                MpvDemuxerCacheState.seekableStart(mpv.getPropertyString(PROP_DEMUXER_CACHE_STATE))) != null"))
         assertTrue(player.substringAfter("override fun seekTo(positionMs: Long) {").substringBefore("\n    }\n")
             .contains("seekLeavesPrefetchCache("))
         assertTrue(player.substringAfter("override fun seekBy(deltaMs: Long) {").substringBefore("\n    }\n")
@@ -77,13 +100,19 @@ class MpvPrefetchHandoffWiringTest {
 
     @Test fun `the kept-open file's end is synthesized once from eof-reached`() {
         assertTrue(player.contains("mpv.observeProperty(PROP_EOF_REACHED, MPVLib.Format.FLAG)"))
-        val synth = player.substringAfter("private fun synthesizeKeptOpenEof() {").substringBefore("\n    }\n")
-        assertTrue(synth.contains("MpvEofDedupe.synthesizes(eofReached = true, keptOpenOwner = prefetchHandoff.armed?.owner"))
-        assertTrue(synth.contains("eofDedupe.claim(owner)"))
+        assertTrue("the flag's value reaches the pure decision",
+            player.contains("PROP_EOF_REACHED -> synthesizeKeptOpenEof(eofReached = value)"))
+        val synth = player.substringAfter("private fun synthesizeKeptOpenEof(eofReached: Boolean) {").substringBefore("\n    }\n")
+        assertTrue(synth.contains("eofDedupe.keptOpenEnd(eofReached, keptOpenOwner = prefetchHandoff.armed?.owner, owner = owner)"))
         assertTrue(synth.contains("terminalGate.onTerminal(MpvTerminalEvent(MpvTerminalReason.EOF))"))
         val terminal = player.substringAfter("override fun eventTerminal(event: MpvTerminalEvent) {")
             .substringBefore("val applied = terminalGate.onTerminal(event)")
-        assertTrue("a real end after the synthesized one counts once", terminal.contains("eofDedupe.claimed == "))
+        assertTrue("a real end after the synthesized one counts once", terminal.contains(
+            "if (synchronized(prefetchLock) { eofDedupe.swallowsTerminal(event.reason == MpvTerminalReason.EOF, subtitleLoadGeneration.get()) }) return"))
+        assertTrue("the final URL fallback runs only for this load's own error end", terminal.contains(
+            "finalTransportFallback.takeFallback(subtitleLoadGeneration.get(), playbackStarted,\n" +
+                "                    errorEnd = event.reason == MpvTerminalReason.ERROR, opensFinal = origin != null,\n" +
+                "                    fileStarted = finalTransportStarted)"))
     }
 
     @Test fun `mpv starting the appended entry by itself is removed, release forgets the handoff`() {

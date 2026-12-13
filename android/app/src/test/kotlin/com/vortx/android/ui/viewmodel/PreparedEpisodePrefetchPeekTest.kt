@@ -94,6 +94,8 @@ class PreparedEpisodePrefetchPeekTest {
         assertTrue(peek.contains("admitsPreparedEpisode("))
         assertTrue(peek.contains("PreparedTransportPolicy.adoptedUrl("))
         assertTrue(peek.contains("playbackLease = null"))
+        assertTrue("the arm record ages an adopted final URL from its capture time",
+            peek.contains("transportResolvedAtMs = peek.transport?.resolvedAtMs?.takeIf { adopted != null }"))
         val claim = model.substringAfter("private fun preparedEpisodeResolution(").substringBefore("val previousEpisode")
         assertTrue("the claim and the peek share one admission", claim.contains("admitsPreparedEpisode("))
     }
