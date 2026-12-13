@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -40,7 +42,10 @@ import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import java.time.Duration
+import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 
 private data class LibraryLocation(
     val title: String,
@@ -75,6 +80,16 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
             failed = true
         }
     }
+    // Expire finished programmes locally. Only a viewer action may request another TV page.
+    val result = page
+    var visibleRows by remember(result) { mutableStateOf(result?.rows.orEmpty()) }
+    LaunchedEffect(result) {
+        for (end in result?.rows.orEmpty().mapNotNull { it.endsAt }.distinct().sorted()) {
+            delay(Duration.between(Instant.now(), end).toMillis() + 1)
+            val now = Instant.now()
+            visibleRows = visibleRows.filter { it.endsAt == null || it.endsAt > now }
+        }
+    }
     val colors = VortXTheme.colors
     val gap = VortXTheme.spacing.sm
     Scaffold(
@@ -101,34 +116,39 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
                 Text(name, style = VortXTheme.type.label.copy(color = colors.textSecondary))
             }
             if (here.shelves.size > 1) {
-                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(gap)) {
                     here.shelves.forEachIndexed { index, destination ->
                         Chip(label = destination.label, selected = here.selected == index, onClick = {
-                            if (library.current()) location = here.copy(selected = index, offsets = listOf(0))
+                            if (here === location && library.current()) location = here.copy(selected = index, offsets = listOf(0))
                         })
                     }
                 }
             }
-            val result = page
+            if (shelf.television) {
+                Text("Listings only. Use your server to watch or manage recordings.",
+                    style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            }
             if (here.offsets.size > 1 || result?.next != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
                     Chip("Previous", selected = false, enabled = here.offsets.size > 1, onClick = {
-                        if (library.current()) location = here.copy(offsets = here.offsets.dropLast(1))
+                        if (here === location && library.current()) location = here.copy(offsets = here.offsets.dropLast(1))
                     })
                     Text("Page ${here.offsets.size}", style = VortXTheme.type.label)
                     Chip("Next", selected = false, enabled = result?.next != null, onClick = {
                         val next = result?.next
-                        if (next != null && library.current()) location = here.copy(offsets = here.offsets + next)
+                        if (next != null && here === location && result === page && library.current()) {
+                            location = here.copy(offsets = here.offsets + next)
+                        }
                     })
                 }
             }
             when {
                 failed -> Text("Couldn’t read this page. Check the server and refresh.", style = VortXTheme.type.body)
                 result == null -> CircularProgressIndicator(color = colors.accent)
-                result.rows.isEmpty() -> Text("No available titles or folders on this page.", style = VortXTheme.type.body)
+                visibleRows.isEmpty() -> Text(result.emptyMessage, style = VortXTheme.type.body)
                 else -> key(here, refresh) {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(gap)) {
-                        items(result.rows) { row ->
+                        items(visibleRows) { row ->
                             LibraryCard(row) {
                                 if (library.current() && here === location && result === page) {
                                     location = LibraryLocation(row.title, row.shelves, parent = here)
