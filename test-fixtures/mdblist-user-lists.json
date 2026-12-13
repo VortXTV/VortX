@@ -380,6 +380,31 @@
       },
       "body": "",
       "expected": "unavailable"
+    },
+    {
+      "name": "five minute limit that also carries the daily headers",
+      "status": 429,
+      "headers": {
+        "Retry-After": "120",
+        "X-RateLimit-Limit": "1000",
+        "X-RateLimit-Remaining": "412",
+        "X-RateLimit-Reset": "1765670400"
+      },
+      "body": {
+        "error": "API rate limit exceeded!"
+      },
+      "expected": "rateLimited"
+    },
+    {
+      "name": "daily limit told only by the quota header",
+      "status": 429,
+      "headers": {
+        "X-RateLimit-Limit": "1000",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "1765670400"
+      },
+      "body": "Too Many Requests",
+      "expected": "dailyLimit"
     }
   ],
   "selection": [
@@ -474,6 +499,163 @@
     {
       "raw": "{\"ids\":[1]}",
       "expected": []
+    }
+  ],
+  "refreshIntervalMs": 1800000,
+  "credentialChanges": [
+    {
+      "name": "same key after a sync with nothing chosen",
+      "previous": "a",
+      "current": "a",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": false,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "same key after a sync with lists chosen",
+      "previous": "a",
+      "current": "a",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "same key while the picker is open",
+      "previous": "a",
+      "current": "a",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": true,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "a key seen for the first time with nothing chosen",
+      "previous": null,
+      "current": "a",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": false
+    },
+    {
+      "name": "a new key with lists chosen",
+      "previous": "a",
+      "current": "b",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": true
+    },
+    {
+      "name": "a new key while the picker is open",
+      "previous": "a",
+      "current": "b",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": true,
+      "dropRows": true,
+      "reload": true
+    },
+    {
+      "name": "a new key with nothing chosen and the picker closed",
+      "previous": "a",
+      "current": "b",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": false
+    },
+    {
+      "name": "the key cleared with lists chosen",
+      "previous": "a",
+      "current": null,
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": true
+    },
+    {
+      "name": "no key before or after",
+      "previous": null,
+      "current": null,
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": true,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "a Kids profile",
+      "previous": "a",
+      "current": null,
+      "kids": true,
+      "shownLists": true,
+      "pickerOpen": true,
+      "dropRows": true,
+      "reload": false
+    },
+    {
+      "name": "back from Kids with lists chosen",
+      "previous": null,
+      "current": "a",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": true
+    }
+  ],
+  "autoRefresh": [
+    {
+      "name": "never refreshed with lists chosen",
+      "lastRefreshMs": null,
+      "nowMs": 0,
+      "shownLists": true,
+      "expected": true
+    },
+    {
+      "name": "nothing chosen",
+      "lastRefreshMs": null,
+      "nowMs": 0,
+      "shownLists": false,
+      "expected": false
+    },
+    {
+      "name": "refreshed a minute ago",
+      "lastRefreshMs": 0,
+      "nowMs": 60000,
+      "shownLists": true,
+      "expected": false
+    },
+    {
+      "name": "just under half an hour",
+      "lastRefreshMs": 0,
+      "nowMs": 1799999,
+      "shownLists": true,
+      "expected": false
+    },
+    {
+      "name": "half an hour",
+      "lastRefreshMs": 0,
+      "nowMs": 1800000,
+      "shownLists": true,
+      "expected": true
+    },
+    {
+      "name": "a clock that went backwards",
+      "lastRefreshMs": 1800000,
+      "nowMs": 0,
+      "shownLists": true,
+      "expected": true
     }
   ],
   "copy": {
