@@ -1837,6 +1837,11 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       : undefined,
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
+    // The original listing carries the add-on and viewer generation. A removed provider
+    // or a profile round trip retires only series memory, without interrupting the video.
+    seriesSubtitleCurrent: owner && meta?.type === "series" && meta.id === owner.id && episode && !liveProgramme && !kids
+      ? () => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
+        !!owner.sourcesCurrent?.() && !!owner.listingCurrent?.() : undefined,
     fallbacks,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
     // A media address alone can belong to different rows. Keep the installation and file

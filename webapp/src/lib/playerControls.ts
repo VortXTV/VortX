@@ -129,6 +129,7 @@ export interface PlayerControlsCtx {
   subtitleMenu?: () => {
     tracks: TextTrack[];
     reason: string;
+    series?: { remember?: () => boolean; forget?: () => boolean };
     matches?: ReadonlyMap<TextTrack, {
       origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined;
     }>;
@@ -782,6 +783,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   let audioChoices: (() => void)[] = [];
   let subtitleChoices: TextTrack[] = [];
+  let seriesButtons: { remember?: () => boolean; forget?: () => boolean } | undefined;
   const explanation = (reason?: string) => reason ? `<div class="pl-menu-empty">${escapeHtml(reason)}</div>` : "";
   // Remove only this read-only section. Rebuilding the menu would detach the focused TV control.
   let sourceRetired = false;
@@ -894,6 +896,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (next < 0) focused.action = "player-subtitle";
     }
     subtitleChoices = tracks;
+    seriesButtons = selection?.series;
+    const series = (seriesButtons?.remember
+      ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-remember">Remember this subtitle for this series<span class="pl-menu-detail">On this device. Uses your preferences if unavailable.</span></button>'
+      : "") + (seriesButtons?.forget
+      ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-forget">Forget series subtitle</button>' : "");
     const anyShowing = tracks.some((t) => t.mode === "showing");
     const rows = menuItems([{ label: "Off", value: "-1", active: !anyShowing }], "player-subtitle") +
       tracks.map((track, i) => {
@@ -935,7 +942,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       ? `<button class="pl-menu-item" role="menuitem" data-action="player-subtitle-file">${escapeHtml(TIMING_COPY.R_ADD_FILE)}</button>`
       : "";
     subsMenu.innerHTML =
-      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${rows}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
+      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
       legacy + timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
@@ -1111,6 +1118,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         repair = repairLegacyCaptions(repairTarget, active.cues);
         if (!repair) showTimingNotice("This subtitle could not be repaired.");
       }
+      buildSubsMenu();
+    } else if (action === "player-series-remember" || action === "player-series-forget") {
+      if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;
+      const remember = action === "player-series-remember";
+      const saved = (remember ? seriesButtons?.remember : seriesButtons?.forget)?.();
+      showTimingNotice(saved ? (remember ? "Series choice saved." : "Series choice removed.") : "Could not update this series choice.");
       buildSubsMenu();
     } else if (action === "player-subtitle" || action === "player-subtitle-remove") {
       if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;

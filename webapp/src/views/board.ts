@@ -5,6 +5,7 @@ import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { icon } from "../lib/icons";
 import { continueWatching, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
+import { catalogLayout } from "./catalogLayout";
 import { personaliseBoard } from "./homePersonalisation";
 import { canDisplaySavedPosters, onSessionAuthority, sessionOwner } from "../lib/vault";
 
@@ -36,16 +37,24 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
   }
   // Skip hidden rails, but keep the ORIGINAL index so loadBoard's rail-body-${i} lookups stay aligned
   // (a hidden rail simply has no body element, so loadBoard skips it).
-  const rails = refs
-    .map((ref, i) => {
-      if (isRailHidden(railKey(ref))) return "";
-      const title = escapeHtml(railTitle(ref));
+  const layout = order.bound ? catalogLayout(refs) : undefined;
+  const rails = (layout?.indices ?? refs.map((_, i) => i))
+    .map(i => {
+      const ref = refs[i];
+      if (layout?.hidden.has(i) || isRailHidden(railKey(ref))) return "";
+      const title = escapeHtml(layout?.names[i] ?? railTitle(ref));
       return `
       <section class="rail-section" aria-labelledby="rail-${i}">
         <div class="rail-head">
           <h2 class="rail-title" id="rail-${i}">${title}</h2>
           <button type="button" id="feature-${i}" data-feature class="board-unhide" hidden aria-label="Feature ${title} from ${escapeHtml(libraryText(ref.addon.manifest.name) ? ref.addon.manifest.name : "catalog")}">Feature</button>
           <button class="rail-hide" data-action="hide-rail" data-rail-key="${escapeHtml(railKey(ref))}" title="Hide this row" aria-label="Hide ${title}">×</button>
+        </div>
+        <div class="board-tools" data-catalog-controls hidden role="group" aria-labelledby="rail-${i}">
+          <button class="board-unhide" id="catalog-up-${i}" type="button">Move up</button>
+          <button class="board-unhide" id="catalog-down-${i}" type="button">Move down</button>
+          <input class="search-input" id="catalog-name-${i}" aria-label="Row name, leave blank to restore" maxlength="60" autocomplete="off" placeholder="${escapeHtml(railTitle(ref))}">
+          <button class="board-unhide" id="catalog-save-${i}" type="button">Save name</button>
         </div>
         <div class="rail" id="rail-body-${i}" role="list">${railSkeleton()}</div>
       </section>`;
@@ -54,11 +63,14 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
   const hidden = hiddenRailCount();
   const tools = `<div class="board-tools">
     <span id="home-status" role="status"></span>
+    <button class="board-unhide" id="edit-catalogs" type="button" aria-expanded="false" hidden>Edit rows</button>
+    <button class="board-unhide" id="catalog-reset" type="button" hidden>Reset order and names</button>
+    <span id="catalog-status" role="status"></span>
     <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
     <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
   host.innerHTML = `<div class="board">${tools}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? continueWatchingRail() : ""}${topPicksPlaceholder()}${rails}</div>`;
-  return order;
+  return { ...order, layout };
 }
 
 function topPicksPlaceholder(): string {
@@ -91,7 +103,9 @@ function continueWatchingRail(): string {
 }
 
 /** Fetch each catalog and paint its rail; bad add-ons leave an empty rail rather than failing Home. */
-export async function loadBoard(addons: Addon[], order = addonOrder(addons, "catalog", "home")): Promise<void> {
+export async function loadBoard(addons: Addon[], order: ReturnType<typeof addonOrder> & {
+  layout?: ReturnType<typeof catalogLayout>;
+} = addonOrder(addons, "catalog", "home")): Promise<void> {
   const generation = ++boardGeneration;
   releaseBoard?.();
   const refs = homeCatalogs(order.addons);
@@ -115,6 +129,7 @@ export async function loadBoard(addons: Addon[], order = addonOrder(addons, "cat
     }
   };
   if (!current()) { retire(); return; }
+  order.layout?.bind(current, railTitle);
   const board = personaliseBoard(metadata, refs, current, posterCard, mountFeatured, retire);
   releaseBoard = board.dispose;
   await Promise.all(

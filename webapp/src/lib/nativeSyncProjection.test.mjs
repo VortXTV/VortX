@@ -84,3 +84,21 @@ test("known native/host schema, authenticated scope, unique owner and exact acti
   delete Object.values(register)[0].clock;
   assert.throws(() => projectNativeSync(hostDocument));
 });
+
+test("authenticated discovery supplies only bounded opaque catalogue layout keys without editing the carrier", async () => {
+  const { catalogLayoutDigest } = await import("./nativeSyncProjection.ts");
+  const doc = structuredClone(fixture.cases[0].document);
+  const { ownerProfileId, scope } = doc.nativeSync;
+  const address = "https://test.invalid/private/config/manifest.json|series|row";
+  const value = { catalogOrder: [address], hiddenCatalogs: [address], filtersData: "unrelated" };
+  doc.nativeHostPreferences = { schemaVersion: 1, scope, ownerProfileId, profiles: { [ownerProfileId]: { fields: {
+    discovery: { value, clock: 1, actor: "11111111-2222-3333-4444-555555555555" },
+  } } }, globals: { fields: {} } };
+  const before = structuredClone(doc);
+  const layout = () => projectNativeSync(doc, scope).profiles.find(p => p.main).catalogLayout;
+  assert.deepEqual(layout(), { order: [catalogLayoutDigest(address)], hidden: [catalogLayoutDigest(address)] });
+  assert.doesNotMatch(JSON.stringify(layout()), /private|invalid|unrelated/);
+  assert.deepEqual(doc, before);
+  value.catalogOrder.push(23);
+  assert.equal(layout(), undefined);
+});

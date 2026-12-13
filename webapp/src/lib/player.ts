@@ -3,7 +3,8 @@ import type { ErrorData } from "hls.js";
 import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
 import { getSettings, type SubtitlesMode } from "./settings";
-import type { SubtitleTrack } from "./addon";
+import { subtitleInstallation, type SubtitleTrack } from "./addon";
+import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import { isLiveType } from "./liveGuide";
@@ -68,6 +69,7 @@ export interface PlayOptions {
   live?: boolean;
   subtitles?: Promise<SubtitleTrack[]>;
   subtitleEpisode?: SubtitleEpisode;
+  seriesSubtitleCurrent?: () => boolean;
   /** Best-first alternative sources (from streamRanking.playbackFallbacks) to auto-advance to when the
    *  current source fails to decode or plays silently. Includes the current url as its first entry. */
   fallbacks?: string[];
@@ -401,6 +403,49 @@ async function mountAndLoad(
   // What the play session showed on the source before this one (a fallback): that file is shown again here
   // instead of the language policy's pick, and the session's timing is applied to it.
   const restoreChoice = subtitleTiming?.choice ?? null;
+  const seriesCurrent = opts.seriesSubtitleCurrent;
+  const series = opts.live || !seriesCurrent ? undefined :
+    seriesSubtitles(opts.item, opts.subtitleEpisode, () => ownsPlay() && seriesCurrent());
+  let seriesPick: TextTrack | null = null;
+  let listing: readonly SubtitleTrack[] = [];
+  let filesSettled = !opts.subtitles;
+  const trackKey = (track: TextTrack) => {
+    if (!series || needsMemberChoice.has(track)) return;
+    const language = subtitleLanguage(track.language);
+    if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,3}$/.test(language) || primaryLanguage(language) === "und") return;
+    const role = [language, track.kind, forcedCaption(track) ? "forced" : "normal"];
+    const attached = sourceAppSubtitles.find(sub => sub.track === track);
+    if (attached) {
+      if (attached.archive || attached.index === undefined || !listing[attached.index]) return;
+      const owner = subtitleInstallation(listing[attached.index], opts.item!.resumeId!);
+      return owner && series.track(["addon", owner, ...role]);
+    }
+    if (!track.label?.trim() || track.label.length > 256 || /[\uD800-\uDFFF]/u.test(track.label)) return;
+    return series.track(["embedded", track.label, ...role]);
+  };
+  const singleMatch = (key: string) => {
+    const hits = selectableSubtitleTracks(vid).filter(track => trackKey(track) === key);
+    return hits.length === 1 ? hits[0] : undefined;
+  };
+  const allowedForSeries = (track: TextTrack) => {
+    const settings = getSettings();
+    return settings.subtitlesMode !== "off" && (settings.subtitlesMode !== "forced" || forcedCaption(track)) &&
+      keepingPreferredSubtitleLanguages([track], settings.subtitleLang, settings.subOnlyPreferred,
+        row => row.language, settings.subtitleFallbackLang, forcedCaption).length === 1;
+  };
+  const onlyShowing = (track: TextTrack) => {
+    const showing = selectableSubtitleTracks(vid).filter(row => row.mode === "showing");
+    return showing.length === 1 && showing[0] === track;
+  };
+  const seriesActions = (track: TextTrack | null) => {
+    if (!series?.current()) return;
+    const choice = series.choice;
+    const key = filesSettled && track && onlyShowing(track) && allowedForSeries(track) ? trackKey(track) : undefined;
+    const remember = key && key !== choice && singleMatch(key) === track ? () =>
+      !!track && onlyShowing(track) && allowedForSeries(track) && singleMatch(key) === track && series.save(key) : undefined;
+    const forget = choice ? () => series.choice === choice && series.save(null) : undefined;
+    return remember || forget ? { remember, forget } : undefined;
+  };
   const showOnly = (selected: TextTrack | null) => {
     for (const track of selectableSubtitleTracks(vid)) {
       track.mode = track === selected ? "showing" : "disabled";
@@ -496,7 +541,7 @@ async function mountAndLoad(
         return [track, { origin, local, language: subtitleLanguage(track.language), forced: forcedCaption(track),
           endSeconds: originalEnds.get(track) }] as const;
       }));
-      return { tracks, reason, matches };
+      return { tracks, reason, matches, series: seriesActions(active) };
     },
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
@@ -594,7 +639,6 @@ async function mountAndLoad(
     if (show) selectSubtitle(sub.track);
     else controller?.refreshSubtitles();
   };
-  let filesSettled = !opts.subtitles;
   const applyPolicy = (settled: boolean) => {
     if (!ownsPlay()) return;
     filesSettled = settled;
@@ -624,6 +668,19 @@ async function mountAndLoad(
     for (const track of tracks) if (needsMemberChoice.has(track)) track.mode = "disabled";
     let candidates = tracks.filter(track => !needsMemberChoice.has(track) && !sourceAppSubtitles.some(sub =>
       sub.track === track && sub.key.startsWith(SUBTITLE_KEY_PREFIXES.file)));
+    const remembered = settled && !restoreChoice && settings.subtitlesMode !== "off" ? series?.choice : undefined;
+    const match = remembered ? singleMatch(remembered) : undefined;
+    if (match && candidates.includes(match) && allowedForSeries(match)) {
+      showOnly(match);
+      seriesPick = explainedTrack = match;
+      subtitleReason = "Series choice";
+      return;
+    }
+    // A late duplicate can retire a match. Never reinterpret our own selection as a browser default.
+    if (seriesPick) {
+      seriesPick.mode = "disabled";
+      seriesPick = null;
+    }
     if (settings.subtitlesMode === "always" && !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang)) {
       // The old first-file fallback applies only to add-ons. Leave a browser default in place,
       // including a forced caption, and never infer a default from the first embedded track.
@@ -651,6 +708,7 @@ async function mountAndLoad(
     void opts.subtitles
       .then(async (subs) => {
         if (!ownsPlay()) return;
+        listing = subs;
         await addSubtitleTracks(vid, listedSubtitles(subs), ownsPlay, () => true, refreshSubtitles, onAttached, subs, applyPolicy,
           opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined));
       })

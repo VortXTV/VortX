@@ -816,3 +816,22 @@ test("a different viewer observed while reading the optional roles cannot start 
     assert.deepEqual(streamHosts(),[]);
   } finally { localStorage.getItem=read; }
 });
+
+test("a series subtitle choice retires on an add-on removal or a return to the same viewer", async () => {
+  for (const event of ["vortx:addons-changed", "vortx:profile-changed"]) {
+    globalThis.episodePlays=[];
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]')); await tick();
+    await handleDetailClick(find('[data-action="play-best"]')); await tick();
+    const [play]=episodePlays;
+    assert.equal(play.seriesSubtitleCurrent(),true);
+    if (event==="vortx:addons-changed") allow([A,B]);
+    else saved.set(selected,"two");
+    window.dispatchEvent(new Event(event));
+    allow(base);
+    saved.set(selected,"one");
+    window.dispatchEvent(new Event(event));
+    assert.equal(play.seriesSubtitleCurrent(),false);
+    closeDetail();
+  }
+});
