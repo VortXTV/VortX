@@ -112,3 +112,14 @@ test("a play that is closed before it loads does not hand its time to the next p
   assert.equal(current().currentTime, 600);
   player.close();
 });
+
+test("a late load from a play that was replaced cannot take the new play's time", async () => {
+  state.saved = 600;
+  await player.play("https://media.test/a.mp4", "Film", { item: ITEM, startSeconds: 90 });
+  const replaced = current();
+  await player.play("https://media.test/b.mp4", "Film", { item: ITEM, startSeconds: 30 });
+  loaded(replaced);
+  loaded(current());
+  assert.equal(current().currentTime, 30);
+  player.close();
+});
