@@ -63,6 +63,7 @@ class ProtectedNzbCommandsTest {
         var stopped: () -> String? = { """{"kind":"stopped"}""" }
         var launch: (String) -> String = { it }
         var command: (String) -> String? = { opened }
+        var repair: (ByteArray, ByteArray, ByteArray) -> ByteArray? = { _, _, _ -> error("Unexpected repair") }
         var instant = 0L
         val caller = Thread.currentThread()
         fun adapter(pause: suspend () -> Unit = {}) = ProtectedNzbCommands({ control, body ->
@@ -90,7 +91,7 @@ class ProtectedNzbCommandsTest {
                 "abandon" -> abandoned()
                 else -> command(op)
             }
-        }, { instant }, pause)
+        }, { instant }, pause, nativeRecover = { control, original, parity -> repair(control, original, parity) })
     }
 
     private suspend fun ProtectedNzbCommands.open(current: () -> Boolean = { true }) =
@@ -119,6 +120,110 @@ class ProtectedNzbCommandsTest {
                     { servers }, { UsenetDiskAllowance.bytes(-1L, free) to free })
             }, factory = factory,
         )
+    }
+
+    @Test fun recoveryUsesAFreshSavedOperationAndOnlyPublishesTheCurrentIndependentlyVerifiedFile() = runBlocking {
+        val expected = "0000ftypmp42fixture".toByteArray()
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(expected).joinToString("") { "%02x".format(it) }
+        val post = "c".repeat(64)
+        val packets = "PAR2\u0000PKT".toByteArray().copyOf(128)
+        val damaged = expected.copyOf().also { it[12] = 0 }
+        suspend fun exercise(mode: String, advertised: String? = "1") {
+            val fake = Fake()
+            val trial = Trial()
+            val runtime = trial.runtime { fake.adapter() }
+            var allowed = mode != "cancelled"
+            var repairs = 0
+            var publications = 0
+            var encoded: ByteArray? = null
+            var output: ByteArray? = null
+            if (advertised != null) fake.launch = { it.replace("\"raw\":true",
+                "\"raw\":true,\"selectedGapBytes\":1,\"downloadRecovery\":" + advertised) }
+            fake.command = {
+                assertEquals("submit", it)
+                val hashField = if (mode == "missingPost") "" else ",\"postHash\":\"$post\""
+                val gap = if (mode == "noGap") 0 else 1
+                val extra = if (mode == "conflict") ",\"selectedGapBytes\":0" else ""
+                """{"kind":"reply","status":200,"body":{"key":"$key"$hashField,"segmentHealth":{"missingParts":1$extra},"selectedGapBytes":$gap}}"""
+            }
+            fake.repair = { control, original, parity ->
+                repairs++
+                encoded = control
+                val proof = OHJson.Obj(control)
+                val create = OHJson.Obj(fake.payloads[fake.ops.indexOf("submit")])
+                val submit = fake.controls.single { it.text("op") == "submit" }
+                assertEquals("saved", submit.text("route"))
+                assertEquals(0L, OHJson.integer(submit.raw("requestedBytes")))
+                assertEquals(1L, OHJson.integer(create.raw("downloadRecovery")))
+                assertEquals("true", OHJson.utf8(create.raw("segmentHealth")))
+                assertEquals(trial.urls.single(), create.text("nzbUrl"))
+                assertFalse("nzbUrls" in create.keys)
+                assertEquals(setOf("version", "runtime", "owner", "operationId", "key", "postHash", "sha256",
+                    "requestedBytes", "freeBytes"), proof.keys)
+                assertEquals(1L, OHJson.integer(proof.raw("version")))
+                assertEquals(2L, OHJson.integer(create.raw("fileIdx")))
+                assertEquals(1L, OHJson.integer(create.obj("episode").raw("season")))
+                assertEquals(3L, OHJson.integer(create.obj("episode").raw("episode")))
+                assertEquals(create.text("operationId"), proof.text("operationId"))
+                assertEquals(submit.text("runtime"), proof.text("runtime"))
+                assertEquals(submit.text("owner"), proof.text("owner"))
+                assertEquals(key, proof.text("key"))
+                assertEquals(post, proof.text("postHash"))
+                assertEquals(hash, proof.text("sha256"))
+                assertEquals(5_000L, OHJson.integer(proof.raw("requestedBytes")))
+                assertEquals(10_000L, OHJson.integer(proof.raw("freeBytes")))
+                assertArrayEquals(damaged, original)
+                assertArrayEquals(packets, parity)
+                when (mode) {
+                    "stale" -> trial.revision++
+                    "cancel" -> allowed = false
+                    "oldSymbol" -> throw UnsatisfiedLinkError()
+                }
+                when (mode) {
+                    "corrupt" -> damaged.copyOf()
+                    "short" -> expected.copyOf(5)
+                    "denied" -> null
+                    else -> expected.copyOf()
+                }.also { output = it }
+            }
+            try {
+                val session = checkNotNull(runtime.await())
+                if (mode == "full") trial.free = 1L
+                val input = RecoveryInput(damaged.copyOf(), packets.copyOf(), hash)
+                val file = if (mode == "unselected") NativeNzbTransport.Selection()
+                    else NativeNzbTransport.Selection(2, null, 1, 3)
+                val saved = session.recover(trial.urls.single(), file,
+                    input, { allowed }) { bytes, container, live ->
+                    assertTrue(live())
+                    assertEquals("mp4", container)
+                    assertArrayEquals(expected, bytes)
+                    publications++
+                    true
+                }
+                runtime.settle()
+                val success = mode == "confirm"
+                assertEquals(mode, success, saved)
+                assertEquals(mode, if (success) 1 else 0, publications)
+                val submitted = mode !in setOf("full", "cancelled", "unsupported", "unselected")
+                assertEquals(mode, if (submitted) 1 else 0, fake.ops.count { it == "submit" })
+                assertEquals(mode, if (submitted && mode !in setOf("missingPost", "noGap", "conflict")) 1 else 0, repairs)
+                if (submitted) assertTrue("remove" in fake.ops || "retire" in fake.ops)
+                assertTrue(encoded?.all { it == 0.toByte() } != false)
+                assertTrue(output?.all { it == 0.toByte() } != false)
+                assertTrue(trial.diagnostics.isEmpty())
+                if (success) {
+                    val beforeForget = session.recoveryWitness()
+                    assertTrue(beforeForget())
+                    fake.command = { """{"kind":"forgotten","scope":"ownerMemory"}""" }
+                    session.beginForget().invoke()
+                    assertFalse(beforeForget())
+                    assertTrue(session.recoveryWitness().invoke())
+                }
+            } finally { runtime.stop(); runtime.settle(); trial.scope.cancel() }
+        }
+        for (version in listOf(null, "true", "1.0", "1e0", "\"1\"", "2")) exercise("unsupported", version)
+        for (mode in listOf("confirm", "missingPost", "noGap", "unselected", "oldSymbol", "cancelled", "full", "corrupt",
+            "short", "stale", "cancel", "denied", "conflict")) exercise(mode)
     }
 
     @Test fun optionalGapNumberNeverReachesThePlatformJsonParser() = runBlocking {

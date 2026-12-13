@@ -25,6 +25,13 @@ class ProtectedNzbHostInteropTest {
             val policy = requireNotNull(NativeNzbInputs.RestrictedSaved.from(listOf(reserve, primary)))
             assertTrue(initial.launch.permits(policy))
             assertTrue(initial.launch.preparationBudgetMs)
+            if (initial.launch.downloadRecovery) {
+                // No operation has been authorised. Even valid-sized buffers confer no authority.
+                assertTrue(initial.launch.selectedGapBytes)
+                val recovered = com.vortx.android.engine.VortxServer.nativeRecoverV1(
+                    "{}".toByteArray(), byteArrayOf(1), ByteArray(64))
+                assertTrue(recovered == null)
+            }
             assertTrue(commands.retire(initial))
             active = requireNotNull(commands.attach(initial) { true })
             assertNotEquals(initial.token, active.token)

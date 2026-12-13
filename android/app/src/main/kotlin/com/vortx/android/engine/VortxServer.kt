@@ -117,6 +117,9 @@ object VortxServer {
     /** Optional protected command ABI. Older builds do not export this symbol. */
     external fun nativeProtectedV1(control: ByteArray, body: ByteArray): String?
 
+    /** Optional, protected, in-process repair of two bounded user-selected buffers. */
+    external fun nativeRecoverV1(control: ByteArray, original: ByteArray, parity: ByteArray): ByteArray?
+
     // ---- Process-scoped lifecycle manager ----
 
     // Debug process opt-in only. Neither configuration refresh nor a failed launch can switch transports.

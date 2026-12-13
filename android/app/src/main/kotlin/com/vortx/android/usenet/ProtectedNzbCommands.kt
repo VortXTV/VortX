@@ -28,12 +28,16 @@ internal class ProtectedNzbCommands(
     },
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val pause: suspend () -> Unit = { delay(150L) },
+    private val nativeRecover: (ByteArray, ByteArray, ByteArray) -> ByteArray? = { control, original, parity ->
+        VortxServer.nativeRecoverV1(control, original, parity)
+    },
 ) {
     enum class Route(internal val wire: String) { SAVED("saved"), ADDON("addon") }
 
     class Launch(
         val runtime: String, val port: Int, private val savedEligibility: Boolean,
         private val savedBackup: Boolean, val selectedGapBytes: Boolean, val preparationBudgetMs: Boolean,
+        val downloadRecovery: Boolean = false,
     ) {
         fun permits(policy: NativeNzbInputs.RestrictedSaved): Boolean = savedEligibility &&
             (UsenetAutomaticUse.BACKUP !in policy.usage || savedBackup)
@@ -52,7 +56,7 @@ internal class ProtectedNzbCommands(
     }
 
     class Reply internal constructor(val status: Int, val body: ByteArray, val lease: Lease?, val selectedGapBytes: Long? = null)
-    class Lease internal constructor(private val finish: suspend (Boolean) -> Boolean) {
+    class Lease internal constructor(internal val operationId: String, private val finish: suspend (Boolean) -> Boolean) {
         suspend fun cancel(): Boolean = finish(false)
         suspend fun remove(): Boolean = finish(true)
     }
@@ -110,7 +114,8 @@ internal class ProtectedNzbCommands(
             attempt { caps.integer("savedProviderEligibility") } == 1L,
             attempt { caps.integer("savedProviderBackup") } == 1L,
             attempt { caps.integer("selectedGapBytes") } == 1L,
-            attempt { caps.integer("preparationBudgetMs") } == 1L)
+            attempt { caps.integer("preparationBudgetMs") } == 1L,
+            attempt { caps.integer("downloadRecovery") } == 1L)
     }
 
     suspend fun attach(after: Owner, isCurrent: () -> Boolean): Owner? =
@@ -225,6 +230,12 @@ internal class ProtectedNzbCommands(
         restricted: NativeNzbInputs.RestrictedSaved? = null,
         budget: NativeNzbRouting.LocalBudget = NativeNzbRouting.LocalBudget(),
         isCurrent: () -> Boolean = { true },
+    ): Reply? = submitOperation(owner, route, body, requestedBytes, freeBytes, disk, restricted, budget, false, isCurrent)
+
+    private suspend fun submitOperation(
+        owner: Owner, route: Route, body: ByteArray, requestedBytes: Long?, freeBytes: () -> Long?,
+        disk: (() -> Pair<Long?, Long?>)?, restricted: NativeNzbInputs.RestrictedSaved?,
+        budget: NativeNzbRouting.LocalBudget, recovery: Boolean, isCurrent: () -> Boolean,
     ): Reply? {
         if (body.size > MAX_BODY || !owner.slots.tryAcquire()) return null
         val operation = Operation(owner)
@@ -238,6 +249,12 @@ internal class ProtectedNzbCommands(
                     withContext(Dispatchers.IO) {
                         val create = Obj(input)
                         require(create.keys.all { it in CREATE_FIELDS } && "servers" in create.keys)
+                        if (recovery) {
+                            require(owner.launch.downloadRecovery && owner.launch.selectedGapBytes &&
+                                route == Route.SAVED && restricted == null && requestedBytes == 0L && disk == null &&
+                                "nzbUrl" in create.keys && "nzbUrls" !in create.keys && create.enabled("segmentHealth"))
+                            create.number("downloadRecovery", 1)
+                        }
                         if (restricted != null) {
                             require(route == Route.SAVED && owner.launch.permits(restricted) &&
                                 create.strings("servers") == restricted.servers && restricted.servers.size == restricted.usage.size)
@@ -297,7 +314,7 @@ internal class ProtectedNzbCommands(
                         val lease = if (status == 200) {
                             require("error" !in result.keys)
                             operation.key = result.text("key").also { require(KEY.matches(it)) }
-                            Lease { remove -> finish(operation, remove) }
+                            Lease(operation.id) { remove -> finish(operation, remove) }
                         } else null
                         // Keep optional numbers out of platform JSON. Even an overflowing exponent
                         // must leave the key and structural report usable.
@@ -317,6 +334,44 @@ internal class ProtectedNzbCommands(
         } finally {
             input.fill(0)
             if (!delivered && operation.sent) compensate(operation) else owner.slots.release()
+        }
+    }
+
+    /** Always acquire a fresh saved-provider operation. No playback handle is accepted.
+     * The session owns cleanup, including cancellation while the JNI call is busy. */
+    suspend fun recover(
+        owner: Owner, body: ByteArray, input: RecoveryInput, disk: () -> Pair<Long?, Long?>,
+        bind: (Lease?) -> Unit, permitted: () -> Boolean,
+    ): ByteArray? {
+        fun allowed() = owner.launch.downloadRecovery && owner.launch.selectedGapBytes && current(owner) && permitted()
+        if (!allowed() || !input.valid() || input.allowance(disk()) == null) return null
+        val reply = submitOperation(owner, Route.SAVED, body, 0L, { null }, null, null,
+            NativeNzbRouting.LocalBudget(), true, ::allowed) ?: return null
+        bind(reply.lease)
+        return try {
+            val lease = reply.lease ?: return null
+            val result = Obj(reply.body)
+            val gap = reply.selectedGapBytes ?: return null
+            if (result.keys != setOf("key", "postHash", "segmentHealth") ||
+                gap !in 1L until input.original.size.toLong() ||
+                NativeNzbTransport.selectedMissingParts(reply.body.toString(Charsets.UTF_8)) == null) return null
+            val post = attempt { result.identifier("postHash", 64) } ?: return null
+            val key = attempt { result.identifier("key", 32) } ?: return null
+            val (requested, free) = input.allowance(disk()) ?: return null
+            val control = Obj().number("version", 1).field("runtime", owner.runtime).field("owner", owner.token)
+                .field("operationId", lease.operationId).field("key", key).field("postHash", post)
+                .field("sha256", input.digest).number("requestedBytes", requested).number("freeBytes", free).encoded()
+            try {
+                currentCoroutineContext().ensureActive()
+                if (!allowed() || control.size > MAX_CONTROL) return null
+                // Never hold the ordinary control mutex across the solver. The watcher can remove
+                // this exact operation on cancellation, sign-out or a provider change.
+                attempt { nativeRecover(control, input.original, input.parity) }
+            } finally {
+                control.fill(0)
+            }
+        } finally {
+            reply.body.fill(0)
         }
     }
 

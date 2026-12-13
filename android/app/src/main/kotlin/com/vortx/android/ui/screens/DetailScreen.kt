@@ -245,6 +245,14 @@ fun DetailScreen(
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     val serverDownload by viewModel.serverDownload.collectAsStateWithLifecycle()
+    val recovery by viewModel.recovery.collectAsStateWithLifecycle()
+    recovery?.let { prompt ->
+        key(prompt) {
+            RecoveryDialog(prompt, { if (viewModel.recovery.value === prompt) viewModel.dismissRecovery() }) { original, parity, digest ->
+                viewModel.confirmRecovery(prompt, original, parity, digest)
+            }
+        }
+    }
     DisposableEffect(viewModel) {
         onDispose { viewModel.dismissServerDownload() }
     }
@@ -2701,6 +2709,7 @@ private fun SourcesSection(
                                 onPlay = onPlay,
                                 onPlayWithEngine = onPlayWithEngine,
                                 onDownload = onDownload,
+                                onRecover = libraryModel::offerRecovery,
                                 onPin = onPin,
                                 onUnpin = onUnpin,
                                 // SET-10: thread the live compact-rows setting through the DET-2 grouped layout.
@@ -2798,6 +2807,7 @@ private fun StreamRowWithPinMenu(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    onRecover: (StreamSource) -> Unit,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     // SET-10: compact source rows (Apple `vortx.streams.compactLabels`). Additive default keeps callers unchanged.
@@ -2839,6 +2849,16 @@ private fun StreamRowWithPinMenu(
                 },
                 onClick = { onDismissMenu(); onDownload(source) },
             )
+            if (com.vortx.android.engine.VortxServer.protectedRuntime != null &&
+                source.isUsenet && !source.isTorrent && !source.communityJsTransport &&
+                source.sourceInstallation?.usenetRouteSlot != null && source.usenetServers.isEmpty() &&
+                source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&
+                !com.vortx.android.downloads.ServerDownloads.requiresConsent(source)) {
+                DropdownMenuItem(
+                    text = { Text("Repair a local download…") },
+                    onClick = { onDismissMenu(); onRecover(source) },
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Pin for this $entryNoun") },
                 onClick = { onDismissMenu(); onPin(source, SourcePinScope.ENTRY) },

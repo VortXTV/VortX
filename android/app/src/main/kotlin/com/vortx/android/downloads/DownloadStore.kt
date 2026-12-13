@@ -240,6 +240,89 @@ object DownloadStore {
             true
         }
 
+    /** A first save must leave a readable empty index before creating any staging file.
+     * An incomplete or unreadable store never grants permission to replace its contents. */
+    internal fun recoveryIndexReady(
+        receipt: DownloadIndexHydration.Receipt<List<DownloadRecord>>, rows: List<DownloadRecord>,
+        directory: File, initialise: () -> Boolean,
+    ): Boolean = when (receipt) {
+        DownloadIndexHydration.Receipt.Missing -> rows.isEmpty() && directory.list()?.isEmpty() == true && initialise()
+        DownloadIndexHydration.Receipt.Unreadable -> false
+        is DownloadIndexHydration.Receipt.Loaded -> receipt.value.size == rows.size &&
+            receipt.value.associate { it.id to it.localFilename } == rows.associate { it.id to it.localFilename }
+    }
+
+    private fun recoveryIndexReadyLocked(current: () -> Boolean): Boolean {
+        val file = indexFile()
+        val receipt = DownloadIndexHydration.readAtomically(file, { AtomicFile(file).openRead() }, ::decodeIndexRecords)
+        return recoveryIndexReady(receipt, _records.value, downloadsDirectory()) {
+            current() && persistLocked(emptyList(), current)
+        }
+    }
+
+    /** Reuse the atomic reclaim protocol in reverse. Until the index commits, a private
+     * tombstone is disposable. A committed row lets existing restart recovery finish the rename. */
+    internal fun stageRecovery(
+        row: DownloadRecord, bytes: ByteArray, current: () -> Boolean, admit: (() -> Boolean) -> Boolean,
+    ): Boolean {
+        val files = managedFilesFor(row) ?: return false
+        val staged = files.tombstone
+        if (!ServerDownloads.recovered(row) || bytes.size.toLong() != row.bytesTotal ||
+            staged.name != row.localFilename + RECLAIM_TOMBSTONE_SUFFIX || files.media.exists() ||
+            files.part.exists() || !current()) return false
+        if (!admit { hydrationGate.withLock { recoveryIndexReadyLocked(current) && current() && staged.createNewFile() } })
+            return false
+        var committed = false
+        try {
+            staged.outputStream().use { output ->
+                var offset = 0
+                while (offset < bytes.size) {
+                    if (!current()) return false
+                    val count = minOf(64 * 1024, bytes.size - offset)
+                    output.write(bytes, offset, count)
+                    offset += count
+                }
+                output.fd.sync()
+            }
+            if (staged.length() != row.bytesTotal || !current()) return false
+            val chunk = ByteArray(64 * 1024)
+            try {
+                java.io.DataInputStream(staged.inputStream()).use { stored ->
+                    var offset = 0
+                    while (offset < bytes.size) {
+                        if (!current()) return false
+                        val count = minOf(chunk.size, bytes.size - offset)
+                        stored.readFully(chunk, 0, count)
+                        for (i in 0 until count) if (chunk[i] != bytes[offset + i]) return false
+                        offset += count
+                    }
+                    if (stored.read() != -1) return false
+                }
+            } finally {
+                chunk.fill(0)
+            }
+            return admit {
+                hydrationGate.withLock {
+                    val rows = _records.value
+                    if (!current() || files.media.exists() || files.part.exists() || staged.length() != row.bytesTotal ||
+                        rows.any { it.id == row.id || it.localFilename == row.localFilename ||
+                            it.serverOriginal == row.serverOriginal }) return@withLock false
+                    val updated = downloadIndexAfterUpsert(rows, row)
+                    if (!recoveryIndexReadyLocked(current) || !persistLocked(updated, current)) return@withLock false
+                    if (!runCatching { current() && !files.media.exists() && staged.renameTo(files.media) }.getOrDefault(false)) {
+                        persistLocked(rows)
+                        return@withLock false
+                    }
+                    committed = true
+                    _records.value = updated
+                    true
+                }
+            }
+        } finally {
+            if (!committed) staged.delete()
+        }
+    }
+
     /** Publish the new UUID only after its index entry is durable. Never rename old bytes onto it. */
     internal fun replaceFailed(old: DownloadRecord, next: DownloadRecord, current: () -> Boolean): Boolean =
         hydrationGate.withLock {

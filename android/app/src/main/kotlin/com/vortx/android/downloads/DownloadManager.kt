@@ -347,6 +347,45 @@ object DownloadManager {
         DownloadStore.record(id) ?: record
     }
 
+    /** One foreground recovery occupies a real transfer slot. No WorkManager replay or retry. */
+    internal suspend fun recoverCopy(
+        offer: RecoveryOffer, readInput: () -> com.vortx.android.usenet.RecoveryInput,
+    ): Boolean {
+        val id = UUID.randomUUID().toString()
+        val generation = newTransferGeneration()
+        synchronized(lock) {
+            if (!restored || appContext == null || !hasFreeSlot() || !offer.current() ||
+                !offer.selection.admit { true }) return false
+            activeGenerations[id] = generation
+        }
+        return try {
+            readInput().use { input ->
+                offer.session.recover(offer.url, offer.file, input, offer.current) { bytes, extension, live ->
+                    val row = offer.row(id, extension, bytes.size.toLong(), input.digest)
+                    publishRecovery(row, bytes, offer.selection.admit) {
+                        live() && synchronized(lock) { activeGenerations[id] == generation }
+                    }
+                }
+            }
+        } finally {
+            synchronized(lock) {
+                if (releaseActive(id, generation)) afterSlotFreed()
+            }
+        }
+    }
+
+    /** Only the verified, owner-bound result can be indexed. Never hold the manager while writing media. */
+    private fun publishRecovery(
+        row: DownloadRecord, bytes: ByteArray, admit: (() -> Boolean) -> Boolean,
+        current: () -> Boolean,
+    ): Boolean {
+        if (!ServerDownloads.recovered(row) || !current() || !ServerDownloads.visible(row) ||
+            storageShortfall(row.copy(bytesDone = 0)) || bytes.size.toLong() != row.bytesTotal) return false
+        return DownloadStore.stageRecovery(row, bytes, current) { publish ->
+            synchronized(lock) { admit { current() && ServerDownloads.visible(row) && publish() } }
+        }
+    }
+
     /** No queued or automatic retry can inherit permission. The user's confirmation owns one open. */
     internal fun startOriginal(
         offer: ServerDownloadOffer, observedBytes: Long, resume: Boolean, current: () -> Boolean,
