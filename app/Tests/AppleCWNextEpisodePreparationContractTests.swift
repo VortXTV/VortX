@@ -20,9 +20,11 @@ enum AppleCWNextEpisodePreparationContractTests {
             && !preparer.contains("loadEnginePlayer"), "preparation leaves current meta and source identity unchanged")
         expect(preparer.contains("SeriesSourceSticky.snapshot") && preparer.contains("desiredAudioLanguage: choice.audioLanguage")
             && preparer.contains("preserveChosenRelease: true"), "sticky addon, language, and release are retained")
-        expect(preparer.contains("prepareWarmTorrentEngine") && preparer.contains("BoundedRangeWarmup.fetch") && preparer.contains("prepareRemuxTransport"), "torrent, byte warm, and remux preparation remain in shared path")
+        expect(!preparer.contains("prepareWarmTorrentEngine(") && !preparer.contains("iOSResolveRankedEpisodeCandidate(")
+            && preparer.contains("EpisodePreparationSelection(best)"), "CW preparation selects without provider resolution")
         expect(preparer.contains("withTaskCancellationHandler") && preparer.contains("task.cancel()"), "parent cancellation stops owned provider work")
-        expect(preparer.contains("var lease: PreparedTorrentEngineLease?") && preparer.contains("guard admitted() else { return nil }"), "late lease admission is registered for cleanup")
+        expect(preparer.contains("selection.speculativeURL == url") && preparer.contains("guard admitted() else { return nil }"),
+               "preparation checks transport authority and source ownership")
         expect(preparer.contains("stale after remux readiness") && preparer.contains("attachment?.abandon"), "late remux admission abandons its handle")
         countedOwnershipCoordinatorTests()
         upNextPreparedPickContract(root: root, iosRoot: iosRoot)

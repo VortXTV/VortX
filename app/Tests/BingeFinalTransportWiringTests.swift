@@ -61,8 +61,8 @@ struct BingeFinalTransportWiringTests {
                    && preparer.contains("videoSize: stream.behaviorHints?.videoSize"),
                "the capture checks the add-on's size hint")
         let rewarm = region(preparer, from: "func rewarm(_ retained: PlayerEpisodeStream,",
-                            to: "private func keepTorrentTailWarm(")
-        expect(rewarm.contains("request.nearCredits && !rawTorrent")
+                            to: "private func prepare(")
+        expect(rewarm.contains("request.nearCredits") && rewarm.contains("selection.speculativeURL == retained.url")
                    && rewarm.contains("PreparedTransportPolicy.nearCreditsRefreshBytes"),
                "the near-credits refresh of an HTTP link reads 1 MiB, not the 8 MiB head")
         expect(occurrences(preparer, "transport: transport") >= 2,

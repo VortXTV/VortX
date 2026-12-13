@@ -154,7 +154,7 @@ private enum BingeHandoffWiringTests {
 
         // The HTTP warm result of every prepare and rewarm.
         let preparer = source(root, "app/SourcesiOS/iOSNextEpisodePreparer.swift")
-        expect(preparer.contains("let warmKind = request.nearCredits && !rawTorrent ? \"refresh\" : \"rewarm\"")
+        expect(preparer.contains("let warmKind = request.nearCredits ? \"refresh\" : \"rewarm\"")
                    && preparer.contains("\"next prepare warm kind=\\(warmKind) target=")
                    && preparer.contains("\"next prepare warm kind=prepare target=")
                    && preparer.components(separatedBy: "receipt.logFields").count == 3,
