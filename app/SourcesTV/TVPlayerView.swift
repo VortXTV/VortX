@@ -462,7 +462,9 @@ struct TVPlayerView: View {
             return true
         }
         let newlyRejected = currentStream.map { languageRejectedStreams.insert($0.id).inserted } ?? false
-        let retry = BingeAudioContinuityPolicy.shouldRetry(newlyRejected: newlyRejected, rejectedCount: languageRejectedStreams.count)
+        let automaticRetry = BadSourceAutoRetrySetting.isEnabled()
+        let retry = automaticRetry && BingeAudioContinuityPolicy.shouldRetry(
+            newlyRejected: newlyRejected, rejectedCount: languageRejectedStreams.count)
         DiagnosticsLog.log("binge", "audio inventory rejected target=\(VXProbeRedaction.identityToken(pendingAdvance?.meta.videoId ?? curMeta?.videoId ?? "")) desired=\(desired) reason=\(decision) rejected=\(languageRejectedStreams.count) retry=\(retry)")
         resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
         coordinator.player?.pause()
@@ -482,7 +484,9 @@ struct TVPlayerView: View {
             play(episode: episode, retryingAudio: true)
             return false
         }
-        loadErrorMsg = "No source with your selected audio language could be played. Choose another source or audio language."
+        loadErrorMsg = automaticRetry
+            ? "No source with your selected audio language could be played. Choose another source or audio language."
+            : "This source is missing your selected audio. Choose another source."
         presentTerminalLoadFailure()
         return false
     }
@@ -5663,6 +5667,7 @@ struct TVPlayerView: View {
     /// StreamRanking.best so the pick honours the user's source-type order, the add-on-order
     /// toggle, and the continuity / binge hints, exactly like the original auto-pick did.
     private func nextUntriedStream() -> CoreStream? {
+        guard BadSourceAutoRetrySetting.isEnabled() else { return nil }
         // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
         // URL would open the local torrent engine, even if the same row just played over HTTPS.
         let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
@@ -5733,7 +5738,7 @@ struct TVPlayerView: View {
     /// The next episode's providers can still be responding when a prepared URL proves empty.
     /// Wait only for that failed load's source generation; never demote/retry the same empty bytes.
     private func recoverEmptySourceAfterSettlement() {
-        guard let owner = currentEmptySourceRecoveryOwner else {
+        guard BadSourceAutoRetrySetting.isEnabled(), let owner = currentEmptySourceRecoveryOwner else {
             loadErrorMsg = "This source did not produce playable media."
             presentTerminalLoadFailure()
             return
@@ -5768,7 +5773,7 @@ struct TVPlayerView: View {
                 let decision = EmptySourceRecoveryPolicy.decision(
                     owner: owner, current: currentEmptySourceRecoveryOwner,
                     cancelled: Task.isCancelled, viewerPaused: playbackDeadlineClock.isPaused,
-                    hasHopBudget: sourceHops < maxSourceHops,
+                    hasHopBudget: BadSourceAutoRetrySetting.isEnabled() && sourceHops < maxSourceHops,
                     candidateAvailable: nextUntriedStream() != nil, sourcesSettled: settled,
                     deadlineExpired: elapsed >= StreamRanking.completeSetDeadline)
                 switch decision {
@@ -7709,7 +7714,7 @@ struct TVPlayerView: View {
         // Honor an explicit user pick: retry the SAME source in place instead of hopping to a different,
         // possibly lower-quality, source. Once the grace is spent, surface a clear error, not a silent drop.
         if currentPickWasExplicit {
-            if bufferGraceUsed < maxBufferGraceExtensions {
+            if bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled() {
                 bufferGraceUsed += 1
                 reconnecting = true
                 retryLoad(resetAutoRetries: false)
@@ -9383,7 +9388,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return
         }
-        guard autoRetryCount < maxAutoRetries else {
+        guard autoRetryCount < maxAutoRetries, BadSourceAutoRetrySetting.isEnabled() else {
             reconnecting = false
             // Honor an explicit user pick: a hard failure after the in-place retries surfaces a clear
             // "choose another source" error instead of silently hopping to a different (often lower-quality)
@@ -9407,7 +9412,7 @@ struct TVPlayerView: View {
             // HomeView.directResume kicks off a background reload of the title's streams, but they may not
             // have arrived yet. Wait briefly for them and retry the hop to a FRESH source, rather than
             // dead-ending on the "sources didn't load" overlay. One wait-cycle per playback, non-torrent only.
-            if curMeta != nil, !isTorrentPlayback, !awaitedFreshSources {
+            if curMeta != nil, !isTorrentPlayback, !awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled() {
                 awaitedFreshSources = true
                 withAnimation { reconnecting = true }
                 autoRetryTask?.cancel()
@@ -9421,6 +9426,7 @@ struct TVPlayerView: View {
                               waitGeneration == sourceSwitchGeneration, waitEpisode == episodeSwitchGeneration,
                               waitMedia == coordinator.player?.activeLoadToken,
                               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+                        guard BadSourceAutoRetrySetting.isEnabled() else { break }
                         if hopToNextSource(reason: "fresh sources after wait") { reconnecting = false; return }
                     }
                     reconnecting = false
@@ -9437,7 +9443,12 @@ struct TVPlayerView: View {
         autoRetryTask?.cancel()
         autoRetryTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(autoRetryBackoff))
-            guard !Task.isCancelled, !hasStartedPlaying else { return }
+            guard !Task.isCancelled, !hasStartedPlaying, !loadFailed else { return }
+            if !BadSourceAutoRetrySetting.isEnabled() {
+                guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+                handleLoadFailure(msg)
+                return
+            }
             retryLoad(resetAutoRetries: false)
         }
     }

@@ -4867,6 +4867,11 @@ struct PlayerScreen: View {
                 // that is guaranteed to fail the same way. Only pre-first-frame failures qualify; a mid-play
                 // failure already proves packets WERE flowing, so it keeps the existing in-place demote.
                 if !hasStartedPlaying, RemuxFirstPacketFailure.isTerminalZeroPacket(avFailureMessage) {
+                    guard BadSourceAutoRetrySetting.isEnabled() else {
+                        loadErrorMsg = "This source did not produce playable media."
+                        presentTerminalLoadFailure()
+                        return
+                    }
                     srcProbe("endFileError on AVPlayer -> terminal zero-packet source, hop instead of demote reason=\(avFailureMessage)")
                     if hopToNextSource(reason: "remux terminal zero-packet source") { return }
                 }
@@ -6261,7 +6266,7 @@ struct PlayerScreen: View {
             scheduleReconnect(reason: "live load failure", message: "Reconnecting live stream…", backoff: 0.5)
             return
         }
-        guard autoRetryCount < maxAutoRetries else {
+        guard autoRetryCount < maxAutoRetries, BadSourceAutoRetrySetting.isEnabled() else {
             reconnecting = false
             // A native-debrid transport can expire during an ordinary startup or a mid-play recovery. Once the
             // normal in-place budget is spent, re-mint that exact provider file before either terminalizing an
@@ -6290,7 +6295,7 @@ struct PlayerScreen: View {
             // arrived yet, so the hop above found nothing. Wait briefly for the fresh streams and retry the
             // hop, rather than dead-ending on the "sources didn't load" overlay and forcing a manual re-pick.
             // One wait-cycle per playback; only for a metadata-backed (resumed) non-torrent play.
-            if recordMeta != nil, !curIsTorrent, !awaitedFreshSources {
+            if recordMeta != nil, !curIsTorrent, !awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled() {
                 awaitedFreshSources = true
                 srcProbe("CW-RESUME wait-and-hop: stored link failed + no untried source yet, waiting up to ~4s for fresh streams to load")
                 reconnectMsg = "Finding a fresh source…"; withAnimation { reconnecting = true }
@@ -6306,12 +6311,13 @@ struct PlayerScreen: View {
                               waitGeneration == resumeRetryGeneration, waitEpisode == episodeSwitchGeneration,
                               waitMedia == coordinator.player?.activeLoadToken,
                               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+                        guard BadSourceAutoRetrySetting.isEnabled() else { break }
                         if hopToNextSource(reason: "fresh sources after wait") {
                             srcProbe("CW-RESUME wait-and-hop SUCCEEDED after ~\(String(format: "%.2f", Double(i + 1) * 0.25))s")
                             reconnecting = false; return
                         }
                     }
-                    srcProbe("CW-RESUME wait-and-hop EXHAUSTED (~4s, no untried source ever appeared) -> error overlay")
+                    srcProbe("CW-RESUME wait-and-hop ended without a replacement -> error overlay")
                     reconnecting = false
                     srcProbe("OVERLAY SET: loadFailed=true (CW-resume, no fresh source)")
                     presentTerminalLoadFailure()
@@ -6336,7 +6342,12 @@ struct PlayerScreen: View {
         autoRetryTask?.cancel()
         autoRetryTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(backoff))
-            guard !Task.isCancelled, !hasStartedPlaying else { return }
+            guard !Task.isCancelled, !hasStartedPlaying, !loadFailed else { return }
+            if !isLive, !BadSourceAutoRetrySetting.isEnabled() {
+                guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+                handleLoadFailure(loadErrorMsg)
+                return
+            }
             retryLoad(resetAutoRetries: false)
         }
     }
@@ -6714,7 +6725,7 @@ struct PlayerScreen: View {
         // to a different, possibly lower-quality, source. Once the grace is spent, surface a clear error
         // that points at the source list, not a silent quality drop.
         if currentPickWasExplicit {
-            if bufferGraceUsed < maxBufferGraceExtensions {
+            if bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled() {
                 bufferGraceUsed += 1
                 srcProbe("handleStartTimeout -> explicit pick, retry SAME source in place grace \(bufferGraceUsed)/\(maxBufferGraceExtensions)")
                 reconnectMsg = "Still starting this source…"
@@ -8558,7 +8569,9 @@ struct PlayerScreen: View {
             return true
         }
         let newlyRejected = currentStream.map { languageRejectedStreams.insert($0.id).inserted } ?? false
-        let retry = BingeAudioContinuityPolicy.shouldRetry(newlyRejected: newlyRejected, rejectedCount: languageRejectedStreams.count)
+        let automaticRetry = BadSourceAutoRetrySetting.isEnabled()
+        let retry = automaticRetry && BingeAudioContinuityPolicy.shouldRetry(
+            newlyRejected: newlyRejected, rejectedCount: languageRejectedStreams.count)
         DiagnosticsLog.log("binge", "audio inventory rejected target=\(VXProbeRedaction.identityToken(pendingAdvance?.meta.videoId ?? curMeta?.videoId ?? "")) desired=\(desired) reason=\(decision) rejected=\(languageRejectedStreams.count) retry=\(retry)")
         resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused
         coordinator.player?.pause()
@@ -8575,7 +8588,9 @@ struct PlayerScreen: View {
         uncommittedIdentityBlocked = true
         invalidatePreparedEpisode(reason: "next episode audio mismatch")
         if retry, goToEpisode(pending.meta.videoId, autoAdvance: true, origin: .languageRecovery) { return false }
-        loadErrorMsg = "No source with your selected audio language could be played. Choose another source or audio language."
+        loadErrorMsg = automaticRetry
+            ? "No source with your selected audio language could be played. Choose another source or audio language."
+            : "This source is missing your selected audio. Choose another source."
         failedEpisodeResolutionID = pending.meta.videoId
         presentTerminalLoadFailure()
         return false
@@ -8590,6 +8605,7 @@ struct PlayerScreen: View {
     /// if that leaves nothing untried do we fall back to the unfiltered ranking, so a title whose only
     /// remaining sources are low-res still plays the best it has rather than dead-ending.
     private func nextUntriedStream() -> CoreStream? {
+        guard BadSourceAutoRetrySetting.isEnabled() else { return nil }
         // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
         // URL would open the local torrent engine, even if the same row just played over HTTPS.
         let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
