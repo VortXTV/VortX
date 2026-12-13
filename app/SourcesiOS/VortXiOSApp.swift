@@ -291,6 +291,9 @@ struct VortXiOSApp: App {
             if InfuseReturnCoordinator.handle(url, applyImmediately: shellReady) { return }
             VortXLinkInbox.shared.receive(url)
         }
+        // The open window takes every link. Without this a Mac, or an iPad with several windows, opens a new window
+        // for each link that arrives, and each would show the same title page.
+        .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         .onValueChange(of: splashFinished) { _ in startShellIfReady(scenePhase) }
         .onValueChange(of: scenePhase) { phase in
             // Keep termination evidence current even while the splash is on screen.
