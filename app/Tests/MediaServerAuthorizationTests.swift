@@ -169,6 +169,14 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         case "Connect": body = snap.approved.map { #"{"Authenticated":\#($0)}"# } ?? "{}"
         case "Latest": body = url.query?.contains("IncludeItemTypes=Series") == true ? "[]" : "[\(item)]"
         case "recentlyAdded": body = #"{"MediaContainer":{"Metadata":[]}}"#
+        case "all":
+            body = #"{"MediaContainer":{"Metadata":[{"ratingKey":"41","type":"show","guid":"IMDB://tt1234567"}]}}"#
+        case "allLeaves":
+            body = #"{"MediaContainer":{"Metadata":[{"ratingKey":"101","type":"episode","parentIndex":1,"index":1,"grandparentRatingKey":"42","Media":[{"id":"3","Part":[{"id":"30","key":"/library/parts/30/1/file.mp4"}]}]},{"ratingKey":"102","type":"episode","parentIndex":1,"index":1,"grandparentRatingKey":"41","Media":[{"id":"4","Part":[{"id":"40","key":"/library/parts/40/1/file.mp4"}]}]}]}}"#
+        case "Items" where url.query?.contains("IncludeItemTypes=Series") == true:
+            body = #"{"Items":[{"Id":"show1","Type":"Series","ProviderIds":{"Imdb":"tt1234567"}}]}"#
+        case "Items" where url.query?.contains("IncludeItemTypes=Episode") == true:
+            body = #"{"Items":[{"Id":"wrong","Type":"Episode","ParentIndexNumber":2,"IndexNumber":1,"MediaSources":[{"Id":"wrong"}]},{"Id":"unknown","Type":"Episode","IndexNumber":1,"MediaSources":[{"Id":"maybe"}]},{"Id":"wrongShow","SeriesId":"show2","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1,"MediaSources":[{"Id":"wrongShowFile"}]},{"Id":"right","SeriesId":"show1","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1,"MediaSources":[{"Id":"v2"},{"Id":"v1"}]}]}"#
         case "Items": body = #"{"Items":[\#(item)]}"#
         default: body = "{}"
         }
@@ -444,12 +452,153 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         } catch { check(true, "profile switch stops an in-flight body") }
     }
 
+    static func editions(_ record: MediaServerRecord) async throws {
+        let a = #"{"Id":"v1","Name":"Cinema","Container":"mp4","Size":9876543,"Bitrate":2000000,"RunTimeTicks":72000000000,"MediaStreams":[{"Type":"Video","Width":1920,"Height":800,"VideoRangeType":"HLG","Profile":"Main 10"},{"Type":"Subtitle","IsExternal":true}]}"#
+        let b = #"{"Id":"v2","Name":"Longer","Container":"mp4","MediaStreams":[{"Type":"Video","Height":1080}]}"#
+        let unavailable = #"{"Id":"no","Name":"Unavailable","SupportsDirectPlay":false}"#
+        func item(_ versions: [String], extra: String = "") -> String {
+            #"{"Items":[{"Id":"movie1","Name":"Fixture","Type":"Movie","ProviderIds":{"Imdb":"tt1234567"},"MediaSources":[\#(versions.joined(separator: ","))]\#(extra)}]}"#
+        }
+        func load(_ payload: String) async -> ([MediaServerHit], Bool) {
+            ServerFixture.reset()
+            ServerFixture.edit { $0.payload = payload }
+            var omitted = false
+            let hits = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: nil, episode: nil,
+                title: "Fixture", year: 2026, onOmission: { omitted = true })
+            check(ServerFixture.edit { $0.requests.count == 1 }, "no retry or extra edition request")
+            return (hits, omitted)
+        }
+        store.add(record, token: token)
+        ServerFixture.reset()
+        let episode = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: 1, episode: 1, title: "Show", year: nil)
+        check(episode.map(\.editionID) == ["v1", "v2"] && episode.allSatisfy { $0.itemId == "right" } &&
+              ServerFixture.edit { $0.requests.count == 2 }, "all exact episode versions, no wrong series or unproved season")
+        let missing = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: 4, episode: 9, title: "Show", year: nil)
+        check(missing.isEmpty && ServerFixture.edit { $0.requests.count == 4 },
+              "verified series missing a child cannot fall through to a second title search")
+        let (first, omitted) = await load(item([unavailable, b, a]))
+        check(first.map(\.editionID) == ["v1", "v2"] && omitted, "unavailable first copy leaves both versions")
+        guard let cinema = first.first, let route = cinema.playbackRoute,
+              let linked = CommunityStreamGateway.shared.linkedFileForFixture(route) else { throw URLError(.badURL) }
+        check(cinema.resolution == 1080 && cinema.formatDetails.contains("HLG") &&
+              cinema.formatDetails.contains("Main 10") && cinema.sizeBytes == 9876543 &&
+              cinema.durationMS == 7200000 && cinema.externalSubtitleCount == 1,
+              "cropped cut retains its range, profile, size, duration and external subtitle count")
+        let gateway = CommunityStreamGateway.shared
+        check(gateway.isCurrentJellyfinRoute(route) &&
+              !gateway.isCurrentJellyfinRoute(route, now: Date().addingTimeInterval(1_801)) &&
+              !gateway.isCurrentJellyfinRoute(route.appendingPathComponent(route.lastPathComponent)) &&
+              gateway.isCurrentJellyfinRoute(route), "exact current route, no extension or mutation from a chooser read")
+        let output = Output()
+        try await linked.forward(method: "GET", range: "bytes=2-4", live: { true },
+            onHead: { await output.accept($0) }, onBody: { await output.append($0) })
+        check(ServerFixture.edit { $0.wire.last?.contains("mediaSourceId=v1") == true &&
+            $0.wire.last?.contains("mediaSourceId=v2") == false }, "linked file actually requests the selected cut")
+        check((await load(item([a, a, b]))).0.map(\.editionID) == ["v2"], "ambiguous version IDs are withheld")
+        let corruptTwin = #"{"Id":"v1","Size":9223372036854775808}"#
+        check((await load(item([a, corruptTwin, b]))).0.map(\.editionID) == ["v2"],
+              "a malformed source cannot conceal a duplicate Jellyfin id")
+        check((await load(item([a], extra: #","PartCount":3"#))).0.isEmpty, "multi-part item never starts part one")
+        let invalid = [#"{"Name":"No id"}"#, #"{"Id":"disc","VideoType":"Dvd"}"#,
+                       #"{"Id":"size","Size":-1}"#, #"{"Id":"overflow","Size":9223372036854775808}"#]
+        check((await load(item(invalid + [b]))).0.map(\.editionID) == ["v2"], "missing IDs, discs and bad sizes do not lose siblings")
+        let echoed = #"{"Id":"v3","Name":"synthetic-secret-token","Path":"/home/synthetic-secret-token.mkv","MediaStreams":[{"Type":"Video","Profile":"synthetic-secret-token"}]}"#
+        let protected = #"{"Id":"v4","RequiredHttpHeaders":{"X-Proof":"synthetic-secret-token"}}"#
+        let (safe, refused) = await load(item([echoed, protected]))
+        check(refused && safe.count == 1 && safe[0].editionName == nil && safe[0].fileName == nil &&
+              safe[0].formatDetails.isEmpty, "no imported header authority or secret in edition facts")
+        let wrong = item([a], extra: #","ProductionYear":2026"#).replacingOccurrences(of: "tt1234567", with: "tt7654321")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.payload = wrong }
+        check(await find().isEmpty && ServerFixture.edit { $0.requests.count == 2 }, "title fallback cannot contradict known provider identity")
+        ServerFixture.reset()
+        ServerFixture.edit { $0.payload = wrong.replacingOccurrences(of: #""Imdb":"tt7654321""#, with: #""Tmdb":"999""#) }
+        let conflict = await MediaServerCoordinator.shared.find(imdb: "tmdb:11", season: nil, episode: nil,
+                                                                 title: "Fixture", year: 2026)
+        check(conflict.isEmpty && ServerFixture.edit { $0.requests.count == 1 &&
+            $0.requests[0].url?.query?.contains("AnyProviderIdEquals=tmdb.11") == true },
+            "TMDB-only server lookup cannot retry by the same title with a conflicting id")
+        var other = record
+        other.kind = .emby
+        store.add(other, token: token)
+        let (emby, _) = await load(item([b, a]))
+        check(emby.count == 2 && emby[1].streamURL.query?.contains("mediaSourceId=v2") == true &&
+              emby[1].streamURL.query?.contains("api_key=") == true, "Emby retains its selected legacy transport")
+        other.kind = .plex
+        store.add(other, token: token)
+        let one = #"{"id":11,"width":1920,"height":800,"videoResolution":"1080","Part":[{"id":51,"key":"/library/parts/51/1/file.mkv","size":500}]}"#
+        let two = #"{"id":12,"Part":[{"id":52,"key":"/library/parts/52/1/file.mp4"}]}"#
+        let split = #"{"id":13,"Part":[{"key":"/library/parts/61/1/file.mkv"},{"key":"/library/parts/62/1/file.mkv"},{"key":"/library/parts/63/1/file.mkv"}]}"#
+        func plex(_ versions: [String]) -> String {
+            #"{"MediaContainer":{"Metadata":[{"ratingKey":"72","title":"Fixture","type":"movie","editionTitle":"Cinema","Guid":[{"id":"imdb://tt1234567"}],"Media":[\#(versions.joined(separator: ","))]}]}}"#
+        }
+        ServerFixture.reset()
+        let leaf = await MediaServerCoordinator.shared.find(imdb: "tt1234567", season: 1, episode: 1, title: "Show", year: nil)
+        check(leaf.map(\.itemId) == ["102"] && ServerFixture.edit { $0.requests.count == 2 },
+              "canonical scalar Plex GUID resolves only the matching parent")
+        let corruptMedia = #"{"id":"11","Part":[{"size":9223372036854775808}]}"#
+        check((await load(plex([corruptMedia, one, two]))).0.map(\.editionID) == ["12"],
+              "Plex numeric and string ids still collide after a malformed body")
+        let known = #""Guid":[{"id":"imdb://tt1234567"}]"#
+        for identity in [#""guid":"IMDB://tt7654321""#,
+                         #""Guid":[{"id":"iMdB://tt7654321"}]"#,
+                         #""guid":"imdb://tt7654321","Guid":[{"id":"imdb://tt1234567"}]"#,
+                         #""Guid":[{"id":"imdb://tt1234567"},{"id":"IMDB://tt7654321"}]"#] {
+            ServerFixture.reset()
+            let payload = plex([one]).replacingOccurrences(of: known, with: #""year":2026,"# + identity)
+            ServerFixture.edit { $0.payload = payload }
+            check(await find().isEmpty && ServerFixture.edit { $0.requests.count == 2 },
+                  "contradictory provider evidence cannot enter by exact match or title fallback")
+        }
+        let canonical = plex([one]).replacingOccurrences(of: known, with: #""guid":"ImDb://tt1234567""#)
+        check((await load(canonical)).0.map(\.editionID) == ["11"], "Plex scalar GUID with mixed-case namespace")
+        ServerFixture.reset()
+        let otherMovie = plex([one]).replacingOccurrences(of: known, with: #""year":2026,"guid":"tmdb://22""#)
+        ServerFixture.edit { $0.payload = otherMovie }
+        let mismatch = await MediaServerCoordinator.shared.find(imdb: "tmdb:11", season: nil, episode: nil,
+                                                                 title: "Fixture", year: 2026)
+        check(mismatch.isEmpty && ServerFixture.edit { $0.requests.count == 1 }, "Plex TMDB mismatch cannot retry by title")
+        let duplicate = one.replacingOccurrences(of: #""id":11"#, with: #""id":99"#)
+        check((await load(plex([one, duplicate, two]))).0.map(\.editionID) == ["12"],
+              "two Plex media ids cannot claim the same physical part as different editions")
+        let splitAlias = #"{"id":13,"Part":[{"id":61,"key":"/library/parts/61/1/file.mkv"},{"id":51,"key":"/library/parts/51/1/file.mkv"}]}"#
+        let malformedAlias = #"{"Part":[{"id":61},{"key":"/library/parts/51/1/file.mkv","size":9223372036854775808}]}"#
+        for pieces in [splitAlias, malformedAlias] {
+            let result = await load(plex([one, pieces, two]))
+            check(result.0.map(\.editionID) == ["12"] && result.1,
+                  "a standalone alias of a split part is withheld even when the split copy is invalid")
+        }
+        let (copies, ignored) = await load(plex([split, two, one]))
+        check(copies.map(\.editionID) == ["11", "12"] && ignored &&
+              copies[0].streamURL.path.hasSuffix("/51/1/file.mkv") &&
+              copies[1].streamURL.path.hasSuffix("/52/1/file.mp4") &&
+              copies[0].editionName == "Cinema" && copies[0].resolution == 1080,
+              "Plex exact cut and part are preserved across a multi-part alternative")
+        check((await load(plex([split]))).0.isEmpty, "split movie never becomes three selectable copies")
+        check((await load(plex([#"{"id":14,"Part":[{"id":53,"key":"/library/parts/54/1/file.mp4"}]}"#, two]))).0.map(\.editionID) == ["12"],
+              "conflicting part identity rejected")
+        let badParts = [
+            #"{"id":21,"Part":[{"id":2,"key":"/library/parts/2/3/file.mp4","accessible":false}]}"#,
+            #"{"id":22,"Part":[{"id":2,"key":"/library/parts/2/3/file.mp4?query=x"}]}"#,
+            #"{"id":23,"Part":[{"id":2,"key":"/library/parts/2/3/file.iso"}]}"#,
+            #"{"id":24,"Part":[{"key":"/library/parts/2/3/file.mp4"}]}"#,
+            #"{"id":25,"bitrate":9223372036854775807,"Part":[{"id":2,"key":"/library/parts/2/3/file.mp4"}]}"#
+        ]
+        check((await load(plex(badParts + [one]))).0.map(\.editionID) == ["11"],
+              "inaccessible, query, disc, missing identity and overflowing rate rejected independently")
+        for _ in 0..<100 {
+            let versions = (await load(plex([one, split, two].shuffled()))).0
+            check(versions == copies, "stable ordered editions and exact routes after shuffle")
+        }
+    }
+
     static func main() async throws {
         let record = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: [base], userId: "user1")
         try await link()
         try await catalogue(record)
         try await concurrent(record)
         try await play(record)
+        try await editions(record)
         print("PASS all \(checks) server checks")
     }
 }

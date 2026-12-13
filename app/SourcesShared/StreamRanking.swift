@@ -1577,7 +1577,7 @@ enum StreamRanking {
     /// "1080p · BluRay · Atmos"). Best-first, so the top option is what Watch Now would play.
     static func qualityOptions(_ groups: [CoreStreamSourceGroup]) -> [(label: String, stream: CoreStream)] {
         let playable = groups.flatMap { $0.streams }.filter { $0.playableURL != nil && !$0.isYouTubeTrailer }
-        var best: [String: (score: Int, stream: CoreStream)] = [:]
+        var best: [String: (label: String, score: Int, stream: CoreStream)] = [:]
         for s in playable {
             let t = qualityText(s)
             var tags = [qualityLabel(s)]
@@ -1592,13 +1592,16 @@ enum StreamRanking {
             if t.contains("atmos") { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
+            if s.mediaServerSelectionID != nil, let name = s.name { tags.insert(name, at: 0) }
             let label = tags.joined(separator: " · ")
             let sc = score(s)
-            if let current = best[label], current.score >= sc { continue }
-            best[label] = (sc, s)
+            let key = s.mediaServerSelectionID != nil ? s.id : label
+            if let current = best[key], current.score >= sc { continue }
+            best[key] = (label, sc, s)
         }
-        return best.map { (label: $0.key, stream: $0.value.stream) }
-            .sorted { score($0.stream) > score($1.stream) }
+        return best.values.sorted {
+            $0.score == $1.score ? $0.label < $1.label : $0.score > $1.score
+        }.map { (label: $0.label, stream: $0.stream) }
     }
 
     /// The resolution tiers that actually have playable sources, in fixed order, for the first
@@ -1615,7 +1618,7 @@ enum StreamRanking {
     static func variantOptions(_ groups: [CoreStreamSourceGroup], tier wanted: String)
         -> [(label: String, stream: CoreStream, addon: String, groupID: String)] {
         let playable = playablePairs(groups).filter { tier(of: $0.stream) == wanted }
-        var best: [String: (score: Int, stream: CoreStream, addon: String, groupID: String)] = [:]
+        var best: [String: (label: String, score: Int, stream: CoreStream, addon: String, groupID: String)] = [:]
         for pair in playable {
             let s = pair.stream
             let t = qualityText(s)
@@ -1631,19 +1634,27 @@ enum StreamRanking {
             if t.contains("atmos") { tags.append("Atmos") }
             else if t.contains("truehd") { tags.append("TrueHD") }
             else if t.contains("dts-hd") || t.contains("dts hd") { tags.append("DTS-HD") }
+            if s.mediaServerSelectionID != nil, let name = s.name { tags.insert(name, at: 0) }
             let label = tags.isEmpty ? "Standard" : tags.joined(separator: " · ")
             let sc = score(s)
-            if let current = best[label], current.score >= sc { continue }
-            best[label] = (sc, s, pair.addon, pair.groupID)
+            let key = s.mediaServerSelectionID != nil ? s.id : label
+            if let current = best[key], current.score >= sc { continue }
+            best[key] = (label, sc, s, pair.addon, pair.groupID)
         }
-        return best.map { entry -> (label: String, stream: CoreStream, addon: String, groupID: String) in
-            // The dedup key is the flavor; append the chosen stream's size for display.
-            let size = sourceDetail(entry.value.stream).size
-            let label = size.map { "\(entry.key)  ·  \($0)" } ?? entry.key
-            return (label: label, stream: entry.value.stream, addon: entry.value.addon, groupID: entry.value.groupID)
+        // Keep the usual cap for generic flavours. A server edition is an
+        // explicit choice even if eight other copies have identical tags.
+        var genericCount = 0
+        return best.values.sorted {
+            $0.score == $1.score ? $0.label < $1.label : $0.score > $1.score
+        }.compactMap { entry in
+            if entry.stream.mediaServerSelectionID == nil {
+                guard genericCount < 8 else { return nil }
+                genericCount += 1
+            }
+            let size = sourceDetail(entry.stream).size
+            let label = size.map { "\(entry.label)  ·  \($0)" } ?? entry.label
+            return (label: label, stream: entry.stream, addon: entry.addon, groupID: entry.groupID)
         }
-        .sorted { score($0.stream) > score($1.stream) }
-        .prefix(8).map { $0 }
     }
 
     private static func tier(of s: CoreStream) -> String {
@@ -1999,6 +2010,7 @@ enum StreamRanking {
         if t.contains("remux") { tags.append("Remux") }
         else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
         else if boundedMatch(t, webClass) { tags.append("WEB") }
+        if s.mediaServerSelectionID != nil, let name = s.name { tags.append(name) }
         return tags.joined(separator: " · ")
     }
 

@@ -3750,6 +3750,9 @@ struct CoreStreamList: View {
         let actionRows = TVDetailActionFocusPolicy.rows(for: actionState)
 
         return AnyView(VStack(alignment: .leading, spacing: Theme.Space.md) {
+            if let message = mediaServers.unavailableMessage(for: mediaServerTarget) {
+                Text(verbatim: message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
             // Singularity renders INLINE ONLY: its merged group flows through the ranked list like any
             // add-on, sortable with the user's sort (owner decision; the pinned duplicate section that
             // floated an unsortable top-6 above the list was removed on both platforms).
@@ -3895,7 +3898,7 @@ struct CoreStreamList: View {
                                                                             set: { if !$0 { qualityTier = nil } }),
                                                        titleVisibility: .visible) {
                             if let tier = qualityTier {
-                                ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.label) { option in
+                                ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.stream.id) { option in
                                     Button(option.label) { play(option.stream, sourceOrigin: SourceOrigin(id: option.groupID, addon: option.addon)) }
                                 }
                             }
@@ -4180,7 +4183,7 @@ struct CoreStreamList: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
             mediaServers.refresh(imdb: titleIdentity.titleID, season: meta?.season, episode: meta?.episode,
-                                 title: meta?.name, publicationTarget: mediaServerTarget)
+                                 title: meta?.name, year: titleMatchTarget?.year, publicationTarget: mediaServerTarget)
             refreshSourceIndex()
         }
         .onChange(of: mediaServerTarget, initial: false) { _, _ in
@@ -4190,7 +4193,7 @@ struct CoreStreamList: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
             mediaServers.refresh(imdb: titleIdentity.titleID, season: meta?.season, episode: meta?.episode,
-                                 title: meta?.name, publicationTarget: mediaServerTarget)
+                                 title: meta?.name, year: titleMatchTarget?.year, publicationTarget: mediaServerTarget)
             refreshSourceIndex()
             scheduleSourceRefresh()
         }
@@ -4441,7 +4444,8 @@ struct CoreStreamList: View {
     }
 
     private var mediaServerTarget: SourceIndexIdentity.MediaServerTarget? {
-        SourceIndexIdentity.mediaServerTarget(
+        guard !isLive else { return nil }
+        return SourceIndexIdentity.mediaServerTarget(
             preferring: auxiliaryTarget,
             metaID: meta?.libraryId ?? titleIdentity.titleID,
             videoID: episodeStreamId ?? meta?.videoId
@@ -4808,10 +4812,18 @@ struct CoreStreamList: View {
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
+        guard mediaServers.admits(best, for: mediaServerTarget) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        if !explicitSourceChoice, mediaServers.needsVersionChoice(best) {
+            sourcePlaybackMessage = String(localized: "Choose a server version from Sources.")
+            return
+        }
         // A failed refresh cannot authorise a fresh submission.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         let providers = debridCache.providerSnapshot
-        if initialTraktNextEpisodeOffer == nil, let m = meta,
+        if best.mediaServerPlaybackURL == nil, initialTraktNextEpisodeOffer == nil, let m = meta,
            let entry = LastStreamStore.entry(for: m.libraryId, profileID: ProfileStore.shared.activeID),
            URL(string: entry.url)?.isFileURL != true,
            entry.debridService != nil, let hash = entry.infoHash, !hash.isEmpty,
@@ -4871,7 +4883,7 @@ struct CoreStreamList: View {
         // Candidate order = the already-ranked list order (continuity/binge/pin preserved), best first.
         let candidates = groups.flatMap(\.streams)
         let selection: DebridCoordinator.WatchResolution
-        if !isEpisodePlayback || episodeHint != nil {
+        if best.mediaServerPlaybackURL == nil, !isEpisodePlayback || episodeHint != nil {
             selection = await DebridCoordinator.shared.resolveFirstPlayable(
                 candidates: candidates, episode: episodeHint, cachedHashes: providers.hashes,
                 cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: best,
@@ -4948,6 +4960,10 @@ struct CoreStreamList: View {
         let targetHint = episodeHint
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt),
               sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         // Most manual picks retain the instant cache gate and their embedded fallback. A raw torrent
         // without a usable fallback needs an explicit own-provider attempt; episodes also require a semantic target.
         let resolverOnly = EpisodePlaybackIdentity.mayResolveTorrentWithoutURL(
@@ -4985,7 +5001,7 @@ struct CoreStreamList: View {
                 }
                 return
             }
-        } else if canResolveNatively(stream) {
+        } else if stream.mediaServerPlaybackURL == nil, canResolveNatively(stream) {
             ref = await DebridCoordinator.shared.resolvedPlaybackRef(
                 for: stream, episode: targetHint,
                 confirmedCachedHashes: permitsUncachedResolution ? nil : providers.hashes,
@@ -5056,11 +5072,19 @@ struct CoreStreamList: View {
         }
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
         guard sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         guard trackerChoiceIsCurrent(trackerResume) else { return }
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)
         guard trackerChoiceIsCurrent(trackerResume) else { return }
         prepareTorrent(stream)
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         guard trackerChoiceIsCurrent(trackerResume) else { return }
         guard let admittedStart = initialStartGate.admit(
             startProposal,
@@ -5283,7 +5307,7 @@ struct CoreStreamList: View {
                 if let swarm = facts.swarmDescription, compactLabels || facts.seeders == nil {
                     Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 }
-                if compactLabels {
+                if compactLabels && stream.mediaServerSelectionID == nil {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the
                     // SAME StreamRanking parse that powers the Watch affordances, instead of the add-on's
                     // raw release name + multi-line blurb.

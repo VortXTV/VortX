@@ -1248,7 +1248,7 @@ struct iOSDetailView: View {
                     isSignedIn: VortXSyncManager.shared.isSignedIn
                 )
                 mediaServers.refresh(imdb: titleIdentity.titleID, title: meta?.name,
-                                     publicationTarget: mediaServerTarget)
+                                     year: SourceTitleMatch.year(from: meta?.releaseInfo), publicationTarget: mediaServerTarget)
                 refreshSourceIndex()
             }
         }
@@ -1259,7 +1259,7 @@ struct iOSDetailView: View {
                     isSignedIn: VortXSyncManager.shared.isSignedIn
                 )
                 mediaServers.refresh(imdb: titleIdentity.titleID, title: meta?.name,
-                                     publicationTarget: mediaServerTarget)
+                                     year: SourceTitleMatch.year(from: meta?.releaseInfo), publicationTarget: mediaServerTarget)
                 refreshSourceIndex()
             }
         }
@@ -2965,7 +2965,7 @@ struct iOSDetailView: View {
             Menu {
                 ForEach(tiers, id: \.self) { tier in
                     Menu(tier) {
-                        ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.label) { option in
+                        ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.stream.id) { option in
                             if let url = option.stream.playableURL {
                                 Button(option.label) { Task { await playStream(option.stream, url: url, sourceOrigin: SourceOrigin(id: option.groupID, addon: option.addon)) } }
                             } else if canResolveMovieWithoutURL(option.stream) {
@@ -3045,6 +3045,9 @@ struct iOSDetailView: View {
         // pass an empty list + isSuspended, so the mounted-but-hidden detail stops rebuilding the source list
         // behind the video. The list restores unchanged on player close (presentation flips back to nil).
         let suspended = presentation != nil
+        if !suspended, let message = mediaServers.unavailableMessage(for: mediaServerTarget) {
+            Text(verbatim: message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
         iOSSourceList(
             groups: suspended ? [] : rankedMovie().groups,
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
@@ -3299,7 +3302,8 @@ struct iOSDetailView: View {
     /// Media-server lookup also supports IMDb-less title matching. Its merge fence therefore uses an exact
     /// page token even when the indexed contributors have no canonical query id.
     private var mediaServerTarget: SourceIndexIdentity.MediaServerTarget? {
-        SourceIndexIdentity.mediaServerTarget(
+        guard !LiveTypes.contains(type), !LiveTypes.contains(effectiveType) else { return nil }
+        return SourceIndexIdentity.mediaServerTarget(
             preferring: auxiliaryTarget, metaID: id
         )
     }
@@ -3765,7 +3769,8 @@ struct iOSDetailView: View {
     /// from the SAME parse the source rows use, so the button never promises what a row wouldn't show.
     private func primarySourceDetail(_ s: CoreStream) -> String? {
         let d = StreamRanking.sourceDetail(s)
-        let joined = [d.tags, d.size].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let edition = s.mediaServerSelectionID == nil ? nil : s.name
+        let joined = [edition, d.tags, d.size].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         return joined.isEmpty ? nil : joined
     }
 
@@ -3861,9 +3866,17 @@ struct iOSDetailView: View {
         }
         let preparingAttempt = preparation.begin()
         defer { preparation.finish(preparingAttempt) }
+        guard mediaServers.admits(stream, for: mediaServerTarget) else {
+            moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        if !explicitSourceChoice, mediaServers.needsVersionChoice(stream) {
+            moviePlaybackMessage = String(localized: "Choose a server version from Sources.")
+            return
+        }
         // Resume renews the saved source without starting a replacement transfer.
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
-        if let entry = LastStreamStore.entry(for: moviePlaybackMeta.libraryId, profileID: ProfileStore.shared.activeID),
+        if stream.mediaServerPlaybackURL == nil, let entry = LastStreamStore.entry(for: moviePlaybackMeta.libraryId, profileID: ProfileStore.shared.activeID),
            URL(string: entry.url)?.isFileURL != true,
            let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
            let hash = entry.infoHash, !hash.isEmpty,
@@ -3912,10 +3925,15 @@ struct iOSDetailView: View {
         // above is the model's `best`, so candidates and best stay consistent); re-ranking 1000+ streams
         // synchronously on the main thread here was a press-time stall for no gain.
         let candidates = rankedMovie().groups.flatMap(\.streams)
-        let selection = await DebridCoordinator.shared.resolveFirstPlayable(
-            candidates: candidates, cachedHashes: debridCache.cachedHashes,
-            cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: stream,
-            confirmedService: debridCache.confirmedService(for: stream), permitsProviderCreate: explicitSourceChoice)
+        let selection: DebridCoordinator.WatchResolution
+        if stream.mediaServerPlaybackURL == nil {
+            selection = await DebridCoordinator.shared.resolveFirstPlayable(
+                candidates: candidates, cachedHashes: debridCache.cachedHashes,
+                cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: stream,
+                confirmedService: debridCache.confirmedService(for: stream), permitsProviderCreate: explicitSourceChoice)
+        } else {
+            selection = .unattempted
+        }
         if let win = selection.winner {
             var didTransferPlayback = false
             defer { if !didTransferPlayback { win.ref.nativeUsenetLease?.close() } }
@@ -3978,6 +3996,8 @@ struct iOSDetailView: View {
                 moviePlaybackMessage = message
                 return
             }
+        } else if stream.mediaServerPlaybackURL != nil {
+            ref = nil
         } else {
             let evidence = debridCache.providerEvidence(for: stream)
             ref = await DebridCoordinator.shared.resolvedPlaybackRef(
@@ -4007,6 +4027,10 @@ struct iOSDetailView: View {
             }
             return
         }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         guard trackerChoiceIsCurrent() else { return }
         let prime = ref == nil
         if prime { primePlayback(stream) } else { core.loadEnginePlayer(for: stream) }
@@ -4021,6 +4045,10 @@ struct iOSDetailView: View {
         )
         if let quickWatchScope {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
+        }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
         }
         guard initialContinueWatchingIntent?.isCurrent() != false,
               trackerChoiceIsCurrent(),
@@ -4063,6 +4091,10 @@ struct iOSDetailView: View {
     ) async {
         guard initialTraktNextEpisodeOffer == nil,
               sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         cancelPendingQuickWatch()
         // #95: a tapped TRAILER row (a Streailer/YouTube `ytId` source) is NOT a content stream. Route it to
         // the trailer player (isTrailer:true, no meta) so a dead trailer shows "Trailer unavailable" and STOPS
@@ -4103,6 +4135,8 @@ struct iOSDetailView: View {
                 }
                 return
             }
+        } else if stream.mediaServerPlaybackURL != nil {
+            ref = nil
         } else {
             // INSTANT FIRST-PLAY: cache-gate the manual resolve on the account-confirmed sets, so only a genuinely
             // cached tap runs the blocking resolve; a not-confirmed tap returns a nil ref with zero network and
@@ -4135,6 +4169,10 @@ struct iOSDetailView: View {
             }
             return
         }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
+            moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         let currentOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         if prime { torrentPrime?.cancel(); torrentPrime = prepareTorrentStream(stream); attemptPrime = torrentPrime }
         // A wait can finish over another player. Bind it only once it owns the launch and its progress.
@@ -4147,6 +4185,10 @@ struct iOSDetailView: View {
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         // A wait that finished while something else is playing keeps its Play now offer on the row.
         guard torBoxWait == nil || presentation == nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
+            moviePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         guard initialContinueWatchingIntent?.isCurrent() != false,
               let admittedResume = initialResumeGate.admit(
             resumeProposal,
@@ -5973,7 +6015,7 @@ struct iOSEpisodeStreams: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
             mediaServers.refresh(imdb: showIdentity.titleID, season: auxiliarySeason, episode: auxiliaryEpisode,
-                                 title: meta.name, publicationTarget: mediaServerTarget)
+                                 title: meta.name, year: SourceTitleMatch.year(from: meta.releaseInfo), publicationTarget: mediaServerTarget)
             refreshSourceIndex()
         }
         .onValueChange(of: shownVideo.id) { _ in
@@ -5982,7 +6024,7 @@ struct iOSEpisodeStreams: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn
             )
             mediaServers.refresh(imdb: showIdentity.titleID, season: auxiliarySeason, episode: auxiliaryEpisode,
-                                 title: meta.name, publicationTarget: mediaServerTarget)
+                                 title: meta.name, year: SourceTitleMatch.year(from: meta.releaseInfo), publicationTarget: mediaServerTarget)
             refreshSourceIndex()
             scheduleSourceRefresh()
         }
@@ -6395,6 +6437,9 @@ struct iOSEpisodeStreams: View {
             }
             .buttonStyle(ChipButtonStyle())
         }
+        if !suspended, let message = mediaServers.unavailableMessage(for: mediaServerTarget) {
+            Text(verbatim: message).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
         iOSSourceList(
             groups: suspended ? [] : rankedEpisode(),
             sourceRows: suspended ? [] : sourceList.quickFilterGroups,
@@ -6592,6 +6637,10 @@ struct iOSEpisodeStreams: View {
         let target = shownVideo
         let targetGeneration = episodeTargetGeneration
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
+            episodePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         // #95: a tapped TRAILER row (a Streailer/YouTube `ytId` source) inside an episode source list is NOT a
         // content stream. Route it to the trailer player (isTrailer:true, no meta) so a dead trailer shows
         // "Trailer unavailable" and STOPS instead of failing over to and playing the actual episode. This is
@@ -6645,6 +6694,9 @@ struct iOSEpisodeStreams: View {
                 }
                 return
             }
+        } else if stream.mediaServerPlaybackURL != nil {
+            ref = nil
+            isTorrent = false
         } else {
             let evidence = debridCache.providerEvidence(for: stream)
             (ref, isTorrent) = await playbackRef(for: stream, episode: ep, cacheGated: !permitsUncachedResolution,
@@ -6673,6 +6725,10 @@ struct iOSEpisodeStreams: View {
             }
             return
         }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
+            episodePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         lastBinge = stream.behaviorHints?.bingeGroup   // seed the sticky release-group from the user's pick (#3)
         // Cancel any prior torrent prime before storing the new one, so a re-pick can't leave a stale
         // backoff loop running; the stored Task is also cancelled on view disappear. Debrid direct → no prime.
@@ -6689,6 +6745,10 @@ struct iOSEpisodeStreams: View {
         guard presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        guard mediaServers.admits(stream, for: mediaServerTarget, url: playURL) else {
+            episodePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
         let bindingBase = iOSEngineAddonBase(for: stream, in: sourceList.groups, clicked: sourceOrigin,
                                             native: core.usesNativeProfileState)
         let bindingSucceeded = bindingBase.map { base in core.loadEnginePlayer(
@@ -6734,6 +6794,18 @@ struct iOSEpisodeStreams: View {
         let targetGeneration = episodeTargetGeneration
         guard !preparing,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
+        guard mediaServers.admits(labeledBest, for: mediaServerTarget) else {
+            episodePlaybackMessage = MediaServerSource.staleSelectionMessage
+            return
+        }
+        if !explicitSourceChoice, mediaServers.needsVersionChoice(labeledBest) {
+            episodePlaybackMessage = String(localized: "Choose a server version from Sources.")
+            return
+        }
+        if labeledBest.mediaServerPlaybackURL != nil {
+            await play(labeledBest, explicit: false, explicitSourceChoice: explicitSourceChoice, quickWatchScope: quickWatchScope)
+            return
+        }
         let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         let preparingAttempt = preparation.begin()
         let ep = debridHint(for: target)
@@ -8202,7 +8274,7 @@ struct iOSSourceList: View {
             Menu {
                 ForEach(tiers, id: \.self) { tier in
                     Menu(tier) {
-                        ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.label) { option in
+                        ForEach(StreamRanking.variantOptions(groups, tier: tier), id: \.stream.id) { option in
                             if let url = option.stream.playableURL(isEpisode: isEpisode) {
                                 Button(option.label) { playSourceRow(option.stream, url, origin: SourceOrigin(id: option.groupID, addon: option.addon)) }
                             } else if canResolveWithoutURL(option.stream) {
@@ -8762,7 +8834,7 @@ struct iOSStreamLabel: View {
                 if let swarm = facts.swarmDescription, !showsFacts || facts.seeders == nil {
                     Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 }
-                if !compactLabels {
+                if !compactLabels || stream.mediaServerSelectionID != nil {
                     let lines = SourcePresentationPolicy.text(
                         name: stream.name, description: stream.description,
                         filename: stream.behaviorHints?.filename

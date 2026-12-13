@@ -166,6 +166,27 @@ private func stream(_ fields: [String: String]) -> CoreStream {
     try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: fields))
 }
 
+private func checkServerEditions(_ failures: inout Failures) {
+    let server = UUID().uuidString
+    let versions = (1...10).map { number -> CoreStream in
+        var row = stream(["url": "vortx-media://\(server)/copy-\(number)", "vortxProvider": server,
+                          "name": "Library · Version \(number) · Cinema", "description": "1080p"])
+        row.mediaServerSelectionID = UUID()
+        row.mediaServerPlaybackURL = URL(string: "http://127.0.0.1:18181/jellyfin/ticket-\(number)")
+        return row
+    }
+    let ordinary = stream(["url": "https://fixture.invalid/ordinary.mp4", "name": "1080p"])
+    let group = CoreStreamSourceGroup(id: "mediaserver:\(server)", addon: "Library", streams: versions)
+    let addOn = CoreStreamSourceGroup(id: "regular", addon: "Regular", streams: [ordinary, ordinary])
+    let choices = StreamRanking.variantOptions([group, addOn], tier: "1080p")
+    failures.check("server picker", "all distinct cuts, one generic variant", choices.count, 11)
+    failures.check("server picker", "quality options preserve all cuts", StreamRanking.qualityOptions([group]).count, 10)
+    failures.check("server picker", "actual selected copy", choices.first { $0.stream.id == versions[2].id }?.stream.mediaServerPlaybackURL,
+                   versions[2].mediaServerPlaybackURL)
+    failures.check("server picker", "explicit cut on Watch", StreamRanking.watchLabel(versions[2]).contains("Version 3"), true)
+    failures.check("server picker", "no routing token in labels", choices.contains { $0.label.contains("ticket-") }, false)
+}
+
 private func checkPlayerReuse(_ failures: inout Failures) {
     let rows = (0..<243).map { index in
         stream(["url": "https://fixture.invalid/route/\(index)", "name": "Group \(index / 81) row \(index) 1080p WEB HDR10"])
@@ -333,6 +354,7 @@ private func checkReuse(_ failures: inout Failures) {
             }
             checkReuse(&failures)
             checkSwarmPresentation(&failures)
+            checkServerEditions(&failures)
             checkPlayerReuse(&failures)
         }
         for item in fixture.displayDolbyVision {
