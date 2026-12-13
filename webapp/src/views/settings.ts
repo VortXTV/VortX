@@ -141,7 +141,7 @@ export function renderSettings(target: HTMLElement): void {
       ${streamsSection(s)}
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
-      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming)}
+      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred)}
       ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge, s.subBrightness)}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
@@ -467,7 +467,13 @@ function appearanceSection(accentID: string, background: string, textScale: numb
   return group("Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
 }
 
-function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: SubtitlesMode, autoTiming: boolean): string {
+function audioSubtitlesSection(
+  audioLang: string,
+  subtitleLang: string,
+  mode: SubtitlesMode,
+  autoTiming: boolean,
+  onlyPreferred: boolean,
+): string {
   // Order and ids follow TrackPreferences.ForcedPolicy (off / forced / always). "Always" is what the webapp
   // used to call "on".
   const subMode = segmented([
@@ -479,6 +485,9 @@ function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: Su
     row("Audio language", langSelect("audio-lang", audioLang, "Original")) +
     row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None")) +
     row("Subtitles", subMode) +
+    row("Only show subtitles in my languages",
+      toggle("toggle-sub-only-preferred", onlyPreferred, false, "Only show subtitles in my languages"),
+      "Hides subtitles in other languages from the player's list. Subtitles that name no language always stay.") +
     // Stored on this device only. The web player cannot check timing itself yet, so the extra line says
     // where the hand timing is instead (design S1 and S5).
     row(TIMING_COPY.S_NAME, toggle("toggle-sub-timing", autoTiming), TIMING_COPY.S_DESCRIPTION, TIMING_COPY.S_WEB_EXTRA);
@@ -704,6 +713,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ showClock: !getSettings().showClock });
     case "set-hold-speed":
       return commit({ holdSpeed: parseHoldSpeed(Number(d.speed)) });
+    case "toggle-sub-only-preferred":
+      return commit({ subOnlyPreferred: !getSettings().subOnlyPreferred });
     case "toggle-sub-timing":
       return commit({ subtitleAutoTiming: !getSettings().subtitleAutoTiming });
     case "toggle-controller":

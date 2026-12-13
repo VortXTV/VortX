@@ -89,6 +89,9 @@ export interface Settings {
   subBrightness: SubtitleBrightness;
   // Audio & Subtitles. Device-local: never in the account sync lists (the native apps sync their own key).
   subtitleAutoTiming: boolean; // "Automatic subtitle timing"; the web player cannot check timing itself yet
+  // The apps' "Only show subtitles in my languages" (stremiox.tracks.subOnlyPreferred): the player lists only the
+  // add-on subtitle files in the subtitle language. Device-local, off until turned on.
+  subOnlyPreferred: boolean;
   // Player controls (playerTimeLabel.ts). Device-local: never in the account sync lists, because the account's
   // playback parser rejects keys it does not know. The apps keep the same values under vortx.player.*.
   timeLabelMode: TimeLabelMode; // the time beside the progress bar: total, time left or the time it ends
@@ -189,6 +192,7 @@ const DEFAULTS: Settings = {
   subtitleEdge: "outline",
   subBrightness: "100",
   subtitleAutoTiming: AUTO_TIMING_DEFAULT,
+  subOnlyPreferred: false,
   timeLabelMode: DEFAULT_TIME_LABEL_MODE,
   showClock: DEFAULT_SHOW_CLOCK,
   holdSpeed: DEFAULT_HOLD_SPEED,
@@ -282,6 +286,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     trailerLanguage: canonTrailerLanguage(s.trailerLanguage),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
+    subOnlyPreferred: canonBool(s.subOnlyPreferred, DEFAULTS.subOnlyPreferred),
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
     showClock: parseShowClock(s.showClock),
     holdSpeed: parseHoldSpeed(s.holdSpeed),

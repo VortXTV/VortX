@@ -9,6 +9,7 @@ import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
 import { decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
+import { keepingPreferredSubtitleLanguages } from "./subtitleLanguageFilter";
 import {
   AUTO_TIMING_DEFAULT,
   SUBTITLE_KEY_PREFIXES,
@@ -337,7 +338,7 @@ async function mountAndLoad(
     void opts.subtitles
       .then(async (subs) => {
         if (!isCurrentSource()) return;
-        await addSubtitleTracks(vid, subs, isCurrentSource, policyApplies, refreshSubtitles, onAttached);
+        await addSubtitleTracks(vid, listedSubtitles(subs), isCurrentSource, policyApplies, refreshSubtitles, onAttached);
       })
       .catch(() => undefined);
   }
@@ -769,6 +770,13 @@ function applySubtitlePreference(
     ? preferredSubtitleTrack(available, preferredLanguage) ?? (allowFallback ? available[0] : undefined)
     : undefined;
   for (const track of available) track.mode = track === selected ? "showing" : "disabled";
+}
+
+/** The add-on subtitle files the player lists. With "Only show subtitles in my languages" on, only the files in
+ *  the subtitle language stay, plus any file that names no language. The viewer's own files never pass here. */
+function listedSubtitles(subs: SubtitleTrack[]): SubtitleTrack[] {
+  const settings = getSettings();
+  return keepingPreferredSubtitleLanguages(subs, settings.subtitleLang, settings.subOnlyPreferred, (sub) => sub.lang);
 }
 
 interface AttachedSubtitle {
@@ -1205,6 +1213,7 @@ function loadedTimes(cue: TextTrackCue): Cue | null {
 
 export const __playerTestHooks = {
   addSubtitleTracks,
+  listedSubtitles,
   applySubtitlePreference,
   wireProgress,
   applyAppSubtitleTiming,
