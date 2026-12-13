@@ -14777,7 +14777,9 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             closeTextEntry()
             textEntryID = entry?.id
             guard let entry else { return }
+            // The press that asked for the keyboard must not repeat: its release goes to the keyboard, never here.
             textEntryOpen = true
+            stopRepeat()
             // Present once this SwiftUI update has finished.
             DispatchQueue.main.async { [weak self] in self?.beginTextEntry(entry) }
         }
@@ -15038,9 +15040,11 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             // Keep focus on the catcher: if it drifts off (e.g. a directional press moves focus to nil),
             // re-request. preferredFocusEnvironments gives the system an explicit target (our view), so
             // focus returns reliably with no competitor to fight.
-            if isViewLoaded, view.window != nil, (context.nextFocusedItem as? UIView) !== view {
+            // The system keyboard the catcher opened keeps focus for as long as it is up.
+            if isViewLoaded, view.window != nil, !yieldsFocusToTextEntry, (context.nextFocusedItem as? UIView) !== view {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isViewLoaded, self.view.window != nil, !self.view.isFocused else { return }
+                    guard let self, self.isViewLoaded, self.view.window != nil,
+                          !self.yieldsFocusToTextEntry, !self.view.isFocused else { return }
                     self.setNeedsFocusUpdate()
                     self.updateFocusIfNeeded()
                 }
