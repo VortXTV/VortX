@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -110,6 +111,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vortx.android.R
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.SourceRowFacts
+import com.vortx.android.ui.badges.LocalBadgeArt
+import com.vortx.android.ui.badges.SourceBadgeList
+import com.vortx.android.ui.badges.SourceFactBadges
 import com.vortx.android.player.extras.AutoLandscapeSetting
 import com.vortx.android.player.extras.HdrToneMapSetting
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
@@ -327,8 +332,9 @@ internal fun PlayerChrome(
     // Sources but never writes the user's preferred audio language or selects an engine track. The live engine's
     // [PlayerState.audioTracks] remains the authority once a source mounts.
     var sourceAudioLanguageHint by remember { mutableStateOf<String?>(null) }
-    val sourceChoices = remember(sourceOptions, currentSource, sourceAudioLanguageHint) {
-        playerSourceChoices(sourceOptions, currentSource, sourceAudioLanguageHint)
+    val sourceReading = StreamRanking.reading()
+    val sourceChoices by remember(playable, sourceOptions, currentSource, sourceAudioLanguageHint, sourceReading) {
+        lazy { playerSourceChoices(sourceOptions, currentSource, sourceAudioLanguageHint, sourceReading) }
     }
     val qualityChoices = remember(qualityOptions, currentSource) { playerQualityChoices(qualityOptions, currentSource) }
     val episodeChoices = remember(episodeOptions, playable.mediaRef) {
@@ -639,7 +645,8 @@ internal fun PlayerChrome(
         // Selection sheets (audio / subtitle / speed) as a bottom overlay panel.
         CompositionLocalProvider(LocalPlayerChromeIsTv provides isTvPlayer) {
         when (openSheet) {
-            ControlSheet.SOURCES -> ControlSelectionSheet(
+            ControlSheet.SOURCES -> SourceBadgeList(tv = isTvPlayer) { badges ->
+                ControlSelectionSheet(
                 title = sourcesTitle,
                 options = buildList {
                     // Apple TV parity: Sources starts with the Quality drill-in, then the session-only
@@ -687,7 +694,9 @@ internal fun PlayerChrome(
                             SheetOption(
                                 label = choice.label,
                                 selected = choice.selected,
-                                detail = choice.detail,
+                                detail = if (badges) listOfNotNull(choice.source.addon.takeIf(String::isNotBlank),
+                                    StreamRanking.releaseLabel(choice.source)).joinToString(" · ") else choice.detail,
+                                sourceFacts = if (badges) ({ choice.facts }) else null,
                                 enabled = playerReplacementChoiceEnabled(choice.selected, episodeSwitchPending),
                                 isChoice = true,
                                 dismissOnPick = false,
@@ -699,6 +708,7 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            }
             ControlSheet.SOURCE_AUDIO -> ControlSelectionSheet(
                 title = "Source audio language",
                 options = buildList {
@@ -1562,7 +1572,7 @@ internal fun PlayerChrome(
             PlayerErrorOverlay(
                 emberAccent = emberAccent,
                 isTvPlayer = isTvPlayer,
-                onRetry = if (sourceChoices.size > 1) {
+                onRetry = if (sourceOptions.size > 1) {
                     { openSheet = ControlSheet.SOURCES }
                 } else {
                     onErrorRetry
@@ -1704,6 +1714,7 @@ private data class SheetOption(
     val isStatus: Boolean = false,
     val isChoice: Boolean = false,
     val dismissOnPick: Boolean = true,
+    val sourceFacts: (() -> SourceRowFacts)? = null,
     val onPick: () -> Unit = {},
 )
 
@@ -2237,6 +2248,7 @@ private fun ControlSelectionSheet(
     // of closing the topmost sheet and restoring the compact chrome's expected focus target.
     BackHandler { onDismiss() }
     val firstEnabledIndex = options.indexOfFirst(SheetOption::enabled)
+    val styledSources = options.any { it.sourceFacts != null }
     val firstOptionFocus = remember(title) { FocusRequester() }
     LaunchedEffect(title, firstEnabledIndex, options.size) {
         withFrameNanos { }
@@ -2253,7 +2265,7 @@ private fun ControlSelectionSheet(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .heightIn(max = 560.dp)
-                .verticalScroll(rememberScrollState())
+                .then(if (styledSources) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 // The selection sheet is a VortX glass panel (was a flat near-black fill): high-alpha warm
                 // glass so track labels stay legible over bright video. Top-rounded, flush to the bottom.
                 .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
@@ -2270,7 +2282,7 @@ private fun ControlSelectionSheet(
             if (options.isEmpty()) {
                 Text(text = "None available", color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp, modifier = Modifier.padding(vertical = 8.dp))
             }
-            options.forEachIndexed { index, option ->
+            val optionRow: @Composable (Int, SheetOption) -> Unit = { index, option ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2311,7 +2323,7 @@ private fun ControlSelectionSheet(
                         .padding(vertical = 10.dp, horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val longDetail = option.detail.length > 24
+                    val longDetail = option.detail.length > 24 || (option.sourceFacts != null && option.detail.isNotEmpty())
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = option.label,
@@ -2334,6 +2346,10 @@ private fun ControlSelectionSheet(
                                 maxLines = 2,
                             )
                         }
+                        option.sourceFacts?.let { read ->
+                            val art = LocalBadgeArt.current
+                            if (art == null) Spacer(Modifier.height(28.dp)) else SourceFactBadges(art, read())
+                        }
                     }
                     if (option.detail.isNotEmpty() && !longDetail) {
                         Text(text = option.detail, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
@@ -2347,6 +2363,16 @@ private fun ControlSelectionSheet(
                         )
                     }
                 }
+            }
+            if (styledSources) {
+                // Only mounted entries read their optional badges. Each pick still owns its
+                // original source directly, including before another row has ever been composed.
+                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    itemsIndexed(options) { index, option -> optionRow(index, option) }
+                }
+            } else {
+                options.forEachIndexed { index, option -> optionRow(index, option) }
             }
             // Source switching deliberately disables every action while the replacement mounts. A TV still
             // needs a real focus target in that interval, otherwise focus falls through to the video beneath.

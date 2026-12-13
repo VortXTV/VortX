@@ -24,6 +24,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.core.graphics.ColorUtils
 import com.vortx.android.R
+import com.vortx.android.engine.SourceRowFacts
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.components.Badge
 import com.vortx.android.ui.screens.SettingsSection
 import com.vortx.android.ui.theme.VortXTheme
@@ -32,25 +34,29 @@ private data class BadgeListState(val session: BadgeSession, val tv: Boolean, va
 private val LocalBadgeList = compositionLocalOf<BadgeListState?> { null }
 
 @Composable
-internal fun SourceBadgeList(tv: Boolean, playbackPending: Boolean = false, content: @Composable () -> Unit) {
+internal fun SourceBadgeList(tv: Boolean, playbackPending: Boolean = false,
+                             content: @Composable (styled: Boolean) -> Unit) {
     val session = rememberBadgeSession()
-    val art = if (session.blocked || session.prefs.style == "classic") null else rememberBadgeArt(session.prefs, tv)
+    val styled = !playbackPending && !session.blocked && session.prefs.style != "classic" && session.isCurrent()
+    // Mount selectable rows first. Skip the packaged drawing paths during an automatic launch.
+    var mounted by remember(session.keys, styled) { mutableStateOf(false) }
+    if (styled && !mounted) LaunchedEffect(session.keys) { withFrameNanos { }; mounted = true }
+    val art = if (styled && mounted) rememberBadgeArt(session.prefs, tv) else null
     CompositionLocalProvider(
         LocalBadgeList provides BadgeListState(session, tv, playbackPending),
         LocalBadgeArt provides art,
-        content = content,
-    )
+    ) { content(styled) }
 }
 
 @Composable
-internal fun SourceBadgeChooser(hasRows: Boolean, resolving: Boolean) {
+internal fun SourceBadgeChooser(hasRows: Boolean, resolving: Boolean, previewFacts: SourceRowFacts?) {
     val (session, tv, pending) = LocalBadgeList.current ?: return
     // Both shells leave the detail composition during playback, PIN entry and profile picking.
     // Let a pending auto-play consume this list first. Leaving the list records no answer.
-    if (!session.prefs.canOffer(hasRows, session.kids, session.blocked, resolving || pending)) return
+    if (previewFacts == null || !session.prefs.canOffer(hasRows, session.kids, session.blocked, resolving || pending)) return
     var ready by remember(session.keys) { mutableStateOf(false) }
     LaunchedEffect(session.keys) { withFrameNanos { }; ready = true }
-    if (!ready) return
+    if (!ready || !session.isCurrent()) return
     fun choose(style: String) = session.update(session.prefs.choose(style))
     BadgePanel(tv, { choose("classic") }) { first ->
         Text(stringResource(R.string.badge_chooser), style = VortXTheme.type.sectionTitle)
@@ -59,21 +65,43 @@ internal fun SourceBadgeChooser(hasRows: Boolean, resolving: Boolean) {
             val art = rememberBadgeArt(session.prefs.copy(style = id), tv)
             Column(Modifier.fillMaxWidth().background(VortXTheme.colors.canvas, RoundedCornerShape(12.dp)).padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SourceBadge(art, "quality", "4K")
-                    SourceBadge(art, "pill", "DV")
-                    SourceBadge(art, "pill", "ATMOS 7.1")
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    SourceBadge(art, "quality", "1080p")
-                    SourceBadge(art, "fact", "WEB")
-                    SourceBadge(art, "fact", "1.1 GB")
-                }
+                Text(stringResource(R.string.badge_first_source), style = VortXTheme.type.label)
+                SourceFactBadges(art, previewFacts)
+                Text(stringResource(R.string.badge_quality_only), style = VortXTheme.type.label)
+                SourceFactBadges(art, previewFacts.resolutionOnly())
             }
             BadgeButton(stringResource(label), onClick = { choose(id) },
                 modifier = if (id == "plain") Modifier.focusRequester(first) else Modifier)
         }
         BadgeButton(stringResource(R.string.badge_keep), { choose("classic") }, quiet = true)
+    }
+}
+
+/** A partial preview can only remove known information, never add an example format. */
+internal fun SourceRowFacts.resolutionOnly() =
+    SourceRowFacts(quality, emptyList(), emptyList(), emptyList(), showsCached = false)
+
+/** No provider text, handles or links enter either the preview or its spoken description. */
+@Composable
+internal fun SourceFactBadges(art: BadgeArt, facts: SourceRowFacts) {
+    val cached = if (art.tv) "Instant" else "Cached"
+    val summary = remember(facts, cached) {
+        listOfNotNull(cached.takeIf { facts.showsCached }, StreamRanking.spokenRowFacts(facts).ifBlank { null })
+            .joinToString(", ")
+    }
+    if (summary.isEmpty()) {
+        Text(stringResource(R.string.badge_no_details), style = VortXTheme.type.label)
+        return
+    }
+    FlowRow(
+        modifier = Modifier.clearAndSetSemantics { contentDescription = summary },
+        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
+        if (facts.showsCached) SourceBadge(art, "cached",
+            if (art.tv) "showsCached on Android TV" else "showsCached", spokenByRow = true)
+        facts.pills.forEach { SourceBadge(art, "pill", it, spokenByRow = true) }
+        facts.facts.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
     }
 }
 

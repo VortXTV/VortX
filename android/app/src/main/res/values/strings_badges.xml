@@ -8,6 +8,9 @@
     <string name="badge_colours">Badge colours</string>
     <string name="badge_chooser">Choose your source badges</string>
     <string name="badge_chooser_help">Source details can now show as badges. Pick a look. You can change it any time in Settings.</string>
+    <string name="badge_first_source">First visible source</string>
+    <string name="badge_quality_only">If only the resolution were available</string>
+    <string name="badge_no_details">No format details reported</string>
     <string name="badge_keep">Keep today\'s look</string>
     <string name="badge_automatic">Automatic</string>
     <string name="badge_reset">Reset all to match my VortX colour</string>

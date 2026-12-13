@@ -1,6 +1,8 @@
 package com.vortx.android.player
 
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.SourceRowFacts
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.engine.withBingeTransport
 import com.vortx.android.sources.SeriesSourceSticky
@@ -235,9 +237,16 @@ internal data class PlayerPlaybackSessionKey(
 internal data class PlayerSourceChoice(
     val source: StreamSource,
     val label: String,
-    val detail: String,
     val selected: Boolean,
-)
+    private val reading: SourcePrefsSnapshot,
+) {
+    // Only the visible style needs a reading. The row survives sheet dismissal on this player.
+    val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading) }
+    val detail: String by lazy {
+        val (tags, size) = StreamRanking.sourceDetail(source)
+        listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · ")
+    }
+}
 
 internal data class PlayerQualityChoice(
     val source: StreamSource,
@@ -319,15 +328,15 @@ internal fun playerSourceChoices(
     sources: List<StreamSource>,
     currentSource: StreamSource?,
     audioLanguageHint: String? = null,
+    reading: SourcePrefsSnapshot = StreamRanking.reading(),
 ): List<PlayerSourceChoice> = playerSourcesRankedByAudioHint(sources, audioLanguageHint).map { source ->
-    val (tags, size) = StreamRanking.sourceDetail(source)
     val title = source.title.lineSequence().firstOrNull()?.trim().orEmpty()
         .ifBlank { source.addon }
         .take(SOURCE_LABEL_LIMIT)
     PlayerSourceChoice(
         source = source,
         label = title,
-        detail = listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · "),
+        reading = reading,
         selected = playerSourceIsCurrent(source, currentSource),
     )
 }

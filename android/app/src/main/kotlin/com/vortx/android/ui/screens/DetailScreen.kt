@@ -95,6 +95,7 @@ import com.vortx.android.catalog.WatchAvailability
 import com.vortx.android.catalog.WatchProvidersClient
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
@@ -2550,6 +2551,8 @@ private fun SourcesSection(
                 val filtered = facetGroups
                 var budget = renderLimit
                 var shownRows = 0
+                val reading = StreamRanking.reading()
+                var previewFacts: SourceRowFacts? = null
                 val anchoredAddons = HashSet<String>()
                 filtered.forEach { group ->
                     val instanceId = group.sourceInstanceId
@@ -2572,10 +2575,13 @@ private fun SourcesSection(
                         budget -= take
                         shownRows += take
                         sorted.take(take).forEach { source ->
+                            val facts = remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
+                            if (previewFacts == null) previewFacts = facts
                             val pinned = pin.resolved?.let { SourcePinStore.matches(source, group.addon, it) } == true
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
                             StreamRowWithPinMenu(
                                 source = source,
+                                facts = facts,
                                 release = StreamRanking.releaseLabel(source, releases),
                                 pinned = pinned,
                                 resolving = resolving,
@@ -2596,7 +2602,7 @@ private fun SourcesSection(
                         }
                     }
                 }
-                SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving)
+                SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = previewFacts)
                 // "Show more · N more" when the window hides rows in the currently-expanded, filtered groups.
                 val expandableTotal = filtered.filter { it.sourceInstanceId !in collapsed }.sumOf { it.streams.size }
                 if (shownRows < expandableTotal) {
@@ -2670,6 +2676,7 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
 @Composable
 private fun StreamRowWithPinMenu(
     source: StreamSource,
+    facts: SourceRowFacts,
     // What this device remembers about the usenet release, read by the caller from the list state it renders.
     release: String?,
     pinned: Boolean,
@@ -2687,10 +2694,6 @@ private fun StreamRowWithPinMenu(
     // SET-10: compact source rows (Apple `vortx.streams.compactLabels`). Additive default keeps callers unchanged.
     compact: Boolean = false,
 ) {
-    // One reading per row (pills, facts line, spoken facts); recomputed only when the source or the
-    // installed preference reading changes, so scrolling never re-parses release names.
-    val reading = StreamRanking.reading()
-    val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
     val spokenFacts = remember(facts) { StreamRanking.spokenRowFacts(facts) }
     Box {
         SourceRow(
