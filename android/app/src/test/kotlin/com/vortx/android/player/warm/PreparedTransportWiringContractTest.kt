@@ -34,8 +34,10 @@ class PreparedTransportWiringContractTest {
     }
 
     @Test
-    fun `the play flavor has no libmpv and keeps the add-on link`() {
+    fun `the play flavor has no libmpv and probes with the agent Media3 sends`() {
         val play = source("src/play/kotlin/com/vortx/android/player/MpvEngineFactory.kt")
-        assertTrue(play.contains("val transportUserAgent: String? = null"))
+        assertTrue(play.contains("val transportUserAgent: String?"))
+        assertTrue(play.contains("System.getProperty(\"http.agent\")"))
+        assertTrue(play.contains("fun create(context: Context): PlayerEngine? = null"))
     }
 }
