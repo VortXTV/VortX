@@ -6,8 +6,9 @@ version = "0.5.6"
 description = "VortX desktop shell (Tauri 2)"
 authors = ["VortX"]
 edition = "2021"
-# Tauri 2's minimum; the shell and the engine crates it embeds build on stable.
-rust-version = "1.77.2"
+# Tauri 2.13's minimum (wry 0.58, tao 0.38 and webkit2gtk 3 declare the same); the shell and the
+# engine crates it embeds build on stable.
+rust-version = "1.92"
 
 [lib]
 # Tauri 2 splits the app into a lib (the app logic) plus a thin main.rs binary, so the same code can
@@ -30,7 +31,7 @@ once_cell = "1"
 http = "1"
 tempfile = "3"
 # Native window handle (X11 Window / Win32 HWND / macOS NSView) so the mpv player can embed into the
-# main window via `--wid`. Pinned to the same 0.6 line Tauri 2.11 re-exports, so HasWindowHandle and
+# main window via `--wid`. Pinned to the same 0.6 line Tauri 2.13 re-exports, so HasWindowHandle and
 # the RawWindowHandle variants match the handle Tauri hands back (a version skew would make the
 # match arms in lib.rs reference a different enum). See src/player.rs.
 raw-window-handle = "0.6"
