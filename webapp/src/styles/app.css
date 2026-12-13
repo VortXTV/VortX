@@ -1768,6 +1768,11 @@ input:focus-visible {
 .switch.on {
   background: var(--accent);
 }
+/* A switch the account decides (its row says so): its state still reads, dimmed and not pressable. */
+.switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 .switch-knob {
   position: absolute;
   top: 3px;

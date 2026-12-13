@@ -767,6 +767,13 @@ const ACCOUNT_SCOPED_SETTING_DEFAULTS: Partial<Settings> = {
   subtitleEdge: "outline",
 };
 
+// Settings the account decides that this browser reads but never writes: Match words as patterns says how the
+// synced Hide and Require words read (see settingsPatchFromDoc). Reset with the account-scoped settings on an
+// identity change, and never queued for the account, so it is in none of the sync lists.
+const ACCOUNT_READ_SETTING_DEFAULTS: Partial<Settings> = {
+  keywordsAreRegex: false,
+};
+
 interface SettingsSyncState {
   session: Session | null;
   requiresStoredSession: boolean;
@@ -1215,6 +1222,7 @@ function bindSettingsSyncState(session: Session | null): void {
   withSuppressedUp(() => {
     resetSnapshot = updateSettings({
       ...ACCOUNT_SCOPED_SETTING_DEFAULTS,
+      ...ACCOUNT_READ_SETTING_DEFAULTS,
       ...nativeHostReset,
       sourceOrder: [...(ACCOUNT_SCOPED_SETTING_DEFAULTS.sourceOrder ?? [])],
     });

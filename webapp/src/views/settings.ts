@@ -369,6 +369,8 @@ function streamsSection(s: Settings): string {
   );
   // In pattern mode the examples show a pattern, so the field says how it will be read.
   const patterns = s.keywordsAreRegex;
+  // While signed in the account decides how the synced words read, so the switch shows its choice and is locked.
+  const patternsFollowAccount = currentSession() !== null;
   const body =
     row("Quality preset", presetSeg, preset === null ? "Custom" : undefined) +
     row("Use add-on ranking order", toggle("toggle-addon-order", s.useAddonOrder)) +
@@ -376,8 +378,9 @@ function streamsSection(s: Settings): string {
     row("Safety filter", safety) +
     row("Hide words", textField("hide-words", "hide", s.hideWords, patterns ? "cam|telesync" : "cam, ts, hdcam", "Hide words")) +
     row("Require words", textField("require-words", "require", s.requireWords, patterns ? "2160p|4k" : "remux, 2160p", "Require words")) +
-    row("Match words as patterns", toggle("toggle-keyword-patterns", s.keywordsAreRegex),
-      "Read Hide words and Require words as one pattern each, not a comma list. A pattern that does not work hides nothing.") +
+    row("Match words as patterns", toggle("toggle-keyword-patterns", s.keywordsAreRegex, patternsFollowAccount),
+      "Read Hide words and Require words as one pattern each, not a comma list. A pattern that does not work hides nothing.",
+      patternsFollowAccount ? "Follows your VortX account, so your words mean the same on every device. Change it in the VortX app." : undefined) +
     row("Prefer words", textField("prefer-words", "prefer", s.preferKeywords, "remux, imax", "Prefer words"),
       "Sources with any of these words move up within their type. They are never hidden.") +
     row("Instant sources only", toggle("toggle-instant", s.instantOnly)) +
@@ -396,7 +399,7 @@ function streamsSection(s: Settings): string {
   return group(
     "Streams",
     body,
-    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. Source priority and torrent / Usenet filters carry over to your other VortX devices; torrents are shown here but cannot play in the browser. Patterns, Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser.",
+    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. Source priority and torrent / Usenet filters carry over to your other VortX devices; torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
   );
 }
 
@@ -536,8 +539,10 @@ function segmented(opts: { value: string; label: string; on: boolean }[], action
   return `<div class="segmented" role="group">${items}</div>`;
 }
 
-function toggle(action: string, on: boolean): string {
-  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-action="${action}"><span class="switch-knob"></span></button>`;
+/** A switch. A locked one (`locked`) shows its state but cannot be pressed; its row says why. */
+function toggle(action: string, on: boolean, locked = false): string {
+  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-action="${action}"${
+    locked ? " disabled" : ""}><span class="switch-knob"></span></button>`;
 }
 
 /** A -/+ stepper showing a percentage. `dir` is carried on data-dir; `kind` distinguishes which value. */
@@ -626,6 +631,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
     case "set-source-sort":
       return commit({ defaultSourceSort: canonSourceSort(d.sort) });
     case "toggle-keyword-patterns":
+      // Signed in, the account decides it (see streamsSection): a press that reaches here changes nothing.
+      if (currentSession() !== null) return true;
       return commit({ keywordsAreRegex: !getSettings().keywordsAreRegex });
     case "toggle-unknown-quality":
       return commit({ hideUnknownResolution: !getSettings().hideUnknownResolution });
