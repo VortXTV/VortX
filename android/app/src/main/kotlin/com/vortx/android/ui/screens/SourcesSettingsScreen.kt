@@ -302,6 +302,8 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 )
             }
 
+            SourcePatternSettings(store.patterns)
+
             // Excluded-source behavior (Hide / Rank) and Auto-pick best moved to the Smart source selection
             // chips above; they write the same `avoidBehavior` / `autoPickBest` store keys.
 

@@ -100,11 +100,12 @@ data class SourcePrefsSnapshot(
     val audioLanguages: List<String>,
     val isKids: Boolean,
     val limits: SourceLimits = SourceLimits.EMPTY,
+    val patterns: SourcePatternList = SourcePatternList.EMPTY,
 ) {
     /// Whether the Hide / Require fields impose any filter, accounting for regex vs substring mode.
     /// Mirrors Apple `keywordFilterActive`.
     val keywordFilterActive: Boolean
-        get() = if (keywordsAreRegex) {
+        get() = patterns.active || if (keywordsAreRegex) {
             excludeRegex != null || includeRegex != null
         } else {
             excludeTerms.isNotEmpty() || includeTerms.isNotEmpty()
@@ -150,7 +151,7 @@ data class SourcePrefsSnapshot(
             maxFileSizeGB.toString(),
             audioLanguages.joinToString(","),
             if (isKids) "1" else "0",
-        ).joinToString("|") + if (limits.active) "|limits=${limits.encoded}" else ""
+        ).joinToString("|") + (if (limits.active) "|limits=${limits.encoded}" else "") + patterns.cacheSuffix
     }
 
     companion object {
@@ -206,6 +207,7 @@ data class SourcePrefsSnapshot(
 class SourcePreferencesStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+    internal val patterns = SourcePatternStore(prefs)
 
     // Separate from flat cross-device settings. A stale screen can never write into the new viewer.
     internal fun limits(viewer: SourceLimitViewer? = sourceLimitViewer()): SourceLimits {
@@ -418,6 +420,7 @@ class SourcePreferencesStore(context: Context) {
             audioLanguages = audioLanguages,
             isKids = isKids,
             limits = limits(),
+            patterns = patterns.read() ?: SourcePatternList.EMPTY,
         )
     }
 
