@@ -39,6 +39,8 @@ import com.vortx.android.downloads.isDownloadedPlaybackAdmissionCurrent
 import com.vortx.android.downloads.nextDownloadedPlayback
 import com.vortx.android.downloads.DownloadedContinueWatchingRequest
 import com.vortx.android.downloads.DownloadedContinueWatchingResult
+import com.vortx.android.downloads.DownloadStore
+import com.vortx.android.downloads.continueWatchingDownloadTarget
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.VortXApplication
 import com.vortx.android.player.queue.PlaybackQueueState
@@ -339,6 +341,18 @@ fun TvApp(
             detailGeneration = request.detailGeneration
             detail = item
             pendingLibraryPlay = request
+        }
+        // Ambient screen Select on a Continue Watching title (TvAmbientScreen.kt): a downloaded copy plays straight
+        // away, as Home's tile does; otherwise the title opens and plays from where the viewer stopped, the same
+        // Library Play route Library's Continue Watching uses.
+        fun openAmbientResume(item: MetaItem) {
+            if (fileRecoveryPausedNow()) return
+            val target = continueWatchingDownloadTarget(item)
+            if (target != null && DownloadStore.records.value.any(target::matches)) {
+                openDetail(item, tryLocalResume = true)
+            } else {
+                openLibraryPlay(item)
+            }
         }
         LaunchedEffect(repo, profileStore, activeProfile, playbackQueue, queueState?.revision) {
             fun retireIfChanged() {
@@ -1062,47 +1076,57 @@ fun TvApp(
                 // Library / Search / Settings). It sits UNDER this detail/player block, so opening a title
                 // from ANY surface routes through the same `detail` slot and the existing Home -> Detail ->
                 // Play flow is unchanged.
-                TvShell(
-                    onOpenProfilePickerTools = if (shellDestination == TvDestination.SETTINGS)
-                        pickerRestoreStatusEntryAction(syncManager, pickerToolsModel.controller.restoreAvailable,
-                            fileRecoveryPausedNow, pickerToolsModel::openRestoreStatus)
-                    else null,
-                    onProfileSelected = {
-                        retireLibraryPlayRoute()
-                        profileSelection = it
-                    },
+                // The ambient screen wraps only the browse shell: playback, a title page and the profile picker
+                // replace it, so ambient can never show over them; open sheets and alerts hold it back too.
+                TvAmbientHost(
                     repo = repo,
                     auth = auth,
-                    destination = shellDestination,
-                    onDestinationChange = {
-                        retireLibraryPlayRoute()
-                        shellDestination = it
-                    },
-                    searchFocusRestoreSignal = searchFocusRestoreSignal,
-                    onRestoreSearchFocus = { searchFocusRestoreSignal++ },
-                    onImportedCollections = ::openImportedCollections,
-                    importedCollectionsOpen = importedCollectionsEntry != null,
-                    importedFromHome = importedFromHome,
-                    importedReturnSignal = importedReturnSignal,
-                    onItem = { openDetail(it) },
-                    onLocalResume = { openDetail(it, tryLocalResume = true) },
-                    onDirectResume = ::openLibraryPlay,
-                    // A finished download plays straight into the shared player slot (no detail page), the same
-                    // slot a streamed source resolves into. Clears any stale detail meta so the player reads the
-                    // local file, not a previous title's badges.
-                    onPlayLocal = { local ->
-                        val downloaded = local.downloadedPlaybackAdmission != null
-                        if (!downloaded || (playing == null && detail == null && !fileRecoveryPausedNow() &&
-                                isDownloadedPlaybackAdmissionCurrent(local))) {
+                    blocked = fileRecoveryPausedNow() || unavailableContinueWatching != null ||
+                        showingPlaybackQueueFor != null || showingSavedPlaylistFor != null,
+                    onResume = ::openAmbientResume,
+                ) {
+                    TvShell(
+                        onOpenProfilePickerTools = if (shellDestination == TvDestination.SETTINGS)
+                            pickerRestoreStatusEntryAction(syncManager, pickerToolsModel.controller.restoreAvailable,
+                                fileRecoveryPausedNow, pickerToolsModel::openRestoreStatus)
+                        else null,
+                        onProfileSelected = {
                             retireLibraryPlayRoute()
-                            autoAdvanceStreak[0] = 0
-                            playingEngineOverride = automaticEngineFor(local)
-                            playingMeta = null
-                            playing = local
-                        }
-                    },
-                    syncManager = syncManager,
-                )
+                            profileSelection = it
+                        },
+                        repo = repo,
+                        auth = auth,
+                        destination = shellDestination,
+                        onDestinationChange = {
+                            retireLibraryPlayRoute()
+                            shellDestination = it
+                        },
+                        searchFocusRestoreSignal = searchFocusRestoreSignal,
+                        onRestoreSearchFocus = { searchFocusRestoreSignal++ },
+                        onImportedCollections = ::openImportedCollections,
+                        importedCollectionsOpen = importedCollectionsEntry != null,
+                        importedFromHome = importedFromHome,
+                        importedReturnSignal = importedReturnSignal,
+                        onItem = { openDetail(it) },
+                        onLocalResume = { openDetail(it, tryLocalResume = true) },
+                        onDirectResume = ::openLibraryPlay,
+                        // A finished download plays straight into the shared player slot (no detail page), the same
+                        // slot a streamed source resolves into. Clears any stale detail meta so the player reads the
+                        // local file, not a previous title's badges.
+                        onPlayLocal = { local ->
+                            val downloaded = local.downloadedPlaybackAdmission != null
+                            if (!downloaded || (playing == null && detail == null && !fileRecoveryPausedNow() &&
+                                    isDownloadedPlaybackAdmissionCurrent(local))) {
+                                retireLibraryPlayRoute()
+                                autoAdvanceStreak[0] = 0
+                                playingEngineOverride = automaticEngineFor(local)
+                                playingMeta = null
+                                playing = local
+                            }
+                        },
+                        syncManager = syncManager,
+                    )
+                }
             }
         }
     }
