@@ -4,7 +4,7 @@ import Combine
 import Foundation
 
 // Test-only module named AetherEngine. It supplies actual @Published willSet behavior
-// and the public 7.81.0 seek-event shape; the maintained VortXAetherPlayer is unchanged.
+// and the public 7.82.0 seek-event shape (unchanged since 7.81.0); the maintained VortXAetherPlayer is unchanged.
 public enum PlaybackState: Equatable { case idle, loading, playing, paused, seeking, ended, error(String) }
 public enum VideoFormat { case sdr, hdr10, hdr10Plus, hlg, dolbyVision }
 public enum VideoGravity { case resizeAspect, resizeAspectFill, resize }
@@ -86,7 +86,7 @@ public final class AetherPlayerView: NSView {}
     public var activeVideoDecoder: String?, activeAudioDecoder: String?
     public var audioDelivery = AudioDelivery.pcm
     public var videoRoute = "synthetic"
-    /// 7.81.0: on by default; on iOS it also picks the native AVPlayer's background policy (AE#1080).
+    /// 7.82.0: on by default; on iOS it also picks the native AVPlayer's background policy (AE#1080).
     public var backgroundPlaybackEnabled = true
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()
     public var seekEvents: AnyPublisher<SeekEvent,Never> { seekSubject.eraseToAnyPublisher() }
@@ -104,7 +104,7 @@ public final class AetherPlayerView: NSView {}
         audioTracks = []; subtitleTracks = []; activeAudioTrackIndex = nil; activeSubtitleTrackIndex = nil
         mediaChapters = []; subtitleCues = []; secondarySubtitleCues = []; isSecondarySubtitleActive = false
     }
-    /// 7.81.0 (since 7.54.0): `seek(to:)` is `seek(to:exact: false)`. Records each request for the wrapper tests.
+    /// 7.82.0 (since 7.54.0): `seek(to:)` is `seek(to:exact: false)`. Records each request for the wrapper tests.
     public var seekRequests: [(seconds: Double, exact: Bool)] = []
     public func seek(to seconds: Double) async { await seek(to: seconds, exact: false) }
     public func seek(to seconds: Double, exact: Bool) async { seekRequests.append((seconds, exact)) }

@@ -17,7 +17,7 @@ import struct
 import subprocess
 import tempfile
 
-# LibDovi 2.2.0 (the package AetherEngine 7.81.0 resolves) over pristine dovi_tool libdovi-3.4.0.
+# LibDovi 2.2.0 (the package AetherEngine 7.82.0 resolves, as 7.81.0 did) over pristine dovi_tool libdovi-3.4.0.
 PACKAGE = 'caff700968700467c089a3f38c8b4180620518b5'
 SOURCE = 'd1abe0e27ff2c7ab3339614d06db9f8a058af6b2'
 SOURCE_TREE = 'b2183f7cc3d62918ad43b346835a2dab7d2ad875'

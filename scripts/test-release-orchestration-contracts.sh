@@ -1224,7 +1224,7 @@ node --test "$REPO_ROOT/scripts/tests/engine-cache-scope.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/pinned-ripgrep.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
 # Protected Aether pins: every release ref resolves its reviewed pins, the packaging lane holds every
-# linked package of the AetherEngine 7.81.0 graph to its commit with the trait-gated LibTrueHD absent or
+# linked package of the AetherEngine 7.82.0 graph to its commit with the trait-gated LibTrueHD absent or
 # exact, and any unlisted release, beta or candidate build fails before resolving.
 python3 -B "$REPO_ROOT/scripts/tests/test_protected_apple_aether.py"
 
@@ -1375,7 +1375,7 @@ assert '\n          echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"\n' in toolchai
 assert build.index("      - name: Show toolchain\n") < build.index(f"      - name: {SMOKE}\n")
 print("ok: tvOS launch smoke boots the runtime equal to the verified tvOS SDK, never the newest, above the 18.0 floor")
 PY
-# No hosted Apple job keeps the Intel image: it tops out at Xcode 26.6, which cannot build AetherEngine 7.81.0.
+# No hosted Apple job keeps the Intel image: it tops out at Xcode 26.6, which cannot build AetherEngine 7.82.0.
 # grep exits 1 only when it read every workflow and found no match; a match (0) or a read error (2) fails.
 intel_runner_status=0
 grep -rEq 'runs-on: *macos-[0-9]+-intel' "$REPO_ROOT/.github/workflows" || intel_runner_status=$?

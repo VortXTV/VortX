@@ -470,8 +470,8 @@ public final class VortXAetherPlayer {
 
 /// Maps authored bitmap canvases onto the actual displayed video rectangle. Input and returned
 /// rectangles use top-left coordinates; a cropped rip keeps the subtitle canvas width-aligned,
-/// vertically centered, matching AetherEngine's documented SubtitleImage contract (7.53.0 through 7.81.0;
-/// 7.81.0 states the coded-pixel canvas rule for anamorphic video that `imageRect` already follows).
+/// vertically centered, matching AetherEngine's documented SubtitleImage contract (7.53.0 through 7.82.0;
+/// since 7.81.0 it states the coded-pixel canvas rule for anamorphic video that `imageRect` already follows).
 @MainActor
 final class VortXAetherSubtitleCanvas: VortXAetherBridgeView {
     private var images: [SubtitleImage] = []

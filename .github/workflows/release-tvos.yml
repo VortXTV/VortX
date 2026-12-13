@@ -199,7 +199,7 @@ jobs:
     permissions:
       contents: write
     environment: engine-ci
-    # AetherEngine 7.81.0 needs Xcode 27, which only the arm64 xcode-27 image carries (macos-26 tops
+    # AetherEngine 7.82.0 needs Xcode 27, which only the arm64 xcode-27 image carries (macos-26 tops
     # out at Xcode 26.6). The image default is Xcode 27.1 with the 27.0 tvOS and macOS SDKs, so the first
     # step after checkout selects the one reviewed Xcode 27.2 (27B52) and its 27.2 SDKs or fails.
     runs-on: xcode-27

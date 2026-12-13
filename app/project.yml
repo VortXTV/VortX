@@ -127,7 +127,7 @@ packages:
   # FFmpeg in the same link would answer the engine's av* calls (AetherEngine docs/api.md, "One FFmpeg").
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
-    exactVersion: "7.81.0"
+    exactVersion: "7.82.0"
   GoogleCast:
     url: https://github.com/googlecast/google-cast-ios-sdk
     exactVersion: "4.8.6"
