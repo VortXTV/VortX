@@ -145,6 +145,11 @@ enum ExternalPlayer {
                     InfuseReturnCoordinator.abandon(prepared)
                     return
                 }
+                guard subtitle?.isFresh(at: Date().timeIntervalSinceReferenceDate) != false else {
+                    InfuseReturnCoordinator.abandon(prepared)
+                    completion(false)
+                    return
+                }
                 launch(prepared.url) { launched in
                     DispatchQueue.main.async {
                         if !launched { InfuseReturnCoordinator.abandon(prepared) }

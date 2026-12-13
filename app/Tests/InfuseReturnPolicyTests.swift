@@ -45,20 +45,57 @@ enum InfuseReturnPolicyTests {
         check("no start under a second", InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: 0.4)
               .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }?.contains { $0.name == "position" } == false)
         // The chosen subtitle rides Infuse's documented `sub` parameter, and only as a web address Infuse can fetch.
-        let subtitleURL = URL(string: "https://subs.example.test/en.srt?k=a&b=c")!
-        let withSubtitle = InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: nil,
-                                                  subtitle: ExternalSubtitle(url: subtitleURL))!
+        let subtitleURL = URL(string: "https://subs.example.org/captions/tt3581920/s01e02/en.vtt")!
+        let plain = Data("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello\n".utf8)
+        let publicHeaders = ["content-type": "text/vtt; charset=utf-8"]
+        func proof(_ url: URL? = nil, _ bytes: Data? = nil, status: Int = 200,
+                   headers: [String: String]? = nil, time: TimeInterval = 100) -> InfusePublicWebVTT? {
+            InfusePublicWebVTT(url: url ?? subtitleURL, status: status, headers: headers ?? publicHeaders,
+                               data: bytes ?? plain, received: time)
+        }
+        let selected = proof()!
+        let refreshed = proof(time: 102)!
+        let permitted = selected.release(verified: refreshed, consent: true, current: true, now: 103)
+        let withSubtitle = InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: 754.9,
+                                                  subtitle: permitted, success: success, failure: failure)!
         let subtitleItems = URLComponents(url: withSubtitle, resolvingAgainstBaseURL: false)!.queryItems!
-        check("the chosen subtitle is passed as sub", subtitleItems.first { $0.name == "sub" }?.value == subtitleURL.absoluteString)
-        check("the subtitle never splits the outer query", !(withSubtitle.query ?? "").contains("&b=c"))
+        check("the chosen subtitle is passed as sub exactly once",
+              subtitleItems.filter { $0.name == "sub" }.map(\.value) == [subtitleURL.absoluteString])
+        check("the subtitle never splits the outer query and keeps the return and resume fields",
+              subtitleItems.filter { $0.name != "sub" } == items && subtitleItems.count == 6
+              && withSubtitle.absoluteString.contains("sub=https%3A%2F%2Fsubs.example.org%2Fcaptions%2F"))
         check("no subtitle means no sub", !items.contains { $0.name == "sub" })
-        check("Infuse cannot fetch a file, an app-only or a loopback subtitle",
-              ExternalSubtitle(url: URL(fileURLWithPath: "/tmp/en.srt")) == nil
-              && ExternalSubtitle(url: URL(string: "http://127.0.0.1:11470/sub.vtt")!) == nil
-              && ExternalSubtitle(url: URL(string: "http://localhost/sub.vtt")!) == nil
-              && ExternalSubtitle(url: URL(string: "http://[::1]/sub.vtt")!) == nil
-              && ExternalSubtitle(url: URL(string: "data:text/vtt,WEBVTT")!) == nil)
-        check("a plain web subtitle is accepted", ExternalSubtitle(url: URL(string: "http://192.168.1.5/en.srt")!) != nil)
+        for invalid in ["file:///tmp/en.vtt", "data:text/vtt,WEBVTT", "http://subs.example.org/en.vtt",
+                        "https://127.0.0.1/en.vtt", "https://[::1]/en.vtt", "https://localhost/en.vtt",
+                        "https://192.168.1.5/en.vtt", "https://2130706433/en.vtt", "https://box.local/en.vtt",
+                        "https://guest:pass@subs.example.org/en.vtt", "https://subs.example.org:443/en.vtt",
+                        "https://subs.example.org/en.vtt?key=signed", "https://subs.example.org/en.vtt#private",
+                        "https://subs.example.org/%65n.vtt", "https://subs.example.org/../en.vtt",
+                        "https://subs.example.org/addon/session/en.vtt", "https://subs.example.org/abc123456789/en.vtt",
+                        "https://subs.example.org/en.vtt.m3u8", "https://subs.example.org/run.sh",
+                        "https://subs.example.org/en.srt", "https://subs.example.org\\admin/en.vtt"] {
+            check("reject private, ambiguous, signed and executable locators before retrieval",
+                  InfusePublicWebVTT.address(invalid) == nil)
+        }
+        check("refuse redirected, header-dependent or non-WebVTT replies",
+              proof(status: 302) == nil && proof(status: 206) == nil
+                && proof(headers: ["content-type": "text/html"]) == nil
+                && proof(headers: ["content-type": "text/vtt", "set-cookie": "session"]) == nil
+                && proof(headers: ["content-type": "text/vtt", "vary": "Authorization"]) == nil
+                && proof(subtitleURL, Data("#EXTM3U".utf8)) == nil
+                && proof(subtitleURL, plain + Data("<script>alert()</script>".utf8)) == nil
+                && proof(subtitleURL, plain + Data("https://private.example.org/file".utf8)) == nil
+                && proof(subtitleURL, plain + Data(repeating: 65, count: 1_048_576)) == nil)
+        let changed = proof(subtitleURL, plain + Data("Changed".utf8), time: 102)!
+        let other = proof(URL(string: "https://subs.example.org/fr.vtt")!, time: 102)!
+        check("no consent, stale selection, changed bytes, another URL or expired proofs release nothing",
+              selected.release(verified: refreshed, consent: false, current: true, now: 103) == nil
+                && selected.release(verified: refreshed, consent: true, current: false, now: 103) == nil
+                && selected.release(verified: other, consent: true, current: true, now: 103) == nil
+                && selected.release(verified: changed, consent: true, current: true, now: 103) == nil
+                && selected.release(verified: refreshed, consent: true, current: true, now: 120) == nil
+                && selected.release(verified: refreshed, consent: true, current: true, now: 101) == nil
+                && selected.release(verified: proof(time: 999)!, consent: true, current: true, now: 1000) == nil)
         check("a selected local track gets an honest Infuse explanation without a URL",
               InfuseDeepLink.captionNotice(selected: true)?.contains("Infuse") == true &&
               InfuseDeepLink.captionNotice(selected: false) == nil)

@@ -2321,6 +2321,10 @@ struct PlayerScreen: View {
     @State private var subtitleAlignmentPresentation: SubtitleAlignmentPresentationRequest?
     @State private var addonSubtitlePreparationTask: Task<Void, Never>?
     @State private var subtitlePresentationEpoch = UUID()
+    @State private var infuseCaptionRequest: InfuseCaptionPicker.Request?
+    @State private var externalRouteGeneration = UUID()
+    @State private var infuseCaption: InfuseSelectedCaption?
+    @State private var infusePreviewTracks = InfusePreviewTracks()
     // A viewer's own subtitle file (design S6): the picker is open; the read in flight; the pick still owed its
     // N_FILE_ADDED notice once it is on screen.
     @State private var viewerSubtitleImporterShown = false
@@ -3648,10 +3652,13 @@ struct PlayerScreen: View {
             revalidateMountOnForeground(suspendedFor: suspended, playHeadAtSuspension: playHead)
         }
         #endif
+        .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0) }
         .confirmationDialog("Play in another app", isPresented: $showExternalChooser,
                             titleVisibility: .visible) {
             ForEach(externalChooserTargets) { target in
-                Button(target.name) {
+                let open: @MainActor (InfuseSelectedCaption?) -> Void = { caption in
+                    let route = UUID(), sendsToInfuse = target.id == "infuse"
+                    externalRouteGeneration = route
                     let externalHandoffURL = curURL ?? url
                     let externalHandoffSessionID = playbackSessionID
                     let externalHandoffEpisodeGeneration = episodeSwitchGeneration
@@ -3673,6 +3680,8 @@ struct PlayerScreen: View {
                     )
                     let current: @MainActor @Sendable () -> Bool = {
                         !playbackExited && sourceGeneration == sourceSwitchGeneration &&
+                            (caption == nil || (sendsToInfuse && externalRouteGeneration == route
+                                && selectedInfuseCaption?.id == caption?.id)) &&
                             viewer == playbackMutationTarget && viewer.stillOwnsCurrentContext(core: core) &&
                             externalHandoff.matches(url: curURL ?? url, sessionID: playbackSessionID,
                                 episodeGeneration: episodeSwitchGeneration, loadToken: coordinator.player?.activeLoadToken)
@@ -3685,11 +3694,17 @@ struct PlayerScreen: View {
                         let probeSucceeded = await ExternalPlayer.probeAlive(externalHandoff.url)
                         guard current() else { return }
                         guard probeSucceeded else { externalLinkDead = true; return }
+                        let released = await caption?.release(consent: true, current: current)
+                        guard current() else { return }
+                        guard caption == nil || released != nil else {
+                            showEngineNotice("The public subtitle changed or expired. Choose Infuse alone to send only the video.")
+                            return
+                        }
                         // Handed off, stop local playback so the stream isn't decoded twice.
                         // An explicit zero disables Infuse return tracking without losing display metadata.
                         let historyDuration = automaticHistoryDuration(owner: externalHandoff.loadToken) ?? 0
                         ExternalPlayer.open(target, stream: externalHandoff.url, metadata: curMeta, startSeconds: currentTime,
-                                           durationSeconds: historyDuration, isCurrent: current) { launched in
+                                           durationSeconds: historyDuration, subtitle: released, isCurrent: current) { launched in
                             guard current() else { return }
                             if launched, !isPaused {
                                 viewerPause()
@@ -3698,6 +3713,13 @@ struct PlayerScreen: View {
                             }
                         }
                     }
+                }
+                Button(target.name) { open(nil) }
+                if target.id == "infuse", infuseCaptionScope != nil {
+                    if let caption = selectedInfuseCaption {
+                        Button("Send video and selected public subtitles to Infuse") { open(caption) }
+                    }
+                    Button("Preview public WebVTT in VortX") { previewInfuseCaption() }
                 }
             }
             Button("Share or open in…") { showShare = true }
@@ -5079,6 +5101,10 @@ struct PlayerScreen: View {
             return "Send this stream elsewhere. Install Infuse or VLC to play directly from here."
         }
         let message = "Send this stream to \(names.joined(separator: " or ")), or share it elsewhere."
+        if names.contains("Infuse"), let caption = selectedInfuseCaption {
+            return message + " Only the separate subtitle option shares the selected WebVTT address from "
+                + (caption.proof.url.host ?? "the public site") + " with Infuse. Infuse fetches it independently."
+        }
         if names.contains("Infuse"), let notice = InfuseDeepLink.captionNotice(selected: captureSubtitleChoice() != .off) {
             return message + " " + notice
         }
@@ -10654,6 +10680,7 @@ struct PlayerScreen: View {
     private var castCaptionSelection: GoogleCastCaptionPolicy.Selection {
         guard let player = coordinator.player else { return .off }
         guard subtitleLoadingURL == nil, pendingSubtitleReapply == nil,
+              !infusePreviewTracks.selected(in: player),
               selectedAetherExternalSubtitle == nil, player.alignedExternalSubtitle == nil,
               player.secondarySubtitleID < 0 else { return .localOnly }
         let tracks = player.tracks(ofType: "sub")
@@ -10704,6 +10731,7 @@ struct PlayerScreen: View {
                 && !hasUncommittedIssuedMedia && !persistenceBlockedForExit
         }
         acceptedCastProgress = nil
+        externalRouteGeneration = UUID()
         googleCast.cast(.init(owner: UUID(), url: sourceURL, title: curTitle,
             position: currentTime, duration: duration, paused: isPaused || playbackDeadlineClock.isPaused, torrent: curIsTorrent,
             selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent,
@@ -12206,6 +12234,15 @@ struct PlayerScreen: View {
 
     private func selectPrimarySubtitleTrack(_ id: Int) {
         invalidateSubtitleAlignmentPresentation()
+        if let player = coordinator.player, let local = infusePreviewTracks.file(id, on: player) {
+            userPickedSubtitle = true
+            pendingSubtitleReapply = nil
+            bindSubtitleTiming()
+            subtitleTiming.didMount(subtitleKey: local.subtitleKey, kind: .file,
+                                    url: local.marker.absoluteString, eligible: false, mount: nil)
+            player.setSubtitleTrack(id)
+            return
+        }
         // Turning a saved caption back on is still a local-file pick. It must
         // neither seed the series language nor rematch as embedded on a handoff.
         if let player = coordinator.player, let file = downloadSubtitleSession?.retainedFile(track: id, on: player) {
@@ -12936,6 +12973,73 @@ struct PlayerScreen: View {
             }
     }
 
+    private var infuseCaptionScope: InfuseSelectedCaption.Scope? {
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        guard !googleCast.state.connecting, !googleCast.state.owned, !googleCast.state.suspended else { return nil }
+        #endif
+        guard !playbackExited, !switchingEpisode, !isTrailer, !curIsTorrent,
+              !hasUncommittedIssuedMedia, pendingAdvance == nil, supersededAdvance == nil,
+              hasStartedPlaying, !effectivelyLive, audioSidecarURL == nil, downloadedPlayback == nil,
+              curDebridRef == nil, curSourceStream?.mediaServerPlaybackURL == nil, curHeaders?.isEmpty ?? true,
+              let load = coordinator.player?.activeLoadToken, assetSanityAttempt.isAccepted(owner: load),
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              !ProfileStore.shared.needsPicker, ProfileStore.shared.pickerPresentation().pinChallenge == nil,
+              let profile = ProfileStore.shared.active, !profile.isKids, !ProfileStore.activeIsKids(),
+              case .native(let binding?) = playbackMutationTarget, binding.profileID == profile.id,
+              let stream = curURL, stream.scheme == "https", stream.query == nil,
+              ReceiverURLPolicy.permits(stream) else { return nil }
+        return .init(viewer: playbackMutationTarget, session: playbackSessionID, source: sourceSwitchGeneration,
+                     episode: episodeSwitchGeneration, video: curMeta?.videoId, stream: stream, load: load)
+    }
+
+    private var selectedInfuseCaption: InfuseSelectedCaption? {
+        guard let caption = infuseCaption, caption.scope == infuseCaptionScope,
+              caption.presentation == subtitlePresentationEpoch, subtitleLoadingURL == nil,
+              pendingSubtitleReapply == nil, let player = coordinator.player,
+              caption.selected(in: player) else { return nil }
+        return caption
+    }
+
+    private func previewInfuseCaption() {
+        guard let scope = infuseCaptionScope, let player = coordinator.player,
+              let owner = PlayerSubtitleAlignmentOwner.capture(core: core, target: scope.viewer) else { return }
+        let previous = subtitlePresentationEpoch, route = UUID()
+        externalRouteGeneration = route
+        infuseCaptionRequest = InfuseCaptionPicker.request(scope: scope, player: player, timing: subtitleTiming,
+            owner: owner, current: { pending in
+                externalRouteGeneration == route && scope == infuseCaptionScope
+                    && player === coordinator.player && player.secondarySubtitleID < 0
+                    && pendingSubtitleReapply == nil && subtitlePresentationEpoch == (pending ?? previous)
+                    && (pending != nil || subtitleLoadingURL == nil)
+            }, begin: { presentation in
+                bindSubtitleTiming()
+                invalidateSubtitleAlignmentPresentation()
+                subtitlePoolRequests.invalidate()
+                infuseCaption = nil
+                userPickedSubtitle = true
+                subtitleAlignmentPresentation = presentation
+                subtitlePresentationEpoch = presentation.id
+                subtitleLoadingURL = presentation.url
+            }, register: { id, generation in
+                if subtitleAlignmentPresentation?.id == id {
+                    subtitleAlignmentPresentation?.requestGeneration = generation
+                }
+            }, finish: { id, selected in
+                guard subtitlePresentationEpoch == id, subtitleAlignmentPresentation?.id == id else { return }
+                subtitleAlignmentPresentation = nil
+                subtitleLoadingURL = nil
+                guard scope == infuseCaptionScope, player === coordinator.player else { return }
+                infuseCaption = selected
+                if let selected { infusePreviewTracks.remember(selected, on: player) }
+                let message = selectedInfuseCaption != nil
+                    ? "Public subtitles selected. Open Play in to send them to Infuse."
+                    : (selected == nil ? "Could not select those subtitles. Playback stays in VortX."
+                                      : "Subtitles selected for local playback.")
+                showEngineNotice(message)
+                refreshTracks()
+            })
+    }
+
     private func permitsSubtitlePublication(loadToken: PlayerLoadToken?, videoID: String?,
                                             presentationID: UUID) -> Bool {
         guard subtitlePresentationEpoch == presentationID,
@@ -13313,6 +13417,7 @@ struct PlayerScreen: View {
     /// P3 capture: debounce a hand timing the timing machine allows to be shared (a plain value on the original
     /// file, H2), then submit it to the pool. Gated + fail-soft inside the client.
     private func captureSubOffset(_ seconds: Double) {
+        guard !infusePreviewTracks.selected(in: coordinator.player) else { return }
         guard downloadSubtitleSession == nil else { return }
         guard let capturedContentKey = communityContentKey,
               let capturedFingerprint = subFingerprint else { return }
@@ -14742,6 +14847,7 @@ struct PlayerScreen: View {
         #endif
     }
     private func captureSubtitleChoice() -> SubtitleChoice {
+        if infusePreviewTracks.selected(in: coordinator.player) { return .off }
         if let selected = selectedAetherExternalSubtitle {
             if let pooled = pooledSubs.first(where: { $0.url.absoluteString == selected.url }) { return .pooled(id: pooled.id) }
             return .external(url: selected.url, title: selected.title, lang: selected.lang)
