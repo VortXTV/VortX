@@ -26,7 +26,7 @@ engine_failures = {
 capabilities = {
     "version": 1, "raw": True, "multipartYenc": True, "checksumsRequired": True,
     "archives": ["rar4-store", "rar5-store", "7z-copy"],
-    "operationCancellation": True, "operationIdFormat": "uuid",
+    "operationCancellation": True, "operationIdFormat": "uuid", "segmentHealth": 1,
     "selection": {"fileIdx": True, "fileMustInclude": True, "episode": True,
                   "fileIdxOrder": "nzb-media-or-archive-entry-order", "regexSyntax": "bare-or-js-ims"},
 }
@@ -96,6 +96,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, {"missing": "key"})
         elif scenario in engine_failures:
             self.reply(*engine_failures[scenario])
+        elif scenario == "health-gap":
+            result = {"key": operation.replace("-", "").lower()}
+            if value.get("segmentHealth") is True:
+                result["segmentHealth"] = {"missingParts": 1}
+            self.reply(200, result)
         else:
             self.reply(200, {"key": "key-" + operation})
 

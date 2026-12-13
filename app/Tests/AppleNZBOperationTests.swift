@@ -252,8 +252,9 @@ extension UsenetNodeClient {
         await MainActor.run { ProfileStore.shared.activeID = UUID() }
         check(!(await profileCheck()), "actual owner predicate rejects profile change")
         await MainActor.run { StremioServer.usenetEndpoint = .init(base: base) }
+        let routedServers = ["nntps://fixture:one@one.invalid:563/2"]
         let routed = try await UsenetLocalResolver.resolveRouted(
-            nzbURLs: ["https://fixture.invalid/ready"], servers: ["nntps://fixture:one@one.invalid:563/2"],
+            nzbURLs: ["https://fixture.invalid/ready"], servers: routedServers,
             selection: .init(fileIdx: 3, episode: .init(season: 0, episode: 1)), ownerIsCurrent: { true })!
         let routedBody = try await creates().last!
         check(routed.nativeLease != nil && routedBody["fileIdx"] as? Int == 3
@@ -261,6 +262,20 @@ extension UsenetNodeClient {
               "actual local resolver forwards selection and retains native lease")
         routed.nativeLease?.close()
         #if !NZB_OPERATION_BASELINE
+        let healthBefore = try await creates().count
+        for enabled in [false, true] {
+            RemoteConfig.segment.withLock { $0 = enabled }
+            let gapped = try await UsenetLocalResolver.resolveRouted(
+                nzbURLs: ["https://fixture.invalid/health-gap"], servers: routedServers, ownerIsCurrent: { true })
+            let body = try await creates().last!
+            check(gapped?.nativeLease != nil && (enabled ? body["segmentHealth"] as? Bool == true : body["segmentHealth"] == nil),
+                  "actual local resolver retains playback and respects the selected-media warning switch (\(enabled))")
+            gapped?.nativeLease?.close()
+        }
+        RemoteConfig.segment.withLock { $0 = false }
+        check(try await creates().count == healthBefore + 2 && DiagnosticsLog.warnings.withLock { $0 }
+                == ["usenet Selected media may be incomplete. Missing parts=1"],
+              "one count-only warning for the opted-in create, with no retry")
         let mappedBefore = try await creates().count
         let mapped = try await UsenetLocalResolver.resolveRouted(
             nzbURLs: ["https://fixture.invalid/mapped"], servers: ["nntps://fixture:one@one.invalid:563/2"],

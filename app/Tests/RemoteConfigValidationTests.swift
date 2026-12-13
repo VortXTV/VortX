@@ -94,6 +94,8 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     // The libmpv prefetch handoff (the next episode opens while the current one ends). Baked ON for Mac,
     // iPhone and iPad and OFF for Apple TV (BingePrefetchConfig.bakedDefault); a remote value flips any of them.
     ("bingePrefetchHandoff",      true,  "BingePrefetchHandoff.swift"),
+    ("sourceOrderComparison",     false, "SourceListModel.swift"),
+    ("usenetSegmentHealth",       false, "UsenetProvider.swift"),
 ]
 
 /// A LITERAL transcription of the set-vs-absent idiom in `PlayerEngineRouter.plainRemuxEnabled` /
@@ -226,6 +228,18 @@ struct RemoteConfigValidationTests {
                    "\(hatch.key): an explicit null is treated as ABSENT, not as false")
         }
 
+        // A malformed experiment flag must not discard a valid update to another switch.
+        for key in ["sourceOrderComparison", "usenetSegmentHealth"] {
+            let companion = key == "sourceOrderComparison" ? "usenetSegmentHealth" : "sourceOrderComparison"
+            for bad in ["1", #""true""#, "[]", "{}"] {
+                let config = resolved(#"{"master":{"remoteConfigEnabled":false},"features":{"\#(key)":\#(bad),"\#(companion)":false,"plainRemux":false}}"#)
+                expect(!config.remoteConfigEnabled && !config.isFeatureOn(companion, default: true)
+                       && !config.isFeatureOn("plainRemux", default: true)
+                       && !config.isFeatureOn(key, default: false) && config.isFeatureOn(key, default: true),
+                       "\(key) ignores malformed values while preserving other switches and the master flag")
+            }
+        }
+
         // ---- The PlayerEngineRouter two-probe idiom, across all three states ----
         // It distinguishes an explicitly-set false from an absent key by comparing two probes. That idiom is
         // correct and had to keep working once the keys began decoding: before the fix its "present" branch
@@ -249,7 +263,7 @@ struct RemoteConfigValidationTests {
         {"features":{"tvosSpdif":false,"dvWindowConsumptionAnchor":false,"dvRemuxMultiAudio":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
         "languageIndexContribute":false,
-        "bingeFinalTransport":false,"bingePrefetchHandoff":false}}
+        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"usenetSegmentHealth":false}}
         """#
         expect(fingerprint(resolved(allOff)) != emptyFingerprint,
                "REGRESSION GUARD: a config turning every one of these switches OFF is no longer identical to an empty config")
@@ -263,7 +277,7 @@ struct RemoteConfigValidationTests {
         {"features":{"tvosSpdif":true,"dvWindowConsumptionAnchor":true,"dvRemuxMultiAudio":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
         "languageIndexContribute":true,
-        "bingeFinalTransport":true,"bingePrefetchHandoff":true}}
+        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"usenetSegmentHealth":true}}
         """#
         for hatch in escapeHatches {
             expect(resolved(allOn).isFeatureOn(hatch.key, default: false) == true,
