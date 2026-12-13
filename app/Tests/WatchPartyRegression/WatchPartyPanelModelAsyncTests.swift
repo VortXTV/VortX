@@ -403,32 +403,74 @@ struct WatchPartyPanelModelAsyncTestRunner {
     }
 
     @MainActor
+    private static func replaceHostWithGuest(_ fixture: PanelModelFixture) async throws -> ControlledSocket {
+        let host = try await fixture.createHost()
+        let id = try fixture.review()
+        fixture.transport.http.enqueue(.joined(40, role: "guest"))
+        fixture.transport.http.enqueue(.ticket)
+        let join = fixture.job { await fixture.model.confirm(id) }
+        try await asyncEventually("replacement guest socket") { fixture.transport.sockets.count == 2 }
+        let guest = fixture.transport.sockets[1]
+        try await asyncEventually("replacement guest proof") {
+            guest.challenges.count == 1 && guest.pending.count == 1
+        }
+        guard let nonce = guest.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+        try guest.deliver(.proof(nonce, sequence: 40))
+        try await join.value("host replaced by confirmed guest")
+        try asyncRequire(host.closeCount > 0 && fixture.model.status == "Connected · guest" &&
+                         fixture.transport.http.leaveAttempts == 0, "the guest owns the replacement session")
+        return guest
+    }
+
+    @MainActor
     static func replacementGuestLeavesOnlyAsItsOwner() async throws {
         let other = try PanelModelFixture(accountID: "11234567-89ab-cdef-0123-456789abcdef")
         defer { other.cleanup() }
         for switchAccount in [true, false] {
             let fixture = try PanelModelFixture()
             defer { fixture.cleanup() }
-            let host = try await fixture.createHost()
-            let id = try fixture.review()
-            fixture.transport.http.enqueue(.joined(40, role: "guest"))
-            fixture.transport.http.enqueue(.ticket)
-            let join = fixture.job { await fixture.model.confirm(id) }
-            try await asyncEventually("replacement guest socket") { fixture.transport.sockets.count == 2 }
-            let guest = fixture.transport.sockets[1]
-            try await asyncEventually("replacement guest proof") {
-                guest.challenges.count == 1 && guest.pending.count == 1
-            }
-            guard let nonce = guest.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
-            try guest.deliver(.proof(nonce, sequence: 40))
-            try await join.value("host replaced by confirmed guest")
-            try asyncRequire(host.closeCount > 0 && fixture.model.status == "Connected · guest" &&
-                             fixture.transport.http.leaveAttempts == 0, "the guest owns the replacement session")
+            let guest = try await replaceHostWithGuest(fixture)
             if switchAccount { fixture.currentAuth = other.auth }
             fixture.model.cancelAndDisconnect()
             try await asyncEventually("guest disconnect settles") { !fixture.model.isBusy && guest.closeCount > 0 }
             try asyncRequire(fixture.transport.http.leaveAttempts == (switchAccount ? 0 : 1),
                              "only the account which accepted the guest receipt may send a leave")
+        }
+    }
+
+    @MainActor
+    static func guestLeaveReservesBeforePendingReceive() async throws {
+        for rotateProfile in [false, true] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let guest = try await replaceHostWithGuest(fixture)
+            try await asyncEventually("confirmed guest has a pending receive") { guest.pending.count == 1 }
+            let before = fixture.client.testingState.generation
+            // Resume a real suspended read, then leave without yielding. Its deferred teardown
+            // cannot run until the actor turns over, regardless of executor scheduling order.
+            try guest.deliver(.event("member-ready", sequence: 41))
+            fixture.model.cancelAndDisconnect()
+            let revoked = fixture.client.testingState
+            try asyncRequire(revoked.generation != before && revoked.socketID == nil &&
+                             guest.closeCount == 1 && fixture.model.isBusy && fixture.transport.http.leaveAttempts == 0,
+                             "guest membership is detached and socket closed before the first suspension")
+            fixture.model.cancelAndDisconnect()
+            try asyncRequire(fixture.client.testingState.generation == revoked.generation && fixture.model.isBusy,
+                             "a repeated leave cannot replace or replay its pending cleanup")
+            if rotateProfile {
+                // Same account, bearer, credential and profile id, but a different profile epoch.
+                let auth = fixture.auth
+                guard let retired = VortXWatchPartyAuthCapturePolicy.capture(
+                    isSignedIn: true, bearer: auth.bearer, accountID: auth.accountID, profileID: auth.profileID,
+                    generation: auth.generation, credential: auth.credential, authority: fixture.authority,
+                    profileGeneration: UUID()) else { throw AsyncHarnessError.missingHandle }
+                fixture.currentAuth = retired
+            }
+            try await asyncEventually("reserved guest leave settles") { !fixture.model.isBusy }
+            try asyncRequire(fixture.transport.http.leaveAttempts == (rotateProfile ? 0 : 1) &&
+                             guest.closeCount == 1 && fixture.transport.http.boundaryValid &&
+                             fixture.performedControls.isEmpty && fixture.model.status == "Disconnected",
+                             "only the original profile epoch can spend the reserved leave once")
         }
     }
 
@@ -455,6 +497,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
             ("pending invite is viewer scoped and one use", pendingRequiresSameViewer),
             ("confirmed guest joins only once", confirmedGuestJoinsOnce),
             ("replacement guest leaves only as its owner", replacementGuestLeavesOnlyAsItsOwner),
+            ("guest leave precedes pending receive and rechecks profile", guestLeaveReservesBeforePendingReceive),
             ("late join response cannot authorise a socket", lateJoinDoesNotConnect),
             ("slow outbound retains and coalesces ready replay", slowOutboundCoalescesReadiness),
             ("actual replay samples snapshot after same-turn local seek", snapshotSampledAtGuardedTaskEntry),

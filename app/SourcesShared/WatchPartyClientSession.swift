@@ -360,15 +360,22 @@ final class WatchPartyClientSession {
         reserveWasSent = false
     }
 
-    func leave(auth: Auth, currentAuth: @MainActor () -> Auth?) async {
+    /// Take the membership and retire its socket in the caller's actor turn. Otherwise a queued
+    /// receive can observe the revoked guest approval and discard the member before we copy it.
+    func leave(auth: Auth, currentAuth: @escaping @MainActor () -> Auth?,
+               completion: @escaping @MainActor () -> Void) {
         let oldMember = member
-        invalidateLocalSession() // revoke locally before the network await
+        invalidateLocalSession()
         let operation = operationGeneration
-        guard let oldMember, currentAuth() == auth else { return }
-        do {
-            let _: EmptyReceipt? = try await post("/\(oldMember.roomId)/leave", body: MemberRequest(oldMember), auth: auth, currentAuth: currentAuth)
-        } catch { /* local leave is already complete; network cleanup is best effort */ }
-        guard isCurrent(operation), !Task.isCancelled else { return }
+        guard let oldMember, currentAuth() == auth else { completion(); return }
+        Task { @MainActor [self] in
+            defer { completion() }
+            guard isCurrent(operation), !Task.isCancelled, currentAuth() == auth else { return }
+            do {
+                let _: EmptyReceipt? = try await post("/\(oldMember.roomId)/leave", body: MemberRequest(oldMember),
+                                                      auth: auth, currentAuth: currentAuth)
+            } catch { /* local leave is already complete; network cleanup is best effort */ }
+        }
     }
 
     struct ApplyContext {
