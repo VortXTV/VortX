@@ -3,8 +3,9 @@
 # (app/Tests/NZBIndexerClientTests.swift), and the Test button's caps request, one-item search, classification
 # and wording replayed against the shared fixture scripts/fixtures/nzb-indexer-test-v1.json (the Android unit
 # tests replay the same file). Then the shared indexer editor and the test are typechecked for iPhone and iPad,
-# Apple TV, Apple TV Lite (VORTX_NO_EMBEDDED_SERVER) and Mac. No app build, network, indexer or saved app data;
-# the build directory is removed again when the script ends.
+# Apple TV, Apple TV Lite (VORTX_NO_EMBEDDED_SERVER) and Mac. No app build, outside network, indexer or saved app data;
+# the build directory is removed again when the script ends. The transport checks talk only to a server this
+# script's check binary starts on 127.0.0.1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
@@ -43,6 +44,11 @@ printf '%s\n' 'NZB indexer Test button: caps, one-item search, classification an
 nice -n 15 xcrun swiftc "${common_flags[@]}" -target "$host_arch-apple-macosx14.0" -sdk "$host_sdk" \
   "${client_sources[@]}" app/Tests/NZBIndexerConnectionTestChecks.swift -o "$work_dir/connection"
 run_check 'the indexer Test button checks' "$work_dir/connection" scripts/fixtures/nzb-indexer-test-v1.json
+
+printf '%s\n' 'NZB indexer Test button: the live transport against a loopback server on 127.0.0.1'
+nice -n 15 xcrun swiftc "${common_flags[@]}" -target "$host_arch-apple-macosx14.0" -sdk "$host_sdk" \
+  "${client_sources[@]}" app/Tests/NZBIndexerTestSessionChecks.swift -o "$work_dir/session"
+run_check 'the indexer transport checks' "$work_dir/session"
 
 # The editor offers the test, decides the key through NZBIndexerConnectionTest.start (the fixture's keyChoices:
 # the saved key only for a blank field on the saved site, and only for the account and profile on screen), and
