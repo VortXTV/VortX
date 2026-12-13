@@ -218,17 +218,24 @@ class DownloadQueuePolicyTest {
     fun `duplicate lookup and publication are serialized by the manager lifecycle lock`() {
         val source = managerSource()
         val downloadStart = source.indexOf("fun download(")
-        val downloadEnd = source.indexOf("/**\n     * Pause a download", startIndex = downloadStart)
-        val downloadBody = source.substring(downloadStart, downloadEnd)
-        val lifecycleLock = downloadBody.indexOf("synchronized(lock)")
+        assertTrue("download function must exist", downloadStart >= 0)
+        val downloadEnd = source.indexOf("\n    }", startIndex = downloadStart)
+        assertTrue("download must have a closing brace", downloadEnd > downloadStart)
+        val downloadBody = source.substring(downloadStart, downloadEnd).replace(Regex("\\s+"), " ")
+        val lifecycleLock = downloadBody.indexOf("): DownloadRecord = synchronized(lock) {")
+        val consentGuard = downloadBody.indexOf(
+            "if (ServerDownloads.requiresConsent(stream) || ServerDownloads.reserved(resolvedUrl, requestHeaders)) {",
+        )
+        val refusal = downloadBody.indexOf("return@synchronized DownloadRecord(")
         val duplicateLookup = downloadBody.indexOf(
-            "firstOrNull { it.videoId == videoId && it.state != DownloadState.FAILED }",
+            "DownloadStore.records.value.firstOrNull { !ServerDownloads.scoped(it) && " +
+                "it.videoId == videoId && it.state != DownloadState.FAILED }",
         )
         val publication = downloadBody.indexOf("DownloadStore.upsert(record)")
 
-        assertTrue("download function must exist", downloadStart >= 0)
-        assertTrue("the lifecycle lock must be acquired before duplicate lookup", lifecycleLock in 0 until duplicateLookup)
-        assertTrue("record publication must remain inside the same serialized function body", publication > duplicateLookup)
+        assertTrue("the lifecycle lock must cover the server check", lifecycleLock in 0 until consentGuard)
+        assertTrue("refuse server routes before checking duplicates", refusal in (consentGuard + 1) until duplicateLookup)
+        assertTrue("publish under the same lock after the scoped lookup", publication > duplicateLookup)
     }
 
     @Test
