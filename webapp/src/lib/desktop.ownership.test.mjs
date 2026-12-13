@@ -69,6 +69,8 @@ function closePlayer() {
     endSessionMemory: () => undefined,
     document: { fullscreenElement: null },
     PLAYER_HOST_ID: "player",
+    playerLauncher: null,
+    manualAudio: null,
     playToken: 0,
     sourceGen: 0,
     sessionFallbacks: [],
@@ -78,6 +80,7 @@ function closePlayer() {
   close();
 }
 function httpSourcePlayer(played) {
+  let linkPosition = 37;
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
     detailActionToken: 0,
@@ -85,7 +88,10 @@ function httpSourcePlayer(played) {
     activeProfile: () => ({ id: "fixture" }),
     sourceAnchor: () => null,
     admittedGroups: () => [],
-    desktop: { ...desktop, isDesktop: () => false },
+    desktop,
+    torrentMovie: productionFunction("../views/detail.ts", "function torrentMovie(", "// Cache only within this Detail", {}, "torrentMovie"),
+    isTorrent: productionFunction("./streamRanking.ts", "export function isTorrent(", "/** A playable stream:", {}, "isTorrent"),
+    sourcePreferences: () => ({ hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false }),
     releaseNative,
     rankedFiltered: () => [],
     continuityGroups: () => [],
@@ -95,7 +101,11 @@ function httpSourcePlayer(played) {
     getSettings: () => ({ sourceOrder: ["debrid", "usenet", "torrent", "direct"] }),
     play: (...args) => { played.push(args); return Promise.resolve(); },
     currentPlayToken: () => 0,
-    useLinkOffer: () => undefined,
+    useLinkOffer: () => {
+      const position = linkPosition;
+      linkPosition = undefined;
+      return position;
+    },
   }, "playStream");
 }
 
@@ -172,8 +182,16 @@ test("an actual HTTP source switch revokes native preparation without awaiting t
   const native = request();
   await waitFor(() => creates.length === 1);
   const played = [];
-  const switching = httpSourcePlayer(played)({ url: "https://media.invalid/new.mp4" });
+  const switchSource = httpSourcePlayer(played);
+  assert.equal(desktop.isDesktop(), true);
+  await switchSource({ infoHash: HASH, fileIdx: "0" });
+  assert.equal(desktop.nativePlaybackOwned(), true, "an invalid file cannot revoke the pending owner");
+  assert.equal(played.length, 0);
+  assert.equal(creates.length, 1);
+  const switching = switchSource({ url: "https://media.invalid/new.mp4" });
   assert.equal(played.length, 1, "in-page play stays in the synchronous user-activation path");
+  assert.equal(played[0][0], "https://media.invalid/new.mp4");
+  assert.equal(played[0][2].startSeconds, 37, "the rejected file did not consume the link time");
   assert.equal(desktop.nativePlaybackOwned(), false);
   assert.equal(desktop.nativePlaybackActive(), false);
   creating.resolve();

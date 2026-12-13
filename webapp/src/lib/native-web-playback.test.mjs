@@ -1,3 +1,4 @@
+import { Storage } from "./auth-adoption.fixtures.mjs";
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -51,6 +52,9 @@ registerHooks({ resolve(specifier, context, next) {
 globalThis.HTMLElement=class extends EventTarget {};
 const {document, FakeElement} = createFakeDom({Base:globalThis.HTMLElement});
 globalThis.document=document;
+// Give the real provider-order check an empty guest tab, distinct from blocked storage.
+globalThis.localStorage = new Storage();
+globalThis.sessionStorage = new Storage();
 globalThis.location={hash:"#/",href:"https://example.invalid/"};
 globalThis.history={replaceState(_s,_t,url){fixture.addresses.push(url);location.hash=url;}};
 const {openDetail,closeDetail,handleDetailClick}=await import("../views/detail.ts");
