@@ -54,11 +54,54 @@ enum NetworkShareClient {
             ? await propfind(folder, root: root, login: login)
             : await getIndex(folder, root: root, login: login)
         switch outcome {
-        case .listing(let entries): return NetworkSharePolicy.visible(entries)
+        case .listing(let entries, let direct): return NetworkSharePolicy.visible(entries, matchingSubtitles: direct)
         case .unauthorized: throw NetworkShareError.unauthorized
         case .unreachable: throw NetworkShareError.unreachable
         case .notAListing: throw NetworkShareError.notAShare
         }
+    }
+
+    /// A caption is one exact listing entry. It cannot delegate the read to
+    /// another address, even within the same share. Read the decoded body under
+    /// a hard cap even if the server omitted or understated Content-Length.
+    static func readSubtitle(_ file: URL, beside video: URL, root: URL, login: Login,
+                             permitted: @escaping @Sendable () -> Bool) async throws -> Data {
+        guard !Task.isCancelled, permitted(), ["http", "https"].contains(root.scheme?.lowercased() ?? ""),
+              NetworkSharePolicy.permitsSubtitle(file, beside: video, root: root) else {
+            throw NetworkShareError.redirectedAway
+        }
+        var get = request(file, root: root, login: login)
+        get.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 20
+        let reader = URLSession(configuration: configuration)
+        defer { reader.invalidateAndCancel() }
+        guard !Task.isCancelled, permitted() else { throw CancellationError() }
+        let (bytes, response) = try await reader.bytes(for: get, delegate: NoSubtitleRedirect())
+        defer { bytes.task.cancel() }
+        let limit = NetworkSharePolicy.maxSubtitleBytes
+        guard permitted(), let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.absoluteString == file.absoluteString, http.expectedContentLength <= Int64(limit),
+              http.value(forHTTPHeaderField: "Content-Range") == nil else { throw NetworkShareError.unreachable }
+        var data = Data()
+        for try await byte in bytes {
+            if data.count.isMultiple(of: 16_384), Task.isCancelled || !permitted() { throw CancellationError() }
+            guard data.count < limit else { throw NetworkShareError.unreachable }
+            data.append(byte)
+        }
+        guard !Task.isCancelled, permitted(), !data.isEmpty else { throw NetworkShareError.unreachable }
+        return data
+    }
+
+    private final class NoSubtitleRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? { nil }
     }
 
     /// The address a player should open for `file`. The server's redirects are followed here, within the share
@@ -96,7 +139,7 @@ enum NetworkShareClient {
     private static let maxListingBytes = 8 * 1024 * 1024
 
     private enum Outcome {
-        case listing([NetworkShareEntry])
+        case listing([NetworkShareEntry], direct: Bool)
         case unauthorized
         case notAListing
         case unreachable
@@ -156,7 +199,7 @@ enum NetworkShareClient {
             }
         } catch { return .unreachable }
         guard let entries = parse(data, http.statusCode) else { return .notAListing }
-        return .listing(entries)
+        return .listing(entries, direct: http.url?.absoluteString == request.url?.absoluteString)
     }
 
     /// Follows a redirect only within the share's root, re-attaching the login itself rather than trusting

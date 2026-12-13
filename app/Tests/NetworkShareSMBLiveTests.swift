@@ -20,6 +20,10 @@ import Foundation
             let root = try await NetworkShareSMBClient.list(movies, root: movies, login: login)
             check(root.map(\.name) == ["Season 1", "Test Movie (2024).mkv"], "a share lists folders first, then videos, hidden and non-video files left out: \(root.map(\.name))")
             check(root[0].isFolder && root[0].url.absoluteString == "smb://\(server)/Movies/Season%201/", "a folder entry addresses its own folder")
+            check(root[1].subtitles.count == 1, "SMB lists a sibling caption under its video")
+            let data = try await NetworkShareSMBClient.readSubtitle(root[1].subtitles[0].url, beside: root[1].url,
+                                                                      root: movies, login: login, permitted: { true })
+            check(data == Data("1\n00:00:01,000 --> 00:00:02,000\nHi\n".utf8), "bounded SMB caption read")
             let season = try await NetworkShareSMBClient.list(root[0].url, root: movies, login: login)
             check(season.map(\.name) == ["S01E01.mp4"], "a subfolder lists its own videos")
             let play = NetworkSharePolicy.smbPlaybackURL(root[1].url, root: movies, username: login.username, password: login.password)

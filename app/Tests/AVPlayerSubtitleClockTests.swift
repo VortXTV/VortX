@@ -75,6 +75,7 @@ enum AVSubtitleRequestRetirementCause: Equatable {
     var alignedSubtitleClock = SubtitleReferencePresentation.Clock()
     var alignedSubtitleSelection: Never?
     var externalSubtitleSettlement = AVPlayerRecoverySettlementPolicy.ExternalSubtitleSettlement()
+    var externalSubtitlePermit: (@Sendable () -> Bool)?
     var externalSubtitleRequestRevision: UInt64 = 41
     var subtitleSelectionRevision: UInt64 = 73
     func automaticSubtitleRequestIsCurrent(_ generation: UInt64) -> Bool {
@@ -211,6 +212,27 @@ enum AVSubtitleRequestRetirementCause: Equatable {
 #if VORTX_AVKIT_ALIGNMENT_REQUEST
         check("manual-only fixture never acquired automatic request or publication authority",
               engine.automaticSubtitleRequest == nil && engine.alignedSubtitlePublication == nil)
+#endif
+#if VORTX_AVKIT_ALIGNMENT_REQUEST
+        // An ordinary raw-file pick can outlive its AutomaticSubtitleRequest while
+        // AVFoundation resolves native deselection or delayed legible topology.
+        let pending = SubtitleClockFixtureEngine()
+        pending.subtitleRenderer.load(cues: [.init(start: 1009, end: 1012, text: "pending")])
+        pending.externalSubtitlePermit = { true }
+        pending.externalSubtitleSettlement.request(generation: 7, mountIdentity: 8, revision: 73)
+        pending.retireSubtitleAlignment()
+        check("a live file still waits for its native settlement", pending.externalSubtitleSettlement.hasPendingIntent)
+        pending.externalSubtitlePermit = { false }
+        pending.retireSubtitleAlignment()
+        check("retired grant cancels deferred native activation", !pending.externalSubtitleSettlement.hasPendingIntent)
+        pending.setExternalSubtitleActive(true)
+        check("late topology cannot activate private cues", !pending.externalSubActive && pending.subtitleOverlay?.text == nil)
+        pending.externalSubtitlePermit = { true }
+        pending.setExternalSubtitleActive(true)
+        check("a newly authorised file can still activate", pending.externalSubActive && pending.subtitleOverlay?.text == "pending")
+        pending.externalSubtitlePermit = { false }
+        pending.retireSubtitleAlignment()
+        check("retirement cannot reveal the stale raw file", !pending.externalSubActive && pending.subtitleOverlay?.text == nil)
 #endif
         print(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")
         exit(failures == 0 ? 0 : 1)

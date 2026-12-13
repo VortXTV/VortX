@@ -42,9 +42,16 @@ struct NetworkShareEntry: Identifiable, Equatable, Sendable {
     let url: URL
     let isFolder: Bool
     let size: Int64?
+    var subtitles: [NetworkShareSubtitle] = []
 
     var id: String { url.absoluteString }
     var isVideo: Bool { !isFolder && NetworkSharePolicy.isVideo(name) }
+}
+
+/// A listing hint only. No credentials or remote metadata enter the player menu.
+struct NetworkShareSubtitle: Equatable, Sendable {
+    let url: URL
+    let label: String
 }
 
 enum NetworkSharePolicy {
@@ -151,7 +158,8 @@ enum NetworkSharePolicy {
     /// the share's login, and only such entries are listed, so a hostile listing cannot point VortX, or the
     /// viewer's password, somewhere else.
     static func isInside(_ url: URL, root: URL) -> Bool {
-        guard url.scheme?.lowercased() == root.scheme?.lowercased(),
+        guard url.user == nil, url.password == nil, root.user == nil, root.password == nil,
+              url.scheme?.lowercased() == root.scheme?.lowercased(),
               url.host?.lowercased() == root.host?.lowercased(),
               effectivePort(url) == effectivePort(root) else { return false }
         let path = decodedPath(url), rootPath = decodedPath(root)
@@ -217,14 +225,98 @@ enum NetworkSharePolicy {
         return entries
     }
 
-    /// What the browser shows: folders and videos, no hidden files, folders first, then natural name order.
-    static func visible(_ entries: [NetworkShareEntry]) -> [NetworkShareEntry] {
-        entries
+    static let maxSubtitleBytes = 2 * 1024 * 1024
+    private static let captionFormats = Set(["srt", "vtt", "ass", "ssa"])
+    private static let roles = Set(["forced", "sdh", "cc", "hi"])
+    // An arbitrary edition tag such as ".cut" or ".hdr" is not a language.
+    private static let languages = Set("""
+        aa ab ae af ak am an ar as av ay az ba be bg bh bi bm bn bo br bs ca ce ch co cr cs cu cv cy
+        da de dv dz ee el en eo es et eu fa ff fi fj fo fr fy ga gd gl gn gu gv ha he hi ho hr ht hu hy hz
+        ia id ie ig ii ik io is it iu ja jv ka kg ki kj kk kl km kn ko kr ks ku kv kw ky la lb lg li ln lo lt lu lv
+        mg mh mi mk ml mn mr ms mt my na nb nd ne ng nl nn no nr nv ny oc oj om or os pa pi pl ps pt qu
+        rm rn ro ru rw sa sc sd se sg si sk sl sm sn so sq sr ss st su sv sw ta te tg th ti tk tl tn to tr ts tt tw ty
+        ug uk ur uz ve vi vo wa wo xh yi yo za zh zu
+        ara ben bul cat ces chi cze dan deu dut ell eng est fas fin fra fre ger gre heb hin hrv hun ice ind ita jpn
+        kan kor lit lav mal mar may msa nld nor per pol por ron rum rus slk slo slv spa srp swe tam tel tha tur ukr vie zho
+        """.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+
+    /// Use the server's actual path, never a WebDAV display name. Do not attach
+    /// query-bearing or ambiguous paths, even if a URL parser normalises them.
+    private static func fileParts(_ url: URL) -> (directory: String, stem: String, ext: String)? {
+        guard url.absoluteString.utf8.count <= 8192, let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              ["https", "http", "smb"].contains(c.scheme?.lowercased() ?? ""), c.host?.isEmpty == false,
+              c.user == nil, c.password == nil, c.fragment == nil, c.query == nil,
+              c.percentEncodedPath.hasPrefix("/"), !c.percentEncodedPath.hasSuffix("/"),
+              !c.percentEncodedPath.contains("//"), !c.percentEncodedPath.lowercased().contains("%2f"),
+              let path = c.percentEncodedPath.removingPercentEncoding, !path.contains("\\"),
+              !path.contains("%"), !path.contains(";"), path.rangeOfCharacter(from: .controlCharacters) == nil,
+              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              let name = path.split(separator: "/").last, !name.hasPrefix("."), name.utf8.count <= 512,
+              let dot = name.lastIndex(of: "."), dot > name.startIndex else { return nil }
+        return (url.deletingLastPathComponent().absoluteString, String(name[..<dot]),
+                name[name.index(after: dot)...].lowercased())
+    }
+
+    /// Accept a bare stem or one language (optionally regional) and/or role.
+    /// Refuse ambiguous stems, including two different encodes of the same video.
+    private static func stems(_ stem: String) -> [String] {
+        var candidates = [stem]
+        var remaining = stem[...]
+        var language = false, role = false
+        while candidates.count < 3, let dot = remaining.lastIndex(of: ".") {
+            let suffix = remaining[remaining.index(after: dot)...].lowercased()
+            let tag = suffix.split(separator: "-", omittingEmptySubsequences: false)
+            if !role && roles.contains(suffix) {
+                role = true
+            } else if !language, (1...2).contains(tag.count), languages.contains(String(tag[0])),
+                      tag.count == 1 || tag[1].utf8.count == 2,
+                      tag.allSatisfy({ $0.utf8.allSatisfy { (97...122).contains($0) } }) {
+                language = true
+            } else { break }
+            remaining = remaining[..<dot]
+            candidates.append(String(remaining))
+        }
+        return candidates
+    }
+
+    static func permitsSubtitle(_ file: URL, beside video: URL, root: URL) -> Bool {
+        guard isInside(video, root: root), isInside(file, root: root),
+              let movie = fileParts(video), videoExtensions.contains(movie.ext),
+              let caption = fileParts(file), captionFormats.contains(caption.ext),
+              movie.directory == caption.directory else { return false }
+        return stems(caption.stem).contains { $0.utf8.elementsEqual(movie.stem.utf8) }
+    }
+
+    /// Keep one bounded set of exact subtitle choices from this listing only.
+    /// The browser still shows just folders and videos.
+    static func visible(_ entries: [NetworkShareEntry], matchingSubtitles: Bool = true) -> [NetworkShareEntry] {
+        var rows = entries
             .filter { !$0.name.hasPrefix(".") && ($0.isFolder || $0.isVideo) }
             .sorted { lhs, rhs in
                 if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
                 return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
+        guard matchingSubtitles else { return rows }
+        var byStem: [Data: [Int]] = [:]
+        for i in rows.indices where rows[i].isVideo {
+            rows[i].subtitles = []
+            guard let file = fileParts(rows[i].url), videoExtensions.contains(file.ext) else { continue }
+            byStem[Data((file.directory + file.stem).utf8), default: []].append(i)
+        }
+        for entry in entries where !entry.isFolder && !entry.name.hasPrefix(".") {
+            guard entry.size.map({ (1...Int64(maxSubtitleBytes)).contains($0) }) ?? true,
+                  let file = fileParts(entry.url), captionFormats.contains(file.ext) else { continue }
+            let matches = stems(file.stem).compactMap { stem -> (String, [Int])? in
+                byStem[Data((file.directory + stem).utf8)].map { (stem, $0) }
+            }
+            guard matches.count == 1, let (stem, indices) = matches.first, indices.count == 1,
+                  let i = indices.first, rows[i].subtitles.count < 16,
+                  !rows[i].subtitles.contains(where: { $0.url == entry.url }) else { continue }
+            let tags = file.stem.dropFirst(stem.count).split(separator: ".").map { $0.uppercased() }
+            let label = (tags + [file.ext.uppercased()]).joined(separator: " · ")
+            rows[i].subtitles.append(.init(url: entry.url, label: label))
+        }
+        return rows
     }
 
     // MARK: - Helpers

@@ -26,6 +26,7 @@ struct PlaybackRequest: Identifiable {
     /// longer needed for the common load failure; it remains for any path that wants to bypass AVPlayer
     /// routing entirely and mount libmpv directly.
     var forceMPV: Bool = false
+    var shareCaptions: NetworkShareCaptions? = nil
     /// Detail-page, launch-local engine choice. It never modifies the global setting.
     var initialEnginePreference: PlayerEngineRouter.Override? = nil
     /// FIX I: this request plays a TRAILER clip (the {server}/yt/{id} route), not a content stream. When a
@@ -338,7 +339,7 @@ struct RootView: View {
                 TVPlayerView(url: req.url, title: req.title, meta: req.meta, episodes: req.episodes,
                              seriesInventoryAuthority: req.seriesInventoryAuthority,
                              sourceHint: req.sourceHint, torrent: req.torrent, bingeGroup: req.bingeGroup,
-                             headers: req.debridRef == nil ? req.headers : nil, forceMPV: req.forceMPV,
+                             headers: req.debridRef == nil ? req.headers : nil, forceMPV: req.forceMPV, shareCaptions: req.shareCaptions,
                              initialEnginePreference: req.initialEnginePreference, isTrailer: req.isTrailer,
                              trailerYouTubeID: req.trailerYouTubeID,
                              audioSidecarURL: req.audioSidecarURL, debridRef: req.debridRef,

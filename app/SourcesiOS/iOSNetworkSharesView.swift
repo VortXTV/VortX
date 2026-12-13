@@ -53,6 +53,9 @@ private struct iOSNetworkFolderView: View {
     let title: String
     let onPlay: (iOSPlayerLaunch) -> Void
     @State private var entries: [NetworkShareEntry]?
+    @State private var listingViewer: NetworkShareViewer?
+    @State private var listingID = UUID()
+    @State private var playTask: Task<Void, Never>?
     @State private var errorMessage: String?
     @State private var playMessage: String?
 
@@ -93,24 +96,46 @@ private struct iOSNetworkFolderView: View {
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .navigationTitle(Text(title))
         .task(id: folder) { await load() }
+        .onDisappear { playTask?.cancel(); listingID = UUID() }
         .refreshable { await load() }
     }
 
-    private func load() async {
+    @MainActor private func load() async {
+        playTask?.cancel()
+        let request = UUID()
+        listingID = request
+        listingViewer = nil
+        entries = nil
+        let viewer = NetworkShareViewer.current()
         errorMessage = nil
-        do { entries = try await NetworkShareStore.shared.list(share, folder: folder) }
-        catch { errorMessage = (error as? NetworkShareError)?.message ?? NetworkShareError.unreachable.message }
+        do {
+            let rows = try await NetworkShareStore.shared.list(share, folder: folder)
+            guard !Task.isCancelled, listingID == request, viewer == .current(),
+                  NetworkShareStore.shared.shares.contains(share) else { return }
+            listingViewer = viewer
+            entries = rows
+        } catch {
+            guard !Task.isCancelled, listingID == request else { return }
+            errorMessage = (error as? NetworkShareError)?.message ?? NetworkShareError.unreachable.message
+        }
     }
 
-    /// Resolves the file's final address first (redirects only within the share), so the player never takes
-    /// the login anywhere else.
-    private func play(_ entry: NetworkShareEntry) {
+    @MainActor private func play(_ entry: NetworkShareEntry) {
+        guard let viewer = listingViewer, viewer == .current(), entries?.contains(entry) == true else {
+            playMessage = String(localized: "Reopen this folder to play its videos.")
+            return
+        }
+        playTask?.cancel()
         playMessage = nil
-        Task {
+        let listing = listingID
+        playTask = Task { @MainActor in
             do {
-                let target = try await NetworkShareStore.shared.playbackTarget(share, for: entry.url)
-                onPlay(iOSPlayerLaunch(url: target.url, title: entry.name, headers: target.headers))
+                let target = try await NetworkShareStore.shared.playbackTarget(share, for: entry, viewer: viewer)
+                guard !Task.isCancelled, listingID == listing, viewer == .current(), entries?.contains(entry) == true,
+                      NetworkShareStore.shared.shares.contains(share) else { return }
+                onPlay(iOSPlayerLaunch(url: target.url, title: entry.name, headers: target.headers, shareCaptions: target.captions))
             } catch {
+                guard !Task.isCancelled, listingID == listing else { return }
                 playMessage = (error as? NetworkShareError)?.message ?? NetworkShareError.unreachable.message
             }
         }

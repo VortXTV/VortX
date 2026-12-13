@@ -936,6 +936,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// subtitle re-appears in the ordinary track list - a promise this engine never kept). Non-nil exactly
     /// while `externalSubActive` is true, so a load / disable can never leave a phantom row behind.
     private var externalSubLabel: (title: String, lang: String)?
+    /// A pending overlay can outlive its automatic request. Keep the exact file's
+    /// worker-safe permit with its cues through delayed native deselection.
+    private var externalSubtitlePermit: (@Sendable () -> Bool)?
     // Asset chapter markers, loaded async once the item is ready (empty when the asset carries none).
     private var loadedChapters: [MPVChapter] = []
     // Container frame rate for the subtitle release fingerprint (Gap 8), loaded async at readyToPlay from the
@@ -3857,6 +3860,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if let original {
             guard automaticSubtitleRequestIsCurrent(original) else { return }
         } else { retireSubtitleAlignment(cause: .successor) }
+        if activatingExternalAfterSettlement, externalSubtitlePermit?() == false { return }
         invalidateNativeSubtitleOverlay()
         subtitleSelectionRevision &+= 1
         let revision = subtitleSelectionRevision
@@ -3953,6 +3957,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard automaticSubtitleRequestIsCurrent(original) else { return }
             automaticSubtitleRequest?.rawSettled = active
         } else { retireSubtitleAlignment(cause: .successor) }
+        if active, externalSubtitlePermit?() == false {
+            externalSubtitleSettlement.clear()
+            externalSubActive = false
+            subtitleOverlay?.setText(nil)
+            return
+        }
         if active { invalidateNativeSubtitleOverlay() }
         externalSubActive = active
         guard active else {
@@ -4102,6 +4112,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     finish(false)
                     return
                 }
+                self.externalSubtitlePermit = nil
                 self.subtitleRenderer.load(cues: cues)
                 self.externalSubLabel = (title: title, lang: lang)
                 self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }
@@ -4130,6 +4141,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         subtitleOverlay?.setText(nil)
         guard discardingCues else { return }
         externalSubLabel = nil
+        externalSubtitlePermit = nil
         subtitleRenderer.clear()
     }
 
@@ -4163,7 +4175,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let denyPendingSettlement = resolvedCause == .ownerRevoked
             || resolvedCause == .uncertainNativeCommit
             || resolvedCause == .cancelledNativeCommit
-        let reveal = revealRequestedFile && !denyPendingSettlement
+        let revokedFile = (externalSubActive || externalSubtitleSettlement.hasPendingIntent)
+            && externalSubtitlePermit?() == false
+        let reveal = revealRequestedFile && !denyPendingSettlement && !revokedFile
             && originalPublication?.isRevoked != true
         alignedSubtitlePublication = nil
         alignedSubtitlePresentation = nil
@@ -4376,6 +4390,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // This is the first mutation of the current subtitle selection. A pending/native
             // acknowledgement is owned by the same request and cannot publish after retirement.
             request.nativeCommitStarted = true
+            self.externalSubtitlePermit = request.permitsUse
             self.subtitleRenderer.load(cues: result.1)
             self.externalSubLabel = (title: title, lang: lang)
             self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }
@@ -4496,6 +4511,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // Owner-bearing selection registers pending raw acknowledgement before leaving its
             // effect. Owner-nil ordinary selection keeps the existing item/load/revision guards;
             // no native owner or account grant is invented for that compatibility path.
+            self.externalSubtitlePermit = request.permitsUse
             self.subtitleRenderer.load(cues: cues)
             self.externalSubLabel = (title: title, lang: lang)
             self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }

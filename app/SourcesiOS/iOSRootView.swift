@@ -5144,6 +5144,7 @@ struct iOSPlayerLaunch: Identifiable {
     let url: URL
     let title: String
     var headers: [String: String]? = nil
+    var shareCaptions: NetworkShareCaptions? = nil
     var resume: Double = 0
     /// nil for a paste-a-link play (no library item to record progress against).
     var meta: PlaybackMeta? = nil
@@ -5211,7 +5212,7 @@ extension View {
                                      account: StremioAccount, core: CoreBridge) -> some View {
         platformFullScreenPlayerCover(item: launch) { item in
             PlayerScreen(
-                url: item.url, title: item.title, headers: item.headers, resumeSeconds: item.resume,
+                url: item.url, title: item.title, headers: item.headers, shareCaptions: item.shareCaptions, resumeSeconds: item.resume,
                 recordMeta: item.meta, recordQualityText: item.qualityText,
                 recordBingeGroup: item.bingeGroup, recordIsTorrent: item.isTorrent,
                 // Carry native-debrid provenance + the explicit-pick flag so a CW-card-tap that reresolved the

@@ -220,6 +220,7 @@ struct TVPlayerView: View {
     var bingeGroup: String? = nil              // the launching stream's release-group tag, for sticky auto-next
     var headers: [String: String]? = nil       // HTTP headers the stream's add-on requires (proxyHeaders)
     var forceMPV: Bool = false                 // last-resort escape hatch: skip AVPlayer routing, mount libmpv directly
+    var shareCaptions: NetworkShareCaptions? = nil
     var initialEnginePreference: PlayerEngineRouter.Override? = nil
     var isTrailer: Bool = false                // FIX I: a trailer clip, not a content stream → never fail over to engine streams
     var trailerYouTubeID: String? = nil        // #95: the trailer's YouTube id, so a dead in-app trailer is handed to the YouTube app before "Trailer unavailable"
@@ -4203,6 +4204,13 @@ struct TVPlayerView: View {
             ) {
                 selectPrimarySubtitleTrack(-1, language: "off")
             })
+            let siblings = availableShareCaptions
+            if !siblings.isEmpty {
+                rows.append(OptionRow(label: String(localized: "From this folder"), isHeader: true))
+                for choice in siblings {
+                    rows.append(OptionRow(label: choice.label) { selectShareCaption(choice) })
+                }
+            }
             // External subtitles from the installed subtitle add-ons. Work on BOTH engines now: libmpv sub-adds
             // the downloaded file (it joins the embedded list above); AVPlayer parses it and renders the cues
             // over the video itself. When the opt-in "only preferred languages" toggle is on, non-preferred
@@ -4229,7 +4237,7 @@ struct TVPlayerView: View {
                     openPanel(.subtitleLanguage)
                 })
             }
-            if languageCounts.isEmpty {
+            if languageCounts.isEmpty && siblings.isEmpty {
                 rows.append(OptionRow(label: String(localized: "No subtitles available"), isHeader: true))
             }
             // tvOS has no file picker, so own subtitle files are added on another device (design S6).
@@ -9835,7 +9843,7 @@ struct TVPlayerView: View {
                 done(nil)
                 return
             }
-            _ = player.mountPreparedLocalSubtitle(file, mount: id, title: title, lang: lang, completion: done)
+            _ = player.mountPreparedLocalSubtitle(file, mount: id, title: title, lang: lang, sourcePermit: nil, completion: done)
         }
         return prepare
     }
@@ -9882,7 +9890,7 @@ struct TVPlayerView: View {
             finish.run(track == nil ? .failed : .selectedWithoutAlignment)
         }
         return player.mountPreparedLocalSubtitle(file, mount: SubtitleMountID(subtitleKey: subtitleKey, base: .original),
-            title: title, lang: lang, completion: mounted)
+            title: title, lang: lang, sourcePermit: source.permitsUse, completion: mounted)
     }
 
     /// The loading row ends once the file is on screen, before its automatic attempt has finished.
@@ -10052,6 +10060,40 @@ struct TVPlayerView: View {
 
     private func refreshAddonSubtitleRows() {
         if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
+    }
+
+    private var availableShareCaptions: [NetworkShareSubtitle] {
+        guard curMeta == nil, let shareCaptions,
+              shareCaptions.permits(curURL ?? url, target: playbackMutationTarget) else { return [] }
+        return shareCaptions.choices
+    }
+
+    private func selectShareCaption(_ choice: NetworkShareSubtitle) {
+        guard let shareCaptions, availableShareCaptions.contains(choice), let player = coordinator.player else { return }
+        bindSubtitleTiming()
+        invalidateSubtitleAlignmentPresentation()
+        guard let pick = NetworkShareCaptionSelection(captions: shareCaptions, player: player,
+                                                       target: playbackMutationTarget) else {
+            subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_UNREADABLE)
+            return
+        }
+        userPickedSubtitle = true
+        subtitlePoolRequests.invalidate()
+        let request = pick.presentation
+        subtitlePresentationEpoch = request.id
+        subtitleAlignmentPresentation = request
+        subtitleLoadingURL = request.url
+        addonSubtitlePreparationTask = pick.start(choice, timing: subtitleTiming, presented: {
+            player === coordinator.player && subtitlePresentationEpoch == request.id &&
+                curMeta == nil && shareCaptions.permits(curURL ?? url, target: playbackMutationTarget)
+        }, mount: { source, key, title, done in
+            mountTimedLocalSubtitle(source, subtitleKey: key, title: title, lang: "", owner: pick.owner,
+                                    load: pick.load, player: player, attempt: nil, completion: done)
+        }, registered: { generation in
+            if subtitleAlignmentPresentation?.id == request.id { subtitleAlignmentPresentation?.requestGeneration = generation }
+        }, finished: {
+            if clearAddonSubtitlePreparation(presentationID: request.id, url: request.url) { refreshAddonSubtitleRows() }
+        })
     }
 
     private func startAddonSubtitlePreparation(

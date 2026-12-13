@@ -6231,7 +6231,6 @@ final class MPVMetalViewController: PlatformViewController {
     private var automaticSubtitleTracks: [String: Int] = [:]
     /// Their mount receipts: a later attempt on the same bytes selects the track again instead of adding it.
     private var originalSubtitleMounts = SubtitleOriginalMounts<PlayerLoadToken, AutomaticSubtitleMountReceipt>()
-    private var preparedSubtitleMountRequest: UInt64 = 0
 
     var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? {
         subtitleReferenceRetention.snapshot(for: activeLoadToken)
@@ -6302,8 +6301,9 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        sourcePermit: (@Sendable () -> Bool)?,
         completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
-        guard file.isFileURL,
+        guard file.isFileURL, mount.base != .original || sourcePermit != nil, sourcePermit?() != false,
               let bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, bytes > 0,
               let context = nativeContext, let load = activeLoadToken else { completion(nil); return nil }
         // A prepared file is a new subtitle choice: it supersedes an older external request now, exactly as a
@@ -6312,8 +6312,6 @@ final class MPVMetalViewController: PlatformViewController {
             state.externalSubtitleRequestGeneration &+= 1
             return state.externalSubtitleRequestGeneration
         }
-        preparedSubtitleMountRequest &+= 1
-        let request = preparedSubtitleMountRequest
         queue.async { [weak self, context] in
             guard let self else { Task { @MainActor in completion(nil) }; return }
             let result: (added: Bool, track: Int?) = context.withBorrow { handle -> (added: Bool, track: Int?) in
@@ -6322,7 +6320,7 @@ final class MPVMetalViewController: PlatformViewController {
                       self.externalSubtitleRequestGeneration == mountGeneration,
                       self.callbackLoadToken(requiresLoadedFile: true) == load,
                       context.reserveAutomaticSubtitleFile(bytes: bytes) else { return (false, nil) }
-                guard self.mountLocalExternalSubtitle(file, title: title, lang: lang, handle: handle) else {
+                guard sourcePermit?() != false, self.mountLocalExternalSubtitle(file, title: title, lang: lang, handle: handle) else {
                     context.releaseUninstalledAutomaticSubtitleFile(bytes: bytes)
                     return (false, nil)
                 }
@@ -6335,14 +6333,19 @@ final class MPVMetalViewController: PlatformViewController {
             if added { self.retireSubtitleAlignment() }
             let mounted = result.track
             Task { @MainActor [weak self] in
-                guard let self, let mounted, self.activeLoadToken == load else { completion(nil); return }
+                guard let self, let mounted, self.activeLoadToken == load,
+                      self.externalSubtitleRequestGeneration == mountGeneration, sourcePermit?() != false else {
+                    completion(nil)
+                    return
+                }
                 self.mountedSubtitleTracks[mount] = mounted
                 // The original file is the subtitle's own row; only prepared corrections stay out of the list.
                 if mount.base != .original { self.preparedSubtitleTrackIDs.insert(mounted) }
                 completion(mounted)
             }
         }
-        return request
+        // Cancellation must target this queued operation, not an unrelated prepared-file counter.
+        return mountGeneration
     }
 
     func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool {
