@@ -91,15 +91,27 @@ enum ViewerSubtitleFile {
         FileManager.default.temporaryDirectory.appendingPathComponent("viewer-subtitle-drops", isDirectory: true)
     }
 
-    /// Keeps a copy of a file dropped from another app, whose own copy lasts only as long as the drop: at most
-    /// one byte past the bound (so `open` still refuses a file that is too big), under the file's own name, in
-    /// a folder that holds only the latest drop. Nil for anything but a readable local file; nothing is fetched.
+    /// The file name endings a drop takes: the subtitle formats `load` reads.
+    static let dropExtensions: Set<String> = ["srt", "vtt", "ass", "ssa"]
+
+    /// Whether a drop takes the item named `name`: a subtitle file, by its name. A drop on iPhone and iPad arrives
+    /// as data whatever was dragged, so a link, a picture or selected text comes the same way as a file; none of
+    /// them is named like a subtitle file. A name that is only an ending, such as ".srt", is no file name.
+    static func takesDrop(named name: String) -> Bool {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return false }
+        return dropExtensions.contains(name[name.index(after: dot)...].lowercased())
+    }
+
+    /// Keeps a copy of a subtitle file dropped from another app, whose own copy lasts only as long as the drop: at
+    /// most one byte past the bound (so `open` still refuses a file that is too big), under the file's own name,
+    /// in a folder that holds only the latest drop. Nil, with nothing copied or cleared, for anything but a
+    /// readable local subtitle file (`takesDrop(named:)`); nothing is fetched.
     static func keepDropped(_ url: URL) -> URL? {
-        guard let data = boundedBytes(url) else { return nil }
+        guard takesDrop(named: url.lastPathComponent), let data = boundedBytes(url) else { return nil }
         let manager = FileManager.default
         try? manager.removeItem(at: dropFolder)
-        let name = url.lastPathComponent.isEmpty || url.lastPathComponent == "/" ? "subtitle" : url.lastPathComponent
-        let copy = dropFolder.appendingPathComponent(UUID().uuidString, isDirectory: true).appendingPathComponent(name)
+        let copy = dropFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent(url.lastPathComponent)
         do {
             try manager.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: copy, options: .atomic)

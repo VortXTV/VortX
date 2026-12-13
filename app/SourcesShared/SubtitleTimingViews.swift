@@ -507,14 +507,22 @@ struct ViewerSubtitleFileTargets: ViewModifier {
 #endif
 
 #if os(iOS)
-/// A file dropped onto the player on iPhone and iPad: only a file, never a link, kept by
-/// `ViewerSubtitleFile.keepDropped` while the drop's own copy still exists. Nil when it could not be kept.
+/// A subtitle file dropped onto the player on iPhone and iPad, kept by `ViewerSubtitleFile.keepDropped` while the
+/// drop's own copy still exists; nil when it could not be kept, so the player says the file is unreadable. A drop
+/// arrives as data whatever was dragged, so anything not named like a subtitle file (a link, a picture, selected
+/// text) is refused here: the drop takes nothing, copies nothing and says nothing.
 struct ViewerSubtitleDrop: Transferable {
     let url: URL?
 
+    /// A dragged item that is not a subtitle file.
+    struct NotSubtitleFile: Error {}
+
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .data) { received in
-            ViewerSubtitleDrop(url: ViewerSubtitleFile.keepDropped(received.file))
+            guard ViewerSubtitleFile.takesDrop(named: received.file.lastPathComponent) else {
+                throw NotSubtitleFile()
+            }
+            return ViewerSubtitleDrop(url: ViewerSubtitleFile.keepDropped(received.file))
         }
     }
 }

@@ -11,9 +11,9 @@ coordinator the same way. Source checks only; no compiler, simulator or network.
   shown, and nothing in the picker takes focus); the ear bar over the picture, outside every panel and sheet,
   with no dimming layer, and on Apple TV as one control the remote's press handler drives.
 - A viewer's own file (design S6): iPhone, iPad and Mac add it from the last row of the subtitle list or by a
-  drop (iPhone and iPad keep a bounded private copy of the dropped file, Mac takes the file's own address) and
-  mount it as kind `.file` with no community gate; Apple TV has no file picker and shows the information row
-  instead.
+  drop (iPhone and iPad take only a file named like a subtitle file and keep a bounded private copy of it, Mac
+  takes the file's own address) and mount it as kind `.file` with no community gate; Apple TV has no file
+  picker and shows the information row instead.
 - "Automatic subtitle timing" (design S1 and 5.9, task A10): both players hand the coordinator the stored
   setting (`TrackPreferences.autoSubtitleTiming`) and the remote `subtitleSync` gate; the iPhone, iPad and Mac
   settings and the Apple TV settings (VortX and VortX Lite share that file) offer it right after "Prefer add-on
@@ -233,6 +233,16 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreater(picker.find("ForEach(listing.lines", lazy), lazy, "the lines are built inside the lazy stack")
         self.assertFalse_in("ForEach(list.cues", picker, "never every line at once")
         self.assertTrue_in("picker.listing(query:", picker, "the lines listed are the shared search's")
+        # The exact data flow on iPhone, iPad and Mac: the box's words list the lines, and the lines drawn are those.
+        search = declaration(picker, "private var search: String {")
+        touch_words = search[search.find("#else"):search.find("#endif")]
+        self.assertEqual(touch_words.split(), ["#else", "query"], "touch and pointer search with the box's words")
+        listing = declaration(picker, "private var listing: SubtitleLineListing {")
+        self.assertTrue_in("let listing = picker.listing(query: search)", listing, "the box's words pick the lines")
+        lines = declaration(picker, "private func lines(_ list: SubtitleLineList) -> some View {")
+        self.assertTrue_in("let listing = listing", lines, "the list draws that listing")
+        self.assertTrue_in("ForEach(listing.lines, id: \\.self)", lines)
+        self.assertTrue_in("focused: index == listing.focus", lines, "the marked line is the listing's")
         self.assertTrue_in("SubtitleLinePickerView(", declaration(self.tv, TV_PANEL), "TV: inside the options panel")
         self.assertTrue_in("SubtitleLinePickerView(", declaration(self.ios, IOS_SHEET), "iOS: inside the sheet")
 
@@ -331,8 +341,14 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertTrue_in("url.isFileURL", targets[mac:end], "a dropped web address is never fetched")
         drop = declaration(views, DROP)
         self.assertGreater(views.find(DROP), views.rfind("#if os(iOS)", 0, views.find(DROP)), "the drop is iOS only")
-        self.assertTrue_in("FileRepresentation(importedContentType: .data)", drop, "only a file is taken, never a link")
-        self.assertTrue_in("ViewerSubtitleFile.keepDropped(", drop, "the dropped file is kept within the bound")
+        # A drop arrives as data whatever was dragged (a link, a picture and selected text conform to .data), so
+        # the drop itself is refused unless it is named like a subtitle file: no copy, no notice.
+        self.assertTrue_in("FileRepresentation(importedContentType: .data)", drop, "a drop is read as data")
+        refuse = drop.find("guard ViewerSubtitleFile.takesDrop(named: received.file.lastPathComponent) else {")
+        keep = drop.find("ViewerSubtitleFile.keepDropped(")
+        self.assertGreaterEqual(refuse, 0, "only a subtitle file is taken from a drop, never a link, picture or text")
+        self.assertGreater(keep, refuse, "the name is checked before anything is copied")
+        self.assertTrue_in("throw ", drop[refuse:keep], "anything else is refused, so the drop takes nothing")
         for fetch in ["URLSession", "Data(contentsOf", "URL.self"]:
             self.assertFalse_in(fetch, drop, f"a drop never fetches: {fetch}")
 

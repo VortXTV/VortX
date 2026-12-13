@@ -306,6 +306,37 @@ private func storedZip() -> Data {
     check(picked.loaded != nil && FileManager.default.fileExists(atPath: small.path), "a picked file is never removed")
 }
 
+/// A drop on iPhone and iPad arrives as data, whatever was dragged: a link, a picture or selected text comes the
+/// same way as a file. Only a subtitle file, judged by its name, is taken; anything else is left where it was,
+/// with no copy made and nothing said.
+@MainActor private func onlySubtitleFilesAreTakenFromADrop() {
+    for name in ["Movie.srt", "Movie.en.SRT", "talk.vtt", "Anime.ass", "Old.ssa", "Shows.Srt"] {
+        check(ViewerSubtitleFile.takesDrop(named: name), "\(name) is a subtitle file a drop takes")
+    }
+    for name in ["Link.url", "Page.webloc", "Photo.png", "Photo.HEIC", "Selected text.txt", "notes.rtf", "srt",
+                 "subtitle", ".srt", "Movie.srt.zip", "Movie.mkv", ""] {
+        check(!ViewerSubtitleFile.takesDrop(named: name), "'\(name)' is not taken from a drop")
+    }
+
+    let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("viewer-subtitle-drop-kinds-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let earlier = folder.appendingPathComponent("Earlier.srt")
+    try? Sample.data(Sample.srt).write(to: earlier)
+    guard let kept = ViewerSubtitleFile.keepDropped(earlier) else {
+        check(false, "a dropped subtitle file is kept")
+        return
+    }
+    for name in ["Link.url", "Photo.png", "Selected text.txt", "dropped"] {
+        let other = folder.appendingPathComponent(name)
+        try? Sample.data(Sample.srt).write(to: other)
+        check(ViewerSubtitleFile.keepDropped(other) == nil, "a dropped \(name) is not kept, even holding subtitle text")
+    }
+    check(FileManager.default.fileExists(atPath: kept.path), "a drop that is not taken leaves the last kept copy alone")
+    try? FileManager.default.removeItem(at: ViewerSubtitleFile.dropFolder)
+}
+
 private extension Result where Success == ViewerSubtitleFile.Loaded, Failure == ViewerSubtitleFile.Failure {
     var loaded: ViewerSubtitleFile.Loaded? { if case .success(let value) = self { value } else { nil } }
     var failure: ViewerSubtitleFile.Failure? { if case .failure(let value) = self { value } else { nil } }
@@ -381,6 +412,7 @@ enum ViewerSubtitleFileTests {
         await droppedFilesAreKeptWithinTheBoundAndRemovedOnceRead()
         print(failures == before ? "PASS  a dropped file is kept within the bound and removed once read"
               : "FAIL  a dropped file is kept within the bound and removed once read (group)")
+        group("only a subtitle file is taken from a drop", onlySubtitleFilesAreTakenFromADrop)
         group("an own file never reaches the community", ownFilesNeverReachTheCommunity)
         print("viewer subtitle file: \(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
