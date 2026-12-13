@@ -174,9 +174,12 @@ private enum BingePrefetchHandoffWiringTests {
         let eof = region(player, from: "        case MPVProperty.endFileEof:", to: "        default: break")
         expect(precedes(eof, "defer", "disarmBingePrefetch("),
                "every end-of-episode branch that does not advance disarms")
-        let premature = "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,"
+        // The whole guard, its early return included: a guard that runs and falls through would still reach every
+        // watched, scrobble and advance effect below.
+        let premature = "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,\n"
+            + "                seekEOF: data as? SeekEOFRecoveryExhaustion) { return }"
         expect(count(eof, premature) == 1 && precedes(eof, "defer {", premature),
-               "the premature-end guard runs once, after the disarm is in place, so a premature end disarms")
+               "the premature-end guard runs once and returns, after the disarm is in place, so a premature end disarms")
         for effect in ["terminalAction(for: loadToken, kind: .eof)", "core.markPlaybackWatched(",
                        "ScrobbleCoordinator.shared.playbackStopped(", "BingeHandoff.recorder.armAtEOF()",
                        "keepsBingePrefetch = true", "goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)",
@@ -215,8 +218,9 @@ private enum BingePrefetchHandoffWiringTests {
                            + " reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,"),
                "the Apple TV advance reuses the frozen URL only while mpv can and it is fresh")
         let tvEOF = region(tv, from: "        case MPVProperty.endFileEof:", to: "        default: break")
-        let tvPremature = "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,"
-        expect(count(tvEOF, tvPremature) == 1, "Apple TV guards its end of file once")
+        let tvPremature = "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,\n"
+            + "                seekEOF: data as? SeekEOFRecoveryExhaustion) { return }"
+        expect(count(tvEOF, tvPremature) == 1, "Apple TV guards its end of file once and returns on a premature end")
         for effect in ["terminalAction(for: loadToken, kind: .eof)", "core.markPlaybackWatched(",
                        "ScrobbleCoordinator.shared.playbackStopped(", "autoAdvance()"] {
             expect(precedes(tvEOF, tvPremature, effect), "Apple TV's premature-end guard runs before \(effect)")

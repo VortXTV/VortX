@@ -210,9 +210,11 @@ private enum PlaybackCompletionEvidenceTests {
             expect(handler.contains("as? AVPlayerEngineController)?.currentItemGeneration ?? 0"),
                    "evidence uses exact AV item generation: \(path)")
             let eof = handler.components(separatedBy: "case MPVProperty.endFileEof:")[1]
-            expect(eof.range(of: "rejectPrematureEOFIfNeeded")!.lowerBound
-                   < eof.range(of: "terminalAction(")!.lowerBound,
-                   "early EOF guard precedes completion ownership/side effects: \(path)")
+            // The whole guard, its early return included: one that falls through still completes the episode.
+            let guardReturns = eof.range(of: "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,\n"
+                                         + "                seekEOF: data as? SeekEOFRecoveryExhaustion) { return }")
+            expect(guardReturns.map { $0.lowerBound < eof.range(of: "terminalAction(")!.lowerBound } ?? false,
+                   "early EOF guard returns before completion ownership/side effects: \(path)")
             let rejection = source.components(separatedBy: "private func rejectPrematureEOFIfNeeded(")[1]
                 .components(separatedBy: "private func handleMidPlayFailure(")[0]
             expect(rejection.contains("kind: .error") && rejection.contains("resumeOverride: position")
