@@ -2483,8 +2483,10 @@ struct iOSHomeView: View {
         // Task; fall back to opening detail when no remembered link fits.
         let requestID = UUID()
         continueWatchingRequestID = requestID
+        let start = iOSContinueWatchingStart(for: item, profiles: profiles)
         let stillCurrent: @MainActor () -> Bool = {
-            !Task.isCancelled && continueWatchingRequestID == requestID && player == nil
+            !Task.isCancelled && continueWatchingRequestID == requestID
+                && start.isCurrent(profiles: profiles, playerPresented: player != nil)
                 && provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID)
         }
         Task { @MainActor in
@@ -3243,8 +3245,10 @@ struct iOSLibraryView: View {
         let profileID = profiles.activeID
         let accountBoundary = account.credentialBoundaryGeneration
         continueWatchingRequestID = requestID
+        let start = iOSContinueWatchingStart(for: item, profiles: profiles)
         let stillCurrent: @MainActor () -> Bool = {
-            !Task.isCancelled && continueWatchingRequestID == requestID && downloadPlayer == nil
+            !Task.isCancelled && continueWatchingRequestID == requestID
+                && start.isCurrent(profiles: profiles, playerPresented: downloadPlayer != nil)
                 && owner.stillOwnsCurrentContext(core: core) && profiles.activeID == profileID
                 && account.credentialBoundaryGeneration == accountBoundary
         }
@@ -5180,6 +5184,33 @@ extension View {
     }
 }
 
+/// Home and Library recheck this press after each wait and before presenting either a player or detail.
+/// An ordinary resume keeps its existing player check. Up next also requires the original unlocked
+/// profile and the live keep-source choice, even when the profile ID has not changed.
+@MainActor private struct iOSContinueWatchingStart {
+    private let lock: PreparedEpisodePickPolicy.ProfileLock?
+    private let choice: SeriesSourceSticky.Snapshot?
+
+    init(for item: RailItem, profiles: ProfileStore) {
+        choice = item.cwUpNext ? SeriesSourceSticky.currentSnapshot(for: item.id) : nil
+        lock = item.cwUpNext && !profiles.needsPicker ? Self.currentLock(profiles) : nil
+    }
+
+    private static func currentLock(_ profiles: ProfileStore) -> PreparedEpisodePickPolicy.ProfileLock? {
+        guard let profile = profiles.active, profiles.activeID == profile.id,
+              profile.isKids == ProfileStore.activeIsKids() else { return nil }
+        return PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)
+    }
+
+    func isCurrent(profiles: ProfileStore, playerPresented: Bool) -> Bool {
+        guard let choice else { return !playerPresented }
+        return PreparedEpisodePickPolicy.admitsUpNextStart(
+            captured: lock, current: Self.currentLock(profiles),
+            pickerOwed: profiles.needsPicker, playerPresented: playerPresented
+        ) && SeriesSourceSticky.admits(choice)
+    }
+}
+
 /// The successor a player prepared before exiting, in the remembered-link shape the direct resume plays.
 /// Nil (with one diagnostics line) keeps the Up next detail-page path.
 @MainActor
@@ -5189,13 +5220,13 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
     let decision = PreparedEpisodePickPolicy.upNextDecision(
         pick: pick, seriesID: item.id,
         finishedVideoID: item.cwVideoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
-        stickyMatches: pick.map {
-            $0.stickyAddon == sticky.addon && $0.stickyBingeGroup == sticky.bingeGroup
-                && $0.stickyAudioLanguage == sticky.audioLanguage && $0.stickyResolution == sticky.resolution
-                && $0.matchesSource(sourceClass: sticky.watchedClass?.rawValue)
-        } ?? false,
+        choice: PreparedEpisodePickPolicy.KeepSourceChoice(
+            addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
+            resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue
+        ),
         torrentsDisabled: PlaybackSettings.torrentsDisabled,
-        now: Date()
+        now: Date(),
+        activeIsKids: ProfileStore.activeIsKids()
     )
     guard decision == .startDirectly, let pick else {
         if case .fallback(let reason) = decision {

@@ -220,17 +220,22 @@ class PreparedEpisodeSlotTest {
     }
 
     @Test fun ownerSourceAudioAndCredentialABARejectLatePreparedPublication() = runBlocking {
-        for (dimension in listOf("owner", "profile", "source", "audio", "credential", "debrid", "generation")) {
+        for (dimension in listOf("owner", "profile", "source", "audio", "credential", "debrid", "generation",
+            "kids", "pin", "picker", "playbackOwner")) {
             val fence = SourceRequestFence("profile-a")
             val initial = PreparedEpisodeAuthority("episode-2", "profile-a",
                 ContinueWatchingOwner("profile-a", "account-a", "principal-a", true, 1),
                 fence.begin("profile-a", "episode-1"), 1,
-                DebridOwnerToken(DebridOwnerScope.Account("account-a"), 1), 1, 1)
+                DebridOwnerToken(DebridOwnerScope.Account("account-a"), 1), 1, 1,
+                PreparedEpisodeAccess(PlaybackOwnerToken(), Any(), false, false, null))
             var current = initial
             val slot = PreparedEpisodeSlot<PreparedEpisodeAuthority>({ it.accepts(current) })
             val preparation = Preparation()
             preparation.resolveAction = {
                 current = when (dimension) {
+                    "kids" -> initial.copy(access = initial.access.copy(kids = true))
+                    "pin", "picker" -> initial.copy(access = initial.access.copy(profile = Any()))
+                    "playbackOwner" -> initial.copy(access = initial.access.copy(owner = PlaybackOwnerToken()))
                     "owner" -> initial.copy(owner = initial.owner.copy(accountSlot = "account-b", revision = 2))
                     "profile" -> initial.copy(profileId = "profile-b", owner = initial.owner.copy(profileId = "profile-b", revision = 2))
                     "source" -> initial.copy(sourceRequest = fence.begin("profile-a", "episode-9"))
@@ -241,6 +246,8 @@ class PreparedEpisodeSlotTest {
                 }
                 assertFalse(initial.accepts(current))
                 current = when (dimension) {
+                    "kids", "pin", "picker" -> initial.copy(access = initial.access.copy(profile = Any()))
+                    "playbackOwner" -> initial.copy(access = initial.access.copy(owner = PlaybackOwnerToken()))
                     "owner", "profile" -> initial.copy(owner = initial.owner.copy(revision = 3))
                     "source" -> initial.copy(sourceRequest = fence.begin("profile-a", "episode-1"))
                     "audio" -> initial.copy(audioRevision = 3)

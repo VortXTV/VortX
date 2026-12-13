@@ -208,6 +208,9 @@ struct TorBoxUsenetWait: Sendable {
     private var owners: [String: String] = [:]
     private var tokens: [String: TorBoxUsenetWaitToken] = [:]
     private var applied: [ObjectIdentifier: Int] = [:]
+    // A resolver can end its row before the page has accepted its answer. Keep that ticket cancellable through
+    // resume lookup, including a key change or replacement by a tap on another page.
+    private var starting = Set<String>()
 
     init() {}
 
@@ -221,16 +224,25 @@ struct TorBoxUsenetWait: Sendable {
         return false
     }
 
+    /// Every release `owner` has a row for, so a page can announce each new stage.
+    func statuses(owner: String) -> [String: Status] {
+        statuses.filter { owners[$0.key] == owner }
+    }
+
+    /// True while `token` is the wait the board holds for `key`: a replaced or forgotten wait is not.
+    func holds(_ key: String, token: TorBoxUsenetWaitToken) -> Bool { tokens[key] === token }
+
     /// Starts waiting for one release on `owner`'s behalf and returns the wait to hand to the resolver. A wait
     /// already running for the same release is replaced: one wait per release on this device. One account uses a
     /// device at a time, so a wait under another account forgets the earlier account's waits.
     func begin(_ key: String, owner: String, limit: Duration = TorBoxUsenetWait.standardLimit,
-               schedule: TorBoxUsenetWait.Schedule = .standard) -> TorBoxUsenetWait {
+               schedule: TorBoxUsenetWait.Schedule = .standard, forPlayback: Bool = false) -> TorBoxUsenetWait {
         owners.filter { $0.value != owner }.keys.forEach(forget)
         forget(key)
         let token = TorBoxUsenetWaitToken()
         tokens[key] = token
         owners[key] = owner
+        if forPlayback { starting.insert(key) }
         statuses[key] = .waiting(nil)
         let order = UpdateOrder()
         return TorBoxUsenetWait(token: token, limit: limit, schedule: schedule) { [weak self] update in
@@ -239,12 +251,20 @@ struct TorBoxUsenetWait: Sendable {
         }
     }
 
-    /// Back: stop waiting for this release. TorBox keeps the job. Only a wait still running stops: a final word
-    /// such as ready stays.
+    /// Back or Stop can still cancel a pending play after the row settles. Keep a Ready offer and the TorBox job.
     func stop(_ key: String, owner: String) {
-        guard isWaiting(key, owner: owner), let token = tokens[key] else { return }
+        guard owners[key] == owner, let token = tokens[key] else { return }
+        let waiting = isWaiting(key, owner: owner)
+        guard waiting || starting.contains(key) else { return }
         token.stop()
-        statuses[key] = .stopped
+        if waiting { statuses[key] = .stopped }
+    }
+
+    /// Release the page's claim without cancelling a successful answer. A final offer stays unless it played.
+    func settle(_ key: String, token: TorBoxUsenetWaitToken, played: Bool) {
+        guard holds(key, token: token) else { return }
+        starting.remove(key)
+        if played || statuses[key] == nil { remove(key) }
     }
 
     /// Forget a release once it played or the viewer dismissed its offer. A running wait is stopped first.
@@ -270,14 +290,22 @@ struct TorBoxUsenetWait: Sendable {
         case .ready: statuses[key] = .ready
         case .stillPreparing(let progress): statuses[key] = .stillPreparing(progress)
         case .failed: statuses[key] = .failed
-        case .ended: forget(key)
+        case .ended:
+            // A successful own-provider answer ends the TorBox row without a TorBox verdict.
+            if starting.contains(key) { statuses[key] = nil } else { remove(key) }
         }
     }
 
     private func forget(_ key: String) {
+        let token = tokens[key]
+        remove(key)
+        token?.stop()
+    }
+
+    private func remove(_ key: String) {
+        starting.remove(key)
         if let token = tokens.removeValue(forKey: key) {
             applied[ObjectIdentifier(token)] = nil
-            token.stop()
         }
         owners[key] = nil
         statuses[key] = nil

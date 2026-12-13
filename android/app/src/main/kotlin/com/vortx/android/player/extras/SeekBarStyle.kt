@@ -107,8 +107,10 @@ enum class SeekBarStyle(val storageValue: String, val displayName: String, val a
  * not fractions, so the caller does not recompute on every duration tick; [StyledScrubber] converts against
  * its `durationSeconds`. The colour is chosen by the caller from the segment kind (kept out of this file so
  * the drawing layer stays decoupled from the skip model). Mirrors the skip bands the Apple player overlays.
+ * [kind] is the segment's wire kind ("credits", ...) when the caller knows it; the time label's Ends at reads the
+ * credits start from it, and the drawing ignores it.
  */
-data class SkipBand(val startSeconds: Double, val endSeconds: Double, val color: Color)
+data class SkipBand(val startSeconds: Double, val endSeconds: Double, val color: Color, val kind: String? = null)
 
 /**
  * The full player scrubber: a styled track ([SeekBarStyle]) with a YouTube-style buffered-ahead band,

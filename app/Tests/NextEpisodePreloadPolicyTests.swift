@@ -20,6 +20,9 @@ struct NextEpisodePreloadPolicyTests {
         successLatches()
         generationRejectsStaleCompletion()
         warmFailureGetsOneRefresh()
+        expiredValueGetsOneCreditsRefresh()
+        expiryIsOwnedByTheReadyTarget()
+        preparationAndWarmGatesStayAtFortyAndSeventyFive()
         transportWarmEligibilityBoundaries()
         creditsPreemptAnInFlightAttempt()
         timedOutAttemptCannotOwnThePolicyForever()
@@ -172,6 +175,65 @@ struct NextEpisodePreloadPolicyTests {
         expect(refresh?.kind == .nearCredits, "an expired ready URL is refreshed in the credits window")
         if let refresh { _ = policy.complete(refresh, success: false, now: 1) }
         expect(!policy.warmFailed(for: target()), "the refresh path is one-shot")
+    }
+
+    /// A value older than thirty minutes (the viewer paused, the box slept) is never consumed. Its replacement is
+    /// prepared once, in the credits window where it will be used, so a long pause costs one attempt per expiry
+    /// rather than an attempt per tick.
+    private static func expiredValueGetsOneCreditsRefresh() {
+        var policy = NextEpisodePreloadPolicy()
+        let first = policy.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+        _ = policy.complete(first, success: true, now: 0)
+        expect(policy.preparedValueExpired(for: target()), "an expired ready value reopens preparation")
+        expect(!policy.isReady(for: target()), "an expired value no longer reads as ready")
+        var earlyLaunches = 0
+        for tick in 0..<400 {
+            if policy.evaluate(target: target(), position: 1_200, duration: 2_000, now: 1 + Double(tick) * 0.25) != nil {
+                earlyLaunches += 1
+            }
+        }
+        expect(earlyLaunches == 0, "mid-episode ticks after an expiry do not start a fetch storm")
+        let refresh = policy.evaluate(target: target(), position: 1_920, duration: 2_000, now: 200)
+        expect(refresh?.kind == .nearCredits, "the expired value is prepared again in the credits window")
+        var repeated = 0
+        // Ticks while the refresh is in flight (inside its own deadline), then after it has timed out.
+        for tick in 0..<40 {
+            if policy.evaluate(target: target(), position: 1_950, duration: 2_000, now: 201 + Double(tick) * 0.25) != nil {
+                repeated += 1
+            }
+        }
+        if let refresh {
+            expect(policy.complete(refresh, success: true, now: 212) == .ready, "the refresh can complete")
+        }
+        expect(repeated == 0, "the refresh is one attempt, not a per-tick loop")
+        expect(policy.isReady(for: target()), "the refreshed value is ready again")
+        expect(policy.preparedValueExpired(for: target()),
+               "a refreshed value that expires again reopens exactly one more attempt")
+        let second = policy.evaluate(target: target(), position: 1_960, duration: 2_000, now: 2_100)
+        expect(second?.kind == .nearCredits, "a second expiry in the credits window prepares once more")
+    }
+
+    private static func expiryIsOwnedByTheReadyTarget() {
+        var policy = NextEpisodePreloadPolicy()
+        expect(!policy.preparedValueExpired(for: target()), "nothing ready, nothing to expire")
+        let attempt = policy.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+        expect(!policy.preparedValueExpired(for: target()), "an attempt in flight is not an expired value")
+        _ = policy.complete(attempt, success: true, now: 0)
+        expect(!policy.preparedValueExpired(for: target(2)), "another generation cannot expire this value")
+        expect(policy.isReady(for: target()), "a refused expiry leaves the ready value alone")
+    }
+
+    /// The owner's gates stay where they are: preparation starts at forty percent, the transport warm at
+    /// seventy-five percent (or three minutes left).
+    private static func preparationAndWarmGatesStayAtFortyAndSeventyFive() {
+        expect(NextEpisodePreloadPolicy.halfwayFraction == 0.4, "preparation starts at forty percent")
+        expect(NextEpisodePreloadPolicy.transportWarmFraction == 0.75, "the transport warm starts at seventy-five percent")
+        var early = NextEpisodePreloadPolicy()
+        expect(early.evaluate(target: target(), position: 3_999, duration: 10_000, now: 0) == nil,
+               "nothing is prepared just before forty percent")
+        var atGate = NextEpisodePreloadPolicy()
+        expect(atGate.evaluate(target: target(), position: 4_000, duration: 10_000, now: 0)?.kind == .regular,
+               "preparation starts at forty percent")
     }
 
     private static func transportWarmEligibilityBoundaries() {
@@ -381,7 +443,7 @@ struct NextEpisodePreloadPolicyTests {
             return player.components(separatedBy: start).last!.components(separatedBy: end).first!
         }
         let advance = body("private func play(episode v: CoreVideo", "/// FIRST-FRAME COMMIT")
-        let invalidation = advance.range(of: "invalidateNextEpisodePreparation(reason: \"episode switch\")")
+        let invalidation = advance.range(of: "invalidateNextEpisodePreparation(reason: \"episode switch\"")
         let retention = advance.range(of: "holdRefusedPreparedTorrent(RefusedTorrentRetention.retainedHash(")
         expect(retention != nil && invalidation != nil && retention!.lowerBound < invalidation!.lowerBound,
                "a refused same-target raw torrent is held before the preparation is invalidated")

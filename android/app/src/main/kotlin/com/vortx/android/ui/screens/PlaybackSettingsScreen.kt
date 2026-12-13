@@ -58,6 +58,9 @@ import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PerformanceMode
+import com.vortx.android.player.PlayerTimeChrome
+import com.vortx.android.player.PlayerTimeLabel
+import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.PlayerVolumeSettings
 import com.vortx.android.player.SeekStepSetting
 import com.vortx.android.player.StillWatchingSettings
@@ -98,7 +101,13 @@ import kotlin.math.roundToInt
 /// `applySubtitleStyle`/`setAudioOutputMode` exist for the in-player controls, which are a separate surface.)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
+fun PlaybackSettingsScreen(
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    /// The time label, clock and hold speed rows. The TV host shows its own label and clock rows on the
+    /// settings root and has no hold, so it opens this screen with them hidden.
+    showPlayerTime: Boolean = true,
+) {
     val appContext = LocalContext.current.applicationContext
 
     // The store is the source of truth; Compose state seeds from it once and writes through on every
@@ -130,6 +139,9 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var seekStep by remember { mutableStateOf(SeekStepSetting.current(appContext)) }
     var defaultVolume by remember { mutableStateOf(PlayerVolumeSettings.volume(appContext)) }
     var stillWatchingPrompt by remember { mutableStateOf(StillWatchingSettings.promptEnabled(appContext)) }
+    var timeLabelMode by remember { mutableStateOf(PlayerTimeLabelSettings.mode(appContext)) }
+    var showClock by remember { mutableStateOf(PlayerTimeLabelSettings.showClock(appContext)) }
+    var holdSpeed by remember { mutableStateOf(PlayerTimeLabelSettings.holdSpeed(appContext)) }
     var stillWatchingAfter by remember { mutableStateOf(StillWatchingSettings.afterEpisodes(appContext)) }
     var communityScrub by remember { mutableStateOf(CommunityTrickplay.isEnabled(appContext)) }
     var communityPool by remember { mutableStateOf(MoatConsent.contributeAndConsume(appContext)) }
@@ -237,6 +249,48 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                         PlayerVolumeSettings.setVolume(appContext, pct.toDouble())
                     },
                 )
+            }
+
+            // The time beside the progress bar, the clock and the hold speed: device-local, the same keys as
+            // Apple and the web (PlayerTimeLabel), listed as device-local in SettingsBackup.
+            if (showPlayerTime) {
+                SettingsSection(
+                    title = stringResource(R.string.player_time_section_title),
+                    footer = stringResource(R.string.player_time_setting_label_description) + " " +
+                        stringResource(R.string.player_time_setting_hold_speed_description),
+                ) {
+                    PickerRow(
+                        label = stringResource(R.string.player_time_setting_label),
+                        options = PlayerTimeLabel.Mode.entries.map { mode ->
+                            mode.storageValue to stringResource(PlayerTimeChrome.modeNameRes(mode))
+                        },
+                        selectedId = timeLabelMode.storageValue,
+                        onSelect = {
+                            val mode = PlayerTimeLabel.parseTimeLabelMode(it)
+                            timeLabelMode = mode
+                            PlayerTimeLabelSettings.setMode(appContext, mode)
+                        },
+                    )
+                    ToggleRow(
+                        label = stringResource(R.string.player_time_setting_clock),
+                        detail = stringResource(R.string.player_time_setting_clock_description),
+                        checked = showClock,
+                        onCheckedChange = {
+                            showClock = it
+                            PlayerTimeLabelSettings.setShowClock(appContext, it)
+                        },
+                    )
+                    PickerRow(
+                        label = stringResource(R.string.player_time_setting_hold_speed),
+                        options = PlayerTimeChrome.holdSpeedOptions(),
+                        selectedId = holdSpeed.toString(),
+                        onSelect = {
+                            val speed = PlayerTimeLabel.parseHoldSpeed(it.toDoubleOrNull())
+                            holdSpeed = speed
+                            PlayerTimeLabelSettings.setHoldSpeed(appContext, speed)
+                        },
+                    )
+                }
             }
 
             SettingsSection(

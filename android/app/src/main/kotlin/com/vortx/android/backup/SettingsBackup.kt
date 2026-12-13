@@ -138,6 +138,12 @@ object SettingsBackup {
         // Home rows. The ids belong to the MDBList key on THIS device, and the pinned engine's website parser
         // rejects unknown synced keys (Apple twin lists the same).
         "vortx.mdblist.shownLists",
+        // The player time label, clock and hold speed (PlayerTimeLabel keys, shared with Apple and the web): chosen for
+        // THIS device's player, like the effects above. Apple's deviceLocalKeys takes the same three once its settings
+        // write them (scripts/tests/test_player_time_label_twins.py holds both lists to that).
+        "vortx.player.timeLabelMode",
+        "vortx.player.showClock",
+        "vortx.player.holdSpeed",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */
@@ -150,6 +156,8 @@ object SettingsBackup {
         "vortx.subtitleTiming.v3.",
         // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory); device-local like Apple's.
         "vortx.streams.savedQuickFilters.",
+        // Per-profile next episodes this device prepared for Up next (PreparedEpisodePickStore); Apple lists the same.
+        "stremiox.preparedEpisodePick.",
     )
 
     /** Old Keychain fallback slots contain credentials and must be scrubbed from pulled blobs. */

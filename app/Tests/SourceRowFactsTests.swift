@@ -42,6 +42,8 @@ private struct RowFactsFixture: Decodable {
         let id: String
         let addon: String
         let platforms: [String]
+        /// The case's own viewer languages, in the viewer's order; the conventions' list when absent.
+        let viewerAudioLanguages: [String]?
         let stream: CoreStream
         let expect: Expect
     }
@@ -198,8 +200,8 @@ private func checkReuse(_ failures: inout Failures) {
 
 @main enum SourceRowFactsTests {
     static func main() throws {
-        guard CommandLine.arguments.count == 2 else {
-            print("usage: source-row-facts <source-row-facts-v1.json>")
+        guard CommandLine.arguments.count == 3 else {
+            print("usage: source-row-facts <source-row-facts-v1.json> <source-preferences-v1.json>")
             exit(2)
         }
         let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -208,8 +210,11 @@ private func checkReuse(_ failures: inout Failures) {
         failures.check("fixture", "schemaVersion", fixture.schemaVersion, 1)
         let cases = fixture.cases.filter { $0.platforms.contains("apple") }
         SourcePreferences.readingOverride.withValue(plainPreferences()) {
-            TrackPreferences.$audioLanguagesOverride.withValue(fixture.conventions.viewerAudioLanguages) {
-                for item in cases { checkCase(item, &failures) }
+            for item in cases {
+                TrackPreferences.$audioLanguagesOverride.withValue(
+                    item.viewerAudioLanguages ?? fixture.conventions.viewerAudioLanguages) {
+                    checkCase(item, &failures)
+                }
             }
             checkReuse(&failures)
         }
@@ -218,11 +223,14 @@ private func checkReuse(_ failures: inout Failures) {
             failures.check("dv \"\(item.text)\"", "display", StreamRanking.isDolbyVisionDisplay(item.text), item.display)
         }
         checkLiterals(&failures)
-        guard failures.lines.isEmpty else {
-            failures.lines.forEach { print($0) }
-            print("FAILED \(failures.lines.count) checks over \(cases.count) cases")
+        // The shared Hide, Require and Prefer words and audio language vectors, through the same ranker.
+        let vectors = try SourcePreferenceVectors.run(URL(fileURLWithPath: CommandLine.arguments[2]))
+        let lines = failures.lines + vectors.failures
+        guard lines.isEmpty else {
+            lines.forEach { print($0) }
+            print("FAILED \(lines.count) checks over \(cases.count) cases and \(vectors.cases) preference vectors")
             exit(1)
         }
-        print("PASS \(cases.count) cases, \(fixture.displayDolbyVision.count) Dolby Vision texts")
+        print("PASS \(cases.count) cases, \(fixture.displayDolbyVision.count) Dolby Vision texts, \(vectors.cases) preference vectors")
     }
 }

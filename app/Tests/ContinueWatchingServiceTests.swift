@@ -330,7 +330,8 @@ struct ContinueWatchingServiceTests {
         require(FixtureContinueWatchingFocus.permitsHeroEnrichment(source: .local, traktSessionID: nil)
             && !FixtureContinueWatchingFocus.permitsHeroEnrichment(source: nil, traktSessionID: TraktSessionID(rawValue: "inert-focus-private")), "actual TV focus predicate preserves ordinary Local focus and guards legacy Trakt-session callers")
         require(tv.contains("onFocus: Self.permitsHeroEnrichment(source: intent?.source, traktSessionID: traktSessionID)")
-            && tv.contains("} : nil,\n                                   directPlay: directResume(item)"), "actual private PosterCard FocusReporter gets no enrichment callback, rather than relying on its caller or artwork flag")
+            && tv.contains("let play = directResume(item)")
+            && tv.contains("} : nil,\n                                   directPlay: play,"), "actual private PosterCard FocusReporter gets no enrichment callback, rather than relying on its caller or artwork flag")
         CoreBridge.shared.continueWatching = [CoreCWItem(id: "tt900", type: "series", name: "Explicit rewind",
             poster: nil, state: CoreLibState(timeOffset: 0, duration: 100_000, videoId: "tt900:2:7", lastWatched: "2026-10-09T12:00:00Z"))]
         let zero = HomeContinueWatchingSelection.current(core: .shared, profiles: .shared)

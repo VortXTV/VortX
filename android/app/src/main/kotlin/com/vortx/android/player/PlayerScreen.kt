@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -2017,13 +2016,17 @@ fun PlayerScreen(
         val original = engine.beginSubtitleSelection() ?: return null
         return mountAddonSubtitle(file.asExternalSubtitle(), original, viewerFile = file)
     }
-    // A document the picker returned (design S6): read once off the main thread within the bound, added to this
-    // title's list and turned on. A refused file says why; a mounted one says it was added, unless the timing has
-    // already said something about it. The bytes stay in app memory.
-    fun addOwnSubtitleFile(uri: Uri) {
+    // A document the picker returned or the viewer dropped on the player (design S6): read once off the main thread
+    // within the bound, added to this title's list and turned on. A refused file says why; a mounted one says it was
+    // added, unless the timing has already said something about it. A drop that holds no subtitle file reads as null
+    // and changes nothing; whatever the document holds (a drop's read grant) is given back however the work ends.
+    // The bytes stay in app memory.
+    fun addOwnSubtitleFile(document: OwnSubtitleDocument) {
         val resolver = context.contentResolver
         subtitlePoolScope.launch {
-            val result = withContext(Dispatchers.IO) { readOwnSubtitleFile(resolver, uri) }
+            val result = withContext(Dispatchers.IO) {
+                document.read(resolver) { uri -> readOwnSubtitleFile(resolver, uri) }
+            } ?: return@launch
             if (!admitCurrentSubtitleEngine { true }) return@launch
             val file = when (result) {
                 is ViewerSubtitleFile.Result.Refused -> {
@@ -2040,11 +2043,14 @@ fun PlayerScreen(
             if (mount.isCancelled || ui.noticeSerial != serial || !admitCurrentSubtitleEngine { true }) return@launch
             subtitleTimingHost.notify(if (ui.activeKey == file.subtitleKey) SubtitleTimingNotice.N_FILE_ADDED
                 else SubtitleTimingNotice.N_FILE_UNREADABLE)
-        }
+        }.invokeOnCompletion { document.release() }
     }
+    // The one import a picked and a dropped file share. PlayerScreen's generated method is at the JVM size limit, so
+    // the picker and the drop layer both call this single lambda instead of each capturing the import's state.
+    val importOwnSubtitleFile: (OwnSubtitleDocument) -> Unit = { document -> addOwnSubtitleFile(document) }
     val ownSubtitleFilePicker = rememberLauncherForActivityResult(OpenableSubtitleDocument) { uri ->
         // Picker cancelled: nothing changes.
-        if (uri != null) addOwnSubtitleFile(uri)
+        if (uri != null) importOwnSubtitleFile(PickedSubtitleFile(uri))
     }
     fun openOwnSubtitlePicker() {
         try {
@@ -3112,7 +3118,20 @@ fun PlayerScreen(
         // so a brightness swipe never also toggles the chrome. Drags are withheld while locked (the
         // lock's whole point), in PiP, and under the error overlay (seeking a dead source from a
         // half-visible gesture would fight the retry ladder).
-        Box(
+        //
+        // PlayerTouchSurface (PlayerGestures.kt) adds press and hold to play faster on a phone or tablet and the
+        // mouse wheel seek, under the same withholding plus a known duration, not live and no menu open.
+        val seekByFromChrome: (Long) -> Unit = { showControls(); userSeekLocalBy(it) }
+        PlayerTouchSurface(
+            engine = engine,
+            userSpeed = speed,
+            seekable = playerState.durationMs > 0L && !currentPlayable.isLive && !overlayOpen && !controlsLocked &&
+                !pip.isInPip && !effectiveError,
+            holdable = !isTvPlayer && !playerState.isPaused,
+            partyState = partySession?.state,
+            wheelStepMs = seekStepMs,
+            onWheelSeekBy = seekByFromChrome,
+            emberAccent = emberAccent,
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(engine, controlsLocked, pip.isInPip, stillWatchingPrompt) {
@@ -3186,7 +3205,7 @@ fun PlayerScreen(
             scaleMode = scaleMode,
             chapters = chapters,
             skipBands = skipSegments.map { seg ->
-                com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind))
+                com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind), seg.kind.raw)
             },
             subtitleTiming = subtitleTimingUi,
             onTimingRow = { row ->
@@ -3272,7 +3291,7 @@ fun PlayerScreen(
                 userTogglePlayback()
             },
             onSeek = { showControls(); userSeekLocalTo(it) },
-            onSeekBy = { showControls(); userSeekLocalBy(it) },
+            onSeekBy = seekByFromChrome,
             onSelectAudio = {
                 showControls()
                 knownAudioMismatch = false
@@ -3489,28 +3508,18 @@ fun PlayerScreen(
         // release/cancel and on entering PiP.
         PlayerGestureHudOverlay(hud = gestureHud, emberAccent = emberAccent)
 
+        // A subtitle file dragged from another app onto the player on a phone or tablet goes through the same import as
+        // a picked one (design S6). Android TV has no drag and drop; a trailer has no subtitles; a locked player, the
+        // Still Watching question and picture in picture take no input.
+        SubtitleFileDropLayer(
+            enabled = !isTvPlayer && !currentPlayable.isTrailer && !pip.isInPip && !controlsLocked &&
+                !stillWatchingPrompt,
+            activity = hostActivity, onDropped = importOwnSubtitleFile, emberAccent = emberAccent)
+
         // The hidden-chrome D-pad seek pill: a small floating time chip at top-centre showing the jump
         // target, without raising the whole transport bar. Withheld in PiP (video-only).
-        seekNudgeTargetMs?.takeIf { !pip.isInPip }?.let { target ->
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 24.dp)
-                    .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    text = if (playerState.durationMs > 0L) {
-                        "${formatTime(target)} / ${formatTime(playerState.durationMs)}"
-                    } else {
-                        formatTime(target)
-                    },
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                )
-            }
-        }
+        SeekNudgePill(targetMs = seekNudgeTargetMs?.takeIf { !pip.isInPip }, durationMs = playerState.durationMs,
+            emberAccent = emberAccent)
 
         // STILL WATCHING modal: pauses playback and asks after a long idle stretch or a binge boundary.
         // Drawn near-last so it sits above the chrome; the tap/drag layers stand down while it is up.
@@ -3535,32 +3544,10 @@ fun PlayerScreen(
         // locked and auto-hidden again. Drawn LAST so it sits above the tap layer and is the one
         // thing a finger can actually hit.
         if (controlsLocked && unlockHintVisible && !pip.isInPip) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 24.dp)
-                    .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
-                    .clickable {
-                        controlsLocked = false
-                        unlockHintVisible = false
-                        showControls()
-                    }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Lock,
-                    contentDescription = "Unlock player controls",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Tap to unlock",
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                )
+            UnlockHintPill(emberAccent) {
+                controlsLocked = false
+                unlockHintVisible = false
+                showControls()
             }
         }
 
