@@ -53,6 +53,7 @@ import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../l
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
+import { wireSettingsSearch } from "./settingsSearch";
 import {
   HOLD_SPEED_CHOICES,
   TIME_LABEL_COPY,
@@ -134,10 +135,24 @@ let releasesNotice = "";
 export function renderSettings(target: HTMLElement): void {
   host = target;
   const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
+  const previous = target.querySelector<HTMLInputElement>("#settings-search");
+  const active = activeProfile();
+  const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   const s = getSettings();
   target.innerHTML = `
     <div class="settings-page">
       <h1 class="t-screen settings-title">Settings</h1>
+      <div class="settings-search" role="search" aria-label="Settings">
+        <p class="settings-identity">${unavailable ? "Profile unavailable" : `Active profile · <strong>${escapeHtml(active.name)}</strong>`}</p>
+        <div class="settings-search-tools">
+          <input class="field" type="search" id="settings-search" placeholder="Search settings" aria-label="Search settings"
+            autocomplete="off" spellcheck="false" enterkeyhint="go" maxlength="120" />
+          <button type="button" class="chip" data-settings-go disabled>Go to first</button>
+          <button type="button" class="chip" data-settings-clear hidden>Clear</button>
+        </div>
+        <span class="settings-footer" role="status" data-settings-status></span>
+        <button type="button" class="chip" data-settings-return hidden>Back to search</button>
+      </div>
       ${profilesSection()}
       ${accountSection()}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
@@ -154,6 +169,8 @@ export function renderSettings(target: HTMLElement): void {
     </div>`;
   if (expanded) target.querySelector(".sb-options")?.setAttribute("open", "");
   wireSettings(target);
+  const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
+  wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
 }
 
 function group(eyebrow: string, body: string, footer?: string): string {
@@ -166,10 +183,10 @@ function group(eyebrow: string, body: string, footer?: string): string {
 }
 
 /** A labelled settings row. `sub` is the description under the label; `note` is one more line below it. */
-function row(label: string, control: string, sub?: string, note?: string): string {
+function row(label: string, control: string, sub?: string, note?: string, publicLabel = label): string {
   return `
     <div class="settings-row">
-      <div class="settings-row-label">
+      <div class="settings-row-label" data-setting-label="${escapeHtml(publicLabel)}">
         <span>${escapeHtml(label)}</span>
         ${sub ? `<span class="settings-row-sub">${escapeHtml(sub)}</span>` : ""}${note ? `<span class="settings-row-sub">${escapeHtml(note)}</span>` : ""}
       </div>
@@ -200,17 +217,17 @@ function profilesSection(): string {
     <div class="profile-editor">
       ${row("Name", `<input class="field" id="profile-name" data-text-input="profile-name" value="${escapeHtml(active.name)}" maxlength="24" autocomplete="off" aria-label="Profile name" />`)}
       <div class="settings-row avatar-row">
-        <div class="settings-row-label"><span>Avatar</span></div>
+        <div class="settings-row-label" data-setting-label="Avatar"><span>Avatar</span></div>
         <div class="avatar-swatches">${avatars}</div>
       </div>
-      ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`)}
+      ${isOwnerProfile(active.id) ? "" : row("", `<button class="chip chip-danger" data-action="delete-profile" data-id="${escapeHtml(active.id)}">Delete this profile</button>`, undefined, undefined, "Delete this profile")}
     </div>`;
 
   return group(
     "Profiles",
     `<div class="profile-row">${chips}${add}</div>${hasNativeProfiles() ? "" : editor}`,
-    hasNativeProfiles() ? "Account profiles update automatically from VortX. Manage their names, avatars and membership in VortX. PIN, kids and pending-account profiles cannot be opened here."
-      : "Each profile keeps its own look, languages, library, and Continue Watching; switching applies them instantly. A PIN lock is coming next.",
+    hasNativeProfiles() ? "Account profiles are managed in the VortX app. Open Profiles there to add, rename or remove a profile. PIN-protected, Kids and pending profiles cannot be opened here."
+      : "Profiles you add here stay on this browser. Each has its own look, languages, Library and Continue Watching. To manage account profiles, open Profiles in the VortX app.",
   );
 }
 
@@ -222,7 +239,7 @@ function accountSection(): string {
     const body = row(who, `<div class="settings-actions">
       <button class="chip" data-action="account-sync">Sync now</button>
       <button class="chip" data-action="account-signout">Sign out</button>
-    </div>`, sub) +
+    </div>`, sub, undefined, "Sync now and sign out") +
       `<p class="settings-footer" data-account-sync-status aria-live="polite">${accountSyncMessage()}</p>`;
     return group("Account", body, "Your account data is end to end encrypted.");
   }
@@ -437,8 +454,12 @@ function streamsSection(s: Settings): string {
     row("Use add-on ranking order", toggle("toggle-addon-order", s.useAddonOrder)) +
     reorderList(s.sourceOrder) +
     row("Safety filter", safety) +
-    row("Hide words", textField("hide-words", "hide", s.hideWords, patterns ? "cam|telesync" : "cam, ts, hdcam", "Hide words")) +
-    row("Require words", textField("require-words", "require", s.requireWords, patterns ? "2160p|4k" : "remux, 2160p", "Require words")) +
+    row("Hide words", textField("hide-words", "hide", s.hideWords, patterns ? "cam|telesync" : "cam, ts, hdcam", "Hide words"),
+      (patterns ? "Use one pattern per field. " : "Separate terms with commas. ") +
+      "Any Hide match removes a source, even if it matches Require.") +
+    row("Require words", textField("require-words", "require", s.requireWords, patterns ? "2160p|4k" : "remux, 2160p", "Require words"),
+      (patterns ? "An invalid pattern is ignored. " : "Any one required term is enough. ") +
+      "Both fields check the source name, title, description and filename.") +
     row("Match words as patterns", toggle("toggle-keyword-patterns", s.keywordsAreRegex, patternsFollowAccount),
       "Read Hide words and Require words as one pattern each, not a comma list. A pattern that does not work hides nothing.",
       patternsFollowAccount ? "Follows your VortX account, so your words mean the same on every device. Change it in the VortX app." : undefined) +
@@ -460,7 +481,7 @@ function streamsSection(s: Settings): string {
   return group(
     "Streams",
     body,
-    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. Source priority and torrent / Usenet filters carry over to your other VortX devices; torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
+    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. When signed in, source priority and torrent / Usenet filters are shared across profiles. Torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
   );
 }
 
@@ -988,6 +1009,10 @@ function rerender(): void {
   const mark = markFocus(host);
   renderSettings(host);
   restoreFocus(host, mark);
+  const search = host.querySelector<HTMLInputElement>("#settings-search");
+  if (mark && search?.value && (!host.contains(document.activeElement) || document.activeElement?.closest("[hidden]"))) {
+    search.focus();
+  }
 }
 
 function clampScale(v: number): number {
