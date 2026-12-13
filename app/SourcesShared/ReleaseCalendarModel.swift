@@ -809,7 +809,11 @@ struct UpcomingView: View {
                                         in: RoundedRectangle(cornerRadius: Theme.Radius.chip))
                             .contentShape(Rectangle())
                         }
+                        #if os(tvOS)
+                        .vortxCardButton(radius: Theme.Radius.chip)
+                        #else
                         .buttonStyle(.plain)
+                        #endif
                         .accessibilityLabel(Text(date, format: .dateTime.weekday(.wide).month(.wide).day()))
                         .accessibilityValue(days.contains(date) ? Text("Releases") : Text("No releases"))
                         .accessibilityAddTraits(chosen ? .isSelected : [])
