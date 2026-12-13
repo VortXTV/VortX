@@ -40,6 +40,7 @@ enum ControllerActionTableTests {
         checkSequences(object(fixture["sequences"]))
         checkGlyphs(object(fixture["glyphs"]))
         checkAppleBindings(object(object(fixture["bindings"])["apple"]))
+        checkInputOwners()
         print("controller action table: \(passes) checks passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -260,5 +261,41 @@ enum ControllerActionTableTests {
             check("\(element) is \(name)", GameControllerElementName.button(forElement: element) == button)
         }
         check("an element outside the map has no button", GameControllerElementName.button(forElement: "buttonHome") == nil)
+    }
+
+    /// Two player screens alive at once, as when SwiftUI starts the next episode's player before it stops the one
+    /// it replaces. The newest started screen gets the presses, an older one stopping late changes nothing, and
+    /// when the newest stops the one before it takes over again.
+    static func checkInputOwners() {
+        final class Screen {}
+        let owners = ControllerInputOwners<Screen>()
+        let first = Screen(), second = Screen()
+        check("nobody has the controller at first", owners.current == nil && owners.isEmpty)
+        check("the first screen takes over from nobody", owners.start(first) == nil)
+        check("the first screen gets the presses", owners.current === first)
+        check("the replacing screen takes over from the first", owners.start(second) === first)
+        check("the replacing screen gets the presses", owners.current === second)
+        check("the first screen stopping late hands over nothing", owners.stop(first) == nil)
+        check("the replacing screen keeps the presses after the first one stops", owners.current === second)
+        check("the last screen stopping leaves nobody", owners.stop(second) == nil && owners.isEmpty && owners.current == nil)
+
+        _ = owners.start(first)
+        _ = owners.start(second)
+        check("closing the newer screen hands the presses back", owners.stop(second) === first && owners.current === first)
+        check("starting the current screen again changes nothing", owners.start(first) == nil && owners.all.count == 1)
+        _ = owners.start(second)
+        check("an older screen started again comes back on top", owners.start(first) === second && owners.current === first)
+        check("every live screen hears about controller changes, oldest first", owners.all.map(ObjectIdentifier.init)
+              == [ObjectIdentifier(second), ObjectIdentifier(first)])
+        check("stopping a screen that never started changes nothing", owners.stop(Screen()) == nil && owners.all.count == 2)
+        _ = owners.stop(first)
+        _ = owners.stop(second)
+
+        var gone: Screen? = Screen()
+        if let gone { _ = owners.start(gone) }
+        _ = owners.start(second)
+        gone = nil
+        check("a screen freed without stopping is forgotten", owners.all.count == 1)
+        check("and is never handed the presses", owners.stop(second) == nil && owners.isEmpty)
     }
 }

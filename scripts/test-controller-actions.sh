@@ -24,12 +24,13 @@ export CLANG_MODULE_CACHE_PATH="$dir/mc"
 export SWIFT_MODULE_CACHE_PATH="$dir/mc"
 
 table=app/SourcesShared/ControllerActionTable.swift
+owners=app/SourcesShared/ControllerInputOwners.swift
 input=app/SourcesShared/GameControllerInput.swift
 flags=(-parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1
   -module-cache-path "$dir/mc")
 
 printf '%s\n' 'Controller action table: the shared fixture replayed on the Mac'
-nice -n 15 xcrun swiftc "${flags[@]}" "$table" app/Tests/ControllerActionTableTests.swift -o "$dir/table"
+nice -n 15 xcrun swiftc "${flags[@]}" "$table" "$owners" app/Tests/ControllerActionTableTests.swift -o "$dir/table"
 "$dir/table" "$fixture"
 
 # The switch is chosen per device (setting.scope "device"). Apple syncs every app setting that is not on the
@@ -51,12 +52,12 @@ print(f'device-local: {setting["key"]} stays on the device' if not failed else "
 sys.exit(1 if failed else 0)
 PY
 
-# The app targets compile both files on every Apple platform at its floor; Lite builds them with the embedded
+# The app targets compile these files on every Apple platform at its floor; Lite builds them with the embedded
 # server off. The observer is the only file that imports GameController.
 check() {
   local sdk=$1 target=$2
   shift 2
-  nice -n 15 xcrun --sdk "$sdk" swiftc -typecheck "${flags[@]}" -target "$target" "$@" "$table" "$input"
+  nice -n 15 xcrun --sdk "$sdk" swiftc -typecheck "${flags[@]}" -target "$target" "$@" "$table" "$owners" "$input"
   printf 'type-checked: %s %s\n' "$target" "$*"
 }
 check appletvos arm64-apple-tvos18.0
@@ -95,5 +96,5 @@ else
 fi
 
 # Xcode 26.6 rejects closures whose type it has to infer from a ternary or a nil-coalescing default.
-if grep -nE '\? nil : \{|\?\? \{' "$table" "$input"; then fail 'untyped closure after "? nil :" or "??"'; fi
+if grep -nE '\? nil : \{|\?\? \{' "$table" "$owners" "$input"; then fail 'untyped closure after "? nil :" or "??"'; fi
 printf '%s\n' 'controller actions: fixture replayed; type-checked on tvOS, tvOS Lite, iOS and macOS'
