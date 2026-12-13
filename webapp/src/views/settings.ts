@@ -39,6 +39,7 @@ import {
   canonMinResolution,
   canonSourceSort,
   type Settings,
+  type SubtitleLook,
   type SubtitlesMode,
   type Performance,
   type SubtitleFont,
@@ -54,6 +55,7 @@ import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
 import { wireSettingsSearch } from "./settingsSearch";
+import { captionEditor, captionRows, sample } from "../lib/captionStyle";
 import {
   HOLD_SPEED_CHOICES,
   TIME_LABEL_COPY,
@@ -131,6 +133,7 @@ function isKnownSourceType(value: unknown): value is SourceType {
 let host: HTMLElement | null = null;
 let logoutNotice = "";
 let releasesNotice = "";
+let captions: ReturnType<typeof captionEditor>;
 
 export function renderSettings(target: HTMLElement): void {
   host = target;
@@ -139,6 +142,9 @@ export function renderSettings(target: HTMLElement): void {
   const active = activeProfile();
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   const s = getSettings();
+  if (!previous || !captions?.current()) captions = captionEditor();
+  else captions.refresh();
+  const style = captions.look();
   target.innerHTML = `
     <div class="settings-page">
       <h1 class="t-screen settings-title">Settings</h1>
@@ -162,16 +168,27 @@ export function renderSettings(target: HTMLElement): void {
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
       ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred)}
-      ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge, s.subBrightness)}
+      ${subtitleStyleSection(style.subtitleScale, style.subtitleFont, style.subtitleColor, style.subtitleEdge, style.subBrightness,
+        sample(style), captionRows(captions, row))}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
   if (expanded) target.querySelector(".sb-options")?.setAttribute("open", "");
+  if (!captions.current()) {
+    target.querySelector(".caption-sample")?.closest(".settings-card")?.querySelectorAll("button")
+      .forEach(button => { button.disabled = true; });
+  }
   wireSettings(target);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
 }
+
+// Playback can keep the page mounted after a rejected account update. Retire those controls
+// immediately without repainting live edits when just the installed list changed.
+if (typeof window !== "undefined") window.addEventListener("vortx:addons-changed", () => {
+  if (host?.querySelector(".caption-sample") && !captions.current()) renderSettings(host);
+});
 
 function group(eyebrow: string, body: string, footer?: string): string {
   return `
@@ -562,6 +579,7 @@ function subtitleStyleSection(
   color: SubtitleColor,
   edge: SubtitleEdge,
   brightness: SubtitleBrightness,
+  preview = "", controls = "",
 ): string {
   const fontSeg = segmented(
     [
@@ -600,14 +618,14 @@ function subtitleStyleSection(
     "brightness",
     "Brightness",
   );
-  const body =
+  const body = preview +
     row("Font", fontSeg) +
     row("Size", sizeSeg) +
     row("Fine size", stepper("sub-size", Math.round(scale * 100), scale <= SUB_MIN + 0.001, scale >= SUB_MAX - 0.001, "subtitle")) +
     row("Color", `<div class="swatches">${colorSwatches}</div>`) +
     row("Brightness", brightnessSeg, "Dims the subtitle colour, which is easier on the eyes over a bright HDR picture.") +
-    row("Background", edgeSeg);
-  return group("Subtitle Style", body, "Styles the player's subtitle track.");
+    row("Background", edgeSeg, "Choosing a preset resets outline and background opacity to Auto.") + controls;
+  return group("Subtitle Style", body, "Saved styles and extra controls apply to this profile on this device. Reset restores your usual settings and keeps both saved styles. Position works with horizontal web text tracks. Native players, casting and embedded images may look different.");
 }
 
 /** Game controller: one device-local switch, off until turned on. The description names the buttons printed on
@@ -801,18 +819,23 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return toggleAlerts();
     case "source-move":
       return moveSource(d.type as SourceType, Number(d.dir) || 0);
+    case "caption-style":
+      if (!host?.contains(hit.node)) return true;
+      captions.edit(d.value ?? "");
+      rerender();
+      return true;
     case "set-sub-font":
-      return commit({ subtitleFont: canonSubFont(d.font) ?? "modern" });
+      return captionSetting(hit.node, { subtitleFont: canonSubFont(d.font) ?? "modern" });
     case "set-sub-color":
-      return commit({ subtitleColor: canonSubColor(d.color) ?? "white" });
+      return captionSetting(hit.node, { subtitleColor: canonSubColor(d.color) ?? "white" });
     case "set-sub-brightness":
-      return commit({ subBrightness: canonSubBrightness(d.brightness) });
+      return captionSetting(hit.node, { subBrightness: canonSubBrightness(d.brightness) });
     case "set-sub-edge":
-      return commit({ subtitleEdge: canonSubEdge(d.edge) ?? "outline" });
+      return captionSetting(hit.node, { subtitleEdge: canonSubEdge(d.edge) ?? "outline" });
     case "set-sub-size":
-      return commit({ subtitleScale: clampSub(Number(d.size) || 1) });
+      return captionSetting(hit.node, { subtitleScale: clampSub(Number(d.size) || 1) });
     case "sub-size":
-      return commit({ subtitleScale: clampSub(getSettings().subtitleScale + (Number(d.dir) || 0) * SUB_STEP) });
+      return captionSetting(hit.node, { subtitleScale: clampSub(captions.look().subtitleScale + (Number(d.dir) || 0) * SUB_STEP) });
     case "account-sync": {
       const button = hit.node as HTMLButtonElement;
       const revision = sessionOwner().revision;
@@ -878,6 +901,13 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
     default:
       return false;
   }
+}
+
+function captionSetting(node: HTMLElement, patch: Partial<SubtitleLook>): boolean {
+  if (!host?.contains(node)) return true;
+  captions.individual(patch);
+  rerender();
+  return true;
 }
 
 function changeTint(category?: string, colour?: string): boolean {
