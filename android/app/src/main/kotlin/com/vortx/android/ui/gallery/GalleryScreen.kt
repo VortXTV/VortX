@@ -62,7 +62,7 @@ fun GalleryScreen(onBack: () -> Unit) {
     var oled by remember { mutableStateOf(false) }
     var materialYou by remember { mutableStateOf(false) }
 
-    VortXTheme(accentId = accentId, oled = oled, materialYou = materialYou) {
+    VortXTheme(accentId = accentId, oled = oled, materialYou = materialYou, useProfileTheme = false) {
         Scaffold(
             topBar = {
                 TopAppBar(
