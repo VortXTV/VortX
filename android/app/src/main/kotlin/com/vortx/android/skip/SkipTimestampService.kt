@@ -52,15 +52,18 @@ object SkipTimestampService {
         season: Int?,
         episode: Int?,
         durationSeconds: Double,
+        confirmedSpecial: Boolean = false,
     ): List<SegmentCandidate> = coroutineScope {
+        // The mounted ID can prove an omitted season zero. Correct only the existing SkipDB query.
+        val communitySeason = season ?: 0.takeIf { confirmedSpecial && episode != null }
         val vortx = async { vortxSkip(metaId, season, episode, durationSeconds) }
         val custom = async { customSkip(metaId, season, episode, durationSeconds) }
         val aniskip = async { AniSkipService.candidates(metaId, episode, durationSeconds) }
         val crowd = when (SkipConfig.provider) {
-            "skipdb" -> async { skipDB(metaId, season, episode, durationSeconds) }
+            "skipdb" -> async { skipDB(metaId, communitySeason, episode, durationSeconds) }
             "both" -> async {
                 val introdb = async { theIntroDB(metaId, season, episode, durationSeconds) }
-                val skipdb = async { skipDB(metaId, season, episode, durationSeconds) }
+                val skipdb = async { skipDB(metaId, communitySeason, episode, durationSeconds) }
                 introdb.await() + skipdb.await()
             }
             else -> async { theIntroDB(metaId, season, episode, durationSeconds) } // "theintrodb"
@@ -142,11 +145,40 @@ object SkipTimestampService {
         }
     }
 
+    private const val COMMUNITY_CACHE = "skipdb:v2"
+
+    // The cache must represent exactly the fields sent over the wire, including omitted coordinates.
+    private data class DirectLookup(val key: String, val query: String)
+
+    private fun directLookup(
+        cachePrefix: String, imdbId: String, season: Int?, episode: Int?, durationSeconds: Double,
+    ): DirectLookup? {
+        if (!IMDB_REGEX.matches(imdbId) || !durationSeconds.isFinite() || durationSeconds >= Int.MAX_VALUE + 1.0) return null
+        val seconds = durationSeconds.takeIf { it > 0 }?.toInt()
+        val coordinates = if (season != null && episode != null) "$season:$episode" else "none:none"
+        val query = buildString {
+            append("imdb_id=$imdbId")
+            if (season != null && episode != null) append("&season=$season&episode=$episode")
+            if (seconds != null) append("&duration=$seconds")
+        }
+        return DirectLookup("$cachePrefix:$imdbId:$coordinates:${seconds ?: "none"}", query)
+    }
+
+    /** Editor hints only reuse the public result for this cut. A miss never starts a request. */
+    internal suspend fun cachedIntroEstimate(imdbId: String, season: Int?, episode: Int?, durationMs: Long): Int? {
+        val provider = SkipConfig.provider
+        if (provider != "both" && provider != "skipdb") return null
+        if (durationMs !in 1L..Int.MAX_VALUE.toLong() || (season == null) != (episode == null)) return null
+        val lookup = directLookup(COMMUNITY_CACHE, imdbId, season, episode, durationMs / 1000.0) ?: return null
+        val estimate = store?.introEstimate(lookup.key) ?: return null
+        return estimate.takeIf { SkipConfig.provider == provider }
+    }
+
     /// Layer 2b: SkipDB crowd spans (any media, keyed by IMDB id only). Mirrors Apple `skipDB`.
     private suspend fun skipDB(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double): List<SegmentCandidate> =
         skipDBCompatible(
             base = "https://api.skipdb.tv", apiKey = SkipConfig.skipDBKey(),
-            cachePrefix = "skipdb:v2",
+            cachePrefix = COMMUNITY_CACHE,
             imdbId = imdbId, season = season, episode = episode, durationSeconds = durationSeconds,
         )
 
@@ -178,24 +210,15 @@ object SkipTimestampService {
         base: String, apiKey: String?, cachePrefix: String,
         imdbId: String, season: Int?, episode: Int?, durationSeconds: Double,
     ): List<SegmentCandidate> {
-        if (!IMDB_REGEX.matches(imdbId)) return emptyList()
-        // The server matches against the supplied cut and returns already shifted timestamps.
-        // Cache by the actual query, distinguishing omitted fields from explicit zeroes.
-        if (!durationSeconds.isFinite() || durationSeconds >= Int.MAX_VALUE + 1.0) return emptyList()
-        val seconds = durationSeconds.takeIf { it > 0 }?.toInt()
-        val coordinates = if (season != null && episode != null) "$season:$episode" else "none:none"
-        val key = "$cachePrefix:$imdbId:$coordinates:${seconds ?: "none"}"
+        val (key, query) = directLookup(cachePrefix, imdbId, season, episode, durationSeconds) ?: return emptyList()
         store?.entry(key)?.let { cached ->
             return candidatesFrom(cached.spans, durationSeconds)
         }
 
-        val sb = StringBuilder("$base/api/segments?imdb_id=$imdbId")
-        if (season != null && episode != null) sb.append("&season=$season&episode=$episode")
-        if (seconds != null) sb.append("&duration=$seconds")
         val headers = if (apiKey != null) mapOf("Authorization" to "Bearer $apiKey") else emptyMap()
         // No VortX signing here: skipdb.tv and the custom mirror are third-party hosts (SkipHttp's sign() is
         // a no-op for them anyway).
-        val res = SkipHttp.request("GET", sb.toString(), headers = headers)
+        val res = SkipHttp.request("GET", "$base/api/segments?$query", headers = headers)
         if (res.status == 404) {
             store?.store(SkipTimestampStore.Entry.miss(), key)
             return emptyList()

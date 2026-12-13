@@ -14,10 +14,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,7 +31,12 @@ import androidx.compose.ui.unit.sp
 import com.vortx.android.model.Playable
 import com.vortx.android.player.formatTime
 import com.vortx.android.skip.SkipDBClient
+import com.vortx.android.skip.SkipTimestampService
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * The external scrobble ref drops season zero. Recover a special only when the mounted video ID proves
@@ -49,6 +56,21 @@ internal fun skipSubmissionSeason(playable: Playable): Int? {
     return 0
 }
 
+/** A cached length is only an offer to change the end. The same checks run again on explicit use. */
+internal suspend fun checkedIntroEnd(
+    edit: SkipEditPolicy.Submission,
+    current: () -> Boolean,
+    read: suspend (String, Int?, Int?, Long) -> Int? = SkipTimestampService::cachedIntroEstimate,
+): Long? {
+    val duration = edit.durationMs ?: return null
+    if (edit.kind != "intro" || edit.issue != null || !current()) return null
+    val length = read(edit.imdbId, edit.season, edit.episode, duration) ?: return null
+    currentCoroutineContext().ensureActive()
+    if (!current()) return null
+    val end = edit.startMs + length
+    return end.takeIf { edit.copy(endMs = end).compatible && abs(end - edit.endMs) > 3_000L }
+}
+
 /**
  * The in-player "contribute a skip time" editor, the Android analogue of Apple `SkipDBSubmitView`. Captures
  * a segment kind and its start/end (seeded from the playhead, nudged by buttons since the modal cannot scrub)
@@ -66,6 +88,8 @@ fun SkipSubmitEditor(
     episode: Int?,
     currentPositionMs: Long,
     durationMs: Long,
+    lookupComplete: Boolean,
+    mountedDurationMs: () -> Long,
     emberAccent: Color,
     current: () -> Boolean,
     onDismiss: () -> Unit,
@@ -79,14 +103,26 @@ fun SkipSubmitEditor(
     var endMs by remember { mutableStateOf((startMs + DEFAULT_SPAN_MS).coerceAtMost(upper)) }
     var submitting by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<SkipDBClient.Report?>(null) }
+    var editRevision by remember { mutableStateOf(0L) }
 
     fun nudge(target: Boolean, deltaMs: Long) {
+        editRevision++
         if (target) startMs = (startMs + deltaMs).coerceIn(0L, upper)
         else endMs = (endMs + deltaMs).coerceIn(0L, upper)
     }
 
     val edit = SkipEditPolicy.Submission(isSeries, imdbId, season, episode, kind.wire, startMs, endMs, durationMs.takeIf { it > 0 })
     val issue = edit.issue
+    val latestOwner by rememberUpdatedState(current)
+    val latestDraft by rememberUpdatedState(edit)
+    val revision = editRevision
+    var suggestion by remember(edit, revision, lookupComplete) { mutableStateOf<Long?>(null) }
+    fun sameDraft() = scope.isActive && revision == editRevision && edit == latestDraft &&
+        !submitting && report == null && latestOwner() && mountedDurationMs() == durationMs
+
+    LaunchedEffect(edit, revision, lookupComplete) {
+        if (lookupComplete) suggestion = checkedIntroEnd(edit, ::sameDraft)
+    }
 
     fun submit() {
         if (submitting || report != null || issue != null || !current()) return
@@ -147,14 +183,39 @@ fun SkipSubmitEditor(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (selected) emberAccent else Color.White.copy(alpha = 0.10f))
-                            .clickable { kind = candidate }
+                            .clickable {
+                                editRevision++
+                                kind = candidate
+                            }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
             }
 
-            TimeRow("Start", startMs, emberAccent, onNudge = { nudge(true, it) }, onNow = { startMs = currentPositionMs.coerceIn(0L, upper) })
-            TimeRow("End", endMs, emberAccent, onNudge = { nudge(false, it) }, onNow = { endMs = currentPositionMs.coerceIn(0L, upper) })
+            TimeRow("Start", startMs, emberAccent, onNudge = { nudge(true, it) }, onNow = {
+                editRevision++
+                startMs = currentPositionMs.coerceIn(0L, upper)
+            })
+            TimeRow("End", endMs, emberAccent, onNudge = { nudge(false, it) }, onNow = {
+                editRevision++
+                endMs = currentPositionMs.coerceIn(0L, upper)
+            })
+
+            suggestion?.let { offered ->
+                PanelButton("Use estimated intro end · ${editorTime(offered)}", emberAccent, filled = false) {
+                    scope.launch {
+                        val confirmed = checkedIntroEnd(edit, ::sameDraft)
+                        if (!sameDraft() || suggestion != offered) return@launch
+                        if (confirmed == offered) {
+                            editRevision++
+                            endMs = confirmed
+                        } else {
+                            // A refreshed value needs its own confirmation. Expired offers disappear.
+                            suggestion = confirmed
+                        }
+                    }
+                }
+            }
 
             if (issue != null) {
                 Text(issue, color = Color(0xFFE0803F), fontSize = 13.sp)
@@ -178,12 +239,14 @@ private enum class SkipKind(val label: String, val wire: String) {
     PREVIEW("Preview", "preview"),
 }
 
+private fun editorTime(ms: Long) = formatTime(ms) + if (ms % 1000 == 0L) "" else ".%03d".format(ms % 1000)
+
 @Composable
 private fun TimeRow(label: String, valueMs: Long, accent: Color, onNudge: (Long) -> Unit, onNow: () -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp, modifier = Modifier.weight(1f))
-            Text(formatTime(valueMs), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Text(editorTime(valueMs), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             NudgeChip("-30s", accent) { onNudge(-30_000L) }

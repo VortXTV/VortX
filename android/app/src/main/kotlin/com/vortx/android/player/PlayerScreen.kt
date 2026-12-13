@@ -2537,6 +2537,7 @@ fun PlayerScreen(
     // SkipTimestampService.candidates once it has the imdb id + duration and resolves them through
     // SegmentResolver. This is the READ side; the in-player submit editor (SkipDBClient) is a later round.
     var skipSegments by remember(playbackSessionKey) { mutableStateOf<List<SkipSegment>>(emptyList()) }
+    var skipLookupComplete by remember(playbackSessionKey) { mutableStateOf(false) }
     // TV skip-pill dismissal (Back-to-dismiss while the chrome is hidden): the `start` of the segment the
     // viewer waved off, so its pill stays hidden until the next segment. Reset per playback session and
     // cleared on a skip. Only ever set on TV (isTvPlayer); the phone leaves it null so the pill is unchanged.
@@ -2552,8 +2553,10 @@ fun PlayerScreen(
             season = ref.season,
             episode = ref.episode,
             durationSeconds = durationSec,
+            confirmedSpecial = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable) == 0,
         )
         skipSegments = SegmentResolver.resolve(candidates, durationSec)
+        skipLookupComplete = true
     }
 
     // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
@@ -3706,9 +3709,12 @@ fun PlayerScreen(
                     episode = skipMedia.episode,
                     currentPositionMs = latestState.positionMs,
                     durationMs = latestState.durationMs,
+                    lookupComplete = skipLookupComplete,
+                    mountedDurationMs = { engine.state.value.durationMs },
                     emberAccent = emberAccent,
                     current = {
-                        showSkipEditor && !currentPlayable.isLive && !currentPlayable.isTrailer &&
+                        showSkipEditor && !playerExitRequested && !pip.isInPip &&
+                            sourceSwitchState.playable == currentPlayable && !currentPlayable.isLive && !currentPlayable.isTrailer &&
                             sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
                             sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
                             builtEngine === engine && engineHolder.get() === engine &&
