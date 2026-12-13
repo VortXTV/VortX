@@ -2489,6 +2489,17 @@ final class MPVMetalViewController: PlatformViewController {
         bingeEOFDedupe.claim(owner)
     }
 
+    /// MPVKeptOpenPositionPolicy: while the arm keeps this file open, mpv's own seek to its end is no position.
+    private func deliversKeptOpenPosition(_ seconds: Double, evidence: MPVSeekSettlementEvidence,
+                                          owner: PlayerLoadToken) -> Bool {
+        guard bingePrefetch.keepsOpen(owner: owner) else { return true }
+        loadTokenLock.lock()
+        let command = seekSettlement.lastAcceptedCommandGeneration
+        loadTokenLock.unlock()
+        return MPVKeptOpenPositionPolicy.delivers(keptOpen: true, evidence: evidence, lastCommandGeneration: command,
+                                                  position: seconds, duration: getDouble(MPVProperty.duration))
+    }
+
     /// mpv started the appended entry itself (an error end, which keep-open does not hold). It is removed so
     /// nothing plays that the app did not load; the app's own error handling continues for the old load.
     private func removeUnexpectedPrefetchAdvance(entryID: Int64) {
@@ -6866,6 +6877,8 @@ final class MPVMetalViewController: PlatformViewController {
                 || !self.previewSeekStormHasFailed(owner: capturedToken) else { return }
             if let exhaustion = data as? SeekEOFRecoveryExhaustion,
                !self.seekEOFRecovery.acceptsExhaustion(exhaustion, owner: capturedToken) { return }
+            if let position = data as? PlayerTimePositionEvent, let evidence = position.mpvSeekSettlement,
+               !self.deliversKeptOpenPosition(position.seconds, evidence: evidence, owner: capturedToken) { return }
             var deliveredData: Any? = data
             if let position = data as? PlayerTimePositionEvent,
                let evidence = position.mpvSeekSettlement {

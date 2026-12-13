@@ -50,7 +50,8 @@ private enum BingePrefetchHandoffTests {
 
         // MARK: Remote switch and platform caps
 
-        expect(BingePrefetchConfig.remoteConfigKey == "bingePrefetchHandoff", "one remote key on every platform")
+        expect(BingePrefetchConfig.remoteConfigKey == "bingePrefetchHandoff",
+               "one remote key on every Apple platform (Android reads its own)")
         expect(BingePrefetchConfig.bakedDefault(for: .macOS), "Mac is on by default")
         expect(BingePrefetchConfig.bakedDefault(for: .iOS), "iPhone and iPad are on by default")
         expect(!BingePrefetchConfig.bakedDefault(for: .tvOS), "Apple TV is off by default (tvOS memory)")

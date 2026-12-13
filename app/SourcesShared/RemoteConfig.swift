@@ -275,7 +275,7 @@ struct RemoteConfigData: Decodable {
         // The libmpv prefetch handoff: the next episode opens while the current one ends
         // (BingePrefetchHandoff.swift). Baked ON for Mac, iPhone and iPad and OFF for Apple TV
         // (BingePrefetchConfig.bakedDefault); a remote value turns it on or off per fleet without a build.
-        // Android reads the same key and has no handoff yet.
+        // Android reads its own key (bingePrefetchHandoffAndroid), so this one never turns it on.
         let bingePrefetchHandoff: Bool?
     }
     struct Player: Decodable {
