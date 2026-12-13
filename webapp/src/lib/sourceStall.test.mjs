@@ -90,7 +90,7 @@ test("mid-play, a source is due once it has made no progress for the whole stall
   // Healthy playback for two minutes.
   for (let t = 0; t <= 120 * S; t += S) clock = observeStall(clock, sample(t, t / S, { readyState: 4 })).clock;
   const { due } = runStalled(clock, 121 * S, 300 * S, 120);
-  assert.equal(due, (121 + STALL_HOP_SECONDS) * S);
+  assert.equal(due, (120 + STALL_HOP_SECONDS) * S, "timed from the last progress seen, not the first sample without it");
 });
 
 test("progress, a pause, the end and a full buffer each clear the stall", () => {

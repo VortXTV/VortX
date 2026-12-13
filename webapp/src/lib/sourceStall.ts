@@ -91,29 +91,30 @@ export interface StallSample {
   readonly readyState: number;
 }
 
-/** The watch over one load: when it began, the last position seen, and since when it has made no progress while
- *  buffering (null while it is not stalled). */
+/** The watch over one load: when it began, the last position seen, and the last time the source was seen
+ *  doing fine (moving, paused, ended or holding data), which is the load's start until a sample shows it. */
 export interface StallClock {
   readonly loadAt: number;
   readonly lastTime: number | null;
-  readonly stalledAt: number | null;
+  readonly fineAt: number;
 }
 
 /** A new load (or a seek, which loads afresh) starting at `now`. */
 export function startStallClock(now: number): StallClock {
-  return { loadAt: now, lastTime: null, stalledAt: null };
+  return { loadAt: now, lastTime: null, fineAt: now };
 }
 
-/** Read one sample. Progress, a pause, the end or data in hand clears the stall; otherwise it runs from the first
- *  sample without progress. Due once it has run for the stall time and the load's grace is over. */
+/** Read one sample. Progress, a pause, the end or data in hand marks the source as fine; a stall is the time since
+ *  it last was, so it is measured from the last progress seen rather than from the first sample that saw none.
+ *  Due once it has lasted the stall time and the load's grace is over. */
 export function observeStall(clock: StallClock, sample: StallSample): { readonly clock: StallClock; readonly due: boolean } {
   const position = Number.isFinite(sample.currentTime) ? sample.currentTime : 0;
   const moved = clock.lastTime !== null && Math.abs(position - clock.lastTime) > PROGRESS_EPSILON_SECONDS;
   const waiting = !sample.paused && !sample.ended && sample.readyState < HAVE_FUTURE_DATA;
-  const stalledAt = moved || !waiting ? null : clock.stalledAt ?? sample.now;
-  const next: StallClock = { loadAt: clock.loadAt, lastTime: position, stalledAt };
-  const due = stalledAt !== null &&
-    sample.now - stalledAt >= STALL_HOP_SECONDS * 1000 &&
+  const fineAt = moved || !waiting ? sample.now : clock.fineAt;
+  const next: StallClock = { loadAt: clock.loadAt, lastTime: position, fineAt };
+  const due = waiting && !moved &&
+    sample.now - fineAt >= STALL_HOP_SECONDS * 1000 &&
     sample.now - clock.loadAt >= LOAD_GRACE_SECONDS * 1000;
   return { clock: next, due };
 }
