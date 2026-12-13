@@ -715,9 +715,19 @@ struct UsenetProviderView: View {
             ForEach(Array(servers.enumerated()), id: \.element.id) { index, server in
                 serverCard(server, index: index)
             }
-            Text("Enabled servers are used top to bottom. The first one is your main server; the rest are fallbacks.")
+            Text("Primaries are tried first. List order sets priority within each group.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textTertiary)
+            if servers.contains(where: { $0.enabled && $0.usage == .backup }) {
+                if !servers.contains(where: { $0.enabled && $0.useSSL && $0.usage == .unmetered && storedPasswordIDs.contains($0.id) }) {
+                    Text("Backups are paused. Enable an unmetered primary with a secure login.")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.danger)
+                }
+                Text("Playback engines without backup support pause all saved servers while a backup is enabled. Add-on servers work separately.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+            }
         }
     }
 
@@ -741,7 +751,11 @@ struct UsenetProviderView: View {
                         .labelsHidden()
                 }
             }
-            if server.usage != .unmetered {
+            if server.usage == .backup {
+                Text("Backup · confirmed missing articles only")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            } else if server.usage != .unmetered {
                 Text(server.usage == .metered ? "Metered · automatic use paused" : "Blocked · automatic use paused")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary)
@@ -818,11 +832,17 @@ struct UsenetProviderView: View {
 
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 Picker("Server use", selection: $usage) {
-                    Text("Unrestricted").tag(UsenetProviderServer.AutomaticUse.unmetered)
+                    Text("Unmetered primary").tag(UsenetProviderServer.AutomaticUse.unmetered)
+                    Text("Backup when missing").tag(UsenetProviderServer.AutomaticUse.backup)
                     Text("Metered").tag(UsenetProviderServer.AutomaticUse.metered)
                     Text("Blocked").tag(UsenetProviderServer.AutomaticUse.blocked)
                 }
-                Text("This device skips metered and blocked servers. Older playback engines pause all saved servers while an enabled server has a restriction.")
+                if usage == .backup {
+                    Text("Choose an unmetered account. A backup is used only after every primary confirms the same article is missing. Timeouts and login errors never trigger it.")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                }
+                Text("This device skips metered and blocked servers. Playback engines that cannot enforce an enabled restriction pause all saved servers.")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
 

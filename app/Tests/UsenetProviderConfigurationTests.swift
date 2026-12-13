@@ -21,6 +21,7 @@ private enum UsenetProviderConfigurationTests {
         try malformedAndFuturePayloadsAreDroppedFailSoft()
         try encodedPayloadValidationIsFailClosed()
         try restrictedListsRefuseOlderReaders()
+        try backupCannotBecomeOrdinary()
         try emptyAndDisabledListsYieldNoEnabledServers()
         try enabledOrderIsPriorityOrder()
         try oldPlainLoginsStayEditableWithoutBeingUsed()
@@ -116,6 +117,39 @@ private enum UsenetProviderConfigurationTests {
         let malformed = try JSONSerialization.data(withJSONObject: unguarded)
         try check(UsenetProviderServerList.decode(malformed) == nil, "v3 cannot lack policy evidence")
         print("PASS restricted v3, disabled retention, strict policy and lossless return to v2")
+    }
+
+    private static func backupCannotBecomeOrdinary() throws {
+        enum PreviousUse: String, Decodable { case unmetered, metered, blocked }
+        struct PreviousReader: Decodable {
+            struct Row: Decodable { var automaticUse: PreviousUse? }
+            var servers: [Row]
+        }
+        let primary = server("primary", host: "primary.invalid")
+        var backup = server("backup", host: "backup.invalid")
+        try check(UsenetProviderServer.AutomaticUse(rawValue: "backup") != nil, "missing backup role")
+        backup.usage = try unwrap(UsenetProviderServer.AutomaticUse(rawValue: "backup"))
+        let document = try unwrap(UsenetProviderServerList(servers: [backup, primary]).encoded())
+        let read = try unwrap(UsenetProviderServerList.decode(document))
+        try check(read.version == 3 && read.servers == [backup, primary], "backup keeps its identity and order")
+        try check(read.firstEnabledCredentials == nil && UsenetProviderServerList.lookupURLs(read.servers).isEmpty,
+                  "a backup must not enter a legacy credential or unlabelled lookup")
+        try check((try? JSONDecoder().decode(PreviousReader.self, from: document)) == nil,
+                  "the previous policy decoder must refuse the new choice")
+        var downgraded = try JSONSerialization.jsonObject(with: document) as! [String: Any]
+        downgraded["version"] = 2
+        let v2 = try JSONSerialization.data(withJSONObject: downgraded)
+        try check(UsenetProviderServerList.decode(v2) == nil, "v2 cannot carry backup authority")
+        let unversioned = try JSONEncoder().encode(backup)
+        try check(UsenetProviderServerList.decode(unversioned) == nil, "a detached backup row cannot masquerade as a legacy login")
+        let paused = try unwrap(UsenetProviderServerList(servers: [backup]).encoded())
+        try check(UsenetProviderServerList.decode(paused)?.firstEnabledCredentials == nil,
+                  "removing the primary keeps backup editable and paused")
+        backup.enabled = false
+        let disabled = try unwrap(UsenetProviderServerList.decode(try unwrap(UsenetProviderServerList(servers: [primary, backup]).encoded())))
+        try check(disabled.version == 3 && disabled.servers == [primary, backup] &&
+                  disabled.firstEnabledCredentials?.host == primary.host, "disabled backup stays restricted and leaves the primary alone")
+        print("PASS saved backup identity, v2 and old-reader refusal, disabled and primary removal")
     }
 
     private static func emptyAndDisabledListsYieldNoEnabledServers() throws {

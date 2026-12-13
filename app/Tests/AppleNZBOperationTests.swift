@@ -411,7 +411,7 @@ extension UsenetNodeClient {
         let row = try JSONSerialization.jsonObject(with: original) as! [String: Any]
         check((row["servers"] as! [[String: Any]])[0]["automaticUse"] == nil,
               "default saved servers retain the original local format")
-        for usage: Any in ["metered", "blocked", "unknown", false, NSNull()] {
+        for usage: Any in ["metered", "blocked", "backup", "unknown", false, NSNull()] {
             var document = row
             var items = row["servers"] as! [[String: Any]]
             items[0]["automaticUse"] = usage
@@ -440,6 +440,18 @@ extension UsenetNodeClient {
             disabled.enabled = false
             check(UsenetProviderServerList.lookupURLs([disabled, duplicate]) == [duplicate.nntpServerURL],
                   "a disabled restriction leaves the active set unchanged")
+        }
+        var missingOnly = secureBackup
+        missingOnly.id = UUID().uuidString
+        guard let backupRole = UsenetProviderServer.AutomaticUse(rawValue: "backup") else { fatalError("missing backup role") }
+        missingOnly.usage = backupRole
+        for accounts in [[missingOnly], [missingOnly, secureBackup]] {
+            let count = try await creates().count
+            let policy = CoordinatorFixture(savedServers: accounts)
+            _ = await policy.resolveExplicitUsenetPlayback(for: blockedOnly)
+            let after = try await creates().count
+            let paid = await FixtureCloudResolver.shared.lastAllowCreate
+            check(count == after && paid != true, "a missing-only account grants no legacy create or paid fallback")
         }
         let mixed = CoordinatorFixture(savedServers: [plainLogin, secureBackup])
         let backup = await mixed.resolvedPlaybackRef(for: blockedOnly)
