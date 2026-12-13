@@ -34,7 +34,7 @@ struct LiveView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                         if !core.liveBoardRows.isEmpty {
-                            LiveReminderBanner(onWatch: watch)
+                            LiveReminderBanner(canWatch: { channelsByKey[$0] != nil }, onWatch: watch)
                                 .padding(.horizontal, Theme.Space.screenEdge)
                             chips
                             ForEach(memoryRows) { row in
@@ -121,8 +121,15 @@ struct LiveView: View {
     }
 
     private func watch(_ reminder: LiveReminder) {
-        guard let meta = channelsByKey[reminder.channelKey] else { return }
-        LiveTVPreferences.shared.recordOpened(reminder.channelKey)
+        let channels = channelsByKey
+        guard let meta = live.watchReminder(reminder, resolve: { channels[$0] }) else { return }
+        open(meta)
+    }
+
+    /// Files the channel in the recent channels, then pushes its live page through `opened`, a value that does not
+    /// change when the recents do.
+    private func open(_ meta: CoreMeta) {
+        live.recordOpened(LiveChannelKey.make(type: meta.type, id: meta.id))
         opened = LiveGuideChannel(id: meta.id, type: meta.type, name: meta.name, logo: meta.logo ?? meta.poster, addonBase: "")
     }
 

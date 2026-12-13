@@ -74,8 +74,12 @@ private struct LiveChannelMenu: ViewModifier {
 }
 
 /// The banner for a reminded programme, from two minutes before it starts until it ends: Watch opens the
-/// channel, Dismiss forgets the reminder. In-app only, with no notification permission. VoiceOver hears it once.
+/// channel, Dismiss forgets the reminder. Watch shows only while the channel is listed (its catalog may still be
+/// loading, or its add-on was removed), and the screen uses the reminder up only once the channel opens
+/// (`LiveTVPreferences.watchReminder`). In-app only, with no notification permission. VoiceOver hears it once.
 struct LiveReminderBanner: View {
+    /// Whether the channel with this key is listed right now, so Watch can open it.
+    let canWatch: (String) -> Bool
     let onWatch: (LiveReminder) -> Void
 
     @ObservedObject private var live = LiveTVPreferences.shared
@@ -95,6 +99,7 @@ struct LiveReminderBanner: View {
 
     private func banner(_ reminder: LiveReminder) -> some View {
         let started = reminder.start <= now
+        let watchable = canWatch(reminder.channelKey)
         let time = reminder.start.formatted(date: .omitted, time: .shortened)
         return HStack(spacing: Theme.Space.sm) {
             Image(systemName: "bell.fill").foregroundStyle(Theme.Palette.accent).accessibilityHidden(true)
@@ -104,16 +109,19 @@ struct LiveReminderBanner: View {
                 Text(reminder.title).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
                 Text("\(reminder.channelName) at \(time)").font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
+                if !watchable {
+                    Text("This channel is not available right now").font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1)
+                }
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: Theme.Space.sm)
-            Button {
-                live.dismissReminder(reminder)
-                onWatch(reminder)
-            } label: { Label("Watch", systemImage: "play.fill") }
-                .buttonStyle(ChipButtonStyle(selected: true))
+            if canWatch(reminder.channelKey) {
+                Button { onWatch(reminder) } label: { Label("Watch", systemImage: "play.fill") }
+                    .buttonStyle(ChipButtonStyle(selected: true))
+            }
             Button { live.dismissReminder(reminder) } label: { Label("Dismiss", systemImage: "xmark") }
-                .buttonStyle(ChipButtonStyle(selected: false))
+                .buttonStyle(ChipButtonStyle(selected: !watchable))
         }
         .padding(Theme.Space.sm)
         .background(Theme.Palette.surface1, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))

@@ -27,7 +27,7 @@ struct iOSLiveView: View {
                     emptyState
                 } else {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                        LiveReminderBanner(onWatch: watch)
+                        LiveReminderBanner(canWatch: { channelsByKey[$0] != nil }, onWatch: watch)
                             .padding(.horizontal, Theme.Space.md)
                         chips
                         let byKey = channelsByKey
@@ -117,7 +117,8 @@ struct iOSLiveView: View {
     }
 
     private func watch(_ reminder: LiveReminder) {
-        guard let meta = channelsByKey[reminder.channelKey] else { return }
+        let channels = channelsByKey
+        guard let meta = live.watchReminder(reminder, resolve: { channels[$0] }) else { return }
         handleTap(meta)
     }
 

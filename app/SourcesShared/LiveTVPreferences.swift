@@ -296,6 +296,15 @@ final class LiveTVPreferences: ObservableObject {
 
     func dueReminders(now: Date = Date()) -> [LiveReminder] { LiveReminderPolicy.due(reminders, now: now) }
 
+    /// Watch on a reminder's banner: the reminder's channel, found by `resolve` among the channels listed right
+    /// now. Only a channel that is found uses the reminder up; one that is not (its catalog is still loading, or
+    /// its add-on was removed) opens nothing and keeps the reminder.
+    func watchReminder<Channel>(_ reminder: LiveReminder, resolve: (String) -> Channel?) -> Channel? {
+        guard let channel = resolve(reminder.channelKey) else { return nil }
+        dismissReminder(reminder)
+        return channel
+    }
+
     private func key(_ base: String) -> String { "\(base).\(profileID)" }
 
     private func load(now: Date) {
