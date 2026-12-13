@@ -362,7 +362,55 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(tvResume.contains("EpisodeSourceCollection.collect(") && tvResume.contains("sourceTargetMeta?.videoId == current.videoId")
             && tvResume.contains("return\n        }\n        // Movie"), "TV current-series resume has its own exact-video source task and preserves movie route")
         let refind = region(tv, "private func refindSourcesAndRetry()", "/// Nudge subtitle sync")
+        let exhaustion = region(tv, "private var sourcesExhausted:", "private var refindingOverlay:")
+        check(exhaustion.contains("hasManualAlternative") && !exhaustion.contains("nextUntriedStream()"),
+              "TV remains able to pick a different source when automatic recovery has no authority")
+        check(refind.contains("if settled, hasManualAlternative") && refind.contains("openPanel(.sources)")
+              && !refind.contains("if settled, nextUntriedStream() != nil"),
+              "settled movie results reopen manual choice even with zero automatic candidates")
+        check(refind.contains("if hasManualAlternative(in: groups)") && refind.contains("re-find fresh episode sources"),
+              "episode refresh without the expired original row still offers deliberate choice")
         check(refind.contains("defer {") && refind.contains("EpisodeRefindCompletionPolicy.action") && refind.contains("episodeRefindAttempt == attempt"), "TV refind installs attempt-owned cleanup on every return")
+        for host in [player, tv] {
+            let reload = region(host, "private func retryLoad(resetAutoRetries: Bool = true)", "startLoadTimeout()")
+            check(reload.contains("!resetAutoRetries, decodedQualityGateApplies")
+                  && reload.contains("!WatchedRelease.admitsDirectURL(curURL ?? url)")
+                  && reload.contains("pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef"),
+                  "delayed automatic retry rechecks direct link expiry without borrowing a prior episode's provider")
+            let renewal = region(host, "if let freshRef = resolvedRef {", "startLoadTimeout()")
+            check(renewal.contains("guard let issuedToken = load") && renewal.contains("presentTerminalLoadFailure()"),
+                  "a refused fresh link terminates after invalidating the old player token")
+            check(host.contains("WatchedRelease.engineBase(") && host.contains("selectedInstallation: mountedInstallation")
+                  && host.contains("let selectedBase = WatchedRelease.engineBase("),
+                  "switches and renewals bind the chosen installation when peer rows compare equal")
+            check(host.contains("let nextHeaders = debridRef == nil ? stream.requestHeaders : nil"),
+                  "resolved provider links never inherit the original row's proxy headers")
+            let inventory = region(host, "private func admitIncomingEpisodeAudio(", "if decision == .accepted")
+            let recheck = region(host, "private func recheckParkedAssetAfterTelemetry(", "handleProperty(")
+            check(!inventory.contains("guard let pending = pendingAdvance, pending.loadToken == loadToken else { return true }")
+                  && inventory.contains("decodedQualityGateApplies") && inventory.contains("pendingAdvance == nil")
+                  && recheck.contains("pendingAdvance == nil") && recheck.contains("incomingAudioInventory.owner == loadToken"),
+                  "Home and recovery without a pending episode verify actual tracks and can re-enter a parked first frame")
+            check(host.contains("incomingEpisodeChoice = initialPreparedChoice")
+                  && host.contains("incomingEpisodeChoice = recoveryChoice"),
+                  "Up next and an admitted replacement carry watched audio to auto-selection")
+        }
+        check(tv.contains("let nextHeaders = selected.ref == nil ? s.requestHeaders : nil"),
+              "TV cold episode advance separates debrid and direct request headers")
+        let tvHome = source("app/SourcesTV/HomeView.swift"), iosHome = source("app/SourcesiOS/iOSRootView.swift")
+        let rootTV = source("app/SourcesTV/RootTabView.swift")
+        check(rootTV.contains("headers: req.debridRef == nil ? req.headers : nil")
+                && ios.components(separatedBy: "headers: launch.debridRef == nil ? launch.headers : nil").count == 3
+                && iosHome.contains("entry.debridService == nil && !refreshed ? entry.headers : nil")
+                && tvHome.contains("entry.debridService == nil ? entry.headers : nil"),
+              "launch and remembered links never forward add-on headers to a provider's replacement origin")
+        for home in [tvHome, iosHome] {
+            check(home.contains("proof.preparedRow(") && home.contains("sourceInstallation: preparedChoice?.installation")
+                  && home.contains("preparedChoice: preparedChoice"),
+                  "prepared launch cannot borrow an equal URL, change installations or lose watched tracks after a wait")
+        }
+        check(tvHome.contains("guard let fresh = preparedUpNextEntry") && tvHome.contains("fresh.choice == preparedChoice"),
+              "same-owner late invalidation sends TV to Details with no stale presentation")
         let preparer = source("app/SourcesiOS/iOSNextEpisodePreparer.swift")
         check((preparer.contains("sourceOwner.sources(for: video.id)") || preparer.contains("sourceOwner.providers(seriesID: context.seriesID, videoID: video.id)"))
             && tv.contains("sourceOwner.providers(seriesID: (curMeta ?? meta)?.libraryId, videoID: next.id)"), "both preload lanes use the same exact-video native inventory as fallback")

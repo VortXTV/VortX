@@ -97,7 +97,9 @@ enum AppleCWNextEpisodePreparationContractTests {
                    "The Up next card runs the shared Up next decision for this series")
             expect(entry.contains("choice: PreparedEpisodePickPolicy.KeepSourceChoice( addon: sticky.addon, "
                     + "bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage, resolution: sticky.resolution, "
-                    + "watchedClass: sticky.watchedClass?.rawValue ),"),
+                    + "watchedClass: sticky.watchedClass?.rawValue, installation: sticky.installation, "
+                          + "measuredResolution: sticky.measuredResolution, displayedHeight: sticky.displayedHeight ),")
+                   && entry.contains(".admitsPick(pick, choice: sticky)"),
                    "The Up next card passes the whole keep-source choice: add-on, release, language, resolution floor and class")
             expect(entry.contains("activeIsKids: ProfileStore.activeIsKids()"),
                    "The Up next card passes the active profile's Kids setting")

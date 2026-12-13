@@ -9,6 +9,13 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/Tests/SeriesStickyFixtureSupport.swift \
   app/Tests/BingeLanguageContinuityTests.swift -o "$binge_test_dir/choice"
 "$binge_test_dir/choice"
+{
+  sed '/^\/\/ MARK: - Episode source owner/,$d' app/SourcesShared/EpisodePreparationSelection.swift
+  sed -n '/^struct DebridFile: /,/^}/p' app/SourcesShared/DebridResolver.swift
+  echo 'enum DebridResolve {'
+  sed -n '/^    private static func fileComponents(/,/^    }/p; /^    static func episodeMatches(/,/^    }/p' app/SourcesShared/DebridResolver.swift
+  echo '}'
+} >"$binge_test_dir/WatchedRelease.swift"
 nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as-library -warnings-as-errors \
   app/SourcesShared/DetailMetaRecoveryPolicy.swift \
   app/SourcesShared/CatalogRowResolution.swift \
@@ -23,6 +30,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/StreamRanking.swift \
   app/SourcesShared/UsenetReleaseMemory.swift \
   app/SourcesShared/SourceTitleMatch.swift \
+  "$binge_test_dir/WatchedRelease.swift" \
   app/Tests/BingeSourceMemoryRaceContractTests.swift -o "$binge_test_dir/ranking"
 "$binge_test_dir/ranking"
 # Mechanical extraction: the pick diagnostics harness reuses the ranking harness's peripheral stubs verbatim.

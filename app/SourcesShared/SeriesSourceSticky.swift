@@ -34,6 +34,9 @@ enum SeriesSourceSticky {
         var resolution: Int? = nil
         /// The source class of the episode being watched, observed at its accepted first frame.
         var watchedClass: WatchedClass? = nil
+        var installation: String? = nil
+        var measuredResolution: Int? = nil
+        var displayedHeight: Int? = nil
     }
 
     /// After an episode played from a non-P2P source, automatic episodes must stay off P2P.
@@ -51,6 +54,9 @@ enum SeriesSourceSticky {
         let audioLanguage: String?
         let resolution: Int?
         var watchedClass: WatchedClass? = nil
+        var installation: String? = nil
+        var measuredResolution: Int? = nil
+        var displayedHeight: Int? = nil
         var source: (addon: String?, bingeGroup: String?) { (addon, bingeGroup) }
         /// Automatic resolution requires a non-P2P transport for this series.
         var keepsInstantSource: Bool { watchedClass == .instant }
@@ -101,7 +107,9 @@ enum SeriesSourceSticky {
         let choice = choices[seriesKey]
         return Snapshot(seriesKey: seriesKey, profile: profile, addon: choice?.addon,
                         bingeGroup: choice?.bingeGroup, audioLanguage: choice?.audioLanguage,
-                        resolution: choice?.resolution, watchedClass: choice?.watchedClass)
+                        resolution: choice?.resolution, watchedClass: choice?.watchedClass,
+                        installation: choice?.installation, measuredResolution: choice?.measuredResolution,
+                        displayedHeight: choice?.displayedHeight)
     }
 
     @MainActor
@@ -234,7 +242,8 @@ enum SeriesSourceSticky {
     @MainActor @discardableResult
     static func recordWatchedClass(seriesKey: String, watchedClass: WatchedClass, explicit: Bool,
                                    decodedResolution: Int? = nil, labelResolution: Int? = nil,
-                                   addon: String? = nil, bingeGroup: String? = nil) -> Bool {
+                                   addon: String? = nil, bingeGroup: String? = nil,
+                                   installation: String? = nil, displayedHeight: Int? = nil) -> Bool {
         guard !seriesKey.isEmpty else { return false }
         let (profile, existing) = loaded()
         let previous = existing[seriesKey]
@@ -262,7 +271,17 @@ enum SeriesSourceSticky {
                 choice.resolution = watched
             }
         }
-        guard previous?.watchedClass != choice.watchedClass || previous?.resolution != choice.resolution
+        if let installation {
+            // An unidentified current mount must never borrow an older install or release.
+            choice.installation = installation
+            choice.addon = addon
+            choice.bingeGroup = release
+            choice.measuredResolution = decoded
+            choice.displayedHeight = displayedHeight.flatMap { $0 > 0 ? $0 : nil }
+        }
+        guard previous?.installation != choice.installation || previous?.measuredResolution != choice.measuredResolution
+                || previous?.displayedHeight != choice.displayedHeight
+                || previous?.watchedClass != choice.watchedClass || previous?.resolution != choice.resolution
             || previous?.addon != choice.addon || previous?.bingeGroup != choice.bingeGroup else { return false }
         var dict = existing
         choice.ts = Date()
