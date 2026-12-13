@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.cast.CastConfirmedProgress
 import com.vortx.android.model.*
 import com.vortx.android.ui.components.episodeRailPageIndex
 import com.vortx.android.ui.components.episodeRailTargetIndex
@@ -89,6 +90,92 @@ class PlayerRecoveryParityTest {
             assertTrue(isJunkPlayerEof(clip, clip, playable))
             assertFalse(canReportPlayerProgress(playable, clip, clip))
         }
+    }
+
+    @Test fun `a late cut still rejects the end with or without catalogue runtime or manual selection`() {
+        for (expected in listOf(0L, 2_700_000L, 2_400_000L)) {
+            for (forced in listOf(false, true)) {
+                val playable = outgoing.copy(expectedDurationMs = expected, userForcedSource = forced)
+                assertTrue(isJunkPlayerEof(2_610_000L, 2_700_000L, playable))
+                assertFalse(isJunkPlayerEof(2_699_000L, 2_700_000L, playable))
+            }
+        }
+    }
+
+    @Test fun `a forced or automatic early end cannot publish a watched ratio but Back and a real finish still can`() {
+        val cut = PlayerState(positionMs = 2_610_000L, durationMs = 2_700_000L, hasEnded = true)
+        for (forced in listOf(false, true)) {
+            val playable = outgoing.copy(userForcedSource = forced)
+            val writes = mutableListOf<PlayerProgressSnapshot>()
+            val timeline = PlayerProgressTimeline("local", PlaybackOwnerToken(), { true },
+                { pos, dur -> canReportPlayerProgress(playable, pos, dur) }, { writes.add(it) })
+            timeline.exit(cut, playable, viewerExit = true)
+            assertTrue(writes.isEmpty())
+            assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(rejected = false)), 0.0)
+            val back = cut.copy(hasEnded = false)
+            timeline.exit(back, playable, viewerExit = true)
+            assertEquals(back.positionMs, writes.single().positionMs)
+            assertEquals(96.6667, requireNotNull(timeline.scrobbleStopProgress(rejected = false)), 0.0001)
+            val end = cut.copy(positionMs = cut.durationMs)
+            timeline.finish(end.positionMs, end.durationMs)
+            assertEquals(end.positionMs, writes.last().positionMs)
+            assertEquals(100.0, requireNotNull(timeline.scrobbleStopProgress(rejected = false)), 0.0)
+            assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(rejected = true)), 0.0)
+        }
+    }
+
+    @Test fun `a rejected local end still flushes the protected Cast position`() {
+        val playable = outgoing.copy(userForcedSource = true)
+        val writes = mutableListOf<PlayerProgressSnapshot>()
+        val timeline = PlayerProgressTimeline("owner", PlaybackOwnerToken(), { true },
+            { pos, dur -> canReportPlayerProgress(playable, pos, dur) }, { writes.add(it) })
+        val remote = CastConfirmedProgress("owner", 1_200_000L, 2_700_000L)
+        timeline.remote(remote, active = true, resumePositionMs = null)
+        timeline.remote(remote, active = false, resumePositionMs = remote.positionMs)
+        val s = PlayerState(positionMs = 2_610_000L, durationMs = 2_700_000L, hasEnded = true)
+        timeline.exit(s, playable)
+        assertEquals(PlayerProgressSnapshot("owner", remote.positionMs, remote.durationMs), writes.single())
+    }
+
+    @Test fun `decoder tail matches Apple at both clamps and the millisecond boundary`() {
+        for ((duration, tail) in listOf(
+            10_000L to 2_000L, 100_000L to 2_000L, 1_320_000L to 13_200L,
+            1_320_099L to 13_200L, 10_000_000L to 30_000L,
+        )) {
+            val playable = outgoing.copy(expectedDurationMs = duration)
+            assertFalse("within tail at $duration", isJunkPlayerEof(duration - tail, duration, playable))
+            assertTrue("before tail at $duration", isJunkPlayerEof(duration - tail - 1L, duration, playable))
+        }
+    }
+
+    @Test fun `a plausible shorter cut uses its own end rather than the catalogue runtime`() {
+        val playable = outgoing.copy(expectedDurationMs = 2_700_000L)
+        assertFalse(isJunkPlayerEof(2_376_000L, 2_400_000L, playable))
+        assertTrue(isJunkPlayerEof(2_375_999L, 2_400_000L, playable))
+    }
+
+    @Test fun `live and trailers bypass the tail while an unknown duration keeps the junk check`() {
+        for (special in listOf(outgoing.copy(isLive = true), outgoing.copy(isTrailer = true))) {
+            assertFalse(isJunkPlayerDuration(30_000L, special))
+            assertFalse(isJunkPlayerEof(1_000L, 30_000L, special))
+            assertFalse(isJunkPlayerEof(1_000L, 1_320_000L, special))
+            assertFalse(canReportPlayerProgress(special, 29_000L, 30_000L))
+        }
+        val playable = outgoing.copy(expectedDurationMs = 2_700_000L)
+        assertTrue(isJunkPlayerEof(10_000L, 0L, playable))
+        assertFalse(isJunkPlayerEof(2_610_000L, 0L, playable))
+        assertFalse(isJunkPlayerEof(2_610_000L, 0L, outgoing))
+    }
+
+    @Test fun `duration clears cannot hide a cut and a new file inherits no evidence`() {
+        val playing = PlayerState(positionMs = 2_610_000L, durationMs = 2_700_000L)
+        for (clear in listOf(0L, -1L, Long.MIN_VALUE + 1L)) {
+            val end = playing.observedDurationMs(clear)
+            assertEquals(2_700_000L, end)
+            assertTrue(isJunkPlayerEof(playing.positionMs, end, outgoing))
+            assertEquals(0L, freshPlayerStateForLoad().observedDurationMs(clear))
+        }
+        assertEquals(2_620_000L, playing.observedDurationMs(2_620_000L))
     }
 
     @Test fun `matching short film and shorter legitimate cut can still complete`() {
