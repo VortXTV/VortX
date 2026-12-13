@@ -2,6 +2,7 @@ import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 import { Storage } from "./auth-adoption.fixtures.mjs";
 
 const local = globalThis.localStorage = new Storage();
@@ -31,7 +32,7 @@ beforeEach(() => {
   store.setNativeAccountProjection(null);
   local.fault = undefined;
   local.values.set(active, owner.id);
-  for (const k of local.values.keys()) if (k.startsWith(key) || k.startsWith("vortx.web.cw.")) local.values.delete(k);
+  for (const k of local.values.keys()) if (k.startsWith(key) || k.startsWith("vortx.web.librarySort.") || k.startsWith("vortx.web.cw.")) local.values.delete(k);
   local.writes.length = 0;
 });
 
@@ -216,4 +217,144 @@ test("an edit must not round away a future field's exact numeric value", () => {
   store.mergeLibrary([fresh]);
   store.removeFromLibrary(saved.id);
   assert.match(local.values.get(key), /9007199254740993/);
+});
+
+const titles = [
+  { ...saved, id: "tt8", name: "Zulu" },
+  { ...saved, id: "tt4", name: "Alpha" },
+  { ...saved, id: "tt2", name: "alpha" },
+  { ...saved, id: "tt1", name: "Beta", type: "series" },
+];
+
+function libraryPage() {
+  const { document } = createFakeDom();
+  const host = document.createElement("main");
+  document.body.appendChild(host);
+  renderLibrary(host);
+  const section = (id) => host.querySelector('[aria-labelledby="' + id + '"]');
+  const picker = (id = "rail-library") => {
+    const select = section(id).querySelector("select");
+    assert.ok(select, "Missing sort for " + id);
+    assert.equal(select.getAttribute("aria-label"), "Sort " + section(id).querySelector("h2").textContent);
+    return select;
+  };
+  const ids = (id = "rail-library") => section(id).querySelectorAll("a").map(a => a.getAttribute("href").split("/").at(-1));
+  return { document, host, section, picker, ids };
+}
+
+function choose(select, value) {
+  assert.ok(select.querySelector('option[value="' + value + '"]'));
+  select.value = value;
+  select.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+}
+
+test("Library sorts both ways with stable ties, keeps focus and never restores a removed card", () => {
+  const raw = JSON.stringify([null, ...titles], null, 2);
+  local.values.set(key, raw);
+  const { document, host, picker, ids } = libraryPage();
+  const select = picker();
+  const lists = host.querySelector("#mdblist-lists");
+  select.focus();
+  assert.deepEqual(ids(), ["tt8", "tt4", "tt2", "tt1"]);
+  choose(select, "az");
+  assert.deepEqual(ids(), ["tt4", "tt2", "tt1", "tt8"]);
+  choose(select, "za");
+  assert.deepEqual(ids(), ["tt8", "tt1", "tt4", "tt2"]);
+  assert.equal(picker(), select);
+  assert.equal(document.activeElement, select);
+  assert.equal(host.querySelector("#mdblist-lists"), lists);
+  assert.equal(local.values.get(key), raw);
+  assert.deepEqual(libraryWrites(), []);
+  assert.equal(store.removeFromLibrary("tt4"), true);
+  host.querySelector('[data-id="tt4"]').closest(".card-wrap").remove();
+  choose(select, "default");
+  assert.deepEqual(ids(), ["tt8", "tt2", "tt1"]);
+});
+
+test("progress ordering respects episode aliases, type, equal and missing dates, and unknown state", () => {
+  const progress = { ...saved, resumeId: "tt1", position: 10, duration: 120, updatedAt: 50 };
+  const history = JSON.stringify([
+    { ...progress, type: "series", id: "tmdb:20", resumeId: "tt1:2:3", updatedAt: 100 },
+    { ...progress, type: "series", id: "tt8", resumeId: "tt8:1:1", updatedAt: 200 },
+    { ...progress, id: "tt2", resumeId: "tt2" },
+    { ...progress, id: "tt4", resumeId: "tt4" },
+    { ...progress, id: "tt3", resumeId: "tt3", updatedAt: undefined },
+    { ...progress, id: "tt7", resumeId: "tt7", position: 0, updatedAt: 300 },
+  ]);
+  local.values.set("vortx.web.cw.v1", history);
+  local.values.set(key, JSON.stringify([{ ...saved, id: "tt7" }, { ...saved, id: "tt3" }, ...titles]));
+  const { picker, ids } = libraryPage();
+  choose(picker(), "progress");
+  assert.deepEqual(ids(), ["tt1", "tt4", "tt2", "tt3", "tt7", "tt8"]);
+  assert.equal(local.values.get("vortx.web.cw.v1"), history);
+});
+
+test("local sort survives returns per profile, rejects stale changes and tolerates unavailable storage", () => {
+  for (const k of [key, key + ".overlay"]) local.values.set(k, JSON.stringify(titles));
+  const { host, picker, ids } = libraryPage();
+  const stale = picker();
+  choose(stale, "az");
+  local.values.set(active, overlay.id);
+  choose(stale, "za");
+  assert.equal(local.writes.length, 1);
+  renderLibrary(host);
+  assert.deepEqual(ids(), ["tt8", "tt4", "tt2", "tt1"]);
+  choose(picker(), "za");
+  local.values.set(active, owner.id);
+  renderLibrary(host);
+  choose(stale, "default");
+  assert.deepEqual(ids(), ["tt4", "tt2", "tt1", "tt8"]);
+  assert.equal(picker().querySelector("option[selected]").getAttribute("value"), "az");
+  local.values.set(active, overlay.id);
+  renderLibrary(host);
+  assert.deepEqual(ids(), ["tt8", "tt1", "tt4", "tt2"]);
+  assert.equal(local.writes.length, 2);
+  const preference = local.writes[1][1];
+  local.values.set(preference, '"><img src=x>');
+  renderLibrary(host);
+  assert.deepEqual(ids(), ["tt8", "tt4", "tt2", "tt1"]);
+  assert.doesNotMatch(host.innerHTML, /src=x/);
+  local.fault = (_, k) => { if (k === preference) throw new Error("blocked"); };
+  renderLibrary(host);
+  choose(picker(), "az");
+  assert.deepEqual(ids(), ["tt4", "tt2", "tt1", "tt8"]);
+  assert.equal(local.writes.length, 2);
+});
+
+test("Account Watchlist, Account Library and browser saves keep independent device orders per binding", () => {
+  const view = { scope: "account", profiles: [{ ...owner, binding: "first" }],
+    libraryByProfile: { owner: titles }, watchlistByProfile: { owner: titles.map((row, i) => ({ ...row, addedAt: i || undefined })) },
+    continueByProfile: {}, watchRemovalsByProfile: {} };
+  const original = structuredClone(view);
+  store.setNativeAccountProjection(view);
+  const browserKey = store.profileLocalKey(key);
+  const raw = JSON.stringify(titles);
+  local.values.set(browserKey, raw);
+  const { host, section, picker, ids } = libraryPage();
+  const watch = "rail-watchlist", browser = "rail-browser-saved";
+  assert.deepEqual(ids(watch), ["tt1", "tt2", "tt4", "tt8"]);
+  const otherCard = section(watch).querySelector("a");
+  choose(picker(), "az");
+  assert.equal(section(watch).querySelector("a"), otherCard);
+  choose(picker(watch), "za");
+  renderLibrary(host);
+  assert.deepEqual(ids(), ["tt4", "tt2", "tt1", "tt8"]);
+  assert.deepEqual(ids(watch), ["tt8", "tt1", "tt2", "tt4"]);
+  assert.deepEqual(ids(browser), ["tt8", "tt4", "tt2", "tt1"]);
+  assert.equal(section("rail-library").querySelector("button"), null);
+  assert.ok(section(watch).querySelector('button[data-kind="watchlist"]'));
+  assert.ok(section(browser).querySelector('button[data-kind="lib"]'));
+  choose(picker(browser), "az");
+  renderLibrary(host);
+  assert.deepEqual(ids(browser), ["tt4", "tt2", "tt1", "tt8"]);
+  assert.equal(local.values.get(browserKey), raw);
+  assert.deepEqual(view, original);
+  assert.ok(local.writes.every(([, k]) => k.startsWith("vortx.web.librarySort.")));
+  store.setNativeAccountProjection({ ...view, profiles: [{ ...owner, binding: "second" }] });
+  renderLibrary(host);
+  assert.deepEqual(ids(), ["tt8", "tt4", "tt2", "tt1"]);
+  assert.deepEqual(ids(watch), ["tt1", "tt2", "tt4", "tt8"]);
+  store.blockNativeAccountProjection(view.scope);
+  renderLibrary(host);
+  assert.equal(host.querySelector("select"), null);
 });
