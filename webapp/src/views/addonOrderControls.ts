@@ -32,20 +32,29 @@ export function mountAddonOrder(root: HTMLElement, addons: Addon[]): void {
       `<button class="chip${task === id ? " selected" : ""}" type="button" data-order-task="${id}" aria-pressed="${task === id}"${view.bound ? "" : " disabled"}>${tasks[id]}</button>`).join("");
     const types = task === "search" ? discoverTypes(view.addons) : [];
     rows = view.editable ? view.addons.filter(addon => supports(addon, task, types)) : [];
+    const roles = view.backups;
+    const primaryCount = rows.filter(row => !roles?.selected.has(row)).length;
+    const policy = roles ? `<p class="addon-intro">Primary add-ons run first. Search backups too if fewer than this many distinct HD web links pass your filters, or if the match is uncertain. Show all can search them later.</p>
+      <div class="catalog-switch" role="group" aria-label="Minimum HD web links before skipping backups">
+        ${[1, 2, 3].map(n => `<button type="button" class="chip${n === roles.needed ? " selected" : ""}" data-needed="${n}" aria-pressed="${n === roles.needed}">${n} ${n === 1 ? "link" : "links"}</button>`).join("")}
+        <button type="button" class="chip" data-backup-reset${roles.selected.size || roles.needed !== 2 ? "" : " disabled"}>Reset backups</button></div>` : "";
     const list = rows.map((row, index) => {
       const label = escapeHtml(name(row));
       const suffix = rows.some(other => other !== row && name(other) === name(row))
         ? ` (installation ${addons.indexOf(row) + 1})` : "";
       const move = (direction: "up" | "down", disabled: boolean) =>
         `<button type="button" class="chip" data-order-move="${direction}" data-index="${index}" aria-label="Move ${label}${suffix} ${direction}"${disabled ? " disabled" : ""}>${direction === "up" ? "Up" : "Down"}</button>`;
+      const backup = roles?.selected.has(row);
+      const role = roles ? `<button type="button" class="chip${backup ? " selected" : ""}" data-backup="${index}" aria-pressed="${backup}"
+        aria-label="Use ${label}${suffix} as a backup"${!backup && primaryCount <= 1 ? " disabled" : ""}>${backup ? "Backup" : "Primary"}</button>` : "";
       return `<div class="addon-card" role="listitem">
         <div class="addon-text">${index + 1}. <span data-order-name>${label}</span>${suffix}</div>
-        <div class="addon-actions">${move("up", index === 0)}${move("down", index === rows.length - 1)}</div></div>`;
+        <div class="addon-actions">${role}${move("up", index === 0)}${move("down", index === rows.length - 1)}</div></div>`;
     }).join("");
     controls.innerHTML = `<h2 class="rail-title">Add-on priority</h2>
       <p class="addon-intro">Saved for this profile on this device. New add-ons follow your choices.</p>
       <div class="catalog-switch" role="group" aria-label="Choose a task">${tabs}</div>
-      <p class="addon-intro muted">${descriptions[task]}</p>
+      <p class="addon-intro muted">${descriptions[task]}</p>${policy}
       <div class="addon-list" role="list" aria-label="${tasks[task]} priority">${list}</div>
       <button class="chip" type="button" data-order-reset${view.custom ? "" : " disabled"}>Use installed order</button>`;
     status.textContent = !view.editable ? "Order unavailable. Check your profile and device storage." :
@@ -61,6 +70,25 @@ export function mountAddonOrder(root: HTMLElement, addons: Addon[]): void {
     let message = "";
     if (selected && Object.prototype.hasOwnProperty.call(tasks, selected)) {
       task = selected as AddonTask;
+    } else if (view.backups && button.matches("[data-backup],[data-needed],[data-backup-reset]")) {
+      const roles = view.backups;
+      const next = new Set(roles.selected);
+      let needed = roles.needed;
+      if (button.hasAttribute("data-backup-reset")) {
+        next.clear();
+        needed = 2;
+      } else if (button.hasAttribute("data-needed")) {
+        needed = Number(button.dataset.needed);
+        focus = `[data-needed="${needed}"]`;
+      } else {
+        const index = Number(button.dataset.backup), row = rows[index];
+        if (!row) return;
+        if (!next.delete(row)) next.add(row);
+        if (rows.every(addon => next.has(addon))) return;
+        focus = `[data-backup="${index}"]`;
+      }
+      if (!roles.save([...next], needed)) { status.textContent = "Could not save backups. Reopen Add-ons and try again."; return; }
+      message = next.size ? "Backup choices saved." : "All add-ons run together.";
     } else if (button.hasAttribute("data-order-reset")) {
       if (!view.save(null)) { status.textContent = "Could not reset this order."; return; }
       message = "Using installed order.";

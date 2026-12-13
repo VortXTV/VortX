@@ -53,10 +53,45 @@ export function captureMetadataScope() {
   };
 }
 
+/** Backup roles are independent of priority. An unavailable or future record leaves
+ *  every enabled installation in the ordinary parallel request. */
+function streamRoles(key: string, addons: Addon[], identity: (addon: Addon) => string, admitted: () => boolean) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!admitted() || (raw && raw.length > 65536)) return null;
+    const value = raw === null ? { needed: 2, ids: [] } : JSON.parse(raw);
+    if (![1, 2, 3].includes(value?.needed) || !Array.isArray(value.ids) || Object.keys(value).length !== 2 ||
+        !value.ids.every((id: unknown) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)) ||
+        new Set(value.ids).size !== value.ids.length) return null;
+    const ids = new Set(value.ids);
+    const selected = new Set(ids.size ? addons.filter(addon => ids.has(identity(addon))) : []);
+    let retired = false;
+    function current(): boolean {
+      if (retired) return false;
+      try {
+        if (localStorage.getItem(key) === raw && admitted()) return true;
+      } catch { /* A failed read retires only this optional choice. */ }
+      retired = true;
+      return false;
+    }
+    function save(next: Addon[], needed: number): boolean {
+      if (!current() || ![1, 2, 3].includes(needed) || next.some(row => !addons.includes(row))) return false;
+      try {
+        const text = !next.length && needed === 2 ? null : JSON.stringify({ needed, ids: next.map(identity) });
+        if (text === null) localStorage.removeItem(key);
+        else if (text.length <= 65536) localStorage.setItem(key, text);
+        else return false;
+        return localStorage.getItem(key) === text && admitted();
+      } catch { return false; }
+    }
+    return { selected, needed: value.needed as number, current, save };
+  } catch { return null; }
+}
+
 /** A saved preference can only rearrange supplied, enabled installations. Neither the list nor
  *  an installation's address is written to account settings, profiles or portable backups. */
 export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover" | "home") {
-  const denied = { addons: [] as Addon[], custom: false, editable: false, bound: false,
+  const denied = { backups: null, addons: [] as Addon[], custom: false, editable: false, bound: false,
     current: () => false, save: (_next: Addon[] | null) => false };
   try {
     const urls = enabled();
@@ -123,7 +158,8 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
     const raw = localStorage.getItem(key);
     const current = guard(() => {
       const active = sourcePreferenceProfile(account);
-      return active?.id === profile.id && active.binding === profile.binding && localStorage.getItem(key) === raw;
+      return active?.id === profile.id && active.binding === profile.binding && active.owner === profile.owner &&
+        active.nativeScope === profile.nativeScope && localStorage.getItem(key) === raw;
     });
     if (!current()) return denied;
     const unreadable = { ...denied, addons, bound: true, current };
@@ -150,6 +186,9 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
         return localStorage.getItem(key) === value;
       } catch { return false; }
     }
-    return { addons, custom, editable: true, bound: true, current, save };
+    const backups = task === "stream" ? streamRoles(key + ".backups." + Number(profile.owner), addons, identity, current) : null;
+    // An unavailable optional preference permits the ordinary search. A changed viewer never does.
+    if (task === "stream" && !current()) return denied;
+    return { addons, custom, editable: true, bound: true, current, save, backups };
   } catch { return denied; }
 }
