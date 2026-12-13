@@ -9,11 +9,17 @@ enum NetworkShareSMBClient {
 
     /// The visible contents of `folder` (a server root lists its shares).
     static func list(_ folder: URL, root: URL, login: NetworkShareClient.Login) async throws -> [NetworkShareEntry] {
+        try await directory(folder, root: root, login: login).visible
+    }
+
+    static func directory(_ folder: URL, root: URL, login: NetworkShareClient.Login) async throws -> NetworkShareDirectory {
         guard NetworkSharePolicy.isInside(folder, root: root) else { throw NetworkShareError.redirectedAway }
         let raw = try await Task.detached(priority: .userInitiated) {
             try readDirectory(folder.absoluteString, login: login)
         }.value
-        return NetworkSharePolicy.visible(NetworkSharePolicy.smbEntries(raw, directory: folder))
+        // Check the raw names even when libsmbclient could not classify the marker.
+        return NetworkShareDirectory(NetworkSharePolicy.smbEntries(raw, directory: folder),
+                                     direct: !raw.contains { NetworkSharePolicy.isMarker($0.name) })
     }
 
     static func readSubtitle(_ file: URL, beside video: URL, root: URL, login: NetworkShareClient.Login,
@@ -89,7 +95,12 @@ enum NetworkShareSMBClient {
             var entries: [(name: String, type: UInt32)] = []
             // `name` is a C flexible array (`char name[1]`) running past the struct, NUL-terminated.
             guard let nameOffset = MemoryLayout<smbc_dirent>.offset(of: \.name) else { throw NetworkShareError.unreachable }
-            while let entry = read(context, directory) {
+            while true {
+                errno = 0
+                guard let entry = read(context, directory) else {
+                    if errno != 0 { throw error(for: errno) }
+                    break
+                }
                 let name = String(cString: (UnsafeRawPointer(entry) + nameOffset).assumingMemoryBound(to: CChar.self))
                 entries.append((name, entry.pointee.smbc_type))
             }
