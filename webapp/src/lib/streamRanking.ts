@@ -697,14 +697,16 @@ export function displaySeeders(s: Stream): number | null {
 
 // ---- Source list sort (Best / Size / Seeders) -----------------------------------------------------
 
-/** No real release is past a terabyte; a bigger number in provider text is not a size to sort by. */
-const SIZE_SORT_CEILING_GB = 100_000;
+/** Even a whole season pack is a few terabytes at most; a bigger number in provider text is not a file size. */
+const SIZE_SORT_CEILING_GB = 10_000;
 
-/** The file size a Size sort orders by, in GB: the stated GB, else MB, else 0 so an unknown size sorts last. */
+/** The file size a Size sort orders by, in GB: the stated GB, else MB, else 0 so an unknown size sorts last. A
+ *  number no file could be is read as unknown too, so junk never jumps to the top. */
 export function sizeForSort(s: Stream): number {
   const t = qualityText(s);
   const gb = sizeGB(t);
-  return Math.min(gb > 0 ? gb : sizeMB(t) / 1024, SIZE_SORT_CEILING_GB);
+  const size = gb > 0 ? gb : sizeMB(t) / 1024;
+  return size > SIZE_SORT_CEILING_GB ? 0 : size;
 }
 
 /** The seeder count a Seeders sort orders by: the count the row shows, else -1 so an unknown count sorts last. */
