@@ -47,6 +47,7 @@ final class ThemeManager: ObservableObject, @unchecked Sendable {
   var onAccent: Color { Color(.sRGB, red: 0.059, green: 0.051, blue: 0.039) }
 }
 enum Theme { ${tokens} }
+${block(theme, '@propertyWrapper\nstruct GlassDeviceTier: DynamicProperty')}
 enum TMDBClient { ${titleVideo} }
 ${ratingsModel}
 ${ratingViews}
