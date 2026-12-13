@@ -10,6 +10,8 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackBehaviorSettings
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
@@ -42,8 +44,38 @@ internal data class PreparedEpisodePick(
     val stickyResolution: Int?,
     val watchedClass: String?,
     val preparedForKids: Boolean,
+    /** Bound only at the card tap. The persistence codec deliberately omits it. */
+    val access: PreparedEpisodeAccess? = null,
 ) {
     val supplyingAddon: String get() = source.addon
+}
+
+/** A non-secret, process-local witness for one ranking or Up next tap. */
+internal data class PreparedEpisodeAccess(
+    val owner: PlaybackOwnerToken,
+    val profile: Any,
+    val kids: Boolean,
+    val directOnly: Boolean,
+    val sticky: SeriesSourceSticky.Preference?,
+) {
+    /** Only a watched-class write made by this very resolver may change its own Ready admission. */
+    fun accepts(current: PreparedEpisodeAccess?, publishedClass: SeriesSourceSticky.WatchedClass? = null): Boolean =
+        if (publishedClass == null) this == current
+        else copy(sticky = sticky?.copy(watchedClass = publishedClass)) == current
+
+    companion object {
+        fun capture(context: Context, choice: () -> SeriesSourceSticky.Preference?): PreparedEpisodeAccess? {
+            val owner = PlaybackOwnerEpoch.capture() ?: return null
+            val store = ProfileStore.sharedOrNull() ?: return null
+            val profile = store.preparedPlaybackAccess ?: return null
+            return runCatching {
+                PreparedEpisodeAccess(owner, profile, store.activeIsKids,
+                    PlaybackBehaviorSettings.directLinksOnly(context), choice())
+            }.getOrNull()?.takeIf {
+                store.preparedPlaybackAccess === profile && PlaybackOwnerEpoch.isCurrent(owner)
+            }
+        }
+    }
 }
 
 /** Where the picks live: their own preferences file, outside the settings backup and Android's own backup. */
@@ -79,12 +111,14 @@ internal class PreparedEpisodePickStore internal constructor(
         read().firstOrNull { it.seriesId == seriesId }
     }
 
-    fun record(pick: PreparedEpisodePick) = synchronized(LOCK) {
-        if (!admitOwner()) return
-        val kept = (listOf(pick) + read().filter { it.seriesId != pick.seriesId })
+    fun record(pick: PreparedEpisodePick, isCurrent: () -> Boolean = { true }) = synchronized(LOCK) {
+        if (!isCurrent() || !admitOwner()) return@synchronized
+        val profileId = profile()
+        val kept = (listOf(pick) + read(profileId).filter { it.seriesId != pick.seriesId })
             .sortedByDescending { it.preparedAtMs }
             .take(MAX_SERIES)
-        persistence.write(storageKey(profile()), encode(kept))
+        val encoded = encode(kept)
+        if (profileId == profile() && isCurrent()) persistence.write(storageKey(profileId), encoded)
     }
 
     fun forgetAll() = synchronized(LOCK) { persistence.removeAll() }
@@ -101,8 +135,8 @@ internal class PreparedEpisodePickStore internal constructor(
         return true
     }
 
-    private fun read(): List<PreparedEpisodePick> =
-        persistence.read(storageKey(profile()))?.let { raw -> runCatching { decode(raw) }.getOrNull() }.orEmpty()
+    private fun read(profileId: String = profile()): List<PreparedEpisodePick> =
+        persistence.read(storageKey(profileId))?.let { raw -> runCatching { decode(raw) }.getOrNull() }.orEmpty()
 
     companion object {
         const val PREFS_FILE = "vortx_prepared_episode_picks"
@@ -273,6 +307,7 @@ internal object PreparedEpisodePickPolicy {
      * may be listed again as that hash: it starts through the binge transport, which refuses a raw swarm.
      */
     fun sourceToStart(groups: List<StreamGroup>, pick: PreparedEpisodePick, sticky: SeriesSourceSticky.Preference?): StreamSource? {
+        if (!matchesSticky(pick, sticky)) return null
         val source = matchingRememberedEpisodeSource(groups, pick.source) ?: return null
         return source.takeIf {
             StreamRanking.admitsBingeSource(it, sticky, keepInstantSource = sticky?.keepsInstantSource == true,
@@ -305,18 +340,19 @@ internal object PreparedUpNextStart {
     fun pickFor(context: Context, item: MetaItem): PreparedEpisodePick? {
         val preferred = item.preferredEpisode?.takeIf { it.upNext && item.type == MediaType.SERIES } ?: return null
         val finished = preferred.videoIdentity?.takeIf { it.isNotBlank() } ?: return null
+        val access = PreparedEpisodeAccess.capture(context) { SeriesSourceSticky(context).preference(item.id) } ?: return null
         val decision = runCatching {
             PreparedEpisodePickPolicy.upNextDecision(
                 pick = PreparedEpisodePickStore(context).pick(item.id),
                 seriesId = item.id,
                 finishedVideoId = finished,
-                sticky = SeriesSourceSticky(context).preference(item.id),
-                torrentsDisabled = PlaybackBehaviorSettings.directLinksOnly(context),
-                kids = ProfileStore.sharedOrNull()?.activeIsKids == true,
+                sticky = access.sticky,
+                torrentsDisabled = access.directOnly,
+                kids = access.kids,
                 nowMs = System.currentTimeMillis(),
             )
         }.getOrElse { PreparedEpisodePickPolicy.Decision(null, "unreadable") }
         DiagnosticsLog.log("binge", "upNext:${decision.reason} series=${DiagnosticRedaction.identityToken(item.id)}")
-        return decision.pick
+        return decision.pick?.copy(access = access)
     }
 }

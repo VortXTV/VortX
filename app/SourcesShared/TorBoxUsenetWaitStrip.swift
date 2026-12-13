@@ -167,4 +167,8 @@ extension TorBoxUsenetWaitPage {
     }
 
     func isWaiting(for stream: CoreStream) -> Bool { isWaiting(key: stream.torBoxWaitKey) }
+
+    func permitsPlayback(_ ticket: TorBoxUsenetWaitTicket?) -> Bool {
+        permitsPlayback(ticket, owner: TorBoxUsenetWaitBoard.currentOwner())
+    }
 }

@@ -102,11 +102,14 @@ test("a viewer's pick anchors its add-on, release and class, with its decoded pi
   assert.deepEqual(reanchor(null, { ...seen, decoded: null, label: 2160 }, true), { base: "a", release: "r", p2p: false, floor: 2160 });
 });
 
-test("an automatic first frame from another add-on or release re-anchors, its floor no higher than its own label", () => {
+test("another add-on or release can take over automatically without lowering the watched floor", () => {
   const prev = { base: "a", release: "r", p2p: false, floor: 2160 };
   const other = { base: "b", release: null, p2p: false, label: 1080, decoded: 1080 };
-  assert.deepEqual(reanchor(prev, other, false), { base: "b", release: null, p2p: false, floor: 1080 });
-  assert.equal(reanchor(prev, { ...other, decoded: null }, false).floor, 1080, "the watched floor capped at the label");
+  assert.deepEqual(reanchor(prev, other, false), { base: "b", release: null, p2p: false, floor: 2160 });
+  assert.equal(reanchor(prev, { ...other, decoded: null }, false).floor, 2160, "an automatic lower label cannot lower it");
+  assert.equal(reanchor(prev, { ...other, base: "a", release: "r2", label: 2160 }, false).floor, 2160,
+    "the same add-on's new release played a lower picture than it promised");
+  assert.equal(reanchor(prev, other, true).floor, 1080, "a viewer's own choice resets the floor");
   assert.equal(reanchor({ ...prev, floor: 1080 }, { ...other, decoded: null, label: null }, false).floor, 1080,
     "an unknown picture keeps the watched floor");
   assert.equal(reanchor(null, { ...other, decoded: null, label: 720 }, false).floor, 720, "a first anchor takes its label");
@@ -119,6 +122,7 @@ test("on the anchored source an automatic episode may raise the floor up to its 
   assert.equal(reanchor(prev, same, false).floor, 2160);
   assert.equal(reanchor(prev, { ...same, decoded: 720 }, false).floor, 1080);
   assert.equal(reanchor(prev, { ...same, decoded: 720 }, true).floor, 720, "a viewer's own pick sets it outright");
+  assert.equal(reanchor(prev, { ...same, decoded: null, label: 720 }, true).floor, 720, "a viewer can pick a lower labelled source");
   assert.equal(reanchor({ ...prev, release: null }, { ...same, release: "r9" }, false).release, "r9",
     "an anchor with no release learns its own add-on's release");
 });

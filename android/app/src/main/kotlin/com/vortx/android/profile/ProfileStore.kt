@@ -26,6 +26,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 
+internal fun preparedProfileChanged(before: UserProfile?, after: UserProfile?, pickerBefore: Boolean, pickerAfter: Boolean): Boolean =
+    before?.id != after?.id || before?.isKids != after?.isKids || before?.pin != after?.pin || pickerBefore != pickerAfter
+
 /** One process lane for actual direct profile, overlay and tombstone writes. */
 internal object RestoreProfileDirectWriters {
     internal class Reservation {
@@ -160,13 +163,22 @@ class ProfileStore private constructor(context: Context) {
 
     // ---- Observable-ish state (plain fields; callers on the main thread, mirroring Apple's @Published) ----
 
+    // Only prepared playback needs this extra lifetime. A roster rename or appearance save
+    // must not interrupt playback, and no PIN value or digest leaves this comparison.
+    @Volatile private var preparedProfileToken = Any()
+    internal val preparedPlaybackAccess: Any?
+        get() = preparedProfileToken.takeIf { active != null && !needsPicker }
+
     var profiles: List<UserProfile> = emptyList()
         private set(value) {
             noteRestoreProfileWrite()
             // Compare only the selected identity/binding, never the whole preference/roster DTO.
             val changesOwner = captureActiveProfileBinding(field, activeID) != captureActiveProfileBinding(value, activeID)
+            val before = active
+            val pickerBefore = needsPicker
             if (changesOwner) com.vortx.android.player.PlaybackOwnerEpoch.transition { field = value }
             else field = value
+            if (preparedProfileChanged(before, active, pickerBefore, needsPicker)) preparedProfileToken = Any()
         }
     var activeID: String? = null
         private set(value) {
@@ -182,6 +194,11 @@ class ProfileStore private constructor(context: Context) {
     internal val pickerRoster = _pickerRoster.asStateFlow()
     private var launchSelection: PickerLaunchSelection? = null
     private var pickedThisLaunch: Boolean = false
+        set(value) {
+            val pickerBefore = needsPicker
+            field = value
+            if (pickerBefore != needsPicker) preparedProfileToken = Any()
+        }
     /** An admitted selection is not a completed account handoff, including on a one-profile device. */
     @Volatile internal var selectionPending: Boolean = false
         set(value) {
@@ -190,7 +207,9 @@ class ProfileStore private constructor(context: Context) {
                 restoreSelectionWriters.incrementAndGet()
                 try {
                     noteRestoreProfileWrite()
+                    val changed = field != value
                     field = value
+                    if (changed) preparedProfileToken = Any()
                 } finally {
                     restoreSelectionWriters.decrementAndGet()
                 }

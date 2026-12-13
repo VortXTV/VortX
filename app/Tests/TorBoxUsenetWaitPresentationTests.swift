@@ -29,6 +29,8 @@ import Foundation
         keys(vectors)
         actionWords()
         tickets()
+        ownProviderPlayback()
+        pendingPlayback()
         rowCarriesMessage()
         desk()
         print("RESULT \(passes) passed, \(failures) failed")
@@ -208,6 +210,86 @@ import Foundation
         let newer = second.begin(key: "c", owner: owner, torBoxConfigured: true, board: board)
         second.finished(older)
         check(second.tickets["c"]?.isSame(as: newer) == true, "an older resolve returning keeps the newer wait")
+    }
+
+    static func ownProviderPlayback() {
+        let board = TorBoxUsenetWaitBoard()
+        let owner = "owner-a"
+        let key = "fixture-release"
+        let wait = board.begin(key, owner: owner)
+        board.apply(.ended, key: key, token: wait.token, sequence: 1)
+        check(!wait.token.isStopped && !board.holds(key, token: wait.token),
+              "ending a wait without a TorBox verdict removes its row without cancelling the resolver's answer")
+
+        var page = TorBoxUsenetWaitPage(announcements: TorBoxUsenetWaitAnnouncements())
+        for endedFirst in [true, false] {
+            let ticket = page.begin(key: key, owner: owner, torBoxConfigured: true, board: board)!
+            let token = ticket.wait.token
+            if endedFirst { board.apply(.ended, key: key, token: token, sequence: 1) }
+            var plays = 0
+            var releases = 0
+            if page.permitsPlayback(ticket, owner: owner) {
+                ticket.played()
+                plays += 1
+            } else {
+                releases += 1
+            }
+            page.finished(ticket)
+            if !endedFirst { board.apply(.ended, key: key, token: token, sequence: 1) }
+            check(plays == 1 && releases == 0 && !token.isStopped && !board.holds(key, token: token),
+                  "a successful own-provider answer transfers once with no release, endedFirst=\(endedFirst)")
+        }
+    }
+
+    /// The resolver succeeded, then the screen suspended for resume lookup. Interleave Stop, Back, an account
+    /// change or a new tap before the screen can use the answer, including after the final row update.
+    static func pendingPlayback() {
+        let owner = "owner-a"
+        let key = "fixture-release"
+        enum Change: CaseIterable { case stop, back, clear, otherOwner, replace, replaceOnAnotherPage }
+        for update in [TorBoxUsenetWait.Update.ended, .ready] {
+            for change in Change.allCases {
+                let board = TorBoxUsenetWaitBoard()
+                let desk = TorBoxUsenetWaitAnnouncements()
+                var page = TorBoxUsenetWaitPage(announcements: desk)
+                var other = TorBoxUsenetWaitPage(announcements: desk)
+                let ticket = page.begin(key: key, owner: owner, torBoxConfigured: true, board: board)!
+                let token = ticket.wait.token
+                board.apply(update, key: key, token: token, sequence: 1)
+                check(page.permitsPlayback(ticket, owner: owner), "the original ticket can start after \(update)")
+                var currentOwner = owner
+                var newer: TorBoxUsenetWaitTicket?
+                switch change {
+                case .stop: board.stop(key, owner: owner)
+                case .back: page.leave()
+                case .clear: board.clearAll()
+                case .otherOwner: currentOwner = "owner-b"
+                case .replace: newer = page.begin(key: key, owner: owner, torBoxConfigured: true, board: board)
+                case .replaceOnAnotherPage: newer = other.begin(key: key, owner: owner, torBoxConfigured: true, board: board)
+                }
+                var plays = 0
+                var releases = 0
+                if page.permitsPlayback(ticket, owner: currentOwner) {
+                    ticket.played()
+                    plays += 1
+                } else {
+                    releases += 1
+                }
+                page.finished(ticket)
+                check(plays == 0 && releases == 1, "\(change) after \(update) rejects and releases the answer once")
+                if let newer {
+                    check(board.holds(key, token: newer.wait.token) && !newer.wait.token.isStopped &&
+                          board.status(key, owner: owner) == .waiting(nil), "a late return never clears a newer wait")
+                } else if update == .ready && change == .back {
+                    check(board.status(key, owner: owner) == .ready, "Back during resume lookup keeps the ready offer")
+                } else if update == .ended {
+                    check(!board.holds(key, token: token), "a settled play leaves no invisible wait")
+                }
+                page.leave()
+                other.leave()
+                check(desk.startingKeys.isEmpty, "VoiceOver holds no abandoned plays")
+            }
+        }
     }
 
     // MARK: - The announcement desk

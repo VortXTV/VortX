@@ -183,8 +183,8 @@ let sessionOptions: PlayOptions = {};
 let sessionProgressAdmission: () => boolean = () => true;
 // The play's start from a link (PlayOptions.startSeconds) until a source of this play loads, then null.
 let sessionStartSeconds: number | null = null;
-// Whether this play has already left a source that stopped loading (at most once per play).
-let sessionStallHopped = false;
+// The floor retained after this play's one stall hop. Null until a hop succeeds.
+let sessionStallFloor: number | null = null;
 // Whether this play has asked for the next episode to be prepared: at forty percent, and near the credits.
 let sessionPrepareAsked = false;
 let sessionCreditsAsked = false;
@@ -225,7 +225,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
-  sessionStallHopped = false;
+  sessionStallFloor = null;
   sessionPrepareAsked = false;
   sessionCreditsAsked = false;
 
@@ -308,7 +308,7 @@ async function mountAndLoad(
   wireMobileAudio(vid);
   wireAudioFailure(host, vid, myGen);
   wireNextEpisodePreparation(vid, opts, isCurrentSource);
-  wireStallHop(host, vid, url, opts, isCurrentSource);
+  wireStallHop(host, vid, opts, isCurrentSource);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -531,12 +531,26 @@ function showAudioUndecodable(): void {
  *  drives an honest toast so the user understands WHY the source changed. */
 function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall"): boolean {
   if (sessionIndex >= sessionFallbacks.length - 1) return false;
+  const old = host.querySelector<HTMLVideoElement>("video");
+  if (reason === "stall" || (reason !== "manual" && sessionStallFloor !== null)) {
+    // A failed hop target must not send a later automatic retry to a source the hop rejected. Keep
+    // those sources in order for the viewer's Try Next Source button.
+    const facts = sessionOptions.sourceFacts;
+    if (!facts || !old) return false;
+    const label = facts.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
+    const picture = playingFloor(label, old.videoWidth, old.videoHeight);
+    const floor = sessionStallFloor === null ? picture : Math.max(sessionStallFloor, picture ?? 0);
+    const target = hopTargetIndex(sessionFallbacks, sessionIndex, floor, (url) => facts.get(url));
+    if (target < 0) return false;
+    sessionStallFloor = floor;
+    const [chosen] = sessionFallbacks.splice(target, 1);
+    sessionFallbacks.splice(sessionIndex + 1, 0, chosen);
+  }
   sessionIndex += 1;
   const nextUrl = sessionFallbacks[sessionIndex];
   const myToken = playToken; // same session; we're not bumping the token, just swapping the source
 
   // Preserve the resume position across the swap so the new source picks up where the old one failed.
-  const old = host.querySelector<HTMLVideoElement>("video");
   const resumeAt = old && isFinite(old.currentTime) ? old.currentTime : 0;
 
   // Tear down just the media (chrome/hls/subs/listeners), keep the overlay open, then rebuild on a new video.
@@ -604,15 +618,14 @@ const STALL_HOP_MESSAGE = "That source stopped loading. Switched to another sour
  *  at or above the picture playing and not P2P: that source moves up to be next, so the ones passed over stay
  *  in the chain behind it, and playback picks up at the same place. With no such source, while the browser is
  *  offline, or in the source's last seconds, it keeps waiting. */
-function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, url: string, opts: PlayOptions, isCurrentSource: () => boolean): void {
-  const facts = opts.sourceFacts;
-  if (!facts || sessionStallHopped) return;
+function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean): void {
+  if (!opts.sourceFacts || sessionStallFloor !== null) return;
   let clock = startStallClock(Date.now());
   vid.addEventListener("seeking", () => {
     clock = startStallClock(Date.now());
   });
   const watch = window.setInterval(() => {
-    if (!isCurrentSource() || sessionStallHopped) {
+    if (!isCurrentSource() || sessionStallFloor !== null) {
       window.clearInterval(watch);
       return;
     }
@@ -626,15 +639,7 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, url: string, opt
       online: browserOnline(),
     });
     clock = step.clock;
-    if (!step.due) return;
-    const floor = playingFloor(facts.get(url)?.resolution ?? null, vid.videoWidth, vid.videoHeight);
-    const target = hopTargetIndex(sessionFallbacks, sessionIndex, floor, (candidate) => facts.get(candidate));
-    if (target < 0) return;
-    sessionStallHopped = true;
-    window.clearInterval(watch);
-    const passedOver = sessionFallbacks.slice(sessionIndex + 1).filter((_, at) => at + sessionIndex + 1 !== target);
-    sessionFallbacks = [...sessionFallbacks.slice(0, sessionIndex + 1), sessionFallbacks[target], ...passedOver];
-    advanceSource(host, "stall");
+    if (step.due) advanceSource(host, "stall");
   }, STALL_POLL_MS);
   stallWatch = watch;
 }
@@ -678,11 +683,14 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
  *  Throttled to once every 5s; passing 95% drops it from Continue Watching (treated as finished). */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionProgressAdmission): void {
   const token = playToken;
+  const generation = sourceGen;
+  const isCurrentSource = () => token === playToken && generation === sourceGen;
   video.addEventListener(
     "loadedmetadata",
     () => {
-      if (startAtLinkTime(video, token)) return;
-      if (!admitted()) return;
+      if (!isCurrentSource() || startAtLinkTime(video, token)) return;
+      // A fallback may already have resumed at this play's actual position, ahead of any saved place.
+      if (video.currentTime > 1 || !admitted()) return;
       const pos = cwPosition(item.resumeId ?? item.id);
       if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
     },
@@ -690,6 +698,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   );
   let last = 0;
   video.addEventListener("timeupdate", () => {
+    if (!isCurrentSource()) return;
     const now = Date.now();
     if (now - last < 5000) return;
     last = now;
@@ -699,7 +708,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   // "finished" threshold and drops out of Continue Watching. The 5s-throttled timeupdate above can
   // miss the last seconds, which would otherwise leave a fully-watched title stuck in the rail.
   video.addEventListener("ended", () => {
-    if (!admitted()) return;
+    if (!isCurrentSource() || !admitted()) return;
     recordProgress(item, video.duration, video.duration, admitted);
     // Auto-play the next episode of a series (the app's binge behavior), if the Detail surface supplied one.
     sessionOptions.onNextEpisode?.();

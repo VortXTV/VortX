@@ -25,13 +25,13 @@ enum AppleCWNextEpisodePreparationContractTests {
         expect(preparer.contains("var lease: PreparedTorrentEngineLease?") && preparer.contains("guard admitted() else { return nil }"), "late lease admission is registered for cleanup")
         expect(preparer.contains("stale after remux readiness") && preparer.contains("attachment?.abandon"), "late remux admission abandons its handle")
         countedOwnershipCoordinatorTests()
-        tvUpNextPreparedPickContract(root: root)
+        upNextPreparedPickContract(root: root, iosRoot: iosRoot)
         print("ALL PASS")
     }
 
     /// Apple TV: the player keeps its prepared next episode for Continue Watching "Up next", and Home starts it
     /// directly under the same profile, PIN and Kids rules, one start at a time.
-    private static func tvUpNextPreparedPickContract(root: URL) {
+    private static func upNextPreparedPickContract(root: URL, iosRoot: String) {
         let tv = read(root.appendingPathComponent("app/SourcesTV/TVPlayerView.swift"))
         let home = read(root.appendingPathComponent("app/SourcesTV/HomeView.swift"))
         let phone = read(root.appendingPathComponent("app/Sources/PlayerScreen.swift"))
@@ -87,18 +87,21 @@ enum AppleCWNextEpisodePreparationContractTests {
         // The press decision takes the series' current choice and the active Kids setting whole: the shared
         // policy runs both checks (PreparedEpisodePickStoreTests), and its Kids argument is not optional.
         let entry = squeezed(body(of: "private func preparedUpNextEntry(", in: home))
-        expect(entry.contains("let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)"),
-               "Home reads the series' live source choice, not a frozen ranking context")
-        expect(entry.contains("PreparedEpisodePickPolicy.upNextDecision( pick: pick, seriesID: item.id,"),
-               "Home runs the shared Up next decision for this series")
-        expect(entry.contains("choice: PreparedEpisodePickPolicy.KeepSourceChoice( addon: sticky.addon, "
-                + "bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage, resolution: sticky.resolution, "
-                + "watchedClass: sticky.watchedClass?.rawValue ),"),
-               "Home passes the whole keep-source choice: add-on, release, language, resolution floor and class")
-        expect(entry.contains("activeIsKids: ProfileStore.activeIsKids()"),
-               "Home passes the active profile's Kids setting")
-        expect(!entry.contains("stickyMatches:") && !entry.contains("activeIsKids: nil"),
-               "Home never decides the keep-source match itself or skips the Kids check")
+        let phoneEntry = squeezed(body(of: "private func iOSPreparedUpNextEntry(", in: iosRoot))
+        for entry in [entry, phoneEntry] {
+            expect(entry.contains("let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)"),
+                   "The Up next card reads the series' live source choice, not a frozen ranking context")
+            expect(entry.contains("PreparedEpisodePickPolicy.upNextDecision( pick: pick, seriesID: item.id,"),
+                   "The Up next card runs the shared Up next decision for this series")
+            expect(entry.contains("choice: PreparedEpisodePickPolicy.KeepSourceChoice( addon: sticky.addon, "
+                    + "bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage, resolution: sticky.resolution, "
+                    + "watchedClass: sticky.watchedClass?.rawValue ),"),
+                   "The Up next card passes the whole keep-source choice: add-on, release, language, resolution floor and class")
+            expect(entry.contains("activeIsKids: ProfileStore.activeIsKids()"),
+                   "The Up next card passes the active profile's Kids setting")
+            expect(!entry.contains("stickyMatches:") && !entry.contains("activeIsKids: nil"),
+                   "The Up next card never decides the keep-source match itself or skips the Kids check")
+        }
         let start = body(of: "private func startPreparedUpNext(", in: home)
         expect(start.contains("openDetails(item)"), "a pick that no longer fits at the press opens the detail page")
         expect(start.contains("let lock = currentProfileLock()")
@@ -115,6 +118,34 @@ enum AppleCWNextEpisodePreparationContractTests {
             && admitted.contains("pickerOwed: profiles.needsPicker")
             && admitted.contains("playerPresented: presenter.request != nil"),
                "the start waits for an owed picker or PIN and never runs beside another player")
+
+        // Both touch/Mac presenters pass this check through every await and run it again before presentation.
+        let pending = squeezed(body(of: "private struct iOSContinueWatchingStart", in: iosRoot))
+        expect(pending.contains("PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)")
+            && pending.contains("profiles.activeID == profile.id")
+            && pending.contains("pickerOwed: profiles.needsPicker")
+            && pending.contains("PreparedEpisodePickPolicy.admitsUpNextStart("),
+               "a pending iOS Up next press rechecks the profile, PIN, Kids state and picker")
+        expect(pending.contains("SeriesSourceSticky.currentSnapshot(for: item.id)")
+            && pending.contains("SeriesSourceSticky.admits(choice)"),
+               "a pending iOS Up next press rejects a changed keep-source choice")
+        for (marker, player) in [("private func handleContinueWatchingTap(", "player"),
+                                ("private func resumeLibraryContinueWatching(", "downloadPlayer")] {
+            let caller = squeezed(body(of: marker, in: iosRoot))
+            let capture = caller.range(of: "let start = iOSContinueWatchingStart(for: item, profiles: profiles)")
+            let task = caller.range(of: "Task { @MainActor in")
+            expect(capture != nil && task != nil && capture!.lowerBound < task!.lowerBound,
+                   "Home and Library capture the choice at the press, before work can suspend")
+            expect(caller.contains("start.isCurrent(profiles: profiles, playerPresented: " + player + " != nil)")
+                && caller.contains("stillCurrent: stillCurrent ) guard stillCurrent() else { return }"),
+                   "Home and Library reject stale results both inside direct resume and before presentation")
+        }
+        let resume = squeezed(body(of: "private func iOSDirectResume(", in: iosRoot))
+        expect(resume.contains("await CWResume.resolvedURL(for: entry) guard stillCurrent()")
+            && resume.contains("await account.resumeOffset(for: meta) guard stillCurrent()")
+            && resume.contains("await Task.sleep(for: .milliseconds(250)) guard stillCurrent()")
+            && resume.contains("account.credentialBoundaryGeneration == accountBoundary else { return nil } return iOSPlayerLaunch("),
+               "link refresh, resume lookup and episode loading all recheck the press before launching")
 
         // iPhone, iPad and Mac record the same facts.
         let phonePersist = body(of: "private func persistPreparedPick(", in: phone)

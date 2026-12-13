@@ -4047,10 +4047,10 @@ struct iOSDetailView: View {
             DiagnosticsLog.log("usenet", "explicit play surface=movie_row \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             switch result {
             case .ready(let resolved):
-                // The viewer stopped waiting: a late answer from their own usenet providers never starts playing.
-                if torBoxWait?.wait.token.isStopped == true { resolved.nativeUsenetLease?.close(); return }
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
                 ref = resolved
             case .unsupported(let message), .failed(let message):
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
                 // Stopped or still preparing already shows on the row and is announced, so no alert on top.
                 if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {
                     moviePlaybackMessage = message
@@ -4085,21 +4085,25 @@ struct iOSDetailView: View {
         }
         let currentOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         if prime { torrentPrime?.cancel(); torrentPrime = prepareTorrentStream(stream); attemptPrime = torrentPrime }
-        if let currentOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: currentOrigin.id) }
+        // A wait can finish over another player. Bind it only once it owns the launch and its progress.
+        if torBoxWait == nil, let currentOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: currentOrigin.id) }
         let resumeProposal = await proposedResume(
             pm,
             fromStart: false,
             resumeSuggestion: nil
         )
+        guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
+        // A wait that finished while something else is playing keeps its Play now offer on the row.
+        guard torBoxWait == nil || presentation == nil else { return }
         guard initialContinueWatchingIntent?.isCurrent() != false,
               let admittedResume = initialResumeGate.admit(
             resumeProposal,
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
-        guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil,
+        let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
+        guard sourceOrigin == nil || launchOrigin != nil,
               admitQueuedSource(pm, ref: ref) else { return }
-        // A wait that finished while something else is playing keeps its Play now offer on the row.
-        guard torBoxWait == nil || presentation == nil else { return }
+        if torBoxWait != nil, let launchOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: launchOrigin.id) }
         torBoxWait?.played()
         didTransferPlayback = true
         presentation = .player(PlayerLaunch(url: playURL, title: pm.name, headers: stream.requestHeaders,
@@ -6568,11 +6572,11 @@ struct iOSEpisodeStreams: View {
             }
             switch result {
             case .ready(let resolved):
-                // The viewer stopped waiting: a late answer from their own usenet providers never starts playing.
-                if torBoxWait?.wait.token.isStopped == true { resolved.nativeUsenetLease?.close(); return }
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
                 ref = resolved
                 isTorrent = false
             case .unsupported(let message), .failed(let message):
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
                 // Stopped or still preparing already shows on the row and is announced, so no alert on top.
                 if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {
                     episodePlaybackMessage = message
@@ -6613,6 +6617,7 @@ struct iOSEpisodeStreams: View {
                               season: target.season, episode: target.episode)
         guard offeredPlaybackIsCurrent(pm) else { return }
         let resumeProposal = await proposedResume(pm)
+        guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         guard presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
@@ -6631,8 +6636,8 @@ struct iOSEpisodeStreams: View {
             resumeProposal,
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
-        guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
         // Playing: the row goes back to a plain source row. A play that could not start keeps Play now.
+        guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
         torBoxWait?.played()
         didTransferPlayback = true
         presentation = .player(iOSDetailView.PlayerLaunch(url: playURL, title: name, headers: stream.requestHeaders,

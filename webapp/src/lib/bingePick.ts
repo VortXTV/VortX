@@ -92,22 +92,15 @@ function lower(resolution: number, cap: number | null): number {
   return cap !== null && lines(cap) < lines(resolution) ? cap : resolution;
 }
 
-/** An automatic new anchor's floor: its decoded picture capped at its label; with no known picture, the watched
- *  floor capped at its label, or its label alone when nothing was watched yet. */
-function anchoredFloor(decoded: number | null, label: number | null, watched: number | null): number | null {
-  if (decoded !== null) return lower(decoded, label);
-  return watched === null ? label : lower(watched, label);
-}
-
 /** Whether a seen source's class is kept: an automatic pick never turns an instant series into a P2P one. */
 function keepsClass(observedP2P: boolean, prev: WatchedSource | null, explicit: boolean): boolean {
   return explicit || prev === null || prev.p2p || !observedP2P;
 }
 
 /** The source watched after `seen` played its first frame. A source from another add-on or release re-anchors the
- *  add-on, release, class and floor to it, so the binge follows what is on screen. A viewer's pick (`explicit`)
- *  takes its decoded picture as the floor, its label when that is unknown. An automatic one takes its picture capped
- *  at its label, and on the anchored source may raise the floor up to its label but never lower it. A source with no
+ *  add-on, release and class to it, so the binge follows what is on screen. A viewer's pick (`explicit`) takes
+ *  its decoded picture as the floor, its label when that is unknown. An automatic one may raise the floor up
+ *  to its label but never lower it, even when it changes the add-on or release. A source with no
  *  known add-on moves nothing but the class, and the floor only when the viewer picked it. */
 export function reanchor(prev: WatchedSource | null, seen: SeenSource, explicit: boolean): WatchedSource {
   const decoded = known(seen.decoded);
@@ -116,15 +109,12 @@ export function reanchor(prev: WatchedSource | null, seen: SeenSource, explicit:
   const release = seen.release || null;
   const current: WatchedSource = prev ?? { base: null, release: null, p2p: seen.p2p, floor: null };
   const p2p = keepsClass(seen.p2p, prev, explicit) ? seen.p2p : current.p2p;
-  const reanchors = base !== null &&
-    (current.base !== base || (current.release !== null && current.release !== release));
-  if (reanchors) {
-    return { base, release, p2p, floor: explicit ? decoded ?? label : anchoredFloor(decoded, label, current.floor) };
+  const picture = decoded === null ? null : lower(decoded, label);
+  let floor = current.floor;
+  if (explicit) floor = decoded ?? label ?? floor;
+  else if (base !== null) {
+    if (floor === null) floor = picture ?? label;
+    else if (lines(picture) > lines(floor)) floor = picture;
   }
-  const sameSource = base !== null;
-  const learned = sameSource && current.release === null ? release : current.release;
-  const watchedPicture = explicit ? decoded : decoded === null ? null : lower(decoded, label);
-  const raises = (explicit || sameSource) && watchedPicture !== null &&
-    (explicit || lines(watchedPicture) > lines(current.floor));
-  return { base: current.base, release: learned, p2p, floor: raises ? watchedPicture : current.floor };
+  return { base: base ?? current.base, release: base !== null ? release : current.release, p2p, floor };
 }

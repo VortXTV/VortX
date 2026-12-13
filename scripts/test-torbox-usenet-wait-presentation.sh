@@ -47,10 +47,29 @@ wired() {
 }
 tv=app/SourcesTV/DetailView.swift
 ios=app/SourcesiOS/iOSDetailView.swift
-stopped='if torBoxWait?.wait.token.isStopped == true { resolved.nativeUsenetLease?.close(); return }'
+stopped='guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }'
 quiet='if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {'
 held='defer { torBoxWaits.finished(torBoxWait) }'
 
+if grep -Fq 'case .ended: forget(key)' app/SourcesShared/TorBoxUsenetWait.swift; then
+  fail "a resolver ending normally must not cancel the successful own-provider answer"
+fi
+awk '
+  /defer { torBoxWaits.finished\(torBoxWait\) }/ { waiting = 1; checked = 0; resumed = 0 }
+  waiting && !resumed && /core.loadEnginePlayer/ && !/if torBoxWait == nil, let currentOrigin/ { exit 1 }
+  waiting && /let resumeProposal = await proposedResume/ { resumed = 1 }
+  resumed && /guard torBoxWaits.permitsPlayback\(torBoxWait\) else { return }/ { checked = 1 }
+  resumed && /initial(Resume|Start)Gate.admit|admitQueuedSource|admitRandomPickPlayback|core.loadEnginePlayer/ && !checked { exit 1 }
+  waiting && /torBoxWait\?.played\(\)/ {
+    if (!resumed || !checked) exit 1
+    waiting = resumed = 0
+    count++
+  }
+  END { if (count != 2) exit 1 }
+' "$ios" || fail "movie and episode must recheck this page's ticket after resume lookup before consuming launch state"
+
+wired app/SourcesShared/TorBoxUsenetWaitStrip.swift 1 'permitsPlayback(ticket, owner: TorBoxUsenetWaitBoard.currentOwner())' \
+  'all screens recheck the signed-in owner at handoff'
 wired "$tv" 1 'torBoxWait = torBoxWaits.begin(for: stream)' 'Apple TV and Lite: one place begins a wait'
 grep -A4 -F 'if explicit, stream.isUsenet {' "$tv" | grep -Fq 'torBoxWait = torBoxWaits.begin(for: stream)' \
   || fail "Apple TV and Lite: only the viewer's own tap on an NZB row waits for TorBox ($tv)"
@@ -60,6 +79,10 @@ wired "$tv" 1 'guard !usenetResolutionInFlight, !torBoxWaits.isWaiting(for: stre
   'Apple TV and Lite: a second press on a waiting row adds nothing'
 wired "$tv" 1 "$held" 'Apple TV and Lite: the page holds the play until it has started or given up'
 wired "$tv" 1 "$stopped" 'Apple TV and Lite: nothing plays after Stop waiting'
+wired "$tv" 1 'defer { if !randomHandedOff { ref.nativeUsenetLease?.close() } }' \
+  'Apple TV and Lite: every rejected handoff releases its native lease'
+wired "$tv" 1 'guard torBoxWait == nil || presenter.request == nil else { return }' \
+  'Apple TV and Lite: a delayed wait never replaces an active player'
 wired "$tv" 1 "$quiet" 'Apple TV and Lite: no alert on top of what the row already says'
 wired "$tv" 1 'torBoxWait?.played()' 'Apple TV and Lite: a play that starts clears the row'
 wired "$tv" 1 'TorBoxUsenetWaitStrip(key: stream.torBoxWaitKey)' 'Apple TV and Lite: the usenet row shows the wait'

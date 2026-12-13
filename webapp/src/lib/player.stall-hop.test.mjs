@@ -121,10 +121,52 @@ test("a source buffering with no progress hands over to the next source at or ab
   second.dispatchEvent(new Event("loadedmetadata"));
   assert.equal(second.currentTime, 120, "playback picks up where it stopped");
   assert.deepEqual(state.toasts, ["That source stopped loading. Switched to another source."]);
-  // The source passed over stays in the chain: a failure of the new one still falls back to it.
+  // Later automatic retries must also respect the stalled picture. Only the viewer can choose 720p.
   second.dispatchEvent(new Event("error"));
   await settle();
-  assert.equal(current().src, CHAIN[1]);
+  assert.equal(current().src, CHAIN[3]);
+  current().dispatchEvent(new Event("error"));
+  assert.equal(current().src, CHAIN[3], "no safe automatic retry remains");
+  state.controls.at(-1).ctx.onTryNextSource();
+  assert.equal(current().src, CHAIN[1], "the skipped source is still available by hand");
+}));
+
+for (const failure of ["decode", "silent"]) {
+  test(`a ${failure} failure after a stall never retries P2P, unknown or lower sources automatically`, withClock(async () => {
+    const chain = ["start", "torrent", "unlabelled", "missing", "hop", "lower", "safe"].map((id) => `https://media.test/${id}.mp4`);
+    const sourceFacts = facts([[chain[0], 1080], [chain[1], 2160, true], [chain[2], null],
+      [chain[4], 2160], [chain[5], 1080], [chain[6], 2160]]);
+    await player.play(chain[0], "Episode", { fallbacks: chain, sourceFacts });
+    playFor(60);
+    stallFor(30);
+    await settle();
+    assert.equal(current().src, chain[4]);
+    Object.assign(current(), { videoWidth: 3840, videoHeight: 2160, webkitAudioDecodedByteCount: 0 });
+    current().dispatchEvent(new Event("playing"));
+    if (failure === "silent") playFor(3);
+    else current().dispatchEvent(new Event("error"));
+    await settle();
+    assert.equal(current().src, chain[6]);
+    current().dispatchEvent(new Event("error"));
+    assert.equal(current().src, chain[6]);
+    for (const at of [1, 2, 3, 5]) {
+      state.controls.at(-1).ctx.onTryNextSource();
+      assert.equal(current().src, chain[at]);
+    }
+  }));
+}
+
+test("an ended event from a retired source cannot trigger the current episode's next action", withClock(async () => {
+  let next = 0;
+  const item = { id: "series", name: "Episode", type: "series" };
+  await player.play(CHAIN[0], "Episode", { item, fallbacks: CHAIN, sourceFacts: CHAIN_FACTS, onNextEpisode: () => next++ });
+  const retired = current();
+  playFor(60);
+  stallFor(30);
+  retired.dispatchEvent(new Event("ended"));
+  assert.equal(next, 0);
+  current().dispatchEvent(new Event("ended"));
+  assert.equal(next, 1);
 }));
 
 test("the switch is announced to screen readers", withClock(async () => {

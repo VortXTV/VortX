@@ -76,6 +76,7 @@ import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TorBoxWaitAnnouncer
 import com.vortx.android.ui.components.rememberTorBoxWaitRows
+import com.vortx.android.debrid.TorBoxUsenetWaitBoard
 import com.vortx.android.debrid.TorBoxWaitAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
@@ -296,6 +297,7 @@ fun TvDetailScreen(
             is UiState.Success -> TvDetailContent(
                 viewModel = viewModel,
                 detail = meta.data,
+                torBoxStatuses = torBoxStatuses,
                 streamsState = streamsState,
                 playback = playback,
                 watchlisted = watchlisted,
@@ -325,6 +327,7 @@ fun TvDetailScreen(
 private fun TvDetailContent(
     viewModel: DetailViewModel,
     detail: MetaDetail,
+    torBoxStatuses: Map<String, TorBoxUsenetWaitBoard.Status>,
     streamsState: UiState<List<com.vortx.android.model.StreamGroup>>,
     playback: Playback,
     watchlisted: Boolean,
@@ -351,8 +354,6 @@ private fun TvDetailContent(
     // The release memory the source list was ranked with; the source rows read their release label from it.
     val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
     // Each TorBox wait shows under its source row (the page above shows, stops and announces them).
-    val torBoxStatuses by remember(viewModel) { viewModel.torBoxWaitStatuses() }
-        .collectAsStateWithLifecycle(emptyMap())
     val torBoxWaits = rememberTorBoxWaitRows(torBoxStatuses) { key, action ->
         if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
     }

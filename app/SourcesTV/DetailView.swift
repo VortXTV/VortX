@@ -4844,10 +4844,10 @@ struct CoreStreamList: View {
             DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             switch result {
             case .ready(let resolved):
-                // The viewer stopped waiting: a late answer from their own usenet providers never starts playing.
-                if torBoxWait?.wait.token.isStopped == true { resolved.nativeUsenetLease?.close(); return }
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
                 ref = resolved
             case .unsupported(let message), .failed(let message):
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
                 // Stopped or still preparing already shows on the row and is announced, so no alert on top.
                 if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {
                     sourcePlaybackMessage = message
@@ -4870,7 +4870,8 @@ struct CoreStreamList: View {
                 ref.nativeUsenetLease?.close(); return
             }
             var randomHandedOff = false
-            defer { if randomAttempt != nil && !randomHandedOff { ref.nativeUsenetLease?.close() } }
+            defer { if !randomHandedOff { ref.nativeUsenetLease?.close() } }
+            guard torBoxWait == nil || presenter.request == nil else { return }
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
@@ -4882,9 +4883,9 @@ struct CoreStreamList: View {
                 startProposal,
                 currentSessionID: TraktAuth.storedSessionID
             ) else { return }
+            // Clear the row only once the play has been admitted.
             guard consumeRandomPlay(randomAttempt, ref: ref) else { return }
             randomHandedOff = true
-            // Playing: the row goes back to a plain source row. A play that could not start keeps Play now.
             torBoxWait?.played()
             presenter.request = PlaybackRequest(url: ref.url, title: title, meta: meta, episodes: episodes,
                                                 seriesInventoryAuthority: seriesInventoryAuthority,

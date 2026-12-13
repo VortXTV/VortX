@@ -2,7 +2,10 @@ package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.LastStreamStore
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.profile.preparedProfileChanged
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SeriesSourceSticky.WatchedClass
 import com.vortx.android.sync.VortXSyncManager
@@ -58,6 +61,50 @@ class PreparedEpisodePickStoreTest {
         assertNull(store().pick("tt200"))
         assertTrue("one key per profile, as on Apple",
             persistence.values.keys.any { it == "stremiox.preparedEpisodePick.profile-one" })
+    }
+
+    @Test fun `only the selected profile and access policy changes revoke prepared playback`() {
+        val original = UserProfile(name = "Example", avatar = "circle", pin = "first")
+        for (next in listOf(original.copy(isKids = true), original.copy(pin = "second"), original.copy(pin = null),
+            original.copy(id = "other"), null)) {
+            assertTrue(preparedProfileChanged(original, next, false, false))
+            assertTrue(preparedProfileChanged(next, original, false, false))
+        }
+        assertTrue(preparedProfileChanged(original, original, false, true))
+        assertTrue(preparedProfileChanged(original, original, true, false))
+        assertFalse(preparedProfileChanged(original, original.copy(name = "Other", avatar = "square"), false, false))
+    }
+
+    @Test fun `a revoked rank at the last write check cannot replace the stored pick`() {
+        LastStreamStore.activateAccount("account-a")
+        val saved = pick()
+        store().record(saved)
+        var checks = 0
+        store().record(saved.copy(preparedForKids = true)) { ++checks == 1 }
+        assertEquals(2, checks)
+        assertEquals(saved, store().pick(saved.seriesId))
+    }
+
+    @Test fun `only this accepted playback may advance its own watched class at handoff`() {
+        val previous = sticky.copy(watchedClass = WatchedClass.PEER_TO_PEER)
+        val access = PreparedEpisodeAccess(PlaybackOwnerToken(), Any(), false, false, previous)
+        val promoted = access.copy(sticky = sticky)
+        assertTrue(access.accepts(access))
+        assertFalse(access.accepts(promoted))
+        assertTrue(access.accepts(promoted, WatchedClass.INSTANT))
+        assertFalse(access.accepts(promoted.copy(sticky = sticky.copy(bingeGroup = "other")), WatchedClass.INSTANT))
+        assertFalse(access.accepts(promoted.copy(profile = Any()), WatchedClass.INSTANT))
+        assertFalse(access.accepts(promoted.copy(kids = true), WatchedClass.INSTANT))
+        assertFalse(access.accepts(promoted.copy(owner = PlaybackOwnerToken()), WatchedClass.INSTANT))
+        assertFalse(access.accepts(promoted.copy(directOnly = true), WatchedClass.INSTANT))
+        assertFalse(access.accepts(null))
+    }
+
+    @Test fun `tap access never survives persistence`() {
+        LastStreamStore.activateAccount("account-a")
+        val access = PreparedEpisodeAccess(PlaybackOwnerToken(), Any(), false, false, sticky)
+        store().record(pick().copy(access = access))
+        assertEquals(pick(), store().pick("tt100"))
     }
 
     @Test fun `nothing is read or written until the device owner is confirmed`() {
@@ -174,6 +221,12 @@ class PreparedEpisodePickStoreTest {
         assertEquals("stale", decide(pick(at = NOW - PreparedEpisodePickPolicy.MAX_AGE_MS - 1L)).reason)
         assertEquals("stale", decide(pick(at = NOW + 10L * 60_000L)).reason)
         assertTrue(decide(pick(at = NOW - PreparedEpisodePickPolicy.MAX_AGE_MS + 1L)).start)
+    }
+
+    @Test fun `the same row cannot revive a changed or forgotten sticky choice while waiting`() {
+        val groups = listOf(StreamGroup("Cinema Add-on", listOf(source), base = "https://addon.example"))
+        assertNull(PreparedEpisodePickPolicy.sourceToStart(groups, pick(), sticky.copy(bingeGroup = "other")))
+        assertNull(PreparedEpisodePickPolicy.sourceToStart(groups, pick(), null))
     }
 
     @Test fun `the started source is the exact prepared row in the fresh list, under the keep source rule`() {

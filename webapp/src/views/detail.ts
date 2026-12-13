@@ -1202,14 +1202,13 @@ async function playStream(stream: Stream, how: PlayHow = "viewer"): Promise<void
   // undecodable-audio pick still starts where the user asked but can auto-advance to a source with sound.
   const ranked = rankedFiltered();
   const chainGroups = how === "binge" && owner?.watched ? admittedGroups(ranked, owner.watched) : ranked;
-  const pool = playbackFallbacks(chainGroups, getSettings().sourceOrder, releases(), getSettings().preferKeywords)
-    .map((s) => s.url)
-    .filter((u): u is string => !!u && /^https?:\/\//i.test(u));
-  const fallbacks = [stream.url, ...pool.filter((u) => u !== stream.url)];
-  // The chain is urls; keep each one's stream so a failure or a start can be remembered against it.
-  const byUrl = new Map<string, Stream>();
-  for (const s of ranked.flatMap((g) => g.streams)) if (s.url && !byUrl.has(s.url)) byUrl.set(s.url, s);
-  byUrl.set(stream.url, stream);
+  // Keep the chosen row first. When several add-ons list the same URL, only the first admitted fallback
+  // for that URL supplies its facts and identity, and it is tried only once.
+  const byUrl = new Map<string, Stream>([[stream.url, stream]]);
+  for (const candidate of playbackFallbacks(chainGroups, getSettings().sourceOrder, releases(), getSettings().preferKeywords)) {
+    if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url)) byUrl.set(candidate.url, candidate);
+  }
+  const fallbacks = [...byUrl.keys()];
   const next = episode ? nextEpisode(episode) : null;
   const meta = state?.meta;
 
@@ -1229,7 +1228,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer"): Promise<void
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     fallbacks,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
-    onNextEpisode: next ? () => void playEpisodeById(next.id) : undefined,
+    onNextEpisode: owner && next ? () => void playEpisodeById(next.id, owner, token) : undefined,
     onPrepareNextEpisode: owner && next ? () => prepareNextEpisode(owner, next) : undefined,
     onSourceOutcome: (url, outcome) => {
       const played = byUrl.get(url);
@@ -1290,7 +1289,11 @@ function sameSource(a: Stream, b: Stream): boolean {
 function learnWatched(owner: DetailState, groups: readonly StreamGroup[], stream: Stream | undefined, outcome: SourceOutcome, explicit: boolean): void {
   if (!stream || outcome.kind !== "played" || state !== owner) return;
   const decoded = outcome.width !== undefined && outcome.height !== undefined ? decodedFloor(outcome.width, outcome.height) : null;
-  const base = groups.find((group) => group.streams.some((candidate) => sameSource(candidate, stream)))?.transportUrl ?? null;
+  // A shared URL or torrent file does not identify the add-on. Prefer the exact row, and only use a
+  // copied row's handle when it identifies a single group.
+  const exact = groups.filter((group) => group.streams.includes(stream));
+  const matches = exact.length ? exact : groups.filter((group) => group.streams.some((candidate) => sameSource(candidate, stream)));
+  const base = matches.length === 1 ? matches[0].transportUrl : null;
   owner.watched = reanchor(owner.watched, {
     base,
     release: stream.behaviorHints?.bingeGroup ?? null,
@@ -1429,9 +1432,8 @@ function removePageStatus(): void {
 
 /** Open an episode by id and play it on its own (the player's Next Episode action and its end of episode). Mirrors
  *  openEpisode's state setup; prepared sources start it in the same turn, keeping the press's gesture. */
-async function playEpisodeById(videoId: string): Promise<void> {
-  if (!state?.meta) return;
-  const owner = state;
+async function playEpisodeById(videoId: string, owner = state, token = currentPlayToken()): Promise<void> {
+  if (!owner?.meta || state !== owner || token !== currentPlayToken()) return;
   const episode = owner.meta?.videos?.find((v) => v.id === videoId);
   if (!episode) return;
   // Rolling on is not a press of Play: reaching the linked episode this way spends its offer without the time.
@@ -1447,6 +1449,8 @@ async function playEpisodeById(videoId: string): Promise<void> {
     render();
     if (!await loadEpisodeStreams(owner, episode.id)) return;
   }
+  // Closing or replacing the player cancels autoplay even when the episode page stayed open.
+  if (token !== currentPlayToken() || owner.openEpisode !== episode) return;
   await playNextPick(owner);
 }
 

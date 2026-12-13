@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// The next episode a player prepared, kept per profile and series after the player exits, so Continue
@@ -106,8 +107,7 @@ enum PreparedEpisodePickPolicy {
     }
 
     /// `activeIsKids` is the active profile's Kids setting. A pick ranked under another setting passed the
-    /// other content guard, so it is retired; nil skips the check for a caller that does not pass it. Prefer
-    /// the `choice:` form above, which runs the keep-source and Kids checks itself.
+    /// other content guard, so it is retired. Every caller must supply the current setting.
     static func upNextDecision(
         pick: PreparedEpisodePick?,
         seriesID: String,
@@ -115,7 +115,7 @@ enum PreparedEpisodePickPolicy {
         stickyMatches: Bool,
         torrentsDisabled: Bool,
         now: Date,
-        activeIsKids: Bool? = nil
+        activeIsKids: Bool
     ) -> Decision {
         guard let pick else { return .fallback("noPick") }
         guard pick.seriesID == seriesID else { return .fallback("series") }
@@ -125,7 +125,7 @@ enum PreparedEpisodePickPolicy {
               scheme == "http" || scheme == "https" else { return .fallback("badURL") }
         if pick.torrent && torrentsDisabled { return .fallback("torrentDisabled") }
         guard stickyMatches else { return .fallback("stickyChanged") }
-        if let activeIsKids, (pick.preparedForKids ?? false) != activeIsKids { return .fallback("kids") }
+        if (pick.preparedForKids ?? false) != activeIsKids { return .fallback("kids") }
         if PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pick.preparedAt, now: now) {
             return .startDirectly
         }
@@ -143,12 +143,19 @@ enum PreparedEpisodePickPolicy {
         return scheme == "http" || scheme == "https"
     }
 
-    /// The active profile an Up next start was pressed under. In memory only, never logged or persisted: the
-    /// PIN is compared, not read out.
+    /// The lock only needs to detect a PIN change during this process. Keep a keyed digest
+    /// in the captured value so a pending start never retains the profile PIN.
     struct ProfileLock: Equatable, Sendable {
+        private static let key = SymmetricKey(size: .bits256)
         let profileID: UUID
-        let pin: String?
+        private let pinDigest: Data?
         let isKids: Bool
+
+        init(profileID: UUID, pin: String?, isKids: Bool) {
+            self.profileID = profileID
+            pinDigest = pin.map { Data(HMAC<SHA256>.authenticationCode(for: Data($0.utf8), using: Self.key)) }
+            self.isKids = isKids
+        }
     }
 
     /// Up next starts one player at a time.

@@ -47,19 +47,12 @@ struct PreparedEpisodePickStoreTests {
             stickyMatches: Bool = true,
             torrentsDisabled: Bool = false,
             after age: TimeInterval = 60,
-            activeIsKids: Bool? = nil
+            activeIsKids: Bool = false
         ) -> PreparedEpisodePickPolicy.Decision {
-            if let activeIsKids {
-                return PreparedEpisodePickPolicy.upNextDecision(
-                    pick: value, seriesID: seriesID, finishedVideoID: finished,
-                    stickyMatches: stickyMatches, torrentsDisabled: torrentsDisabled,
-                    now: preparedAt.addingTimeInterval(age), activeIsKids: activeIsKids
-                )
-            }
-            return PreparedEpisodePickPolicy.upNextDecision(
+            PreparedEpisodePickPolicy.upNextDecision(
                 pick: value, seriesID: seriesID, finishedVideoID: finished,
                 stickyMatches: stickyMatches, torrentsDisabled: torrentsDisabled,
-                now: preparedAt.addingTimeInterval(age)
+                now: preparedAt.addingTimeInterval(age), activeIsKids: activeIsKids
             )
         }
 
@@ -134,7 +127,7 @@ struct PreparedEpisodePickStoreTests {
         )
 
         // Kids: a pick is started only on a profile with the Kids setting it was ranked under, because the Kids
-        // content guard runs inside the ranking. Callers that do not pass the setting keep today's decision.
+        // content guard runs inside the ranking.
         expect(
             decide(pick(), activeIsKids: true) == .fallback("kids"),
             "a pick ranked without the Kids guard never starts on a Kids profile"
@@ -147,8 +140,8 @@ struct PreparedEpisodePickStoreTests {
                "a pick ranked under another Kids setting is retired the other way too")
         expect(decide(pick(), activeIsKids: false) == .startDirectly,
                "an older pick with no Kids record still starts on an ordinary profile")
-        expect(decide(kidsPick) == .startDirectly && decide(pick()) == .startDirectly,
-               "a caller that does not check Kids keeps today's decision")
+        expect(decide(kidsPick) == .fallback("kids") && decide(pick()) == .startDirectly,
+               "only ordinary picks start under an ordinary profile")
         expect(
             decide(pick(), seriesID: "tt0002", activeIsKids: true) == .fallback("series"),
             "the identity checks still come first"
@@ -209,6 +202,10 @@ struct PreparedEpisodePickStoreTests {
         expect(press(nil) == .fallback("noPick"), "a press with no pick opens the detail page")
         expect(press(anchored, activeIsKids: true) == .fallback("kids"),
                "a press on a Kids profile never starts a pick ranked without the Kids guard")
+        var ordinary = anchored
+        ordinary.preparedForKids = false
+        expect(press(ordinary, activeIsKids: true) == .fallback("kids"),
+               "the iOS Up next press cannot reuse an ordinary pick after Kids is switched on")
         var kidsAnchored = anchored
         kidsAnchored.preparedForKids = true
         expect(press(kidsAnchored, activeIsKids: true) == .startDirectly
@@ -277,6 +274,10 @@ struct PreparedEpisodePickStoreTests {
                 captured: captured, current: current, pickerOwed: pickerOwed, playerPresented: playerPresented
             )
         }
+        expect(!Mirror(reflecting: lock).children.contains { type(of: $0.value) == String?.self },
+               "the captured lock never holds the profile PIN string")
+        expect(admits(.init(profileID: lockID, pin: "1234", isKids: false)),
+               "a fresh capture of the same profile and PIN still matches")
         expect(admits(lock), "the same profile with nothing owed starts")
         expect(!admits(.init(profileID: UUID(), pin: "1234", isKids: false)), "another profile never starts it")
         expect(!admits(.init(profileID: lockID, pin: "9999", isKids: false))

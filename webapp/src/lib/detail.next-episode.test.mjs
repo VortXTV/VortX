@@ -12,9 +12,9 @@ const mocks = {
   "../lib/addon": `export const fetchMeta=(a,t,id)=>globalThis.detailFixture.meta(id);
     export const fetchStreams=(a,t,id)=>globalThis.detailFixture.fetchStreams(id);
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
-  "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.played.push({url,title,options});};
-    export const currentPlayToken=()=>1; export const setSkipSegments=()=>{};
-    export const close=()=>{globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
+  "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.token++;globalThis.detailFixture.played.push({url,title,options});};
+    export const currentPlayToken=()=>globalThis.detailFixture.token; export const setSkipSegments=()=>{};
+    export const close=()=>{globalThis.detailFixture.token++;globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
@@ -44,6 +44,7 @@ globalThis.document = dom.document;
 // Preparing an episode must never open a link: no request leaves except the add-on stream listing (a fixture).
 globalThis.fetch = async (url) => { throw new Error(`a request left the page: ${url}`); };
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { close: closePlayer } = await import(`data:text/javascript,${encodeURIComponent(mocks["../lib/player"])}`);
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 /** Press a control with `data`, as a click on it would (the page resolves rows by their data, as it drew them). */
 function action(name, data = {}) {
@@ -76,6 +77,7 @@ function fixture(streamsOf) {
     },
     played: [],
     closed: 0,
+    token: 0,
     calls: (id) => calls.get(id) ?? 0,
   };
   return globalThis.detailFixture;
@@ -152,6 +154,34 @@ test("moving on while the lookup is still out waits for it rather than asking ag
   closeDetail();
 });
 
+for (const prepare of [false, true]) {
+  test(`closing the player while waiting for a ${prepare ? "prepared" : "fresh"} lookup cancels the next start`, async () => {
+    const pending = deferred();
+    const f = fixture((id) => id === "tt7:1:2" ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]);
+    await watchEpisode(newHost(), 1);
+    const { onPrepareNextEpisode, onNextEpisode } = f.played[0].options;
+    if (prepare) onPrepareNextEpisode();
+    onNextEpisode();
+    assert.equal(f.calls("tt7:1:2"), 1);
+    closePlayer();
+    pending.resolve([addon("a", row("tt7:1:2", "A 1080p WEB-DL"))]); await flush();
+    assert.equal(f.played.length, 1);
+    closeDetail();
+  });
+}
+
+test("a previous play cannot advance a reopened detail page for the same series", async () => {
+  const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  const host = newHost();
+  await watchEpisode(host, 1);
+  closeDetail();
+  await openDetail(host, [], "series", series.id);
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.calls("tt7:1:2"), 0);
+  assert.equal(f.played.length, 1);
+  closeDetail();
+});
+
 test("a lookup that found nothing, or one older than thirty minutes, is done again", async () => {
   mock.timers.enable({ apis: ["Date"], now: 5_000_000 });
   try {
@@ -195,6 +225,41 @@ test("the next episode keeps the add-on and release being watched, ahead of a hi
   firstFrame(f, 0, 1920, 1080);
   f.played[0].options.onNextEpisode(); await flush();
   assert.equal(f.played[1].url, "https://media.invalid/tt7:1:2/A%201080p%20WEB-DL");
+  closeDetail();
+});
+
+test("a shared first URL follows the add-on the viewer picked when their next URLs differ", async () => {
+  const f = fixture((id) => {
+    const shared = id === "tt7:1:1" ? { url: "https://media.invalid/shared" } : {};
+    return [
+      addon("b", row(id, "B 2160p REMUX", { ...shared, behaviorHints: { bingeGroup: "b|remux" } })),
+      addon("a", row(id, "A 1080p WEB-DL", { ...shared, behaviorHints: { bingeGroup: "a|web" } })),
+    ];
+  });
+  await openDetail(newHost(), [], "series", series.id);
+  await action("open-episode", { videoId: "tt7:1:1" }); await flush();
+  await action("toggle-sources");
+  await action("play-stream", { base: "a", index: "0" });
+  assert.equal(f.played[0].url, "https://media.invalid/shared");
+  firstFrame(f, 0, 1920, 1080);
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.played[1].url, "https://media.invalid/tt7:1:2/A%201080p%20WEB-DL");
+  closeDetail();
+});
+
+test("duplicate fallback URLs keep the admitted row's label and add-on, once", async () => {
+  const f = fixture((id) => id === "tt7:1:1" ? [addon("a", row(id, "A 1080p WEB-DL"))] : [
+    addon("b", row(id, "B 720p WEB-DL", { url: "https://media.invalid/shared" })),
+    addon("a", row(id, "A 1080p WEB-DL")),
+    addon("c", row(id, "C 1080p WEB-DL", { url: "https://media.invalid/shared" })),
+    addon("d", row(id, "D 1080p WEB-DL", { url: "https://media.invalid/shared" })),
+  ]);
+  await watchEpisode(newHost(), 1);
+  firstFrame(f, 0, 1920, 1080);
+  f.played[0].options.onNextEpisode(); await flush();
+  const { fallbacks, sourceFacts } = f.played[1].options;
+  assert.equal(sourceFacts.get("https://media.invalid/shared").resolution, 1080);
+  assert.equal(fallbacks.filter((url) => url === "https://media.invalid/shared").length, 1);
   closeDetail();
 });
 
@@ -251,6 +316,16 @@ test("a next episode started on its own falls back only to sources that qualify"
   const { fallbacks, sourceFacts } = f.played[1].options;
   assert.equal(f.played[1].url, "https://media.invalid/tt7:1:2/A%201080p%20WEB-DL");
   assert.deepEqual(fallbacks.map((url) => sourceFacts.get(url).resolution).sort(), [1080, 2160]);
+  closeDetail();
+});
+
+test("a decoded 576p episode does not roll on to a 540p source", async () => {
+  const f = fixture((id) => [addon("a", row(id, id === "tt7:1:1" ? "A 576p WEB-DL" : "A 540p WEB-DL"))]);
+  await watchEpisode(newHost(), 1);
+  firstFrame(f, 0, 720, 576);
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.played.length, 1);
+  assert.equal(f.closed, 1);
   closeDetail();
 });
 

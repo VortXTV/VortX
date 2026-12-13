@@ -44,8 +44,8 @@ function widthClass(width: number): number {
   return 0;
 }
 
-/** The rungs a decoded picture is read on, highest first. 576 reads as 540, as the web reads a 576p label. */
-const RUNGS: readonly number[] = [2160, 1440, 1080, 720, 540, 480, 360, 240];
+/** The rungs a decoded picture is read on, highest first, including separate 576p and 540p labels. */
+const RUNGS: readonly number[] = [2160, 1440, 1080, 720, 576, 540, 480, 360, 240];
 
 /** The resolution a decoded picture is: the larger of its width class and its height, with five percent of room so a
  *  lightly cropped file keeps its class (the Apple app's decodedFloor). Null when there is no picture yet. */

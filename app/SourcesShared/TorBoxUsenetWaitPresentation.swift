@@ -234,7 +234,8 @@ enum TorBoxUsenetWaitPresentation {
     static func begin(key: String?, owner: String, torBoxConfigured: Bool,
                       board: TorBoxUsenetWaitBoard = .shared) -> TorBoxUsenetWaitTicket? {
         guard torBoxConfigured, let key else { return nil }
-        return TorBoxUsenetWaitTicket(key: key, owner: owner, wait: board.begin(key, owner: owner), board: board)
+        return TorBoxUsenetWaitTicket(key: key, owner: owner, wait: board.begin(key, owner: owner, forPlayback: true),
+                                      board: board)
     }
 
     /// The viewer stopped this wait (Stop waiting, or leaving the page): the row already says so, so the screen
@@ -247,12 +248,12 @@ enum TorBoxUsenetWaitPresentation {
     func leavePage() {
         guard board.holds(key, token: wait.token) else { return }
         board.stop(key, owner: owner)
+        board.settle(key, token: wait.token, played: false)
     }
 
     /// The play started: the row goes back to a plain source row.
     func played() {
-        guard board.holds(key, token: wait.token) else { return }
-        board.clear(key, owner: owner)
+        board.settle(key, token: wait.token, played: true)
     }
 
     func isSame(as other: TorBoxUsenetWaitTicket?) -> Bool { other?.wait.token === wait.token }
@@ -335,11 +336,19 @@ enum TorBoxUsenetWaitPresentation {
         key.map { tickets[$0] != nil } ?? false
     }
 
+    /// Check after each suspension. The page, the account and the board must still own this exact play.
+    func permitsPlayback(_ ticket: TorBoxUsenetWaitTicket?, owner: String) -> Bool {
+        guard let ticket else { return true }
+        return !Task.isCancelled && ticket.owner == owner && ticket.isSame(as: tickets[ticket.key])
+            && ticket.board.holds(ticket.key, token: ticket.wait.token) && !ticket.wait.token.isStopped
+    }
+
     /// The play returned, having started or not: this page no longer needs to stop it, and a Ready offer still on
     /// the row is said now. A final word stays on the row.
     mutating func finished(_ ticket: TorBoxUsenetWaitTicket?) {
         guard let ticket, ticket.isSame(as: tickets[ticket.key]) else { return }
         tickets[ticket.key] = nil
+        ticket.board.settle(ticket.key, token: ticket.wait.token, played: false)
         announcements.settled(ticket)
     }
 

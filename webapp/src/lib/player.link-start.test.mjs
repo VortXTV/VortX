@@ -5,10 +5,10 @@ import { registerHooks } from "node:module";
 // The time a VortX link names, handed to the player when the viewer presses Play: the first source of that play
 // to load starts there instead of at the saved place. A source that fails before it loads passes the time on to
 // the next one; once a source has loaded, the time is spent and a fallback keeps the place it reached.
-const state = globalThis.__playerLinkStart = { controls: [], saved: 0 };
+const state = globalThis.__playerLinkStart = { controls: [], saved: 0, progress: [] };
 const mocks = {
   "./dom": "export const el = () => globalThis.__playerLinkStart.host;",
-  "./store": "export const cwPosition = () => globalThis.__playerLinkStart.saved; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
+  "./store": "export const cwPosition = () => globalThis.__playerLinkStart.saved; export const recordProgress = (_item, time) => globalThis.__playerLinkStart.progress.push(time); export const captureProgressAdmission = () => () => true;",
   "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
@@ -76,13 +76,28 @@ test("a source that fails before it loads passes the time to the next source", a
   failed(first);
   const second = current();
   assert.notEqual(second, first, "the next source took over");
+  loaded(first); // a queued event from the retired source must not spend the link time
   loaded(second);
   assert.equal(second.currentTime, 90);
   player.close();
 });
 
+test("a retired source cannot overwrite progress or mark the episode finished", async () => {
+  state.progress = [];
+  await player.play("https://media.test/a.mp4", "Film", { item: ITEM, fallbacks: ["https://media.test/a.mp4", "https://media.test/b.mp4"] });
+  const first = current();
+  failed(first);
+  first.currentTime = 900;
+  first.dispatchEvent(new Event("timeupdate"));
+  first.dispatchEvent(new Event("ended"));
+  current().currentTime = 30;
+  current().dispatchEvent(new Event("timeupdate"));
+  assert.deepEqual(state.progress, [30]);
+  player.close();
+});
+
 test("once a source has loaded the time is spent, and a fallback keeps the place playback reached", async () => {
-  state.saved = 0;
+  state.saved = 600; // the saved place predates this play's link and may be ahead or behind
   await player.play("https://media.test/a.mp4", "Film", { item: ITEM, startSeconds: 90, fallbacks: ["https://media.test/a.mp4", "https://media.test/b.mp4"] });
   const first = current();
   loaded(first);

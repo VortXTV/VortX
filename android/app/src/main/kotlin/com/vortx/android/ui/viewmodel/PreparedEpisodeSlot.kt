@@ -49,6 +49,7 @@ internal data class PreparedEpisodeAuthority(
     val debridOwner: DebridOwnerToken?,
     val credentialRevision: Long,
     val audioRevision: Long,
+    val access: PreparedEpisodeAccess,
 ) {
     fun accepts(current: PreparedEpisodeAuthority): Boolean = this == current && sourceRequest === current.sourceRequest
 }

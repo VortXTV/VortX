@@ -35,9 +35,13 @@ class PreparedUpNextWiringContractTest {
 
     @Test fun `a successful preparation is remembered for Continue Watching's Up next`() {
         val warm = model.substringAfter("suspend fun warmNextEpisode(").substringBefore("fun playNextEpisode()")
-        assertTrue(warm.contains("recordPreparedPick(target, sticky)"))
+        assertTrue(warm.contains("prefs.isKids != capture.access.kids"))
+        assertTrue(warm.contains("recordPreparedPick(target, ticket, prefs.isKids)"))
         val record = model.substringAfter("private fun recordPreparedPick(").substringBefore("\n    }\n")
         assertTrue(record.contains("preparedEpisodeSlot.peek(target.id)"))
+        assertTrue(record.contains("preparedEpisodeSlot.accepts(ticket)"))
+        assertTrue(record.contains("preparedForKids = rankedForKids"))
+        assertFalse(record.contains("activeIsKids"))
         assertTrue(record.contains("PreparedEpisodePickStore(app).record("))
     }
 
@@ -67,6 +71,17 @@ class PreparedUpNextWiringContractTest {
         assertTrue(play.contains("PreparedEpisodePickPolicy.sourceToStart("))
         assertTrue("the binge transport keeps an instant binge off a raw swarm",
             play.contains("playAutomatically(source, preserveAudioIntent = true,"))
+    }
+
+    @Test fun `the original Up next choice guards the row wait and the final resolver publication`() {
+        val start = model.substringAfter("fun playPreparedUpNext(").substringBefore("\n    }\n")
+        assertTrue(start.contains("pick.access ?: return false"))
+        assertTrue(start.contains("playbackResolveFence.attemptGeneration != attempt"))
+        assertTrue(start.contains("preparedAdmission ="))
+        val resolve = model.substringAfter("val resolveLease = playbackResolveFence.begin(request) {")
+            .substringBefore("val nextPlayback = result.fold(")
+        assertTrue(resolve.contains("preparedAdmission?.invoke(publishedClass) != false"))
+        assertTrue(resolve.substringAfter("withBingeTransport(instantOnly)").contains("!canPublishPlaybackResolve(resolveLease)"))
     }
 
     @Test fun `both shells forget the picks when the account signs out`() {

@@ -197,6 +197,8 @@ class TorBoxUsenetWaitPresentationTest {
         for (path in listOf("src/main/kotlin/com/vortx/android/ui/screens/DetailScreen.kt",
                 "src/main/kotlin/com/vortx/android/ui/tv/TvDetailScreen.kt")) {
             val screen = flat(path)
+            assertTrue("$path uses a single wait status collection for both the rows and TalkBack",
+                screen.split("viewModel.torBoxWaitStatuses()").size == 2)
             assertTrue("$path passes the waits to its rows", screen.contains("torBoxWaits = torBoxWaits,"))
             assertTrue("$path: TalkBack hears each new stage, and Ready once the play has returned",
                 screen.contains("TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)") &&

@@ -47,7 +47,8 @@ test("the decoded picture is classed by its width as well as its height", () => 
   assert.equal(decodedFloor(1280, 720), 720);
   assert.equal(decodedFloor(1280, 536), 720);
   assert.equal(decodedFloor(1916, 1036), 1080, "a lightly cropped 1080p file is still 1080");
-  assert.equal(decodedFloor(720, 576), 540, "a PAL picture meets a 576p label, which the web reads as 540");
+  assert.equal(decodedFloor(720, 576), 576, "a PAL picture keeps its own rung");
+  assert.equal(decodedFloor(960, 540), 540);
   assert.equal(decodedFloor(854, 480), 480);
   assert.equal(decodedFloor(0, 0), null, "no picture yet");
   assert.equal(decodedFloor(Number.NaN, 720), null);
