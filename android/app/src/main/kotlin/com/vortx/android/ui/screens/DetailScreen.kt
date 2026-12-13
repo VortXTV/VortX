@@ -2416,7 +2416,7 @@ private fun SourcesSection(
             is UiState.Error -> Text(state.message, style = VortXTheme.type.body)
             is UiState.Success -> {
                 val groups = state.data
-                val anime = rememberAnimeReleasePicker(animeAccess, groups)
+                val anime = if (serverOnly) null else rememberAnimeReleasePicker(animeAccess, groups)
                 val total = groups.sumOf { it.streams.size }
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
