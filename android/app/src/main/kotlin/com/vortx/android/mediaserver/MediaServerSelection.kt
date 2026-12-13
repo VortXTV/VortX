@@ -89,7 +89,8 @@ internal class MediaServerSelection(
         val auth = if (config.kind == MediaServerKind.JELLYFIN) config.accessHeaders().getValue("Authorization") else null
         val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal, calls,
             kind = config.kind, editionHandle = editionDigest,
-            segmentReader = ServerSegmentReader.forSelection(config, hit, calls))
+            segmentReader = ServerSegmentReader.forSelection(config, hit, calls),
+            progressTarget = JellyfinProgressTarget.forSelection(config, hit))
         return Playable(lease.handle, source.title,
             isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
             playbackLease = lease, providerAdmission = lease::active)

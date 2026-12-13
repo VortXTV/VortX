@@ -1,0 +1,323 @@
+package com.vortx.android.mediaserver
+
+import com.vortx.android.player.JellyfinProgressChoice
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.PlayerSourceSwitchCoordinator
+import com.vortx.android.player.PlayerState
+import java.util.UUID
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+/** The real private selection, reader and player choices. The interceptor never resolves a host. */
+class JellyfinProgressTest {
+    private val base = "https://server.invalid/prefix"
+    private val user = "11111111111111111111111111111111"
+    private val other = "22222222222222222222222222222222"
+    private val id = "33333333333333333333333333333333"
+    private val config = MediaServerConfig(MediaServerKind.JELLYFIN, base, "private-secret", user,
+        UUID.randomUUID(), "Server", listOf(base))
+    private val duration = 7200000L
+    private val hit = MediaServerHit(config.kind, id, "Fixture", "movie", "mkv", 1080,
+        requireNotNull(JellyfinProvider(config).streamUrl(id, id, "mkv")), config.id, config.displayName,
+        8000000000L, "fixture.mkv", mediaSourceId = id, editionId = id, partId = id, mediaSourceCount = 1,
+        durationMs = duration, itemVersion = "rev1")
+    private var owner = true
+    private var mounted = true
+    private val switches = PlayerSourceSwitchCoordinator()
+    private val outer = switches.replaceOuterSession()
+    private var player: PlayerState? = PlayerState(positionMs = 600000L, durationMs = duration,
+        startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+    private val seeks = mutableListOf<Long>()
+    private val requests = mutableListOf<Request>()
+    private val denied = mutableListOf<Int>()
+    private var code = 200
+    private var response = page().toString()
+    private var beforeReply: () -> Unit = {}
+    private var projectRequestedFields = false
+    private val calls = MediaServerHttp.client.newBuilder().dns(object : okhttp3.Dns {
+        override fun lookup(hostname: String) = error("No DNS in progress fixtures")
+    }).addInterceptor { chain ->
+        val request = chain.request()
+        requests.add(request)
+        beforeReply()
+        val body = if (!projectRequestedFields) response else {
+            val fields = request.url.queryParameter("Fields").orEmpty().split(',')
+            page { item, _, _ ->
+                item.put("Name", "Fixture").put("ProviderIds", JSONObject().put("Imdb", "tt123"))
+                for (field in listOf("ProviderIds", "MediaSources", "Etag", "PlayAccess")) {
+                    if (field !in fields) item.remove(field)
+                }
+                if (request.url.queryParameter("EnableUserData") != "true") item.remove("UserData")
+            }.toString()
+        }
+        Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code).message("fixture")
+            .header("Location", "https://other.invalid/never")
+            .body(body.toResponseBody()).build()
+    }.build()
+
+    private fun page(change: (JSONObject, JSONObject, JSONObject) -> Unit = { _, _, _ -> }): JSONObject {
+        val data = JSONObject().put("ItemId", id).put("Played", false)
+            .put("LastPlayedDate", "2021-04-05T11:00:00Z").put("PlaybackPositionTicks", 18000009999L)
+        val source = JSONObject().put("Id", id).put("Size", hit.sizeBytes).put("Container", "mkv")
+            .put("Path", "/private/fixture.mkv").put("RunTimeTicks", duration * 10000L)
+        val item = JSONObject().put("Type", "Movie").put("Id", id).put("Etag", "rev1").put("PlayAccess", "Full")
+            .put("RunTimeTicks", duration * 10000L).put("UserData", data).put("MediaSources", JSONArray().put(source))
+        change(item, source, data)
+        return JSONObject().put("Items", JSONArray().put(item)).put("TotalRecordCount", 1)
+    }
+
+    private fun mount(link: MediaServerConfig = config, file: MediaServerHit = hit): MediaServerPlayback {
+        val selected = MediaServerSelection(link, file, { owner }, { denied.add(it) }, calls)
+        return selected.resolve(selected.row.copy(nativePlaybackToken = "selected")) { mounted }
+            .playbackLease as MediaServerPlayback
+    }
+
+    private fun choice(lease: MediaServerPlayback) = JellyfinProgressChoice(lease, { player },
+        { switches.captureSourceWitness(outer) }, { seeks.add(it) })
+
+    private suspend fun checkOnce(choice: JellyfinProgressChoice) = coroutineScope {
+        assertTrue(choice.check(this))
+        assertFalse(choice.check(this))
+    }
+
+    @Test fun oneExplicitReadAndSeparateSeekPreserveExistingStartChoices() = runBlocking {
+        mount().use { lease ->
+            for (start in listOf(0L, 600000L, 1200000L, 2400000L)) {
+                player = player!!.copy(positionMs = start)
+                val menu = choice(lease)
+                val count = requests.size
+                assertTrue(menu.available())
+                assertEquals(count, requests.size)
+                checkOnce(menu)
+                assertEquals(count + 1, requests.size)
+                val request = requests.last()
+                assertEquals("GET", request.method)
+                assertEquals("server.invalid", request.url.host)
+                assertEquals("/prefix/Items", request.url.encodedPath)
+                assertEquals(listOf(user), request.url.queryParameterValues("UserId"))
+                assertEquals(listOf(id), request.url.queryParameterValues("Ids"))
+                assertEquals("true", request.url.queryParameter("EnableUserData"))
+                assertEquals("MediaSources,Etag,PlayAccess", request.url.queryParameter("Fields"))
+                assertEquals(listOf(config.accessHeaders().getValue("Authorization")), request.headers.values("Authorization"))
+                assertFalse(request.url.toString().contains(config.apiKey))
+                assertNull(request.body)
+                val receipt = requireNotNull(menu.preview())
+                assertFalse(receipt.watched)
+                assertEquals(1800000L, receipt.positionMs)
+                assertEquals(2021, receipt.lastPlayed!!.atZone(java.time.ZoneOffset.UTC).year)
+                assertEquals(start, player!!.positionMs)
+                assertTrue(seeks.isEmpty())
+                menu.choose(receipt, start)
+                menu.choose(receipt, start)
+                assertEquals(listOf(1800000L), seeks)
+                seeks.clear()
+                assertNull(menu.preview())
+            }
+        }
+    }
+
+    @Test fun actualJellyfinDiscoveryAndCheckRequestTheirOwnAuthoritativeFields() = runBlocking {
+        projectRequestedFields = true
+        val selected = JellyfinProvider(config, MediaServerHttp(calls)).editionsByImdb("tt123", null, null).single()
+        assertEquals(id, selected.itemId)
+        assertEquals(id, selected.mediaSourceId)
+        assertEquals("rev1", selected.itemVersion)
+        mount(file = selected).use { lease ->
+            val menu = choice(lease)
+            assertEquals(1, requests.size)
+            assertNull(requests.single().url.queryParameter("Ids"))
+            checkOnce(menu)
+            assertEquals(2, requests.size)
+            assertEquals(id, requests.last().url.queryParameter("Ids"))
+            assertEquals(1800000L, requireNotNull(menu.preview()).positionMs)
+            assertTrue(seeks.isEmpty())
+        }
+    }
+
+    @Test fun aForwardOfferCannotBecomeARewindOrTheReverseAtDispatch() = runBlocking {
+        mount().use { lease ->
+            val menu = choice(lease)
+            checkOnce(menu)
+            val result = requireNotNull(menu.preview())
+            val target = result.positionMs
+            assertFalse(menu.canSeek(result, target))
+            for ((shown, live) in listOf(target - 1 to target, target - 1 to target + 1,
+                target + 1 to target - 1, target + 1 to target)) {
+                assertTrue(menu.canSeek(result, shown))
+                player = player!!.copy(positionMs = live)
+                menu.choose(result, shown)
+                assertTrue(seeks.isEmpty())
+            }
+            player = player!!.copy(positionMs = target + 100L)
+            menu.choose(result, target + 1)
+            assertEquals(listOf(target), seeks)
+        }
+    }
+
+    @Test fun watchedZeroAndDismissedPreviewsNeverSeekOrWrite() = runBlocking {
+        mount().use { lease ->
+            val menu = choice(lease)
+            response = page { _, _, data -> data.put("Played", true) }.toString()
+            checkOnce(menu)
+            val watched = requireNotNull(menu.preview())
+            assertTrue(watched.watched)
+            assertFalse(menu.canSeek(watched, 600000L))
+            menu.choose(watched, 600000L)
+            menu.dismiss()
+            response = page { _, _, data -> data.put("PlaybackPositionTicks", 0L) }.toString()
+            checkOnce(menu)
+            val zero = requireNotNull(menu.preview())
+            assertEquals(0L, zero.positionMs)
+            menu.choose(zero, 600000L)
+            menu.dismiss()
+            response = page().toString()
+            checkOnce(menu)
+            val old = requireNotNull(menu.preview())
+            menu.dismiss()
+            checkOnce(menu)
+            menu.choose(old, 600000L)
+            assertTrue(seeks.isEmpty())
+            assertEquals(4, requests.size)
+            assertTrue(requests.all { it.method == "GET" })
+        }
+    }
+
+    @Test fun exactSingleFileAndServerUserAreRequiredBeforeAnyLookup() = runBlocking {
+        for (file in listOf(hit.copy(hasAlternateCuts = true), hit.copy(mediaSourceCount = 2),
+            hit.copy(mediaSourceCount = null), hit.copy(itemVersion = null), hit.copy(sizeBytes = null),
+            hit.copy(durationMs = null), hit.copy(itemVersion = " "))) {
+            mount(file = file).use { assertFalse(choice(it).check(this)) }
+        }
+        for (link in listOf(config.copy(userId = ""), config.copy(userId = "unsafe&other=1"),
+            config.copy(userId = "0".repeat(32)))) mount(link).use { assertFalse(choice(it).check(this)) }
+        for (kind in listOf(MediaServerKind.PLEX, MediaServerKind.EMBY))
+            assertNull(JellyfinProgressTarget.forSelection(config.copy(kind = kind), hit.copy(kind = kind)))
+        assertNull(JellyfinProgressTarget.forSelection(config, hit.copy(partCount = 2)))
+        assertNull(JellyfinProgressTarget.forSelection(config, hit.copy(partId = other)))
+        mount().use { lease ->
+            val menu = choice(lease)
+            val ready = player!!
+            for (rejected in listOf(ready.copy(hasEnded = true), ready.copy(hasError = true),
+                ready.copy(durationMs = 7000000L), ready.copy(startupEvidence = PlaybackStartupEvidence.AWAITING), null)) {
+                player = rejected
+                assertFalse(menu.check(this))
+            }
+            player = ready
+            mounted = false
+            assertFalse(menu.check(this))
+        }
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test fun freshContradictoryOrMalformedMetadataCannotSupplyAChoice() = runBlocking {
+        val wrong = listOf(
+            page { item, _, _ -> item.put("Id", other) },
+            page { item, _, _ -> item.put("Type", "Episode") },
+            page { item, _, _ -> item.put("Etag", "rev2") },
+            page { item, _, _ -> item.put("PlayAccess", "None") },
+            page { item, _, _ -> item.remove("PlayAccess") },
+            page { item, _, _ -> item.put("PlayAccess", JSONObject.NULL) },
+            page { item, _, _ -> item.put("PlayAccess", true) },
+            page { item, _, _ -> item.put("PlayAccess", "full") },
+            page { item, _, _ -> item.put("MediaSourceCount", 2) },
+            page { item, _, _ -> item.put("RunTimeTicks", 10000L) },
+            page { item, _, _ -> item.put("SupportsDirectPlay", false) },
+            page { item, _, _ -> item.put("UserId", other) },
+            page { item, source, _ -> item.getJSONArray("MediaSources").put(source) },
+            page { _, source, _ -> source.put("Id", other) },
+            page { _, source, _ -> source.put("Size", 4) },
+            page { _, source, _ -> source.put("PartCount", 2) },
+            page { _, source, _ -> source.put("RunTimeTicks", 200000L) },
+            page { _, source, _ -> source.put("Path", "/private/other.mkv") },
+            page { _, _, data -> data.put("ItemId", other) },
+            page { _, _, data -> data.put("UserId", other) },
+            page { _, _, data -> data.put("Played", "false") },
+            page { _, _, data -> data.remove("PlaybackPositionTicks") },
+            page().put("TotalRecordCount", 2),
+        ) + listOf<Any>(-1, true, 1.5, "12345", JSONObject.NULL, duration * 10000).map { value ->
+            page { _, _, data -> data.put("PlaybackPositionTicks", value) }
+        }
+        mount().use { lease ->
+            val menu = choice(lease)
+            for (body in wrong.map { it.toString() } + listOf(
+                """{"Items":[],"Items":[]}""", "not JSON", "x".repeat(1048577))) {
+                response = body
+                checkOnce(menu)
+                assertNull(menu.preview())
+                menu.dismiss()
+            }
+        }
+        assertTrue(seeks.isEmpty())
+    }
+
+    @Test fun revokedGrantBeforeDispatchAndAfterPreviewCannotSeek() = runBlocking {
+        val lease = mount()
+        try {
+            assertNull(lease.checkProgress(duration) { false })
+            assertTrue(requests.isEmpty())
+            val menu = choice(lease)
+            checkOnce(menu)
+            val preview = requireNotNull(menu.preview())
+            lease.close()
+            assertNull(menu.preview())
+            menu.choose(preview, 600000L)
+            assertTrue(seeks.isEmpty())
+            assertEquals(1, requests.size)
+        } finally { lease.close() }
+    }
+
+    @Test fun missingOrRejectedLoginNoRedirectAndNoReplayedOperation() = runBlocking {
+        for (status in listOf(302, 401, 403, 404, 429, 503)) {
+            code = status
+            val before = requests.size
+            mount().use { lease ->
+                val menu = choice(lease)
+                checkOnce(menu)
+                assertNull(menu.preview())
+                assertEquals(before + 1, requests.size)
+                assertTrue(lease.active())
+                assertNull(lease.issue)
+            }
+        }
+        assertTrue(denied.isEmpty())
+        assertTrue(seeks.isEmpty())
+    }
+
+    @Test fun lateOwnerRetirementSourceSwitchAndRevokedPermissionDiscardProof() = runBlocking {
+        for (retire in listOf<() -> Unit>(
+            { owner = false }, { mounted = false }, {
+                switches.finishIfCurrent(requireNotNull(switches.beginRequest(outer))) {}
+            })) {
+            owner = true
+            mounted = true
+            mount().use { lease ->
+                val menu = choice(lease)
+                beforeReply = retire
+                checkOnce(menu)
+                assertNull(menu.preview())
+                menu.dismiss()
+            }
+            // A retired reader never becomes current again. Exercise post-preview loss on a new mount.
+            owner = true
+            mounted = true
+            beforeReply = {}
+            mount().use { lease ->
+                val menu = choice(lease)
+                checkOnce(menu)
+                val held = requireNotNull(menu.preview())
+                retire()
+                assertNull(menu.preview())
+                menu.choose(held, 600000L)
+                assertTrue(seeks.isEmpty())
+            }
+        }
+    }
+}

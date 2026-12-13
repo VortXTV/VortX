@@ -3062,6 +3062,30 @@ fun PlayerScreen(
         builtEngine === engine && engineHolder.get() === engine &&
         !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
+    val serverLease = currentPlayable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
+    val jellyfinPlayback by rememberUpdatedState(newValue = { expected: com.vortx.android.mediaserver.MediaServerPlayback ->
+        val phase = partySession?.state?.value?.phase
+        if (serverLease !== expected || pip.isInPip || currentPlayable.isTrailer || currentPlayable.isLive || engine !is ExoPlayerEngine ||
+            phase == WatchPartyClientSession.UiState.Phase.CONNECTED || phase == WatchPartyClientSession.UiState.Phase.CONNECTING ||
+            !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+            !evidenceActive() || !withCurrentSubtitleOwnerState { true }) null else engine.state.value
+    })
+    val jellyfinProgress = remember(serverLease, engine, playbackSessionKey, sourceSwitchState.revision) {
+        serverLease?.let { lease ->
+            JellyfinProgressChoice(lease, playback = { jellyfinPlayback(lease) }, captureSource = {
+                val witness = sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)
+                if (witness == null || jellyfinPlayback(lease) == null) null else {
+                    { witness() && engineHolder.get() === engine && originalPlaybackOwner?.isActive == true }
+                }
+            }, seek = { target ->
+                if (jellyfinPlayback(lease) != null && lease.active()) {
+                    showControls()
+                    seekLocalTo(target)
+                }
+            })
+        }
+    }
+
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
     val serverFile = currentPlayable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
     val serverRead = if (serverFile != null && controlSheet.value == ControlSheet.INFO && evidenceActive())
@@ -3445,6 +3469,7 @@ fun PlayerScreen(
             inheritedAudio = admission.intent ?: admission.preferred,
             queueCount = queueCount,
             onShowQueue = onShowQueue,
+            jellyfinProgress = jellyfinProgress,
             controlSheet = controlSheet,
             // The watchdog's stall verdict and the runtime-mismatch verdict both ride the same
             // hasError the engines publish, so the chrome has exactly one error surface (the overlay

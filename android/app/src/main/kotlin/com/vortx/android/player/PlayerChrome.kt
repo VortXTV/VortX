@@ -76,11 +76,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -274,6 +276,7 @@ internal fun PlayerChrome(
     currentSource: StreamSource? = null,
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
+    jellyfinProgress: JellyfinProgressChoice? = null,
     sourceSwitching: Boolean = false,
     episodeSwitchPending: Boolean = false,
     sourceSwitchError: String? = null,
@@ -355,6 +358,7 @@ internal fun PlayerChrome(
         hasLock = onLock != null,
         hasCastSlot = castButton != null,
     )
+    val progressScope = rememberCoroutineScope()
     val sourcesTitle = stringResource(R.string.player_sources)
     val sourcesDescription = stringResource(R.string.player_sources_action_description)
     val qualityTitle = stringResource(R.string.player_quality)
@@ -1123,9 +1127,24 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.JELLYFIN_PROGRESS -> {
+                DisposableEffect(jellyfinProgress) { onDispose { jellyfinProgress?.dismiss() } }
+                ControlSelectionSheet(
+                    title = stringResource(R.string.jf_progress_title),
+                    options = jellyfinProgressOptions(jellyfinProgress, playable.startPositionMs, state.positionMs),
+                    emberAccent = emberAccent,
+                    onDismiss = { openSheet = ControlSheet.NONE },
+                )
+            }
             ControlSheet.MORE -> ControlSelectionSheet(
                 title = "More player controls",
                 options = buildList {
+                    if (jellyfinProgress?.available() == true) {
+                        add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
+                            detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false, onPick = {
+                                if (jellyfinProgress.check(progressScope)) openMoreSubsheet(ControlSheet.JELLYFIN_PROGRESS)
+                            }))
+                    }
                     onShowQueue?.let { show ->
                         add(SheetOption(stringResource(R.string.player_queue_title), false, showChevron = true,
                             detail = playerCount(R.plurals.player_queue_count, queueCount), onPick = {
@@ -1663,6 +1682,7 @@ internal enum class ControlSheet {
     SPEED,
     CHAPTERS,
     MORE,
+    JELLYFIN_PROGRESS,
     PLAYER_SETTINGS,
     SLEEP,
     SEEK_BAR_STYLE,
@@ -1777,6 +1797,40 @@ private data class SheetOption(
     val spokenLabel: String? = null,
     val onPick: () -> Unit = {},
 )
+
+@Composable
+private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Long, positionMs: Long): List<SheetOption> {
+    val context = LocalContext.current
+    val preview = choice?.preview()
+    return buildList {
+        add(SheetOption(context.getString(R.string.jf_progress_keep), false,
+            detail = context.getString(R.string.jf_progress_local, formatTime(positionMs), formatTime(startMs))))
+        fun status(label: String, detail: String = "") {
+            add(SheetOption(label, false, detail = detail, enabled = false, isStatus = true))
+        }
+        when {
+            choice?.loading == true -> status(context.getString(R.string.jf_progress_loading))
+            choice == null || preview == null -> status(context.getString(R.string.jf_progress_unavailable))
+            else -> {
+                val date = preview.lastPlayed?.let {
+                    java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)
+                        .withZone(java.time.ZoneId.systemDefault()).format(it)
+                }
+                status(context.getString(if (preview.watched) R.string.jf_progress_watched else R.string.jf_progress_unwatched),
+                    date?.let { context.getString(R.string.jf_progress_last_played, it) }.orEmpty())
+                if (choice.canSeek(preview, positionMs)) {
+                    add(SheetOption(context.getString(R.string.jf_progress_use, formatTime(preview.positionMs)), false,
+                        detail = context.getString(if (preview.positionMs < positionMs) R.string.jf_progress_back
+                            else R.string.jf_progress_forward), onPick = { choice.choose(preview, positionMs) }))
+                } else if (!preview.watched) {
+                    status(context.getString(if (preview.positionMs > 0 && preview.positionMs == positionMs)
+                        R.string.jf_progress_same else R.string.jf_progress_no_position))
+                }
+            }
+        }
+        status(context.getString(R.string.jf_progress_read_only), context.getString(R.string.jf_progress_history))
+    }
+}
 
 private fun chapterOptions(
     chapters: List<PlayerChapter>,

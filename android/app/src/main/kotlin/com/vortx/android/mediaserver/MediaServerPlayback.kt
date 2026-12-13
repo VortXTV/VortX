@@ -52,7 +52,16 @@ internal class MediaServerPlayback(
     // Opaque file identity for in-process switches only. Never inferred from a title or URL.
     val editionHandle: String? = null,
     internal val segmentReader: ServerSegmentReader? = null,
+    private val progressTarget: JellyfinProgressTarget? = null,
 ) : AutoCloseable {
+    internal fun canCheckProgress(durationMs: Long) = kind == MediaServerKind.JELLYFIN &&
+        editionHandle != null && authorization != null && progressTarget?.matchesDuration(durationMs) == true && active()
+
+    internal suspend fun checkProgress(durationMs: Long, sourceCurrent: () -> Boolean): JellyfinProgress? {
+        if (!canCheckProgress(durationMs) || !sourceCurrent()) return null
+        return progressTarget?.read(requireNotNull(authorization), calls) { active() && sourceCurrent() }
+    }
+
     @Volatile private var lastIssue: ServerPlaybackIssue? = null
     val issue: ServerPlaybackIssue? get() = if (closed) null else lastIssue
     @Volatile private var closed = false
