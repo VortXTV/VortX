@@ -3366,6 +3366,9 @@ struct CoreStreamList: View {
 
     @EnvironmentObject private var core: CoreBridge
     @State private var sourceFilter: String? = nil
+    // Best / Size / Seeders order for the listed rows only (Watch still reads the ranked best). Loaded from and
+    // saved to the same stremiox.streaming.defaultSourceSort key iOS/Mac and Android keep.
+    @State private var sourceSort: SourceSortPolicy.Mode = .best
     @State private var sourceRefreshDebounce: Task<Void, Never>? = nil
     @State private var sourceContributionTask: Task<Void, Never>? = nil
     @State private var sourceContributionPolicy = SourceContributionWorkPolicy()
@@ -3606,11 +3609,20 @@ struct CoreStreamList: View {
         // Watch-Now always picks the GLOBAL best, not the best of the first 100.
         var rows: [SourceRow] = []
         rows.reserveCapacity(sourceRenderLimit)
-        buildRows: for g in visible {
-            for row in g.rows {
-                rows.append(row)
-                if rows.count >= sourceRenderLimit { break buildRows }
+        if sourceSort == .best {
+            buildRows: for g in visible {
+                for row in g.rows {
+                    rows.append(row)
+                    if rows.count >= sourceRenderLimit { break buildRows }
+                }
             }
+        } else if showAllSources {
+            // Size and Seeders order the WHOLE filtered list across add-ons (one flat list on this screen),
+            // stable for ties and unknown values last, and only then take the render window. The rows are only
+            // drawn while the list is open, so a collapsed list never pays for the sort.
+            rows = Array(SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,
+                size: { (row: SourceRow) -> Double in StreamRanking.sizeForSort(row.stream) },
+                seeders: { (row: SourceRow) -> Int in StreamRanking.seedersForSort(row.stream) }).prefix(sourceRenderLimit))
         }
         let shownRows = rows
         let visibleCount = visible.reduce(0) { $0 + $1.rows.count }   // total in the filtered view, for "Show more"
@@ -4034,6 +4046,12 @@ struct CoreStreamList: View {
         // title changes (a new list should not inherit the previous title's expanded window).
         .onChange(of: showAllSources, initial: false) { _, _ in if !showAllSources { sourceRenderLimit = Self.sourceWindowInitial } }
         .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceRenderLimit = Self.sourceWindowInitial }
+        .onChange(of: sourceSort, initial: false) { _, _ in
+            sourceRenderLimit = Self.sourceWindowInitial
+            if SourcePreferences.shared.defaultSourceSort != sourceSort.rawValue {
+                SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue
+            }
+        }
         .onChange(of: meta?.libraryId, initial: false) { _, _ in sourceRenderLimit = Self.sourceWindowInitial }
         // Auxiliary contributors carry the exact title/episode token. Each owner clears the old publication
         // before loading a replacement, and SourceListModel checks the same token again before merging.
@@ -4041,6 +4059,7 @@ struct CoreStreamList: View {
             sourcesOwner = NativeDownloadOwner()
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
+            sourceSort = SourceSortPolicy.Mode(key: SourcePreferences.shared.defaultSourceSort)
             AuxiliarySourcePipeline.refresh(
                 target: auxiliaryTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
                 isSignedIn: VortXSyncManager.shared.isSignedIn
@@ -4898,6 +4917,7 @@ struct CoreStreamList: View {
     private func filterBar(_ groups: [CoreStreamSourceGroup], total: Int) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
+                TVSourceSearchControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters, sort: $sourceSort)
                 if groups.count > 1 {
                     Button { randomPlayIntent?.revoke(); sourceFilter = nil } label: { Text("All (\(total))") }
                         .buttonStyle(ChipButtonStyle(selected: sourceFilter == nil))

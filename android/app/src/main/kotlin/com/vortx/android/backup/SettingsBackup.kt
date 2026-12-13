@@ -122,6 +122,9 @@ object SettingsBackup {
         // Network shares are addresses on this device's network with passwords in this device's encrypted
         // store, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
+        // Remember filters belongs to this device (Apple twin lists the same). The pinned engine's website parser
+        // also rejects unknown synced keys. The chips it keeps are per profile, in DEVICE_LOCAL_KEY_PREFIXES.
+        "vortx.streams.rememberQuickFilters",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */
@@ -132,6 +135,8 @@ object SettingsBackup {
         "stremiox.seriesSubtitleMemory.",
         // Per-profile hand subtitle timing (SubtitleTimingMemory), device-local on every app.
         "vortx.subtitleTiming.v3.",
+        // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory); device-local like Apple's.
+        "vortx.streams.savedQuickFilters.",
     )
 
     /** Old Keychain fallback slots contain credentials and must be scrubbed from pulled blobs. */

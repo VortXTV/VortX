@@ -54,9 +54,16 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterIndex
+import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
+import com.vortx.android.sources.SourceSearchQuery
+import com.vortx.android.sources.sortedSources
+import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.SourceSearchField
+import androidx.compose.ui.res.stringResource
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
@@ -167,9 +174,12 @@ private fun TvSourceListContent(
     onUnpin: (SourcePinScope) -> Unit,
 ) {
     val colors = VortXTheme.colors
-    // Section jumps, folding and the render window belong only to this title's remote presentation.
-    var quickFilters by remember(quickFilterScope) { mutableStateOf(SourceQuickFilters()) }
-    val facetIndex = remember(groups) { SourceQuickFilterIndex(groups) }
+    // Section jumps, folding and the render window belong only to this title's remote presentation. With
+    // Remember filters on, a new title or episode opens with this profile's last chips; the search starts empty.
+    val appContext = LocalContext.current.applicationContext
+    val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
+    var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
+    val facetIndex = remember(groups) { SourceQuickFilterIndex(groups, ::sourceSearchFacts) }
     val facetGroups = remember(facetIndex, quickFilters, currentCacheRevision) {
         facetIndex.matchingGroups(quickFilters, currentCacheRevision)
     }
@@ -191,6 +201,15 @@ private fun TvSourceListContent(
     val groupKeys = groups.mapIndexed { index, group -> tvSourceGroupKey(group, index) }
     val groupFocus = remember(groupKeys) { groupKeys.associateWith { FocusRequester() } }
     fun acceptFocus() { focusRevision++ }
+    // A new search shows the list from its top, like a chip change: no stale jump or open pin menu survives it.
+    fun changeSearch(search: SourceSearchQuery) {
+        quickFilters = quickFilters.copy(search = search)
+        pinMenuFor = null
+        renderLimit = TV_SOURCE_WINDOW_INITIAL
+        jumpLease = null
+        jumpGroupKey = null
+        jumpRevision++
+    }
     fun requestJump(key: String?) {
         if (key != null) collapsed = collapsed - key
         jumpGroupKey = key
@@ -237,6 +256,27 @@ private fun TvSourceListContent(
     }
 
     Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+        // Search first, on its own row: center opens the TV keyboard (its microphone takes voice), and Down
+        // leads straight to the sort and filter chips. Clear search is its own focusable chip.
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.onFocusChanged { if (it.hasFocus) acceptFocus() },
+        ) {
+            SourceSearchField(
+                query = quickFilters.search,
+                onChange = ::changeSearch,
+                clearIcon = false,
+                modifier = Modifier.width(TV_SOURCE_SEARCH_WIDTH),
+            )
+            if (quickFilters.search.text.isNotEmpty()) {
+                TvFilterChip(
+                    label = stringResource(R.string.source_search_clear),
+                    selected = false,
+                    onClick = { changeSearch(SourceSearchQuery.EMPTY) },
+                )
+            }
+        }
         TvSourceControlsRow(
             groups = groups,
             sort = sort,
@@ -252,6 +292,7 @@ private fun TvSourceListContent(
             quickFilters = quickFilters,
             onQuickFiltersChange = {
                 quickFilters = it
+                quickFilterMemory.remember(it)
                 pinMenuFor = null
                 renderLimit = TV_SOURCE_WINDOW_INITIAL
                 jumpLease = null
@@ -265,7 +306,8 @@ private fun TvSourceListContent(
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         if (facetCount == 0) Text(
-            text = "No sources match these list filters. Choose All or Reset list filters.",
+            text = if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
+            else "No sources match these list filters. Choose All or Reset list filters.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         // These tabs scroll to a section in the complete ordered list; selecting an add-on never filters
@@ -891,11 +933,7 @@ private fun TvSourceBadge(text: String, tint: Color, onTint: Color, edge: Color?
 /// WITHIN each group (so the add-on grouping survives), with unknown values sinking (sizeForSort 0 /
 /// seedersForSort -1) via the SAME [StreamRanking] helpers the phone list uses.
 private fun tvSortedStreamsInGroup(streams: List<StreamSource>, sort: String): List<StreamSource> =
-    when (sort) {
-        "size" -> streams.sortedByDescending { StreamRanking.sizeForSort(it) }
-        "seeders" -> streams.sortedByDescending { StreamRanking.seedersForSort(it) }
-        else -> streams
-    }
+    sortedSources(streams, sort)
 
 /// A stable LazyColumn key for a rendered [TvSourceItem]: position-prefixed so a decorated / duplicate source
 /// id can never collide, header vs row disambiguated by kind.
@@ -906,6 +944,9 @@ private fun tvSourceItemKey(index: Int, item: TvSourceItem): String = when (item
 
 /// The sort ids/labels, the SAME lowercase persistence keys the phone `defaultSourceSort` stores, so the TV
 /// list opens the way the user last left it and a change written here is read back on the phone.
+/// The search field's width on a 10-foot screen: room for a few words without crowding the Clear search chip.
+private val TV_SOURCE_SEARCH_WIDTH = 480.dp
+
 private val TV_SOURCE_SORT_OPTIONS: List<Pair<String, String>> = listOf(
     "best" to "Best",
     "size" to "Size",

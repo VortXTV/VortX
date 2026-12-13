@@ -66,9 +66,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     func setQuickFilters(_ selection: SourceQuickFilterPolicy.Selection) {
+        let chipsChanged = selection.pills != quickFilterSession.selection.pills
         let snapshot = debridCache?.confirmedCacheSnapshot
         quickFilterCacheCapture = snapshot?.capture
         quickFilterSession.select(selection, cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
+        // Remember filters (off by default): the chips, never the search, for this profile on this device.
+        // Typing in the search changes no chip, so it writes nothing.
+        if chipsChanged { SourceQuickFilterMemory.remember(selection, profile: quickFilterProfileID) }
     }
 
     private func projectQuickFilters() {
@@ -86,7 +90,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         quickFilterIdentity = identity
         quickFilterProfileID = profileID
         quickFilterCacheCapture = snapshot?.capture
-        quickFilterSession.install(index, resetSelection: reset,
+        // A new title, profile or account scope starts from the remembered chips when Remember filters is
+        // on, otherwise from none. The search always starts empty.
+        let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()
+        quickFilterSession.install(index, resetSelection: reset, restoring: restoring,
             cachedHashes: snapshot?.hashes ?? [], cachedUsenetURLs: snapshot?.usenetURLs ?? [])
     }
 
@@ -457,6 +464,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let gen = generation
         let previousQuickFilterIndex = quickFilterIdentity == outputIdentity(for: ctx)
             && quickFilterProfileID == ProfileStore.shared.activeID ? quickFilterSession.index : .empty
+        // A typed search stays through a same-title rebuild, so the rebuild builds the new list's search words
+        // off the main actor. With no search typed they wait for the first keystroke.
+        let quickFilterSearchTyped = quickFilterSession.selection.search.isActive
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
@@ -600,7 +610,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold)
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
-                reportedTags: StreamRanking.flavorTags)
+                reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
+            if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
 
             // Freeze the weak actor reference before the nested Sendable hop;
             // MainActor.run never closes over mutable weak-capture storage.

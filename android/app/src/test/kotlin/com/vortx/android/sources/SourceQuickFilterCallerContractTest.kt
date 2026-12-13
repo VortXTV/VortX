@@ -18,6 +18,19 @@ class SourceQuickFilterCallerContractTest {
         require(from >= 0 && to > from) { "Missing reviewed source boundary" }
         return source.substring(from, to)
     }
+    /** The whole call starting at [start], through its matching closing parenthesis. */
+    private fun call(source: String, start: String): String {
+        val from = source.indexOf(start)
+        require(from >= 0) { "Missing reviewed call" }
+        var depth = 0
+        for (index in from until source.length) {
+            when (source[index]) {
+                '(' -> depth++
+                ')' -> if (--depth == 0) return source.substring(from, index + 1)
+            }
+        }
+        error("Unclosed reviewed call")
+    }
     private fun sha256(text: String) = MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
         .joinToString("") { "%02x".format(it) }
 
@@ -119,7 +132,7 @@ class SourceQuickFilterCallerContractTest {
         val caller = read(main + "ui/screens/DetailScreen.kt")
         val body = between(caller, "private fun SourcesSection(", "/// The render window for the DET-2")
         listOf("quickFilterScope = viewModel to selectedEpisodeId", "remember(quickFilterScope)").forEach { assertTrue(caller.contains(it)) }
-        listOf("SourceQuickFilterIndex(filteredGroups)", "facetIndex.matchingGroups(quickFilters, currentCacheRevision)", "val filtered = facetGroups",
+        listOf("SourceQuickFilterIndex(filteredGroups, ::sourceSearchFacts)", "facetIndex.matchingGroups(quickFilters, currentCacheRevision)", "val filtered = facetGroups",
             "StreamRanking.tiers(filteredGroups)", "StreamRanking.variantOptions(filteredGroups, activeTier)",
             "detailAudioLanguageOptions(filteredGroups)", "copyableSourceLinks(filteredGroups)",
             "onAudioLanguageHintChange(code)", "onPlay(source)", "SourceQuickFilterControls(",
@@ -138,7 +151,7 @@ class SourceQuickFilterCallerContractTest {
         assertTrue(detail.contains("quickFilterScope = viewModel to selectedEpisodeId"))
         assertTrue(detail.contains("currentCacheRevision = maxOf(cacheDisplayRevision, com.vortx.android.debrid.DebridKeys.credentialRevision.value)"))
         assertTrue(detail.contains("val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()"))
-        listOf("quickFilterScope = quickFilterScope", "remember(quickFilterScope)", "SourceQuickFilterIndex(groups)",
+        listOf("quickFilterScope = quickFilterScope", "remember(quickFilterScope)", "SourceQuickFilterIndex(groups, ::sourceSearchFacts)",
             "facetIndex.matchingGroups(quickFilters, currentCacheRevision)",
             "tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey)", "val expandableTotal = facetGroups.mapIndexed",
             "groups = facetGroups", "total = facetCount", "best = best", "No sources match these list filters.").forEach {
@@ -184,5 +197,34 @@ class SourceQuickFilterCallerContractTest {
         }
         assertFalse(policy.contains("NativeProviderAccess.read("))
         assertFalse(policy.contains("currentCredentialRevision("))
+    }
+
+    @Test fun `search reads cached words and remembered chips stay device-local outside the projection`() {
+        val policy = read(main + "sources/SourceQuickFilters.kt")
+        assertTrue(policy.contains("val search: SourceSearchQuery = SourceSearchQuery.EMPTY"))
+        assertTrue(policy.contains("range != null || codec != null || search.isActive"))
+        assertTrue(policy.contains("private val documents by lazy"))
+        assertTrue(policy.contains("if (!query.isActive) return { true }"))
+        val search = read(main + "sources/SourceSearch.kt")
+        listOf("StreamRanking", "SharedPreferences", "Context").forEach { assertFalse(search.contains(it)) }
+        val memory = read(main + "sources/SourceQuickFilterMemory.kt")
+        assertTrue(memory.contains("if (!enabled) return"))
+        assertTrue(memory.contains("val pills = filters.pills"))
+        assertFalse(memory.contains(".search"))
+        val backup = read(main + "backup/SettingsBackup.kt")
+        val deviceLocal = between(backup, "val DEVICE_LOCAL_KEYS: Set<String> = setOf(", "    )")
+        assertTrue(deviceLocal.contains("\"vortx.streams.rememberQuickFilters\""))
+        val deviceLocalPrefixes = between(backup, "private val DEVICE_LOCAL_KEY_PREFIXES = listOf(", "    )")
+        assertTrue(deviceLocalPrefixes.contains("\"vortx.streams.savedQuickFilters.\""))
+        val phone = between(read(main + "ui/screens/DetailScreen.kt"), "private fun SourcesSection(", "/// The render window for the DET-2")
+        val tv = between(read(main + "ui/tv/TvSourceList.kt"), "private fun TvSourceListContent(", "/// Rendering-only leaf:")
+        listOf(phone, tv).forEach { caller ->
+            assertTrue(caller.contains("var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }"))
+            assertTrue(caller.contains("quickFilterMemory.remember(it)"))
+            assertTrue(caller.contains("SourceSearchField("))
+            val field = call(caller, "SourceSearchField(")
+            listOf("onPlay", "onRefresh", "onSortChange", "onAudioLanguageHintChange", "onPin", "quickFilterMemory")
+                .forEach { assertFalse("search field must stay display-only: $it", field.contains(it)) }
+        }
     }
 }

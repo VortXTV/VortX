@@ -136,6 +136,9 @@ struct SettingsView: View {
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as iOS/Mac.
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    // Remember filters: the source list's chips carry to the next title for this profile on this device.
+    // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
+    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
     // New-episode alerts (F5): a local notification at each upcoming episode's air time. Default ON. SAME key
     // the iOS view's NewEpisodeNotifications.enabledKey resolves to ("stremiox.notifyNewEpisodes"); that type
     // lives in a SourcesiOS file the tvOS target does not compile, so tvOS reads the raw key and requests
@@ -1318,6 +1321,15 @@ struct SettingsView: View {
             choiceRow(String(localized: "Compact source rows"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { compactStreamLabels ? "1" : "0" }, set: { compactStreamLabels = ($0 == "1") }))
             Text("Show each source as its parsed quality line (resolution, format, size) instead of the raw release name.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
+            // Remember filters: device-local, per profile; turning it off forgets what was kept.
+            choiceRow(String(localized: "Remember filters"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { rememberQuickFilters ? "1" : "0" }, set: { (value: String) in
+                          rememberQuickFilters = (value == "1")
+                          if !rememberQuickFilters { SourceQuickFilterMemory.forgetAll() }
+                      }))
+            Text("Keep your Cache, range and codec choices in the source list for the next title, for this profile on this Apple TV. The search always starts empty.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
             // Pinned sources: long-press a source on any title to pin it; this clears them all. Shown only
