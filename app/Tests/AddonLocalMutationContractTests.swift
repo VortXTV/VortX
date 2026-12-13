@@ -41,9 +41,6 @@ let installer = section(bridge, from: "func installAddonConfirmed", until: "stru
 let hydration = section(bridge, from: "func hydrateAddonsFromAccount", until: "/// The native host presentation schema version.")
 let syncDown = section(sync, from: "func syncDown(force: Bool = false, credentialCapture suppliedCapture:", until: "// MARK: - Account owns everything")
 let warmHydration = section(syncDown, from: "case .warmHydrate:", until: "case .apply:")
-let nativeAcknowledgement = section(syncDown,
-    from: "guard await NativeForegroundSyncPolicy.mayAcknowledgeDocument(",
-    until: "        withRemoteApplySuppressed {")
 
 check(bridge.contains("MirrorSettings.mirrorAddons ? mirrored : local"),
       "mirror-off selects local core mutation actions")
@@ -72,19 +69,45 @@ check(syncDown.contains("AddonSyncPullPolicy.decision(")
         && !warmHydration.contains("pullDocVersionedRetrying(")
         && syncDown.components(separatedBy: "CoreBridge.shared.hydrateAddonsFromAccount(").count == 2,
       "equal-document warm hydration reuses one pulled document under the current owner policy")
-check(occursBefore("guard isCurrent(capture), dataKey == capturedDataKey, !providerSettlement.superseded,",
-                   "guard await NativeForegroundSyncPolicy.mayAcknowledgeDocument(", in: syncDown)
-        && occursBefore("if !providerSettlement.completed {",
-                        "guard await NativeForegroundSyncPolicy.mayAcknowledgeDocument(", in: syncDown)
+
+// Keep each receipt in its own phase so an unrelated guard elsewhere cannot satisfy the check.
+let acknowledge = "guard await NativeForegroundSyncPolicy.mayAcknowledgeDocument("
+let stamp = "lastSyncedVersion = max(lastSyncedVersion, pulled.version)"
+let remember = "rememberCompletedNativeReceive(version: pulled.version, capture: capture, target: nativeCommittedTarget)"
+let providerPending = section(syncDown, from: "if !providerSettlement.completed {", until: acknowledge)
+    .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+let nativeAcknowledgement = section(syncDown, from: acknowledge, until: "var receivedProviderSettlement: CompletedReceivedProviders?")
+    .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+let settlement = section(syncDown, from: "var receivedProviderSettlement: CompletedReceivedProviders?", until: stamp)
+    .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+let publication = section(syncDown, from: stamp, until: remember)
+    .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+check(occursBefore("guard cloudAuthority.isCurrent, isCurrent(capture), dataKey == capturedDataKey, !providerSettlement.superseded,",
+                   "if !providerSettlement.completed {", in: syncDown)
+        && occursBefore("if !providerSettlement.completed {", acknowledge, in: syncDown)
+        && providerPending.hasSuffix("} return false }")
         && nativeAcknowledgement.contains("nativeDocumentCommitted: nativeAccountDocumentCommitted")
-        && nativeAcknowledgement.contains("nativeCommittedTarget.map { CoreBridge.shared.nativePlaybackTargetIsCurrent($0) }")
-        && nativeAcknowledgement.contains("ensureSession: { await self.ensureNativeCheckpoint(credentialCapture: capture) }")
-        && nativeAcknowledgement.contains("self.commitOwnerHistoryPulled(plaintext: plaintext, version: pulled.version,")
-        && nativeAcknowledgement.contains("self.commitNativePulledDocument(pulled.doc, capture: capture)")
-        && occursBefore("guard await NativeForegroundSyncPolicy.mayAcknowledgeDocument(",
-                        "lastSyncedVersion = max(lastSyncedVersion, pulled.version)", in: syncDown)
-        && occursBefore("lastSyncedVersion = max(lastSyncedVersion, pulled.version)",
-                        "rememberCompletedNativeReceive(version: pulled.version, capture: capture, target: nativeCommittedTarget)", in: syncDown),
+        && nativeAcknowledgement.contains("isCurrent: { cloudAuthority.isCurrent && self.isCurrent(capture) && "
+            + "(nativeCommittedTarget.map { CoreBridge.shared.nativePlaybackTargetIsCurrent($0) } ?? true)")
+        && nativeAcknowledgement.contains("ensureSession: { guard cloudAuthority.isCurrent else { return false } "
+            + "return await self.ensureNativeCheckpoint(credentialCapture: capture, cloudRead: cloudAuthority) }")
+        && nativeAcknowledgement.contains("commitDocument: { do { try cloudAuthority.withActive {}")
+        && nativeAcknowledgement.contains("let accepted = try await self.commitOwnerHistoryPulled(plaintext: plaintext, "
+            + "version: pulled.version, observation: observation, capture: capture, cloudAuthority: cloudAuthority)")
+        && nativeAcknowledgement.contains("nativeCommittedTarget = accepted.target } else { "
+            + "nativeCommittedTarget = try await self.commitNativePulledDocument(pulled.doc, originalPlaintext: pulled.plaintext, "
+            + "revision: pulled.version, capture: capture, cloudAuthority: cloudAuthority)")
+        && nativeAcknowledgement.contains(") else { return false } guard cloudAuthority.isCurrent, isCurrent(capture), dataKey == capturedDataKey, "
+            + "backupUploadFailure != .upgradeRequired, let committedTarget = nativeCommittedTarget else { return false }")
+        && syncDown.components(separatedBy: stamp).count == 2
+        && occursBefore(acknowledge, stamp, in: syncDown)
+        && occursBefore("receivedProviderSettlement = settleReceivedProviders(receivedProviders, target: committedTarget, authority: cloudAuthority)",
+                        "guard let receivedProviderSettlement, (try? cloudAuthority.withActive {}) != nil, "
+                            + "receivedProviderTargetIsCurrent(receivedProviders, target: committedTarget) else { return false }", in: settlement)
+        && settlement.contains("withRemoteApplySuppressed { guard cloudAuthority.isCurrent, isCurrent(capture) else { return }")
+        && occursBefore(stamp, remember, in: syncDown)
+        && publication.contains("guard let completionAuthority = finishReceivedProviderApply(receivedProviderSettlement, "
+            + "authority: cloudAuthority) else { return false }"),
       "new-document acknowledgement follows settled providers and a current committed native target")
 
 let refreshView = section(view, from: "private struct EditAddonURLView:", until: "    private func update()")
