@@ -11,6 +11,7 @@ import { onSessionAuthority } from "./vault";
 import { viewerStorageChanged } from "./viewerLocal";
 import { captionEditor, captionRows, sample } from "./captionStyle";
 import { mountCaptions } from "./captionRenderer";
+import { captureLegacyTarget, hasRtl, repairLegacyCaptions } from "./legacyCaptions";
 import {
   advanceAutoSkip,
   autoSkipState,
@@ -830,6 +831,24 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       (focused.value === "slower" && rate <= 0.5))) focused.value = String(rate);
     refocus(settingsMenu, focused);
   };
+  // The Timing snapshot identifies an app file. Only its exact, sole showing track is editable.
+  let repair: ReturnType<typeof repairLegacyCaptions> = null;
+  let repairTarget: ReturnType<typeof captureLegacyTarget> = null;
+  let repairRetired = false;
+  const clearRepair = () => { repair?.restore(); repair = null; };
+  const timingSnapshot = (): TimingSnapshot | null => {
+    const snapshot = ctx.timing?.() ?? null;
+    const active = snapshot?.active;
+    if (!snapshot || !active?.track) { clearRepair(); return snapshot; }
+    const showing = Array.from(video.textTracks).filter(t =>
+      t.mode === "showing" && ["captions", "subtitles", "forced"].includes(t.kind));
+    if (disposed || showing.length !== 1 || showing[0] !== active.track || !(ctx.canSeek?.() ?? true)) {
+      clearRepair();
+      return { ...snapshot, active: null };
+    }
+    if (repair && (repair.target.track !== active.track || !repair.target.current())) clearRepair();
+    return repair ? { ...snapshot, active: { ...active, cues: repair.cues } } : snapshot;
+  };
   const buildSubsMenu = () => {
     const focused = focusedItem(subsMenu);
     if (timing.view() !== "main") {
@@ -845,6 +864,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const rows = [{ label: "Off", value: "-1", active: !anyShowing }].concat(
       tracks.map((t, i) => ({ label: t.label || (t.language || `Track ${i + 1}`).toUpperCase(), value: String(i), active: t.mode === "showing" })),
     );
+    const active = timingSnapshot()?.active;
+    repairTarget = !repairRetired && active?.track && (repair || hasRtl(active.cues))
+      ? repair?.target ?? captureLegacyTarget(active.track) : null;
+    const legacy = repairTarget ? `<button type="button" class="pl-menu-item" data-action="player-legacy-rtl"
+      role="menuitemcheckbox" aria-checked="${!!repair}">Repair reversed Arabic or Hebrew · ${repair ? "On" : "Off"}
+      <span class="pl-menu-detail">This track only. Switch off to restore the original text.</span></button>` : "";
     const s = captions.look();
     const sizeRows = SUB_SIZES.map((z) => ({ label: z.label, value: String(z.scale), active: Math.abs(s.subtitleScale - z.scale) < 0.05 }));
     const background = s.backing === "auto" ? s.subtitleEdge !== "outline" : s.backing !== "0";
@@ -858,7 +883,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       : "";
     subsMenu.innerHTML =
       `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${menuItems(rows, "player-subtitle")}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
-      timing.groupMarkup(anyShowing) +
+      legacy + timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
       `<div class="pl-menu-h">Subtitle style</div>${sample(s)}<p class="caption-note">${renderer.status() ||
@@ -875,7 +900,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video,
     menu: subsMenu,
     earBar,
-    snapshot: () => ctx.timing?.() ?? null,
+    snapshot: timingSnapshot,
     act: (action) => ctx.onTimingAction?.(action) ?? false,
     notice: (text) => showTimingNotice(text),
     renderMenu: () => {
@@ -884,6 +909,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     closeMenus: () => closeMenus(),
     restoreFocus: () => $("pl-subs-btn")?.focus(),
   });
+  const trackChanged = () => {
+    if (disposed || (!repair && openMenu !== "subs")) return;
+    timing.sync();
+    if (openMenu === "subs") buildSubsMenu();
+  };
+  const retireRepair = () => {
+    repairRetired = true;
+    repairTarget = null;
+    clearRepair();
+    trackChanged();
+  };
+  const offRepair = onSessionAuthority(retireRepair);
+  window.addEventListener?.("vortx:profile-changed", retireRepair);
+  window.addEventListener?.("vortx:addons-changed", trackChanged);
+  video.textTracks?.addEventListener?.("change", trackChanged);
+  video.textTracks?.addEventListener?.("removetrack", trackChanged);
   $("pl-settings-btn")!.addEventListener("click", () => {
     endHold();
     const show = openMenu !== "settings";
@@ -983,6 +1024,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       buildSettingsMenu();
     } else if (action === "player-speed") {
       if (openMenu === "settings" && settingsMenu.contains(btn) && !btn.hasAttribute("disabled")) chooseSpeed(value);
+    } else if (action === "player-legacy-rtl") {
+      if (disposed || openMenu !== "subs" || !subsMenu.contains(btn)) return;
+      const active = timingSnapshot()?.active;
+      if (!repairTarget || active?.track !== repairTarget.track || !repairTarget.current()) {
+        buildSubsMenu();
+        return;
+      }
+      if (repair) {
+        if (repair.restore(true)) repair = null;
+        else showTimingNotice("Could not restore this subtitle. Try again.");
+      } else {
+        repair = repairLegacyCaptions(repairTarget, active.cues);
+        if (!repair) showTimingNotice("This subtitle could not be repaired.");
+      }
+      buildSubsMenu();
     } else if (action === "player-subtitle") {
       const track = subtitleChoices[Number(value)];
       if (value === "-1") ctx.onSelectSubtitle(null);
@@ -1378,6 +1434,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const refreshViewer = (event: StorageEvent) => {
     if (!viewerStorageChanged(event)) return;
+    retireRepair();
     refreshSpeed();
     renderer.refresh();
   };
@@ -1505,6 +1562,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       subtitleFileInput?.removeEventListener("change", onSubtitleFilePicked);
       host.removeEventListener("dragover", onFileDragOver);
       host.removeEventListener("drop", onFileDrop);
+      offRepair();
+      window.removeEventListener?.("vortx:profile-changed", retireRepair);
+      window.removeEventListener?.("vortx:addons-changed", trackChanged);
+      video.textTracks?.removeEventListener?.("change", trackChanged);
+      video.textTracks?.removeEventListener?.("removetrack", trackChanged);
+      clearRepair();
       timing.dispose();
     },
   };
