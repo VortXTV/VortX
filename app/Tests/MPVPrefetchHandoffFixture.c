@@ -4,11 +4,21 @@
 // rewrite VortX's per-load options and issue the same-URL replace before keep-open and prefetch-playlist go off.
 // Modes: "vortx" and "vortx-resume" (the replace carries loadFile's per-file start= option) must reuse the open;
 // "control-demuxer-change" and "control-wrong-url" must not, proving the fixture can see a dropped prefetch.
+// "disarm-at-eof" arms, lets mpv start the prefetch, and at eof-reached disarms in the controller's order (the
+// appended entry removed FIRST, then keep-open and prefetch-playlist off): mpv must end the file once with
+// END_FILE eof and never start the appended entry. "unarmed-end" never arms: the file ends once with END_FILE eof.
+// For those two the probe sends a marker request at the disarm, so the runner can check the server log for any
+// open of the appended URL after it.
 #include <mpv/client.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 static double now(void) {
     struct timespec t;
@@ -63,6 +73,106 @@ static int cache_eof(mpv_handle *m) {
     return eof;
 }
 
+// One GET of /mark-<what> on the fixture server, answered before this returns, so the server log orders it
+// against every request mpv makes before and after.
+static int mark(const char *base, const char *what) {
+    int port = atoi(base + 17);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0 || port <= 0) return -1;
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    char request[128];
+    int length = snprintf(request, sizeof(request),
+                          "GET /mark-%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", what);
+    int status = connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0
+        || write(fd, request, (size_t)length) != length ? -1 : 0;
+    char reply[256];
+    while (status == 0 && read(fd, reply, sizeof(reply)) > 0) {}
+    close(fd);
+    printf("MARK %s status=%d\n", what, status);
+    return status;
+}
+
+// playlist-remove takes an index: find the appended entry by the id loadfile returned, as the controller does.
+static int remove_entry(mpv_handle *m, int64_t id) {
+    int64_t count = 0;
+    if (mpv_get_property(m, "playlist-count", MPV_FORMAT_INT64, &count) < 0) return -1;
+    for (int64_t index = 0; index < count; ++index) {
+        char name[64];
+        int64_t entry = -1;
+        snprintf(name, sizeof(name), "playlist/%lld/id", (long long)index);
+        if (mpv_get_property(m, name, MPV_FORMAT_INT64, &entry) < 0 || entry != id) continue;
+        char text[32];
+        snprintf(text, sizeof(text), "%lld", (long long)index);
+        const char *remove[] = {"playlist-remove", text, NULL};
+        int status = mpv_command(m, remove);
+        printf("WRITE playlist-remove index=%s id=%lld status=%d\n", text, (long long)id, status);
+        return status;
+    }
+    return -1;
+}
+
+static int64_t entry_id(mpv_node *result) {
+    if (result->format != MPV_FORMAT_NODE_MAP || !result->u.list) return -1;
+    for (int i = 0; i < result->u.list->num; ++i) {
+        mpv_node *value = &result->u.list->values[i];
+        if (!strcmp(result->u.list->keys[i], "playlist_entry_id") && value->format == MPV_FORMAT_INT64)
+            return value->u.int64;
+    }
+    return -1;
+}
+
+// The end of a file the app did not hand off: "disarm-at-eof" (arm, then the controller's disarm at eof-reached)
+// and "unarmed-end". Exactly one START_FILE (the playing file) and one END_FILE, with reason eof.
+static int end_without_handoff(mpv_handle *m, const char *base, const char *appended, int arm, double start) {
+    int loaded = 0, armed = 0, disarmed = 0, starts = 0, ends = 0, eof_ends = 0;
+    int64_t entry = -1;
+    double ended_at = 0;
+    while (now() - start < 30) {
+        mpv_event *event = mpv_wait_event(m, 0.1);
+        if (event->event_id == MPV_EVENT_SHUTDOWN) break;
+        if (event->event_id == MPV_EVENT_START_FILE) {
+            starts += 1;
+            printf("EVENT %.3f start-file count=%d\n", now() - start, starts);
+        } else if (event->event_id == MPV_EVENT_FILE_LOADED && !loaded) {
+            loaded = 1;
+            printf("EVENT %.3f file-loaded episode=1\n", now() - start);
+            if (arm) {
+                if (set(m, "prefetch-playlist", "yes") < 0 || set(m, "keep-open", "always") < 0
+                    || set(m, "keep-open-pause", "no") < 0) return 80;
+                const char *append[] = {"loadfile", appended, "append", NULL};
+                mpv_node result = {0};
+                if (mpv_command_ret(m, append, &result) < 0) return 81;
+                entry = entry_id(&result);
+                mpv_free_node_contents(&result);
+                if (entry < 0) return 82;
+                armed = 1;
+            }
+        } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE && armed && !disarmed) {
+            mpv_event_property *property = event->data;
+            if (property->format == MPV_FORMAT_FLAG && *(int *)property->data) {
+                printf("EVENT %.3f eof-reached kept-open\n", now() - start);
+                if (mark(base, "disarm") < 0) return 83;
+                // The controller's disarm: the entry goes FIRST, or keep-open=no would let mpv advance into it.
+                if (remove_entry(m, entry) < 0) return 84;
+                if (set(m, "keep-open", "no") < 0 || set(m, "prefetch-playlist", "no") < 0) return 85;
+                disarmed = 1;
+            }
+        } else if (event->event_id == MPV_EVENT_END_FILE) {
+            mpv_event_end_file *end = event->data;
+            ends += 1;
+            if (end->reason == MPV_END_FILE_REASON_EOF) eof_ends += 1;
+            ended_at = now();
+            printf("EVENT %.3f end-file reason=%d count=%d\n", now() - start, (int)end->reason, ends);
+        }
+        // Wait past the end for a late START_FILE of the appended entry or a second end.
+        if (ended_at > 0 && now() - ended_at > 1.5) break;
+    }
+    printf("RESULT armed=%d disarmed=%d starts=%d ends=%d eofEnds=%d\n", armed, disarmed, starts, ends, eof_ends);
+    if (arm && !disarmed) return 86;
+    return starts == 1 && ends == 1 && eof_ends == 1 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4 || strncmp(argv[1], "http://127.0.0.1:", 17) || strncmp(argv[2], "http://127.0.0.1:", 17)) return 64;
     const char *mode = argv[3];
@@ -70,7 +180,9 @@ int main(int argc, char **argv) {
     int wrong_url = !strcmp(mode, "control-wrong-url");
     int resume = !strcmp(mode, "vortx-resume");
     int expects_reuse = resume || !strcmp(mode, "vortx");
-    if (!demuxer_change && !wrong_url && !expects_reuse) return 64;
+    int disarm_at_eof = !strcmp(mode, "disarm-at-eof");
+    int unarmed_end = !strcmp(mode, "unarmed-end");
+    if (!demuxer_change && !wrong_url && !expects_reuse && !disarm_at_eof && !unarmed_end) return 64;
     char other[1024];
     snprintf(other, sizeof(other), "%s?other", argv[2]);
     const char *handoff_url = wrong_url ? other : argv[2];
@@ -93,6 +205,11 @@ int main(int argc, char **argv) {
     mpv_free(version);
 
     if (per_load_writes(m) < 0 || replace(m, argv[1], 0) < 0 || post_load_writes(m) < 0) return 69;
+    if (disarm_at_eof || unarmed_end) {
+        int status = end_without_handoff(m, argv[1], argv[2], disarm_at_eof, now());
+        mpv_terminate_destroy(m);
+        return status;
+    }
     int loaded = 0, armed = 0, lowered = 0, handed = 0, used = 0, dropped_options = 0, dropped_url = 0;
     double start = now(), handoff_at = 0, open_ms = -1;
     while (now() - start < 60) {

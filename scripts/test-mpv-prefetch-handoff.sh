@@ -5,6 +5,9 @@
 #   vortx-resume            the same, with loadFile's per-file start= option on the replace
 #   control-demuxer-change  must drop it (proves the probe sees a drop caused by a demuxer option write)
 #   control-wrong-url       must drop it (proves the probe sees a wrong-URL drop)
+#   disarm-at-eof           arms, then disarms at eof-reached in the controller's order: one END_FILE eof, no
+#                           START_FILE of the appended entry, and no open of its URL after the disarm marker
+#   unarmed-end             never arms: one END_FILE eof and no request for any other episode
 # Usage: scripts/test-mpv-prefetch-handoff.sh <support xcframework artifacts dir> <vendor GPL artifacts dir>
 # The support dir holds the remaining MPVKit xcframeworks (Libass, Libssl, MoltenVK, ...), for example the
 # package artifacts the Xcode project resolved. Everything built here is deleted on exit.
@@ -86,14 +89,29 @@ done
 base="http://127.0.0.1:$port"
 
 failures=0
-for mode in vortx vortx-resume control-demuxer-change control-wrong-url; do
+for mode in vortx vortx-resume control-demuxer-change control-wrong-url disarm-at-eof unarmed-end; do
   : > "$work/server.log.$mode"
   before="$(wc -l < "$work/server.log")"
+  second="$base/ep2.mkv"
+  # The modes that end without a handoff append the undelayed copy, so every request of its prefetch lands
+  # well before the end of the playing file and any later open is mpv starting the entry.
+  if [[ "$mode" == disarm-at-eof || "$mode" == unarmed-end ]]; then second="$base/ep3.mkv"; fi
   status=0
-  "$work/probe" "$base/ep1.mkv" "$base/ep2.mkv" "$mode" > "$work/$mode.log" 2>&1 || status=$?
+  "$work/probe" "$base/ep1.mkv" "$second" "$mode" > "$work/$mode.log" 2>&1 || status=$?
   tail -n "+$((before + 1))" "$work/server.log" > "$work/server.log.$mode"
-  grep -E '^(RUNTIME|EVENT|RESULT|LOG)' "$work/$mode.log" || true
+  grep -E '^(RUNTIME|EVENT|RESULT|LOG|MARK)' "$work/$mode.log" || true
   sed 's/^/SERVER /' "$work/server.log.$mode"
+  if [[ "$status" == 0 && "$mode" == disarm-at-eof ]]; then
+    grep -q 'path=/mark-disarm' "$work/server.log.$mode" || status=90
+    prefetched="$(sed -n '1,/path=\/mark-disarm/p' "$work/server.log.$mode" | grep -c 'path=/ep3.mkv' || true)"
+    reopened="$(sed -n '/path=\/mark-disarm/,$p' "$work/server.log.$mode" | grep -c 'path=/ep3.mkv' || true)"
+    # The disarm is of a prefetch mpv had started, and nothing opens the appended URL after it.
+    if [[ "$status" == 0 && "$prefetched" -lt 1 ]]; then status=91; fi
+    if [[ "$status" == 0 && "$reopened" != 0 ]]; then status=92; fi
+  fi
+  if [[ "$status" == 0 && "$mode" == unarmed-end ]] && grep -qE 'path=/ep[23]\.mkv' "$work/server.log.$mode"; then
+    status=93
+  fi
   if [[ "$status" == 0 ]]; then
     echo "PASS  $mode"
   else

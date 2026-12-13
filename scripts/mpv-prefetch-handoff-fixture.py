@@ -3,7 +3,8 @@
 
 Serves the two synthetic episodes in --root with byte ranges on 127.0.0.1 only. Every request for the second
 episode waits --open-delay seconds before answering, so a cold open is visibly slow and a reused prefetch is not.
-Prints "PORT <n>" first, then one "REQUEST" line per request.
+/ep3.mkv serves the second episode without the delay, for the modes that end without a handoff. Prints "PORT <n>"
+first, then one "REQUEST" line per request, a probe's /mark-<what> marker included.
 """
 import argparse
 import os
@@ -12,7 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-EPISODES = {"/ep1.mkv": "ep1.mkv", "/ep2.mkv": "ep2.mkv"}
+EPISODES = {"/ep1.mkv": "ep1.mkv", "/ep2.mkv": "ep2.mkv", "/ep3.mkv": "ep2.mkv"}
 
 
 def handler(root, delayed_path, delay, started):
@@ -24,12 +25,12 @@ def handler(root, delayed_path, delay, started):
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
+            requested = self.headers.get("Range", "")
+            print(f"REQUEST t={time.monotonic() - started:.3f} path={self.path} range={requested or '-'}", flush=True)
             name = EPISODES.get(path)
             if name is None:
                 self.send_error(404)
                 return
-            requested = self.headers.get("Range", "")
-            print(f"REQUEST t={time.monotonic() - started:.3f} path={self.path} range={requested or '-'}", flush=True)
             if path == delayed_path:
                 time.sleep(delay)
             with open(os.path.join(root, name), "rb") as media:
