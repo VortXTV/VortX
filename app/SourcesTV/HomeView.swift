@@ -350,6 +350,10 @@ struct HomeView: View {
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
         .onReceive(account.$email) { _ in refreshTopPicks() }
+        .onReceive(MediaServerStore.shared.objectWillChange) { _ in
+            Task { @MainActor in mediaServerRails.refresh() }
+        }
+        .onValueChange(of: MediaServerOwner.current) { _ in mediaServerRails.refresh() }
         // A same-slot credential replacement can retain the same email and isSignedIn=true. The
         // non-secret account-boundary generation is published by StremioAccount and is the refresh edge
         // for that replacement; CoreBridge rotates its settled binding before a history receipt is accepted.
@@ -612,6 +616,9 @@ struct HomeView: View {
             }
         case .mediaServers:
             // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby servers.
+            ForEach(mediaServerRails.notices) { notice in
+                Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
+            }
             ForEach(mediaServerRails.rails) { rail in
                 StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
             }

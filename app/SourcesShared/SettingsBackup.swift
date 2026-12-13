@@ -153,6 +153,11 @@ enum SettingsBackup {
     /// VortXSyncManager writes on push and applies on pull. The blob was never its transport.
     static let deviceLocalKeyPrefixes: [String] = [
         "vortx.sync.",
+        // Never move an install identity, legacy unclaimed collection or private
+        // account partition through generic settings. Only verified account
+        // settlement may restore a server grant.
+        "vortx.mediaServers.",
+        "vortx.mediaserver.",
         // Per-account receipt that THIS device converted legacy account data into its native store.
         // A peer's receipt must not suppress this device's conversion or appear as a user settings edit.
         "vortx.native.legacyConversion.",
@@ -329,7 +334,13 @@ enum SettingsBackup {
         else {
             throw RestoreError.corruptPayload
         }
-        return fileDomain(pairs, badgeOwnerPrefix: badgeOwnerPrefix)
+        var domain = fileDomain(pairs, badgeOwnerPrefix: badgeOwnerPrefix)
+        // The received-provider overlap check still needs the exact prior rows
+        // and tombstones. Keep these two readable without applying them locally.
+        for key in ["vortx.mediaServers.list", "vortx.mediaServers.removed"] {
+            domain[key] = pairs[key]
+        }
+        return domain
     }
 
     /// The file panel can remain open after the exporting account leaves.
@@ -488,6 +499,7 @@ enum SettingsBackup {
     static func restore(from data: Data, skipping dirtyKeys: Set<String> = [],
                         excluding excludedKeys: Set<String> = [], badgeOwnerPrefix: String? = nil) throws -> Int {
         let pairs = try decodeDomain(from: data, badgeOwnerPrefix: badgeOwnerPrefix)
+            .filter { !$0.key.hasPrefix("vortx.mediaServers.") }
             .filter { dirtyKeys.isEmpty || !dirtyKeys.contains(migratedKey($0.key)) }
             .filter { !excludedKeys.contains(migratedKey($0.key)) }
         var restoredConsent: Bool?
@@ -529,7 +541,7 @@ enum SettingsBackup {
     /// have applied nothing, so the baseline it stamps is empty too.
     static func appliedKeys(from data: Data, excluding excludedKeys: Set<String> = []) -> Set<String> {
         guard let pairs = try? decodeDomain(from: data) else { return [] }
-        return Set(pairs.keys.map(migratedKey).filter { !excludedKeys.contains($0) })
+        return Set(pairs.keys.map(migratedKey).filter { !excludedKeys.contains($0) && !$0.hasPrefix("vortx.mediaServers.") })
     }
 
     /// Re-read the restored `UserDefaults` into every store that caches it at init, so a restore is actually

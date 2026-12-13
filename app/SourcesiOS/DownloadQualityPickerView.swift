@@ -29,12 +29,17 @@ struct DownloadQualityPickerView: View {
     private var candidates: [CoreStream] {
         StreamRanking.rankedCandidates(request.groups, continuity: request.continuity,
                                        pin: request.pin, debridCachedHashes: request.providers.hashes)
+            .filter { $0.mediaServerPlaybackURL == nil }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().overlay(Theme.Palette.hairline)
+            if request.groups.contains(where: { $0.streams.contains { $0.mediaServerPlaybackURL != nil } }) {
+                Text("Personal server sources are playback only. Download permission could not be verified.")
+                    .font(Theme.Typography.label).padding(Theme.Space.md)
+            }
             if candidates.isEmpty {
                 emptyState
             } else {
@@ -263,7 +268,8 @@ final class DownloadPickCoordinator: ObservableObject {
                        providers: DebridProviderSnapshot,
                        meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner) {
         guard owner.ownsDevice else { return }
-        let fallbacks = rankedCandidates.filter { !sameSource($0, chosen) }
+        guard chosen.mediaServerPlaybackURL == nil else { return }
+        let fallbacks = rankedCandidates.filter { $0.mediaServerPlaybackURL == nil && !sameSource($0, chosen) }
         Task { @MainActor [weak self] in
             await self?.launch([chosen] + fallbacks, providers: providers, meta: meta, episode: episode, replacing: nil, owner: owner)
         }

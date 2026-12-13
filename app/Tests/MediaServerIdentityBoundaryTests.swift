@@ -8,14 +8,7 @@
 //     app/Tests/MediaServerIdentityBoundaryTests.swift && /tmp/media-server-identity-boundary
 
 import Foundation
-
-@propertyWrapper
-struct Published<Value> {
-    var wrappedValue: Value
-    init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
-}
-
-protocol ObservableObject: AnyObject {}
+import Combine
 
 struct CoreStream: Codable, Equatable, Sendable {
     var name: String?
@@ -25,6 +18,7 @@ struct CoreStream: Codable, Equatable, Sendable {
     var nzbUrl: String?
     var vortxProvider: String?
     var behaviorHints: [String: String]?
+    var mediaServerPlaybackURL: URL?
 }
 
 struct CoreStreamSourceGroup: Equatable, Sendable {
@@ -41,6 +35,20 @@ struct MediaServerHit: Sendable, Equatable {
     let resolution: Int?
     let sizeBytes: Int64?
     let streamURL: URL
+    var playbackRoute: URL?
+}
+
+struct MediaServerOwner: Hashable, Sendable {
+    let revision = UUID()
+    @MainActor static var current: Self? = Self()
+    @MainActor static let credentialRejected = PassthroughSubject<UUID, Never>()
+    @MainActor static var rejected = Set<UUID>()
+    @MainActor func allows(_ id: UUID) -> Bool { Self.current == self && !Self.rejected.contains(id) }
+    @MainActor func expired(_ id: UUID) {
+        guard self == Self.current else { return }
+        Self.rejected.insert(id)
+        Self.credentialRejected.send(id)
+    }
 }
 
 @MainActor
@@ -158,7 +166,8 @@ struct MediaServerIdentityBoundaryTests {
             MediaServerHit(
                 serverId: UUID(), serverName: "Test Server", fileName: "movie.mkv",
                 container: "mkv", resolution: 1080, sizeBytes: 1_024,
-                streamURL: URL(string: "https://server.example/movie.mkv")!
+                streamURL: URL(string: "https://server.example/movie.mkv?ApiKey=test-key")!,
+                playbackRoute: URL(string: "http://127.0.0.1:18000/jellyfin/fixture-ticket")!
             )
         ]
         let source = MediaServerSource()
@@ -167,6 +176,12 @@ struct MediaServerIdentityBoundaryTests {
         for _ in 0..<1_000 where source.groups.isEmpty {
             await Task.yield()
         }
+        let mapped = source.groups.first?.streams.first
+        expect(mapped?.url?.hasPrefix("vortx-media://") == true &&
+               mapped?.url?.contains("server.example") == false && mapped?.url?.contains("test-key") == false &&
+               mapped?.url?.contains("fixture-ticket") == false &&
+               mapped?.mediaServerPlaybackURL?.lastPathComponent == "fixture-ticket",
+               "source identity discloses neither server, token nor loopback ticket")
         expect(MediaServerCoordinator.shared.calls == 1
                && source.publishedTarget == validMedia
                && !source.groups.isEmpty,
@@ -208,6 +223,11 @@ struct MediaServerIdentityBoundaryTests {
             container: "mkv", resolution: 1080, sizeBytes: 1_024,
             streamURL: URL(string: "https://server.example/cached.mkv")!
         )
+        let deniedHit = MediaServerHit(
+            serverId: UUID(), serverName: "Denied Server", fileName: "denied.mkv",
+            container: "mkv", resolution: 720, sizeBytes: 512,
+            streamURL: URL(string: "https://server.example/denied.mkv")!
+        )
         let lateHit = MediaServerHit(
             serverId: UUID(), serverName: "Late Server", fileName: "late.mkv",
             container: "mkv", resolution: 720, sizeBytes: 512,
@@ -225,7 +245,7 @@ struct MediaServerIdentityBoundaryTests {
             await Task.yield()
         }
         let cachedBRequest = MediaServerCoordinator.shared.scriptedRequestIDs()[0]
-        MediaServerCoordinator.shared.releaseScripted(cachedBRequest, hits: [cachedHit])
+        MediaServerCoordinator.shared.releaseScripted(cachedBRequest, hits: [cachedHit, deniedHit])
         for _ in 0..<1_000 where revisitSource.groups.isEmpty {
             await Task.yield()
         }
@@ -234,6 +254,11 @@ struct MediaServerIdentityBoundaryTests {
         await Task.yield()
         expect(MediaServerCoordinator.shared.scriptedRequestIDs().count == 1,
                "repeated media-server cache hits do not duplicate transport")
+        let beforeExpiry = revisitSource.epoch
+        MediaServerOwner.current?.expired(deniedHit.serverId)
+        expect(revisitSource.groups.map(\.addon) == [cachedHit.serverName] &&
+               revisitSource.epoch > beforeExpiry && revisitSource.publishedTarget == cachedTarget,
+               "an individual denial immediately withdraws that source and preserves its authorised sibling")
 
         revisitSource.refresh(imdb: "tt0903747", season: 1, episode: 3,
                               title: "Test", publicationTarget: uncachedTarget)
@@ -249,7 +274,7 @@ struct MediaServerIdentityBoundaryTests {
         let ownerAfterCachedReplacement = revisitSource.ownerStateForTesting
         expect(ownerAfterCachedReplacement.inFlightKey == nil
                && !ownerAfterCachedReplacement.hasTask
-               && !revisitSource.groups.isEmpty,
+               && revisitSource.groups.map(\.addon) == [cachedHit.serverName],
                "cached media-server replacement cancels A and clears its owner state before publishing B")
 
         revisitSource.refresh(imdb: "tt0903747", season: 1, episode: 3,
@@ -267,12 +292,27 @@ struct MediaServerIdentityBoundaryTests {
         for _ in 0..<100 { await Task.yield() }
         expect(revisitSource.groups.isEmpty,
                "late canceled media-server A cannot publish after A is revisited")
-        MediaServerCoordinator.shared.releaseScripted(freshARequest, hits: [freshHit])
+        MediaServerCoordinator.shared.releaseScripted(freshARequest, hits: [freshHit, deniedHit])
         for _ in 0..<1_000 where revisitSource.groups.isEmpty {
             await Task.yield()
         }
-        expect(!revisitSource.groups.isEmpty,
-               "fresh revisited media-server A publishes only after its own completion")
+        expect(revisitSource.groups.map(\.addon) == [freshHit.serverName],
+               "fresh revisited media-server A publishes only after its own completion and skips a rejected server")
+        MediaServerOwner.current = MediaServerOwner()
+        expect(revisitSource.publishedTarget == nil,
+               "old profile loses typed publication immediately before a refresh")
+        revisitSource.refresh(imdb: "tt0903747", season: 1, episode: 3,
+                              title: "Test", publicationTarget: uncachedTarget)
+        for _ in 0..<1_000 where MediaServerCoordinator.shared.scriptedRequestIDs().count < 4 {
+            await Task.yield()
+        }
+        expect(revisitSource.groups.isEmpty && MediaServerCoordinator.shared.scriptedRequestIDs().count == 4,
+               "owner rotation misses the previous profile's cached result")
+        MediaServerOwner.current = nil
+        MediaServerCoordinator.shared.releaseScripted(MediaServerCoordinator.shared.scriptedRequestIDs()[3], hits: [freshHit])
+        for _ in 0..<1_000 where revisitSource.ownerStateForTesting.hasTask { await Task.yield() }
+        expect(revisitSource.groups.isEmpty && revisitSource.publishedTarget == nil,
+               "unsettled owner drops the result before group publication")
         print("ALL PASS")
     }
 }

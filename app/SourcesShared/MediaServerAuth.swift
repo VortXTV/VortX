@@ -20,6 +20,8 @@ enum MediaServerAuthError: Error, LocalizedError, Equatable {
         switch self {
         case .badURL:   return "That server address does not look valid."
         case .network(let m): return m
+        case .http(401): return "Sign-in failed. Check your server credentials."
+        case .http(403): return "Access denied by the server."
         case .http(let c): return "The server returned an error (HTTP \(c))."
         case .timedOut: return "Timed out waiting for you to authorize."
         case .cancelled: return "Cancelled."
@@ -60,11 +62,39 @@ enum MediaServerAuth {
         "MediaBrowser Client=\"VortX\", Device=\"VortX\", DeviceId=\"\(MediaServerStore.deviceId)\", Version=\"\(appVersion)\""
     }
 
-    private static func session(timeout: TimeInterval = 15) -> URLSession {
+    /// Never forward a personal-server password, PIN secret or token to a redirect target.
+    final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    static let client: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = timeout
-        cfg.timeoutIntervalForResource = timeout + 15
-        return URLSession(configuration: cfg)
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.urlCache = nil
+        #if MEDIA_SERVER_FIXTURES
+        cfg.protocolClasses = [ServerFixture.self]
+        #endif
+        return URLSession(configuration: cfg, delegate: NoRedirect(), delegateQueue: nil)
+    }()
+
+    static func jellyfinHeader(token: String) -> String? {
+        guard !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) && ![34, 44, 92].contains($0) })
+        else { return nil }
+        return "\(embyAuthHeader), Token=\"\(token)\""
+    }
+
+    static func safeLabel(_ text: String?, token: String) -> String? {
+        guard let text, !text.isEmpty, !text.contains(token),
+              text.range(of: #"(?:api[_-]?key|token|secret|authorization)\s*[:=]|://"#, options: [.caseInsensitive, .regularExpression]) == nil
+        else { return nil }
+        return text
     }
 
     private static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
@@ -154,11 +184,11 @@ enum MediaServerAuth {
             let ordered = conns.sorted { a, b in
                 func rank(_ c: Resource.Conn) -> Int { (c.local == true) ? 0 : ((c.relay == true) ? 2 : 1) }
                 return rank(a) < rank(b)
-            }.compactMap { $0.uri }.filter { !$0.isEmpty }
+            }.compactMap { $0.uri }.compactMap(MediaServerResolve.normalizedBase)
             let reachable = await probeReachable(ordered, token: token)
-            let urls = reachable.isEmpty ? ordered : reachable
+            let urls = (reachable.isEmpty ? ordered : reachable).compactMap(MediaServerResolve.normalizedBase)
             guard !urls.isEmpty else { continue }
-            out.append(PlexServerCandidate(machineId: machineId, name: r.name ?? "Plex", accessToken: token, urls: urls))
+            out.append(PlexServerCandidate(machineId: machineId, name: safeLabel(r.name, token: token) ?? "Plex", accessToken: token, urls: urls))
         }
         return out
     }
@@ -173,7 +203,7 @@ enum MediaServerAuth {
             req.timeoutInterval = 4
             req.setValue(token, forHTTPHeaderField: "X-Plex-Token")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let (_, response) = try? await session(timeout: 4).data(for: req),
+            if let (_, response) = try? await client.data(for: req),
                (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true {
                 reachable.append(uri)
             }
@@ -189,7 +219,7 @@ enum MediaServerAuth {
         var req = URLRequest(url: url)
         req.setValue(embyAuthHeader, forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard let (data, response) = try? await session().data(for: req),
+        guard let (data, response) = try? await client.data(for: req),
               (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true else { return false }
         // The endpoint returns a bare `true` / `false`.
         if let b = try? JSONDecoder().decode(Bool.self, from: data) { return b }
@@ -211,11 +241,15 @@ enum MediaServerAuth {
         let (data, response) = try await run(req)
         try ensureOK(response)
         let r = try decode(Resp.self, from: data)
+        guard !r.secret.isEmpty, (4...12).contains(r.code.utf8.count),
+              r.code.utf8.allSatisfy({ (48...57).contains($0) }), !r.code.contains(r.secret)
+        else { throw MediaServerAuthError.decode }
         return QuickConnectInit(secret: r.secret, code: r.code)
     }
 
     /// Poll Quick Connect until the user authorizes it, then exchange for an access token. Honors cancellation.
-    static func jellyfinAwaitQuickConnect(base: String, secret: String, interval: TimeInterval = 3, expiresIn: TimeInterval = 300) async throws -> MediaServerAuthResult {
+    static func jellyfinAwaitQuickConnect(base: String, secret: String, interval: TimeInterval = 3, expiresIn: TimeInterval = 300,
+                                        pendingApproval: @MainActor @Sendable () -> Void = {}) async throws -> MediaServerAuthResult {
         guard let root = MediaServerResolve.normalizedBase(base) else { throw MediaServerAuthError.badURL }
         let deadline = Date().addingTimeInterval(expiresIn)
         struct ConnectResp: Decodable { let authenticated: Bool?
@@ -228,11 +262,13 @@ enum MediaServerAuth {
                 var req = URLRequest(url: url)
                 req.setValue(embyAuthHeader, forHTTPHeaderField: "Authorization")
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
-                if let (data, response) = try? await session().data(for: req),
-                   (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
-                   let r = try? JSONDecoder().decode(ConnectResp.self, from: data), r.authenticated == true {
-                    return try await jellyfinAuthenticateWithQuickConnect(root: root, secret: secret)
-                }
+                let (data, response) = try await run(req)
+                try Task.checkCancellation()
+                try ensureOK(response)
+                guard let approved = try decode(ConnectResp.self, from: data).authenticated
+                else { throw MediaServerAuthError.decode }
+                if approved { return try await jellyfinAuthenticateWithQuickConnect(root: root, secret: secret) }
+                await pendingApproval()
             }
             try await Task.sleep(nanoseconds: UInt64(max(1, interval) * 1_000_000_000))
         }
@@ -290,10 +326,10 @@ enum MediaServerAuth {
             enum CodingKeys: String, CodingKey { case accessToken = "AccessToken", user = "User", serverId = "ServerId" }
         }
         let r = try decode(AuthResp.self, from: data)
-        guard let token = r.accessToken, !token.isEmpty else { throw MediaServerAuthError.decode }
+        guard let token = r.accessToken, jellyfinHeader(token: token) != nil else { throw MediaServerAuthError.decode }
         let info = await publicServerInfo(base: base)
         return MediaServerAuthResult(accessToken: token, userId: r.user?.id ?? "",
-                                     serverId: r.serverId ?? info?.id, serverName: info?.name)
+                                     serverId: r.serverId ?? info?.id, serverName: safeLabel(info?.name, token: token))
     }
 
     /// `GET /System/Info/Public` -> (id, name). Best-effort, nil on any failure.
@@ -303,7 +339,7 @@ enum MediaServerAuth {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         struct Info: Decodable { let id: String?; let serverName: String?
             enum CodingKeys: String, CodingKey { case id = "Id", serverName = "ServerName" } }
-        guard let (data, response) = try? await session().data(for: req),
+        guard let (data, response) = try? await client.data(for: req),
               (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
               let info = try? JSONDecoder().decode(Info.self, from: data) else { return nil }
         return (info.id, info.serverName)
@@ -312,9 +348,9 @@ enum MediaServerAuth {
     // MARK: - Low-level
 
     private static func run(_ req: URLRequest) async throws -> (Data, URLResponse) {
-        do { return try await session().data(for: req) }
+        do { return try await client.data(for: req) }
         catch is CancellationError { throw MediaServerAuthError.cancelled }
-        catch { throw MediaServerAuthError.network(error.localizedDescription) }
+        catch { throw MediaServerAuthError.network("Could not reach the server.") }
     }
 
     private static func ensureOK(_ response: URLResponse) throws {

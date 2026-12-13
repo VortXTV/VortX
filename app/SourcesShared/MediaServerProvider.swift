@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// Native in-client MEDIA-SERVER resolution: turn an IMDb id (or title+year) into a DIRECT, streamable
 /// HTTPS URL from a personal media server the user runs (Jellyfin / Emby / Plex), so a title the user
@@ -68,6 +69,8 @@ struct MediaServerHit: Sendable, Equatable {
     let resolution: Int?
     /// The playable direct-play URL (static stream of the original file).
     let streamURL: URL
+    /// A short-lived, loopback-only route for the authenticated original file.
+    var playbackRoute: URL?
     /// The originating server's stable id + display name (badging + source group identity).
     let serverId: UUID
     let serverName: String
@@ -80,7 +83,8 @@ struct MediaServerHit: Sendable, Equatable {
 enum MediaServerError: Error, Equatable {
     case noServer
     case invalidConfig          // missing/garbage base URL or credentials
-    case authFailed             // 401/403 from the server
+    case authFailed             // 401 from the server
+    case accessDenied           // 403 is not proof of invalid credentials or pending approval
     case notFound               // no item matched
     case providerError(String)  // network/decode/other server-reported failure
 }
@@ -105,6 +109,20 @@ protocol MediaServerProviding: Sendable {
 // MARK: - Shared helpers
 
 enum MediaServerResolve {
+    /// A loopback host is shared with unrelated streams. Match only the
+    /// exact route attached to the selected source in this player session.
+    static func playbackFailure(selected: URL?, active: URL?) -> String? {
+        guard let selected, let active,
+              selected.absoluteString.utf8.elementsEqual(active.absoluteString.utf8) else { return nil }
+        return String(localized: "This server file didn’t load. Check server access or choose another source.")
+    }
+
+    static func validID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.count <= 128 && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45
+        }
+    }
+
     /// Normalize a user-pasted base URL: trim, drop a trailing slash, require an http(s) scheme. Returns nil
     /// when it cannot be made into a usable root (so callers fail soft as `.invalidConfig`).
     static func normalizedBase(_ raw: String) -> String? {
@@ -112,7 +130,9 @@ enum MediaServerResolve {
         guard !s.isEmpty else { return nil }
         while s.hasSuffix("/") { s.removeLast() }
         guard let u = URL(string: s), let scheme = u.scheme?.lowercased(),
-              scheme == "http" || scheme == "https", u.host != nil else { return nil }
+              scheme == "http" || scheme == "https", let host = u.host, !host.isEmpty,
+              u.user == nil, u.password == nil, u.query == nil, u.fragment == nil,
+              !s.contains("\\"), (1...65535).contains(u.port ?? 80) else { return nil }
         return s
     }
 
@@ -128,10 +148,8 @@ enum MediaServerResolve {
 
 // MARK: - Jellyfin provider
 
-/// Jellyfin native resolver. Base is the user's server root; auth via an API key sent as the
-/// `Authorization: MediaBrowser Token="..."` header (Jellyfin's documented scheme; only `Token` is required
-/// for API-key auth, the other fields are advisory client metadata). The direct file URL additionally carries
-/// `?api_key=` because the player fetches it without our header.
+/// The original file is retrieved using a single MediaBrowser header on the
+/// linked-file route. Only Emby retains its legacy direct transport.
 ///
 /// Lookup: `GET /Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=ProviderIds,Path,MediaSources&
 /// AnyProviderIdEquals=imdb.{ttId}`. IMPORTANT: `AnyProviderIdEquals` is honored by the server but has a known
@@ -140,15 +158,7 @@ enum MediaServerResolve {
 /// series we resolve the SERIES by its IMDb id, then query its episodes (`ParentId` + `IncludeItemTypes=Episode`)
 /// and pick the SxEy child by `ParentIndexNumber`/`IndexNumber`.
 ///
-/// Stream URL: `GET /Videos/{itemId}/stream?static=true&mediaSourceId={id}&container={ext}&api_key={key}`, the
-/// static direct-play endpoint (original file, no transcode). Resolution/container come from the item's first
-/// `MediaSources` entry. NOTE: spec-derived + compile-verified, NOT live-verified (needs a real Jellyfin server);
-/// inert until the play-path wiring calls it.
 actor JellyfinProvider: MediaServerProviding {
-    /// Jellyfin AND Emby share this REST surface (same `/Items` query, `AnyProviderIdEquals`, `/Videos/{id}/
-    /// stream?static=true`, and `X-Emby-Token` auth), so ONE actor serves both: the coordinator builds it for
-    /// `.jellyfin` and `.emby` alike and `kind` is taken from the config. This is the plan's "Jellyfin-family
-    /// core" without a near-empty second file.
     nonisolated let kind: MediaServerKind
     private let base: String
     private let apiKey: String
@@ -161,17 +171,16 @@ actor JellyfinProvider: MediaServerProviding {
     init?(config: MediaServerConfig) {
         guard config.kind == .jellyfin || config.kind == .emby,
               let base = MediaServerResolve.normalizedBase(config.baseURL),
-              !config.apiKey.isEmpty else { return nil }
+              !config.apiKey.isEmpty,
+              config.kind == .emby || (MediaServerAuth.jellyfinHeader(token: config.apiKey) != nil
+                  && MediaServerResolve.validID(config.userId)) else { return nil }
         self.kind = config.kind
         self.base = base
         self.apiKey = config.apiKey
         self.userId = config.userId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.serverId = config.id
-        self.serverName = config.displayName
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: cfg)
+        self.serverName = MediaServerAuth.safeLabel(config.displayName, token: config.apiKey) ?? config.kind.rawValue
+        self.session = MediaServerAuth.client
     }
 
     // MARK: Decodable shapes (only the fields we read)
@@ -321,26 +330,28 @@ actor JellyfinProvider: MediaServerProviding {
     /// build the static direct-play URL.
     private func hit(for item: Item) throws -> MediaServerHit {
         let source = item.mediaSources?.first
-        let container = source?.container
+        let container = MediaServerAuth.safeLabel(source?.container, token: apiKey)
         let resolution = source?.mediaStreams?.first(where: { $0.type?.lowercased() == "video" })?.height
         guard let url = streamURL(itemId: item.id, mediaSourceId: source?.id, container: container) else {
             throw MediaServerError.providerError("bad stream url")
         }
         let coarseType = (item.type?.lowercased() == "episode") ? "episode" : "movie"
         // File name from the source Path (last component), so the quality parser sees remux / HDR / codec tags.
-        let fileName = source?.path.map { ($0 as NSString).lastPathComponent }
+        let fileName = MediaServerAuth.safeLabel(source?.path.map { ($0 as NSString).lastPathComponent }, token: apiKey)
         return MediaServerHit(kind: kind, itemId: item.id, name: item.name ?? item.id, type: coarseType,
                               container: container, resolution: resolution, streamURL: url,
                               serverId: serverId, serverName: serverName, sizeBytes: source?.size, fileName: fileName)
     }
 
-    /// `GET /Videos/{itemId}/stream?static=true[&mediaSourceId=][&container=]&api_key=`, static direct play.
+    /// The Jellyfin locator carries no credential, including before route registration.
     private func streamURL(itemId: String, mediaSourceId: String?, container: String?) -> URL? {
-        guard var comps = URLComponents(string: "\(base)/Videos/\(itemId)/stream") else { return nil }
+        guard MediaServerResolve.validID(itemId),
+              !itemId.contains(apiKey), mediaSourceId?.contains(apiKey) != true,
+              var comps = URLComponents(string: "\(base)/Videos/\(itemId)/stream") else { return nil }
         var q = [URLQueryItem(name: "static", value: "true")]
         if let mediaSourceId { q.append(URLQueryItem(name: "mediaSourceId", value: mediaSourceId)) }
         if let container, !container.isEmpty { q.append(URLQueryItem(name: "container", value: container)) }
-        q.append(URLQueryItem(name: "api_key", value: apiKey))
+        if kind == .emby { q.append(URLQueryItem(name: "api_key", value: apiKey)) }
         comps.queryItems = q
         return comps.url
     }
@@ -358,22 +369,60 @@ actor JellyfinProvider: MediaServerProviding {
         comps.queryItems = q
         guard let url = comps.url else { throw MediaServerError.invalidConfig }
         let resp: ItemsResponse = try await get(url)
-        return resp.items ?? []
+        guard let items = resp.items else { throw MediaServerError.providerError("missing items") }
+        return items
     }
 
     private func get<T: Decodable>(_ url: URL) async throws -> T {
         var req = URLRequest(url: url)
-        // Jellyfin's documented API-key scheme; only Token is required, the rest is advisory client metadata.
-        req.setValue("MediaBrowser Token=\"\(apiKey)\", Client=\"VortX\", Device=\"VortX\", Version=\"1\"",
-                     forHTTPHeaderField: "Authorization")
-        // Legacy fallback header for older servers that don't parse the scheme (harmless on modern ones).
-        req.setValue(apiKey, forHTTPHeaderField: "X-Emby-Token")
+        if kind == .jellyfin {
+            guard let header = MediaServerAuth.jellyfinHeader(token: apiKey) else { throw MediaServerError.invalidConfig }
+            req.setValue(header, forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue("MediaBrowser Token=\"\(apiKey)\", Client=\"VortX\", Device=\"VortX\", Version=\"1\"",
+                         forHTTPHeaderField: "Authorization")
+            req.setValue(apiKey, forHTTPHeaderField: "X-Emby-Token")
+        }
+        guard !Task.isCancelled, await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
         let (data, response) = try await session.data(for: req)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 || code == 403 { throw MediaServerError.authFailed }
+        if code == 401 { throw MediaServerError.authFailed }
+        if code == 403 { throw MediaServerError.accessDenied }
         guard (200...299).contains(code) else { throw MediaServerError.providerError("HTTP \(code)") }
         do { return try JSONDecoder().decode(T.self, from: data) }
         catch { throw MediaServerError.providerError("decode: \(error.localizedDescription)") }
+    }
+}
+
+/// A restored server list, a relink with the same identifiers or an A→B→A
+/// profile switch all retire the previous request and cache owner.
+struct MediaServerOwner: Hashable, Sendable {
+    let target: PlaybackMutationTarget
+    let revision: UUID
+
+    @MainActor static var current: Self? {
+        let profiles = ProfileStore.shared
+        let target = PlaybackMutationTarget.capture(core: .shared)
+        guard !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let profile = profiles.active, !profile.isKids, !ProfileStore.activeIsKids(),
+              profile.isOwner || !profile.usesOwnAccount,
+              case .native(let binding?) = target, binding.profileID == profile.id,
+              target.stillOwnsCurrentContext(core: .shared) else { return nil }
+        let store = MediaServerStore.shared
+        guard store.isCurrent else { return nil }
+        return Self(target: target, revision: store.grantRevision)
+    }
+
+    @MainActor func allows(_ id: UUID) -> Bool {
+        self == Self.current && MediaServerStore.shared.servers.contains { $0.id == id && !$0.needsReauth }
+    }
+
+    @MainActor static let credentialRejected = PassthroughSubject<UUID, Never>()
+
+    @MainActor func expired(_ id: UUID) {
+        guard allows(id) else { return }
+        MediaServerStore.shared.markNeedsReauth(id: id)
+        Self.credentialRejected.send(id)
     }
 }
 
@@ -387,7 +436,10 @@ actor JellyfinProvider: MediaServerProviding {
 final class MediaServerCoordinator {
     static let shared = MediaServerCoordinator()
 
-    private var providers: [any MediaServerProviding] = []
+    @TaskLocal private static var admission: (@MainActor @Sendable () -> Bool)?
+    static func requestAllowed() -> Bool { admission?() ?? false }
+
+    private var providers: [(UUID, any MediaServerProviding)] = []
     private var installedConfiguration: [MediaServerConfig] = []
 
     /// (Re)build providers from the given configs. Call after a config changes (the future Settings surface
@@ -396,9 +448,9 @@ final class MediaServerCoordinator {
         installedConfiguration = configs
         providers = configs.compactMap { config in
             switch config.kind {
-            // Jellyfin AND Emby share the same REST surface + X-Emby-Token auth, so one actor serves both.
-            case .jellyfin, .emby: return JellyfinProvider(config: config)
-            case .plex: return PlexProvider(config: config)
+            // The two services share a REST surface but use distinct authentication.
+            case .jellyfin, .emby: return JellyfinProvider(config: config).map { (config.id, $0) }
+            case .plex: return PlexProvider(config: config).map { (config.id, $0) }
             }
         }
     }
@@ -415,22 +467,31 @@ final class MediaServerCoordinator {
     /// provider fails soft: a thrown error from one server is dropped, not propagated, so one bad server can't
     /// sink the others.
     func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?) async -> [MediaServerHit] {
+        guard let owner = MediaServerOwner.current else { return [] }
+        let configs = MediaServerStore.shared.configs()
+        if installedConfiguration != configs { reload(configs: configs) }
         guard !providers.isEmpty else { return [] }
         let snapshot = providers
-        return await withTaskGroup(of: MediaServerHit?.self) { group in
-            for provider in snapshot {
+        let found = await withTaskGroup(of: MediaServerHit?.self) { group in
+            for (serverID, provider) in snapshot {
                 group.addTask {
-                    do {
-                        if let imdb, !imdb.isEmpty,
-                           let hit = try await provider.findByImdb(imdb, season: season, episode: episode) {
-                            return hit
+                    await Self.$admission.withValue({ owner.allows(serverID) }) {
+                        do {
+                            if let imdb, !imdb.isEmpty,
+                               let hit = try await provider.findByImdb(imdb, season: season, episode: episode) {
+                                return hit
+                            }
+                            guard !Task.isCancelled, await MediaServerOwner.current == owner else { return nil }
+                            if let title, !title.isEmpty {
+                                return try await provider.findByTitle(title, year: year, season: season, episode: episode)
+                            }
+                            return nil
+                        } catch MediaServerError.authFailed {
+                            await owner.expired(serverID)
+                            return nil
+                        } catch {
+                            return nil   // fail soft: a flaky/unreachable server never breaks the others
                         }
-                        if let title, !title.isEmpty {
-                            return try await provider.findByTitle(title, year: year, season: season, episode: episode)
-                        }
-                        return nil
-                    } catch {
-                        return nil   // fail soft: a flaky/unreachable server never breaks the others
                     }
                 }
             }
@@ -438,5 +499,28 @@ final class MediaServerCoordinator {
             for await hit in group { if let hit { hits.append(hit) } }
             return hits
         }
+        var ready: [MediaServerHit] = []
+        for var hit in found {
+            guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
+            guard owner.allows(hit.serverId) else { continue }
+            if hit.kind == .jellyfin {
+                let id = hit.serverId
+                guard let config = installedConfiguration.first(where: { $0.id == id && $0.kind == .jellyfin }),
+                      let root = MediaServerResolve.normalizedBase(config.baseURL),
+                      let file = try? await PinnedHTTPClient.jellyfinFile(base: root, itemID: hit.itemId, url: hit.streamURL),
+                      owner == MediaServerOwner.current, !Task.isCancelled else { continue }
+                let linked = CommunityStreamGateway.LinkedFile(file: file, current: { owner.allows(id) },
+                    credential: {
+                        guard owner.allows(id), let token = MediaServerStore.shared.token(for: id) else { return nil }
+                        return MediaServerAuth.jellyfinHeader(token: token)
+                    }, report: { status in
+                        if status == 401 { owner.expired(id) }
+                    })
+                guard let route = try? await CommunityStreamGateway.shared.registerJellyfin(linked) else { continue }
+                hit.playbackRoute = route
+            }
+            ready.append(hit)
+        }
+        return owner == MediaServerOwner.current && !Task.isCancelled ? ready : []
     }
 }

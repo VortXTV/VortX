@@ -2805,7 +2805,9 @@ struct iOSDetailView: View {
     /// separated, for pasting into a debrid panel or another player. Torrent sources with no direct URL are
     /// skipped (they only resolve through the embedded server at play time).
     private func copyAllLinks(_ groups: [CoreStreamSourceGroup]) {
-        let urls = groups.flatMap { $0.streams }.compactMap { $0.playableURL?.absoluteString }
+        let urls = groups.flatMap { $0.streams }.compactMap {
+            $0.mediaServerPlaybackURL == nil ? $0.playableURL?.absoluteString : nil
+        }
         guard !urls.isEmpty else { return }
         let text = urls.joined(separator: "\n")
         #if os(macOS)
@@ -8485,7 +8487,7 @@ struct iOSSourceList: View {
                     sourcePlayerMenu(stream, url, origin: origin)
                     Divider()
                     pinMenu(origin, stream)
-                    if let download {
+                    if let download, stream.mediaServerPlaybackURL == nil {
                         Button {
                             if let downloadWithAddon { downloadWithAddon(stream, url, addon) }
                             else { download(stream, url) }
@@ -8494,7 +8496,9 @@ struct iOSSourceList: View {
                 }
                 // A visible per-row Download affordance (the context menu carries the same action for
                 // discoverability). `#if !os(tvOS)`-gated implicitly by the optional closure being nil there.
-                if let download {
+                if download != nil, stream.mediaServerPlaybackURL != nil {
+                    Text("Server download permission could not be verified.").font(Theme.Typography.label)
+                } else if let download {
                     let key = url.absoluteString
                     Button {
                         if let downloadWithAddon { downloadWithAddon(stream, url, addon) }
