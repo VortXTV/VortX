@@ -33,6 +33,7 @@ import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
 import com.vortx.android.engine.AutomaticAccess
 import com.vortx.android.engine.FailedReleaseRows
 import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.engine.serverEpisode
 import com.vortx.android.engine.TvSeriesPlan
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticSuccessor
@@ -804,6 +805,29 @@ class DetailViewModel(
     private val _serverDownload = MutableStateFlow<ServerDownloadPrompt?>(null)
     internal val serverDownload = _serverDownload.asStateFlow()
     private var preparingOriginal: Job? = null
+
+    /** The shortcut only projects already displayed rows for the selected foreground request. */
+    internal suspend fun currentServerCopies(target: String?, rows: List<StreamSource>): Set<StreamSource> {
+        val native = repo as? NativeCatalogRepository ?: return emptySet()
+        val detail = (_meta.value as? UiState.Success)?.data ?: return emptySet()
+        val request = sourceRequestFence.currentToken() ?: return emptySet()
+        val viewer = PlaybackOwnerEpoch.capture() ?: return emptySet()
+        if (detail.id != metaId || detail.type != type || detail.hasEpisodeChoices) return emptySet()
+        val episode = when (type) {
+            MediaType.MOVIE -> if (target == null || target == detail.id) null else return emptySet()
+            MediaType.SERIES -> detail.serverEpisode(target) ?: return emptySet()
+            else -> return emptySet()
+        }
+        fun current() = request.targetId == target && _selectedEpisodeId.value == target &&
+            PlaybackOwnerEpoch.isCurrent(viewer) && isRouteAdmissionCurrent() &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+            (_meta.value as? UiState.Success)?.data === detail
+        if (!current()) return emptySet()
+        val eligible = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            native.currentServerCopies(detail.id, episode, rows)
+        }
+        return if (current()) eligible else emptySet()
+    }
 
     internal fun dismissServerDownload() {
         preparingOriginal?.cancel()

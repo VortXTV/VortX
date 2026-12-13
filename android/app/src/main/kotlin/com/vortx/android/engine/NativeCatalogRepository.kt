@@ -52,6 +52,24 @@ import kotlinx.coroutines.isActive
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Server lookups use title + coordinates. Opaque video IDs are fine, but an explicit tuple must
+ * agree, and two possible videos for the same slot cannot safely identify one server episode. */
+internal fun MetaDetail.serverEpisode(target: String?): Episode? {
+    if (type != MediaType.SERIES || hasEpisodeChoices || id.isBlank() || target.isNullOrBlank() ||
+        target == id || target.trim() != target) return null
+    val row = videos.singleOrNull { it.id == target } ?: return null
+    if (row.season <= 0 || row.episode <= 0 ||
+        videos.singleOrNull { it.season == row.season && it.episode == row.episode } !== row) return null
+    val head = target.substringBeforeLast(':', "")
+    val parent = head.substringBeforeLast(':', "")
+    val season = head.substringAfterLast(':')
+    val number = target.substringAfterLast(':')
+    if (target.startsWith("$id:") || (':' in head && season.all(Char::isDigit) && number.all(Char::isDigit))) {
+        if (parent != id || season.toIntOrNull() != row.season || number.toIntOrNull() != row.episode) return null
+    }
+    return row
+}
+
 /** Exact ProfilePlayback projection, including a clocked rewind at zero; never synthesizes an episode. */
 internal fun nativeContinueWatchingItem(item: JSONObject, saved: List<MetaItem>): MetaItem {
     val id = item.getString("metaId")
@@ -1279,10 +1297,10 @@ internal class NativeCatalogRepository(
     ): Flow<StreamLoadUpdate> = flow {
         check(!detail.hasEpisodeChoices)
         val context = sourceContext(detail.type, detail.id, episodeId, null, prepared = false)
-        val episode = detail.videos.singleOrNull { it.id == episodeId }
-        val eligible = !parental(context.read) && when (detail.type) {
+        val episode = detail.serverEpisode(episodeId)
+        val eligible = !parental(context.read) && detail.id.isNotBlank() && when (detail.type) {
             MediaType.MOVIE -> episodeId == null || episodeId == detail.id
-            MediaType.SERIES -> episode != null && episode.season > 0 && episode.episode > 0
+            MediaType.SERIES -> episode != null
             else -> false
         }
         val selections = if (eligible && context.isCurrent())
@@ -2123,23 +2141,40 @@ internal class NativeCatalogRepository(
             }
         } }
     } }.getOrDefault(false)
+    private fun SourceContext.serverBinding(source: StreamSource, episode: Episode?): SourceBinding? {
+        val token = source.nativePlaybackToken ?: return null
+        val binding = synchronized(this@NativeCatalogRepository) { bindings[token] } ?: return null
+        val identity = binding.context
+        if (prepared || downloadOnly || binding.server == null || binding.owner != read.owner ||
+            identity.contentId != id || identity.videoId != (episode?.id ?: id) ||
+            identity.season != episode?.season || identity.episode != episode?.episode ||
+            (type == MediaType.SERIES) != (episode != null)) return null
+        return binding
+    }
+
+    private fun SourceContext.stillPublished(source: StreamSource, binding: SourceBinding): Boolean =
+        synchronized(this@NativeCatalogRepository) {
+            foregroundSources === this && bindings[source.nativePlaybackToken] === binding &&
+                latestGroups.any { source in it.streams }
+        }
+
+    /** Read the native owner once off the UI thread. The list never receives a playable or a grant. */
+    internal fun currentServerCopies(contentId: String, episode: Episode?, rows: List<StreamSource>): Set<StreamSource> {
+        val context = synchronized(this) { foregroundSources } ?: return emptySet()
+        if (context.id != contentId || !context.isCurrent()) return emptySet()
+        return rows.filterTo(linkedSetOf()) { source ->
+            val binding = context.serverBinding(source, episode) ?: return@filterTo false
+            binding.server?.accepts(source) { context.stillPublished(source, binding) } == true
+        }
+    }
+
     /** A download candidate may only come from the exact, still-published foreground version.
      * It supplies metadata to a separate authorisation check, never a playback URL to the downloader. */
     internal fun serverOriginal(source: StreamSource, episode: Episode?): MediaServerOriginal? {
-        val token = source.nativePlaybackToken ?: return null
         val context = synchronized(this) { foregroundSources } ?: return null
-        val binding = synchronized(this) { context.bindings[token] } ?: return null
-        val server = binding.server ?: return null
-        val identity = binding.context
-        if (context.prepared || context.downloadOnly || binding.owner != context.read.owner ||
-            identity.contentId != context.id || identity.videoId != (episode?.id ?: context.id) ||
-            identity.season != episode?.season || identity.episode != episode?.episode ||
-            (context.type == MediaType.SERIES) != (episode != null)) return null
-        return server.originalDownload(source) {
-            context.isCurrent() && synchronized(this) {
-                foregroundSources === context && context.bindings[token] === binding &&
-                    context.latestGroups.any { source in it.streams }
-            }
+        val binding = context.serverBinding(source, episode) ?: return null
+        return binding.server?.originalDownload(source) {
+            context.isCurrent() && context.stillPublished(source, binding)
         }
     }
 

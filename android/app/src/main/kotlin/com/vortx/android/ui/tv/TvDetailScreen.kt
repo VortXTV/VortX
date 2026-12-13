@@ -78,6 +78,7 @@ import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
+import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.TorBoxWaitAnnouncer
 import com.vortx.android.ui.components.rememberTorBoxWaitRows
@@ -383,6 +384,7 @@ private fun TvDetailContent(
     // episode below retargets the hero Watch/Resume + the source list, exactly as the phone screen does.
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
+    val pickerState = rememberSourcePicker(viewModel, detail, selectedEpisodeId, streamsState)
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
     var focusRestoreEpisodeId by remember(detail.id) { mutableStateOf<String?>(null) }
@@ -755,7 +757,8 @@ private fun TvDetailContent(
                     )
                 }
                 TvSourceList(
-                    streamsState = streamsState,
+                    streamsState = pickerState,
+                    onFilterServerCopies = onManualAction,
                     torrentLabel = torrentLabel,
                     releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,

@@ -996,6 +996,35 @@ class NativeNzbSourcesTest {
         assertEquals(2024, nativeNzbSearch(MetaDetail("tt123456", MediaType.MOVIE, "Fixture", releaseInfo = "2024"), MediaType.MOVIE, "tt123456", null)!!.year)
     }
 
+    @Test fun serverEpisodeRequiresAnUnambiguousSlotAndAnAgreeingExplicitIdentity() {
+        val ep = Episode("tt123456:1:2", "Second", 1, 2)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))
+        assertEquals(ep, detail.serverEpisode(ep.id))
+        val opaque = ep.copy(id = "opaque-video")
+        assertEquals(opaque, detail.copy(videos = listOf(opaque)).serverEpisode(opaque.id))
+        val tmdb = ep.copy(id = "tmdb:9876:1:2")
+        assertEquals(tmdb, detail.copy(id = "tmdb:9876", videos = listOf(tmdb)).serverEpisode(tmdb.id))
+        for (target in listOf("", " ", detail.id, "tt123456:1:3", "tt123456:2:2", "tt999999:1:2",
+            "tt123456:1:bad", "tt123456:1:2:3", "tt123456:1:2 ", "tt123456:1:999999999999999")) {
+            assertNull(detail.copy(videos = listOf(ep.copy(id = target))).serverEpisode(target))
+        }
+        assertNull(detail.copy(videos = listOf(ep, opaque)).serverEpisode(ep.id))
+        assertNull(detail.copy(videos = listOf(ep, ep.copy(episode = 3))).serverEpisode(ep.id))
+    }
+
+    @Test fun contradictoryEpisodeSkipsPrivateLookupButKeepsOrdinarySources() = runBlocking {
+        val ep = Episode("tt123456:1:2", "Third", 1, 3)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))
+        open().use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            var groups = emptyList<StreamGroup>()
+            repo.mediaServerStreams(detail, ep.id) { _, _, _, _, _ -> error("Contradictory lookup") }
+                .collect { groups = it.groups }
+            assertTrue(groups.flatMap { it.streams }.any { !it.isMediaServer })
+            assertTrue(groups.all { group -> group.streams.none(StreamSource::isMediaServer) })
+        }
+    }
+
     @Test fun serverRowsRequireActualForegroundBindingOwnerEpisodeAndUnchangedIdentity() = runBlocking {
         val ep = Episode("tt123456:1:2", "Second", 1, 2)
         val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))
@@ -1018,6 +1047,16 @@ class NativeNzbSourcesTest {
             val server = rows.single { it.isMediaServer }
             val addon = rows.first { !it.isMediaServer }
             assertNotNull(server.nativePlaybackToken)
+            val candidates = listOf(addon, selection.row, server.copy(id = "other"),
+                server.copy(nativePlaybackToken = addon.nativePlaybackToken),
+                addon.copy(nativePlaybackToken = server.nativePlaybackToken), server)
+            val copies = repo.currentServerCopies(detail.id, ep, candidates)
+            assertTrue(copies.single() === server)
+            assertTrue(repo.currentServerCopies("other", ep, candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, null, candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, ep.copy(id = "other"), candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, ep.copy(season = 9), candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, ep.copy(episode = 9), candidates).isEmpty())
             assertTrue(repo.resolve(selection.row, ep).isFailure)
             assertTrue(repo.resolve(server.copy(id = "other"), ep).isFailure)
             assertTrue(repo.resolve(server.copy(nativePlaybackToken = addon.nativePlaybackToken), ep).isFailure)
@@ -1034,11 +1073,13 @@ class NativeNzbSourcesTest {
             assertFalse(playable.url.contains(config.apiKey))
             assertNull(repo.resolve(addon, ep).getOrThrow().playbackLease)
             current = false
+            assertTrue(repo.currentServerCopies(detail.id, ep, candidates).isEmpty())
             assertFalse(playable.providerIsCurrent())
             assertTrue(repo.resolve(server, ep).isFailure)
             playable.playbackLease!!.close()
             current = true
             repo.streams(detail.type, detail.id, ep.id).getOrThrow()
+            assertTrue(repo.currentServerCopies(detail.id, ep, candidates).isEmpty())
             assertTrue(repo.resolve(server, ep).isFailure)
         }
         open(kids = true).use { session ->

@@ -47,7 +47,7 @@ internal class MediaServerSelection(
         }
     }
 
-    private fun accepts(source: StreamSource, mounted: () -> Boolean): Boolean =
+    internal fun accepts(source: StreamSource, mounted: () -> Boolean): Boolean =
         !source.nativePlaybackToken.isNullOrBlank() && source == row.copy(nativePlaybackToken = source.nativePlaybackToken) &&
             config.id == hit.serverId && config.kind == hit.kind && hit.partCount == 1 && current() && mounted()
 

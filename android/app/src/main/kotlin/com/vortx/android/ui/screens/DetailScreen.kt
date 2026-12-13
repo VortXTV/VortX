@@ -105,6 +105,8 @@ import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.sortedSources
 import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.rememberSourcePicker
+import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceSearchField
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.library.WatchlistStore
@@ -637,6 +639,10 @@ fun DetailScreen(
     var sourcesOpen by remember { mutableStateOf(false) }
     val detailListState = rememberLazyListState()
     val currentDetail = (metaState as? UiState.Success)?.data
+    val pickerState = rememberSourcePicker(viewModel, currentDetail, selectedEpisodeId, streamsState)
+    val hasServerCopies = remember(pickerState) {
+        (pickerState as? UiState.Success)?.data?.any { group -> group.streams.any { it.isMediaServer } } == true
+    }
     val detailFacts = (if ((streamsState as? UiState.Success)?.let { viewModel.bestSource() }?.let(StreamRanking::pickReason) != null) 1 else 0) +
         (if (ratings != null) 1 else 0) +
         (if (financials?.let(FinancialsClient::financialsText) != null) 1 else 0) +
@@ -726,6 +732,7 @@ fun DetailScreen(
                         watchEnabled = viewModel.bestSource() != null && !resolving,
                         resolving = resolving,
                         sourcesOpen = sourcesOpen,
+                        hasServerCopies = hasServerCopies,
                         launchPlayerChoices = launchPlayerChoices,
                         launchEnginePreference = launchEnginePreference,
                         onSelectLaunchEngine = { launchEnginePreference = it },
@@ -849,7 +856,8 @@ fun DetailScreen(
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                             SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready) {
                                 SourcesSection(
-                                    state = streamsState,
+                                    state = pickerState,
+                                    onFilterServerCopies = onAutoWatchCancelled,
                                     torrentLabel = torrentLabel,
                                     releases = releaseMemory,
                                     quickFilterScope = viewModel to selectedEpisodeId,
@@ -1445,6 +1453,7 @@ private fun ActionsCluster(
     watchEnabled: Boolean,
     resolving: Boolean,
     sourcesOpen: Boolean,
+    hasServerCopies: Boolean,
     launchPlayerChoices: List<PlayerLaunchChoice>,
     launchEnginePreference: PlayerEngineRouter.Override,
     onSelectLaunchEngine: (PlayerEngineRouter.Override) -> Unit,
@@ -1523,7 +1532,7 @@ private fun ActionsCluster(
                 )
             }
             Chip(
-                label = "Sources",
+                label = if (!sourcesOpen && hasServerCopies) "Sources · Server copies" else "Sources",
                 selected = sourcesOpen,
                 leadingIcon = VortXIcons.listBullet,
                 onClick = onToggleSources,
@@ -2340,6 +2349,7 @@ private val sourceSortOptions: List<Pair<String, String>> = listOf(
 @Composable
 private fun SourcesSection(
     state: UiState<List<StreamGroup>>,
+    onFilterServerCopies: () -> Boolean,
     torrentLabel: (StreamSource) -> String?,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
@@ -2367,7 +2377,10 @@ private fun SourcesSection(
     // collapsed add-on set, the render window (grown by "Show more"), and the two-level Quality menu.
     var sourceFilter by remember { mutableStateOf<String?>(null) }
     var sourceJumpRevision by remember { mutableStateOf(0) }
-    var collapsed by remember { mutableStateOf(emptySet<String>()) }
+    var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
+    val allCollapsed = remember { mutableStateOf(emptySet<String>()) }
+    val serverCollapsed = remember(quickFilterScope) { mutableStateOf(emptySet<String>()) }
+    var collapsed by if (serverOnly) serverCollapsed else allCollapsed
     var renderLimit by remember { mutableStateOf(SOURCE_WINDOW_INITIAL) }
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
@@ -2395,9 +2408,12 @@ private fun SourcesSection(
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
                 val facetIndex = remember(filteredGroups) { SourceQuickFilterIndex(filteredGroups, ::sourceSearchFacts) }
-                val facetGroups = remember(facetIndex, quickFilters, currentCacheRevision) {
+                val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
                     facetIndex.matchingGroups(quickFilters, currentCacheRevision)
                 }
+                val copies = remember(matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
+                val serverCount = copies.sumOf { it.streams.size }
+                val facetGroups = if (serverOnly) copies else matches
                 val facetCount = facetGroups.sumOf { it.streams.size }
                 val sourceAnchors = remember(groups.map { it.sourceInstanceId }) {
                     groups.associate { it.sourceInstanceId to BringIntoViewRequester() }
@@ -2423,6 +2439,20 @@ private fun SourcesSection(
                         enabled = !resolving,
                         leadingIcon = VortXIcons.refresh,
                         onClick = onRefresh,
+                    )
+                }
+                if (serverOnly || serverCount > 0) {
+                    Chip(
+                        label = if (serverOnly) "Show all matches" else "Server copies · $serverCount",
+                        selected = serverOnly,
+                        onClick = {
+                            if (onFilterServerCopies()) {
+                                serverOnly = !serverOnly
+                                serverCollapsed.value = emptySet()
+                                pinMenuFor = null
+                                renderLimit = SOURCE_WINDOW_INITIAL
+                            }
+                        },
                     )
                 }
                 if (total > 0) {
@@ -2569,7 +2599,8 @@ private fun SourcesSection(
                         )
                     }
                     Text(
-                        "List filters · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
+                        (if (serverOnly) "Server copies" else "List filters") +
+                            " · $facetCount of ${filteredGroups.sumOf { it.streams.size }} sources. " +
                             "Range/codec are provider-reported; cache Unknown means not confirmed. " +
                             "Quality, Audio and Watch Now stay unchanged.",
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
@@ -2583,7 +2614,9 @@ private fun SourcesSection(
                 downloadNotice?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.accent))
                 }
-                if (total == 0) {
+                if (serverOnly && facetCount == 0) {
+                    Text("No matching server copies. Choose Show all matches to return.", style = VortXTheme.type.body)
+                } else if (total == 0) {
                     Text("No sources yet -- your add-ons may still be answering.", style = VortXTheme.type.body)
                 } else if (facetCount == 0) {
                     Text(

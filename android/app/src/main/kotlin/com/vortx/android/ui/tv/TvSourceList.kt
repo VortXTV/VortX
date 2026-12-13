@@ -81,6 +81,7 @@ import com.vortx.android.sources.SourceSearchQuery
 import com.vortx.android.sources.sortedSources
 import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.serverCopyGroups
 import com.vortx.android.ui.components.SourceSearchField
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.model.StreamGroup
@@ -117,6 +118,7 @@ import com.vortx.android.usenet.UsenetReleaseMemory
 @Composable
 fun TvSourceList(
     streamsState: UiState<List<StreamGroup>>,
+    onFilterServerCopies: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
@@ -152,10 +154,11 @@ fun TvSourceList(
         is UiState.Success -> SourceBadgeList(tv = true, playbackPending = playbackPending) {
             TvSourceListContent(
                 groups = s.data,
+                onFilterServerCopies = onFilterServerCopies,
                 releases = releases,
                 quickFilterScope = quickFilterScope,
                 currentCacheRevision = currentCacheRevision,
-                best = best,
+                best = best?.takeIf { top -> !top.isMediaServer || s.data.any { top in it.streams } },
                 resolving = resolving,
                 failure = failure,
                 downloadNotice = downloadNotice,
@@ -179,6 +182,7 @@ fun TvSourceList(
 @Composable
 private fun TvSourceListContent(
     groups: List<StreamGroup>,
+    onFilterServerCopies: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
@@ -205,16 +209,22 @@ private fun TvSourceListContent(
     val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
     var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
     val facetIndex = remember(groups) { SourceQuickFilterIndex(groups, ::sourceSearchFacts) }
-    val facetGroups = remember(facetIndex, quickFilters, currentCacheRevision) {
+    val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
         facetIndex.matchingGroups(quickFilters, currentCacheRevision)
     }
+    var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
+    val copies = remember(matches) { serverCopyGroups(matches) }
+    val serverCount = copies.sumOf { it.streams.size }
+    val facetGroups = if (serverOnly) copies else matches
     val facetCount = facetGroups.sumOf { it.streams.size }
     // Sorting, quality, audio, pinning, download and playback keep their existing shared owners.
     var jumpGroupKey by remember { mutableStateOf<String?>(null) }
     var jumpRevision by remember { mutableStateOf(0) }
     var focusRevision by remember { mutableStateOf(0L) }
     var jumpLease by remember { mutableStateOf<TvSourceJumpLease?>(null) }
-    var collapsed by remember { mutableStateOf(emptySet<String>()) }
+    val allCollapsed = remember { mutableStateOf(emptySet<String>()) }
+    val serverCollapsed = remember(quickFilterScope) { mutableStateOf(emptySet<String>()) }
+    var collapsed by if (serverOnly) serverCollapsed else allCollapsed
     var renderLimit by remember { mutableStateOf(TV_SOURCE_WINDOW_INITIAL) }
     var pinMenuFor by remember { mutableStateOf<String?>(null) }
     var qualityOpen by remember { mutableStateOf(false) }
@@ -258,7 +268,8 @@ private fun TvSourceListContent(
     }
 
     // A late section jump adds at most one 40-row window to the normal global render budget.
-    val items = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { tvSortedStreamsInGroup(it, sort) }
+    val window = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { tvSortedStreamsInGroup(it, sort) }
+    val items = if (serverOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
     val shownRows = items.count { it is TvSourceItem.Row }
     val firstRow = items.firstOrNull { it is TvSourceItem.Row } as? TvSourceItem.Row
     val reading = StreamRanking.reading()
@@ -268,7 +279,7 @@ private fun TvSourceListContent(
         if (tvSourceGroupKey(group, index) in collapsed) 0 else group.streams.size
     }.sum()
     val hasMore = shownRows < expandableTotal
-    val prefixCount = 1 + (if (best != null) 1 else 0) + (if (failure != null) 1 else 0) + (if (downloadNotice != null) 1 else 0)
+    val prefixCount = 1 + (if (!serverOnly && best != null) 1 else 0) + (if (failure != null) 1 else 0) + (if (downloadNotice != null) 1 else 0)
     LaunchedEffect(jumpRevision, groupKeys) {
         val lease = jumpLease ?: return@LaunchedEffect
         if (!lease.stillOwns(jumpRevision, focusRevision, groupKeys)) return@LaunchedEffect
@@ -306,44 +317,70 @@ private fun TvSourceListContent(
                 )
             }
         }
-        TvSourceControlsRow(
-            groups = groups,
-            sort = sort,
-            onSortChange = onSortChange,
-            audioLanguageHint = audioLanguageHint,
-            onAudioLanguageHintChange = onAudioLanguageHintChange,
-            qualityOpen = qualityOpen,
-            onQualityOpenChange = { qualityOpen = it },
-            qualityTier = qualityTier,
-            onQualityTierChange = { qualityTier = it },
-            onPlay = onPlay,
-            onFocused = ::acceptFocus,
-            quickFilters = quickFilters,
-            onQuickFiltersChange = {
-                quickFilters = it
-                quickFilterMemory.remember(it)
-                pinMenuFor = null
-                renderLimit = TV_SOURCE_WINDOW_INITIAL
-                jumpLease = null
-                jumpGroupKey = null
-                jumpRevision++
-            },
-        )
+        // Keep the shortcut in view even when a late server result arrives after the sort row has focus.
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (serverOnly || serverCount > 0) {
+                TvFilterChip(
+                    label = if (serverOnly) "Show all matches" else "Server copies · $serverCount",
+                    selected = serverOnly,
+                    modifier = Modifier.onFocusChanged { if (it.isFocused) acceptFocus() },
+                    onClick = {
+                        if (onFilterServerCopies()) {
+                            serverOnly = !serverOnly
+                            serverCollapsed.value = emptySet()
+                            pinMenuFor = null
+                            renderLimit = TV_SOURCE_WINDOW_INITIAL
+                            requestJump(null)
+                        }
+                    },
+                )
+            }
+            TvSourceControlsRow(
+                groups = groups,
+                sort = sort,
+                onSortChange = onSortChange,
+                audioLanguageHint = audioLanguageHint,
+                onAudioLanguageHintChange = onAudioLanguageHintChange,
+                qualityOpen = qualityOpen,
+                onQualityOpenChange = { qualityOpen = it },
+                qualityTier = qualityTier,
+                onQualityTierChange = { qualityTier = it },
+                onPlay = onPlay,
+                onFocused = ::acceptFocus,
+                quickFilters = quickFilters,
+                onQuickFiltersChange = {
+                    quickFilters = it
+                    quickFilterMemory.remember(it)
+                    pinMenuFor = null
+                    renderLimit = TV_SOURCE_WINDOW_INITIAL
+                    jumpLease = null
+                    jumpGroupKey = null
+                    jumpRevision++
+                },
+            )
+        }
         Text(
-            text = "List filters · $facetCount of $total sources. Range/codec are provider-reported; " +
+            text = (if (serverOnly) "Server copies" else "List filters") +
+                " · $facetCount of $total sources. Range/codec are provider-reported; " +
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         if (facetCount == 0) Text(
-            text = if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
+            text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
+            else if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
             else "No sources match these list filters. Choose All or Reset list filters.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         // These tabs scroll to a section in the complete ordered list; selecting an add-on never filters
         // away its neighbors or changes the user's installed add-on order.
-        if (groups.size > 1) {
+        val sections = if (serverOnly) copies.count { it.streams.isNotEmpty() } else groups.size
+        if (sections > 1) {
             TvSourceSectionTabs(
                 groups = facetGroups,
+                serverOnly = serverOnly,
                 total = facetCount,
                 jumpGroupKey = jumpGroupKey,
                 onJump = ::requestJump,
@@ -356,7 +393,7 @@ private fun TvSourceListContent(
             releases = releases,
             listState = listState,
             total = facetCount,
-            best = best,
+            best = best.takeUnless { serverOnly },
             resolving = resolving,
             failure = failure,
             downloadNotice = downloadNotice,
@@ -387,6 +424,7 @@ private fun TvSourceListContent(
 @Composable
 private fun TvSourceSectionTabs(
     groups: List<StreamGroup>,
+    serverOnly: Boolean,
     total: Int,
     jumpGroupKey: String?,
     onJump: (String?) -> Unit,
@@ -397,6 +435,7 @@ private fun TvSourceSectionTabs(
             TvFilterChip("All ($total)", jumpGroupKey == null, onClick = { onJump(null) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() })
         }
         itemsIndexed(groups, key = { index, group -> tvSourceGroupKey(group, index) }) { index, group ->
+            if (serverOnly && group.streams.isEmpty()) return@itemsIndexed
             val key = tvSourceGroupKey(group, index)
             TvFilterChip(
                 label = "${group.addon} (${group.streams.size})",
