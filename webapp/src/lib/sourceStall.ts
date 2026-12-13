@@ -1,0 +1,119 @@
+// When the web player leaves a source that has stopped loading, and which source it may hand over to.
+//
+// A source that sits buffering with no progress for STALL_HOP_SECONDS moves to another source of the same play, at
+// the same place. Never in the first LOAD_GRACE_SECONDS of a load (a seek loads afresh, so it gets the grace too),
+// at most once per play (the player keeps that count), and only to a later source in the play's chain that is not a
+// P2P torrent and whose label proves it is at or above the picture playing. With nothing known about the picture
+// playing there is no hop. Kept free of imports so the player and its tests load it as it is.
+
+/** Seconds a source may make no progress while buffering before it is left. Conservative: a slow debrid or CDN edge
+ *  usually recovers well inside it, and the Apple and Android players wait as long before they act. */
+export const STALL_HOP_SECONDS = 30;
+
+/** Seconds from the start of a load (or a seek) during which a source is never left, however long it has waited. */
+export const LOAD_GRACE_SECONDS = 45;
+
+/** How often the player samples its source while watching for a stall. */
+export const STALL_POLL_MS = 1_000;
+
+/** HTMLMediaElement.HAVE_FUTURE_DATA: below it the element is waiting for data (buffering). */
+const HAVE_FUTURE_DATA = 3;
+
+/** Less movement than this between two samples is no progress. */
+const PROGRESS_EPSILON_SECONDS = 0.01;
+
+/** The lines of a resolution: a 4K label (4000) is 2160, and no resolution is none (0). */
+export function lines(resolution: number | null | undefined): number {
+  if (resolution === null || resolution === undefined || !Number.isFinite(resolution)) return 0;
+  return resolution === 4000 ? 2160 : resolution;
+}
+
+/** The decoded picture's width class: 3200 and wider is 2160, 1800 and wider 1080, 1200 and wider 720. There is no
+ *  1440 width bucket, so an ultrawide 2560x1080 file stays 1080. */
+function widthClass(width: number): number {
+  if (width >= 3200) return 2160;
+  if (width >= 1800) return 1080;
+  if (width >= 1200) return 720;
+  return 0;
+}
+
+/** The rungs a decoded picture is read on, highest first. 576 reads as 540, as the web reads a 576p label. */
+const RUNGS: readonly number[] = [2160, 1440, 1080, 720, 540, 480, 360, 240];
+
+/** The resolution a decoded picture is: the larger of its width class and its height, with five percent of room so a
+ *  lightly cropped file keeps its class (the Apple app's decodedFloor). Null when there is no picture yet. */
+export function decodedFloor(width: number, height: number): number | null {
+  if (!(width > 0) || !(height > 0)) return null;
+  const decoded = Math.max(widthClass(width), height);
+  const adjusted = decoded + Math.floor(decoded / 20);
+  return RUNGS.find((rung) => adjusted >= rung) ?? null;
+}
+
+/** The picture a source is playing: the higher of its label and its decoded picture (an adaptive stream on a lower
+ *  rung keeps its label). Null when neither is known. */
+export function playingFloor(label: number | null, width: number, height: number): number | null {
+  const decoded = decodedFloor(width, height);
+  if (label === null && decoded === null) return null;
+  return Math.max(lines(label), lines(decoded));
+}
+
+/** What the player knows about one source of its chain. */
+export interface HopFacts {
+  /** The source's labelled resolution (2160, 1080, ...), or null when it names none. */
+  readonly resolution: number | null;
+  /** Whether it is a raw P2P torrent. */
+  readonly p2p: boolean;
+}
+
+/** The index in `chain` of the source a stalled one at `index` may hand over to: the first later source that is not
+ *  P2P and whose label is at or above `floor`. -1 when none qualifies, or when `floor` is unknown. */
+export function hopTargetIndex(
+  chain: readonly string[],
+  index: number,
+  floor: number | null,
+  factsOf: (url: string) => HopFacts | undefined,
+): number {
+  if (floor === null) return -1;
+  for (let at = index + 1; at < chain.length; at += 1) {
+    const facts = factsOf(chain[at]);
+    if (!facts || facts.p2p || facts.resolution === null) continue;
+    if (lines(facts.resolution) >= lines(floor)) return at;
+  }
+  return -1;
+}
+
+/** One sample of the playing source. `now` is in milliseconds. */
+export interface StallSample {
+  readonly now: number;
+  readonly currentTime: number;
+  readonly paused: boolean;
+  readonly ended: boolean;
+  readonly readyState: number;
+}
+
+/** The watch over one load: when it began, the last position seen, and since when it has made no progress while
+ *  buffering (null while it is not stalled). */
+export interface StallClock {
+  readonly loadAt: number;
+  readonly lastTime: number | null;
+  readonly stalledAt: number | null;
+}
+
+/** A new load (or a seek, which loads afresh) starting at `now`. */
+export function startStallClock(now: number): StallClock {
+  return { loadAt: now, lastTime: null, stalledAt: null };
+}
+
+/** Read one sample. Progress, a pause, the end or data in hand clears the stall; otherwise it runs from the first
+ *  sample without progress. Due once it has run for the stall time and the load's grace is over. */
+export function observeStall(clock: StallClock, sample: StallSample): { readonly clock: StallClock; readonly due: boolean } {
+  const position = Number.isFinite(sample.currentTime) ? sample.currentTime : 0;
+  const moved = clock.lastTime !== null && Math.abs(position - clock.lastTime) > PROGRESS_EPSILON_SECONDS;
+  const waiting = !sample.paused && !sample.ended && sample.readyState < HAVE_FUTURE_DATA;
+  const stalledAt = moved || !waiting ? null : clock.stalledAt ?? sample.now;
+  const next: StallClock = { loadAt: clock.loadAt, lastTime: position, stalledAt };
+  const due = stalledAt !== null &&
+    sample.now - stalledAt >= STALL_HOP_SECONDS * 1000 &&
+    sample.now - clock.loadAt >= LOAD_GRACE_SECONDS * 1000;
+  return { clock: next, due };
+}
