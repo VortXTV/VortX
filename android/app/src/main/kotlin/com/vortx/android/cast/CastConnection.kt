@@ -40,4 +40,6 @@ data class CastPlaybackState(
     val durationMs: Long = 0L,
     /** Opaque mounted playback selection; absent until this load is confirmed by the receiver. */
     val owner: String? = null,
+    /** Only a fresh, owned media status can supply receiver controls. */
+    val receiver: CastReceiverPanel? = null,
 )

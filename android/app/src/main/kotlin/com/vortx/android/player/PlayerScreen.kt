@@ -3875,7 +3875,14 @@ fun PlayerScreen(
             if (castOwned && !pip.isInPip) {
                 CastOverlay(
                     state = castState,
+                    playable = currentPlayable,
                     emberAccent = emberAccent,
+                    onTrack = { choice ->
+                        if (currentCastOwner == castOwner && engineHolder.get() === engine &&
+                            !sourceSwitchState.isSwitching && withCurrentSubtitleOwnerState { true }) {
+                            castManager.changeReceiverTrack(castOwner, choice)
+                        }
+                    },
                     onBack = ::exitPlayer,
                     onTogglePlay = { castManager.togglePause() },
                     onSeekBy = { castManager.seekBy(it) },

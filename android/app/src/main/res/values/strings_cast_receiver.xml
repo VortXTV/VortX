@@ -1,0 +1,20 @@
+<resources>
+    <string name="cast_receiver_checking">Waiting for the receiver</string>
+    <string name="cast_receiver_playing">Playing</string>
+    <string name="cast_receiver_paused">Paused</string>
+    <string name="cast_receiver_video">Current video</string>
+    <string name="cast_receiver_episode">%1$s · S%2$d E%3$d</string>
+    <string name="cast_receiver_progress">%1$s · %2$s of %3$s</string>
+    <string name="cast_receiver_audio">TV audio</string>
+    <string name="cast_receiver_captions">TV captions</string>
+    <string name="cast_receiver_off">Off</string>
+    <string name="cast_receiver_unknown">Not reported</string>
+    <string name="cast_receiver_track">Track %1$d</string>
+    <string name="cast_receiver_named_track">%1$s · Track %2$d</string>
+    <string name="cast_receiver_active">%1$s · %2$s</string>
+    <string name="cast_receiver_read_only">Track controls are unavailable on this receiver right now.</string>
+    <string name="cast_receiver_pending">Waiting for the TV to confirm the change…</string>
+    <string name="cast_receiver_applied">The TV confirmed the change.</string>
+    <string name="cast_receiver_unconfirmed">The TV did not confirm the change. Check the current selection.</string>
+    <string name="cast_receiver_scope">Changes apply only on this TV.</string>
+</resources>

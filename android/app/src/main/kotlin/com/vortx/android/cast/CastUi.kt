@@ -3,7 +3,6 @@ package com.vortx.android.cast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,11 +13,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
@@ -51,7 +52,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,6 +68,7 @@ import com.vortx.android.R
 import com.vortx.android.model.Playable
 import com.vortx.android.player.PlayerEngine
 import com.vortx.android.player.PlayerTrack
+import com.vortx.android.player.formatTime
 
 // Player chrome is always presented over video on a dark ground, so the cast surfaces paint their own dark
 // obsidian panels rather than borrowing the app's theme tokens (which target the light browse shell).
@@ -221,68 +226,122 @@ internal fun CastRouteChooserSheet(
 @Composable
 fun CastOverlay(
     state: CastPlaybackState,
+    playable: Playable,
     emberAccent: Color,
     onBack: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeekBy: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
     onStop: () -> Unit,
+    onTrack: (CastReceiverChoice) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(CastScrim)
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(16.dp),
+    Column(
+        modifier = modifier.fillMaxSize().background(CastScrim)
+            .windowInsetsPadding(WindowInsets.safeDrawing).padding(12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        IconButton(onClick = onBack, modifier = Modifier.align(Alignment.TopStart)) {
-            Icon(
-                Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = stringResource(R.string.cast_back),
-                tint = Color.White,
-            )
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.cast_back), tint = Color.White)
+            }
+            Icon(Icons.Filled.CastConnected, contentDescription = null, tint = emberAccent)
+            Spacer(Modifier.width(10.dp))
+            Text(stringResource(R.string.cast_casting_to, state.deviceName ?: stringResource(R.string.cast_device_generic)),
+                color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 2)
         }
-
         Column(
-            modifier = Modifier.align(Alignment.Center),
+            Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
         ) {
-            Icon(
-                imageVector = Icons.Filled.CastConnected,
-                contentDescription = null,
-                tint = emberAccent,
-                modifier = Modifier.size(72.dp),
-            )
-            Text(
-                text = stringResource(
-                    R.string.cast_casting_to,
-                    state.deviceName ?: stringResource(R.string.cast_device_generic),
-                ),
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 18.sp,
-            )
-            if (state.isBuffering) {
-                Text(
-                    text = stringResource(R.string.cast_buffering),
-                    color = Color.White.copy(alpha = 0.7f),
-                    fontSize = 14.sp,
-                )
+            val panel = state.receiver
+            if (panel == null) {
+                Text(stringResource(R.string.cast_receiver_checking), color = Color.White)
+            } else {
+                // Only catalogue metadata from the mounted item, never a receiver URL or a source label.
+                val context = playable.playbackContext
+                val ref = playable.mediaRef
+                val name = (context?.title ?: ref?.title)?.takeIf { it.isNotBlank() && it.length <= 120 &&
+                    "://" !in it && !it.contains("magnet:", ignoreCase = true) &&
+                    it.none { c -> c.isISOControl() || c.category == CharCategory.FORMAT } }
+                    ?: stringResource(R.string.cast_receiver_video)
+                val season = if (context != null) context.season else ref?.season
+                val episode = if (context != null) context.episode else ref?.episode
+                val title = if (season != null && season >= 0 && episode != null && episode > 0)
+                    stringResource(R.string.cast_receiver_episode, name, season, episode) else name
+                Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 18.sp, maxLines = 2)
+                val status = stringResource(when {
+                    state.isBuffering -> R.string.cast_buffering
+                    state.isPaused -> R.string.cast_receiver_paused
+                    state.isPlaying -> R.string.cast_receiver_playing
+                    else -> R.string.cast_receiver_checking
+                })
+                Text(if (state.durationMs > 0L) stringResource(R.string.cast_receiver_progress,
+                    status, formatTime(state.positionMs), formatTime(state.durationMs)) else status,
+                    color = Color.White.copy(alpha = 0.85f))
+                ReceiverControls(panel, emberAccent, onTrack)
             }
         }
-
-        CastMiniController(
-            state = state,
-            emberAccent = emberAccent,
-            onTogglePlay = onTogglePlay,
-            onSeekBy = onSeekBy,
-            onSeekTo = onSeekTo,
-            onStop = onStop,
-            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
-        )
+        CastMiniController(state, emberAccent, onTogglePlay, onSeekBy, onSeekTo, onStop, Modifier.fillMaxWidth())
     }
+}
+
+@Composable
+private fun ReceiverControls(panel: CastReceiverPanel, accent: Color, onTrack: (CastReceiverChoice) -> Unit) {
+    var sheet by remember(panel) { mutableStateOf<ReceiverTrackKind?>(null) }
+    for (kind in listOf(ReceiverTrackKind.AUDIO, ReceiverTrackKind.CAPTION)) {
+        val rows = panel.choices.filter { it.kind == kind }
+        if (rows.isEmpty()) continue
+        val family = stringResource(if (kind == ReceiverTrackKind.AUDIO) R.string.cast_receiver_audio
+            else R.string.cast_receiver_captions)
+        val selected = rows.singleOrNull { it.selected }
+        val label = if (selected == null) stringResource(R.string.cast_receiver_unknown) else trackLabel(selected)
+        val text = stringResource(R.string.cast_receiver_active, family, label)
+        if (panel.editable && rows.any { !it.selected }) {
+            TextButton(onClick = { sheet = kind }) { Text(text, color = accent) }
+        } else Text(text, color = Color.White)
+        if (sheet == kind && panel.editable) {
+            AlertDialog(
+                onDismissRequest = { sheet = null },
+                title = { Text(family) },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState()).selectableGroup()) {
+                        Text(stringResource(R.string.cast_receiver_scope))
+                        for (row in rows) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                .selectable(selected = row.selected, role = Role.RadioButton, onClick = {
+                                    sheet = null
+                                    if (!row.selected) onTrack(row)
+                                }), verticalAlignment = Alignment.CenterVertically) {
+                                RadioButton(selected = row.selected, onClick = null)
+                                Spacer(Modifier.width(12.dp))
+                                Text(trackLabel(row))
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { sheet = null }) { Text(stringResource(android.R.string.cancel)) }
+                },
+            )
+        }
+    }
+    val notice = when (panel.notice) {
+        ReceiverNotice.PENDING -> R.string.cast_receiver_pending
+        ReceiverNotice.APPLIED -> R.string.cast_receiver_applied
+        ReceiverNotice.UNCONFIRMED -> R.string.cast_receiver_unconfirmed
+        ReceiverNotice.NONE -> if (panel.choices.isEmpty() || !panel.editable) R.string.cast_receiver_read_only else null
+    }
+    if (notice != null) Text(stringResource(notice), color = Color.White.copy(alpha = 0.85f),
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+}
+
+@Composable
+private fun trackLabel(choice: CastReceiverChoice): String = when {
+    choice.id == null -> stringResource(R.string.cast_receiver_off)
+    choice.name == null -> stringResource(R.string.cast_receiver_track, choice.number)
+    else -> stringResource(R.string.cast_receiver_named_track, choice.name, choice.number)
 }
 
 /// The compact cast transport: a scrub bar plus play/pause, +/-10s, and stop-casting. Used inside
