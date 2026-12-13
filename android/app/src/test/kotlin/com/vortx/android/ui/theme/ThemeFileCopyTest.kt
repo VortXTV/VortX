@@ -28,7 +28,7 @@ class ThemeFileCopyTest {
         val fields = copy.getJSONObject("fields")
         fields.keys().forEach { expected["theme_file_field_" + snake(it)] = fields.getString(it) }
         assertEquals(expected, resources)
-        resources.values.forEach { assertFalse("no long dashes: $it", it.contains('—') || it.contains('–')) }
+        resources.values.forEach { assertFalse("no long dashes: $it", it.contains('\u2014') || it.contains('\u2013')) }
         assertEquals(copy.getString("untitledName"), ThemeFile.UNTITLED_NAME)
     }
 

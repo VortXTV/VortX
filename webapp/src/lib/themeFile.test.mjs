@@ -181,5 +181,5 @@ test("every note and refusal has its words, the same words as Apple and Android"
     }
   }
   const all = JSON.stringify(copy);
-  assert.ok(!/[–—]/.test(all), "no long dashes in the words");
+  assert.ok(!/[\u2013\u2014]/.test(all), "no long dashes in the words");
 });
