@@ -239,6 +239,7 @@ enum CurationImportProjection {
                     Button("Reload") { reload() }.buttonStyle(ChipButtonStyle())
                 }
                 .padding(.horizontal, Theme.Space.screenInset)
+                if ticket.isCurrent { LibraryFranchiseSetting(ticket: ticket) }
                 if let editError { Text(editError).font(Theme.Typography.label).foregroundStyle(Theme.Palette.warn) }
                 if !store.ready {
                     Text("Your collections appear once your account has loaded.")

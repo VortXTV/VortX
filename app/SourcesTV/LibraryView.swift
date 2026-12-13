@@ -575,6 +575,10 @@ struct LibraryView: View {
     }
 
     private func grid(_ items: [CoreCWItem]) -> some View {
+        LibraryFranchiseGrid(items: items, key: { ($0.id, $0.type) }, grid: posterGrid)
+    }
+
+    private func posterGrid(_ items: [CoreCWItem]) -> some View {
         LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
             ForEach(items) { item in
                 PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,

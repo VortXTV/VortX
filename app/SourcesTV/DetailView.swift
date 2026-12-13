@@ -710,9 +710,19 @@ struct DetailView: View {
     private func loadCollection() {
         guard effectiveType != "series", let imdb = ratingsImdbID, collectionKey != imdb else { return }
         collectionKey = imdb
+        let requestedType = effectiveType
+        let request = LibraryFranchises.shared.begin(id: id, type: requestedType, imdb: imdb)
         Task {
-            let result = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: effectiveType)
+            let result = await TMDBClient.movieCollectionChronology(imdbID: imdb, type: requestedType)
             await MainActor.run {
+                if let request {
+                    if !Task.isCancelled, collectionKey == imdb, request.id == id,
+                       effectiveType == requestedType, ratingsImdbID == imdb {
+                        LibraryFranchises.shared.finish(request, fact: result?.libraryFranchise)
+                    } else {
+                        LibraryFranchises.shared.discard(request)
+                    }
+                }
                 guard collectionKey == imdb else { return }   // title switched mid-fetch
                 collection = result?.collection
                 collectionNeighbors = result.map {

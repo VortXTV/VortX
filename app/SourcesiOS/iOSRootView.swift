@@ -2946,7 +2946,9 @@ struct iOSLibraryView: View {
                                 Text("Nothing matches these filters.").foregroundStyle(Theme.Palette.textSecondary)
                                     .padding(.horizontal, Theme.Space.md)
                             }
-                            PosterGrid(items: shown, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+                            LibraryFranchiseGrid(items: shown, key: { ($0.id, $0.type) }) { titles in
+                                PosterGrid(items: titles, onTap: handleTap, onWatch: watchFromQuickView, menu: .library)
+                            }
                         }
                     }
                     .padding(.bottom, Theme.Space.md)
