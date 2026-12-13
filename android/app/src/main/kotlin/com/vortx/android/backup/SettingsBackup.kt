@@ -122,6 +122,9 @@ object SettingsBackup {
         // Network shares are addresses on this device's network with passwords in this device's encrypted
         // store, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
+        // Settings > Game controller (ControllerActionTable.SETTING_KEY): chosen for the controller paired with THIS
+        // device, and the pinned engine's website parser rejects unknown synced keys (Apple twin lists the same).
+        "vortx.input.controllerEnabled",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */

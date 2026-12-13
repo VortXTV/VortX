@@ -99,6 +99,9 @@ enum SettingsBackup {
         // The recommended titles the Apple TV Top Shelf last published, which a trailer link from the shelf is
         // checked against. It describes this television's shelf only.
         "vortx.topShelf.trailerLedger",
+        // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
+        // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
+        "vortx.input.controllerEnabled",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
