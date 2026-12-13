@@ -109,10 +109,13 @@ enum ThemeFile {
 
     // MARK: Reading
 
-    /// Read a theme file's bytes, refusing ones that aren't UTF-8. Never throws.
+    /// Read a theme file's bytes, refusing ones that aren't UTF-8. Never throws. Use this for files: Foundation's own
+    /// decoding quietly drops a leading byte order mark, so only the reader takes off exactly one, as on web and Android.
     static func validate(data: Data) -> ThemeFileResult {
         guard data.count <= maxFileBytes else { return .refused(.tooLarge) }
-        guard let text = String(data: data, encoding: .utf8) else { return .refused(.unreadable) }
+        // Decoding swaps anything that isn't UTF-8 for U+FFFD, so the bytes only come back the same when they were valid.
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.utf8.elementsEqual(data) else { return .refused(.unreadable) }
         return validate(text)
     }
 
