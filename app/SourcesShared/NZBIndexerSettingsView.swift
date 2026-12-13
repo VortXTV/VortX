@@ -42,7 +42,8 @@ struct NZBIndexerSettingsView: View {
     private func reload() { document = NZBIndexerStore.load(scope: scope); storeError = NZBIndexerStore.readError(scope: scope) }
 }
 
-private struct NZBIndexerEditor: View {
+/// Internal rather than private so app/Tests/NZBIndexerSettingsViewChecks.swift can read its real view tree.
+struct NZBIndexerEditor: View {
     let scope: NZBIndexerStore.Scope
     let config: NZBIndexerConfig; let saved: () -> Void
     @State private var name = ""; @State private var endpoint = ""; @State private var apiKey = ""; @State private var enabled = true; @State private var error: String?
