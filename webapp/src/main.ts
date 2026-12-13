@@ -138,8 +138,8 @@ async function renderRoute(route: Route): Promise<void> {
 
   switch (route.name) {
     case "home": {
-      renderBoardShell(mainHost(), addons);
-      await loadBoard(addons);
+      const order = renderBoardShell(mainHost(), addons);
+      await loadBoard(addons, order);
       return;
     }
     case "discover": {

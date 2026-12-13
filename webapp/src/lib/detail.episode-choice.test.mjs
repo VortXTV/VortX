@@ -1,3 +1,4 @@
+import { Storage } from "./auth-adoption.fixtures.mjs";
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -24,6 +25,8 @@ registerHooks({ resolve(specifier, context, next) {
 
 globalThis.HTMLElement = class extends EventTarget {};
 globalThis.document = createFakeDom({ Base: HTMLElement }).document;
+// Real provider-order admission needs an empty browser tab, distinct from inaccessible storage.
+globalThis.sessionStorage = new Storage();
 globalThis.location = { hash: "#/", href: "https://web.invalid/" };
 globalThis.history = { replaceState(_s, _t, url) { location.hash = url; } };
 const saved = new Map();

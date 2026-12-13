@@ -1,4 +1,5 @@
 import type { Addon } from "../lib/types";
+import { mountAddonOrder } from "./addonOrderControls";
 import { CINEMETA_URL, communityListings, type CommunityListing } from "../lib/addon";
 import {
   AddonEditUnavailable, addAddon, addonEditNotice, addonEditorKey, communityExclusions,
@@ -68,10 +69,13 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: Addon
       </form>
       <p class="addon-error" id="addon-error" role="alert"${notice ? "" : " hidden"}>${escapeHtml(notice ?? "")}</p>
       ${!notice && directoryViewer() ? directoryInvitation() : ""}
+      ${notice ? "" : '<section id="addon-order" aria-label="Add-on priority"></section>'}
       <div class="addon-list">${rows}</div>
     </div>`;
   const input = host.querySelector<HTMLInputElement>("#addon-url");
   if (input && draft !== undefined) input.value = draft;
+  const order = host.querySelector<HTMLElement>("#addon-order");
+  if (order) mountAddonOrder(order, addons);
   if (!notice) void runHealthChecks(host);
 }
 

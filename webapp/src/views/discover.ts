@@ -1,3 +1,4 @@
+import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, fetchCatalog, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
@@ -51,18 +52,19 @@ interface CatState {
   seen: Set<string>;
   token: number;
   canPreview: () => boolean;
+  current: () => boolean;
 }
 let cat: CatState | null = null;
 
 /** Render the Discover shell: featured hero + type chips + catalog chips + an empty grid. */
 export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: string): void {
   dismissDiscoverPreview();
-  curAddons = addons;
+  curAddons = addonOrder(addons, "catalog", "discover").addons;
   curType = type;
-  const refs = catalogsForType(addons, type);
+  const refs = catalogsForType(curAddons, type);
   if (!refs.some((r) => catalogKey(r) === curKey)) curKey = refs[0] ? catalogKey(refs[0]) : "";
 
-  const typeTabs = discoverTypes(addons)
+  const typeTabs = discoverTypes(curAddons)
     .map(
       (t) =>
         `<a class="chip${t === type ? " selected" : ""}" href="${escapeHtml(hashFor({ name: "discover", type: t }))}">${escapeHtml(
@@ -95,9 +97,9 @@ export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: st
 
 /** Load the selected catalog (defaulting to the first of the type) for `type`. */
 export async function loadDiscover(addons: Addon[], type: string): Promise<void> {
-  curAddons = addons;
+  curAddons = addonOrder(addons, "catalog", "discover").addons;
   curType = type;
-  const refs = catalogsForType(addons, type);
+  const refs = catalogsForType(curAddons, type);
   if (!refs.some((r) => catalogKey(r) === curKey)) curKey = refs[0] ? catalogKey(refs[0]) : "";
   await loadSelectedCatalog();
 }
@@ -106,7 +108,8 @@ export async function loadDiscover(addons: Addon[], type: string): Promise<void>
 async function loadSelectedCatalog(): Promise<void> {
   dismissDiscoverPreview();
   const token = ++reqToken;
-  const refs = catalogsForType(curAddons, curType);
+  const order = addonOrder(curAddons, "catalog", "discover");
+  const refs = catalogsForType(order.addons, curType);
   const ref = refs.find((r) => catalogKey(r) === curKey) ?? refs[0];
   const grid = document.getElementById("discover-grid");
   const wrap = document.getElementById("discover-more-wrap");
@@ -118,10 +121,16 @@ async function loadSelectedCatalog(): Promise<void> {
   const state: CatState = {
     ref, skip: 0, done: false, loading: false, seen: new Set<string>(), token,
     canPreview: previewAccess(ref.addon.transportUrl),
+    current: order.current,
   };
   cat = state;
   const metas = await fetchCatalog(ref, 0);
   if (token !== reqToken || !grid || document.getElementById("discover-grid") !== grid) return; // the owned surface may have been replaced
+  if (!state.current()) {
+    grid.textContent = "Add-ons changed. Reopen Discover to refresh.";
+    if (wrap) wrap.innerHTML = "";
+    return;
+  }
   const fresh = dedupe(metas, state);
   state.skip = metas.length;
   state.lastFirstId = metas[0]?.id;
@@ -152,11 +161,11 @@ export async function selectDiscoverCatalog(key: string): Promise<void> {
 /** Append the selected catalog's next page (the Load more click handler). */
 export async function loadMoreDiscover(): Promise<void> {
   const state = cat;
-  if (!state || state.loading || state.done || state.token !== reqToken) return;
+  if (!state || state.loading || state.done || state.token !== reqToken || !state.current()) return;
   state.loading = true;
   const metas = await fetchCatalog(state.ref, state.skip);
   state.loading = false;
-  if (state !== cat || state.token !== reqToken) return; // superseded
+  if (state !== cat || state.token !== reqToken || !state.current()) return; // superseded
   const firstId = metas[0]?.id;
   // Exhausted when a page is empty or repeats its first item (a skip-ignoring add-on).
   if (!metas.length || (firstId !== undefined && firstId === state.lastFirstId)) {

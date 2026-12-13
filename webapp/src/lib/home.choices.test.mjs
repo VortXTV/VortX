@@ -33,6 +33,7 @@ async function setup(names = ["one", "two", "three", "four"]) {
   const store = await import("./store.ts" + query);
   board.initSavedPosters();
   const addons = names.map(source);
+  local.values.set("vortx.web.addons.v1", JSON.stringify(addons.map(addon => addon.transportUrl)));
   const requests = [];
   const replies = new Map(names.map(id => [id, { metas: [item(id)] }]));
   globalThis.fetch = async (url) => {
@@ -45,8 +46,8 @@ async function setup(names = ["one", "two", "three", "four"]) {
   const el = id => document.getElementById(id);
   const load = (sources = addons) => {
     board.disposeFeatured();
-    board.renderBoardShell(document.body, sources);
-    return board.loadBoard(sources);
+    const order = board.renderBoardShell(document.body, sources);
+    return board.loadBoard(sources, order);
   };
   const hero = () => el("featured").querySelector(".featured-title")?.textContent;
   const pin = i => el("rail-" + i).closest(".rail-section").querySelector("[data-feature]");
@@ -195,6 +196,29 @@ test("unavailable or restricted profile never writes choices, starts recommendat
   assert.ok(!f.requests.some(url => url.includes("/meta/")));
   assert.equal(f.local.writes.length, writes);
   assert.ok(f.pin(1).hidden || f.pin(1).disabled);
+  assert.ok(f.el("featured-auto").hidden);
+  f.pin(1).click();
+  f.el("featured-auto").click();
+  assert.equal(f.hero(), "one");
+  assert.equal(f.local.writes.length, writes);
+  assert.equal(f.requests.length, f.addons.length);
+  assert.ok(f.requests.every(url => url.includes("/catalog/")));
+});
+
+test("a missing, duplicate or restricted selection cannot load Home or reuse an owner's control", async () => {
+  const f = await setup(["one"]);
+  await f.load();
+  const stale = f.pin(0);
+  const before = [f.requests.length, f.local.writes.length];
+  for (const rows of [[roster[1]], [...roster, roster[0]], [{ ...roster[0], restricted: true }, roster[1]]]) {
+    f.local.values.set("vortx.web.profiles.v1", JSON.stringify(rows));
+    await f.load();
+    stale.click();
+    assert.equal(document.body.querySelector("[data-feature]"), null);
+    assert.equal(f.el("featured"), null);
+    assert.equal(f.el("rail-body-0"), null);
+    assert.deepEqual([f.requests.length, f.local.writes.length], before);
+  }
 });
 
 test("a removed catalogue frees a slot without changing the stored selection", async () => {
@@ -273,10 +297,13 @@ test("native choices follow the authenticated binding and never the matching loc
   seedOwned(user);
   storageEvent();
   const scope = "account." + user.account.id;
+  const { nativeAddonIdentity } = await import("./nativeSyncProjection.ts?auth-fixture=home" + realm);
+  const entries = f.addons.map(addon => ({ addon, identity: nativeAddonIdentity(addon.transportUrl) }));
   const bind = (binding, locked = false) => {
-    const profile = { ...roster[0], main: true, binding, restricted: locked, locked, look: {} };
+    const profile = { ...roster[0], main: true, binding, restricted: locked, locked, look: {}, settings: { disabledAddons: [] } };
     profiles.setNativeProfiles(scope, [profile]);
-    f.store.setNativeAccountProjection({ scope, profiles: [profile], libraryByProfile: {}, continueByProfile: {}, watchRemovalsByProfile: {} });
+    f.store.setNativeAccountProjection({ scope, profiles: [profile], libraryByProfile: {}, continueByProfile: {}, watchRemovalsByProfile: {},
+      addonsByProfile: { owner: entries }, addonOrderByProfile: { owner: entries.map(entry => entry.identity) } });
   };
   bind("first");
   await f.load();
@@ -289,9 +316,15 @@ test("native choices follow the authenticated binding and never the matching loc
   assert.equal(f.local.writes.length, writes);
   await f.load();
   assert.equal(f.hero(), "one");
+  const prior = f.pin(1);
   bind("first", true);
+  const beforeLock = [f.requests.length, f.local.writes.length];
   await f.load();
-  assert.ok(f.pin(1).hidden);
+  prior.click();
+  assert.equal(document.body.querySelector("[data-feature]"), null);
+  assert.equal(f.el("featured"), null);
+  assert.equal(f.el("rail-body-0"), null);
+  assert.deepEqual([f.requests.length, f.local.writes.length], beforeLock);
   bind("first");
   await f.load();
   assert.equal(f.hero(), "three");
@@ -423,7 +456,8 @@ test("finishing a seed removes its recommendation from the active board", async 
 
 test("a first Home without a roster can select a row and keep legitimate progress", async () => {
   const f = await setup(["one", "two"]);
-  f.local.values.clear();
+  f.local.values.delete("vortx.web.profiles.v1");
+  f.local.values.delete(active);
   await f.load();
   assert.equal(f.pin(1).hidden, false);
   f.pin(1).click();

@@ -1,3 +1,4 @@
+import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
 import { fetchMeta, fetchSimilar, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
@@ -117,8 +118,8 @@ interface DetailState {
   link: { videoId: string; startSeconds: number | null; from: DetailLink } | null;
   // The next episode's sources, found ahead of time at the player's ask (never a link opened), and a lookup still
   // out. Used once, by moving on to that episode, while fresh (see nextEpisodeTiming).
-  prepared: { episodeId: string; groups: StreamGroup[]; at: number } | null;
-  preparing: { episodeId: string; promise: Promise<StreamGroup[] | null> } | null;
+  prepared: { episodeId: string; groups: StreamGroup[]; at: number; orderCurrent: () => boolean } | null;
+  preparing: { episodeId: string; promise: Promise<StreamGroup[] | null>; orderCurrent: () => boolean } | null;
   // The next episode did not start on its own because no source was as good as the one watched: its sources are
   // listed with a note until the viewer acts.
   bingeHeld: boolean;
@@ -504,9 +505,10 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   state.sourcePage = 0;
   state.groups = [];
   render();
-  const groups = await fetchStreams(addons, type, id);
+  const order = addonOrder(addons, "stream");
+  const groups = await fetchStreams(order.addons, type, id);
   if (state !== owner || token !== streamReqToken || (owner.episodeChoice && !owner.episodeChoice.current())) return false;
-  const accepted = current();
+  const accepted = current() && order.current();
   state.groups = accepted ? groups : [];
   state.streamsLoading = false;
   render();
@@ -554,6 +556,9 @@ if (typeof window !== "undefined") {
   const checkSources = () => { if (state?.sourcesCurrent) sourcesCurrent(state); };
   window.addEventListener?.("vortx:addons-changed", checkSources);
   window.addEventListener?.("vortx:profile-changed", checkSources);
+  window.addEventListener?.("storage", ({ key }) => {
+    if (!key || key === "vortx.session.v1" || key.startsWith("vortx.web.")) checkSources();
+  });
 }
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
@@ -1729,17 +1734,18 @@ function sourceFactsOf(chain: readonly string[], byUrl: ReadonlyMap<string, Stre
 function prepareNextEpisode(owner: DetailState, next: Video, current: () => boolean): void {
   if (state !== owner) return;
   const ready = owner.prepared;
-  if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now())) return;
-  if (owner.preparing?.episodeId === next.id) return;
+  if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.orderCurrent()) return;
+  if (owner.preparing?.episodeId === next.id && owner.preparing.orderCurrent()) return;
+  const order = addonOrder(addons, "stream");
   const settle = (groups: StreamGroup[] | null): StreamGroup[] | null => {
     if (state !== owner || owner.preparing?.promise !== lookup) return null;
     owner.preparing = null;
-    if (!current()) return null;
-    if (groups?.some((group) => group.streams.length > 0)) owner.prepared = { episodeId: next.id, groups, at: Date.now() };
+    if (!current() || !order.current()) return null;
+    if (groups?.some((group) => group.streams.length > 0)) owner.prepared = { episodeId: next.id, groups, at: Date.now(), orderCurrent: order.current };
     return groups;
   };
-  const lookup: Promise<StreamGroup[] | null> = fetchStreams(addons, owner.type, next.id).then(settle, () => settle(null));
-  owner.preparing = { episodeId: next.id, promise: lookup };
+  const lookup: Promise<StreamGroup[] | null> = fetchStreams(order.addons, owner.type, next.id).then(settle, () => settle(null));
+  owner.preparing = { episodeId: next.id, promise: lookup, orderCurrent: order.current };
 }
 
 /** Show `episodeId`'s prepared sources at once, when fresh ones are in hand; true when it did. Spent either way. */
@@ -1747,7 +1753,7 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
   const ready = owner.prepared;
   if (!ready || ready.episodeId !== episodeId) return false;
   owner.prepared = null;
-  if (!preparedFresh(ready.at, Date.now())) return false;
+  if (!preparedFresh(ready.at, Date.now()) || !ready.orderCurrent()) return false;
   streamReqToken++; // an older lookup must not replace these
   owner.groups = ready.groups;
   owner.streamsLoading = false;
@@ -1759,14 +1765,14 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
 /** Load `episodeId`'s sources, waiting for a lookup the player's ask already has out instead of asking again (and
  *  asking afresh if it found nothing). Only the newest request may repaint the page, as loadStreams. */
 async function loadEpisodeStreams(owner: DetailState, episodeId: string, current: () => boolean): Promise<boolean> {
-  const lookup = owner.preparing?.episodeId === episodeId ? owner.preparing.promise : null;
+  const lookup = owner.preparing?.episodeId === episodeId ? owner.preparing : null;
   if (!lookup) return loadStreams(owner.type, episodeId, current);
   const token = ++streamReqToken;
   owner.streamsLoading = true;
   owner.sourcePage = 0;
   owner.groups = [];
   render();
-  const groups = await lookup;
+  const groups = await lookup.promise;
   if (state !== owner || token !== streamReqToken || (owner.episodeChoice && !owner.episodeChoice.current())) return false;
   if (!current()) {
     owner.prepared = null;
@@ -1774,8 +1780,8 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
     render();
     return false;
   }
-  if (!groups?.some((group) => group.streams.length > 0)) return loadStreams(owner.type, episodeId, current);
   owner.prepared = null;
+  if (!lookup.orderCurrent() || !groups?.some((group) => group.streams.length > 0)) return loadStreams(owner.type, episodeId, current);
   owner.groups = groups;
   owner.streamsLoading = false;
   render();

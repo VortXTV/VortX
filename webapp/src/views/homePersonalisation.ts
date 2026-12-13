@@ -148,7 +148,7 @@ export function personaliseBoard(
   pins.forEach((pin, i) => pin?.closest(".rail-section")?.querySelector(".rail-hide")?.addEventListener("click", () => omit(i)));
   const resume = () => queueMicrotask(paintFeatured);
   hero?.addEventListener("focusout", resume);
-  const check = () => { if (viewer && !current()) retire(); else if (results.length) paintPicks(); };
+  const check = () => { if (!currentBoard() || (viewer && !viewer.current())) retire(); else if (results.length) paintPicks(); };
   const storage = ({ key }: StorageEvent) => {
     if (!key || (!viewer && (key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1"))) {
       retire();
@@ -162,6 +162,7 @@ export function personaliseBoard(
   const off = onSessionAuthority(retire);
   window.addEventListener("storage", storage);
   window.addEventListener("vortx:profile-changed", retire);
+  window.addEventListener("vortx:addons-changed", retire);
   window.addEventListener("vortx:library-changed", check);
   window.addEventListener("vortx:progress-removed", check);
   return {
@@ -177,6 +178,7 @@ export function personaliseBoard(
       off();
       window.removeEventListener("storage", storage);
       window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:addons-changed", retire);
       window.removeEventListener("vortx:library-changed", check);
       window.removeEventListener("vortx:progress-removed", check);
       hero?.removeEventListener?.("focusout", resume);

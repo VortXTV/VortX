@@ -1,3 +1,4 @@
+import { Storage } from "./auth-adoption.fixtures.mjs";
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -44,6 +45,9 @@ registerHooks({ resolve(specifier, context, next) {
 globalThis.HTMLElement = class extends EventTarget {};
 const dom = createFakeDom({ Base: globalThis.HTMLElement });
 globalThis.document = dom.document;
+// Real provider-order admission needs an empty browser tab, distinct from inaccessible storage.
+globalThis.sessionStorage = new Storage();
+globalThis.localStorage = new Storage();
 // Preparing an episode must never open a link: no request leaves except the add-on stream listing (a fixture).
 globalThis.fetch = async (url) => { throw new Error(`a request left the page: ${url}`); };
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");

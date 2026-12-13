@@ -46,6 +46,7 @@ globalThis.history = {
   back() { this.state = null; window.dispatchEvent(new Event("popstate")); },
 };
 const store = new Map();
+globalThis.sessionStorage = {getItem:()=>null};
 globalThis.localStorage = {getItem:k=>store.get(k) ?? null, setItem:(k,v)=>store.set(k,String(v)), removeItem:k=>store.delete(k)};
 globalThis.plays = 0;
 globalThis.groups = [{transportUrl:"synthetic",addonName:"Lamp",streams:[

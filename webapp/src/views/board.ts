@@ -1,3 +1,4 @@
+import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, detailMeta, fetchCatalog, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
@@ -26,11 +27,12 @@ function homeCatalogs(addons: Addon[]): CatalogRef[] {
 }
 
 /** Render the static Home shell; rails are filled in by loadBoard as catalogs resolve. */
-export function renderBoardShell(host: HTMLElement, addons: Addon[]): void {
-  const refs = homeCatalogs(addons);
+export function renderBoardShell(host: HTMLElement, addons: Addon[]) {
+  const order = addonOrder(addons, "catalog", "home");
+  const refs = homeCatalogs(order.addons);
   if (!refs.length) {
     host.innerHTML = emptyBoard();
-    return;
+    return order;
   }
   // Skip hidden rails, but keep the ORIGINAL index so loadBoard's rail-body-${i} lookups stay aligned
   // (a hidden rail simply has no body element, so loadBoard skips it).
@@ -55,7 +57,8 @@ export function renderBoardShell(host: HTMLElement, addons: Addon[]): void {
     <button class="board-unhide" id="featured-auto" type="button" hidden>Automatic spotlight</button>
     <button class="board-unhide" id="home-restore-picks" type="button" hidden>Restore dismissed picks</button>
     <button id="rail-unhide" class="board-unhide" data-action="show-hidden"${hidden ? "" : " hidden"}>Show ${hidden} hidden row${hidden === 1 ? "" : "s"}</button></div>`;
-  host.innerHTML = `<div class="board">${tools}<section class="featured" id="featured" aria-label="Featured" hidden></section>${continueWatchingRail()}${topPicksPlaceholder()}${rails}</div>`;
+  host.innerHTML = `<div class="board">${tools}<section class="featured" id="featured" aria-label="Featured" hidden></section>${order.bound ? continueWatchingRail() : ""}${topPicksPlaceholder()}${rails}</div>`;
+  return order;
 }
 
 function topPicksPlaceholder(): string {
@@ -88,11 +91,15 @@ function continueWatchingRail(): string {
 }
 
 /** Fetch each catalog and paint its rail; bad add-ons leave an empty rail rather than failing Home. */
-export async function loadBoard(addons: Addon[]): Promise<void> {
+export async function loadBoard(addons: Addon[], order = addonOrder(addons, "catalog", "home")): Promise<void> {
   const generation = ++boardGeneration;
   releaseBoard?.();
-  const refs = homeCatalogs(addons);
-  const board = personaliseBoard(addons, refs, () => generation === boardGeneration, posterCard, mountFeatured, () => {
+  const refs = homeCatalogs(order.addons);
+  // Only the rails change order. Keep metadata fallbacks in enabled installation order.
+  const enabled = new Set(order.addons);
+  const metadata = order.bound ? addons.filter(addon => enabled.has(addon)) : [];
+  const current = () => generation === boardGeneration && order.current();
+  const retire = () => {
     if (generation !== boardGeneration) return;
     disposeFeatured();
     for (const id of ["featured", "top-picks"]) {
@@ -106,14 +113,16 @@ export async function loadBoard(addons: Addon[]): Promise<void> {
         <button class="board-unhide" id="home-reload" type="button">Reload Home</button>`;
       tools.querySelector("#home-reload")?.addEventListener("click", () => location.reload());
     }
-  });
+  };
+  if (!current()) { retire(); return; }
+  const board = personaliseBoard(metadata, refs, current, posterCard, mountFeatured, retire);
   releaseBoard = board.dispose;
   await Promise.all(
     refs.map(async (ref, i) => {
       const body = document.getElementById(`rail-body-${i}`);
-      if (!body) return;
+      if (!body || !current()) return;
       const rows = await fetchCatalog(ref);
-      if (generation !== boardGeneration || document.getElementById(`rail-body-${i}`) !== body) return;
+      if (!current() || document.getElementById(`rail-body-${i}`) !== body) return;
       const section = body.closest(".rail-section");
       const metas = rows.filter(item => libraryText(item.id) && libraryText(item.type))
         .map(item => detailMeta(item, item.type, item.id)).filter(item => item !== null);

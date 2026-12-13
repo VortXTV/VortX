@@ -118,6 +118,8 @@ const click = (root, action) => {
 function directory(t, respond) {
   globalThis.HTMLElement = class {};
   const { document } = createFakeDom({ Base: HTMLElement });
+  globalThis.document = document;
+  t.after(() => { delete globalThis.document; });
   const host = document.createElement("main");
   document.body.appendChild(host);
   const calls = [], pushes = [];
