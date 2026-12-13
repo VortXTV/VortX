@@ -31,12 +31,15 @@ private data class Interval(val low: Int?, val high: Int?) {
     fun accepts(value: Long?, scale: Long = 1L): Boolean =
         value == null || ((low == null || value >= low * scale) && (high == null || value <= high * scale))
 
-    fun acceptsRate(bytes: Long, durationMs: Long?): Boolean {
-        if (durationMs == null || durationMs <= 0) return true
-        // Decimal Mbps, compared exactly even for large files and fractional rates.
-        val bits = BigInteger.valueOf(bytes).shiftLeft(3)
-        fun threshold(mbps: Int) = BigInteger.valueOf(durationMs).multiply(BigInteger.valueOf(mbps * 1_000L))
-        return (low == null || bits >= threshold(low)) && (high == null || bits <= threshold(high))
+    fun acceptsRate(file: SourceMeasurement.File): Boolean {
+        // One Mbps is one bit per ten 100 ns ticks. Avoid rounding a cut down to whole milliseconds.
+        val ticks = file.durationTicks?.let { BigInteger.valueOf(it) }
+            ?: file.durationMs?.let { BigInteger.valueOf(it).multiply(BigInteger.valueOf(10_000L)) }
+            ?: return true
+        if (ticks.signum() <= 0) return true
+        val scaledBits = BigInteger.valueOf(file.bytes).shiftLeft(3).multiply(BigInteger.TEN)
+        fun threshold(mbps: Int) = ticks.multiply(BigInteger.valueOf(mbps.toLong()))
+        return (low == null || scaledBits >= threshold(low)) && (high == null || scaledBits <= threshold(high))
     }
 }
 
@@ -75,7 +78,7 @@ class SourceLimits private constructor(private val rules: Map<SourceRule, Interv
                 if (!source.isMediaServer || source.isTorrent || source.infoHash != null ||
                     fact.provider != source.vortxProvider || fact.sourceId != source.id || fact.bytes <= 0) return true
                 rules[SourceRule(SourceMeasure.SIZE, fact.type, fact.height)]?.accepts(fact.bytes, 1L shl 30) != false &&
-                    rules[SourceRule(SourceMeasure.RATE, fact.type, fact.height)]?.acceptsRate(fact.bytes, fact.durationMs) != false
+                    rules[SourceRule(SourceMeasure.RATE, fact.type, fact.height)]?.acceptsRate(fact) != false
             }
             is SourceMeasurement.Swarm -> {
                 if (!source.isTorrent || source.isMediaServer || source.vortxProvider != null || source.nativePlaybackToken != null ||

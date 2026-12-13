@@ -527,6 +527,7 @@ object MediaServerRepository {
         if (hit.partCount != 1 || hit.editionId.isNullOrBlank() || hit.partId.isNullOrBlank()) return source
         return source.copy(measurement = SourceMeasurement.File(
             source.id, hit.serverId.toString(), hit.type, height, bytes, hit.durationMs?.takeIf { it > 0L },
+            hit.durationTicks,
         ))
     }
 

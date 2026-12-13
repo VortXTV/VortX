@@ -283,6 +283,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val height = video?.serverDimension("Height")
         val range = (video?.opt("VideoRangeType") as? String).serverText(apiKey)
             ?: (video?.opt("VideoRange") as? String).serverText(apiKey)
+        val ticks = source.serverAmount("RunTimeTicks")?.takeIf { it > 0L }
         return MediaServerHit(
             kind = kind,
             itemId = item.id,
@@ -306,7 +307,8 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             videoRange = range,
             videoProfile = (video?.opt("Profile") as? String).serverText(apiKey),
             bitrate = source.serverAmount("Bitrate"),
-            durationMs = source.serverAmount("RunTimeTicks")?.div(10000)?.takeIf { it > 0L },
+            durationMs = ticks?.div(10_000L)?.takeIf { it > 0L },
+            durationTicks = ticks,
             canDownload = if (!source.isNull("CanDownload") && source.opt("CanDownload") != true)
                 false else item.canDownload,
             itemVersion = item.etag,

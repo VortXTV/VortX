@@ -3,6 +3,9 @@ package com.vortx.android.mediaserver
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.player.atSourceSwitchPosition
+import com.vortx.android.sources.SourceLimits
+import com.vortx.android.sources.SourceMeasure
+import com.vortx.android.sources.SourceRule
 import java.util.UUID
 import kotlin.random.Random
 import kotlinx.coroutines.runBlocking
@@ -60,6 +63,23 @@ class MediaServerEditionsTest {
         val reader = playable.playbackLease as MediaServerPlayback
         reader.use { it.open(playable.url, 0L, -1L).close() }
         return requests.last()
+    }
+
+    @Test fun fractionalMillisecondsSurviveEditionGroupingAtTheRateBoundary() = runBlocking {
+        val provider = JellyfinProvider(config, http)
+        val rule = SourceRule(SourceMeasure.RATE, "movie", 1080)
+        val ceiling = SourceLimits.EMPTY.change(rule, false, 8)
+        val floor = SourceLimits.EMPTY.change(rule, true, 8)
+        for (bytes in listOf(1_000_000_001L, 1_000_000_500L, 1_000_000_501L)) {
+            val selected = cut("selected").put("Size", bytes).put("RunTimeTicks", 10_000_005_000L)
+            selected.getJSONArray("MediaStreams").getJSONObject(0).put("Height", 1080)
+            present(item(listOf(selected)))
+            val hits = provider.editionsByImdb("tt123", null, null)
+            assertEquals(1_000_000L, hits.single().durationMs)
+            val row = MediaServerRepository.buildGroups(hits).single().streams.single()
+            assertEquals(bytes <= 1_000_000_500L, ceiling.admits(row, 0L))
+            assertEquals(bytes >= 1_000_000_500L, floor.admits(row, 0L))
+        }
     }
 
     @Test fun jellyfinAndEmbyKeepExactCutWhenSourcesShuffle() = runBlocking {

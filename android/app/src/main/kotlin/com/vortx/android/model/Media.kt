@@ -612,7 +612,7 @@ class ExternalSubtitle(
 sealed class SourceMeasurement {
     internal data class File(
         val sourceId: String, val provider: String, val type: String, val height: Int, val bytes: Long,
-        val durationMs: Long?,
+        val durationMs: Long?, val durationTicks: Long?,
     ) : SourceMeasurement()
 
     internal data class Swarm(
