@@ -6,6 +6,8 @@ import { getSettings, type SubtitlesMode } from "./settings";
 import type { SubtitleTrack } from "./addon";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
+import { isLiveType } from "./liveGuide";
+import type { SpeedMemory } from "./playbackSpeed";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
@@ -59,6 +61,8 @@ export type SourceOutcome = { kind: "played"; width?: number; height?: number } 
  *  still works for simple callers. */
 export interface PlayOptions {
   item?: CWItem;
+  /** Live or scheduled metadata can describe a finite window on a series or movie. */
+  live?: boolean;
   subtitles?: Promise<SubtitleTrack[]>;
   /** Best-first alternative sources (from streamRanking.playbackFallbacks) to auto-advance to when the
    *  current source fails to decode or plays silently. Includes the current url as its first entry. */
@@ -135,15 +139,6 @@ let subAbort: AbortController | null = null;
 /** Whether a url looks like an HLS playlist. */
 function isHls(url: string): boolean {
   return HLS_EXT.test(url);
-}
-
-// Variable playback speed; the control bar reflects changes via the video's ratechange event.
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-function stepSpeed(video: HTMLVideoElement, dir: number): void {
-  const cur = video.playbackRate || 1;
-  let i = SPEEDS.findIndex((s) => Math.abs(s - cur) < 0.01);
-  if (i === -1) i = SPEEDS.indexOf(1);
-  video.playbackRate = SPEEDS[(i + dir + SPEEDS.length) % SPEEDS.length];
 }
 
 /** Stop and release the current media session: the hls.js instance (and its worker), the control chrome's
@@ -382,6 +377,8 @@ async function mountAndLoad(
     } : undefined,
     onTryNextSource: hasNext || guard ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
+    speedMemory: sessionSpeed,
+    live: opts.live || isLiveType(opts.item?.type),
     onSelectSubtitle: selectSubtitle,
     audioMenu: audio.menu,
     subtitleMenu: () => {
@@ -932,6 +929,7 @@ function advanceAfterEnded(): void {
 let bingeAdvancePending = false;
 // Per play, including all its fallback sources. An explicit Next remains available after Stay here.
 let episodeAdvance: "ready" | "stay" | "requested" = "ready";
+let sessionSpeed: SpeedMemory = {};
 let sessionAutoSkip: AutoSkipState = autoSkipState();
 const sessionAutoSkipMemory = {
   get: (): AutoSkipState => sessionAutoSkip,
@@ -942,6 +940,7 @@ const sessionAutoSkipMemory = {
 
 /** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
 function beginSessionMemory(item: CWItem | undefined): void {
+  sessionSpeed = {};
   sessionAutoSkip = autoSkipState();
   episodeAdvance = "ready";
   // An automatic request can fail before it opens the next episode. A different title
@@ -955,6 +954,7 @@ function beginSessionMemory(item: CWItem | undefined): void {
 /** The viewer left the player (Back, Escape, the TV remote's Back, a route or account change): the next title starts
  *  a new run, and this one's automatic skip memory goes. */
 function endSessionMemory(): void {
+  sessionSpeed = {};
   sessionAutoSkip = autoSkipState();
   episodeAdvance = "ready";
   bingeAdvancePending = false;
@@ -1057,11 +1057,11 @@ function wireKeyboard(
         break;
       case "BracketRight":
       case "]":
-        stepSpeed(video, 1);
+        handled = controller?.stepSpeed(1) ?? false;
         break;
       case "BracketLeft":
       case "[":
-        stepSpeed(video, -1);
+        handled = controller?.stepSpeed(-1) ?? false;
         break;
       case "KeyC":
       case "c":

@@ -6,6 +6,9 @@ import { chapterAt, createKeySeek } from "./playerSeek";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
+import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./playbackSpeed";
+import { onSessionAuthority } from "./vault";
+import { viewerStorageChanged } from "./viewerLocal";
 import { captionEditor, captionRows, sample } from "./captionStyle";
 import { mountCaptions } from "./captionRenderer";
 import {
@@ -48,7 +51,6 @@ import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, 
 // poisoned state so affected devices reset to sound-on; going forward the auto-mute is never persisted.
 const VOL_KEY = "vortx.web.player.volume.v2";
 const ASPECT_KEY = "vortx.web.player.aspect.v1";
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 // Aspect / zoom, mirroring the apps' "Aspect Ratio" panel (original / fill / stretch).
 const ASPECTS: Array<{ label: string; value: "contain" | "cover" | "fill" }> = [
   { label: "Fit", value: "contain" },
@@ -102,6 +104,8 @@ export interface PlayerControlsCtx {
   title: string;
   skipStep: number;
   canSeek?: () => boolean;
+  speedMemory?: SpeedMemory;
+  live?: boolean;
   sourcePresentation?: () => SourceRowFacts | null;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
@@ -128,6 +132,7 @@ export interface PlayerControlsCtx {
 }
 
 export interface PlayerController {
+  stepSpeed(direction: 1 | -1): boolean;
   seekKey(event: KeyboardEvent, delta: number): boolean;
   /** Wire the Quality + Audio-track menus from an hls.js instance (call once it exists; null for direct). */
   setHls(hls: Hls | null): void;
@@ -185,11 +190,11 @@ function fmt(sec: number): string {
   return (h ? `${h}:` : "") + `${mm}:${String(s).padStart(2, "0")}`;
 }
 
-function menuItems(rows: Array<{ label: string; value: string; active: boolean }>, action: string): string {
+function menuItems(rows: Array<{ label: string; value: string; active: boolean }>, action: string, disabled = false): string {
   return rows
     .map(
       (r) =>
-        `<button class="pl-menu-item${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}">${escapeHtml(r.label)}</button>`,
+        `<button class="pl-menu-item${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}>${escapeHtml(r.label)}</button>`,
     )
     .join("");
 }
@@ -797,10 +802,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const rows = audio.tracks.map(({ label, active }, i) => ({ label, active, value: String(i) }));
       sections.push(`<div class="pl-menu-h">Audio</div>${explanation(audio.reason)}${menuItems(rows, "player-audio")}`);
     }
-    // Speed (always available).
-    const rate = video.playbackRate || 1;
-    const speedRows = SPEEDS.map((s) => ({ label: s === 1 ? "Normal" : `${s}x`, value: String(s), active: Math.abs(s - rate) < 0.01 }));
-    sections.push(`<div class="pl-menu-h">Speed</div>${menuItems(speedRows, "player-speed")}`);
+    const rate = video.playbackRate;
+    const current = speedCurrent();
+    const enabled = current && onDemand();
+    const speedRows = SPEEDS.map(s => ({ label: s === 1 ? "Normal" : `${s}x`, value: String(s), active: s === rate }));
+    const control = (value: string, label: string, disabled: boolean, checked?: boolean) =>
+      `<button type="button" class="pl-menu-item" data-action="player-speed" data-value="${value}"
+        ${checked === undefined ? 'role="menuitem"' : `role="menuitemcheckbox" aria-checked="${checked}"`}${disabled ? " disabled" : ""}>${label}</button>`;
+    const remember = current && speed.remembered();
+    const note = !current ? "Reopen playback to change speed." : !enabled ? "Speed requires on-demand video." : speedNote;
+    sections.push(`<div class="pl-menu-h">Speed · ${rateText()}</div>${explanation(note)}
+      ${control("slower", "Slower by 0.05×", !enabled || rate <= 0.5)}
+      ${control("faster", "Faster by 0.05×", !enabled || rate >= 2)}
+      ${control("remember", "Remember speed on this device · " + (remember ? "On" : "Off"),
+        !current || !speed.canSave() || (!remember && (!enabled || !normalSpeed(rate) || holdUnrestored)), remember)}
+      ${control("reset", "Reset to 1× and forget", !current || (!enabled && !remember))}
+      ${menuItems(speedRows, "player-speed", !enabled)}`);
     // Aspect ratio / zoom (object-fit), mirroring the apps' Aspect Ratio panel.
     const fit = video.style.objectFit || "contain";
     const aspectRows = ASPECTS.map((a) => ({ label: a.label, value: a.value, active: fit === a.value }));
@@ -809,6 +826,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const sleepRows = SLEEPS.map((s) => ({ label: s.label, value: String(s.mins), active: sleepMins === s.mins }));
     sections.push(`<div class="pl-menu-h">Sleep Timer</div>${menuItems(sleepRows, "player-sleep")}`);
     settingsMenu.innerHTML = sections.join("");
+    if (focused?.action === "player-speed" && ((focused.value === "faster" && rate >= 2) ||
+      (focused.value === "slower" && rate <= 0.5))) focused.value = String(rate);
     refocus(settingsMenu, focused);
   };
   const buildSubsMenu = () => {
@@ -866,10 +885,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     restoreFocus: () => $("pl-subs-btn")?.focus(),
   });
   $("pl-settings-btn")!.addEventListener("click", () => {
+    endHold();
     const show = openMenu !== "settings";
     timing.closeEar();
     closeMenus();
     if (show) {
+      syncSpeed();
       buildSettingsMenu();
       settingsMenu.hidden = false;
       openMenu = "settings";
@@ -961,8 +982,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       audioChoices[Number(value)]?.();
       buildSettingsMenu();
     } else if (action === "player-speed") {
-      video.playbackRate = Number(value);
-      buildSettingsMenu();
+      if (openMenu === "settings" && settingsMenu.contains(btn) && !btn.hasAttribute("disabled")) chooseSpeed(value);
     } else if (action === "player-subtitle") {
       const track = subtitleChoices[Number(value)];
       if (value === "-1") ctx.onSelectSubtitle(null);
@@ -1152,6 +1172,67 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   hideActiveControls = hideNow;
 
+  // ---- normal playback speed ----
+  const speed = ctx.speedMemory ? ctx.speedMemory.choice ??= speedChoice() : speedChoice();
+  const speedCurrent = () => !disposed && (ctx.canSeek?.() ?? true) && speed.current();
+  // HLS live playlists can have a finite sliding window. Wait for on-demand evidence.
+  const onDemand = () => !ctx.live && Number.isFinite(video.duration) && video.duration > 0 && (!hls || hls.latestLevelDetails?.live === false);
+  const rateText = () => Number.isFinite(video.playbackRate) ? video.playbackRate + "×" : "Unknown";
+  const unavailable = "That speed is unavailable.";
+  let speedNote = "";
+  let speedReady = false;
+  let holdUnrestored = false;
+  const reportSpeed = (note = "") => {
+    speedNote = note;
+    const message = (note ? note + " " : "") + "Playback speed " + rateText();
+    rateStatus.textContent = message;
+    if (openMenu === "settings") buildSettingsMenu();
+    else flash(message);
+  };
+  const syncSpeed = (starting = false) => {
+    if (disposed) return;
+    const ready = onDemand() && speedCurrent();
+    if (ready === speedReady && !(starting && ready && heldRate === null)) return;
+    speedReady = ready;
+    endHold();
+    const desired = ready ? speed.normal : 1;
+    if (desired !== null && !setRate(video, desired)) reportSpeed(unavailable);
+    else if (openMenu === "settings") buildSettingsMenu();
+  };
+  const chooseSpeed = (value: string) => {
+    syncSpeed();
+    if (!speedCurrent()) return;
+    endHold();
+    const rate = video.playbackRate;
+    const failed = "Could not save this speed on this device.";
+    if (value === "remember") {
+      const forget = speed.remembered();
+      if (!forget && (!onDemand() || !normalSpeed(rate) || holdUnrestored)) return;
+      const saved = speed.save(forget ? null : rate);
+      if (saved) speed.normal = rate;
+      reportSpeed(!saved ? failed : forget ? "Speed will not be remembered." : "Speed saved on this device.");
+      return;
+    }
+    const reset = value === "reset";
+    if (!onDemand() && !reset) return;
+    const target = reset ? 1 : value === "faster" ? (Math.floor(rate * 20) + 1) / 20 :
+      value === "slower" ? (Math.ceil(rate * 20) - 1) / 20 : SPEEDS.find(n => String(n) === value);
+    if (target === undefined || !normalSpeed(target)) return;
+    if (onDemand() && !setRate(video, target)) { reportSpeed(unavailable); return; }
+    if (!speedCurrent()) return;
+    holdUnrestored = false;
+    speed.normal = target;
+    const saved = !speed.remembered() || speed.save(reset ? null : target);
+    reportSpeed(!saved ? failed : reset ? "Speed reset." : "");
+  };
+  const stepSpeed = (direction: 1 | -1): boolean => {
+    if (!onDemand() || !speedCurrent()) return false;
+    endHold();
+    const steps = direction > 0 ? SPEEDS : [...SPEEDS].reverse();
+    chooseSpeed(String(steps.find(n => (n - video.playbackRate) * direction > 0) ?? steps[0]));
+    return true;
+  };
+
   // ---- press and hold for speed ----
   // Holding the main button (or a finger) on the bare picture plays at the hold speed with a pill saying so;
   // letting go gives back the speed from before. Not on a live stream, while paused, or with a menu open, and a
@@ -1176,35 +1257,44 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (heldRate === null) return;
     window.removeEventListener("blur", endHold);
     document.removeEventListener("visibilitychange", endHold);
-    video.playbackRate = heldRate;
+    const restored = setRate(video, heldRate);
+    // If the original rate has become unavailable, try normal. Never offer to save a stuck hold.
+    holdUnrestored = !restored && !setRate(video, 1);
     heldRate = null;
     ratePill.hidden = true;
     rateStatus.textContent = ""; // so the next hold is a change again and is announced
     suppressClick = true;
+    if (!restored && !disposed) reportSpeed(unavailable);
   };
   const onHoldDown = (e: PointerEvent) => {
     // Hiding Stay here on press can retarget the release click to the bare picture.
     suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
     if (e.target !== stage || e.button !== 0 || e.isPrimary === false) return;
-    if (!Number.isFinite(video.duration) || video.paused || openMenu || timing.earOpen()) return;
+    if (!onDemand() || !speedCurrent() || video.paused || openMenu || timing.earOpen()) return;
     cancelHoldTimer();
     holdFrom = { x: e.clientX, y: e.clientY };
     const pointerId = e.pointerId;
     holdTimer = window.setTimeout(() => {
       holdTimer = 0;
       holdFrom = null;
+      if (!onDemand() || !speedCurrent() || video.paused || openMenu || timing.earOpen()) return;
       // The hold keeps its pointer, so the release comes back to the picture wherever it happens.
       try {
         stage.setPointerCapture(pointerId);
       } catch {
         return; // the pointer has already gone, so there is no hold to start
       }
+      const before = video.playbackRate || 1;
+      const temporary = getSettings().holdSpeed;
+      if (!setRate(video, temporary)) {
+        suppressClick = true;
+        reportSpeed(unavailable);
+        return;
+      }
       window.addEventListener("blur", endHold);
       document.addEventListener("visibilitychange", endHold);
-      heldRate = video.playbackRate || 1;
-      const speed = getSettings().holdSpeed;
-      video.playbackRate = speed;
-      const pill = holdPill(speed);
+      heldRate = before;
+      const pill = holdPill(video.playbackRate);
       ratePill.textContent = pill.text;
       ratePill.hidden = false;
       rateStatus.textContent = pill.accessibility;
@@ -1271,6 +1361,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- bind video events ----
   const onTime = () => {
+    if (onDemand() !== speedReady || (speedReady && (speed.normal !== null || heldRate !== null) && !speed.current())) syncSpeed();
     if (previewTime !== null && !canSeek()) cancelSeek();
     if (previewTime === null) renderProgress();
     renderTime();
@@ -1279,7 +1370,26 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   video.addEventListener("timeupdate", onTime);
   video.addEventListener("progress", renderProgress);
   video.addEventListener("seeked", renderStay);
+  const refreshSpeed = () => {
+    const wasReady = speedReady;
+    syncSpeed();
+    // Live playback stays at the same rate on a profile switch, but the previous opt-in must disappear.
+    if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
+  };
+  const refreshViewer = (event: StorageEvent) => {
+    if (!viewerStorageChanged(event)) return;
+    refreshSpeed();
+    renderer.refresh();
+  };
+  window.addEventListener?.("storage", refreshViewer);
+  video.addEventListener("loadedmetadata", refreshSpeed);
+  // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
+  video.addEventListener("playing", () => syncSpeed(true), { once: true });
+  window.addEventListener?.("vortx:profile-changed", refreshSpeed);
+  window.addEventListener?.("vortx:addons-changed", refreshSpeed);
+  const offSpeed = onSessionAuthority(refreshSpeed);
   video.addEventListener("durationchange", () => {
+    syncSpeed();
     renderStay();
     renderProgress();
     renderTime();
@@ -1289,6 +1399,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     show();
   });
   video.addEventListener("pause", () => {
+    endHold();
     renderPlay();
     show();
   });
@@ -1306,6 +1417,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   video.addEventListener("canplay", onPlaying);
 
   // initial paint
+  syncSpeed();
   renderPlay();
   renderVolume();
   renderTime();
@@ -1315,9 +1427,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   if (stage.isConnected && !host.contains(document.activeElement)) stage.focus({ preventScroll: true });
 
   return {
+    stepSpeed,
     seekKey: keys.press,
     setHls(next: Hls | null) {
       hls = next;
+      syncSpeed();
       if (openMenu === "settings") buildSettingsMenu();
     },
     refreshSubtitles() {
@@ -1376,6 +1490,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       host.removeEventListener("pointerdown", noteStillHere);
       document.removeEventListener("keydown", noteStillHere);
       endHold();
+      offSpeed();
+      window.removeEventListener?.("storage", refreshViewer);
+      window.removeEventListener?.("vortx:profile-changed", refreshSpeed);
+      window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
       renderer.dispose();
       window.removeEventListener?.("vortx:addons-changed", checkSource);
