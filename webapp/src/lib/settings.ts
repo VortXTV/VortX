@@ -405,10 +405,22 @@ export function applySettings(s: Settings = getSettings()): void {
   root.dataset.perf = reduceMotion ? "reduced" : "full";
 
   // Subtitle style: the player's native <track> cues read these via `video::cue` (see app.css).
-  root.style.setProperty("--sub-scale", String(s.subtitleScale));
-  root.style.setProperty("--sub-color", subtitleColorHex(s.subtitleColor, s.subBrightness));
-  root.style.setProperty("--sub-font", SUB_FONTS[s.subtitleFont] ?? SUB_FONTS.modern);
-  applySubtitleEdge(root, s.subtitleEdge);
+  for (const [key, value] of Object.entries(subtitlePaint(s))) root.style.setProperty(key, value);
+}
+
+export type SubtitleLook = Pick<Settings, "subtitleScale" | "subtitleColor" | "subBrightness" | "subtitleFont" | "subtitleEdge">;
+
+/** The inherited player defaults, the local style preview and the video all start with this palette. */
+export function subtitlePaint(s: SubtitleLook) {
+  const edge = s.subtitleEdge;
+  return {
+    "--sub-scale": String(s.subtitleScale),
+    "--sub-color": subtitleColorHex(s.subtitleColor, s.subBrightness),
+    "--sub-font": SUB_FONTS[s.subtitleFont] ?? SUB_FONTS.modern,
+    "--sub-bg": edge === "box" ? "rgba(0, 0, 0, 1)" : edge === "shaded" ? "rgba(0, 0, 0, 0.5)" : "transparent",
+    "--sub-shadow": edge === "outline" ?
+      "-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 0 4px rgba(0,0,0,0.9)" : "none",
+  };
 }
 
 /** The preset colour at the chosen brightness: the exact colour the player draws (SubtitleStyle.colorHex twin). */
@@ -426,30 +438,6 @@ export function dimmedHex(hex: string, factor: number): string {
   const value = parseInt(digits, 16);
   const channel = (shift: number) => Math.round(((value >> shift) & 0xff) * f).toString(16).padStart(2, "0");
   return `#${channel(16)}${channel(8)}${channel(0)}`;
-}
-
-/** Map the subtitle "Background" choice to the cue backing + text edge (`video::cue` reads both vars). The
- *  backing alphas mirror SubtitleStyle.mpvOptions' sub-back-color: shaded = #80000000 (~50% black), box =
- *  #FF000000 (opaque), outline = #00000000 (none, the outline carries the contrast). Keeping these in step
- *  with mpv is what makes the same id look the same on web and on device. */
-function applySubtitleEdge(root: HTMLElement, edge: SubtitleEdge): void {
-  const outline =
-    "-1px -1px 0 #000, 1px -1px 0 #000, -1px 1px 0 #000, 1px 1px 0 #000, 0 0 4px rgba(0,0,0,0.9)";
-  switch (edge) {
-    case "box":
-      root.style.setProperty("--sub-bg", "rgba(0, 0, 0, 1)");
-      root.style.setProperty("--sub-shadow", "none");
-      break;
-    case "shaded":
-      root.style.setProperty("--sub-bg", "rgba(0, 0, 0, 0.5)");
-      root.style.setProperty("--sub-shadow", "none");
-      break;
-    case "outline":
-    default:
-      root.style.setProperty("--sub-bg", "transparent");
-      root.style.setProperty("--sub-shadow", outline);
-      break;
-  }
 }
 
 /** "#rrggbb" + alpha -> "rgba(r,g,b,a)" for the soft/glow tints. */

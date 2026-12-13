@@ -4,6 +4,8 @@ import { chapterAt, createKeySeek } from "./playerSeek";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
+import { captionEditor, captionRows, sample } from "./captionStyle";
+import { mountCaptions } from "./captionRenderer";
 import {
   advanceAutoSkip,
   autoSkipState,
@@ -515,7 +517,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   timeLabelEl.addEventListener("click", () => {
     updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   });
+  const captions = captionEditor();
+  const renderer = mountCaptions(video, stage, captions, () => {
+    if (openMenu === "subs") buildSubsMenu();
+  });
   const offSettings = onSettingsChange(() => {
+    renderer.refresh();
     renderTime();
     renderClock();
     scheduleClockTick();
@@ -747,13 +754,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const rows = [{ label: "Off", value: "-1", active: !anyShowing }].concat(
       tracks.map((t, i) => ({ label: t.label || (t.language || `Track ${i + 1}`).toUpperCase(), value: String(i), active: t.mode === "showing" })),
     );
-    // In-player subtitle style (size + background), mirroring the apps' Subtitle Settings panel. These map
-    // to the global subtitle settings, applied live to the video's cues via CSS vars.
-    const s = getSettings();
+    const s = captions.look();
     const sizeRows = SUB_SIZES.map((z) => ({ label: z.label, value: String(z.scale), active: Math.abs(s.subtitleScale - z.scale) < 0.05 }));
+    const background = s.backing === "auto" ? s.subtitleEdge !== "outline" : s.backing !== "0";
     const bgRows = [
-      { label: "On", value: "box", active: s.subtitleEdge === "box" },
-      { label: "Off", value: "outline", active: s.subtitleEdge !== "box" },
+      { label: "On", value: "box", active: background },
+      { label: "Off", value: "outline", active: !background },
     ];
     // "Add subtitle file" ends the subtitle list, whether or not this source has subtitles.
     const addFile = ctx.onSubtitleFile
@@ -763,7 +769,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${menuItems(rows, "player-subtitle")}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
       timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
-      `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}`;
+      `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
+      `<div class="pl-menu-h">Subtitle style</div>${sample(s)}<p class="caption-note">${renderer.status() ||
+        "Horizontal web text. Your browser may override styling."} These styles stay on this device for this profile.</p>` +
+      captionRows(captions, (label, buttons) => `<div class="pl-menu-h">${label}</div>${buttons}`, !renderer.status());
+    if (!captions.current()) {
+      subsMenu.querySelectorAll<HTMLButtonElement>('[data-action="player-subsize"],[data-action="player-subbg"]')
+        .forEach(button => { button.disabled = true; });
+    }
     if (!timing.afterRender()) refocus(subsMenu, focused);
   };
   // The subtitle Timing group and its tools: drawn in the Subtitles menu, plus the ear bar of their own.
@@ -795,6 +808,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     timing.closeEar();
     closeMenus();
     if (show) {
+      captions.refresh();
+      renderer.refresh();
       buildSubsMenu();
       subsMenu.hidden = false;
       openMenu = "subs";
@@ -898,11 +913,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(sleepTimer);
       if (sleepMins > 0) sleepTimer = window.setTimeout(() => video.pause(), sleepMins * 60_000);
       buildSettingsMenu();
-    } else if (action === "player-subsize") {
-      updateSettings({ subtitleScale: Number(value) });
-      buildSubsMenu();
-    } else if (action === "player-subbg") {
-      updateSettings({ subtitleEdge: value === "box" ? "box" : "outline" });
+    } else if (action === "player-subsize" || action === "player-subbg" || action === "caption-style") {
+      if (skipDisposed || !subsMenu.contains(btn) || btn.hasAttribute("disabled") || !captions.current()) return;
+      if (action === "player-subsize") captions.individual({ subtitleScale: Number(value) });
+      else if (action === "player-subbg") captions.individual({ subtitleEdge: value === "box" ? "box" : "outline" });
+      else captions.edit(value);
+      renderer.refresh();
       buildSubsMenu();
     }
   });
@@ -1231,6 +1247,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     refreshSubtitles() {
       timing.sync();
+      renderer.refresh();
       if (openMenu === "subs") buildSubsMenu();
     },
     setAutoMuted(on: boolean) {
@@ -1284,6 +1301,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       document.removeEventListener("keydown", noteStillHere);
       endHold();
       offSettings();
+      renderer.dispose();
       if (hideActiveControls === hideNow) hideActiveControls = null;
       stage.removeEventListener("wheel", onWheel);
       hideTimingNotice();

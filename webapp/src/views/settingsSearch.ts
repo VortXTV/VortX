@@ -1,7 +1,7 @@
 // Actions are stable across wording changes. Only public labels and these terms enter the index.
 const aliases: Record<string, string> = {
   "Audio & Subtitles": "subtitle captions closed captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
-  "Subtitle Style": "subtitles captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
+  "Subtitle Style": "saved styles preview subtitles captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
   "Backup & Restore": "backups export import local account encrypted download recovery copia de seguridad sauvegarde बैकअप",
   "Game controller": "gamepad remote joystick",
   "Profiles": "manage switch change household profile avatar add rename remove",
@@ -43,7 +43,7 @@ const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"
 
 function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
   if (!key) return "";
-  if (key === "forget-usenet-releases") return "This profile on this browser";
+  if (key === "caption-style" || key === "forget-usenet-releases") return "This profile on this browser";
   if (profile.has(key)) return "This profile";
   if (signedIn && (key === "set-preset" || key === "account-sync")) return "Account and this browser";
   if (signedIn && (shared.has(key) || (accountProfiles && accountOverrides.has(key)))) return "Account";
