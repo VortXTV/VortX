@@ -117,9 +117,11 @@ val releaseStoreFile: File? = if (releaseSigningReady) {
 android {
     namespace = "com.vortx.android"
     // Core 1.19.1 and Lifecycle 2.11 require API 37 / AGP >= 9.1 in AAR metadata.
-    // Compile against stable API 37.0 without opting into Android 17 target behavior.
+    // Compile against stable API 37.2 without opting into Android 17 target behaviour.
     // targetSdk remains 36 and minSdk remains 26 for phones and Android TV.
     compileSdk = 37
+    compileSdkMinor = 2
+    buildToolsVersion = "37.0.0"
     // Resolve the native toolchain before defaultConfig/flavor configuration. Keep the pin
     // synchronized with :mpv-seam and the explicit SDK installation in CI.
     ndkVersion = "30.0.16248370"
@@ -406,7 +408,7 @@ val engineRequired: Boolean =
     System.getenv("VORTX_REQUIRE_ENGINE") == "1" ||
         (project.findProperty("vortx.requireEngine") as? String)?.toBoolean() == true
 
-// minSdk must match the android {} block above; passed to cargo-ndk as the platform level (-p 26).
+// minSdk must match the android {} block above; passed to cargo-ndk as the platform level (--platform 26).
 val nativeApiLevel = 26
 
 android {
@@ -492,7 +494,7 @@ val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
             add("cargo")
             add("ndk")
             addAll(targetFlags)
-            add("-p"); add(nativeApiLevel.toString())
+            add("--platform"); add(nativeApiLevel.toString())
             add("-o"); add(vortxJniLibsDir.asFile.absolutePath)
             add("build"); add("-p"); add("vortx-ffi")
             add("--no-default-features"); add("--features"); add("jni,server,resource-host")

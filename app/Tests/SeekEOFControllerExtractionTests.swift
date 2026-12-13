@@ -3,7 +3,7 @@
 /* __PRODUCTION_SETTLEMENT__ */
 
 enum MPVProperty {
-    static let pause = "pause", endFileEof = "eof", endFileError = "error"
+    static let pause = "pause", endFileEof = "eof", endFileError = "error", duration = "duration"
 }
 struct PlayerTimePositionEvent: Sendable {
     let seconds: Double
@@ -18,6 +18,10 @@ enum PlayerLoadProvenanceState {
 enum VXProbe { static func event(_ channel: String, _ message: String) {} }
 struct NativeProvenance { var activeToken: Int? = 2 }
 struct NativeFreshOrigin { func hasFailed(owner: Int) -> Bool { false } }
+struct NativePrefetch {
+    var keptOpenOwner: Int?
+    func keepsOpen(owner: Int) -> Bool { keptOpenOwner == owner }
+}
 struct NativeCacheFlight {
     mutating func reset(owner: Int) -> Int? { nil }
     mutating func updateTransportIntent(owner: Int, paused: Bool) {}
@@ -36,6 +40,10 @@ struct NativeCacheFlight {
     var activeLoadToken: Int? { loadProvenance.activeToken }
     let loadTokenLock = NSLock()
     var seekSettlement = MPVSeekSettlementPolicy<Int>()
+    var bingeEOFDedupe = MPVEOFDedupe<Int>()
+    var bingePrefetch = NativePrefetch()
+    var startMuted = false, loopPlayback = false
+    var previewSeekStorm = MPVPreviewSeekStormPolicy<Int>()
     var seekEOFRecovery = SeekEOFRecoveryPolicy<Int>()
     var seekEOFTerminalPark = SeekEOFTerminalParkPolicy<Int>()
     var seekEOFRecoveryTimeout: DispatchWorkItem?
@@ -55,10 +63,13 @@ struct NativeCacheFlight {
         self.flag = flag; flags.append(flag); return true
     }
     func getFlag(_ name: String) -> Bool { flag }
+    func getDouble(_ name: String) -> Double { name == MPVProperty.duration ? 2608 : 0 }
     func finishCacheFlushFlight(_ value: Int?) {}
     func failFreshOriginCorrection(owner: Int, reason: String) {}
     func loadFile(_ url: URL, headers: [String:String]?, live: Bool, audioSidecar: URL?,
-                  preservingSeekEOFRecovery: Bool) -> Int {
+                  reusing: PlayerLoadToken?, preservingSeekEOFRecovery: Bool,
+                  preparedTrailer: Never?, preissuedToken: PlayerLoadToken?) -> Int {
+        precondition(reusing == nil && preservingSeekEOFRecovery && preissuedToken == nil)
         loads += 1; return 2
     }
     /* __PRODUCTION_CONTROLLER_METHODS__ */
@@ -135,6 +146,9 @@ struct NativeCacheFlight {
     check(delivered.playDelegate!.events.count == 1
             && delivered.playDelegate!.events.first?.data is SeekEOFRecoveryExhaustion,
           "actual current two-hop EOF delivery retains consumed-reopen context")
+    delivered.enqueueRawEOF(owner: 2, evidence: delivered.terminalEvidence())
+    await drainControllerCallbacks()
+    check(delivered.playDelegate!.events.count == 1, "a second raw EOF for the same load is ignored")
 
     let staleError = ExtractedMPVController(); _ = staleError.spent(restored: false)
     staleError.enqueueRawError(owner: 2, evidence: staleError.terminalEvidence())

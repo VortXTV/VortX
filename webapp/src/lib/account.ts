@@ -18,6 +18,8 @@ import {
   webProgressEntries,
   webProgressTombstones,
   installedUrls,
+  libraryItem,
+  libraryText,
   mergeLibrary,
   mergeContinueWatching,
   mergeLibraryForScope,
@@ -54,7 +56,6 @@ import {
   mainProfileId,
 } from "./syncSettings";
 import { CINEMETA_URL, loadAddon } from "./addon";
-import type { MetaItem } from "./types";
 import { effectiveAddonRemovals, applyAddonIntents } from "./addonRemovals";
 import { projectNativeSync, type NativeSyncProjection } from "./nativeSyncProjection";
 import { HOST_MAX_CLOCK, applyHostIntent, createHostIntent, hostSettingField, watchlistField, watchlistValue, type HostIntent, type HostTarget } from "./nativeHostEdits";
@@ -167,10 +168,11 @@ function cwEntriesFrom(items: unknown): CWEntry[] {
   const arr = asObjArr(items);
   const out: CWEntry[] = [];
   arr.forEach((it, i) => {
-    if (typeof it.id !== "string" || typeof it.type !== "string" || typeof it.name !== "string") return;
-    const t = Number(it.t);
-    const d = Number(it.d);
-    if (!(t > 0) || !(d > 0) || t / d >= 0.95) return; // not started / already finished
+    const item = libraryItem(it);
+    if (!item || (it.v != null && it.v !== "" && !libraryText(it.v))) return;
+    const t = typeof it.t === "number" || typeof it.t === "string" ? Number(it.t) : NaN;
+    const d = typeof it.d === "number" || typeof it.d === "string" ? Number(it.d) : NaN;
+    if (!Number.isFinite(t) || !Number.isFinite(d) || t <= 0 || d <= 0 || t / d >= 0.95) return;
     // lastWatched may be an ISO string OR an epoch (seconds or ms). Missing/unparseable clocks retain
     // source order in the non-positive range. Never synthesize wall-clock freshness: doing that would
     // make an undated stale account row newer than a real local removal tombstone.
@@ -179,11 +181,8 @@ function cwEntriesFrom(items: unknown): CWEntry[] {
     else if (typeof it.lastWatched === "number") updatedAt = it.lastWatched < 1e12 ? it.lastWatched * 1000 : it.lastWatched;
     if (!Number.isFinite(updatedAt) || updatedAt <= 0) updatedAt = -i;
     out.push({
-      id: it.id,
-      type: it.type,
-      name: it.name,
-      poster: typeof it.poster === "string" ? it.poster : undefined,
-      resumeId: typeof it.v === "string" && it.v ? it.v : it.id, // overlay items carry the resume episode id
+      ...item,
+      resumeId: typeof it.v === "string" && it.v ? it.v : item.id, // overlay items carry the resume episode id
       position: t,
       duration: d,
       updatedAt,
@@ -421,8 +420,7 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
 
   // Owner library (vortx.library: [{id,name,type,poster,t,d,lastWatched,v,...}]). The app emits t/d in
   // seconds (the dashboard + now the web app derive Continue Watching from each item's progress).
-  const libItems = (Array.isArray(vortx.library) ? vortx.library : []) as Array<Record<string, unknown>>;
-  const libraryChanged = mergeLibrary(libItems as unknown as MetaItem[]);
+  const libraryChanged = mergeLibrary(vortx.library);
 
   // Apply bilateral timestamped removals BEFORE any live union so stale account/app rows cannot resurrect
   // a clear or >=95%-finished title. Older documents simply omit webProgress.removed.
@@ -442,7 +440,7 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
 
   // Continue Watching for the OWNER: derive from the synced library items' t/d progress, plus any explicit
   // vortx.continueWatching the app emits. cwEntriesFrom is shared with the per-profile hydration below.
-  if (mergeContinueWatching([...cwEntriesFrom(vortx.continueWatching), ...cwEntriesFrom(libItems)])) cwChanged = true;
+  if (mergeContinueWatching([...cwEntriesFrom(vortx.continueWatching), ...cwEntriesFrom(vortx.library)])) cwChanged = true;
 
   // Profiles roster + per-profile (byProfile) library/CW. Without this the webapp only ever showed the
   // local "You" profile and never the user's real synced roster, and secondary profiles had empty
@@ -459,7 +457,7 @@ function applySyncDocLocally(doc: Record<string, unknown>): void {
       // Apple writes the same timestamped canonical-key removals beside this profile's library. Fold them
       // before its live rows, in addition to webProgress.removed above, so either surface can dismiss safely.
       if (mergeContinueWatchingTombstonesForScope(pid, tombstonesFrom(rec.removed))) byProfileChanged = true;
-      if (mergeLibraryForScope(pid, asObjArr(rec.library) as unknown as MetaItem[])) byProfileChanged = true;
+      if (mergeLibraryForScope(pid, rec.library)) byProfileChanged = true;
       const cwSrc = Array.isArray(rec.continueWatching) ? rec.continueWatching : rec.library;
       if (mergeContinueWatchingForScope(pid, cwEntriesFrom(cwSrc))) byProfileChanged = true;
     }

@@ -124,6 +124,20 @@ class MpvSeam private constructor() {
     }
     private external fun nativeCommand(instance: Long, cmd: Array<String>)
 
+    /** A rejected seek must never give the next internal SEEK the authority of an app command. */
+    fun seek(milliseconds: Long, relative: Boolean): Boolean =
+        handleGate?.withSerializedHandle(audioFilterLock, false) { instance ->
+            try {
+                nativeSeek(instance, milliseconds, relative)
+            } catch (_: UnsatisfiedLinkError) {
+                // Older glue can still seek, but cannot confirm acceptance.
+                nativeCommand(instance, arrayOf("seek", (milliseconds / 1000.0).toString(),
+                    if (relative) "relative" else "absolute"))
+                false
+            }
+        } ?: false
+    private external fun nativeSeek(instance: Long, milliseconds: Long, relative: Boolean): Boolean
+
     /** Full-only v2 reference effect; an older/mismatched component returns unavailable. */
     fun openSubtitleReference(expectedEntryID: Long): MpvReferenceSession? = referenceTransport.open(expectedEntryID)
     private external fun nativeGetReferenceNode(instance: Long, property: Int): MpvReferenceNode?
@@ -256,6 +270,10 @@ class MpvSeam private constructor() {
         dispatchEvent { it.eventEndFile(reason, error) }
     }
 
+    fun eventRedirect(parentID: Long, firstID: Long, count: Int) {
+        dispatchEvent { it.eventRedirect(parentID, firstID, count) }
+    }
+
     fun eventReferenceReply(identifier: Long, error: Int, node: MpvReferenceNode?) {
         destroyDispatcher.withinNativeCallback { referenceTransport.reply(identifier, error, node) }
     }
@@ -294,6 +312,9 @@ class MpvSeam private constructor() {
         /// (see [MpvEndFileReason]); [error] is the mpv error code when reason ==
         /// MPV_END_FILE_REASON_ERROR, else 0.
         fun eventEndFile(reason: Int, error: Int)
+        fun eventRedirect(parentID: Long, firstID: Long, count: Int) {
+            eventEndFile(MpvEndFileReason.REDIRECT, 0)
+        }
         fun eventStartFile(entryID: Long) {}
         fun event(eventId: Int)
     }

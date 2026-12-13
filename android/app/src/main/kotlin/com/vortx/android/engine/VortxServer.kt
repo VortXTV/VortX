@@ -2,6 +2,15 @@ package com.vortx.android.engine
 
 import android.content.Context
 import android.util.Log
+import com.vortx.android.BuildConfig
+import com.vortx.android.config.RemoteConfig
+import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.usenet.NativeNzbInputs
+import com.vortx.android.usenet.ProtectedNzbRuntime
+import com.vortx.android.usenet.UsenetDiskAllowance
+import com.vortx.android.usenet.UsenetProviderRead
+import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.sources.SourcePreferencesStore
 import org.json.JSONObject
 import java.io.File
@@ -13,6 +22,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /// The raw JNI surface to the OWN vortx-core IN-PROCESS STREAMING SERVER (the rqbit torrent
 /// server inside `libvortx_ffi.so`, built from the engine branch's `vortx-core/crates/ffi` cdylib
@@ -34,7 +46,7 @@ import kotlinx.coroutines.ensureActive
 ///
 /// Threading: [nativeStart] and [nativeStop] block briefly (bind / graceful shutdown), so call
 /// [startIfNeeded]/[stop] from a worker thread (the resolve path wraps them in Dispatchers.IO),
-/// never the main thread. One call at a time per handle, serialized here by @Synchronized.
+/// never the main thread. One call at a time per handle, serialized by the process worker.
 object VortxServer {
 
     private const val TAG = "VortxServer"
@@ -107,9 +119,39 @@ object VortxServer {
 
     // ---- Process-scoped lifecycle manager ----
 
-    /// The live server handle (0 = not running) + its base URL. Written only under the object
-    /// monitor; volatile so [baseUrlOrNull] is an uncontended read on the play path.
-    @Volatile
+    // Debug process opt-in only. Neither configuration refresh nor a failed launch can switch transports.
+    internal val protectedTrial = BuildConfig.DEBUG && java.lang.Boolean.getBoolean("vortx.test.protectedUsenetControl")
+    @Volatile internal var protectedRuntime: ProtectedNzbRuntime? = null
+        private set
+
+    internal fun installProtectedTrial(context: Context) {
+        if (!protectedTrial || protectedRuntime != null) return
+        val app = context.applicationContext
+        val keys by lazy { DebridKeys(app) }
+        val providers by lazy { UsenetProviderStore(app, keys::readDownloadOwner, keys::mutateCurrentUsenetOwner) }
+        protectedRuntime = ProtectedNzbRuntime(
+            home = { File(app.cacheDir, SERVER_HOME_DIR).apply { check(isDirectory || mkdirs()) }.absolutePath },
+            enabled = { RemoteConfig.isFeatureOn("protectedUsenetControl", false) },
+            capture = capture@{
+                val epoch = PlaybackOwnerEpoch.capture() ?: return@capture null
+                val account = keys.readDownloadOwner() ?: return@capture null
+                val revision = providers.revision(account)
+                val setting = UsenetDiskAllowance.stored(app)
+                ProtectedNzbRuntime.Authority(epoch, account, revision,
+                    valid = { providers.revision(account) == revision && UsenetDiskAllowance.stored(app) == setting },
+                    saved = {
+                        val read = providers.snapshot(account) as? UsenetProviderRead.Available
+                        if (read?.owner == account && read.revision == revision)
+                            NativeNzbInputs.lookupServers(read.servers.servers) else emptyList()
+                    },
+                    disk = { UsenetDiskAllowance.grant(app) },
+                    confirmed = { keys.isCurrent(account) })
+            })
+    }
+
+    /// Only the serial worker consumes a handle. Publication and invalidation never hold a JNI call.
+    private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val legacy = Mutex()
     private var handle: Long = 0L
 
     @Volatile
@@ -120,12 +162,14 @@ object VortxServer {
 
     /** Cancel only this waiter, never the process-owned JNI startup or another caller's service. */
     internal suspend fun awaitStartIfNeeded(context: Context): String? {
+        protectedRuntime?.let { return it.await()?.origin }
+        if (protectedTrial) return null
         val generation = lifecycleGeneration
         val application = context.applicationContext
         return startup.await(generation, { lifecycleGeneration }) {
-            // startIfNeeded/stop remain the sole serialized native handle authority.
-            synchronized(this) {
-                if (lifecycleGeneration != generation) null else startIfNeeded(application)
+            legacy.withLock {
+                drainLegacy()
+                if (lifecycleGeneration != generation) null else startIfNeeded(application, generation)
             }
         }
     }
@@ -140,8 +184,7 @@ object VortxServer {
     /// call (bind); call from a worker thread. Process-scoped: once up, the server stays up for
     /// the app process lifetime (matching the Apple in-process server and the engine handles'
     /// "the OS reclaims it with the process" discipline); [stop] exists for an explicit teardown.
-    @Synchronized
-    fun startIfNeeded(context: Context): String? {
+    private fun startIfNeeded(context: Context, generation: Long): String? {
         baseUrl?.let { return it }
         if (!isAvailable()) return null
         val home = File(context.applicationContext.cacheDir, SERVER_HOME_DIR)
@@ -168,24 +211,34 @@ object VortxServer {
             return null
         }
         handle = started
-        baseUrl = url
+        synchronized(this) { if (generation == lifecycleGeneration) baseUrl = url }
+        if (generation != lifecycleGeneration) {
+            drainLegacy()
+            return null
+        }
         Log.i(TAG, "in-process streaming server up at $url (home=${home.absolutePath})")
         return url
     }
 
     /// The running server's base URL without starting it (null when not running). The cheap
     /// read for code that only wants to KNOW, never to boot the server.
-    fun baseUrlOrNull(): String? = baseUrl
+    fun baseUrlOrNull(): String? = if (protectedTrial) protectedRuntime?.current()?.origin else baseUrl
 
-    /// Graceful stop + free, idempotent. Blocks briefly; call from a worker thread. The next
-    /// [startIfNeeded] starts a fresh server (new ephemeral port).
-    @Synchronized
+    /// Unpublish synchronously. A successor must drain the previous handle before it can start.
     fun stop() {
-        lifecycleGeneration++
+        protectedRuntime?.let { it.stop(); return }
+        synchronized(this) {
+            lifecycleGeneration++
+            baseUrl = null
+        }
+        worker.launch { legacy.withLock { drainLegacy() } }
+    }
+
+    private fun drainLegacy() {
+        if (baseUrl != null || handle == 0L) return
         val current = handle
         handle = 0L
-        baseUrl = null
-        if (current != 0L) nativeStop(current)
+        nativeStop(current)
     }
 
     private fun warnStartOnce(message: String) {
@@ -207,7 +260,7 @@ internal class VortxServerStartup(
     private val gate = Any()
     private var flight: Flight? = null
 
-    suspend fun await(generation: Long, currentGeneration: () -> Long, start: () -> String?): String? {
+    suspend fun await(generation: Long, currentGeneration: () -> Long, start: suspend () -> String?): String? {
         currentCoroutineContext().ensureActive()
         if (currentGeneration() != generation) return null
         val selected = synchronized(gate) {

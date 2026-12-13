@@ -82,6 +82,8 @@ class MPVLib private constructor(private val delegate: MpvSeam) {
     /// uses `change-list append`).
     fun command(cmd: Array<String>) = delegate.command(cmd)
 
+    fun seek(milliseconds: Long, relative: Boolean): Boolean = delegate.seek(milliseconds, relative)
+
     fun loadFileWithEntryID(url: String): Long? = delegate.loadFileWithEntryID(url)
 
     /** Captures the exact original native v2 owner; retain/close the effect with its publication. */
@@ -101,6 +103,8 @@ class MPVLib private constructor(private val delegate: MpvSeam) {
     fun setPropertyString(name: String, value: String) = delegate.setPropertyString(name, value)
 
     fun getPropertyString(name: String): String? = delegate.getPropertyString(name)
+
+    fun getPropertyBoolean(name: String): Boolean? = delegate.getPropertyBoolean(name)
 
     fun getPropertyInt(name: String): Int? = delegate.getPropertyInt(name)
 
@@ -153,6 +157,7 @@ class MPVLib private constructor(private val delegate: MpvSeam) {
         const val START_FILE = MpvSeam.MpvEvent.MPV_EVENT_START_FILE
         const val END_FILE = MpvSeam.MpvEvent.MPV_EVENT_END_FILE
         const val FILE_LOADED = MpvSeam.MpvEvent.MPV_EVENT_FILE_LOADED
+        const val SEEK = MpvSeam.MpvEvent.MPV_EVENT_SEEK
         const val PLAYBACK_RESTART = MpvSeam.MpvEvent.MPV_EVENT_PLAYBACK_RESTART
         const val VIDEO_RECONFIG = MpvSeam.MpvEvent.MPV_EVENT_VIDEO_RECONFIG
         const val AUDIO_RECONFIG = MpvSeam.MpvEvent.MPV_EVENT_AUDIO_RECONFIG

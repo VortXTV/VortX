@@ -1,5 +1,5 @@
 // Plugin versions are centralized in gradle/libs.versions.toml.
-// AGP 9 supplies built-in Kotlin; the separately versioned Compose plugin matches Kotlin 2.4.21.
+// AGP 9 supplies built-in Kotlin; the separately versioned Compose plugin matches Kotlin 2.5.0.
 // Do not also apply org.jetbrains.kotlin.android to either Android module.
 plugins {
     alias(libs.plugins.android.application) apply false

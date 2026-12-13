@@ -72,7 +72,7 @@ dependency_version() {
 }
 kotlin_version="$(catalog_version kotlin)"
 junit_version="$(catalog_version junit)"
-test "$kotlin_version" = 2.4.21
+test "$kotlin_version" = 2.5.0
 compiler_pom="$(cached_file org.jetbrains.kotlin kotlin-compiler-embeddable "$kotlin_version" pom)"
 stdlib_pom="$(cached_file org.jetbrains.kotlin kotlin-stdlib "$kotlin_version" pom)"
 junit_pom="$(cached_file junit junit "$junit_version" pom)"
@@ -80,14 +80,13 @@ compiler="$(jar org.jetbrains.kotlin kotlin-compiler-embeddable "$kotlin_version
 stdlib="$(jar org.jetbrains.kotlin kotlin-stdlib "$kotlin_version")"
 test "$(dependency_version "$compiler_pom" kotlin-stdlib)" = "$kotlin_version"
 build_tools="$(jar org.jetbrains.kotlin kotlin-build-tools-api "$(dependency_version "$compiler_pom" kotlin-build-tools-api)")"
-script_runtime="$(jar org.jetbrains.kotlin kotlin-script-runtime "$(dependency_version "$compiler_pom" kotlin-script-runtime)")"
 reflect="$(jar org.jetbrains.kotlin kotlin-reflect "$(dependency_version "$compiler_pom" kotlin-reflect)")"
 daemon="$(jar org.jetbrains.kotlin kotlin-daemon-embeddable "$(dependency_version "$compiler_pom" kotlin-daemon-embeddable)")"
 compiler_coroutines="$(jar org.jetbrains.kotlinx kotlinx-coroutines-core-jvm "$(dependency_version "$compiler_pom" kotlinx-coroutines-core-jvm)")"
 annotations="$(jar org.jetbrains annotations "$(dependency_version "$stdlib_pom" annotations)")"
 junit="$(jar junit junit "$junit_version")"
 hamcrest="$(jar org.hamcrest hamcrest-core "$(dependency_version "$junit_pom" hamcrest-core)")"
-compiler_cp="$compiler:$build_tools:$stdlib:$script_runtime:$reflect:$daemon:$compiler_coroutines:$annotations"
+compiler_cp="$compiler:$build_tools:$stdlib:$reflect:$daemon:$compiler_coroutines:$annotations"
 runtime_cp="$stdlib:$annotations:$junit:$hamcrest"
 production_sources=(
     "$app/main/kotlin/com/vortx/android/player/SessionAudioPreset.kt"
@@ -126,7 +125,7 @@ done
 } | tee "$receipt/source.log"
 shasum -a 256 "${origin_sources[@]}" | tee "$receipt/source-before.sha256"
 shasum -a 256 "$compiler_pom" "$stdlib_pom" "$junit_pom" "$compiler" "$build_tools" \
-    "$stdlib" "$script_runtime" "$reflect" "$daemon" "$compiler_coroutines" "$annotations" \
+    "$stdlib" "$reflect" "$daemon" "$compiler_coroutines" "$annotations" \
     "$junit" "$hamcrest" "$java_bin" "$jdk/release" "$jdk/include/jni.h" \
     "$jdk/include/darwin/jni_md.h" "$clangxx" | tee "$receipt/dependencies.sha256"
 verify_inputs() {

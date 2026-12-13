@@ -20,9 +20,15 @@ internal object UsenetDiskAllowance {
         return if (stored == DiskCacheSetting.UNLIMITED_SENTINEL) ceiling else minOf(maxOf(stored, 0L), ceiling)
     }
 
-    fun current(context: Context): Long? {
+    fun stored(context: Context): Long? {
         val prefs = context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
-        val stored = if (prefs.contains(DiskCacheSetting.KEY)) prefs.getLong(DiskCacheSetting.KEY, 0L) else null
-        return bytes(stored, DiskCacheSetting.freeDiskBytes(context))
+        return if (prefs.contains(DiskCacheSetting.KEY)) prefs.getLong(DiskCacheSetting.KEY, 0L) else null
     }
+
+    fun grant(context: Context): Pair<Long?, Long?> {
+        val free = DiskCacheSetting.freeDiskBytes(context)
+        return bytes(stored(context), free ?: 0L) to free
+    }
+
+    fun current(context: Context): Long? = bytes(stored(context), DiskCacheSetting.freeDiskBytes(context))
 }

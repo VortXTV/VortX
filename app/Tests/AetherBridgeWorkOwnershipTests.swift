@@ -19,7 +19,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var onTracksChanged: (() -> Void)?
     var onFirstFrame: (() -> Void)?
     var onSubtitleText: ((String?) -> Void)?
-    var loads: [URL] = [], seeks: [Double] = []
+    var loads: [URL] = [], seeks: [Double] = [], exactSeeks: [Bool] = []
     var suspendsLoads = false
     var onLoadStarted: (() -> Void)?
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
@@ -42,7 +42,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
         onState?(.ended)
     }
     var onSeek: (() -> Void)?
-    func seek(to seconds: Double) async { seeks.append(seconds); onSeek?() }
+    func seek(to seconds: Double, exact: Bool) async { seeks.append(seconds); exactSeeks.append(exact); onSeek?() }
     func setRate(_ rate: Double) {}
     func setVideoSize(_ mode: String) {}
     func setAudioDelay(_ seconds: Double) {}
@@ -135,15 +135,18 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
             let staleSeek = Receipt<Bool>()
-            bridge.seek(to: 80) { staleSeek.record(true) }
+            bridge.seek(to: 80, exact: true) { staleSeek.record(true) }
             let loaded = issue(bridge, sourceB); _ = await loaded.value()
             check(fake.seeks.isEmpty && staleSeek.results.isEmpty, "queued old-generation seek cannot mutate or complete against successor load")
-            let valid = Receipt<Bool>(); bridge.seek(to: 20) { valid.record(true) }
+            let valid = Receipt<Bool>(); bridge.seek(to: 20, exact: false) { valid.record(true) }
             check(await valid.value() && fake.seeks == [20], "current-generation seek still reaches engine and completes")
+            let exact = Receipt<Bool>(); bridge.seek(to: 92.5, exact: true) { exact.record(true) }
+            check(await exact.value() && fake.seeks == [20, 92.5] && fake.exactSeeks == [false, true],
+                  "the bridge hands a scrub's keyframe seek and a skip's exact seek to the engine unchanged")
         }
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
-            bridge.seek(to: 75, completion: nil); bridge.stop()
+            bridge.seek(to: 75, exact: false, completion: nil); bridge.stop()
             let loaded = issue(bridge, sourceB); _ = await loaded.value()
             check(fake.seeks.isEmpty, "stop retires a queued seek before replacement")
         }
@@ -159,7 +162,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             let pending = issue(bridge, sourceA); _ = await started.value()
             fake.onTime?(1)
             let sought = Receipt<Bool>()
-            bridge.seek(to: 25) { sought.record(true) }
+            bridge.seek(to: 25, exact: false) { sought.record(true) }
             flag.allowed = false
             fake.currentTime = 25
             fake.onTime?(2); fake.onState?(.ended); fake.onFirstFrame?()
@@ -192,11 +195,11 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             }
             _ = await issue(bridge, sourceA).value()
             fake.onSeek = { checked.record(false) }
-            bridge.seek(to: 90, completion: nil)
+            bridge.seek(to: 90, exact: true, completion: nil)
             flag.allowed = false
             check(await checked.value() && fake.seeks.isEmpty && fake.stops == 1,
                   "a queued seek checks its lease again after dispatch")
-            bridge.seek(to: 80, completion: nil)
+            bridge.seek(to: 80, exact: false, completion: nil)
             for _ in 0..<20 { await Task.yield() }
             check(fake.seeks.isEmpty, "a retired protected session cannot seek with its admission now absent")
         }

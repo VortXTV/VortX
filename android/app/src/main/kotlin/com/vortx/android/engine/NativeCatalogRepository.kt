@@ -264,6 +264,8 @@ internal class NativeCatalogRepository(
         val prepared: Boolean,
     ) : SourcePreparation {
         val addons = registry(read)
+        // Debugger-only aggregate for this accepted source request. Never used to select a source.
+        var streamRowCounts: NativeStreamRows.Counts? = null
         // Capture nullable scope before any provider suspension; never retarget an absent participant.
         val indexerScope = nzbSourceAggregator?.captureNativeScope(read.owner)
         private var poolAuthorization: com.vortx.android.singularity.SourceIndexAuthorization? = null
@@ -381,6 +383,7 @@ internal class NativeCatalogRepository(
         override fun close() {
             synchronized(this@NativeCatalogRepository) {
                 if (adopted || closed) return
+                streamRowCounts = null
                 closed = true
                 resolutionSequence.incrementAndGet()
             }
@@ -1087,6 +1090,12 @@ internal class NativeCatalogRepository(
             val groups = if (parental(read)) combined.map { group -> group.copy(streams = group.streams.filter {
                 StreamRanking.passesUserFilters(it, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(isKids = true))
             }) } else combined
+            if (terminal && NativeStreamRows.enabled()) {
+                val counts = NativeStreamRows.total(update.pages, stream, addons)
+                synchronized(this@NativeCatalogRepository) {
+                    if (coroutine.isActive && !context.closed && NativeStreamRows.enabled()) context.streamRowCounts = counts
+                }
+            }
             if (terminal && groups.none { it.streams.isNotEmpty() } && addons.isNotEmpty()) {
                 check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) { "Native resources unavailable" }
             }
@@ -1816,7 +1825,7 @@ internal class NativeCatalogRepository(
             com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
                 playbackResolver.resolve(source, episode, isCurrent = sourceCurrent,
                     // A handed-off lease outlives its resolve Job and subsequent source loads.
-                    playbackIsCurrent = { try { sessionProvider() === session && session.accepts(read.owner) } catch (_: Exception) { false } },
+                    playbackIsCurrent = NativePlaybackLifetime(sessionProvider, session, read.owner),
                     permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
             }
         } catch (cancelled: CancellationException) {

@@ -148,7 +148,11 @@ class NativeNzbSourcesTest {
         for (path in listOf("prepared", "source", "direct", "magnet")) for (cancelAtReturn in listOf(true, false)) {
             open().use { session ->
                 val produced = AtomicInteger(); val closes = AtomicInteger()
+                // A fast IO result can complete inline before withContext suspends the caller.
+                // Hold the fake until the first caller turn ends, forcing a separate return turn.
+                val allowReturn = CompletableDeferred<Unit>()
                 val repo = NativeCatalogRepository(playbackResolver = NativePlaybackResolver { _, _ ->
+                    allowReturn.await()
                     produced.incrementAndGet()
                     Playable("https://fixture.invalid/prepared", "Prepared", playbackLease = AutoCloseable { closes.incrementAndGet() })
                 }, sessionProvider = { session })
@@ -167,6 +171,7 @@ class NativeNzbSourcesTest {
                     }.getOrThrow()
                 }
                 dispatcher.next().run()
+                allowReturn.complete(Unit)
                 val returning = dispatcher.next()
                 assertEquals(1, produced.get())
                 if (cancelAtReturn) pending.cancel()

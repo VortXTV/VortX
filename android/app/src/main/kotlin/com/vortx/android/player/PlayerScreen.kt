@@ -316,19 +316,24 @@ fun PlayerScreen(
         addonSubtitlePreparationJob?.cancel()
         addonSubtitlePreparationJob = null
     }
-    val preparePlayerExit = remember { AtomicReference<(() -> Unit)?>(null) }
+    val preparePlayerExit = remember { AtomicReference<((Boolean) -> Unit)?>(null) }
     fun exitPlayer() {
         if (playerExitRequested) return
         sourceSwitchCoordinator.invalidateIfCurrent(outerPlaybackSessionId)
         downloadBoundaryFence.invalidate()
         cancelAddonSubtitlePreparation()
         // Preserve/flush an owned receiver synchronously, before invalidating its original history gate.
-        preparePlayerExit.get()?.invoke()
+        preparePlayerExit.getAndSet(null)?.invoke(true)
         playerExitRequested = true
         // Restore synchronously as well as from DisposableEffect. This prevents the browse shell from
         // drawing one or more frames in player landscape while navigation is committing.
         restorePlayerWindow()
         currentOnBack()
+    }
+    fun retirePlayer() {
+        // Consume the same exit hook without a viewer confirmation before sharing Back navigation.
+        preparePlayerExit.getAndSet(null)?.invoke(false)
+        exitPlayer()
     }
     BackHandler(enabled = !playerExitRequested) { exitPlayer() }
     DisposableEffect(sourceSwitchCoordinator, outerPlaybackSessionId) {
@@ -658,7 +663,7 @@ fun PlayerScreen(
     LaunchedEffect(originalPlaybackOwner, engineHolder) {
         while (originalPlaybackOwner?.isActive == true) delay(100L)
         releaseBoundEngine()
-        exitPlayer()
+        retirePlayer()
     }
     var builtEngine by remember(playbackSessionKey, forceExoPlayer, enginePreference) { mutableStateOf<PlayerEngine?>(null) }
     // A new file must still satisfy its policy proof when it reaches the decoder. An engine
@@ -684,11 +689,11 @@ fun PlayerScreen(
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
         fun downloadAdmissionCurrent() = !needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)
         if (!downloadAdmissionCurrent()) {
-            exitPlayer()
+            retirePlayer()
             return@LaunchedEffect
         }
         if (original == null || !original.isActive || !resourceReleaseGate.beginConstruction()) {
-            exitPlayer()
+            retirePlayer()
             return@LaunchedEffect
         }
         var published = false
@@ -736,7 +741,7 @@ fun PlayerScreen(
             // libmpv loads off the main thread, as its build does; Media3 stays on its own looper.
             val loaded = if (wantsMpv) withContext(Dispatchers.Default + NonCancellable) { loadCarried() } else loadCarried()
             if (!loaded) {
-                exitPlayer()
+                retirePlayer()
                 return@LaunchedEffect
             }
             carried
@@ -774,19 +779,19 @@ fun PlayerScreen(
                 }
             } ?: run {
                 if (!original.isActive || !downloadAdmissionCurrent()) {
-                    exitPlayer()
+                    retirePlayer()
                     return@LaunchedEffect
                 }
                 ExoPlayerEngine(context).also {
                 if (!downloadAdmissionCurrent() || !it.bindPlaybackOwner(original)) {
                     it.release()
-                    exitPlayer()
+                    retirePlayer()
                     return@LaunchedEffect
                 }
                 // Fail-soft fallback (mpv unavailable), on the main thread per the Media3 contract.
                 if (!resourceReleaseGate.decoderBound()) {
                     it.release()
-                    exitPlayer()
+                    retirePlayer()
                     return@LaunchedEffect
                 }
                 engineHolder.set(it)
@@ -801,7 +806,7 @@ fun PlayerScreen(
                     mayStart = ::downloadAdmissionCurrent,
                 )
                 if (!loaded) {
-                    exitPlayer()
+                    retirePlayer()
                     return@LaunchedEffect
                 }
                 }
@@ -810,12 +815,12 @@ fun PlayerScreen(
             ExoPlayerEngine(context).also {
                 if (!downloadAdmissionCurrent() || !it.bindPlaybackOwner(original)) {
                     it.release()
-                    exitPlayer()
+                    retirePlayer()
                     return@LaunchedEffect
                 }
                 if (!resourceReleaseGate.decoderBound()) {
                     it.release()
-                    exitPlayer()
+                    retirePlayer()
                     return@LaunchedEffect
                 }
                 engineHolder.set(it)
@@ -830,7 +835,7 @@ fun PlayerScreen(
                     mayStart = ::downloadAdmissionCurrent,
                 )
                 if (!loaded) {
-                    exitPlayer()
+                    retirePlayer()
                     return@LaunchedEffect
                 }
             }
@@ -839,7 +844,7 @@ fun PlayerScreen(
             // The player left composition while the engine was still initializing; the dispose below
             // may already have run (and found the holder empty), so this tail owns the release.
             releaseBoundEngine()
-            if (isActive) exitPlayer()
+            if (isActive) retirePlayer()
             return@LaunchedEffect
         }
         // withContext above may have returned after ON_STOP. This is the final main-thread publication
@@ -862,11 +867,11 @@ fun PlayerScreen(
                     if (needsDownloadAdmission) downloadedFileMounted = true
                 } else {
                     releaseBoundEngine()
-                    exitPlayer()
+                    retirePlayer()
                 }
             },
         )
-        if (!published) exitPlayer()
+        if (!published) retirePlayer()
         } finally {
             // Also runs on setup failure and prompt cancellation when withContext returns.
             // Keep the reservation until the exact holder has been released or registered live.
@@ -1376,12 +1381,10 @@ fun PlayerScreen(
     //     the junk finishes playing), an implausibly short file is condemned on the spot -- the 10s
     //     ideally never really plays. The engine is paused so the junk can't keep rolling (and can't
     //     reach EOF) while the host swaps sources.
-    //   - EOF BACKSTOP: inside the ended dispatch below -- an EOF whose playhead sits far below the
-    //     expected runtime (a file that LIED about its duration, then ended early) is the same
-    //     verdict, applied before the ended signal can reach the host.
-    // With NO expected runtime (ad-hoc plays, downloads, live) the check falls back to a conservative
-    // two-minute floor for unverified runtimes. Trailers are exempt
-    // (short by design), and a live stream never reports a positive duration, so neither can trip it.
+    //   - EOF BACKSTOP: the last playhead must reach the final tail of the actual file. A plausible
+    //     duration alone cannot prove that the decoder played to the end.
+    // With no expected runtime (ad-hoc plays, downloads) the check keeps a two-minute minimum for
+    // unverified runtimes. Live streams and trailers are exempt.
     // The verdict is terminal for this file by construction (metadata and the demuxed length cannot
     // change), so unlike [stallError] it never self-clears. A [Playable.userForcedSource] play (the
     // viewer's own pick off the manual fallback) is exempt from the VERDICT -- their warned, explicit
@@ -1469,7 +1472,7 @@ fun PlayerScreen(
     val currentCastOwner by rememberUpdatedState(castOwner)
     val castOwned = castState.isConnected && castState.owner == castOwner
     val progressTimeline = remember(castOwner) {
-        PlayerProgressTimeline(castOwner,
+        PlayerProgressTimeline(castOwner, originalPlaybackOwner,
             admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } },
             valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 canReportPlayerProgress(currentPlayable, pos, dur) },
@@ -1484,10 +1487,11 @@ fun PlayerScreen(
             isCurrent = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } },
             timeline = { point, active, resume -> progressTimeline.remote(point, active, resume) })
     }
-    DisposableEffect(castManager, castOwner, progressTimeline, playbackIntent) {
-        val beforeExit: () -> Unit = {
+    val latestFailure by rememberUpdatedState(effectiveError)
+    DisposableEffect(castManager, castOwner, progressTimeline, playbackIntent, engine) {
+        val beforeExit: (Boolean) -> Unit = { viewerExit ->
             castManager.leavePlayer(castOwner)
-            progressTimeline.finish(latestState.positionMs, latestState.durationMs)
+            progressTimeline.exit(engine.state.value, currentPlayable, viewerExit && !latestFailure)
             progressTimeline.close()
         }
         preparePlayerExit.set(beforeExit)
@@ -1519,6 +1523,7 @@ fun PlayerScreen(
         engine.state.collect { sample ->
             val ticket = progressTimeline.localResumeTicket ?: return@collect
             if (builtEngine !== engine || engineHolder.get() !== engine || currentCastOwner != castOwner) return@collect
+            if (sample.isRejectedPlayerEnd(currentPlayable)) return@collect
             progressTimeline.acknowledgeLocalResume(ticket, engine, castOwner, sample,
                 sample.positionMs, sample.durationMs, sample.isBuffering)
         }
@@ -1727,7 +1732,11 @@ fun PlayerScreen(
         ) return@LaunchedEffect
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
         sourceFailureDispatched = true
-        dispatch(admission.position.positionMs)
+        if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) {
+            dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))
+        } else {
+            dispatch(admission.position.positionMs)
+        }
     }
 
     // The auto-hide countdown: runs only while the controls are up and playback is actually rolling.
@@ -2676,13 +2685,8 @@ fun PlayerScreen(
     // advance defect). The mpv engine now keeps hasEnded/hasError mutually exclusive at the source;
     // this is the belt-and-suspenders at the dispatch seam, and it also covers the watchdog's verdict.
     //
-    // EOF BACKSTOP (the runtime-mismatch second gate): only a GENUINE completion -- the playhead got
-    // through most of the expected runtime -- may reach [onEnded]. An EOF whose playhead sits
-    // implausibly short of the expected runtime means the FILE was wrong even though its duration
-    // header looked sane (or was never judged), so it is converted into the runtime-mismatch verdict
-    // (-> the error surface + the host's retry ladder) instead of an ended signal. This is what makes
-    // "play a 10-second junk file to its end" structurally unable to mark an episode watched or
-    // auto-advance, whichever engine reported the EOF.
+    // Both engines must pass the file-length and playhead checks before any end callback can advance
+    // the episode. A truncated file goes through the existing runtime-mismatch recovery path.
     var queueCompletionAttempted by remember(playbackSessionKey) { mutableStateOf(false) }
     var downloadedCompletionAttempted by remember(playbackSessionKey, engine) { mutableStateOf(false) }
     LaunchedEffect(
@@ -2706,15 +2710,17 @@ fun PlayerScreen(
         if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable)) {
             // Let an explicitly chosen file play out, then return to details without auto-advancing.
             engine.disarmNextEpisodePrefetch("junk")
-            if (currentPlayable.userForcedSource) exitPlayer() else runtimeMismatch = true
+            if (currentPlayable.userForcedSource) retirePlayer() else runtimeMismatch = true
             return@LaunchedEffect
         }
+        // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
+        progressTimeline.finish(s.positionMs, s.durationMs)
         // Sleep timer set to "End of episode": this one finished, so STOP here (leave the player) rather
         // than auto-advancing to the next episode. Mirrors the Apple sleepAtEpisodeEnd branch.
         if (sleepAtEpisodeEnd) {
             sleepAtEpisodeEnd = false
             engine.disarmNextEpisodePrefetch("sleep")
-            exitPlayer()
+            retirePlayer()
             return@LaunchedEffect
         }
         if (isLocalSession) {
@@ -2723,7 +2729,7 @@ fun PlayerScreen(
             val onLocalEnd = currentOnDownloadedNaturalEnd
             if (currentPlayable.downloadedPlaybackAdmission == null || onLocalEnd == null ||
                 !isDownloadedNaturalCompletion(currentPlayable, s)) {
-                exitPlayer()
+                retirePlayer()
                 return@LaunchedEffect
             }
             val admission = DownloadedNaturalEndAdmission {
@@ -2736,7 +2742,7 @@ fun PlayerScreen(
             try {
                 if (admission.isCurrent() && onLocalEnd(currentPlayable, admission)) return@LaunchedEffect
                 currentCoroutineContext().ensureActive()
-                if (admission.isCurrent()) exitPlayer()
+                if (admission.isCurrent()) retirePlayer()
             } finally {
                 admission.retire()
                 if (activeDownloadedEnd === admission) activeDownloadedEnd = null
@@ -2772,7 +2778,8 @@ fun PlayerScreen(
         while (true) {
             delay(PROGRESS_REPORT_MS)
             val s = engine.state.value
-            if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
+            if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
                 progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                 // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
@@ -2803,18 +2810,12 @@ fun PlayerScreen(
         }
     }
 
-    // Save-on-exit: emit the freshest position when the player leaves composition, so the host's
-    // end-of-session write records where the viewer actually stopped. Same never-poison gate as the
-    // periodic tick above: a condemned file's final (pos, dur) pair is the exact write that used to
-    // mark a 10-second junk file watched, so it is dropped entirely.
+    // Save-on-exit also runs on engine replacement. Preserve resume without confirming a watch.
     DisposableEffect(engine) {
-        onDispose {
-            val s = engine.state.value
-            progressTimeline.finish(s.positionMs, s.durationMs)
-        }
+        onDispose { progressTimeline.exit(engine.state.value, currentPlayable) }
     }
 
-    PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState,
+    PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline,
         awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
 
     // TV re-reveal path: when the chrome hides, its focusable buttons leave composition and D-pad input
@@ -2926,7 +2927,7 @@ fun PlayerScreen(
         return true
     }
 
-    Box(
+    PlayerSurfaceBox(
         modifier = modifier
             .fillMaxSize()
             .focusRequester(rootFocus)
@@ -3598,6 +3599,15 @@ fun PlayerScreen(
     }
 }
 
+// Keep the video, chrome and overlays out of PlayerScreen's generated JVM method. Box itself is inline.
+@Composable
+private fun PlayerSurfaceBox(
+    modifier: Modifier,
+    content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
+) {
+    Box(modifier = modifier, content = content)
+}
+
 private data class AutoSkipActionOwner(
     val mediaId: String,
     val sessionKey: PlayerPlaybackSessionKey,
@@ -3900,12 +3910,7 @@ private fun isJunkDuration(fileDurationMs: Long, playable: Playable): Boolean {
     return isJunkPlayerDuration(fileDurationMs, playable)
 }
 
-/// The EOF-side twin of [isJunkDuration]: whether an END-of-file arrived with the playhead
-/// implausibly short of the expected runtime. Catches the file that LIED about its duration (a sane
-/// header, a 10-second payload): the early duration check passed, but the EOF position tells the
-/// truth. Judged on the playhead (never the claimed duration) because the playhead is where playback
-/// REALLY got to. With no expected runtime, an EOF under the absolute floor of BOTH playhead and
-/// claimed duration is junk (a genuinely short file watched to its end); anything longer is trusted.
+/// Compare the decoder's playhead with its own duration, using the runtime floor if duration is unknown.
 private fun isJunkEof(positionMs: Long, fileDurationMs: Long, playable: Playable): Boolean {
     return isJunkPlayerEof(positionMs, fileDurationMs, playable)
 }
@@ -3995,6 +4000,7 @@ private fun PlaybackScrobbleEffect(
     playbackSessionKey: PlayerPlaybackSessionKey,
     currentPlayable: Playable,
     playerState: PlayerState,
+    progressTimeline: PlayerProgressTimeline,
     rejected: Boolean,
 ) {
     val context = LocalContext.current
@@ -4034,18 +4040,8 @@ private fun PlaybackScrobbleEffect(
         onDispose {
             val ref = scrobbleRef
             if (ref != null && scrobbleStarted) {
-                val s = latestState
-                // NEVER-POISON GATE: a junk-length file's EOF ratio is ~100%, which Trakt records as
-                // WATCHED (>= 80%) and SIMKL writes to history. A condemned source therefore stops at
-                // 0% -- the session still closes cleanly server-side, but records nothing watched.
-                val junk = latestRejected || isJunkDuration(s.durationMs, currentPlayable)
-                val progress = if (s.durationMs > 0L && !junk) {
-                    s.positionMs.toDouble() / s.durationMs.toDouble() * 100.0
-                } else {
-                    0.0
-                }
-                // Stop records the watch server-side (Trakt at >= 80%, plus a SIMKL history write).
-                ScrobbleService.stop(ref, progress)
+                // Use the same proof as history even if disposal reads a different engine snapshot.
+                progressTimeline.scrobbleStopProgress(latestRejected)?.let { ScrobbleService.stop(ref, it) }
             }
         }
     }

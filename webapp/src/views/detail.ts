@@ -40,7 +40,7 @@ import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { browserOnline, countsAgainstLink, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
-import { isDesktop, nativePlaybackOwned } from "../lib/desktop";
+import * as desktop from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
 import { captureProgressAdmission, cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
@@ -98,6 +98,7 @@ interface DetailState {
   // The next episode did not start on its own because no source was as good as the one watched: its sources are
   // listed with a note until the viewer acts.
   bingeHeld: boolean;
+  torrentRejected: boolean;
 }
 
 /** Who started a play: the viewer (a press, a row, a variant) or the binge (the next episode on its own). */
@@ -159,6 +160,7 @@ export async function openDetail(
     prepared: null,
     preparing: null,
     bingeHeld: false,
+    torrentRejected: false,
   };
   host.innerHTML = `<div class="detail"><div class="detail-loading">Loading…</div></div>`;
 
@@ -359,6 +361,7 @@ function displayedGroups(snapshot: ReleaseSnapshot): readonly RankedGroup[] {
 
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
+  s.torrentRejected = false;
   s.quickFilters = NO_QUICK_FILTERS;
   s.quickMenu = null;
   s.showFiltered = false;
@@ -406,6 +409,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
 
 async function refreshStreams(): Promise<boolean> {
   if (!state || state.streamsLoading) return true;
+  state.torrentRejected = false;
   const targetId = state.openEpisode?.id ?? state.id;
   await loadStreams(state.type, targetId);
   return true;
@@ -432,16 +436,13 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
-  ++detailActionToken;
   disarmLinkFocus(); // the viewer chose a control, so a link no longer moves focus
-
+  // A rejected play must leave the current player's Next action live.
+  if (hit.action === "play-best") return playBest();
+  if (hit.action === "play-variant") return playVariant(hit.node);
+  if (hit.action === "play-stream") return playStreamRow(hit.node);
+  ++detailActionToken;
   switch (hit.action) {
-    case "play-best":
-      return playBest();
-    case "play-variant":
-      return playVariant(hit.node);
-    case "play-stream":
-      return playStreamRow(hit.node);
     case "refresh-sources":
       return refreshStreams();
     case "source-page": {
@@ -592,7 +593,7 @@ function offerBadges(host: HTMLElement): void {
     kidsProfile: !!profile.kids,
     pinPromptVisible: !!profile.restricted || !!document.querySelector(".pin-prompt"),
     profilePickerVisible: !!document.querySelector(".profile-picker, dialog[open], [aria-modal=true]"),
-    playbackActive: isPlayerOpen() || nativePlaybackOwned() || !!document.pictureInPictureElement || !!host.querySelector(".trailer-overlay"),
+    playbackActive: isPlayerOpen() || desktop.nativePlaybackOwned() || !!document.pictureInPictureElement || !!host.querySelector(".trailer-overlay"),
   })) return;
   const owner = state;
   dismissBadges = openBadgeChooser(settings, choice => {
@@ -798,6 +799,7 @@ function refreshPrimaryWords(): void {
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
+  if (state.torrentRejected) return `<p class="stream-note">${TORRENT_FILE_NOTE}</p>`;
   if (state.bingeHeld && !state.streamsLoading) {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
   }
@@ -818,6 +820,8 @@ function streamStatusNote(groups: RankedGroup[]): string {
   if (top && state.streamsLoading) return `<p class="muted small">Still finding more sources…</p>`;
   return "";
 }
+
+const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Choose another source.";
 
 /** Why the next episode is waiting on the viewer (see playNextPick). */
 const BINGE_HELD_NOTE =
@@ -1213,11 +1217,27 @@ function closeTrailer(): void {
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null): Promise<void> {
   const owner = state;
+  const movie = owner?.type === "movie" && !owner.openEpisode && owner.meta?.id === owner.id && !owner.meta.videos?.length
+    ? owner.meta : undefined;
+  const torrent = desktop.isDesktop() && isTorrent(stream);
+  const file = torrent ? desktop.torrentFile(stream, movie) : null;
+  if (torrent && !file) {
+    if (owner) {
+      owner.torrentRejected = true;
+      render();
+      announceOnPage(TORRENT_FILE_NOTE);
+    }
+    return;
+  }
+  if (how === "viewer") ++detailActionToken;
+  else useLinkOffer(owner?.openEpisode?.id); // Rolling on discards a link's time only after admission.
   if (owner && how === "viewer") {
     owner.prepared = null;
     owner.preparing = null;
   }
-  if (owner?.bingeHeld) {
+  if (owner?.bingeHeld || owner?.torrentRejected) {
+    owner.torrentRejected = false;
+    clearPageStatus();
     liftBingeHold(owner);
     render();
   }
@@ -1236,13 +1256,13 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     return admitted() && now.id === profileID && now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount &&
       !now.restricted && !!now.kids === !!kids;
   };
-  if (isDesktop() && isTorrent(stream)) {
+  if (file) {
     // The shell reports time but no decoded dimensions, so Next opens the target's source choices.
     if (isPlayerOpen()) closePlayer();
     const native = episode && !kids ? nextEpisode(episode) : null;
     const nativeMeta = owner?.meta;
     const token = currentPlayToken();
-    await playNative(stream, title, {
+    await playNative(file, title, {
       startSeconds: how === "viewer" ? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
       item: nativeMeta
         ? {
@@ -1262,7 +1282,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   if (!stream.url || !/^https?:\/\//i.test(stream.url)) return;
   // One player at a time: an in-page source revokes an active or pending native request (synchronously, so play()
   // below still starts inside the click's user-activation window).
-  if (nativePlaybackOwned()) releaseNative();
+  if (desktop.nativePlaybackOwned()) releaseNative();
   // A link's time is used by the first play of the video it lands on (no await: the gesture window stays open).
   const startSeconds = useLinkOffer(episode?.id ?? state?.meta?.id);
 
@@ -1445,12 +1465,18 @@ async function playNextPick(owner: DetailState, watched: WatchedSource | null): 
   const top = watched && allowAutomaticPlayback()
     ? bingePick(continuityGroups(), watched, preferredQuality, sourceOrder, releases(), preferKeywords) : undefined;
   if (top && watched) return playStream(top, "binge", watched);
-  holdSources(owner);
+  const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
+  const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
+  if (!unresolved) useLinkOffer(owner.openEpisode?.id);
+  holdSources(owner, unresolved);
 }
 
-function holdSources(owner: DetailState): void {
+function holdSources(owner: DetailState, unresolved = false): void {
   if (state !== owner) return;
-  closePlayer();
+  owner.torrentRejected = unresolved;
+  const player = unresolved && isPlayerOpen() ? document.getElementById("player") : null;
+  const keepPlaying = player && !player.querySelector<HTMLVideoElement>("video")?.ended;
+  if (!keepPlaying) closePlayer();
   if (streamCount(listedGroups(releases())) === 0) return;
   owner.sourceFilter = null;
   owner.quickFilters = NO_QUICK_FILTERS;
@@ -1459,10 +1485,23 @@ function holdSources(owner: DetailState): void {
   owner.sourcePage = 0;
   owner.bingeHeld = true;
   owner.sourceListMode = "held";
+  if (keepPlaying) {
+    // Next can be pressed during playback. Keep its controls and focus, and make the guidance
+    // visible above the active player without covering its controls.
+    const note = document.createElement("p");
+    note.setAttribute("role", "status");
+    Object.assign(note.style, { position: "absolute", zIndex: "3", bottom: "7rem", left: "0", right: "0",
+      textAlign: "center", pointerEvents: "none", background: "rgba(0,0,0,.75)" });
+    note.textContent = "This torrent does not identify a playable file. Go back and choose another source.";
+    player.appendChild(note);
+    setTimeout(() => note.remove(), 5000);
+    render();
+    return;
+  }
   renderFocusing({ action: "play-stream" });
   // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
   if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
-  announceOnPage(BINGE_HELD_NOTE);
+  announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE : BINGE_HELD_NOTE);
 }
 
 /** The next episode is no longer held: its note leaves the page, and the read-out a screen reader could still
@@ -1536,8 +1575,6 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
     }
     return;
   }
-  // Rolling on is not a press of Play: reaching the linked episode this way spends its offer without the time.
-  useLinkOffer(episode.id);
   owner.openEpisode = episode;
   owner.sourceListMode = null;
   owner.sourceFilter = null;

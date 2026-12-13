@@ -2,7 +2,7 @@ name: Security Audit (Rust)
 
 # Read the committed Rust lockfile directly: manifest resolution would fetch the private engine
 # in this deliberately secretless PR job. Vulnerabilities, yanked crates and unsound advisories
-# fail; only the existing exact deny.toml exception is retained. No compilation/private fetch.
+# fail. The job rejects any advisory exception in deny.toml.
 # This audits the desktop lockfile's resolved registry graph, not the different shipping Apple /
 # Android engine graph. The protected native source/package gates remain separate.
 
@@ -39,30 +39,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@4fd1da8b0805d2d2e936788875a7d65dbd677dc2 # stable (2026-07-16)
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
-          toolchain: 1.97.1
+          toolchain: 1.100.1
 
       - name: Install pinned cargo-audit
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-audit@0.22.2
+          tool: cargo-audit@0.23.0
 
       - name: Rust lockfile advisory audit without private source resolution
         run: |
           set -euo pipefail
           test -s desktop/src-tauri/Cargo.lock
-          # Keep the narrowly documented waiver synchronized; never silently add another.
+          # Check the policy before running the lockfile audit.
           python3 - <<'PY'
           import pathlib, tomllib
           policy = tomllib.loads(pathlib.Path("deny.toml").read_text())
-          assert policy["advisories"]["ignore"] == ["RUSTSEC-2024-0429"]
+          assert policy["advisories"]["ignore"] == []
           assert policy["advisories"]["yanked"] == "deny"
           PY
           report="$RUNNER_TEMP/cargo-audit.json"
           set +e
           cargo audit --file desktop/src-tauri/Cargo.lock --format json \
-            --deny yanked --deny unsound --ignore RUSTSEC-2024-0429 > "$report"
+            --deny yanked --deny unsound > "$report"
           status=$?
           set -e
           test -s "$report"

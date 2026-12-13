@@ -34,7 +34,8 @@ export function nativeLibraryItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
   const profile = nativeProfile();
   return profile && !profile.pending && !profile.locked && !profile.kids
-    ? (nativeProjection!.libraryByProfile[profile.id] ?? []).filter((row) => row.type !== "native_magnet" && row.type !== "torrent_playlist") as MetaItem[] : [];
+    ? (nativeProjection!.libraryByProfile[profile.id] ?? []).filter((row) =>
+      row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type)) as MetaItem[] : [];
 }
 export function nativeWatchlistItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
@@ -246,17 +247,57 @@ export function libraryItems(): MetaItem[] {
   return [...native, ...local.filter((item) => !native.some((row) => row.id === item.id))];
 }
 
+/** An isolated UTF-16 surrogate would throw when the card's route is encoded. */
+export function libraryText(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && !/[\uD800-\uDFFF]/u.test(value);
+}
+
+/** Browser cards and legacy sync share the same minimum fields. Omit a broken optional
+ *  poster without losing the title. Keep the raw rows separate for edits. */
+export function libraryItem(value: unknown): MetaItem | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, type, name, poster } = value as Record<string, unknown>;
+  if (!libraryText(id) || !libraryText(type) || !libraryText(name)) return null;
+  return libraryText(poster) && /^https?:\/\//i.test(poster) ? { id, type, name, poster } : { id, type, name };
+}
+
+type BrowserLibrary = { raw: string | null; rows: unknown[] };
+
+/** Only an absent key is an empty library. Leave an unreadable document untouched. */
+function readLibrary(key: string): BrowserLibrary | null {
+  try {
+    const raw = localStorage.getItem(key);
+    const rows: unknown = raw === null ? [] : JSON.parse(raw);
+    return Array.isArray(rows) ? { raw, rows } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLibrary(key: string, current: BrowserLibrary, rows: unknown[]): boolean {
+  try {
+    // A future field may carry a number that this browser rounded during JSON.parse.
+    // Ignore formatting whitespace and equivalent string escapes, but refuse a lossy rewrite.
+    const encoded = JSON.stringify(current.rows);
+    if (current.raw !== null && current.raw !== encoded) {
+      const compact = current.raw.replace(/"(?:[^"\\]|\\.)*"|\s+/g, part =>
+        part.startsWith('"') ? JSON.stringify(JSON.parse(part)) : "");
+      if (encoded !== compact) return false;
+    }
+    const next = JSON.stringify(rows);
+    if (localStorage.getItem(key) !== current.raw) return false;
+    localStorage.setItem(key, next);
+    return localStorage.getItem(key) === next;
+  } catch {
+    return false;
+  }
+}
+
 /** Save remains browser-local; native Watchlist/Library are distinct received channels. */
 export function browserLibraryItems(): MetaItem[] {
-  if (nativeBlockedScope) return [];
-  if (nativeProjection && (!nativeProfile() || nativeProfile()!.pending || nativeProfile()!.locked || nativeProfile()!.kids)) return [];
-  try {
-    const raw = localStorage.getItem(scopedKey(LIBRARY_KEY));
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? (parsed as MetaItem[]) : [];
-  } catch {
-    return [];
-  }
+  const key = profileLocalKey(LIBRARY_KEY);
+  const current = key && readLibrary(key);
+  return current ? current.rows.map(libraryItem).filter(item => item !== null) : [];
 }
 
 /** Whether a title id is currently saved. */
@@ -264,18 +305,25 @@ export function inLibrary(id: string): boolean {
   return browserLibraryItems().some((e) => e.id === id);
 }
 
-/** Add or remove a title; returns true if it is now saved. */
-export function toggleLibrary(item: MetaItem): boolean {
-  const current = browserLibraryItems();
-  const exists = current.some((e) => e.id === item.id);
-  const slim: MetaItem = { id: item.id, type: item.type, name: item.name, poster: item.poster };
-  const next = exists ? current.filter((e) => e.id !== item.id) : [slim, ...current];
-  try {
-    localStorage.setItem(scopedKey(LIBRARY_KEY), JSON.stringify(next));
-  } catch {
-    /* storage disabled or full: library is best-effort */
+function changeBrowserSave(id: string, addIfMissing?: MetaItem): boolean {
+  const key = profileLocalKey(LIBRARY_KEY);
+  if (!key) return false;
+  const current = readLibrary(key);
+  if (!current) return false;
+  const next = current.rows.filter(row => libraryItem(row)?.id !== id);
+  if (next.length === current.rows.length) {
+    if (!addIfMissing) return false;
+    next.unshift(addIfMissing);
   }
-  return !exists;
+  return profileLocalKey(LIBRARY_KEY) === key && writeLibrary(key, current, next);
+}
+
+/** Add or remove a title; return its actual membership even if storage rejected the edit. */
+export function toggleLibrary(item: MetaItem): boolean {
+  const valid = libraryItem(item);
+  if (!valid) return false;
+  changeBrowserSave(valid.id, valid);
+  return inLibrary(valid.id);
 }
 
 /** Merge synced add-on transport URLs into the installed list (union, https-only, Cinemeta stays first).
@@ -332,34 +380,9 @@ export function applyAddonOrder(orderedUrls: string[]): boolean {
   return true;
 }
 
-/** Merge synced library items into the local library (union by id; existing entries win). Slimmed to the
- *  same id/type/name/poster shape the local library stores. */
-export function mergeLibrary(items: MetaItem[]): boolean {
-  const valid = items.filter(
-    (m) => m && typeof m.id === "string" && typeof m.type === "string" && typeof m.name === "string",
-  );
-  if (!valid.length) return false;
-  // Account hydration ALWAYS targets the owner library (base key), never an active overlay profile -
-  // overlay profiles stay local and must never receive or mutate the account library.
-  let existing: MetaItem[] = [];
-  try {
-    const raw = localStorage.getItem(LIBRARY_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(parsed)) existing = parsed as MetaItem[];
-  } catch {
-    existing = [];
-  }
-  const seen = new Set(existing.map((e) => e.id));
-  const additions = valid
-    .filter((m) => !seen.has(m.id))
-    .map((m) => ({ id: m.id, type: m.type, name: m.name, poster: m.poster }));
-  if (!additions.length) return false;
-  try {
-    localStorage.setItem(LIBRARY_KEY, JSON.stringify([...existing, ...additions]));
-    return true;
-  } catch {
-    return false;
-  }
+/** Legacy account hydration always targets the owner, even when an overlay is active. */
+export function mergeLibrary(items: unknown): boolean {
+  return mergeLibraryForScope("", items);
 }
 
 // --- Hidden home rails --------------------------------------------------------------------------
@@ -802,31 +825,20 @@ function scopedBaseKey(base: string, scope: string): string {
 }
 
 /** Merge a profile's synced library into its scoped key (union by id, existing wins). */
-export function mergeLibraryForScope(scope: string, items: MetaItem[]): boolean {
-  const valid = items.filter(
-    (m) => m && typeof m.id === "string" && typeof m.type === "string" && typeof m.name === "string",
-  );
-  if (!valid.length) return false;
+export function mergeLibraryForScope(scope: string, items: unknown): boolean {
+  if (!Array.isArray(items) || !items.length) return false;
   const key = scopedBaseKey(LIBRARY_KEY, scope);
-  let existing: MetaItem[] = [];
-  try {
-    const raw = localStorage.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(parsed)) existing = parsed as MetaItem[];
-  } catch {
-    existing = [];
+  const current = readLibrary(key);
+  if (!current) return false;
+  const seen = new Set(current.rows.map(row => libraryItem(row)?.id));
+  const additions: MetaItem[] = [];
+  for (const row of items) {
+    const item = libraryItem(row);
+    if (!item || seen.has(item.id)) continue;
+    seen.add(item.id);
+    additions.push(item);
   }
-  const seen = new Set(existing.map((e) => e.id));
-  const additions = valid
-    .filter((m) => !seen.has(m.id))
-    .map((m) => ({ id: m.id, type: m.type, name: m.name, poster: m.poster }));
-  if (!additions.length) return false;
-  try {
-    localStorage.setItem(key, JSON.stringify([...existing, ...additions]));
-  } catch {
-    /* best-effort */
-  }
-  return true;
+  return additions.length > 0 && writeLibrary(key, current, [...current.rows, ...additions]);
 }
 
 /** Merge a profile's synced continue-watching into its scoped key (union by resumeId, fresher wins). */
@@ -899,12 +911,8 @@ export function addRecentSearch(query: string): void {
 }
 
 /** Remove a title from the Library by id (the rail × control). */
-export function removeFromLibrary(id: string): void {
-  try {
-    localStorage.setItem(scopedKey(LIBRARY_KEY), JSON.stringify(browserLibraryItems().filter((e) => e.id !== id)));
-  } catch {
-    /* storage disabled or full: best-effort */
-  }
+export function removeFromLibrary(id: string): boolean {
+  return changeBrowserSave(id);
 }
 
 // ---- Backup & Restore (export / import the local data as a JSON file) ----

@@ -78,7 +78,8 @@ jobs:
                 refs/tags/v0.5.8-beta.1-candidate.2:v0.5.8-beta.1-candidate.2|\
                 refs/tags/v0.5.8-beta.1-candidate.3:v0.5.8-beta.1-candidate.3|\
                 refs/tags/v0.5.8-beta.2-candidate.1:v0.5.8-beta.2-candidate.1|\
-                refs/tags/v0.5.8-beta.2-candidate.2:v0.5.8-beta.2-candidate.2) ;;
+                refs/tags/v0.5.8-beta.2-candidate.2:v0.5.8-beta.2-candidate.2|\
+                refs/tags/v0.5.8-beta.2-candidate.3:v0.5.8-beta.2-candidate.3) ;;
                 *) echo "::error::Protected candidate ref and input must match an exact reviewed pair"; exit 1 ;;
               esac
               [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REPOSITORY" == VortXTV/VortX &&
@@ -147,11 +148,11 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.0 build-tools;36.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
 
       # The committed wrapper remains the Gradle version authority. This action supplies caching only.
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Install Android NDK (must match ndkVersion in app/build.gradle.kts)
         run: |
@@ -162,7 +163,7 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
 
       - name: Install Rust nightly + Android targets
-        uses: dtolnay/rust-toolchain@4fd1da8b0805d2d2e936788875a7d65dbd677dc2 # nightly branch, 2026-07-19
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly branch, 2026-12-10
         with:
           toolchain: nightly-2026-07-19
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
@@ -180,7 +181,7 @@ jobs:
             vortx-core -> target-andx
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version "=3.5.4" --locked
+        run: cargo install cargo-ndk --version "=4.1.2" --locked
 
       # Same protected job, same authenticated private pin, no extra credentials. Host JNI is
       # disposable and separate from target-andx/jniLibs; it must never enter an APK or handoff.
@@ -253,7 +254,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
         working-directory: android
         timeout-minutes: 15
         env:
@@ -298,7 +300,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
         working-directory: android
         timeout-minutes: 20
         env:
@@ -328,7 +331,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.3 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.1 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ]]; then
             suites+=(
               diagnostics.DiagnosticExportTest
               profile.ProfileSelectionWiringTest
@@ -346,7 +350,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.3 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.1 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ]]; then
             test -s "$VORTX_JNI_LIBRARY" && test ! -L "$VORTX_JNI_LIBRARY"
             test "$(sha256sum "$VORTX_JNI_LIBRARY" | cut -d' ' -f1)" = "$VORTX_JNI_EXPECTED_SHA256"
             export VORTX_JNI_SYNC=1
@@ -359,7 +364,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.3 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.1 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ]]; then
             suites+=(player.PlayerTvExitContractTest)
           fi
           reports=app/build/test-results/testPlayDebugUnitTest
@@ -615,10 +621,10 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.0 build-tools;36.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
 
       - name: Set up Gradle without shared build caches
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           cache-disabled: true
 

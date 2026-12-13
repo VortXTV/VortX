@@ -1,5 +1,28 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.debrid.claimProviderPlay
+import com.vortx.android.debrid.withProviderPlay
+import kotlinx.coroutines.delay
+import com.vortx.android.debrid.DebridAccountOwnerBinding
+import com.vortx.android.debrid.DebridAccountOwnerState
+import com.vortx.android.debrid.DebridCoordinator
+import com.vortx.android.debrid.DebridKeyValueStore
+import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.DebridStorageAvailability
+import com.vortx.android.debrid.DebridStorageSnapshot
+import com.vortx.android.debrid.LegacyOwnerReservation
+import com.vortx.android.player.PlaybackOwnerEpoch
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.json.JSONObject
+import com.vortx.android.engine.mediaAdmission
+import com.vortx.android.model.Playable
+import com.vortx.android.ui.viewmodel.Playback
 import com.vortx.android.engine.OHJson
 import com.vortx.android.usenet.ProtectedNzbCommands.Route
 import kotlinx.coroutines.CompletableDeferred
@@ -30,7 +53,7 @@ class ProtectedNzbCommandsTest {
     private val opened = """{"kind":"reply","status":200,"body":{"key":"$key"}}"""
 
     private inner class Fake {
-        val controls = mutableListOf<OHJson.Obj>()
+        val controls = java.util.concurrent.CopyOnWriteArrayList<OHJson.Obj>()
         val payloads = mutableListOf<ByteArray>()
         val ops get() = controls.map { it.text("op") }
         var generation = first
@@ -72,6 +95,386 @@ class ProtectedNzbCommandsTest {
 
     private suspend fun ProtectedNzbCommands.open(current: () -> Boolean = { true }) =
         start("/fixture/private", 134217728L, 35, isCurrent = current)
+
+    private class Trial {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val account = DebridOwnerToken(DebridOwnerScope.Account("fixture"), 1)
+        val urls = listOf("https://index.invalid/episode")
+        val servers = listOf("nntps://user:password@news.invalid:563/4")
+        @Volatile var enabled = true
+        @Volatile var known = true
+        @Volatile var revision = 0L
+        @Volatile var free = 10_000L
+
+        fun runtime(factory: () -> ProtectedNzbCommands) = ProtectedNzbRuntime(
+            home = { "/fixture/private" }, enabled = { enabled }, scope = scope,
+            capture = {
+                val epoch = PlaybackOwnerEpoch.capture()
+                val version = revision
+                if (epoch == null || !known) null else ProtectedNzbRuntime.Authority(
+                    epoch, account, version, { known && revision == version },
+                    { servers }, { UsenetDiskAllowance.bytes(-1L, free) to free })
+            }, factory = factory,
+        )
+    }
+
+    @Test fun guardedRouteNeverUsesCloudOrPublicControlsWhenProofIsUnavailable() = runBlocking {
+        val trial = Trial()
+        val f = Fake()
+        val trialRuntime = trial.runtime { f.adapter() }
+        try {
+            assertNull(trialRuntime.current())
+            trial.enabled = false
+            assertNull(trialRuntime.await())
+            trial.enabled = true
+            trial.known = false
+            assertNull(trialRuntime.await())
+            assertTrue(f.ops.isEmpty())
+            for (saved in listOf(emptyList(), trial.servers)) {
+                val error = runCatching {
+                    NativeNzbRouting.resolve(trial.urls, trial.servers, saved, null, true, isCurrent = { true },
+                        local = { _, _ -> throw NativeNzbRouting.ControlUnavailable() },
+                        torBox = { _, _ -> fail("Control denial is not cloud authority"); null },
+                        claimFallbackCreate = { fail("No claim for unproved control"); false })
+                }.exceptionOrNull()
+                assertTrue(error is NativeNzbTransport.Unavailable)
+            }
+            trial.known = true
+            val unavailable = trial.runtime { ProtectedNzbCommands({ _, _ -> throw UnsatisfiedLinkError() }) }
+            assertNull(unavailable.await())
+            assertNull(unavailable.current())
+        } finally { trial.scope.cancel() }
+    }
+
+    @Test fun sharedMediaOriginAndRouteStayPinnedAcrossTheCoordinatorsSelectionRetry() = runBlocking {
+        for (torrentFirst in listOf(true, false)) {
+            val trial = Trial()
+            val f = Fake()
+            val commands = f.adapter()
+            val trialRuntime = trial.runtime { commands }
+            val keys = DebridKeys(object : DebridKeyValueStore {
+                override fun snapshot(vararg keys: String) = DebridStorageSnapshot(DebridStorageAvailability.AVAILABLE,
+                    keys.associateWith { null })
+                override fun write(values: Map<String, String?>) = true
+                override fun legacyOwnerReservation() = LegacyOwnerReservation.Missing
+                override fun claimLegacyOwner(owner: String) = true
+            }, DebridAccountOwnerBinding().apply { bind { DebridAccountOwnerState.Account("fixture", 1) } })
+            val coordinator = DebridCoordinator(DebridResolver(keys), keys, protectedRuntime = trialRuntime,
+                nzbTransport = NativeNzbTransport({ fail("No public control probes"); null }))
+            var submissions = 0
+            f.command = {
+                assertEquals("submit", it)
+                if (++submissions == 1) {
+                    trial.free = 120L
+                    """{"kind":"reply","status":422,"body":{"error":"selection_unmatched"}}"""
+                } else opened
+            }
+            try {
+                if (torrentFirst) assertEquals("http://127.0.0.1:37891", trialRuntime.await()?.origin)
+                val candidate = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, usenetServers = trial.servers,
+                    fileIdx = 4, fileMustInclude = "episode")
+                val result = requireNotNull(coordinator.resolvePlaybackRef(candidate))
+                assertEquals("http://127.0.0.1:37891/nzb/stream?key=$key", result.url)
+                assertEquals("http://127.0.0.1:37891", trialRuntime.await()?.origin)
+                assertEquals(listOf("start", "attach", "submit", "submit"), f.ops)
+                val requests = f.controls.takeLast(2)
+                assertEquals(listOf("addon", "addon"), requests.map { it.text("route") })
+                assertEquals(listOf(5000L, 60L), requests.map { OHJson.integer(it.raw("requestedBytes")) })
+                assertEquals(listOf(10000L, 120L), requests.map { OHJson.integer(it.raw("freeBytes")) })
+                val attempts = f.payloads.takeLast(2).map { OHJson.Obj(it) }
+                assertTrue("fileIdx" in attempts.first().keys)
+                assertFalse("fileIdx" in attempts.last().keys)
+                assertEquals("episode", attempts.last().text("fileMustInclude"))
+                assertNotEquals(attempts.first().text("operationId"), attempts.last().text("operationId"))
+                var provider = true
+                var lifetime = true
+                val held = Playback.Ready(Playable(result.url, "episode", playbackLease = result.progressiveSession,
+                    providerAdmission = mediaAdmission({ provider }, requireNotNull(result.localAdmission)) { lifetime }))
+                val torrent = Playback.Ready(Playable("http://127.0.0.1:37891/test/0", "torrent",
+                    providerAdmission = mediaAdmission(null, requireNotNull(trialRuntime.current())::mediaCurrent) { lifetime }))
+                assertTrue(held.isAdmitted())
+                assertTrue(torrent.isAdmitted())
+                lifetime = false
+                assertFalse(held.isAdmitted())
+                assertFalse(torrent.isAdmitted())
+                lifetime = true
+                assertTrue(torrent.isAdmitted())
+                provider = false
+                assertFalse(held.isAdmitted())
+                provider = true
+                assertTrue(held.isAdmitted())
+                val lease = requireNotNull(result.progressiveSession)
+                if (!torrentFirst) {
+                    lease.close()
+                    lease.close()
+                    trialRuntime.settle()
+                    assertEquals(1, f.ops.count { it == "remove" })
+                    assertEquals(attempts.last().text("operationId"), f.controls.last().text("operationId"))
+                }
+                trial.revision++
+                assertFalse(held.isAdmitted())
+                assertFalse(torrent.isAdmitted())
+                f.generation = second
+                assertNull(trialRuntime.current())
+                assertEquals("http://127.0.0.1:37891", trialRuntime.await()?.origin)
+                assertEquals(listOf("retire", "attach"), f.ops.takeLast(2))
+                assertEquals(first, f.controls.last().text("expectedOwner"))
+                assertEquals(1, f.ops.count { it == "start" })
+                assertFalse(held.isAdmitted())
+                assertFalse(torrent.isAdmitted())
+                lease.close()
+                val latest = Playback.Ready(Playable(torrent.playable.url, "torrent",
+                    providerAdmission = requireNotNull(trialRuntime.current())::mediaCurrent))
+                assertTrue(latest.isAdmitted())
+                trial.enabled = false
+                assertFalse(latest.isAdmitted())
+                assertNull(trialRuntime.current())
+                assertNull(trialRuntime.await())
+            } finally { trialRuntime.stop(); trialRuntime.settle(); trial.scope.cancel() }
+        }
+    }
+
+    @Test fun protectedLookupsAreIsolatedBatchedAndNeverPayLegacyDebt() = runBlocking {
+        val trial = Trial()
+        val f = Fake()
+        val commands = f.adapter()
+        val trialRuntime = trial.runtime { commands }
+        val saved = object : UsenetReleaseMemory.Storage {
+            var debt: String? = "earlier"
+            override fun read(): String? = null
+            override fun write(value: String?) = Unit
+            override fun readForgetOwed() = debt
+            override fun writeForgetOwed(token: String?) { debt = token }
+            override fun readBookOwner(): String? = null
+            override fun writeBookOwner(owner: String) = Unit
+        }
+        val memory = UsenetReleaseMemory(saved, owner = { "account:fixture" }, now = { 1_000L })
+        val lookups = UsenetOutcomeLookups(memory, UsenetOutcomeEngine { error("No public lookup") },
+            { error("Use the captured providers") }, protectedRuntime = trialRuntime)
+        val urls = List(280) { "https://index.invalid/$it/" + "a".repeat(8000) }
+        val received = mutableListOf<String>()
+        val hash = "e".repeat(64)
+        f.command = { op ->
+            assertEquals("lookup", op)
+            val body = f.payloads.last()
+            assertTrue(body.size <= 2 * 1024 * 1024)
+            val payload = JSONObject(body.toString(Charsets.UTF_8))
+            assertEquals("nntps://news.invalid:563/1", payload.getJSONArray("servers").getString(0))
+            assertEquals("saved", f.controls.last().text("route"))
+            val links = payload.getJSONArray("nzbUrls")
+            repeat(links.length()) { received += links.getString(it) }
+            val marks = List(links.length()) { """{"postHash":"$hash","outcome":"dead","at":1,"expires":100}""" }
+            """{"kind":"reply","status":200,"body":{"links":[${marks.joinToString()}],"posts":[]}}"""
+        }
+        try {
+            assertNull(lookups.ask(urls, "list", this))
+            assertTrue(f.ops.isEmpty())
+            val session = requireNotNull(trialRuntime.await())
+            requireNotNull(lookups.ask(urls, "list", this)).join()
+            assertTrue(f.ops.count { it == "lookup" } > 1)
+            assertEquals(urls, received)
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(urls.take(1)))
+            assertTrue(memory.engineMarksMissing)
+            val before = memory.engineGeneration
+            f.command = { null }
+            requireNotNull(lookups.captureForget(trial.account, trial.revision)?.invoke(this)).join()
+            assertNull(lookups.ask(urls, "next", this))
+            assertFalse(session.readable())
+            f.command = { """{"kind":"forgotten","scope":"ownerMemory"}""" }
+            requireNotNull(lookups.captureForget(trial.account, trial.revision)?.invoke(this)).join()
+            assertTrue(session.readable())
+            assertEquals("earlier", saved.debt)
+            assertTrue(memory.engineForgetOwed)
+            memory.rememberProtected(session, before, urls.take(1),
+                listOf(NativeNzbTransport.ReleaseReport(hash, false, true)), true)
+            assertNull(memory.knownPostHashes(urls.take(1)).single())
+            assertTrue(memory.applyProtected(session, memory.engineGeneration,
+                listOf(UsenetReleaseMemory.EngineAnswer(urls.first(), hash, UsenetReleaseMemory.Verdict.DEAD, 1, 100))))
+            val held = memory.snapshot()
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, held.verdict(urls.take(1)))
+            val queued = requireNotNull(lookups.captureForget(trial.account, trial.revision))
+            PlaybackOwnerEpoch.invalidate()
+            assertNull(held.verdict(urls.take(1)))
+            assertNull(memory.verdict(urls.take(1)))
+            memory.recordPlayed(urls.take(1), null)
+            val forgetCount = f.ops.count { it == "forgetMemory" }
+            assertNull(queued(this))
+            assertEquals(forgetCount, f.ops.count { it == "forgetMemory" })
+            assertEquals(UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(urls.take(1)))
+            assertFalse(memory.engineMarksMissing)
+            assertTrue(UsenetReleaseMemory(saved).engineForgetOwed)
+        } finally { trialRuntime.stop(); trialRuntime.settle(); trial.scope.cancel() }
+    }
+
+    @Test fun aProviderOrProfileChangeDuringLookupPublishesNoMarksAndNeverAttachesFromAList() = runBlocking {
+        for (profile in listOf(false, true)) {
+            val trial = Trial()
+            val f = Fake()
+            val commands = f.adapter()
+            val trialRuntime = trial.runtime { commands }
+            val memory = UsenetReleaseMemory(object : UsenetReleaseMemory.Storage {
+                override fun read(): String? = null
+                override fun write(value: String?) = Unit
+                override fun readForgetOwed(): String? = null
+                override fun writeForgetOwed(token: String?) = Unit
+                override fun readBookOwner(): String? = null
+                override fun writeBookOwner(owner: String) = Unit
+            }, owner = { "account:fixture" })
+            val lookups = UsenetOutcomeLookups(memory, UsenetOutcomeEngine { error("no public controls") },
+                { emptyList() }, protectedRuntime = trialRuntime)
+            f.command = {
+                if (profile) PlaybackOwnerEpoch.invalidate() else trial.revision++
+                """{"kind":"reply","status":200,"body":{"links":[null],"posts":[]}}"""
+            }
+            try {
+                requireNotNull(trialRuntime.await())
+                requireNotNull(lookups.ask(trial.urls, "list", this)).join()
+                assertFalse(memory.engineMarksMissing)
+                assertNull(lookups.ask(trial.urls, "next", this))
+                assertNull(trialRuntime.current())
+                assertEquals(1, f.ops.count { it == "lookup" })
+                assertEquals(1, f.ops.count { it == "attach" })
+            } finally { trialRuntime.stop(); trialRuntime.settle(); trial.scope.cancel() }
+        }
+    }
+
+    @Test fun canceledWaitersDoNotShareAStaleLaunchAfterStopOrPortReuse() = runBlocking {
+        val trial = Trial()
+        val f = Fake()
+        val entered = CompletableDeferred<Unit>()
+        val proceed = java.util.concurrent.CountDownLatch(1)
+        f.launch = { value ->
+            entered.complete(Unit)
+            check(proceed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            value
+        }
+        val runtime = trial.runtime { f.adapter() }
+        try {
+            val first = async { runtime.await() }
+            withTimeout(5_000) { entered.await() }
+            val waiter = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { runtime.await() }
+            waiter.cancelAndJoin()
+            assertEquals(listOf("start"), f.ops)
+            runtime.stop()
+            proceed.countDown()
+            assertNull(withTimeout(5_000) { first.await() })
+            runtime.settle()
+            assertNull(runtime.current())
+            assertEquals(listOf("start", "stop"), f.ops)
+            assertEquals("http://127.0.0.1:37891", runtime.await()?.origin)
+            assertEquals(listOf("start", "stop", "start", "attach"), f.ops)
+        } finally {
+            proceed.countDown()
+            runtime.stop()
+            runtime.settle()
+            trial.scope.cancel()
+        }
+    }
+
+    @Test fun identicalProviderListsRetainProvenanceAndNoControlGrantCanCreateAJob() = runBlocking {
+        val trial = Trial()
+        try {
+            val routes = mutableListOf<Route>()
+            val playback = NativeNzbRouting.resolve(trial.urls, trial.servers, trial.servers, null, true,
+                protectedLocal = true, isCurrent = { true }, local = { _, _ ->
+                    routes += this
+                    if (this == Route.ADDON) throw NativeNzbTransport.Unavailable("provider_timeout")
+                    NativeNzbPlayback("local", AutoCloseable {})
+                }, torBox = { _, _ -> error("both local routes must run first") })
+            assertEquals(listOf(Route.ADDON, Route.SAVED), routes)
+            assertEquals("local", playback?.url)
+            val denied = runCatching {
+                NativeNzbRouting.resolve(trial.urls, trial.servers, emptyList(), null, true,
+                    protectedLocal = true, isCurrent = { true },
+                    local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
+                    torBox = { _, grant -> assertFalse(grant); null },
+                    claimFallbackCreate = { fail("No saved providers to justify a recovery claim"); false })
+            }.exceptionOrNull()
+            assertTrue(denied is NativeNzbTransport.Unavailable)
+        } finally { trial.scope.cancel() }
+    }
+
+    @Test fun disablingTheGateBeforeAReplySuppressesBothMediaAndReleaseEvidence() = runBlocking {
+        val trial = Trial()
+        val f = Fake()
+        val commands = f.adapter()
+        val runtime = trial.runtime { commands }
+        try {
+            val session = requireNotNull(runtime.await())
+            f.command = { trial.enabled = false; opened }
+            val failure = runCatching {
+                session.create(Route.SAVED, trial.urls, trial.servers, NativeNzbTransport.Selection(),
+                    { true }, { fail("A retired operation cannot report") }, { true }, 5_000)
+            }.exceptionOrNull()
+            assertTrue(failure is NativeNzbRouting.ControlUnavailable)
+            assertNull(runtime.current())
+            assertNull(runtime.await())
+            runtime.settle()
+            assertTrue("cancel" in f.ops || "retire" in f.ops)
+            assertEquals(1, f.ops.count { it == "submit" })
+        } finally { runtime.stop(); runtime.settle(); trial.scope.cancel() }
+    }
+
+    @Test fun failedRemovalRetiresOnlyItsExactSessionAfterOtherStreamsDrain() = runBlocking {
+        val trial = Trial()
+        val f = Fake()
+        val commands = f.adapter()
+        val runtime = trial.runtime { commands }
+        try {
+            val old = requireNotNull(runtime.await())
+            suspend fun open() = old.create(Route.SAVED, trial.urls, trial.servers,
+                NativeNzbTransport.Selection(), { true }, {}, { true }, 5_000L)
+            val first = open()
+            val secondStream = open()
+            f.dropBeforeExecution.addAll(List(3) { "remove" })
+            first.lease.close()
+            withTimeout(5_000) {
+                while (f.ops.count { it == "remove" } < 3) delay(20)
+            }
+            runtime.settle()
+            assertNull(runtime.await())
+            assertTrue(old.valid())
+            assertFalse("retire" in f.ops)
+            secondStream.lease.close()
+            withTimeout(5_000) { while (old.valid()) delay(20) }
+            runtime.settle()
+            f.generation = second
+            val successor = requireNotNull(runtime.await())
+            assertNotSame(old, successor)
+            val count = f.ops.size
+            first.lease.close()
+            runtime.settle()
+            assertEquals(count, f.ops.size)
+            assertTrue(successor.valid())
+        } finally { runtime.stop(); runtime.settle(); trial.scope.cancel() }
+    }
+
+    @Test fun aRecoveryGrantIsStillNarrowedWhenAuthorityChangesDuringTheCloudRead() = runBlocking {
+        val trial = Trial()
+        var attempts = 0
+        var claims = 0
+        var releases = 0
+        try {
+            val failure = runCatching {
+                withProviderPlay({ true }) {
+                    NativeNzbRouting.resolve(trial.urls, emptyList(), trial.servers, null, true,
+                        protectedLocal = true, isCurrent = { trial.enabled },
+                        local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
+                        claimFallbackCreate = { claims++; true }, releaseFallbackCreate = { releases++ },
+                        torBox = { _, allowed ->
+                            assertTrue(allowed)
+                            trial.enabled = false // A synchronous existing-job miss beats the monitor.
+                            if (claimProviderPlay()) attempts++
+                            null
+                        })
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is kotlinx.coroutines.CancellationException)
+            assertEquals(1, claims)
+            assertEquals(1, releases)
+            assertEquals(0, attempts)
+        } finally { trial.scope.cancel() }
+    }
 
     @Test fun launchIsBoundToAnExactReceiptAndOldSymbolsStayUnavailable() = runBlocking {
         val bad = listOf(

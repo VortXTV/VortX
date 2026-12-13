@@ -58,6 +58,63 @@ class BingePrefetchScreenWiringTest {
         }
     }
 
+    @Test fun `both players retain the current file duration if the decoder clears it at the end`() {
+        val exo = File("src/main/kotlin/com/vortx/android/player/ExoPlayerEngine.kt").readText()
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        assertTrue(exo.contains("durationMs = current.observedDurationMs(player.duration)"))
+        assertTrue(exo.contains("_state.value = freshPlayerStateForLoad()"))
+        assertTrue(mpv.substringAfter("PROP_DURATION ->").substringBefore("PROP_DEMUXER_CACHE_TIME ->")
+            .contains("durationMs = it.observedDurationMs("))
+        assertTrue(mpv.contains("if (newFile) freshPlayerStateForLoad()"))
+    }
+
+    @Test fun `rejected local ends cannot escape through manual exit disposal or scrobble stop`() {
+        val beforeExit = screen.substringAfter("val beforeExit: (Boolean) -> Unit = { viewerExit ->")
+            .substringBefore("progressTimeline.close()")
+        val disposal = screen.substringAfter("// Save-on-exit").substringBefore("PlaybackScrobbleEffect(")
+        assertTrue(beforeExit.contains("progressTimeline.exit(engine.state.value, currentPlayable, viewerExit && !latestFailure)"))
+        assertTrue(disposal.contains("progressTimeline.exit(engine.state.value, currentPlayable)"))
+        val viewer = screen.substringAfter("fun exitPlayer()").substringBefore("fun retirePlayer()")
+        val retirement = screen.substringAfter("fun retirePlayer()").substringBefore("BackHandler(")
+        assertTrue(viewer.contains("preparePlayerExit.getAndSet(null)?.invoke(true)"))
+        assertTrue(retirement.contains("preparePlayerExit.getAndSet(null)?.invoke(false)"))
+        val automatic = screen.substringAfter("// When playback reaches its natural end")
+            .substringBefore("// Periodic progress writeback while playing")
+        assertFalse(automatic.contains("exitPlayer()"))
+        assertTrue(automatic.contains("if (currentPlayable.userForcedSource) retirePlayer()"))
+        val tick = screen.substringAfter("// Periodic progress writeback while playing").substringBefore("progressTimeline.local(")
+        assertTrue("a periodic tick must never overwrite the accepted or rejected end", tick.contains("!s.hasEnded"))
+        val handback = screen.substringAfter("val ticket = progressTimeline.localResumeTicket")
+            .substringBefore("progressTimeline.acknowledgeLocalResume(")
+        assertTrue(handback.contains("sample.isRejectedPlayerEnd(currentPlayable)"))
+        assertTrue(screen.contains("PlayerProgressTimeline(castOwner, originalPlaybackOwner,"))
+        assertTrue(screen.contains("progressTimeline.scrobbleStopProgress(latestRejected)?.let { ScrobbleService.stop(ref, it) }"))
+    }
+
+    @Test fun `a rejected end cannot send its discarded position to the phone or TV retry ladder`() {
+        val retry = screen.substringAfter("val dispatch = currentOnSourceFailed ?: return@LaunchedEffect")
+            .substringBefore("// The auto-hide countdown")
+        assertTrue("retry still forwards the discarded terminal sample",
+            retry.contains("dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))"))
+        assertFalse(retry.contains("dispatch(latestState.positionMs"))
+    }
+
+    @Test fun `the timeline and the mounted admission guard the same retry tick and scrobble`() {
+        val compact = screen.replace(Regex("""\s+"""), " ")
+        val retry = compact.substringAfter("sourceFailureDispatched = true ").substringBefore("// The auto-hide countdown")
+        assertTrue("a verified cut retries from its timeline, other faults keep the admitted playhead", retry.contains(
+            "if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) { " +
+                "dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs)) } else { " +
+                "dispatch(admission.position.positionMs) }"))
+        val tick = compact.substringAfter("// Periodic progress writeback while playing").substringBefore("progressTimeline.local(")
+        assertTrue("a pending or ended sample must not drive history or the next warm", tick.contains(
+            "if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && " +
+                "!s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs))"))
+        assertTrue("the current timeline must also suppress pending audio or picture scrobbles", compact.contains(
+            "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, " +
+                "awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)"))
+    }
+
     @Test fun `every non-advance natural end disarms before it leaves`() {
         val ended = screen.substringAfter("var queueCompletionAttempted by remember(playbackSessionKey)")
             .substringBefore("// Periodic progress writeback while playing")
@@ -78,10 +135,12 @@ class BingePrefetchScreenWiringTest {
         val rejected = ended.substring(guard).substringBefore("\n        }\n")
         assertTrue("a rejected end disarms and leaves without advancing",
             rejected.contains("engine.disarmNextEpisodePrefetch(\"junk\")") && rejected.contains("return@LaunchedEffect"))
+        val accepted = ended.indexOf("progressTimeline.finish(s.positionMs, s.durationMs)")
+        assertTrue("only a genuine finish may promote the last local tick", accepted > guard + rejected.length)
         for (effect in listOf("currentOnDownloadedNaturalEnd", "currentOnQueueNaturalEnd?.invoke()",
             "BingeHandoffTrace.recorder.armAtEof()", "currentOnEnded()")) {
             val at = ended.indexOf(effect)
-            assertTrue("$effect runs only after the end-of-file guard", at > guard)
+            assertTrue("$effect can retire the mount only after the finish", at > accepted)
         }
         assertTrue("the advance is the last step of the guarded effect",
             ended.trimEnd().endsWith("BingeHandoffTrace.recorder.armAtEof()\n        currentOnEnded()\n    }"))

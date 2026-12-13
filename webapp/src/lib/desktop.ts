@@ -87,25 +87,47 @@ export function trackerSources(hash: string, streamSources: readonly string[] | 
 const INFO_HASH = /^[0-9a-f]{40}$/;
 const MAX_FILE_INDEX = 0xffff_ffff;
 
+type TorrentItem = { type: string; id: string; resumeId?: string };
+type TorrentFile = { infoHash: string; fileIdx: number; sources?: string[] };
+
+/** Capture one exact file before changing a player or waiting in the native queue. An absent index
+ *  means file zero only for a positively identified film. A malformed field never means absent. */
+export function torrentFile(stream: Stream, item?: TorrentItem): TorrentFile | null {
+  const hash = stream.infoHash;
+  if (stream.url || serverBase === null || typeof hash !== "string" || !INFO_HASH.test(hash.toLowerCase())) return null;
+  let index: number | undefined;
+  if (Object.prototype.hasOwnProperty.call(stream, "fileIdx")) {
+    index = stream.fileIdx;
+  } else if (!("fileIdx" in stream) && item?.type === "movie" && typeof item.id === "string" && item.id.trim() &&
+    (item.resumeId === undefined || item.resumeId === item.id)) {
+    index = 0;
+  }
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index > MAX_FILE_INDEX) return null;
+  const sources = stream.sources;
+  return { infoHash: hash.toLowerCase(), fileIdx: index, sources: Array.isArray(sources) ? sources.slice() : undefined };
+}
+
+function fileUrl(base: string, file: TorrentFile): string {
+  return `${base}/${file.infoHash}/${file.fileIdx}`;
+}
+
 /** The embedded server's file URL for a torrent stream, or null when it cannot be played here. */
-export function torrentUrl(stream: Stream): string | null {
-  if (stream.url || !stream.infoHash || serverBase === null) return null;
-  const hash = stream.infoHash.toLowerCase();
-  const index = stream.fileIdx ?? 0;
-  if (!INFO_HASH.test(hash) || !Number.isInteger(index) || index < 0 || index > MAX_FILE_INDEX) return null;
-  return `${serverBase}/${hash}/${index}`;
+export function torrentUrl(stream: Stream, item?: TorrentItem): string | null {
+  const file = torrentFile(stream, item);
+  return serverBase && file ? fileUrl(serverBase, file) : null;
 }
 
 /** Start peer discovery with the injected trackers before playback. Best-effort: the file endpoint
  *  still finds peers without it, only more slowly. */
-async function prepareTorrent(stream: Stream, hash: string): Promise<void> {
+async function prepareTorrent(base: string, file: TorrentFile): Promise<void> {
+  const hash = file.infoHash;
   try {
-    await fetch(`${serverBase}/${hash}/create`, {
+    await fetch(`${base}/${hash}/create`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         torrent: { infoHash: hash },
-        peerSearch: { sources: trackerSources(hash, stream.sources), min: 40, max: 150 },
+        peerSearch: { sources: trackerSources(hash, file.sources), min: 40, max: 150 },
       }),
     });
   } catch {
@@ -147,17 +169,19 @@ export function nativePlaybackOwned(): boolean {
 
 /** Play a torrent stream in native mpv, optionally resuming at `startSeconds`. Resolves true once mpv owns
  *  playback, false when this request was superseded or the source cannot be played natively. */
-export function playTorrent(stream: Stream, startSeconds = 0): Promise<boolean> {
+export function playTorrent(stream: Stream, startSeconds = 0, item?: TorrentItem): Promise<boolean> {
+  const base = serverBase;
+  const file = torrentFile(stream, item);
+  if (!base || !file) return Promise.resolve(false);
+  const url = fileUrl(base, file);
   const generation = ++requestedGeneration;
   pendingGeneration = generation;
   let started = false;
   return queue(async () => {
     await stopNative();
     activeGeneration = null;
-    const url = torrentUrl(stream);
-    if (!url || generation !== requestedGeneration) return;
-    const hash = stream.infoHash!.toLowerCase();
-    await prepareTorrent(stream, hash);
+    if (generation !== requestedGeneration) return;
+    await prepareTorrent(base, file);
     if (generation !== requestedGeneration) return;
     const start = Number.isFinite(startSeconds) && startSeconds > 0 ? startSeconds : null;
     await call("mpv_play", { url, start });

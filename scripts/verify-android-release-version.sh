@@ -9,7 +9,7 @@ expected_code="$1"; expected_name="$2"; shift 2
 [[ "$expected_code" =~ ^[1-9][0-9]*$ && ${#expected_code} -le 10 ]] || fail 'versionCode must be a positive decimal integer'
 (( expected_code <= 2100000000 )) || fail 'versionCode exceeds the Android publishing limit'
 [[ "$expected_name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'versionName must be a numeric release version'
-aapt2="${AAPT2_BIN:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/36.0.0/aapt2}"
+aapt2="${AAPT2_BIN:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/build-tools/37.0.0/aapt2}"
 java_bin="${JAVA_BIN:-java}"
 apk_count=0; bundle_count=0
 for artifact in "$@"; do

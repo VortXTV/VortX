@@ -60,10 +60,10 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platform-tools platforms;android-37.0 build-tools;36.0.0 cmake;4.1.2"
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0 cmake;4.1.2"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Install Android NDK (must match ndkVersion in app/build.gradle.kts)
         run: |
@@ -188,6 +188,20 @@ jobs:
           --tests com.vortx.android.sync.NativeAccountAttemptTest
           --tests com.vortx.android.engine.NativeWatchedMigrationProducerTest
           --tests com.vortx.android.sync.VortXSyncManagerStaleAddonEnvelopeTest
+          --tests com.vortx.android.sync.VortXSyncManagerBackupSchedulerTest
+          --tests com.vortx.android.engine.NativeNzbSourcesTest
+          --tests com.vortx.android.engine.NativeProviderBatchTest
+          --tests com.vortx.android.engine.NativeXperienceCatalogSourceTest
+          --tests com.vortx.android.engine.VortxNativeSessionTest
+          --tests com.vortx.android.engine.NativeSourceIndexRepositoryTest
+          --tests com.vortx.android.engine.NativeXperienceWriteTest
+          --tests com.vortx.android.engine.SourceListTargetSettlementTest
+          --tests com.vortx.android.library.NativeWatchlistStoreTest
+          --tests com.vortx.android.integrations.ProviderCredentialRaceSourceContractTest
+          --tests com.vortx.android.security.FailClosedCredentialStoreSourceContractTest
+          --tests com.vortx.android.trickplay.CommunityTrickplayConsentContractTest
+          --tests com.vortx.android.ui.tv.TvDebridCloudSearchContractTest
+          --tests com.vortx.android.ui.viewmodel.AndroidParityIntegrationContractTest
           --tests com.vortx.android.ui.viewmodel.PlaybackResolveFenceTest
           --tests com.vortx.android.ui.randompick.RandomPickPolicyTest
           --tests com.vortx.android.ui.randompick.RandomLibraryPickModelTest
@@ -234,6 +248,81 @@ jobs:
           --tests com.vortx.android.ui.viewmodel.PreparedSlotFreshnessAtCreditsTest
           --tests com.vortx.android.engine.SourceListVerdictLabelsTest
           --tests com.vortx.android.ui.components.SourceRowSpokenStateTest
+          --tests com.vortx.android.ambient.AmbientIdleControllerTest
+          --tests com.vortx.android.backup.PlayerTimeSettingsBackupTest
+          --tests com.vortx.android.cast.CastHistoryTransactionTest
+          --tests com.vortx.android.catalog.SpokenLanguagesClientTest
+          --tests com.vortx.android.config.LanguageIndexFlagParityTest
+          --tests com.vortx.android.debrid.DebridPlaybackProvenanceTest
+          --tests com.vortx.android.debrid.TorBoxUsenetWaitPresentationTest
+          --tests com.vortx.android.debrid.TorBoxUsenetWaitTest
+          --tests com.vortx.android.deeplink.VortXDeepLinkTest
+          --tests com.vortx.android.deeplink.VortXLinkGateTest
+          --tests com.vortx.android.deeplink.VortXLinkStartTest
+          --tests com.vortx.android.deeplink.VortXLinkVectorsTest
+          --tests com.vortx.android.downloads.OfflinePlaybackIdentityTest
+          --tests com.vortx.android.engine.AddonManifestResourcesTest
+          --tests com.vortx.android.engine.SourcePreferenceVectorsTest
+          --tests com.vortx.android.engine.SourceRowFactsFixtureTest
+          --tests com.vortx.android.home.CatalogLayoutEditorTest
+          --tests com.vortx.android.home.ImportedCatalogsTest
+          --tests com.vortx.android.imports.MdbListMyListsModelTest
+          --tests com.vortx.android.imports.MdbListUserListsFixtureTest
+          --tests com.vortx.android.iptv.LiveTVPreferencesAccountOwnerTest
+          --tests com.vortx.android.iptv.LiveTVPreferencesTest
+          --tests com.vortx.android.network.NetworkSharesTest
+          --tests com.vortx.android.nzb.NzbIndexerClientCapsTest
+          --tests com.vortx.android.nzb.NzbIndexerTestTransportTest
+          --tests com.vortx.android.pairing.SendToTvEnvelopeTest
+          --tests com.vortx.android.player.BingePrefetchHandoffTest
+          --tests com.vortx.android.player.BingePrefetchScreenWiringTest
+          --tests com.vortx.android.player.ControllerActionTableTest
+          --tests com.vortx.android.player.PlayerHoldGestureChainTest
+          --tests com.vortx.android.player.PlayerHoldToSpeedTest
+          --tests com.vortx.android.player.PlayerKeyboardShortcutTest
+          --tests com.vortx.android.player.PlayerRecoveryParityTest
+          --tests com.vortx.android.player.PlayerSubtitleDropWiringTest
+          --tests com.vortx.android.player.PlayerTimeChromeTest
+          --tests com.vortx.android.player.PlayerTimeLabelTest
+          --tests com.vortx.android.player.PlayerTimeLabelWiringTest
+          --tests com.vortx.android.player.PlayerTvFocusContractTest
+          --tests com.vortx.android.player.SessionAudioPresetRecipeTest
+          --tests com.vortx.android.player.SubtitleLinePickerRowsTest
+          --tests com.vortx.android.player.SubtitleTimingChromeContractTest
+          --tests com.vortx.android.player.extras.PlayerHandoffResultTest
+          --tests com.vortx.android.player.subtitles.SubtitleFileDropTest
+          --tests com.vortx.android.player.subtitles.SubtitleTimingMathTest
+          --tests com.vortx.android.player.subtitles.SubtitleTimingToolsTest
+          --tests com.vortx.android.profile.CatalogKeyFixtureTest
+          --tests com.vortx.android.remote.DeviceLinkWireTest
+          --tests com.vortx.android.security.CredentialBackupRulesTest
+          --tests com.vortx.android.singularity.LanguageIndexClientTest
+          --tests com.vortx.android.singularity.LanguageIndexConsentTest
+          --tests com.vortx.android.singularity.TitleLanguageObservationsTest
+          --tests com.vortx.android.singularity.TitleLanguageRowTest
+          --tests com.vortx.android.sources.SourceQuickFilterMemoryAccountOwnerTest
+          --tests com.vortx.android.sources.SourceSearchTest
+          --tests com.vortx.android.sources.VerifiedTrackFactsTest
+          --tests com.vortx.android.ui.PreparedUpNextWiringContractTest
+          --tests com.vortx.android.ui.TitleLanguageChipsWiringContractTest
+          --tests com.vortx.android.ui.VortXLinkShellWiringContractTest
+          --tests com.vortx.android.ui.badges.SourceBadgeBackupTest
+          --tests com.vortx.android.ui.badges.SourceBadgeContractTest
+          --tests com.vortx.android.ui.components.CatalogLayoutEditorStateTest
+          --tests com.vortx.android.ui.components.CatalogLayoutNoteTimingTest
+          --tests com.vortx.android.ui.components.SourceSearchFieldTalkBackTest
+          --tests com.vortx.android.ui.screens.NzbIndexerTestCopyTest
+          --tests com.vortx.android.ui.theme.AccentInkContrastTest
+          --tests com.vortx.android.ui.theme.ThemeFileCopyTest
+          --tests com.vortx.android.ui.theme.ThemeFileTest
+          --tests com.vortx.android.ui.tv.TvAmbientFeedTest
+          --tests com.vortx.android.ui.tv.TvCommunityTrickplayNavigationContractTest
+          --tests com.vortx.android.ui.tv.TvDetailInitialFocusTest
+          --tests com.vortx.android.ui.tv.TvTorBoxWaitPlacementTest
+          --tests com.vortx.android.ui.viewmodel.CatalogLayoutApplyTest
+          --tests com.vortx.android.ui.viewmodel.DetailTorBoxWaitsTest
+          --tests com.vortx.android.ui.viewmodel.PreparedEpisodePickStoreTest
+          --tests com.vortx.android.ui.viewmodel.PreparedEpisodeSlotRewarmTest
           --tests 'com.vortx.android.engine.NativeOwnAccountSourcesTest.malformed own row is held without losing valid siblings or raw source bytes'
           --no-daemon --stacktrace
 
@@ -294,6 +383,15 @@ jobs:
           -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true
           --tests com.vortx.android.player.mpv.MpvMetadataLoadIdentityTest
           --tests com.vortx.android.player.mpv.MpvSessionAudioRouteTest
+          --tests com.vortx.android.player.mpv.MpvExternalAudioLoadContractTest
+          --tests com.vortx.android.cast.CastHistoryTransactionTest
+          --tests com.vortx.android.downloads.OfflinePlaybackIdentityTest
+          --tests com.vortx.android.player.BingePrefetchScreenWiringTest
+          --tests com.vortx.android.player.PlayerRecoveryParityTest
+          --tests com.vortx.android.player.mpv.MpvKeptOpenPositionTest
+          --tests com.vortx.android.player.mpv.MpvPrefetchHandoffWiringTest
+          --tests com.vortx.android.player.mpv.MpvSeamBridgeTest
+          --tests com.vortx.android.player.mpv.MpvSubtitleVisibilityReloadTest
           --no-daemon --stacktrace
 
       - name: Retain current-source recovery test execution and skips
@@ -406,14 +504,21 @@ jobs:
 
   apple-shell-packaging:
     name: Apple tvOS/iOS/macOS shell packaging (secretless)
-    runs-on: macos-26-intel
-    # Hosted Intel machines differ in speed by up to two times on this identical pinned work. A
-    # normal run takes 77 to 134 minutes and a slow one up to about 190, so allow for both.
+    # AetherEngine 7.82.0 needs Xcode 27, which only the arm64 xcode-27 image carries; no Intel image
+    # has it. The x86_64 tvOS simulator slices are still cross-built here and checked with lipo, nm and
+    # the link probe; only the host changed.
+    runs-on: xcode-27
+    # Sized for the slow Intel hosts this job ran on (77 to 190 minutes). Kept until arm64 timings
+    # on xcode-27 are measured.
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # First, before any step that runs swiftc or xcodebuild: the same exact Xcode the release build uses.
+      - name: Select the pinned release Xcode
+        run: bash scripts/select-release-xcode.sh
 
       # Fixture-driven tests of the exact scripts the privileged release lane invokes
       # (release-tvos.yml calls release-feed.mjs build-artifact/project-build,
@@ -437,8 +542,8 @@ jobs:
       # generation here observes the same generator the release lane uses.
       - name: Install pinned XcodeGen
         env:
-          XCODEGEN_VERSION: "2.46.0"
-          XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
           set -euo pipefail
           workdir="$RUNNER_TEMP/xcodegen"
@@ -492,48 +597,76 @@ jobs:
           xcodegen generate --spec .native-ci-project.yml
           ruby ../scripts/native-apple-swift6-policy.rb VortX.xcodeproj native
 
-      # LibDovi 2.1.0 ships the real arm64 tvOS simulator provider but omits Intel.
-      # Build only that missing slice from its exact underlying 3.4.0 source, preserving
-      # the other upstream bytes. All original universal/explicit-x86 shell gates remain.
-      # Every package in the resolved AetherEngine 7.53.0 graph is held to its exact commit and repository,
-      # not to its upToNextMinor range: AetherEngine 7.53.0, FFmpegBuild 3.11.1, LibDovi 2.1.0 and
+      # LibDovi 2.2.0 ships the real arm64 tvOS simulator provider but omits Intel.
+      # Build only that missing slice from its exact underlying 3.4.0 source plus LibDovi's own
+      # published C API patch (applied to a fresh copy; the pristine source stays clean and both
+      # the patch and the patched tree are bound in the receipts), preserving the other upstream
+      # bytes. All original universal/explicit-x86 shell gates remain.
+      # Every package in the resolved AetherEngine 7.82.0 graph is held to its exact commit and repository,
+      # not to its upToNextMinor range: AetherEngine 7.82.0, FFmpegBuild 4.1.3, LibDovi 2.2.0 and
       # SMBClient 0.3.1, the same pins the release build checks (scripts/verify-protected-apple-aether.py
-      # CURRENT_PACKAGES). LibTrueHD must be absent, as that map reviews it: AetherEngine reaches it only
-      # through its TrueHDObjectAudio trait, which is off, and Xcode 26.6 does not resolve it (v0.5.7 run
-      # 43995790455).
+      # CURRENT_PACKAGES). The resolve itself is free, so a newer patch tag upstream fails here, and the
+      # error names the package and the commit it was reviewed at. LibTrueHD is "absent or exact"
+      # (TRAIT_GATED there): AetherEngine reaches it only through its TrueHDObjectAudio trait, which is
+      # off, and Xcode 26.6 does not resolve it at all.
       - name: Resolve Aether packages into this job's owned directory
         run: |
           set -euo pipefail
           LOCK=app/VortX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           xcodebuild -resolvePackageDependencies -project app/VortX.xcodeproj -scheme VortXTVLite \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/aether-packages"
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = 4a82484b256deb70a2ae80d6923707d1fe54c6e7
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = 6b5d084664234649c258248d16111dbac64684be
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibDovi" rev-parse HEAD)" = 0d7cce1d6836a30d13a3a2326e50a153af53f014
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/SMBClient" rev-parse HEAD)" = e636c2b2458930770932a36d311ec9d478575b90
-          if [ "$(jq '[.pins[] | select(.identity == "libtruehd")] | length' "$LOCK")" != 0 ]; then
-            echo "::error::LibTrueHD is pinned; the AetherEngine 7.53.0 graph resolves it only with its trait on"; exit 1
-          fi
-          if [ -e "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ] || [ -L "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ]; then
-            echo "::error::LibTrueHD has a checkout but no SwiftPM pin"; exit 1
-          fi
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = 422784f7f1309129537f307decddb29acb093062 ||
+            { echo "::error::AetherEngine checkout is missing or not at the reviewed 7.82.0 commit 422784f7f1309129537f307decddb29acb093062"; exit 1; }
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = ed3acf56523c8f8559994484ca5207faee103b0c ||
+            { echo "::error::FFmpegBuild checkout is missing or not at the reviewed 4.1.3 commit ed3acf56523c8f8559994484ca5207faee103b0c"; exit 1; }
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibDovi" rev-parse HEAD)" = caff700968700467c089a3f38c8b4180620518b5 ||
+            { echo "::error::LibDovi checkout is missing or not at the reviewed 2.2.0 commit caff700968700467c089a3f38c8b4180620518b5"; exit 1; }
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/SMBClient" rev-parse HEAD)" = e636c2b2458930770932a36d311ec9d478575b90 ||
+            { echo "::error::SMBClient checkout is missing or not at the reviewed 0.3.1 commit e636c2b2458930770932a36d311ec9d478575b90"; exit 1; }
+          TRUEHD_PINS="$(jq '[.pins[] | select(.identity == "libtruehd")] | length' "$LOCK")"
+          case "$TRUEHD_PINS" in
+            0)
+              if [ -e "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ] || [ -L "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ]; then
+                echo "::error::LibTrueHD has a checkout but no SwiftPM pin"; exit 1
+              fi
+              echo "LibTrueHD: not resolved (TrueHDObjectAudio trait off)" ;;
+            1)
+              # Owner and revision come from the lock first, so a wrong pin is named before its checkout is read.
+              jq -e '[.pins[] | select(.identity == "libtruehd") | (.location | sub("\\.git$"; ""))] ==
+                ["https://github.com/superuser404notfound/LibTrueHD"]' "$LOCK" >/dev/null ||
+                { echo "::error::LibTrueHD is pinned to another repository than the reviewed https://github.com/superuser404notfound/LibTrueHD"; exit 1; }
+              jq -e '[.pins[] | select(.identity == "libtruehd") | .state.revision] ==
+                ["75d2090039f09a52ac7bcc81e78fb2dafb1371af"]' "$LOCK" >/dev/null ||
+                { echo "::error::LibTrueHD is pinned at another revision than the reviewed 3.2.1 commit 75d2090039f09a52ac7bcc81e78fb2dafb1371af"; exit 1; }
+              test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" rev-parse HEAD)" = 75d2090039f09a52ac7bcc81e78fb2dafb1371af ||
+                { echo "::error::LibTrueHD checkout is missing or not at the reviewed 3.2.1 commit 75d2090039f09a52ac7bcc81e78fb2dafb1371af"; exit 1; }
+              echo "LibTrueHD: resolved at the reviewed 3.2.1 commit" ;;
+            *) echo "::error::ambiguous SwiftPM pins for LibTrueHD"; exit 1 ;;
+          esac
           # Checkout directories are named by the last URL component only; bind each pin to its repository.
-          # The four linked packages appear exactly once each, and LibTrueHD does not appear at all.
+          # The four linked packages appear exactly once each; LibTrueHD appears not at all or exactly as reviewed.
           jq -e '([.pins[] | select(.identity == "aetherengine" or .identity == "ffmpegbuild" or
                     .identity == "libdovi" or .identity == "smbclient") |
                   [.identity, (.location | sub("\\.git$"; "")), .state.revision]] | sort) == [
-            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"],
-            ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "6b5d084664234649c258248d16111dbac64684be"],
-            ["libdovi", "https://github.com/superuser404notfound/LibDovi", "0d7cce1d6836a30d13a3a2326e50a153af53f014"],
+            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "422784f7f1309129537f307decddb29acb093062"],
+            ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "ed3acf56523c8f8559994484ca5207faee103b0c"],
+            ["libdovi", "https://github.com/superuser404notfound/LibDovi", "caff700968700467c089a3f38c8b4180620518b5"],
             ["smbclient", "https://github.com/kishikawakatsumi/SMBClient", "e636c2b2458930770932a36d311ec9d478575b90"]
-          ] and ([.pins[] | select(.identity == "libtruehd")] == [])
+          ] and ([.pins[] | select(.identity == "libtruehd") | [(.location | sub("\\.git$"; "")), .state.revision]] |
+                 . == [] or . == [["https://github.com/superuser404notfound/LibTrueHD", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"]])
           ' "$LOCK" >/dev/null
-          echo "LibTrueHD: not resolved (TrueHDObjectAudio trait off)"
 
       - name: Acquire the exact public libdovi source
         run: |
           set -euo pipefail
           git init "$RUNNER_TEMP/aether-dovi-source"
+          # A fetch otherwise starts `git maintenance run --auto` detached in the background; it adds and
+          # removes lock files in this .git while the provider copies it. This checkout's own config keeps
+          # it off for every git command run on it, here and in the later steps.
+          git -C "$RUNNER_TEMP/aether-dovi-source" config maintenance.auto false
+          git -C "$RUNNER_TEMP/aether-dovi-source" config maintenance.autoDetach false
+          git -C "$RUNNER_TEMP/aether-dovi-source" config gc.auto 0
+          git -C "$RUNNER_TEMP/aether-dovi-source" config gc.autoDetach false
           git -C "$RUNNER_TEMP/aether-dovi-source" remote add origin https://github.com/quietvoid/dovi_tool.git
           git -C "$RUNNER_TEMP/aether-dovi-source" fetch --depth=1 origin d1abe0e27ff2c7ab3339614d06db9f8a058af6b2
           git -C "$RUNNER_TEMP/aether-dovi-source" checkout --detach FETCH_HEAD

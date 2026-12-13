@@ -2,13 +2,18 @@ package com.vortx.android.cast
 
 import com.vortx.android.data.PlaybackSessionLifecycle
 import com.vortx.android.data.PlaybackSessionToken
+import com.vortx.android.engine.nativeContinueWatchingItem
+import com.vortx.android.home.ContinueWatchingWindow
+import com.vortx.android.home.boundContinueWatching
 import com.vortx.android.model.Playable
 import com.vortx.android.player.PlaybackProgressCache
+import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerEpisodeHistoryIdentity
 import com.vortx.android.player.PlayerProgressSnapshot
 import com.vortx.android.player.PlayerProgressTimeline
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.canReportPlayerProgress
+import com.vortx.android.player.isRejectedPlayerEnd
 import com.vortx.android.ui.tv.TvPlaybackHistorySession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -19,6 +24,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -27,6 +33,215 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CastHistoryTransactionTest {
+    @Test fun `only the original live owner can send an external stop after exit or Cast retirement`() = runTest {
+        for (tv in listOf(false, true)) for (cast in listOf(false, true)) {
+            val f = Fixture(this, tv)
+            f.begin(); runCurrent()
+            if (cast) {
+                f.start(); f.status(DURATION)
+            }
+            f.timeline.exit(PlayerState(positionMs = DURATION, durationMs = DURATION), f.playable, viewerExit = true)
+            f.timeline.close()
+            f.admitted = false
+            assertEquals(100.0, requireNotNull(f.timeline.scrobbleStopProgress(rejected = false)), 0.0)
+            f.owner.retire()
+            if (cast) f.coordinator.prepareExit(OWNER, false)
+            assertNull(f.timeline.scrobbleStopProgress(rejected = false))
+            f.end(); advanceUntilIdle()
+        }
+    }
+
+    @Test fun `engine disposal and late errors cannot promote provisional progress on either host`() = runTest {
+        val unexpected = mutableListOf<String>()
+        for (tv in listOf(false, true)) for (error in listOf(false, true)) {
+            val s = PlayerState(positionMs = 2_605_000L, durationMs = 2_700_000L, hasError = error)
+            val f = Fixture(this, tv, s.durationMs)
+            f.begin(); runCurrent()
+            f.timeline.local(2_600_000L, s.durationMs)
+            f.timeline.exit(s, f.playable, viewerExit = error)
+            assertEquals(0.0, requireNotNull(f.timeline.scrobbleStopProgress(rejected = false)), 0.0)
+            f.end(); advanceUntilIdle()
+            assertEquals(s.positionMs, f.last()!!.positionMs)
+            assertEquals(s.durationMs, f.last()!!.durationMs)
+            if (f.watched || f.final.single() != (s.positionMs to 0L)) {
+                unexpected += "tv=$tv error=$error exit=${f.final}"
+            }
+        }
+        assertTrue("Internal exits promoted: $unexpected", unexpected.isEmpty())
+    }
+
+    @Test fun `accepted end followed by sleep exit and disposal publishes once per owner`() = runTest {
+        val end = PlayerState(positionMs = 2_700_000L, durationMs = 2_700_000L, hasEnded = true)
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv, end.durationMs)
+            f.begin(); runCurrent()
+            f.timeline.finish(end.positionMs, end.durationMs)
+            f.timeline.finish(end.positionMs, end.durationMs)
+            f.timeline.exit(end, f.playable)
+            f.timeline.exit(end, f.playable, viewerExit = true)
+            assertEquals(100.0, requireNotNull(f.timeline.scrobbleStopProgress(rejected = false)), 0.0)
+            f.end(); advanceUntilIdle()
+            assertEquals(1, f.emitted.size)
+            assertTrue(f.watched)
+        }
+    }
+
+    @Test fun `an older disposal snapshot cannot undo an accepted end`() = runTest {
+        val duration = 2_700_000L
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv, duration)
+            f.begin(); runCurrent()
+            f.timeline.finish(duration, duration)
+            f.timeline.exit(PlayerState(positionMs = 2_605_000L, durationMs = duration), f.playable)
+            f.end(); advanceUntilIdle()
+            assertEquals(duration to duration, f.final.single())
+            assertEquals(1, f.emitted.size)
+        }
+    }
+
+    @Test fun `confirmed Cast retirement and local disposal do not repeat the same remote publication`() = runTest {
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv)
+            f.begin(); runCurrent()
+            f.start(); f.status(DURATION)
+            f.coordinator.leavePlayer(OWNER)
+            f.timeline.exit(PlayerState(positionMs = 300_000L, durationMs = DURATION), f.playable)
+            assertEquals(100.0, requireNotNull(f.timeline.scrobbleStopProgress(rejected = false)), 0.0)
+            f.end(); advanceUntilIdle()
+            assertEquals(DURATION to DURATION, f.final.single())
+            assertEquals(1, f.emitted.size)
+        }
+    }
+
+    @Test fun `automatic retry uses the last accepted position only for a rejected end`() = runTest {
+        val cut = PlayerState(positionMs = 2_610_000L, durationMs = 2_700_000L, hasEnded = true)
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv, cut.durationMs)
+            f.begin(); runCurrent()
+            assertEquals(cut.positionMs, f.timeline.retryPositionMs(cut, f.playable))
+            f.timeline.local(2_605_000L, cut.durationMs)
+            assertEquals(2_605_000L, f.timeline.retryPositionMs(cut, f.playable))
+            val networkError = cut.copy(hasEnded = false, hasError = true)
+            assertEquals(cut.positionMs, f.timeline.retryPositionMs(networkError, f.playable))
+            assertEquals(0L, f.timeline.retryPositionMs(networkError.copy(positionMs = -1L), f.playable))
+            f.end(); advanceUntilIdle()
+        }
+    }
+
+    @Test fun `a cut keeps the mount start or a verified backward seek without overriding protected Cast`() = runTest {
+        val cut = PlayerState(positionMs = 2_610_000L, durationMs = DURATION, hasEnded = true)
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv)
+            f.begin(); runCurrent()
+            fun retry(admittedMs: Long) = f.timeline.retryPositionMs(cut, f.playable, admittedMs)
+            assertEquals(15_000L, retry(15_000L))
+            assertTrue(f.emitted.isEmpty())
+            f.timeline.local(2_605_000L, DURATION)
+            // A real seek, including to zero, can land after the last periodic history tick.
+            assertEquals(600_000L, retry(600_000L))
+            assertEquals(0L, retry(0L))
+            assertEquals(1, f.emitted.size)
+            f.start(); f.status(1_200_000L)
+            assertEquals(1_200_000L, retry(0L))
+            f.coordinator.leavePlayer(OWNER)
+            assertEquals(1_200_000L, retry(0L))
+            f.end(); advanceUntilIdle()
+            assertFalse(f.watched)
+        }
+    }
+
+    @Test fun `pending picture or audio evidence cannot credit a tick exit or finish on the mounted timeline`() {
+        val owner = PlaybackOwnerToken()
+        val playable = Playable("https://fixture.invalid/movie.mkv", "Movie", expectedDurationMs = DURATION)
+        val writes = mutableListOf<PlayerProgressSnapshot>()
+        var pending = true
+        val timeline = PlayerProgressTimeline(OWNER, owner, { owner.isActive },
+            { pos, dur -> !pending && canReportPlayerProgress(playable, pos, dur) }, { writes += it })
+        val credits = PlayerState(positionMs = DURATION - 10_000L, durationMs = DURATION)
+        timeline.local(credits.positionMs, DURATION)
+        timeline.exit(credits, playable, viewerExit = true)
+        timeline.finish(DURATION, DURATION)
+        timeline.remote(CastConfirmedProgress(OWNER, DURATION, DURATION), active = true, resumePositionMs = null)
+        assertTrue(writes.isEmpty())
+        assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(rejected = pending)), 0.0)
+        pending = false
+        timeline.remote(CastConfirmedProgress(OWNER, DURATION, DURATION), active = true, resumePositionMs = null)
+        assertEquals(DURATION, writes.single().positionMs)
+        assertEquals(100.0, requireNotNull(timeline.scrobbleStopProgress(rejected = pending)), 0.0)
+        owner.retire()
+        assertNull(timeline.scrobbleStopProgress(rejected = false))
+    }
+
+    @Test fun `a cut after a real late tick keeps its last position without recording a watch on either host`() = runTest {
+        val cut = PlayerState(positionMs = 2_610_000L, durationMs = 2_700_000L, hasEnded = true)
+        val unexpected = mutableListOf<String>()
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv, cut.durationMs)
+            f.begin(); runCurrent()
+            f.timeline.local(2_605_000L, cut.durationMs)
+            runCurrent()
+            f.timeline.exit(cut, f.playable)
+            f.timeline.close()
+            f.end(); advanceUntilIdle()
+            assertEquals(2_605_000L, f.last()!!.positionMs)
+            assertEquals(cut.durationMs, f.last()!!.durationMs)
+            assertEquals(2_605_000L, f.reports.single().first)
+            assertEquals(2_605_000L, f.final.single().first)
+            if (f.watched || f.reports.single().second != 0L || f.final.single().second != 0L) {
+                unexpected += "tv=$tv tick=${f.reports} exit=${f.final}"
+            }
+        }
+        assertTrue("Premature watched ratios: $unexpected", unexpected.isEmpty())
+    }
+
+    @Test fun `Continue Watching retains the previous real position with known or unknown duration`() {
+        for (duration in listOf(2_700_000L, 0L)) {
+            val item = nativeContinueWatchingItem(JSONObject().put("metaId", "tt1000001").put("type", "series")
+                .put("name", "Late cut").put("videoId", "tt1000001:3:8").put("offsetMs", 2_605_000L)
+                .put("watched", false).put("durationMs", duration).put("updatedAt", 1_000L), emptyList())
+            val row = boundContinueWatching(listOf(item), ContinueWatchingWindow.ITEMS_20, 1_000L).single()
+            assertEquals(2605.0, row.resumeSeconds!!, 0.0)
+            assertFalse(row.preferredEpisode!!.upNext)
+        }
+    }
+
+    @Test fun `Back at the credits and a confirmed Cast end keep their full duration after a real late tick`() = runTest {
+        val duration = 2_700_000L
+        for (tv in listOf(false, true)) for (cast in listOf(false, true)) {
+            val f = Fixture(this, tv, duration)
+            f.begin(); runCurrent()
+            f.timeline.local(2_605_000L, duration)
+            if (cast) {
+                f.start()
+                f.status(duration, duration)
+            }
+            f.timeline.exit(PlayerState(positionMs = 2_610_000L, durationMs = duration, hasEnded = cast),
+                f.playable, viewerExit = true)
+            f.timeline.close()
+            f.end(); advanceUntilIdle()
+            assertEquals((if (cast) duration else 2_610_000L) to duration, f.final.single())
+            assertTrue(f.watched)
+        }
+    }
+
+    @Test fun `normal progress and a genuine completion retain their duration on both hosts`() = runTest {
+        val end = PlayerState(positionMs = 2_700_000L, durationMs = 2_700_000L, hasEnded = true)
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv, end.durationMs)
+            f.begin(); runCurrent()
+            f.timeline.local(2_429_999L, end.durationMs)
+            runCurrent()
+            assertEquals(2_429_999L to end.durationMs, f.reports.single())
+            f.timeline.local(2_605_000L, end.durationMs)
+            assertFalse(end.isRejectedPlayerEnd(f.playable))
+            f.timeline.finish(end.positionMs, end.durationMs)
+            f.admitted = false
+            f.end(); advanceUntilIdle()
+            assertEquals(end.positionMs to end.durationMs, f.final.single())
+            assertTrue(f.watched)
+        }
+    }
+
     @Test fun `phone and TV exit retain minute30 remote point instead of minute5 paused local snapshot`() = runTest {
         for (tv in listOf(false, true)) {
             val f = Fixture(this, tv)
@@ -272,15 +487,17 @@ class CastHistoryTransactionTest {
         }
     }
 
-    private class Fixture(scope: CoroutineScope, tv: Boolean) {
+    private class Fixture(scope: CoroutineScope, tv: Boolean, duration: Long = DURATION) {
+        val owner = PlaybackOwnerToken()
         var admitted = true
         var watched = false
         val final = mutableListOf<Pair<Long, Long>>()
         val emitted = mutableListOf<PlayerProgressSnapshot>()
-        private val playable = Playable("https://media.example/movie.mp4", "Movie", expectedDurationMs = DURATION)
+        val reports = mutableListOf<Pair<Long, Long>>()
+        val playable = Playable("https://media.example/movie.mp4", "Movie", expectedDurationMs = duration)
         private val lifecycle = PlaybackSessionLifecycle(scope,
             beginSession = { _, _ -> PlaybackSessionToken(1L) },
-            reportSession = { _, _, _ -> },
+            reportSession = { _, pos, dur -> reports += pos to dur },
             endSession = { _, pos, dur ->
                 final += pos to dur
                 watched = dur > 0L && pos.toDouble() / dur >= 0.90
@@ -289,7 +506,7 @@ class CastHistoryTransactionTest {
         private val handle = lifecycle.newHandle()
         private val phone = if (!tv) PlaybackProgressCache(lifecycle, handle) else null
         private val television = if (tv) TvPlaybackHistorySession(PlayerEpisodeHistoryIdentity(playable), lifecycle, null) else null
-        val timeline = PlayerProgressTimeline(OWNER, { admitted },
+        val timeline = PlayerProgressTimeline(OWNER, owner, { admitted },
             { pos, dur -> canReportPlayerProgress(playable, pos, dur) },
             { point -> emitted += point; phone?.report(point) ?: television!!.report(point) })
         val coordinator = CastSessionCoordinator(validProgress = { pos, dur -> canReportPlayerProgress(playable, pos, dur) }) {
