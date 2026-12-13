@@ -67,6 +67,7 @@ struct DetailView: View {
     @ReducedMotion private var reduceMotion
 
     @State private var similarItems: [MetaPreview] = []
+    @State private var heroAccess: TVArtworkAccess?
     /// The title's trailers, featurettes, clips and behind-the-scenes videos (Trailers & Extras).
     @State private var titleVideos: [TMDBClient.TitleVideo] = []
     /// Franchise/collection this movie belongs to (TMDB belongs_to_collection -> parts, in release order),
@@ -321,6 +322,9 @@ struct DetailView: View {
         // on TVs that crop (field report). The backdrops self-bleed (FullBleedBackdrop ignores
         // the safe area itself), so only text and controls moved back inside the safe zone.
         .onAppear {
+            // A pre-existing shared metadata slot may belong to an earlier viewer. Only a
+            // new delivery during this presentation can feed the browse cache.
+            heroAccess = TVArtworkAccess()
             // Movies / live are a single video. Their stream request must carry the IMDB id, not the raw
             // catalog id: a TMDB/Kitsu catalog gives a tmdb:/kitsu: meta id, and imdb-keyed add-ons
             // (idPrefixes ["tt"]) are dropped from the plan for a non-imdb id (only AIOStreams-style broad
@@ -340,7 +344,6 @@ struct DetailView: View {
                 // list populates regardless of the meta race. No-op'd by hasStreams once they land.
                 loadMovieStreamsIfNeeded()
             }
-            captureHero()
             loadCredits()
             loadCollection()
             if let m = fencedMeta {
@@ -355,6 +358,7 @@ struct DetailView: View {
         }
         .alert("Trailer unavailable", isPresented: $trailerUnavailable) { Button("OK") {} }
         .onDisappear {
+            heroAccess = nil
             retireTrailerAction()
             ratingsGeneration = nil
             ratingsTask?.cancel(); ratingsTask = nil
@@ -1124,8 +1128,8 @@ struct DetailView: View {
     /// Feed the browse pages' hero cache with what this page knows. The engine resolved this meta
     /// through the add-on system, so it works for every id scheme (tt, tmdb:, tvdb:, anything).
     private func captureHero() {
-        guard let m = fencedMeta else { return }
-        FocusedItemModel.noteMeta(id: m.id, type: type, title: m.name,
+        guard let heroAccess, heroAccess.isCurrent, let m = fencedMeta else { return }
+        FocusedItemModel.noteMeta(access: heroAccess, id: m.id, type: m.type, title: m.name,
                                   backdrop: m.background ?? m.poster,
                                   allowsUltraHD: m.background != nil,
                                   releaseInfo: m.releaseInfo, imdbRating: m.imdbRating,
@@ -3228,6 +3232,52 @@ struct CoreEpisodeStreams: View {
     }
 }
 
+struct TVBackdropRequest: Equatable {
+    struct Focus: Equatable {
+        let grant: UUID
+        let id: UUID
+    }
+    let candidates: [String]
+    let maxPixel: Int
+    let focus: Focus?
+}
+
+/// One decoded frame per mounted backdrop. Only a browse focus change under the same grant
+/// may borrow that frame, and only until the replacement succeeds or exhausts its candidates.
+@MainActor final class TVBackdropFrame<Artwork>: ObservableObject {
+    @Published private var decoded: (request: TVBackdropRequest, image: Artwork)?
+    private var ticket: UUID?
+
+    func display(for request: TVBackdropRequest) -> (image: Artwork, dimmed: Bool)? {
+        guard let decoded else { return nil }
+        if decoded.request == request { return (decoded.image, false) }
+        guard let focus = request.focus, decoded.request.focus?.grant == focus.grant,
+              !request.candidates.isEmpty else { return nil }
+        return (decoded.image, true)
+    }
+
+    func retire() {
+        ticket = nil
+        if decoded != nil { decoded = nil }
+    }
+
+    func load(_ request: TVBackdropRequest, isCurrent: @MainActor () -> Bool,
+              fetch: @MainActor (String, Int) async -> Artwork?) async {
+        guard !Task.isCancelled else { return }
+        guard isCurrent(), !request.candidates.isEmpty else { retire(); return }
+        let attempt = UUID()
+        ticket = attempt
+        if decoded != nil, display(for: request) == nil { decoded = nil }
+        let image: Artwork? = await ArtworkFallbackPolicy.firstAvailable(request.candidates) { url in
+            guard self.ticket == attempt, isCurrent() else { return nil }
+            return await fetch(url, request.maxPixel)
+        }
+        guard ticket == attempt, !Task.isCancelled else { return }
+        guard isCurrent(), let image else { retire(); return }
+        decoded = (request, image)
+    }
+}
+
 /// Full-screen backdrop for the cinematic pages: the artwork fills the entire viewport (no dead black
 /// band anywhere), with canvas scrims that keep the lower text block and the leading edge readable
 /// while the image stays vivid up top. Content scrolls over it.
@@ -3239,8 +3289,11 @@ struct FullBleedBackdrop: View {
     // other call sites have a 16:9 backdrop and want it edge-to-edge), keeping those paths unchanged.
     var contentMode: ContentMode = .fill
     var allowsUltraHD = true
+    var focus: TVBackdropRequest.Focus? = nil
+    var animatesFocus = false
+    var isCurrent: @MainActor () -> Bool = { true }
     @EnvironmentObject private var theme: ThemeManager
-    @State private var image: UIImage?
+    @StateObject private var frame = TVBackdropFrame<UIImage>()
 
     private var maxPixel: Int {
         let bounds = UIScreen.main.nativeBounds
@@ -3259,10 +3312,14 @@ struct FullBleedBackdrop: View {
     }
 
     var body: some View {
+        let request = TVBackdropRequest(candidates: artworkCandidates, maxPixel: maxPixel, focus: focus)
         Color.clear
             .overlay {
-                if let image {
-                    Image(uiImage: image).resizable().aspectRatio(contentMode: contentMode)
+                if isCurrent(), let visible = frame.display(for: request) {
+                    Image(uiImage: visible.image).resizable().aspectRatio(contentMode: contentMode)
+                        .opacity(visible.dimmed ? 0.42 : 1)
+                        .animation(animatesFocus ? .easeOut(duration: 0.22) : nil, value: visible.dimmed)
+                        .accessibilityHidden(true)
                 } else {
                     Theme.Palette.surface1
                 }
@@ -3281,15 +3338,12 @@ struct FullBleedBackdrop: View {
                 LinearGradient(colors: [Theme.Palette.canvas.opacity(0.6), .clear],
                                startPoint: .leading, endPoint: .center))
             .ignoresSafeArea()
-            .task(id: "\(artworkCandidates.joined(separator: "\n"))#\(maxPixel)") {
-                // A failed new URL must not keep the previous title's artwork on screen.
-                image = nil
-                let loaded = await ArtworkFallbackPolicy.firstAvailable(artworkCandidates) {
-                    await PosterImageLoader.load($0, maxPixel: CGFloat(maxPixel))
+            .task(id: request) {
+                await frame.load(request, isCurrent: isCurrent) { url, size in
+                    await PosterImageLoader.load(url, maxPixel: CGFloat(size), grant: request.focus?.grant)
                 }
-                guard !Task.isCancelled else { return }
-                image = loaded
             }
+            .onDisappear { frame.retire() }
     }
 }
 

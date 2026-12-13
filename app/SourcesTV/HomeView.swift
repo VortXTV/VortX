@@ -488,7 +488,6 @@ struct HomeView: View {
     /// The hero enrichment asks the user's own meta add-ons, so every id scheme resolves.
     private func configureMetaSources() {
         let metaUrls = core.addons.filter(\.providesMeta).map(\.transportUrl)
-        FocusedItemModel.configureMetaSources(transportUrls: metaUrls)
         heroTrailer.configureMetaSources(transportUrls: metaUrls)
     }
 

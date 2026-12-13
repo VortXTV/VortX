@@ -1,0 +1,336 @@
+// Synthetic values and controlled completions only. The runner extracts the production renderer state.
+import Foundation
+
+// Only synthetic completions. The production model still selects, requests and decodes the response.
+@MainActor final class URLSession {
+    static let shared = URLSession()
+    var response: Gate?
+    var hosts: [String] = []
+    var identity = ""
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        guard let response, let url = request.url, let host = url.host else { preconditionFailure("unexpected request") }
+        precondition(request.cachePolicy == .reloadIgnoringLocalCacheData)
+        hosts.append(host)
+        let art = await response.wait()!
+        let body = Data("{\"meta\":{\(identity)\"background\":\"\(art)\",\"description\":\"\(art)\"}}".utf8)
+        return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+struct ProfileAddonPreferences {
+    var disabledAddonURLsOverride: [String]?
+}
+struct UserProfile {
+    let id = UUID()
+    var isKids = false
+    var pin: String?
+    var isOwner = false
+    var usesOwnAccount = false
+    var familyEdit = false
+    var disabledAddons: [String]?
+    var addonPreferences: ProfileAddonPreferences?
+}
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    var active: UserProfile? = UserProfile()
+    var activeID: UUID? { active?.id }
+    var needsPicker = false
+    var main: UserProfile?
+    var profiles: [UserProfile] { [active, main].compactMap { $0 } }
+    var activeInheritsAddonVisibility: Bool { main != nil && active?.addonPreferences?.disabledAddonURLsOverride == nil }
+    func isAddonDisabledForActive(base: String) -> Bool { active?.disabledAddons?.contains(base) == true }
+}
+@MainActor final class CoreBridge {
+    static let shared = CoreBridge()
+    typealias NativeAcceptedNavigationTarget = UUID
+    var grant: UUID? = UUID()
+    var providers: [String] = []
+    var manifests: [String: [String: Any]] = [:]
+    func captureNativeEpisodeSourceRegistry() -> (data: Data, isCurrent: @MainActor () -> Bool)? {
+        guard let grant else { return nil }
+        let inventory: [[String: Any]] = providers.map {
+            ["transportUrl": $0, "manifest": manifests[$0] ?? ["resources": ["meta"]]]
+        }
+        return (try! JSONSerialization.data(withJSONObject: inventory), { self.grant == grant })
+    }
+    func captureNativeAcceptedNavigationTarget() -> UUID? { grant }
+    func nativeAcceptedNavigationTargetIsCurrent(_ expected: UUID) -> Bool { grant == expected }
+}
+
+@MainActor final class Gate {
+    var continuation: CheckedContinuation<String?, Never>?
+    func wait() async -> String? {
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func untilWaiting() async {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while continuation == nil {
+            precondition(ContinuousClock.now < deadline, "expected an image request")
+            await Task.yield()
+        }
+    }
+    func release(_ result: String?) { continuation!.resume(returning: result); continuation = nil }
+}
+
+extension FocusedItemModel {
+    func settle() async { await pending?.value }
+    var metadataCompletion: Task<Void, Never>? { pendingEnrichment }
+    static func addresses(_ hero: FocusedHero, access: TVArtworkAccess) -> [String] {
+        metaURLs(for: hero, access: access).compactMap(\.host)
+    }
+}
+
+@main enum TVBackdropContinuityTests {
+    @MainActor static func main() async throws {
+        let frame = TVBackdropFrame<String>()
+        let grant = UUID()
+        func request(_ id: String, owner: UUID = grant, pixels: Int = 1920) -> TVBackdropRequest {
+            .init(candidates: ["https://art.invalid/\(id)"], maxPixel: pixels, focus: .init(grant: owner, id: UUID()))
+        }
+        let a = request("a"), b = request("b"), c = request("c")
+        await frame.load(a, isCurrent: { true }) { _, size in
+            precondition(size == 1920)
+            return "A"
+        }
+        precondition(frame.display(for: a)?.dimmed == false)
+        let pending = Gate()
+        let old = Task { await frame.load(b, isCurrent: { true }) { _, _ in await pending.wait() } }
+        await pending.untilWaiting()
+        precondition(frame.display(for: b)?.image == "A" && frame.display(for: b)?.dimmed == true)
+        precondition(frame.display(for: c)?.image == "A")
+        precondition(frame.display(for: request("c", owner: UUID())) == nil)
+        precondition(frame.display(for: .init(candidates: [], maxPixel: 1920, focus: c.focus)) == nil)
+        precondition(frame.display(for: .init(candidates: c.candidates, maxPixel: 1920, focus: nil)) == nil)
+        await frame.load(c, isCurrent: { true }) { _, _ in "C" }
+        pending.release("late B")
+        await old.value
+        precondition(frame.display(for: c)?.image == "C" && frame.display(for: c)?.dimmed == false)
+        let retry = Gate()
+        let late = Task { await frame.load(a, isCurrent: { true }) { _, _ in await retry.wait() } }
+        await retry.untilWaiting()
+        await frame.load(a, isCurrent: { true }) { _, _ in "new A" }
+        retry.release(nil)
+        await late.value
+        precondition(frame.display(for: a)?.image == "new A", "same-key late failure must not erase a newer result")
+        await frame.load(b, isCurrent: { true }) { _, _ in nil }
+        precondition(frame.display(for: b) == nil && frame.display(for: a) == nil)
+        var calls = 0
+        let detail = TVBackdropRequest(candidates: a.candidates + b.candidates, maxPixel: 3840, focus: nil)
+        await frame.load(detail, isCurrent: { true }) { url, size in
+            calls += 1
+            precondition(size == 3840)
+            return url == b.candidates[0] ? "detail fallback" : nil
+        }
+        precondition(calls == 2 && frame.display(for: detail)?.image == "detail fallback")
+        precondition(frame.display(for: a) == nil)
+        precondition(frame.display(for: .init(candidates: detail.candidates, maxPixel: 1920, focus: nil)) == nil)
+        await frame.load(a, isCurrent: { true }) { _, _ in "A" }
+        let cancelled = Gate()
+        let loading = Task { await frame.load(b, isCurrent: { true }) { _, _ in await cancelled.wait() } }
+        await cancelled.untilWaiting()
+        loading.cancel()
+        cancelled.release("B")
+        await loading.value
+        precondition(frame.display(for: c)?.image == "A", "task handoff keeps only the last accepted image")
+        let departed = Gate()
+        let leaving = Task { await frame.load(c, isCurrent: { true }) { _, _ in await departed.wait() } }
+        await departed.untilWaiting()
+        frame.retire()
+        departed.release("late C")
+        await leaving.value
+        precondition(frame.display(for: c) == nil)
+        await frame.load(a, isCurrent: { true }) { _, _ in "A" }
+        var current = true
+        await frame.load(b, isCurrent: { current }) { _, _ in current = false; return "B" }
+        precondition(frame.display(for: b) == nil)
+        await frame.load(c, isCurrent: { false }) { _, _ in preconditionFailure("revoked grant started an image") }
+        await frame.load(.init(candidates: [], maxPixel: 1920, focus: c.focus), isCurrent: { true }) { _, _ in
+            preconditionFailure("missing artwork started an image")
+        }
+
+        let model = FocusedItemModel()
+        func hero(_ id: String) -> FocusedHero {
+            FocusedHero(id: id, type: "movie", title: id, backdrop: "https://art.invalid/\(id)", metaLine: "", overview: "current")
+        }
+        let oldHero = FocusedHero(id: "same", type: "movie", title: "prior", backdrop: "https://old.invalid/hero",
+                              metaLine: "★ 8.4", overview: "prior", logo: "https://old.invalid/logo")
+        let disk = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("hero-cache.json")
+        try JSONEncoder().encode([oldHero.id: oldHero]).write(to: disk)
+        model.seedIfEmpty(hero("same"))
+        precondition(model.hero == hero("same"), "legacy disk art, logo and synopsis have no current grant")
+        precondition(FocusedItemModel.cachedHero(for: "same") == nil)
+        model.resetFocus()
+        let registry = CoreBridge.shared
+        registry.providers = ["https://first.invalid/manifest.json"]
+        let original = TVArtworkAccess()!
+        func note(_ access: TVArtworkAccess, _ art: String) {
+            FocusedItemModel.noteMeta(access: access, id: "same", type: "movie", title: "same", backdrop: art,
+                                      allowsUltraHD: true, releaseInfo: nil, imdbRating: "8", runtime: nil,
+                                      overview: "from details", genres: nil)
+        }
+        note(original, "A")
+        precondition(FocusedItemModel.addresses(hero("same"), access: original) == ["first.invalid"])
+        let sparse = FocusedHero(id: "shared", type: "movie", title: "shared", backdrop: "seed", metaLine: "", overview: nil)
+        let anotherPage = FocusedItemModel()
+        let delayed = Gate()
+        URLSession.shared.response = delayed
+        anotherPage.seedIfEmpty(sparse)
+        let staleCompletion = anotherPage.metadataCompletion
+        await delayed.untilWaiting()
+        model.seedIfEmpty(hero("same"))
+        precondition(model.hero?.backdrop == "A" && model.hero?.overview == "from details")
+        precondition(FocusedItemModel.cachedHero(for: "same")?.backdrop == "A")
+        registry.grant = UUID()
+        registry.providers = ["https://second.invalid/manifest.json"]
+        precondition(FocusedItemModel.cachedHero(for: "same") == nil)
+        let replacement = TVArtworkAccess()!
+        precondition(FocusedItemModel.addresses(hero("same"), access: replacement) == ["second.invalid"])
+        precondition(FocusedItemModel.addresses(hero("same"), access: original).isEmpty)
+        let fresh = Gate()
+        URLSession.shared.response = fresh
+        let currentPage = FocusedItemModel()
+        currentPage.seedIfEmpty(sparse)
+        await fresh.untilWaiting()
+        precondition(URLSession.shared.hosts == ["first.invalid", "second.invalid"])
+        fresh.release("verified")
+        await currentPage.metadataCompletion?.value
+        delayed.release("stale")
+        await staleCompletion?.value
+        URLSession.shared.response = nil
+        precondition(anotherPage.hero?.backdrop == "seed" && currentPage.hero?.backdrop == "verified")
+        precondition(FocusedItemModel.cachedHero(for: "shared")?.backdrop == "verified")
+        for (index, fields) in [#""id":"other","type":"movie","#, #""type":"series","#, #""id":null,"#,
+                                #""type":false,"#, #""id":"matched","type":"movie","#].enumerated() {
+            let matches = index == 4
+            let name = matches ? "matched" : "title-\(index)"
+            let item = FocusedHero(id: name, type: "movie", title: name, backdrop: "seed", metaLine: "", overview: nil)
+            let candidate = FocusedItemModel()
+            let next = Gate()
+            URLSession.shared.identity = fields
+            URLSession.shared.response = next
+            candidate.seedIfEmpty(item)
+            await next.untilWaiting()
+            next.release("returned")
+            await candidate.metadataCompletion?.value
+            precondition(candidate.hero?.backdrop == (matches ? "returned" : "seed"), "metadata identity \(index)")
+            precondition(FocusedItemModel.cachedHero(for: name)?.overview == (matches ? "returned" : nil))
+        }
+        URLSession.shared.response = nil
+        URLSession.shared.identity = ""
+        model.seedIfEmpty(hero("same"))
+        precondition(model.hero == hero("same"))
+        note(replacement, "B")
+        note(original, "stale")
+        precondition(FocusedItemModel.cachedHero(for: "same")?.backdrop == "B")
+        ProfileStore.shared.active?.isKids = true
+        precondition(FocusedItemModel.cachedHero(for: "same") == nil)
+        model.seedIfEmpty(hero("same"))
+        precondition(model.hero == hero("same"))
+        ProfileStore.shared.active?.disabledAddons = registry.providers
+        precondition(FocusedItemModel.addresses(hero("same"), access: TVArtworkAccess()!).isEmpty)
+        registry.grant = UUID()
+        registry.providers = ["https://type.invalid/manifest.json", "https://prefix.invalid/manifest.json",
+                              "https://override.invalid/manifest.json", "https://other.invalid/manifest.json",
+                              "https://malformed.invalid/manifest.json"]
+        registry.manifests = [
+            registry.providers[0]: ["types": ["series"], "resources": ["meta"]],
+            registry.providers[1]: ["idPrefixes": ["tv:"], "resources": ["meta"]],
+            registry.providers[2]: ["types": ["series"], "idPrefixes": ["tv:"],
+                                    "resources": [["name": "meta", "types": ["movie"], "idPrefixes": ["a:"]]]],
+            registry.providers[3]: ["resources": ["stream"]],
+            registry.providers[4]: ["resources": [["name": "meta", "types": "series"]]]
+        ]
+        let limited = TVArtworkAccess()!
+        precondition(FocusedItemModel.addresses(hero("a:1"), access: limited) == ["override.invalid"],
+                     "a malformed declaration cannot broaden the metadata grant or block healthy providers")
+        precondition(FocusedItemModel.addresses(hero("tv:1"), access: limited) == ["prefix.invalid"])
+        precondition(FocusedItemModel.addresses(hero("tt123"), access: limited).isEmpty)
+        ProfileStore.shared.active = UserProfile()
+        registry.providers = []
+        registry.grant = UUID()
+        model.resetFocus()
+        model.seedIfEmpty(hero("A"))
+        let first = model.artworkID
+        model.focus(hero("B"))
+        model.focus(hero("A"))
+        await model.settle()
+        precondition(model.hero?.id == "A" && model.artworkID == first, "B must be cancelled on A-B-A")
+        model.focus(hero("B"))
+        model.focus(hero("C"))
+        await model.settle()
+        precondition(model.hero?.id == "C" && !model.permitsArtwork(first))
+        let accepted = model.artworkID
+        precondition(model.permitsArtwork(accepted))
+        model.focus(hero("hidden"))
+        model.suspendArtwork()
+        await model.settle()
+        precondition(model.hero?.id == "C" && !model.permitsArtwork(accepted))
+        let returned = model.artworkID
+        precondition(model.permitsArtwork(returned))
+        model.focus(hero("filtered"))
+        model.resetFocus()
+        await model.settle()
+        precondition(model.hero == nil && !model.permitsArtwork(returned))
+        model.seedIfEmpty(hero("C"))
+        precondition(!model.permitsArtwork(returned))
+        let reseeded = model.artworkID
+        let profiles = ProfileStore.shared
+        profiles.active?.isKids = true
+        precondition(!model.permitsArtwork(reseeded))
+        model.resetFocus()
+        model.seedIfEmpty(hero("K"))
+        precondition(model.permitsArtwork(model.artworkID))
+        profiles.needsPicker = true
+        precondition(!model.permitsArtwork(model.artworkID))
+        profiles.needsPicker = false
+        profiles.active?.pin = "fixture"
+        precondition(!model.permitsArtwork(model.artworkID))
+        profiles.active = UserProfile()
+        model.seedIfEmpty(hero("P"))
+        precondition(model.hero?.id == "P")
+        profiles.active?.disabledAddons = ["hidden"]
+        precondition(!model.permitsArtwork(model.artworkID))
+        profiles.main = UserProfile(isOwner: true)
+        model.seedIfEmpty(hero("inherited"))
+        precondition(model.permitsArtwork(model.artworkID))
+        profiles.main?.addonPreferences = ProfileAddonPreferences(disabledAddonURLsOverride: ["hidden"])
+        precondition(!model.permitsArtwork(model.artworkID))
+        model.seedIfEmpty(hero("new grant"))
+        precondition(model.permitsArtwork(model.artworkID))
+        model.focus(hero("stale"))
+        CoreBridge.shared.grant = UUID()
+        await model.settle()
+        precondition(model.hero?.id != "stale" && !model.permitsArtwork(model.artworkID))
+        model.seedIfEmpty(hero("fresh"))
+        precondition(model.hero?.id == "fresh" && model.permitsArtwork(model.artworkID))
+        let changed = model.artworkID
+        profiles.active = UserProfile()
+        precondition(!model.permitsArtwork(changed))
+        CoreBridge.shared.grant = nil
+        model.seedIfEmpty(hero("denied"))
+        precondition(!model.permitsArtwork(model.artworkID))
+        let shared = try String(contentsOfFile: "app/SourcesTV/SharedUI.swift", encoding: .utf8)
+        let source = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
+        precondition(source.contains("maxPixel: CGFloat(size), grant: request.focus?.grant"))
+        precondition(shared.contains("maxPixel: 1280, grant: access.id"))
+        precondition(!shared.contains("hero-cache.json") && !shared.contains("configureMetaSources("))
+        precondition(source.contains("FocusedItemModel.noteMeta(access: heroAccess"))
+        print("PASS cold cache, grant-bound detail and shelf, same-count add-on replacement and late metadata")
+        for name in ["DiscoverView", "LibraryView", "BrowseGridView", "HomeView", "LiveView"] {
+            let caller = try String(contentsOfFile: "app/SourcesTV/\(name).swift", encoding: .utf8)
+            precondition(caller.contains("BrowseHeroBackdrop(model: focusModel"), "missing live caller \(name)")
+            if ["DiscoverView", "LibraryView", "BrowseGridView"].contains(name) {
+                precondition(caller.contains("focusModel.resetFocus()"), "stale art after route switch on \(name)")
+            }
+        }
+        for token in ["frame.display(for: request)", "frame.load(request", "frame.retire()", "PosterImageLoader.load("] {
+            precondition(source.contains(token), "missing live backdrop connection \(token)")
+        }
+        for token in ["engineObservationActive", "ambientShowing", "scenePhase == .active", "backdropMode != .off",
+                      "backdropMode == .animated && !reduceMotion", "model.permitsArtwork(", "profiles.$profiles",
+                      "credentialScopeDidChangeNote", ".onDisappear", "model.suspendArtwork()", "trailer()", "detailsBlock(hero)"] {
+            precondition(shared.contains(token), "missing hero guard \(token)")
+        }
+        print("PASS tvOS rapid focus, pending frame, failure, cancellation, routing, grants and detail fallbacks")
+    }
+}

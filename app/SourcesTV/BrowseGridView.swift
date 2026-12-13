@@ -487,6 +487,7 @@ struct TVCategoryBrowse: View {
 
     private func select(_ id: String) {
         guard id != selectedID || (items.isEmpty && loadTask == nil) else { return }
+        focusModel.resetFocus()
         cancelLoad()
         selectedID = id
         items = []; seen = []; page = 1; done = false; emptyCause = nil
