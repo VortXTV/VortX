@@ -17,7 +17,7 @@ const mocks = {
     export const stopTorrent = async () => {};
     export const seekNative = async () => {};
     export const setNativePaused = async (value) => { s.paused.push(value); };
-    export const nativeStatus = async () => ({ state: "playing" });
+    export const nativeStatus = async () => ({ state: s.state ?? "playing" });
     export const onNativeProgress = async (callback) => { s.progress = callback; return () => { s.progress = null; }; };`,
   "./store": "export const captureProgressAdmission = () => () => true; export const cwPosition = () => 0; export const recordProgress = () => {};",
   "./dom": `export const el = () => globalThis.__nativeTime.host;
@@ -197,5 +197,34 @@ test("the overlay hides after three seconds of playback and any key or pointer m
     await ui.close();
     assert.equal(pending(3000).length, 0, "closing stops the wait");
     assert.equal(pending(1000).length, 0);
+  });
+});
+
+test("a session that stops unexpectedly shows the overlay again and its Back button still closes the player", async () => {
+  reset();
+  await withTimers(async ({ fire }) => {
+    const ui = await open();
+    fire(3000);
+    assert.equal(ui.hidden(), true, "hidden during playback");
+    bridge.state = "failed";
+    try {
+      fire(2000);
+      await flush();
+    } finally {
+      bridge.state = undefined;
+    }
+    assert.equal(ui.status().textContent, "Playback stopped unexpectedly.");
+    assert.equal(ui.shown(), true, "the overlay shows again, Back included");
+    assert.equal(typeof ui.host.onclick, "function", "Back still has a handler");
+    const pauses = bridge.paused.length;
+    ui.press(ui.host.querySelector('[data-native-action="pause"]'));
+    await flush();
+    assert.equal(bridge.paused.length, pauses, "the stopped session's other controls send nothing to the shell");
+    assert.equal(ui.host.classList.contains("hidden"), false);
+    ui.press(ui.host.querySelector('[data-native-action="close"]'));
+    await flush();
+    assert.equal(ui.host.classList.contains("hidden"), true, "Back closes the player");
+    assert.equal(ui.host.getAttribute("aria-hidden"), "true");
+    ui.host.remove();
   });
 });
