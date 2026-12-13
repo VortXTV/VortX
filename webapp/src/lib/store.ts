@@ -38,6 +38,15 @@ function nativeKey(base: string): string {
 function nativeProfileKey(base: string, scope: string, profileId: string, binding: string): string {
   return `${base}.${encodeURIComponent(scope)}.${profileId}.${encodeURIComponent(binding)}`;
 }
+/** Preserve the original caption key without another read of the active profile. */
+export function captionStyleProfile(accountId?: string) {
+  const view = nativeProjection;
+  const selected = sourcePreferenceProfile(accountId);
+  if (!selected || view !== nativeProjection || nativeBlockedScope) return null;
+  if (!view) return { ...selected, slot: scopedBaseKey("captions", selected.owner ? "" : selected.id) };
+  if (!selected.binding) return null;
+  return { ...selected, slot: nativeProfileKey("captions", view.scope, selected.id, selected.binding) };
+}
 export function nativeLibraryItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
   const profile = nativeProfile();
@@ -96,6 +105,18 @@ export function profileLocalKey(base: string): string | null {
     if (!profile || profile.pending || profile.locked || profile.kids) return null;
   }
   return scopedKey(base);
+}
+
+/** Bind the local checks to one positively selected viewer, without navigation's owner fallback. */
+export function sourcePreferenceProfile(accountId?: string) {
+  const view = nativeProjection;
+  if (nativeBlockedScope || (view && (!accountId || view.scope !== `account.${accountId.toLowerCase()}`))) return null;
+  const selected = profileStore.savedPosterProfile(view?.scope ?? "");
+  if (!selected || !view) return selected;
+  const matches = view.profiles.filter(row => row.id === selected.id);
+  const profile = matches[0];
+  return matches.length === 1 && profile.binding && profile.binding === selected.binding &&
+    !profile.pending && !profile.kids && !profile.locked ? selected : null;
 }
 
 // The installed-add-on store. The web client has no account engine (that is the native app's job), so

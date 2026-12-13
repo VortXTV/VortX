@@ -7,6 +7,7 @@ import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 // Real Settings, player controls and local profiles, with a test-only session and browser media surface.
 const authority = globalThis.authority = { revision: 0, session: null, mode: "guest", allowed: true };
 const vault = `export const sessionOwner=()=>globalThis.authority, captureSessionOwnership=()=>()=>globalThis.authority.allowed,
+  canDisplaySavedPosters=revision=>globalThis.authority.allowed && revision===globalThis.authority.revision,
   onSessionAuthority=()=>()=>{};`;
 const stubs = {
   "../lib/account": `export const currentSession=()=>globalThis.authority.session, accountSyncStatus=()=>({}),
@@ -34,6 +35,8 @@ globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem(key
 const { renderSettings, handleSettingsClick } = await import("../views/settings.ts");
 const { mountControls } = await import("./playerControls.ts");
 const { updateSettings, getSettings } = await import("./settings.ts");
+const { captionEditor } = await import("./captionStyle.ts");
+const { canonicalJSONHashSync } = await import("./nativeProfileEvents.ts");
 const profiles = await import("./profiles.ts");
 const store = await import("./store.ts");
 const view = document.createElement("main");
@@ -141,6 +144,131 @@ test("same-account profile ABA, a different account and a session refresh cannot
   renderSettings(view);
   assert.ok(selected("bold:off") && pick("load:1").disabled);
   assert.ok(local().every(([k,v]) => !/account-A|Second/.test(k+v)));
+});
+
+const activeKey = "vortx.web.activeProfile.v1";
+const rosterKey = "vortx.web.profiles.v1";
+
+test("each caption ownership check reads one selection and preserves the existing profile slot", t => {
+  const first = profiles.activeProfileId();
+  const second = profiles.addProfile("Another", "🙂").id;
+  const slot = store.profileLocalKey("captions");
+  assert.equal(slot, "captions." + second);
+  const get = localStorage.getItem;
+  let selections = 0;
+  t.mock.method(localStorage, "getItem", key => {
+    if (key === activeKey) selections++;
+    return get(key);
+  });
+  const editor = captionEditor();
+  assert.equal(selections, 1);
+  assert.ok(editor.current());
+  assert.equal(selections, 2);
+  editor.edit("bold:on");
+  const hash = canonicalJSONHashSync([null, second, null, slot], "caption-style-v1");
+  assert.equal(local()[0][0], "vortx.web.caption-style." + hash);
+  values.set(activeKey, first);
+  assert.equal(editor.current(), false);
+  values.set(activeKey, second);
+  assert.equal(editor.current(), false, "a stale editor cannot resume");
+});
+
+test("a bad selection or unreadable roster cannot expose the owner style or change base settings", () => {
+  choose("bold:on");
+  const before = new Map(local());
+  for (const [key, bad] of [[activeKey, ""], [activeKey, "removed"], [rosterKey, "{"],
+    [rosterKey, JSON.stringify([profiles.profiles()[0], profiles.profiles()[0]])]]) {
+    const previous = values.get(key);
+    const held = captionEditor();
+    values.set(key, bad);
+    try {
+      const fresh = captionEditor();
+      assert.equal(fresh.current(), false);
+      assert.equal(fresh.look().bold, "off");
+      held.individual({ subtitleColor: "yellow" });
+      assert.equal(held.current(), false);
+      assert.equal(getSettings().subtitleColor, "white");
+    } finally { values.set(key, previous); }
+    held.edit("reset");
+    assert.deepEqual(new Map(local()), before);
+  }
+  assert.equal(captionEditor().look().bold, "on");
+});
+
+test("a single failed profile read retires an open editor even if storage immediately recovers", t => {
+  choose("bold:on");
+  const before = new Map(local());
+  const held = captionEditor();
+  const get = localStorage.getItem;
+  let fail = true;
+  t.mock.method(localStorage, "getItem", key => {
+    if (fail && key === activeKey) { fail = false; throw Error("unavailable"); }
+    return get(key);
+  });
+  held.edit("reset");
+  assert.equal(held.current(), false);
+  held.individual({ subtitleColor: "yellow" });
+  assert.equal(getSettings().subtitleColor, "white");
+  assert.deepEqual(new Map(local()), before);
+  fail = true;
+  const denied = captionEditor();
+  assert.equal(denied.current(), false);
+  assert.equal(denied.look().bold, "off");
+  assert.equal(captionEditor().look().bold, "on");
+});
+
+test("a changed owner revision during selection cannot even read the previously saved style", t => {
+  authority.session = { account: { id: "account-A" } }; authority.mode = "persisted"; authority.revision++;
+  const held = captionEditor();
+  held.edit("bold:on");
+  const before = new Map(local());
+  const get = localStorage.getItem;
+  let checked = false, styleReads = 0;
+  t.mock.method(localStorage, "getItem", key => {
+    if (key === activeKey && !checked) { checked = true; authority.revision++; }
+    if (key.startsWith("vortx.web.caption-style.")) styleReads++;
+    return get(key);
+  });
+  const interrupted = captionEditor();
+  assert.equal(interrupted.current(), false);
+  assert.equal(styleReads, 0);
+  held.edit("reset");
+  assert.deepEqual(new Map(local()), before);
+  assert.equal(captionEditor().look().bold, "on");
+});
+
+test("an editor that loses its owner while reading a style cannot send a base setting to the next viewer", t => {
+  const editor = captionEditor();
+  const get = localStorage.getItem;
+  t.mock.method(localStorage, "getItem", key => {
+    if (key.startsWith("vortx.web.caption-style.")) authority.revision++;
+    return get(key);
+  });
+  editor.individual({ subtitleColor: "yellow" });
+  assert.equal(getSettings().subtitleColor, "white");
+  assert.equal(editor.current(), false);
+});
+
+test("native captions require a single matching profile, account and binding while retaining old keys", () => {
+  authority.session = { account: { id: "ACCOUNT-A" } }; authority.mode = "persisted"; authority.revision++;
+  const scope = "account.account-a";
+  const p = { id: "one", name: "Viewer", binding: "a/b c", look: {}, restricted: false };
+  profiles.setNativeProfiles(scope, [p]);
+  store.setNativeAccountProjection({ scope, profiles: [p] });
+  const slot = store.profileLocalKey("captions");
+  const editor = captionEditor();
+  editor.edit("bold:on");
+  const hash = canonicalJSONHashSync(["ACCOUNT-A", p.id, p.binding, slot], "caption-style-v1");
+  assert.equal(local()[0][0], "vortx.web.caption-style." + hash);
+  for (const rows of [[p,p], [{ ...p, binding:"different" }], [{ ...p, locked:true }]]) {
+    store.setNativeAccountProjection({ scope, profiles: rows });
+    assert.equal(captionEditor().current(), false);
+  }
+  store.setNativeAccountProjection({ scope:"account.account-b", profiles:[p] });
+  assert.equal(captionEditor().current(), false);
+  store.setNativeAccountProjection({ scope, profiles:[p] });
+  authority.session = { account: { id:"account-B" } }; authority.revision++;
+  assert.equal(captionEditor().current(), false);
 });
 
 test("native rebinding, restricted rows and unavailable authority never borrow another slot", () => {
@@ -463,3 +591,49 @@ test("a malformed account update retires the open preview and placement on the a
     assert.deepEqual(new Map(local()),before);
   });
 });
+
+for (const change of ["local read failure", "tab read failure", "another tab", "new session"]) {
+  test("guest captions retire before a storage event on " + change, async () => {
+    const { Storage, session, seedOwned } = await import("./auth-adoption.fixtures.mjs");
+    const previous = { window, localStorage, sessionStorage: globalThis.sessionStorage };
+    const local = new Storage(), tab = new Storage();
+    Object.assign(globalThis, { window: new EventTarget(), localStorage: local, sessionStorage: tab });
+    try {
+      local.values.set(rosterKey, JSON.stringify([{ id: "guest", name: "Guest" }]));
+      local.values.set(activeKey, "guest");
+      const query = "?auth-fixture=guest-captions-" + encodeURIComponent(change);
+      const auth = await import("./vault.ts" + query);
+      auth.startSessionAuthority();
+      const initial = auth.sessionOwner();
+      assert.equal(initial.mode, "guest");
+      const { captionEditor: open } = await import("./captionStyle.ts" + query);
+      open().edit("bold:on");
+      const reader = open(), writer = open(), manual = open();
+      assert.equal(reader.look().bold, "on");
+      if (change === "another tab" || change === "new session") {
+        seedOwned(session("replacement"));
+        if (change === "another tab") tab.values.clear();
+      }
+      const before = local.writes.length;
+      let reads = 0;
+      local.fault = (op, key) => {
+        if (op === "get" && key.startsWith("vortx.web.caption-style.")) reads++;
+        if (op === "get" && change === "local read failure" && key === "vortx.session.v1") throw Error("unavailable");
+      };
+      if (change === "tab read failure") tab.fault = () => { throw Error("unavailable"); };
+      assert.deepEqual(auth.sessionOwner(), initial, "the cached guest has not received a storage event");
+      const fresh = open();
+      assert.equal(fresh.current(), false);
+      assert.equal(reader.look().bold, "off");
+      writer.edit("reset");
+      manual.individual({ subtitleColor: "yellow" });
+      assert.equal(reads, 0);
+      assert.equal(local.writes.length, before);
+      local.fault = tab.fault = undefined;
+      local.values.delete("vortx.session.v1");
+      tab.values.clear();
+      for (const editor of [fresh, reader, writer, manual]) assert.equal(editor.current(), false);
+      assert.equal(open().look().bold, "on", "only a reopened editor regains the saved guest look");
+    } finally { Object.assign(globalThis, previous); }
+  });
+}

@@ -1,8 +1,7 @@
 import { escapeHtml } from "./dom";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
-import { activeProfile, hasNativeProfiles } from "./profiles";
-import { profileLocalKey } from "./store";
-import { captureSessionOwnership, sessionOwner } from "./vault";
+import { captionStyleProfile } from "./store";
+import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 import { getSettings, updateSettings, canonSubScale, canonSubFont, canonSubEdge, canonSubBrightness, canonSubColor,
   subtitlePaint, type SubtitleLook } from "./settings";
 
@@ -51,20 +50,29 @@ if (typeof window !== "undefined") window.addEventListener("vortx:profile-change
 function owner() {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") return null;
-  const owns = session ? captureSessionOwnership(session) : () => true;
-  const profile = activeProfile();
-  const slot = profileLocalKey("captions");
-  if (!slot || profile.restricted || (hasNativeProfiles() && (!session || !profile.nativeBinding)) || !owns()) return null;
+  const accountId = session?.account.id;
   const generation = profileGeneration;
+  // A guest also needs an empty storage pair. Another tab can sign in before its event arrives.
+  const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
+  function selection() {
+    try {
+      const profile = captionStyleProfile(accountId);
+      if (!profile || !owns()) return null;
+      const live = sessionOwner();
+      return live.revision === revision && live.mode === mode && live.session?.account.id === accountId &&
+        profileGeneration === generation ? profile : null;
+    } catch { return null; }
+  }
+  const profile = selection();
+  if (!profile) return null;
   let retired = false;
-  const hash = canonicalJSONHashSync([session?.account.id ?? null, profile.id, profile.nativeBinding ?? null, slot], "caption-style-v1");
+  const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], "caption-style-v1");
   return {
     key: "vortx.web.caption-style." + hash,
     current() {
       if (retired) return false;
-      const active = activeProfile();
-      retired = sessionOwner().revision !== revision || generation !== profileGeneration || !owns() || !!active.restricted ||
-        active.id !== profile.id || active.nativeBinding !== profile.nativeBinding || profileLocalKey("captions") !== slot;
+      const active = selection();
+      retired = !active || active.id !== profile.id || active.binding !== profile.binding || active.slot !== profile.slot;
       return !retired;
     },
   };
@@ -126,6 +134,7 @@ export function captionEditor() {
       if (patch.subtitleEdge) { next.current.outline = "auto"; next.current.backing = "auto"; }
       if (prior !== JSON.stringify(next.current) && !write(next)) return;
     }
+    if (!viewer.current()) return;
     message = "";
     updateSettings(patch);
   }

@@ -36,6 +36,7 @@ registerHooks({
 });
 
 const store = new Map();
+globalThis.sessionStorage = { getItem: () => null };
 globalThis.localStorage = {
   getItem: (k) => (store.has(k) ? store.get(k) : null),
   setItem: (k, v) => store.set(k, String(v)),
@@ -74,6 +75,9 @@ function choiceGroup(action) {
 
 beforeEach(() => {
   store.clear();
+  // The caption editor checks the real persisted guest profile, independently of the Settings stubs.
+  store.set("vortx.web.profiles.v1", JSON.stringify([{ id: "p1", name: "Me", avatar: "A" }]));
+  store.set("vortx.web.activeProfile.v1", "p1");
   updateSettings({ subBrightness: "100", subOnlyPreferred: false, trailerLanguage: "", autoSkipDelaySeconds: 5,
     stillWatchingPrompt: true, stillWatchingAfterEpisodes: 4 });
   renderSettings(page);
