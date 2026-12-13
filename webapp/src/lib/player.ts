@@ -71,6 +71,8 @@ export interface PlayOptions {
   /** Best-first alternative sources (from streamRanking.playbackFallbacks) to auto-advance to when the
    *  current source fails to decode or plays silently. Includes the current url as its first entry. */
   fallbacks?: string[];
+  /** Recheck at failure time. Next, a deliberate source choice and autoplay permission are independent. */
+  badSourceAutoRetry?: () => boolean;
   /** Intro / outro segments (seconds) that render a "Skip Intro" / "Skip Outro" button while inside them. */
   skipSegments?: SkipSegment[];
   /** Play the next episode; when present the player shows a "Next Episode" affordance (and auto-advances
@@ -311,6 +313,7 @@ async function mountAndLoad(
   title: string,
   opts: PlayOptions,
   myToken: number,
+  automaticRetry = false,
 ): Promise<void> {
   // This source's generation: an error/silent handler wired below may fire late (after we've already advanced
   // to a newer source); it must ignore its advance request once its generation is stale so it can't skip past
@@ -677,8 +680,10 @@ async function mountAndLoad(
   if (!preferNative) {
     const mod = await import("hls.js");
     if (!ownsPlay()) return; // closed or replaced while the lazy import was pending
-    if (guard && requiredHeight !== null && !guard.automatic()) {
-      guard.choose();
+    if ((automaticRetry && opts.badSourceAutoRetry?.() === false) ||
+        (guard && requiredHeight !== null && !guard.automatic())) {
+      if (guard) guard.choose();
+      else showError(host, "This stream could not be played. Try another source.");
       return;
     }
     const HlsCtor = mod.default;
@@ -694,6 +699,11 @@ async function mountAndLoad(
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
         if (!ownsPlay() || hls !== instance || !data.fatal) return;
+        if (opts.badSourceAutoRetry?.() === false) {
+          if (guard) guard.choose();
+          else showError(host, "This stream could not be played. Try another source.");
+          return;
+        }
         if (guard && (!guard.language || !playedHeight || !guard.automatic())) {
           guard.choose();
           return;
@@ -825,6 +835,10 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
     return true;
   };
   if (guard && (!sessionProgressAdmission() || !guard.current())) return false;
+  if (reason !== "manual" && sessionOptions.badSourceAutoRetry?.() === false) {
+    // Leave temporary stalls alone and let the audio probe explain silence. A fatal error offers Sources.
+    return reason === "decode" && choose();
+  }
   if (guard && (reason === "manual" || !playedHeight || !guard.automatic())) return choose();
   if (sessionIndex >= sessionFallbacks.length - 1) return choose();
   const old = host.querySelector<HTMLVideoElement>("video");
@@ -874,7 +888,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
       { once: true },
     );
   }
-  void mountAndLoad(host, vid, nextUrl, sessionTitle, sessionOptions, myToken).then(() => {
+  void mountAndLoad(host, vid, nextUrl, sessionTitle, sessionOptions, myToken, reason !== "manual").then(() => {
     if (myToken !== playToken || host.querySelector("video") !== vid) return;
     if (reason === "silent")
       controller?.toast("This source's audio can't be decoded in the browser. Switched to another source.");
@@ -979,8 +993,8 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOption
     const picture = decodedFloor(vid.videoWidth, vid.videoHeight);
     if (!playedHeight || !picture || !label?.resolution || label.p2p) return;
     const floor = Math.min(label.resolution, picture);
-    if (sessionStallFloor === null && hopTargetIndex(sessionFallbacks, sessionIndex,
-        Math.max(playedFloor, label.resolution), candidate => facts.get(candidate)) >= 0) return;
+    if (sessionStallFloor === null && opts.badSourceAutoRetry?.() !== false &&
+        hopTargetIndex(sessionFallbacks, sessionIndex, Math.max(playedFloor, label.resolution), candidate => facts.get(candidate)) >= 0) return;
     const choice = review(url, floor);
     if (!choice || !(choice.resolution > 0 && choice.resolution < floor)) return;
     lowerOffered = true;

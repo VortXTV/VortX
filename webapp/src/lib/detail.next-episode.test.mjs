@@ -111,6 +111,33 @@ function firstFrame(f, at, width, height) {
   options.onSourceOutcome(url, { kind: "played", width, height });
 }
 
+test("Detail honours a retry opt-out during play and on Next without disabling a verified next episode", async () => {
+  const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+  await watchEpisode(newHost(), 1);
+  const start = f.played[0].options;
+  assert.equal(start.badSourceAutoRetry(), true);
+  const { activeProfile } = await import("./profiles.ts");
+  const { badSourceAutoRetrySetting } = await import("./badSourceAutoRetry.ts");
+  const active = activeProfile();
+  const setting = () => badSourceAutoRetrySetting(active.id, active.nativeBinding);
+  try {
+    assert.ok(setting().toggle());
+    assert.equal(start.badSourceAutoRetry(), false);
+    assert.equal(start.continuity.automatic(), true);
+    firstFrame(f, 0, 1920, 1080);
+    start.onPrepareNextEpisode();
+    await flush();
+    start.onNextEpisode();
+    assert.equal(f.played.length, 2);
+    assert.equal(f.played[1].options.badSourceAutoRetry(), false);
+    assert.equal(f.played[1].options.continuity.automatic(), true);
+    assert.equal(start.badSourceAutoRetry(), false);
+  } finally {
+    if (setting()?.enabled === false) setting().toggle();
+    closeDetail();
+  }
+});
+
 test("the player's ask finds the next episode's sources once, opens no link and changes nothing on screen", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
   const host = newHost();

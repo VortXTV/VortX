@@ -25,6 +25,7 @@ const aliases: Record<string, string> = {
   "playback-sample": "diagnostic sample local clip troubleshoot H.264",
   "set-time-label": "remaining duration ends at",
   "set-hold-speed": "playback speed",
+  "toggle-bad-source-auto-retry": "automatic retry failed bad source fallback stall recovery",
   "toggle-still-watching": "idle binge",
   "toggle-alerts": "notifications reminders",
   "toggle-sub-timing": "sync delay",
@@ -48,7 +49,7 @@ const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"
 
 function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
   if (!key) return "";
-  if (["source-marks", "caption-style", "forget-usenet-releases", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"].includes(key)) return "This profile on this browser";
+  if (["source-marks", "caption-style", "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"].includes(key)) return "This profile on this browser";
   if (profile.has(key)) return "This profile";
   if (signedIn && (key === "set-preset" || key === "account-sync")) return "Account and this browser";
   if (signedIn && (shared.has(key) || (accountProfiles && accountOverrides.has(key)))) return "Account";

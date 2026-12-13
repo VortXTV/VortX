@@ -54,6 +54,7 @@ import { playNative, releaseNative } from "../lib/nativePlayer";
 import { captureProgressAdmission, installedUrls, cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
+import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { captureSourceChecks, sourcePreferences } from "../lib/sourcePreferences";
 import { activeProfile } from "../lib/profiles";
 import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
@@ -1757,6 +1758,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url)) byUrl.set(candidate.url, candidate);
   }
   const fallbacks = [...byUrl.keys()];
+  const retry = owner && !kids ? badSourceAutoRetrySetting(profileID, nativeBinding) : null;
   const liveProgramme = (!!owner?.meta && isSchedule(owner.meta)) || (!!episode && !!owner?.liveEpisodes.has(episode));
   const checksCurrent = anchor && !kids && !liveProgramme && !tvFocusOn() ? captureSourceChecks() : null;
   const initialRules = checksCurrent ? sourceRules(getSettings()) : "";
@@ -1838,6 +1840,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
     fallbacks,
+    badSourceAutoRetry: () => current() && retry?.permitsRetry() === true,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
     // A media address alone can belong to different rows. Keep the installation and file
     // description private and require the same unique row throughout this play.

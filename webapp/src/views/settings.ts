@@ -4,6 +4,7 @@ import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
+import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
 import { exportBackup, importBackup } from "../lib/store";
 import { webReleaseMemory } from "../lib/usenetReleaseMemory";
@@ -137,6 +138,7 @@ let host: HTMLElement | null = null;
 let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
+let retryEditor: ReturnType<typeof badSourceAutoRetrySetting> = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
 let diagnostic: ReturnType<typeof playbackSample>;
@@ -155,6 +157,7 @@ export function renderSettings(target: HTMLElement): void {
   sourceEditor = sourcePreferenceEditor();
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  retryEditor = unavailable || active.kids ? null : badSourceAutoRetrySetting(active.id, active.nativeBinding);
   markEditor = unavailable || active.kids ? null : sourceMarks(active);
   const s = getSettings();
   if (!previous || !captions?.current()) captions = captionEditor();
@@ -177,7 +180,7 @@ export function renderSettings(target: HTMLElement): void {
       ${profilesSection()}
       ${accountSection()}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s)}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s, retryEditor?.enabled)}
       ${notificationsSection(s.episodeAlerts)}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
@@ -322,6 +325,7 @@ function playbackSection(
   preferredQuality: number,
   autoplay: boolean,
   player: PlaybackRowFields,
+  badSourceAutoRetry?: boolean,
 ): string {
   const quality = segmented(
     [
@@ -342,6 +346,10 @@ function playbackSection(
   const body =
     row("Direct links only", toggle("toggle-direct", directLinksOnly), "Hide torrent and magnet sources; only direct and debrid links play") +
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
+    row("Automatically retry failed sources", toggle("toggle-bad-source-auto-retry", badSourceAutoRetry === true,
+      badSourceAutoRetry === undefined, "Automatically retry failed sources"),
+      badSourceAutoRetry === undefined ? "Unavailable for this profile or browser." :
+        "If playback fails or stalls, retry or switch to a matching source. You can always choose a source yourself.") +
     row("Skip step", skip, "How far the player skip controls jump") +
     autoSkipRow(player.autoSkipDelaySeconds) +
     stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
@@ -798,6 +806,20 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredQuality: Number(d.q) || 0 });
     case "set-skip":
       return commit({ skipStep: Number(d.skip) || 10 });
+    case "toggle-bad-source-auto-retry":
+      if (retryEditor && host?.contains(hit.node)) {
+        const saved = retryEditor.toggle();
+        rerender();
+        if (!saved) {
+          const hint = host.querySelector('[data-action="toggle-bad-source-auto-retry"]')
+            ?.closest(".settings-row")?.querySelector(".settings-row-sub");
+          if (hint) {
+            hint.setAttribute("role", "status");
+            hint.textContent = "Could not save this choice. Check your profile and browser storage.";
+          }
+        }
+      }
+      return true;
     case "toggle-still-watching":
       return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
     case "set-still-watching-after":

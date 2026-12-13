@@ -539,3 +539,103 @@ test("a late autoplay rejection cannot mute a successor or restart a retired vid
     assert.deepEqual([muted, attempts, old.muted], [0, 2, false]);
   } finally { Video.prototype.play = prior; }
 }));
+
+for (const failure of ["decode", "silent", "stall"]) {
+  test("switching off retry during playback stops automatic recovery after " + failure, withClock(async () => {
+    let enabled = true, choices = 0;
+    await player.play(CHAIN[0], "Episode", {
+      fallbacks: CHAIN, sourceFacts: CHAIN_FACTS, badSourceAutoRetry: () => enabled,
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        measured() {}, audioChanged() {}, choose() { choices++; } },
+    });
+    const first = current();
+    Object.assign(first, { videoWidth: 1920, videoHeight: 1080 });
+    if (failure === "silent") first.webkitAudioDecodedByteCount = 0;
+    first.dispatchEvent(new Event("playing"));
+    enabled = false;
+    playFor(failure === "stall" ? 60 : 3);
+    if (failure === "stall") stallFor(31);
+    if (failure === "decode") first.dispatchEvent(new Event("error"));
+    await settle();
+    assert.equal(current(), first);
+    assert.deepEqual(state.toasts, []);
+    assert.equal(choices, failure === "decode" ? 1 : 0);
+    const before = choices;
+    state.controls.at(-1).ctx.onTryNextSource();
+    assert.equal(choices, before + 1, "the manual chooser stays available");
+  }));
+}
+
+test("retry on still skips lower sources and off still allows an explicit manual pick", withClock(async () => {
+  await interrupted({ fallbacks: CHAIN, badSourceAutoRetry: () => true });
+  current().dispatchEvent(new Event("error"));
+  assert.equal(current().src, CHAIN[2]);
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS, badSourceAutoRetry: () => false });
+  state.controls.at(-1).ctx.onTryNextSource();
+  assert.equal(current().src, CHAIN[1]);
+}));
+
+test("retry off still lets a viewer review and confirm a lower resolution after repeated buffering", withClock(async () => {
+  const run = await interrupted({ fallbacks: CHAIN, badSourceAutoRetry: () => false });
+  stallFor(11);
+  playFor(3);
+  stallFor(7);
+  button("Review 720p").click();
+  assert.deepEqual(run.played, []);
+  button("Play 720p").click();
+  assert.deepEqual(run.played, [63]);
+}));
+
+for (const type of ["network", "media", "other"]) {
+  test("fatal HLS " + type + " offers manual choice without restarting when retry is off", withClock(async () => {
+    let recoveries = 0, choices = 0;
+    const url = "https://media.test/start.m3u8";
+    await player.play(url, "Episode", {
+      fallbacks: [url, CHAIN[2]], sourceFacts: facts([[url, 1080], [CHAIN[2], 1080]]),
+      badSourceAutoRetry: () => false,
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        language: "en", measured() {}, audioChanged() {}, choose() { choices++; } },
+    });
+    const first = current();
+    Object.assign(first, { videoWidth: 1920, videoHeight: 1080 });
+    first.dispatchEvent(new Event("playing"));
+    const hls = state.hls.at(-1);
+    assert.equal(hls.url, url, "the deliberate first load still starts");
+    hls.startLoad = hls.recoverMediaError = () => { recoveries++; };
+    const error = hls.handlers.get("error");
+    error("error", { fatal: false, type });
+    assert.equal(choices, 0);
+    error("error", { fatal: true, type });
+    assert.equal(current(), first);
+    assert.equal(recoveries, 0);
+    assert.equal(choices, 1);
+  }));
+}
+
+test("a deliberate HLS start and a pending automatic HLS retry check different permissions", withClock(async () => {
+  const url = "https://media.test/mirror.m3u8";
+  const chain = [CHAIN[0], url];
+  let enabled = false, choices = 0;
+  const options = {
+    fallbacks: chain, sourceFacts: facts(chain.map(source => [source, 1080])),
+    badSourceAutoRetry: () => enabled,
+    continuity: { minimumHeight: 1080, minimumFloor: 1080, current: () => true, automatic: () => true,
+      language: "en", measured() {}, audioChanged() {}, choose() { choices++; } },
+  };
+  const count = state.hls.length;
+  await player.play(url, "Picked mirror", options);
+  assert.equal(state.hls.length, count + 1);
+  assert.equal(choices, 0);
+  enabled = true;
+  await player.play(CHAIN[0], "Episode", options);
+  Object.assign(current(), { videoWidth: 1920, videoHeight: 1080 });
+  current().dispatchEvent(new Event("playing"));
+  playFor(5);
+  const first = current();
+  first.dispatchEvent(new Event("error"));
+  assert.notEqual(first, current(), "the retry reached the lazy HLS import");
+  enabled = false;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.hls.length, count + 1);
+  assert.equal(choices, 1);
+}));
