@@ -27,7 +27,7 @@ class SourceSearchFieldTalkBackTest {
         assertFalse("no semantics override on the editable field", field.contains(".semantics"))
         assertFalse(field.contains("import androidx.compose.ui.semantics.contentDescription"))
         val textField = field.substring(field.indexOf("OutlinedTextField("))
-        val overrides = Regex("""contentDescription\s*=\s*([^,)\n]+)""").findAll(textField).map { it.groupValues[1].trim() }.toList()
+        val overrides = Regex("""contentDescription\s*=\s*([^,\n]+)""").findAll(textField).map { it.groupValues[1].trim() }.toList()
         assertEquals("only the decorative glass and the Clear search button name themselves",
             listOf("null", "stringResource(R.string.source_search_clear)"), overrides)
     }
