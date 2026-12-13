@@ -87,6 +87,72 @@ afterEach(() => {
   for (const key of ["restricted", "kids", "nativeBinding", "badgeAccount"]) delete activeProfile()[key];
 });
 
+test("Detail with real account admission handles a guest quota failure and an unreadable selector", async t => {
+  const f = setup([providers[0], providers.at(-1)]);
+  const roster = "vortx.web.profiles.v1", active = "vortx.web.activeProfile.v1", progress = "vortx.web.cw.v1";
+  const { setItem, getItem } = localStorage;
+  const tab = globalThis.sessionStorage;
+  globalThis.sessionStorage = { getItem: () => null };
+  localStorage.setItem = (key, value) => {
+    if (key === roster) throw new Error("quota");
+    setItem(key, value);
+  };
+  try {
+    await import("./account.ts"); // Install the real player and detail admission after setup.
+    const owner = activeProfile();
+    const first = store.captureProgressAdmission();
+    await t.test("a first in-memory guest can open the title without saving or resuming inherited history", async () => {
+      assert.equal(saved.has(roster), false);
+      saved.set(progress, JSON.stringify([{ ...title, resumeId: "tt9", position: 45, duration: 120, updatedAt: 8 }]));
+      const before = [...saved];
+      await f.open();
+      assert.match(host.textContent, /Approved description/);
+      assert.deepEqual(f.requests, ["first/meta/series/tt9.json"]);
+      assert.equal(store.cwPosition("tt9"), 0);
+      assert.equal(store.cwProgress("tt9"), 0);
+      assert.equal(store.toggleLibrary(title), false);
+      store.recordProgress(title, 20, 120, first);
+      assert.deepEqual([...saved], before);
+      f.answers.first = { ...title, videos: [episode] };
+      await f.open();
+      assert.equal(f.requests.at(-1), "sources/stream/series/tt9:1:2.json");
+      assert.deepEqual(plays, []);
+      await press(control("play-best"));
+      assert.equal(plays[0].url, "https://video.invalid");
+      assert.equal(plays[0].options.startSeconds, 90);
+      f.answers.first = title;
+    });
+    localStorage.setItem = setItem;
+    saved.delete(progress);
+    saved.set(roster, JSON.stringify([owner, { id: "other", name: "Other" }]));
+    saved.set(active, "other");
+    await t.test("an unreadable existing selection stops explicitly, then a fresh confirmed open succeeds", async () => {
+      assert.equal(first(), false);
+      f.requests.length = 0;
+      localStorage.getItem = key => {
+        if (key === active) throw new Error("unreadable");
+        return getItem(key);
+      };
+      await f.open();
+      assert.match(host.textContent, /Could not load this title/);
+      assert.deepEqual(f.requests, []);
+      assert.equal(store.toggleLibrary(title), false);
+      store.recordProgress(title, 20, 120, first);
+      assert.equal(saved.has(progress), false);
+      localStorage.getItem = getItem;
+      saved.set(active, owner.id);
+      await f.open();
+      assert.match(host.textContent, /Approved description/);
+      assert.deepEqual(f.requests, ["first/meta/series/tt9.json"]);
+    });
+  } finally {
+    Object.assign(localStorage, { setItem, getItem });
+    globalThis.sessionStorage = tab;
+    saved.delete(progress);
+    saved.delete(active);
+  }
+});
+
 for (const videos of [undefined, [], "bad", [null, { id: "tt9" }]]) {
   test("a series without episodes never offers movie playback or asks for series streams: " + JSON.stringify(videos), async () => {
     const f = setup([providers[0], providers.at(-1)]);

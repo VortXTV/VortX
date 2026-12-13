@@ -1,0 +1,448 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Storage, deferred, session, seedOwned, storageEvent } from "./auth-adoption.fixtures.mjs";
+import { createFakeDom } from "./fixtures/fakeDom.mjs";
+
+const roster = [{ id: "owner", name: "Owner" }, { id: "other", name: "Other" }];
+const active = "vortx.web.activeProfile.v1";
+const library = "vortx.web.library.v1";
+const item = (id, name = id) => ({ id, type: "movie", name, poster: "https://art.invalid/" + id });
+const source = (id) => ({
+  transportUrl: "https://test.invalid/private-" + id + "/manifest.json",
+  manifest: { id: "same", name: id, resources: ["catalog", "meta"], types: ["movie"],
+    catalogs: [{ type: "movie", id: "row", name: id }] },
+});
+const response = (data) => new Response(JSON.stringify(data));
+const flush = () => new Promise(resolve => setImmediate(resolve));
+let realm = 0;
+async function setup(names = ["one", "two", "three", "four"]) {
+  const query = "?auth-fixture=home" + ++realm;
+  const local = globalThis.localStorage = new Storage();
+  globalThis.sessionStorage = new Storage();
+  globalThis.window = new EventTarget();
+  globalThis.document = createFakeDom().document;
+  const timers = new Map();
+  let tick = 0;
+  Object.assign(window, { matchMedia: () => ({ matches: false }), setInterval(fn) { timers.set(++tick, fn); return tick; },
+    clearInterval(key) { timers.delete(key); }, setTimeout(fn) { fn(); }, clearTimeout() {} });
+  local.values.set("vortx.web.profiles.v1", JSON.stringify(roster));
+  local.values.set(active, "owner");
+  const vault = await import("./vault.ts" + query);
+  vault.startSessionAuthority();
+  const board = await import("../views/board.ts" + query);
+  const store = await import("./store.ts" + query);
+  board.initSavedPosters();
+  const addons = names.map(source);
+  const requests = [];
+  const replies = new Map(names.map(id => [id, { metas: [item(id)] }]));
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    const match = /private-([^/]+)\/catalog/.exec(url)?.[1] ?? /\/meta\/movie\/(.+)\.json/.exec(url)?.[1]
+      ?? /genre=(.+)\.json/.exec(url)?.[1];
+    const data = await replies.get(match);
+    return data ? response(data) : new Response("", { status: 404 });
+  };
+  const el = id => document.getElementById(id);
+  const load = (sources = addons) => {
+    board.disposeFeatured();
+    board.renderBoardShell(document.body, sources);
+    return board.loadBoard(sources);
+  };
+  const hero = () => el("featured").querySelector(".featured-title")?.textContent;
+  const pin = i => el("rail-" + i).closest(".rail-section").querySelector("[data-feature]");
+  const advance = () => { assert.equal(timers.size, 1); [...timers.values()][0](); return hero(); };
+  const picks = () => el("top-picks-body")?.querySelectorAll(".poster-name").map(node => node.textContent) ?? [];
+  return { local, board, store, el, pin, hero, advance, load, picks, replies, requests, addons, timers };
+}
+
+test("Automatic is first usable artwork. Three explicit choices rotate in click order, not response order", async () => {
+  const f = await setup();
+  const held = deferred();
+  f.replies.set("one", held.promise);
+  const opening = f.load();
+  await flush();
+  assert.equal(f.hero(), "two");
+  assert.match(f.el("rail-body-2").textContent, /three/);
+  assert.equal(f.el("featured-auto").getAttribute("aria-pressed"), "true");
+  held.resolve({ metas: [item("one")] });
+  await opening;
+  f.pin(2).click(); f.pin(0).click(); f.pin(1).click();
+  assert.equal(f.pin(3).disabled, true);
+  assert.deepEqual([f.hero(), f.advance(), f.advance(), f.advance()], ["three", "one", "two", "three"]);
+  assert.equal(f.requests.length, 4);
+  assert.doesNotMatch(JSON.stringify(f.local.writes), /private-|test\.invalid/);
+  const slow = deferred();
+  f.replies.set("three", slow.promise);
+  const again = f.load();
+  await flush();
+  assert.equal(f.hero(), "one");
+  slow.resolve({ metas: [item("three")] });
+  await again;
+  assert.deepEqual([f.hero(), f.advance()], ["three", "one"]);
+  f.el("featured-auto").click();
+  assert.equal(f.hero(), "one");
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.pin(3).disabled, false);
+});
+
+test("removed, hidden and artless choices fall back to available catalogues without retargeting a slot", async () => {
+  const f = await setup();
+  await f.load();
+  f.pin(2).click(); f.pin(1).click();
+  f.replies.set("two", { metas: [{ ...item("blank"), poster: undefined }] });
+  await f.load([f.addons[3], f.addons[1]]);
+  assert.equal(f.hero(), "four");
+  assert.equal(f.pin(0).getAttribute("aria-pressed"), "false");
+  f.replies.set("two", { metas: [item("two")] });
+  await f.load([f.addons[3], f.addons[1]]);
+  assert.equal(f.hero(), "two");
+  await f.load();
+  assert.equal(f.hero(), "three");
+  f.pin(2).closest(".rail-section").querySelector(".rail-hide").click();
+  assert.equal(f.hero(), "two");
+});
+
+test("explain the actual seed, stream past a slow seed, never mark a save as liked, dismiss locally and undo", async () => {
+  const f = await setup(["one"]);
+  const slow = deferred();
+  f.store.recordProgress(item("first", "Slow"), 30, 120);
+  f.store.toggleLibrary(item("saved", "My <film>"));
+  f.replies.set("first", slow.promise);
+  f.replies.set("saved", { meta: { ...item("saved"), genres: ["Comedy"] } });
+  f.replies.set("Comedy", { metas: [item("first"), item("saved"), item("good"), item("more")] });
+  await f.load();
+  await flush();
+  assert.deepEqual(f.picks(), ["good", "more"]);
+  const row = f.el("top-picks-body");
+  assert.match(row.textContent, /My <film>.*Library/);
+  assert.doesNotMatch(row.textContent, /liked/i);
+  const stored = [...f.local.values];
+  row.querySelector("[data-dismiss-pick]").click();
+  assert.deepEqual(f.picks(), ["more"]);
+  assert.equal(document.activeElement, row.querySelector("[data-dismiss-pick]"));
+  slow.resolve({ meta: { ...item("first"), genres: ["Drama"] } });
+  f.replies.set("Drama", { metas: [item("good"), item("fast")] });
+  await flush();
+  assert.deepEqual(f.picks(), ["fast", "more"]);
+  assert.match(row.textContent, /Slow.*Continue Watching/);
+  assert.deepEqual([...f.local.values].filter(([k]) => stored.some(([old]) => k === old)), stored);
+  await f.load(); await flush();
+  assert.deepEqual(f.picks(), ["fast", "more"]);
+  const requests = f.requests.length;
+  f.el("home-restore-picks").click();
+  assert.deepEqual(f.picks(), ["good", "fast", "more"]);
+  assert.equal(f.requests.length, requests);
+  assert.equal(f.local.values.get(library), stored.find(([k]) => k === library)[1]);
+});
+
+test("cold, mismatched and failed seeds stay silent, a successful neighbour still explains a result", async () => {
+  const f = await setup(["one"]);
+  f.local.values.set(library, JSON.stringify([item("old")]));
+  await f.load(); await flush();
+  assert.equal(f.requests.length, 1, "unqualified retained rows do not seed guest requests");
+  f.store.toggleLibrary(item("valid"));
+  f.store.toggleLibrary(item("missing"));
+  f.store.toggleLibrary(item("wrong"));
+  f.replies.set("wrong", { meta: { ...item("someone"), genres: ["Wrong"] } });
+  f.replies.set("valid", { meta: { ...item("valid"), genres: ["Right"] } });
+  f.replies.set("Right", { metas: [item("valid"), item("only")] });
+  await f.load(); await flush();
+  assert.deepEqual(f.picks(), ["only"]);
+  assert.match(f.el("top-picks-body").textContent, /valid.*Library/);
+  assert.ok(!f.requests.some(url => url.includes("genre=Wrong")));
+});
+
+test("profile or account retirement clears mounted controls and fences held genre work and stale clicks", async () => {
+  const f = await setup(["one", "two"]);
+  const pending = deferred();
+  f.store.toggleLibrary(item("seed"));
+  f.replies.set("seed", pending.promise);
+  await f.load();
+  f.pin(1).click();
+  const retired = f.pin(0);
+  f.local.values.set(active, "other");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  const writes = f.local.writes.length;
+  retired.click();
+  pending.resolve({ meta: { ...item("seed"), genres: ["Old"] } });
+  await flush();
+  assert.ok(!f.requests.some(url => url.includes("genre=Old")));
+  assert.equal(f.local.writes.length, writes);
+  assert.equal(f.el("featured").hidden, true);
+  await f.load();
+  assert.equal(f.hero(), "one");
+  f.local.values.set(active, "owner");
+  await f.load();
+  assert.equal(f.hero(), "two");
+  seedOwned(session("another"));
+  storageEvent();
+  assert.equal(f.el("featured").hidden, true);
+  await f.load();
+  assert.equal(f.hero(), "one");
+});
+
+test("unavailable or restricted profile never writes choices, starts recommendations or borrows owner pins", async () => {
+  const f = await setup();
+  f.store.toggleLibrary(item("saved"));
+  await f.load();
+  f.pin(2).click();
+  f.local.values.set(active, "other");
+  f.local.values.set("vortx.web.profiles.v1", JSON.stringify([roster[0], { ...roster[1], kids: true }]));
+  f.requests.length = 0;
+  const writes = f.local.writes.length;
+  await f.load();
+  assert.equal(f.hero(), "one");
+  assert.ok(!f.requests.some(url => url.includes("/meta/")));
+  assert.equal(f.local.writes.length, writes);
+  assert.ok(f.pin(1).hidden || f.pin(1).disabled);
+});
+
+test("a removed catalogue frees a slot without changing the stored selection", async () => {
+  const f = await setup();
+  await f.load();
+  f.pin(0).click(); f.pin(1).click(); f.pin(2).click();
+  const count = f.local.writes.length;
+  await f.load(f.addons.slice(1));
+  assert.equal(f.pin(2).disabled, false);
+  assert.equal(f.pin(0).textContent, "Featured 1");
+  assert.equal(f.local.writes.length, count);
+  f.pin(2).click();
+  assert.deepEqual([f.hero(), f.advance(), f.advance()], ["two", "three", "four"]);
+});
+
+test("an arriving selected catalogue cannot replace a focused Play target", async () => {
+  const f = await setup();
+  await f.load();
+  f.pin(2).click(); f.pin(1).click();
+  const late = deferred();
+  f.replies.set("three", late.promise);
+  const loading = f.load();
+  await flush();
+  const play = f.el("featured").querySelector("a");
+  play.focus();
+  late.resolve({ metas: [item("three")] });
+  await loading;
+  assert.equal(f.el("featured").querySelector("a"), play);
+  assert.equal(f.hero(), "two");
+  play.blur();
+  f.el("featured").dispatchEvent({ type: "focusout", bubbles: true });
+  await flush();
+  assert.equal(f.hero(), "three");
+});
+
+test("removing a seed retires the reason and blocks the pending follow-up request", async () => {
+  const f = await setup(["one"]);
+  f.store.recordProgress(item("cw"), 10, 120);
+  f.store.toggleLibrary(item("saved"));
+  const late = deferred();
+  f.replies.set("saved", late.promise);
+  f.replies.set("cw", { meta: { ...item("cw"), genres: ["Comedy"] } });
+  f.replies.set("Comedy", { metas: [item("suggestion")] });
+  await f.load(); await flush();
+  assert.deepEqual(f.picks(), ["suggestion"]);
+  f.store.clearProgress("cw");
+  assert.deepEqual(f.picks(), []);
+  f.store.removeFromLibrary("saved");
+  late.resolve({ meta: { ...item("saved"), genres: ["Absent"] } });
+  await flush();
+  assert.ok(!f.requests.some(url => url.includes("genre=Absent")));
+});
+
+test("storage failure cannot replace the working rotation or overwrite another tab", async () => {
+  const f = await setup();
+  await f.load();
+  f.pin(2).click();
+  const slot = [...f.local.values.keys()].find(k => k.startsWith("vortx.web.home."));
+  f.local.fault = (op, key) => { if (key === slot && op === "before-set") throw new Error("full"); };
+  f.el("featured-auto").click();
+  assert.equal(f.hero(), "three");
+  assert.match(f.el("home-status").textContent, /Could not save/);
+  f.local.fault = undefined;
+  f.local.values.set(slot, "{future}");
+  f.el("featured-auto").click();
+  assert.equal(f.local.values.get(slot), "{future}");
+  await f.load();
+  assert.equal(f.hero(), "one");
+  assert.ok(f.pin(1).hidden);
+});
+
+test("native choices follow the authenticated binding and never the matching local profile id", async () => {
+  const f = await setup();
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const user = session("account-a");
+  seedOwned(user);
+  storageEvent();
+  const scope = "account." + user.account.id;
+  const bind = (binding, locked = false) => {
+    const profile = { ...roster[0], main: true, binding, restricted: locked, locked, look: {} };
+    profiles.setNativeProfiles(scope, [profile]);
+    f.store.setNativeAccountProjection({ scope, profiles: [profile], libraryByProfile: {}, continueByProfile: {}, watchRemovalsByProfile: {} });
+  };
+  bind("first");
+  await f.load();
+  f.pin(2).click();
+  assert.equal(f.hero(), "three");
+  const stale = f.pin(0);
+  const writes = f.local.writes.length;
+  bind("second");
+  stale.click();
+  assert.equal(f.local.writes.length, writes);
+  await f.load();
+  assert.equal(f.hero(), "one");
+  bind("first", true);
+  await f.load();
+  assert.ok(f.pin(1).hidden);
+  bind("first");
+  await f.load();
+  assert.equal(f.hero(), "three");
+});
+
+test("an unusable catalogue cannot prevent a neighbouring row from loading or becoming featured", async () => {
+  const f = await setup(["bad", "good"]);
+  delete f.addons[0].manifest.catalogs[0].id;
+  await f.load();
+  assert.equal(f.hero(), "good");
+  assert.equal(f.el("rail-1"), null);
+  assert.equal(f.requests.length, 1);
+  f.pin(0).click();
+  assert.equal(f.pin(0).textContent, "Featured 1");
+});
+
+test("unreadable selection cannot credit a private play, finish or save to the owner", async () => {
+  const f = await setup(["one"]);
+  f.store.recordProgress(item("owner-play"), 20, 120);
+  const before = [...f.local.values];
+  f.local.values.set(active, "other");
+  const edits = [];
+  f.store.registerCwSyncPusher(edit => edits.push(edit));
+  f.local.fault = (op, key) => { if (op === "get" && key === active) throw new Error("unreadable"); };
+  f.store.recordProgress(item("private"), 26, 120);
+  f.store.recordProgress(item("owner-play"), 120, 120);
+  f.store.toggleLibrary(item("private-save"));
+  f.local.fault = undefined;
+  f.local.values.set(active, "owner");
+  await f.load();
+  assert.ok(!f.requests.some(url => url.includes("/meta/movie/private")));
+  assert.deepEqual([...f.local.values], before);
+  assert.deepEqual(edits, []);
+});
+
+test("the player's approved overlay play never falls back to the owner on a late selection read error", async () => {
+  const f = await setup(["one"]);
+  f.local.values.set(active, "other");
+  await import("./account.ts?auth-fixture=home" + realm);
+  const admitted = f.store.captureProgressAdmission();
+  let reads = 0;
+  f.local.fault = (op, key) => {
+    if (op === "get" && key === active && ++reads === 4) throw new Error("unreadable");
+  };
+  f.store.recordProgress(item("private"), 26, 120, admitted);
+  f.local.fault = undefined;
+  f.local.values.set(active, "owner");
+  await f.load();
+  assert.ok(!f.requests.some(url => url.includes("/meta/movie/private")));
+  assert.deepEqual(f.store.continueWatching(), []);
+  f.local.values.set(active, "other");
+  f.store.recordProgress(item("private"), 28, 120, admitted);
+  await f.load();
+  assert.equal(f.store.continueWatching()[0]?.position, 28);
+  assert.ok(f.requests.some(url => url.includes("/meta/movie/private")));
+});
+
+test("a cross-tab profile change removes Continue Watching, even if preferences were unavailable", async () => {
+  for (const unreadable of [false, true]) {
+    const f = await setup(["one"]);
+    f.store.recordProgress(item("private-history"), 26, 120);
+    if (unreadable) f.local.fault = (op, key) => {
+      if (op === "get" && key.startsWith("vortx.web.home.")) throw new Error("unavailable");
+    };
+    await f.load();
+    assert.match(document.body.textContent, /private-history/);
+    f.local.values.set(active, "other");
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: active }));
+    assert.doesNotMatch(document.body.textContent, /private-history/);
+    assert.equal(f.el("rail-cw"), null);
+  }
+});
+
+test("three selected empty or failed rows free their places without erasing a returning source", async () => {
+  const f = await setup();
+  await f.load();
+  f.pin(0).click(); f.pin(1).click(); f.pin(2).click();
+  const writes = f.local.writes.length;
+  f.replies.set("one", { metas: [] });
+  f.replies.delete("two"); f.replies.delete("three");
+  await f.load();
+  assert.equal(f.pin(3).disabled, false);
+  assert.equal(f.hero(), "four");
+  assert.equal(f.local.writes.length, writes);
+  f.replies.set("one", { metas: [item("one")] });
+  await f.load();
+  assert.equal(f.hero(), "one");
+  assert.equal(f.pin(0).textContent, "Featured 1");
+  f.pin(3).click();
+  assert.equal(f.pin(3).textContent, "Featured 2");
+});
+
+test("a pinned catalogue with malformed optional fields remains usable on click and reload", async () => {
+  const f = await setup(["one", "two"]);
+  f.replies.set("two", { metas: [{ ...item("misfit"), genres: "Drama", imdbRating: 8 }] });
+  await f.load();
+  f.pin(1).click();
+  assert.equal(f.hero(), "misfit");
+  await f.load();
+  assert.equal(f.hero(), "misfit");
+});
+
+test("a retired board leaves a reload action instead of stale rows or endless skeletons", async () => {
+  const f = await setup(["one", "two"]);
+  const held = deferred();
+  f.replies.set("two", held.promise);
+  const opening = f.load();
+  await flush();
+  assert.ok(f.el("rail-body-1"));
+  f.local.values.set(active, "other");
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: active }));
+  held.resolve({ metas: [item("late")] });
+  await opening;
+  assert.equal(f.el("rail-body-1"), null);
+  assert.doesNotMatch(document.body.textContent, /late|one/);
+  assert.equal(f.el("home-reload").hidden, false);
+});
+
+test("finishing a seed removes its recommendation from the active board", async () => {
+  const f = await setup(["one"]);
+  f.store.recordProgress(item("cw"), 30, 120);
+  f.replies.set("cw", { meta: { ...item("cw"), genres: ["Drama"] } });
+  f.replies.set("Drama", { metas: [item("suggestion")] });
+  await f.load(); await flush();
+  assert.deepEqual(f.picks(), ["suggestion"]);
+  f.store.recordProgress(item("cw"), 120, 120);
+  assert.deepEqual(f.picks(), []);
+});
+
+test("a first Home without a roster can select a row and keep legitimate progress", async () => {
+  const f = await setup(["one", "two"]);
+  f.local.values.clear();
+  await f.load();
+  assert.equal(f.pin(1).hidden, false);
+  f.pin(1).click();
+  f.store.recordProgress(item("first"), 30, 120);
+  await f.load();
+  assert.equal(f.hero(), "two");
+  assert.equal(f.store.continueWatching()[0]?.position, 30);
+});
+
+test("a local Kids profile retains its own play without authorising a Home request", async () => {
+  const f = await setup(["one"]);
+  f.local.values.set(active, "other");
+  f.local.values.set("vortx.web.profiles.v1", JSON.stringify([roster[0], { ...roster[1], kids: true }]));
+  f.store.recordProgress(item("child"), 25, 120);
+  await f.load();
+  assert.equal(f.store.continueWatching()[0]?.position, 25);
+  assert.ok(!f.requests.some(url => url.includes("/meta/")));
+  f.local.values.set(active, "owner");
+  await f.load();
+  assert.deepEqual(f.store.continueWatching(), []);
+  assert.ok(!f.requests.some(url => url.includes("/meta/")));
+});

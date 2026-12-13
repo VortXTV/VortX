@@ -3089,3 +3089,37 @@ video::cue {
 @media (max-width: 32rem) {
   .discover-preview-actions button { width: 100%; }
 }
+
+/* Profile-local Home choices. Keep actions separate from poster links and rail dismissal. */
+.board-tools {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+#home-status, .pick-reason {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.board-unhide[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-bright);
+}
+.board-unhide:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.rail-head [data-feature] {
+  flex: none;
+  margin-inline-start: auto;
+}
+.home-pick {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+.home-pick .pick-reason {
+  overflow-wrap: anywhere;
+  margin-block-end: auto;
+}

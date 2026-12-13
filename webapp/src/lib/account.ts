@@ -36,6 +36,8 @@ import {
   mergeSyncedProfiles,
   bindBadgeAccount,
   profiles as localProfiles,
+  selectedStorageProfile,
+  temporaryGuestProfile,
   activeProfileId,
   isOwnerProfile,
   onProfilesChange,
@@ -1790,9 +1792,10 @@ registerCwSyncPusher((hint) => {
   if (!currentSession()) return; // signed out: progress stays local
   if (!hint) return; // automatic writes only carry the explicit edit, never an inherited account store
   const state = settingsSyncState;
-  const scope = isOwnerProfile(activeProfileId()) ? "" : activeProfileId();
+  // Use the exact target of the accepted local edit. A second selection can fail
+  // or already name a different viewer by the time storage returns.
+  const { scope, binding } = hint;
   discardTransferredIntents(state);
-  const binding = appliedNativeProjection?.profiles.find((profile) => profile.id === activeProfileId())?.binding;
   const previous = state.progressIntents[scope];
   if (previous?.binding && binding !== previous.binding) state.progressIntents[`${scope}|${previous.binding}`] = { ...previous, scope };
   const prior = previous?.binding === binding ? previous : undefined;
@@ -1808,10 +1811,15 @@ registerCwSyncPusher((hint) => {
   persistIntents(state);
   scheduleIntentPush(state, WEBPROGRESS_PUSH_DELAY);
 }, () => {
-  const state = settingsSyncState, session = currentSession(), profileId = activeProfileId();
-  const binding = appliedNativeProjection?.profiles.find((profile) => profile.id === profileId)?.binding;
-  return () => state === settingsSyncState && sameAccountScope(state.session, session) && activeProfileId() === profileId &&
-    appliedNativeProjection?.profiles.find((profile) => profile.id === profileId)?.binding === binding;
+  const state = settingsSyncState, session = currentSession(), selected = selectedStorageProfile();
+  const guest = !selected && !session && sessionOwner().mode === "guest" ? temporaryGuestProfile() : null;
+  return () => {
+    if (state !== settingsSyncState || !sameAccountScope(state.session, session)) return false;
+    if (!selected) return !!guest && sessionOwner().mode === "guest" && temporaryGuestProfile() === guest;
+    const live = selectedStorageProfile();
+    return live?.id === selected.id && live.owner === selected.owner && live.nativeScope === selected.nativeScope &&
+      live.binding === selected.binding && live.kids === selected.kids;
+  };
 });
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
