@@ -88,6 +88,13 @@ async function watchEpisode(host, n) {
   await action("play-best");
 }
 
+const HELD_NOTE = "This episode has no source as good as the one you were watching, so it did not start on its own. Pick one below.";
+
+/** The polite status region the page reads its notes out through, outside the page itself. */
+function statusRegion() {
+  return dom.document.body.children.find((node) => node.getAttribute("role") === "status" && node.getAttribute("aria-live") === "polite") ?? null;
+}
+
 /** The player reports a source's first frame, with its decoded picture. */
 function firstFrame(f, at, width, height) {
   const { url, options } = f.played[at];
@@ -203,15 +210,30 @@ test("with nothing as good as the source watched, the next episode does not star
   const host = newHost();
   await watchEpisode(host, 1);
   firstFrame(f, 0, 1920, 1080);
-  f.played[0].options.onNextEpisode(); await flush();
-  assert.equal(f.played.length, 1, "neither the lower picture nor the P2P torrent starts on its own");
-  assert.equal(f.closed, 1, "the player gives way to the episode page");
-  assert.match(host.innerHTML, /data-action="play-stream"/, "its sources are listed to pick from");
-  assert.match(host.innerHTML, /role="status"[^>]*>This episode has no source as good as the one you were watching, so it did not start on its own\. Pick one below\./);
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    f.played[0].options.onNextEpisode(); await flush();
+    assert.equal(f.played.length, 1, "neither the lower picture nor the P2P torrent starts on its own");
+    assert.equal(f.closed, 1, "the player gives way to the episode page");
+    assert.match(host.innerHTML, /data-action="play-stream"/, "its sources are listed to pick from");
+    assert.match(host.innerHTML, /This episode has no source as good as the one you were watching, so it did not start on its own\. Pick one below\./);
+    assert.doesNotMatch(host.innerHTML, /role="status"/, "the note on the page is drawn again with the page, so it is not what is read out");
+    // The player's controls went with it: focus lands on the first source to pick, in the browser as on a TV.
+    assert.equal(dom.document.activeElement, host.querySelector('[data-action="play-stream"]'));
+    // The reason is read out once, through a status region kept outside the page's redraws, set after a beat.
+    const region = statusRegion();
+    assert.ok(region, "a polite status region is in the document");
+    assert.equal(region.textContent, "", "its text lands as a change, not with the region");
+    mock.timers.tick(100);
+    assert.equal(region.textContent, HELD_NOTE);
+  } finally {
+    mock.timers.reset();
+  }
   // The viewer's own pick is theirs to make, and it becomes what the next episode follows.
   await action("play-stream", { base: "a", index: "0" });
   assert.equal(f.played.length, 2);
   assert.doesNotMatch(host.innerHTML, /did not start on its own/);
+  assert.equal(statusRegion()?.textContent ?? "", "", "the note is not left to be found later");
   firstFrame(f, 1, 1280, 720);
   f.played[1].options.onNextEpisode(); await flush();
   assert.equal(f.played.length, 3, "after a 720p pick, a 720p next episode starts");
