@@ -3,9 +3,17 @@ import Foundation
 import os
 
 enum RemoteConfig {
+    #if VORTX_PROTECTED_CONTROL_TEST
+    static var protectedUsenetGate: UUID? {
+        MobileProbe.enabled.withLock { $0 } ? MobileProbe.gate.withLock { $0 } : nil
+    }
+    #endif
     static let segment = OSAllocatedUnfairLock(initialState: false)
     struct Snapshot {
         func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
+            #if VORTX_PROTECTED_CONTROL_TEST
+            if key == "protectedUsenetControl" { return MobileProbe.enabled.withLock { $0 } }
+            #endif
             precondition(key == "usenetSegmentHealth" && !fallback)
             return RemoteConfig.segment.withLock { $0 }
         }
@@ -165,9 +173,11 @@ enum DebridProbe {
     static func since(_ start: Date) -> Int { 0 }
     static func usenetFailure(_ error: Error) -> String { UsenetNodeClient.failureReason(error) }
 }
+#if !VORTX_PROTECTED_CONTROL_TEST
 enum StremioServer {
     nonisolated(unsafe) static var usenetEndpoint: UsenetNodeClient.Endpoint?
 }
+#endif
 extension DebridPlaybackRef {
     init(nativeUsenetLease: UsenetNodeClient.OperationLease?) {
         self.init(url: URL(string: "http://127.0.0.1:1/nzb/stream")!, service: .torBox, infoHash: "",

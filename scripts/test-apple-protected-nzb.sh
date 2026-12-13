@@ -10,3 +10,4 @@ nice -n 15 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=c
   app/SourcesShared/ProtectedNzbControl.swift app/Tests/ProtectedNzbControlTests.swift \
   -o "$out/protected-control"
 "$out/protected-control"
+bash scripts/test-apple-nzb-operation.sh --protected

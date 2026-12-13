@@ -252,6 +252,14 @@ private enum ProtectedNzbControlTests {
     }
 
     @MainActor static func checkStop() async throws {
+        let interrupted = Fixture()
+        let client = interrupted.client()
+        let bootstrap = try await client.start(home: "fixture", isCurrent: { true })
+        try await client.retire(bootstrap)
+        await reject { _ = try await client.attach(after: bootstrap, isCurrent: { false }) }
+        precondition(interrupted.calls == ["start", "attach", "retire", "stop"],
+                     "a superseded handover must still settle its verified runtime")
+        try await client.retryFailedStop(ifPending: true)
         for mode in [Fixture.Mode.failedStop, .failedRetireStop] {
             let f = Fixture(mode)
             let c = f.client()

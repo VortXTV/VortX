@@ -228,7 +228,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     func forgetAtAccountBoundary() {
         let retirement = Self.operationRetirementHook.current
         retirement?.retire()
-        oweEngineForget()
+        forgetPendingDiskConfirmation()
         guard let forget = Self.engineForgetHook.current else { return }
         let settle: @Sendable () async -> Void = { await retirement?.settle() }
         Task.detached(priority: .utility) { [self] in await payEngineForget(forget, settle: settle) }
@@ -239,19 +239,20 @@ final class UsenetReleaseMemory: @unchecked Sendable {
                                  retire: @Sendable () -> Void = {},
                                  settle: @Sendable () async -> Void = {}) async {
         retire()
-        oweEngineForget()
+        forgetPendingDiskConfirmation()
         await payEngineForget(engineForget, settle: settle)
     }
 
     /// Saves the debt first, outside `lock` (see `scheduleSave`), then holds it with every engine answer dropped,
     /// then forgets this device's marks.
-    private func oweEngineForget() {
+    func forgetPendingDiskConfirmation() {
         let token = UUID().uuidString
         defaults.set(token, forKey: Self.engineForgetOwedKey)
         changeEngine { engine in
             engine.forgetOwed = token
             engine.answers.removeAll()
             engine.stale.removeAll()
+            engine.posts.removeAll()
             engine.generation &+= 1
         }
         mutate { state in state = State() }

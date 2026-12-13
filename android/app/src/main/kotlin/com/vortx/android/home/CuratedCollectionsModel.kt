@@ -94,7 +94,7 @@ internal class CuratedCollectionsModel internal constructor(
      * Build the editorial rails once per process while enabled; clear them when disabled. Idempotent: a
      * second call while loaded (or disabled) is a no-op, so it is safe to call from every Home re-emit.
      */
-    suspend fun load() = loadMutex.withLock {
+    suspend fun load(): Unit = loadMutex.withLock {
         if (closed) return
         if (!enabled()) {
             didLoad = false

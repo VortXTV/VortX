@@ -422,9 +422,8 @@ object RemoteConfigDefaults {
     // The libmpv prefetch handoff (BingePrefetchHandoff.kt, remote key `bingePrefetchHandoffAndroid`): the next
     // episode is opened by mpv's playlist prefetch while the current one ends, the advance carries that engine
     // and its same-URL replace adopts the open. Baked OFF on Android until a device check: the engine carry across
-    // the episode key and the kept-open end have only unit and contract coverage so far, and mpv's own end seek
-    // still reaches a kept-open file's position (Apple's MPVKeptOpenPositionPolicy is not ported yet). Its key is
-    // not Apple's `bingePrefetchHandoff`, so turning Apple TV on never turns Android on. A remote true turns it on.
+    // the episode key and the kept-open position guard have only unit and contract coverage so far.
+    // A remote true for Apple's separate `bingePrefetchHandoff` key never turns Android on.
     const val FEATURE_BINGE_PREFETCH_HANDOFF = false
 
     // --- Trickplay capture params (Apple RemoteConfigDefaults.captureIntervalSecs / trickplay*). ---

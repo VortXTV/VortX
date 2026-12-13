@@ -52,7 +52,7 @@ internal class UsenetProgressiveSession(
         }
 
     /** Must happen before the first committed byte, before a URL can be registered or served. */
-    fun admitTotal(authoritativeBytes: Long) = synchronized(monitor) {
+    fun admitTotal(authoritativeBytes: Long): Boolean = synchronized(monitor) {
         if (authoritativeBytes <= 0) return false
         val existing = totalBytes
         if (existing != null) return existing == authoritativeBytes

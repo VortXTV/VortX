@@ -39,6 +39,7 @@ typealias PlayerLoadToken = Int
 @MainActor final class PreflightFixtureEngine {
     // Same stored counter/default as the actual AV owner; the runner retains its real retirement method.
     var subtitleAlignmentGeneration: UInt64 = 0
+    var nativeMediaAdmission: (@Sendable () -> Bool)?
     var activeLoadToken: PlayerLoadToken? = 1
     var itemGeneration: UInt64 = 1
     var nativePreflightState = AppleAVStartWatchdogPolicy.NativePreflightState()
@@ -100,6 +101,17 @@ typealias PlayerLoadToken = Int
         if case .attached(let owner, let time) = loaded.phase {
             check("actual attach publishes exact generation and uptime", owner == 1 && time >= armedAt)
         } else { check("actual attach publishes exact generation and uptime", false) }
+
+        let revoked = PreflightFixtureEngine(), queued = AVAsset()
+        revoked.nativeMediaAdmission = { true }
+        start(revoked, queued, AVPlayerItem())
+        await flush()
+        revoked.nativeMediaAdmission = { false }
+        queued.finish(AVDisplayCriteria())
+        await flush()
+        check("retired media cannot publish delayed criteria or attach", revoked.player.currentItem == nil
+            && revoked.nativeDisplayCriteria == nil && HDRDisplayMode.applied.count == 1)
+        revoked.invalidateLoadToken()
 
         let replaced = PreflightFixtureEngine(), retiredAsset = AVAsset(), retiredItem = AVPlayerItem()
         start(replaced, retiredAsset, retiredItem)

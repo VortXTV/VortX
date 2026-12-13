@@ -6,7 +6,7 @@ import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
 // Exercise the real Detail, torrent lane, link parser and native player. All shell effects are local fakes.
 const fixture = globalThis.__nativeWeb = {};
 const mocks = {
-  "../lib/addon": `export const fetchMeta=async (_,type,id)=>({type,id,name:id,videos:type==="series"?
+  "../lib/addon": `export const fetchMeta=async (_,type,id)=>f.metadata??({type,id,name:id,videos:type==="series"?
     [1,2,3].map(episode=>({id:id+":1:"+episode,season:1,episode,title:"Part "+episode})):undefined});
     export const fetchStreams=(_,type,id)=>{f.requests.push(id);return f.rows(id)};
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
@@ -76,8 +76,9 @@ async function open(hash="#/watch/series/tt9?s=1&e=1") {
 async function setup(hash) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
-    starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    metadata:null,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
     progress:null,status:"playing",delayed:null,failed:false,stopped:false,pause:null});
+  f.player.id = "player";
   f.player.classList.add("hidden");
   f.closePlayer = () => {
     if (desktop.nativePlaybackOwned()) native.releaseNative();
@@ -88,10 +89,13 @@ async function setup(hash) {
   globalThis.setInterval=(callback,delay)=>{timers.set(callback,delay);return callback;};
   globalThis.clearInterval=id=>timers.delete(id);
   globalThis.fetch=async (url,init)=>{
+    f.creates.push(url);
     assert.match(String(url),/^http:\/\/127\.0\.0\.1:49152\/a{40}\/create$/);
     assert.equal(init.method,"POST");return {ok:true};
   };
   globalThis.__TAURI__={core:{invoke:async(command,args)=>{
+    f.commands.push(command);
+    if(command==="mpv_play")f.urls.push(args.url);
     if(command==="server_base_url")return "http://127.0.0.1:49152";
     if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");}
     if(command==="mpv_status")return {state:f.status};
@@ -134,6 +138,167 @@ afterEach(async()=>{
   timers.clear();
   delete globalThis.__TAURI__;
   Object.assign(globalThis,real);
+});
+
+const unindexed = { infoHash: torrent.infoHash, name: torrent.name };
+const episodeLink = "#/watch/series/tt9?s=1&e=1&t=94";
+for (const action of ["play-best", "play-stream", "play-variant"]) {
+  test(action + " refuses a missing episode index without spending the link or touching playback", async () => {
+    const f = await setup();
+    const source = { ...unindexed };
+    f.rows = async () => rows(source);
+    await open(episodeLink);
+    if (action === "play-stream") await press('[data-action="toggle-sources"]');
+    if (action === "play-variant") {
+      await press('[data-action="toggle-picker"]');
+      await press('[data-action="picker-tier"]');
+    }
+    const selector = `[data-action="${action}"]`;
+    await press(selector);
+    assert.deepEqual(f.commands, ["server_base_url"]);
+    assert.deepEqual(f.creates, []);
+    assert.deepEqual(f.addresses, []);
+    assert.match(f.detail.textContent, /choose another source/i);
+    assert.match(f.detail.querySelector('[data-action="play-best"]').textContent, /Play from 1:34/);
+    source.fileIdx = 0;
+    await press(selector);
+    assert.deepEqual(f.starts, [94]);
+    assert.ok(f.urls[0].endsWith("/0"));
+    assert.deepEqual(f.addresses, ["#/watch/series/tt9?s=1&e=1"]);
+    assert.doesNotMatch(f.detail.textContent, /choose another source/i);
+  });
+}
+
+test("the native overlay rejects ambiguous files without changing current progress or Next", async () => {
+  const f = await setup();
+  await press();
+  const progress = f.progress, next = f.player.onclick;
+  const commands = f.commands.slice();
+  for (const [stream, options] of [
+    [unindexed, {}],
+    [unindexed, { item: { type: "movie", id: "film", resumeId: "episode" } }],
+    [unindexed, { item: { type: "movie", id: "film" }, onNextEpisode: () => {} }],
+    [{ ...unindexed, fileIdx: null }, { item: { type: "movie", id: "film" } }],
+    [{ ...torrent, infoHash: true }, {}],
+  ]) await native.playNative(stream, "Rejected", options);
+  assert.equal(f.progress, progress);
+  assert.equal(f.player.onclick, next);
+  assert.deepEqual(f.commands, commands);
+  assert.equal(f.creates.length, 1);
+  progress({ payload: { positionMs: 10000, durationMs: 100000 } });
+  assert.deepEqual(f.recorded, ["tt9:1:1"]);
+  next({ target: f.player.querySelector('[data-native-action="next"]') });
+  await flush();
+  assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+});
+
+for (const active of ["native", "web"]) {
+  test("a refused Detail selection keeps " + active + " playback and its next action live", async () => {
+    const f = await setup();
+    const source = { ...(active === "web" ? direct : torrent) };
+    f.rows = async () => rows(source);
+    await open();
+    await press();
+    const commands = f.commands.slice(), progress = f.progress, token = f.token, old = f.player.innerHTML;
+    delete source.url;
+    delete source.fileIdx;
+    source.infoHash = torrent.infoHash;
+    await press();
+    assert.deepEqual(f.commands, commands);
+    assert.equal(f.progress, progress);
+    assert.equal(f.token, token);
+    assert.equal(f.player.innerHTML, old);
+    if (active === "web") f.web[0].options.onNextEpisode();
+    else {
+      progress({ payload: { positionMs: 10000, durationMs: 100000 } });
+      assert.deepEqual(f.recorded, ["tt9:1:1"]);
+      f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+    }
+    await flush();
+    assert.equal(f.requests.at(-1), "tt9:1:2");
+  });
+}
+
+test("an unresolved next listing preserves the episode link for a later explicit file", async () => {
+  const f = await setup("#/watch/series/tt9?s=1&e=2&t=99");
+  const source = { ...unindexed };
+  f.rows = async id => rows(id.endsWith(":1") ? torrent : source);
+  await press('[data-action="close-episode"]');
+  await press('[data-action="open-episode"][data-video-id="tt9:1:1"]');
+  await press();
+  await finish();
+  await complete();
+  assert.deepEqual(f.starts, [75]);
+  assert.deepEqual(f.addresses, []);
+  assert.match(f.detail.textContent, /choose another source/i);
+  source.fileIdx = 7;
+  await press('[data-action="play-stream"]');
+  assert.deepEqual(f.starts, [75, 99]);
+  assert.ok(f.urls.at(-1).endsWith("/7"));
+});
+
+test("an external listing cannot spend an unresolved native episode's link", async () => {
+  const f = await setup("#/watch/series/tt9?s=1&e=2&t=99");
+  f.rows = async id => id.endsWith(":1") ? rows(torrent) : [{
+    ...rows()[0], streams: [unindexed, { name: "External", externalUrl: "https://example.invalid" }],
+  }];
+  await press('[data-action="close-episode"]');
+  await press('[data-action="open-episode"][data-video-id="tt9:1:1"]');
+  await press();
+  const progress = f.progress, commands = f.commands.slice();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+  await flush();
+  assert.deepEqual(f.addresses, []);
+  assert.deepEqual(f.commands, commands);
+  assert.equal(f.progress, progress);
+  assert.match(f.player.textContent, /back.*choose another source/i);
+  assert.match(f.detail.textContent, /Play from 1:39/);
+});
+
+for (const ended of [false, true]) {
+  test("an unresolved next episode explains the choice over active video or reveals it after end: " + ended, async () => {
+    const f = await setup();
+    f.rows = async id => rows(id.endsWith(":1") ? direct : unindexed);
+    await open();
+    await press();
+    const video = document.createElement("video");
+    video.ended = ended;
+    f.player.appendChild(video);
+    const token = f.token;
+    f.web[0].options.onNextEpisode();
+    await flush();
+    await flush();
+    assert.deepEqual(f.starts, []);
+    assert.equal(f.player.classList.contains("hidden"), ended);
+    assert.match(f.detail.textContent, /choose another source/i);
+    if (!ended) {
+      assert.equal(f.token, token);
+      assert.equal(f.player.querySelector("video"), video);
+      assert.match(f.player.textContent, /back.*choose another source/i);
+    }
+  });
+}
+
+test("only an identified standalone movie may default to zero and a direct URL stays in the webview", async () => {
+  const f = await setup();
+  f.rows = async () => rows(unindexed);
+  for (const [route, type, id] of [["series", "series", "tt9"], ["movie", "series", "tt5"],
+    ["series", "movie", "tt9"], ["movie", "movie", "other"]]) {
+    f.metadata = { id, type, name: "Unresolved", videos: [] };
+    await open("#/detail/" + route + "/" + id);
+    await press();
+    assert.deepEqual(f.starts, []);
+  }
+  f.metadata = null;
+  await open("#/watch/movie/tt5?t=6");
+  await press();
+  assert.deepEqual(f.starts, [6]);
+  assert.ok(f.urls[0].endsWith("/0"));
+  f.rows = async () => rows({ ...direct, infoHash: true, fileIdx: null });
+  await open(episodeLink);
+  await press();
+  assert.equal(f.web[0].url, direct.url);
+  assert.equal(f.web[0].options.startSeconds, 94);
 });
 
 test("the viewer's first desktop play spends even a short film link and later plays resume",async()=>{

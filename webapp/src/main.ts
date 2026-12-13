@@ -265,7 +265,7 @@ function wireGlobalClicks(): void {
           const item = nativeWatchlistItems().find((row) => row.id === id && row.type === hit.node.dataset.type);
           if (!item || !setAccountWatchlist(item, false)) return;
         } else if (hit.node.dataset.kind === "cw") clearProgress(id);
-        else removeFromLibrary(id);
+        else if (!removeFromLibrary(id)) return;
         hit.node.closest(".card-wrap")?.remove();
       }
       return;

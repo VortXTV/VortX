@@ -3,7 +3,6 @@ import Foundation
 import Darwin
 import os
 
-/// Inactive until the embedded server lifecycle and all of its callers switch together.
 /// A session never consults a published media URL to find its control channel.
 final class ProtectedNzbControl: @unchecked Sendable {
     typealias Invoke = @convention(c) (UnsafePointer<UInt8>?, UInt32, UnsafePointer<UInt8>?, UInt32) -> UnsafeMutablePointer<CChar>?
@@ -28,7 +27,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
         let port: UInt16
         fileprivate let id: String
         private let current: OSAllocatedUnfairLock<Current?>
-        fileprivate func isCurrent() -> Bool {
+        func isCurrent() -> Bool {
             guard let check = current.withLock({ $0 }), check() else { return false }
             return current.withLock { $0 != nil }
         }
@@ -218,7 +217,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
 
     func attach(after previous: Owner, isCurrent: @escaping Current) async throws -> Owner {
         let attached = try await run { [self] in
-            guard let runtime, owner === previous, phase == .retired, isCurrent() else { throw Failure.retired }
+            guard let runtime, owner === previous, phase == .retired else { throw Failure.retired }
             return try bind(runtime: runtime, expected: previous.id, port: previous.port, isCurrent: isCurrent)
         }
         return try await delivered(attached)
@@ -283,8 +282,9 @@ final class ProtectedNzbControl: @unchecked Sendable {
 
     /// A failed attachment or a cancelled delivery can leave no owner in the caller's hands.
     /// This permits only a stop already requested for this client's verified runtime.
-    func retryFailedStop() async throws {
+    func retryFailedStop(ifPending: Bool = false) async throws {
         try await run(cleanup: true) { [self] in
+            if ifPending && (phase == .closed || phase == .fresh) { return }
             guard phase == .stopOnly, let runtime else { throw Failure.retired }
             try stopOnWorker(runtime)
         }
@@ -324,7 +324,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
     private enum Step: Sendable { case pending(String), done(Reply) }
 
     func create(_ bound: Owner, route: Route, request: Data, requestedBytes: Int64?, freeBytes: Int64?,
-                isCurrent: @escaping Current) async throws -> Created {
+                retainLease: Bool = false, isCurrent: @escaping Current) async throws -> Created {
         let operation = UUID()
         let payload = try await run { [self] in
             _ = try envelope("submit", bound)
@@ -390,10 +390,12 @@ final class ProtectedNzbControl: @unchecked Sendable {
                 try Task.checkCancellation()
                 guard ContinuousClock.now < deadline else { throw Failure.expired }
                 if case .done(let reply) = step {
-                    // The caller now owns explicit cancellation/removal. Release the slot
-                    // without another suspension between the delivery check and return.
-                    worker.async { [self] in
-                        if owner === bound { submissions[operation] = nil }
+                    // A mobile lease keeps its slot until an acknowledged close or retirement.
+                    // Undelivered requests still take the compensation path below.
+                    if !retainLease || reply.status != 200 {
+                        worker.async { [self] in
+                            if owner === bound { submissions[operation] = nil }
+                        }
                     }
                     return Created(operation: operation, reply: reply)
                 }
@@ -441,6 +443,14 @@ final class ProtectedNzbControl: @unchecked Sendable {
         try confirm(command, key == nil ? "cancelled" : "removed")
     }
 
+    func closeLease(_ bound: Owner, operation: UUID) async throws {
+        try await run(cleanup: true) { [self] in
+            guard owner === bound, phase == .active, let state = submissions[operation] else { return }
+            if state == .sent { submissions[operation] = .cleanup(ticket: nil, cancel: true) }
+            guard settle(bound, operation: operation) else { throw Failure.unavailable }
+        }
+    }
+
     func cancel(_ bound: Owner, operation: UUID) async throws {
         try await run(cleanup: true) { [self] in try end(bound, operation: operation, key: nil) }
     }
@@ -475,8 +485,9 @@ final class ProtectedNzbControl: @unchecked Sendable {
     }
 
     /// This acknowledgement never settles a legacy on-disk forget.
-    func forgetMemory(_ bound: Owner) async throws {
+    func forgetMemory(_ bound: Owner, isCurrent: @escaping Current = { true }) async throws {
         try await run { [self] in
+            guard isCurrent() else { throw Failure.retired }
             let result = try send(envelope("forgetMemory", bound))
             guard Set(result.fields.keys) == ["kind", "scope"], try result.text("kind") == "forgotten",
                   try result.text("scope") == "ownerMemory" else { throw Failure.invalid }

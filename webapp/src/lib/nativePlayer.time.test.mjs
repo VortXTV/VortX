@@ -13,6 +13,7 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 const bridge = globalThis.__nativeTime = { progress: null, paused: [] };
 const mocks = {
   "./desktop": `const s = globalThis.__nativeTime;
+    export const torrentFile = stream => stream;
     export const playTorrent = async () => true;
     export const stopTorrent = async () => {};
     export const seekNative = async () => {};
@@ -90,7 +91,7 @@ async function open() {
   host.id = "player";
   dom.document.body.appendChild(host);
   bridge.host = host;
-  await playNative({ infoHash: "a" }, "Clock", { item: { id: "tt1", type: "movie", name: "Clock" } });
+  await playNative({ infoHash: "a".repeat(40) }, "Clock", { item: { id: "tt1", type: "movie", name: "Clock" } });
   bridge.progress({ positionMs: 600_000, durationMs: 3_000_000 });
   const chrome = () => host.querySelectorAll(".player-close, .player-title, .native-transport");
   return {

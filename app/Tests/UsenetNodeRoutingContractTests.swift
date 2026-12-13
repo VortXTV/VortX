@@ -71,6 +71,11 @@ private enum UsenetNodeRoutingContractTests {
               && server.contains("return NodeServer.nativeBaseURL")
               && server.contains("return VortxNativeServer.publishedBaseURL")
               && !server.contains("NodeServer.discoveredPort") && !server.contains("nativeTransportSelected"))
+        check("protected mode excludes all legacy NZB endpoints and refuses a new cloud claim",
+              server.contains("if VortxNativeServer.protectedSession != nil { return nil }")
+              && resolver.contains("session.binding(for: admission)")
+              && resolver.contains("attempt.route == .addonNNTP")
+              && coordinator.contains("if UsenetLocalResolver.usesProtectedControl { return nil }"))
         check("resolver posts the selected local NZB contract and never generic embedded", resolver.contains("StremioServer.usenetEndpoint")
               && resolver.contains("UsenetNodeClient.createStream") && nodeClient.contains("\"nzbUrls\": nzbURLs")
               && !resolver.contains("let base = StremioServer.embedded"))

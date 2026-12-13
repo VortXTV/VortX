@@ -1,9 +1,19 @@
 package com.vortx.android.player
 
 import com.vortx.android.cast.CastConfirmedProgress
+import com.vortx.android.model.Playable
+import com.vortx.android.model.cwItemIsFinished
 
 /** Ephemeral mounted timeline identity. This is not a persisted account/schema field. */
-data class PlayerProgressSnapshot(val owner: String, val positionMs: Long, val durationMs: Long)
+data class PlayerProgressSnapshot(
+    val owner: String,
+    val positionMs: Long,
+    val durationMs: Long,
+    internal val resumeOnly: Boolean = false,
+) {
+    // Unknown duration persists the real resume point without granting a watch on report or disposal.
+    internal val historyDurationMs: Long get() = if (resumeOnly) 0L else durationMs
+}
 
 /** The phone and TV final caches retain the same owner-qualified pair delivered by the real player. */
 internal class PlaybackProgressCache(
@@ -16,16 +26,17 @@ internal class PlaybackProgressCache(
     val durationMs: Long get() = snapshot?.durationMs ?: 0L
     fun report(point: PlayerProgressSnapshot) {
         snapshot = point
-        sessions.report(handle, point.positionMs, point.durationMs)
+        sessions.report(handle, point.positionMs, point.historyDurationMs)
     }
     fun end(onDurableWatch: (com.vortx.android.data.DurableWatchedPlaybackReceipt) -> Unit = {}) {
-        sessions.end(handle, positionMs, durationMs, onDurableWatch)
+        sessions.end(handle, positionMs, snapshot?.historyDurationMs ?: 0L, onDurableWatch)
     }
 }
 
 /** Shared by the production Cast callback, local tick and final-dispose/intentional-exit paths. */
 internal class PlayerProgressTimeline(
     private val owner: String,
+    private val originalPlaybackOwner: PlaybackOwnerToken?,
     private val admitted: () -> Boolean,
     private val valid: (Long, Long) -> Boolean,
     private val emit: (PlayerProgressSnapshot) -> Unit,
@@ -35,6 +46,8 @@ internal class PlayerProgressTimeline(
     private var awaitingLocalResume: Long? = null
     private var remoteProtected = false
     private var closed = false
+    private var lastPublished: PlayerProgressSnapshot? = null
+    private var confirmedLocal: PlayerProgressSnapshot? = null
     private var resumeGeneration = 0L
     internal class LocalResumeTicket internal constructor(
         val owner: String, val engine: Any, val generation: Long, val baseline: Any, val targetMs: Long,
@@ -66,8 +79,14 @@ internal class PlayerProgressTimeline(
         flushRemote()
     }
     private fun flushRemote() { remote?.let(::publish) }
-    private fun publish(point: PlayerProgressSnapshot) {
-        if (!closed && admitted() && valid(point.positionMs, point.durationMs)) emit(point)
+    private fun publish(point: PlayerProgressSnapshot, confirmed: Boolean = false) {
+        if (closed || !admitted() || !valid(point.positionMs, point.durationMs)) return
+        confirmedLocal = point.takeIf { confirmed }
+        // The terminal callback, an explicit exit and disposal can all see the same mounted point.
+        // A promotion at the same position is distinct because resumeOnly changes.
+        if (lastPublished == point) return
+        lastPublished = point
+        emit(point)
     }
     /** Capture the actual engine's pre-seek state, before issuing the returned-point seek. */
     fun beginLocalResume(engine: Any, baseline: Any): LocalResumeTicket? {
@@ -85,16 +104,42 @@ internal class PlayerProgressTimeline(
         remoteProtected = false
         awaitingLocalResume = null
         localResumeTicket = null
-        publish(PlayerProgressSnapshot(owner, positionMs, durationMs))
+        local(positionMs, durationMs)
         return true
     }
     fun local(positionMs: Long, durationMs: Long, buffering: Boolean = false) {
         // Periodic samples cannot acknowledge a seek: the real engine/generation receipt above does.
         if (closed || remoteActive || remoteProtected || buffering) return
-        publish(PlayerProgressSnapshot(owner, positionMs, durationMs))
+        // A cut can arrive after a legitimate tick has already crossed the watched threshold.
+        val resumeOnly = durationMs > 0L && cwItemIsFinished("series", positionMs.toFloat() / durationMs, 0, 0)
+        publish(PlayerProgressSnapshot(owner, positionMs, durationMs, resumeOnly))
     }
     fun finish(positionMs: Long, durationMs: Long) {
-        if (remoteProtected) flushRemote() else local(positionMs, durationMs)
+        if (remoteProtected) flushRemote() else publish(PlayerProgressSnapshot(owner, positionMs, durationMs), confirmed = true)
+    }
+    fun exit(state: PlayerState, playable: Playable, viewerExit: Boolean = false) {
+        when {
+            remoteProtected -> flushRemote()
+            confirmedLocal != null || state.isRejectedPlayerEnd(playable) -> return
+            viewerExit && !state.hasError && !state.hasEnded && state.engineFallbackReason == null ->
+                finish(state.positionMs, state.durationMs)
+            else -> local(state.positionMs, state.durationMs)
+        }
+    }
+    fun retryPositionMs(state: PlayerState, playable: Playable, admittedPositionMs: Long? = null): Long {
+        val current = (admittedPositionMs ?: state.positionMs).coerceAtLeast(0L)
+        if (!state.isRejectedPlayerEnd(playable)) return current
+        // The admitted local clock can include a seek after the last history tick. Only a confirmed
+        // receiver still owning this timeline can override it, including during Cast handback.
+        return lastPublished?.takeIf { admittedPositionMs == null || (remoteProtected && remote == it) }
+            ?.positionMs ?: current
+    }
+    fun scrobbleStopProgress(rejected: Boolean): Double? {
+        // A real Back closes timeline admission before disposal. Only an owner change revokes this token.
+        if (originalPlaybackOwner?.isActive != true) return null
+        val point = if (remoteProtected) remote?.takeIf { it == lastPublished } else confirmedLocal
+        return if (rejected || point == null || point.durationMs <= 0L) 0.0
+        else point.positionMs.toDouble() / point.durationMs * 100.0
     }
     fun close() { closed = true; localResumeTicket = null }
 }

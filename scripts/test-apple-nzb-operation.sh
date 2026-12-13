@@ -6,6 +6,11 @@ nzb_operation_dir=$(mktemp -d app/build/apple-nzb-operation.XXXXXX)
 printf 'Apple NZB operation evidence: %s\n' "$nzb_operation_dir"
 baseline_flag=()
 additional_sources=()
+protected_test=0
+if [[ ${1:-} == --protected ]]; then
+  protected_test=1
+  shift
+fi
 warm_baseline=""
 fallback_baseline=""
 if [[ ${1:-} == --warm-baseline ]]; then
@@ -167,6 +172,64 @@ if [[ $# -eq 0 && -z $warm_baseline && -z $fallback_baseline ]]; then
   rg -Fq 'oldLease?.close()' "$nzb_operation_dir/hooks.swift"
   rg -Fq 'UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)' app/SourcesShared/DebridResolver.swift
   rg -Fq 'savedServers' "$nzb_operation_dir/resolver.swift"
+fi
+if [[ $protected_test == 1 ]]; then
+  # Keep production lifecycle, owner checks, provider routing and request parsing. Only the
+  # linked C ABI, filesystem root and the surrounding app services are inert on the host.
+  sed '1d;$d;/^import VortxEngine$/d;s/ProtectedNzbControl.linked()/MobileProbe.linked()/g;s/NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first/ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]/g' \
+    app/SourcesShared/VortxNativeServer.swift > "$nzb_operation_dir/MobileServer.swift"
+  {
+    printf '%s\n' 'import Foundation' 'import os'
+    sed -n '/^private final class Fixture:/,/^}/p' app/Tests/ProtectedNzbControlTests.swift | sed '1s/private //'
+    printf '%s\n' 'extension UsenetProviderStore {' '@MainActor'
+    sed -n '/^    static func save(_ list: UsenetProviderServerList, ownerCapture/,/^    }/p' app/SourcesShared/UsenetProvider.swift
+    sed -n '/^    private static func releaseIdentities(/,/^    }/p' app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' '@MainActor'
+    sed -n '/^    static func clear(ownerCapture/,/^    }/p' app/SourcesShared/UsenetProvider.swift
+    printf '%s\n' '}' 'enum StremioServer {' 'static var nativeTransportBase: String? { VortxNativeServer.publishedBaseURL }'
+    sed -n '/    static var usenetEndpoint:/,/^    }/p' app/SourcesShared/StremioServer.swift
+    printf '%s\n' '}'
+    # Read through the common AV/Aether/MPV coordinator, then exercise the
+    # delayed MPV load after the first-mount read has already returned.
+    printf '%s\n' '@MainActor final class SurfaceFixture {' 'weak var nativePlaybackLease: UsenetNodeClient.OperationLease?' \
+      'private var requestedPlayURL: URL?'
+    sed -n '/^        var playUrl : URL?/,/^        var playHeaders:/p' app/Sources/Player/MPVMetalPlayerView.swift | sed '$d'
+    printf '%s\n' 'var player: (any PlayerEngine)?' \
+      'var onPropertyChange: ((any PlayerEngine, String, Any?, PlayerLoadToken) -> Void)?'
+    sed -n '/^        func propertyChange(propertyName:/,/^        }/p' app/Sources/Player/MPVMetalPlayerView.swift
+    printf '%s\n' '}' 'typealias PlayerLoadToken = Int' 'enum PlayerLoadProvenanceState {'
+    sed -n '/^    static func accepts(callbackToken:/,/^    }/p' app/SourcesShared/CoreModels.swift
+    printf '%s\n' '}' '@MainActor protocol PlayerEngine { var activeLoadToken: PlayerLoadToken? { get } }' \
+      '@MainActor class TestEngine: PlayerEngine { let activeLoadToken: Int? = 1; var nativeMediaAdmission: (@Sendable () -> Bool)? }' \
+      'final class AVPlayerEngineController: TestEngine {}' 'final class MPVMetalViewController: TestEngine {}'
+    printf '%s\n' '@MainActor final class DelayedMountFixture {' \
+      'weak var nativePlaybackLease: UsenetNodeClient.OperationLease?' 'var playUrl: URL?' 'var loaded: URL?' \
+      'var playStartOrigin: Double?' 'var playHeaders: [String: String]?' 'var playUrlLive = false' \
+      'var playAudioSidecarURL: URL?' 'func configureLoadStartOrigin(seconds: Double) {}' \
+      'func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?) { loaded = url }' \
+      'weak var acceptedPlaybackLease: UsenetNodeClient.OperationLease?'
+    sed -n '/^    private func admitsNativeLoad(/,/^    }/p' app/Sources/Player/MPVMetalViewController.swift | sed '1s/private //'
+    printf '%s\n' 'func mount() {'
+    sed -n '/^        if let url = playUrl[ ,]/,/^        }/p' app/Sources/Player/MPVMetalViewController.swift
+    printf '%s\n' '}' '}'
+    printf '%s\n' '@MainActor final class AVAdmissionFixture {' \
+      'var nativeMediaAdmission: (@Sendable () -> Bool)?' 'var nextNativeMediaAdmission: (@Sendable () -> Bool)?' \
+      'var lastLoadURL: URL?' 'let activeLoadToken = 1' 'let itemGeneration: UInt64 = 1'
+    sed -n '/^    private func admitNativeLoad(/,/^    }/p; /^    private func pendingLoadIsCurrent(/,/^    }/p' \
+      app/Sources/Player/AVPlayerEngine.swift | sed 's/private func /func /;s/loadToken: PlayerLoadToken/loadToken: Int/'
+    printf '%s\n' '}'
+  } > "$nzb_operation_dir/ProtectedFixture.swift"
+  nice -n 15 xcrun swiftc "${swift_flags[@]}" "${baseline_flag[@]}" \
+    -D VORTX_ENGINE_SERVER -D VORTX_PROTECTED_CONTROL_TEST \
+    app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" "${additional_sources[@]}" \
+    app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/ProtectedNzbControl.swift app/SourcesShared/ProtectedNzbSession.swift \
+    "$nzb_operation_dir/ProtectedFixture.swift" "$nzb_operation_dir/MobileServer.swift" \
+    app/Tests/AppleProtectedNzbIntegrationTests.swift -o "$nzb_operation_dir/embedded"
+  export VORTX_TEST_NATIVE_CACHES="$PWD/$nzb_operation_dir"
+  "$nzb_operation_dir/embedded"
+  "$nzb_operation_dir/embedded" --vortx-protected-usenet-control -stremiox-no-server
+  "$nzb_operation_dir/embedded" --vortx-protected-usenet-control
+  exit 0
 fi
 nice -n 15 xcrun swiftc "${swift_flags[@]}" "${baseline_flag[@]}" \
   app/SourcesShared/NativeTransportPolicy.swift "$nzb_operation_dir/client.swift" \

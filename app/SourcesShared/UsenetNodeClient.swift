@@ -72,8 +72,39 @@ enum UsenetNodeClient {
         return "resolver_error"
     }
 
+    private static func legacyControlBase(_ base: String) -> URL? {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        guard VortxNativeServer.protectedSession == nil else { return nil }
+        #endif
+        return NativeTransportPolicy.localControlBase(base)
+    }
+
     struct Endpoint: Sendable, Equatable {
         let base: String
+    }
+
+    /// A native binding has no HTTP control address, even while its media port is live.
+    enum Channel: Sendable {
+        case legacy(Endpoint)
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        case native(ProtectedNzbSession.Binding)
+        #endif
+    }
+
+    enum PlaybackSource {
+        case mounted
+        case incoming(OperationLease?)
+
+        func lease(mounted: @autoclosure () -> OperationLease?) -> OperationLease? {
+            switch self {
+            case .mounted: return mounted()
+            case .incoming(let lease): return lease
+            }
+        }
+
+        func admits(_ url: URL, mounted: @autoclosure () -> OperationLease?) -> Bool {
+            OperationLease.admitsMedia(url, lease: lease(mounted: mounted()))
+        }
     }
 
     struct Selection: Sendable {
@@ -331,7 +362,7 @@ enum UsenetNodeClient {
     }
 
     static func releaseOutcomesLookup(base: String, lookup: OutcomeLookup, session: URLSession) async -> OutcomeLookupResult {
-        guard let origin = NativeTransportPolicy.localControlBase(base) else { return .failed }
+        guard let origin = legacyControlBase(base) else { return .failed }
         switch await advertisesReleaseOutcomes(origin: origin, session: session) {
         case false?: return .notAdvertised
         case nil: return .failed
@@ -364,7 +395,7 @@ enum UsenetNodeClient {
     }
 
     static func releaseOutcomesForget(base: String, session: URLSession) async -> OutcomeForgetResult {
-        guard let origin = NativeTransportPolicy.localControlBase(base) else { return .failed }
+        guard let origin = legacyControlBase(base) else { return .failed }
         switch await advertisesReleaseOutcomes(origin: origin, session: session) {
         case false?: return .notAdvertised
         case nil: return .failed
@@ -399,9 +430,13 @@ enum UsenetNodeClient {
             private var waiting: [CheckedContinuation<Void, Never>] = []
 
             func add(_ lease: OperationLease) { lock.withLock { live[lease.id] = Entry(lease: lease) } }
-            func remove(_ id: String) { lock.withLock { live[id] = nil } }
+            func beginCancel(_ id: String) {
+                lock.withLock {
+                    live[id] = nil
+                    cancelling += 1
+                }
+            }
             var leases: [OperationLease] { lock.withLock { live.values.compactMap(\.lease) } }
-            func cancelStarted() { lock.withLock { cancelling += 1 } }
             func cancelEnded() {
                 let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
                     cancelling -= 1
@@ -436,30 +471,78 @@ enum UsenetNodeClient {
             await registry.settled()
         }
 
-        let id = UUID().uuidString.lowercased()
+        let id: String
         private let lock = NSLock()
         private var closed = false
+        private var mediaURL: URL?
+
+        /// A matching loopback address alone says nothing about who launched a
+        /// stream. Keep only the issued media URL in its original in-memory lease.
+        static func nativeAdmission(for url: URL, lease: OperationLease?) -> (@Sendable () -> Bool)? {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            if VortxNativeServer.protectedSession != nil, url.path == "/nzb/stream",
+               ["127.0.0.1", "localhost", "::1", "[::1]"].contains(url.host?.lowercased() ?? "") {
+                return { [weak lease] in
+                    guard let lease else { return false }
+                    return lease.lock.withLock { lease.mediaURL == url && !lease.closed } && lease.transportIsCurrent()
+                }
+            }
+            #endif
+            return nil
+        }
+
+        static func admitsMedia(_ url: URL, lease: OperationLease?) -> Bool {
+            nativeAdmission(for: url, lease: lease)?() != false
+        }
+
+        fileprivate func bindMedia(_ url: URL) { lock.withLock { mediaURL = url } }
+
         private var monitor: Task<Void, Never>?
         private var closeObservers: [@Sendable () -> Void] = []
-        private let origin: URL
-        private let cleanupSession: URLSession
+        private let cleanup: @Sendable () async -> Void
         private let ownerIsCurrent: @Sendable () async -> Bool
+        private let transportIsCurrent: @Sendable () -> Bool
 
-        fileprivate init(origin: URL, session: URLSession,
-                         ownerIsCurrent: @escaping @Sendable () async -> Bool) {
-            self.origin = origin
-            // The resolver closes its request session on return. Cleanup must outlive that session
-            // and must not inherit the cancelled create task's cancellation state.
-            let configuration = session.configuration
-            configuration.timeoutIntervalForRequest = 3
-            configuration.timeoutIntervalForResource = 3
-            cleanupSession = URLSession(configuration: configuration)
+        fileprivate init(operation: UUID, ownerIsCurrent: @escaping @Sendable () async -> Bool,
+                         transportIsCurrent: @escaping @Sendable () -> Bool,
+                         cleanup: @escaping @Sendable () async -> Void) {
+            self.id = operation.uuidString.lowercased()
             self.ownerIsCurrent = ownerIsCurrent
+            self.transportIsCurrent = transportIsCurrent
+            self.cleanup = cleanup
             Self.registry.add(self)
         }
 
+        fileprivate convenience init(origin: URL, session: URLSession,
+                                     ownerIsCurrent: @escaping @Sendable () async -> Bool) {
+            let operation = UUID()
+            let id = operation.uuidString.lowercased()
+            let cancelURL = origin.appendingPathComponent("nzb/operations/\(id)/cancel")
+            // Cleanup must outlive the resolver's request session.
+            let configuration = session.configuration
+            configuration.timeoutIntervalForRequest = 3
+            configuration.timeoutIntervalForResource = 3
+            let session = URLSession(configuration: configuration)
+            self.init(operation: operation, ownerIsCurrent: ownerIsCurrent, transportIsCurrent: { true }) {
+                defer { session.invalidateAndCancel() }
+                var request = URLRequest(url: cancelURL)
+                request.httpMethod = "POST"
+                request.timeoutInterval = 3
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                // Idempotent UUID cancellation also tombstones an unknown key. Retry only the same
+                // operation, boundedly, if a transient loopback failure loses the acknowledgement.
+                for attempt in 0..<3 {
+                    if let (_, response) = try? await session.data(for: request, delegate: NoRedirects()),
+                       (response as? HTTPURLResponse)?.statusCode == 204 { return }
+                    if attempt < 2 { try? await Task.sleep(for: .milliseconds(250)) }
+                }
+            }
+        }
+
         static func == (lhs: OperationLease, rhs: OperationLease) -> Bool { lhs === rhs }
-        var isClosed: Bool { lock.withLock { closed } }
+        // A revoked transport is unusable immediately, even before the monitor
+        // wakes to clean up the native operation and notify observers.
+        var isClosed: Bool { lock.withLock { closed } || !transportIsCurrent() }
 
         /// A consumer can retire its queued/paused work when authority closes. Never capture this
         /// lease in the observer; capture the consumer weakly. Callbacks run outside the lock and
@@ -474,12 +557,12 @@ enum UsenetNodeClient {
         }
 
         fileprivate func startMonitoring() {
-            let check = ownerIsCurrent
+            let check = ownerIsCurrent, transport = transportIsCurrent
             lock.withLock {
                 guard !closed else { return }
                 monitor = Task.detached { [weak self] in
                     while !Task.isCancelled {
-                        guard await check() else { self?.close(); return }
+                        guard await check(), transport() else { self?.close(); return }
                         // Never hold the lease across a suspension: otherwise the monitor itself
                         // would prevent the final prepared/ref release from retiring the operation.
                         guard self != nil else { return }
@@ -492,7 +575,7 @@ enum UsenetNodeClient {
         /// Revalidate captured authority immediately before a consumer adopts the operation.
         /// `isClosed` alone is a state check, not a substitute for this admission check.
         func validateOwner() async throws {
-            guard !Task.isCancelled, !isClosed, await ownerIsCurrent(), !isClosed, !Task.isCancelled else {
+            guard !Task.isCancelled, !isClosed, await ownerIsCurrent(), transportIsCurrent(), !isClosed, !Task.isCancelled else {
                 close()
                 throw CancellationError()
             }
@@ -508,6 +591,7 @@ enum UsenetNodeClient {
         func close() {
             let observers = lock.withLock { () -> [@Sendable () -> Void]? in
                 guard !closed else { return nil }
+                Self.registry.beginCancel(id)
                 closed = true
                 monitor?.cancel()
                 monitor = nil
@@ -517,28 +601,11 @@ enum UsenetNodeClient {
             }
             guard let observers else { return }
             let registry = Self.registry
-            registry.remove(id)
-            // Counted before the cancel is sent, so an account boundary that closed this lease waits for it.
-            registry.cancelStarted()
             for observer in observers { observer() }
-            let session = cleanupSession
-            let cancelURL = origin.appendingPathComponent("nzb/operations/\(id)/cancel")
+            let cleanup = self.cleanup
             Task.detached(priority: .utility) {
-                defer {
-                    session.invalidateAndCancel()
-                    registry.cancelEnded()
-                }
-                var request = URLRequest(url: cancelURL)
-                request.httpMethod = "POST"
-                request.timeoutInterval = 3
-                request.cachePolicy = .reloadIgnoringLocalCacheData
-                // Idempotent UUID cancellation also tombstones an unknown key. Retry only the same
-                // operation, boundedly, if a transient loopback failure loses the acknowledgement.
-                for attempt in 0..<3 {
-                    if let (_, response) = try? await session.data(for: request, delegate: NoRedirects()),
-                       (response as? HTTPURLResponse)?.statusCode == 204 { return }
-                    if attempt < 2 { try? await Task.sleep(for: .milliseconds(250)) }
-                }
+                await cleanup()
+                registry.cancelEnded()
             }
         }
 
@@ -583,6 +650,57 @@ enum UsenetNodeClient {
         return true
     }
 
+    static func createStream(channel: Channel, addon: Bool, nzbURLs: [String], servers: [String],
+                             session: URLSession, timeout: TimeInterval, selection: Selection,
+                             onRelease: @escaping @Sendable (ReleaseReport) -> Void,
+                             segmentHealth: SegmentHealth,
+                             ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
+        switch channel {
+        case .legacy(let endpoint):
+            return try await createStream(endpoint: endpoint, nzbURLs: nzbURLs, servers: servers,
+                session: session, timeout: timeout, selection: selection, onRelease: onRelease,
+                segmentHealth: segmentHealth, ownerIsCurrent: ownerIsCurrent)
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        case .native(let binding):
+            guard selection.isValid else { throw ClientError.invalidSelector }
+            guard await ownerIsCurrent(), binding.isCurrent(), !Task.isCancelled else { throw CancellationError() }
+            let health = segmentHealth.enabled() ? segmentHealth : nil
+            let payload = try createBody(nzbURLs: nzbURLs, servers: servers, selection: selection,
+                                         health: health != nil, operation: nil)
+            let allowance = UsenetDiskAllowance.protectedRequest()
+            let created: ProtectedNzbControl.Created
+            do {
+                created = try await binding.create(route: addon ? .addon : .saved, body: payload,
+                                                   requested: allowance.requested, free: allowance.free)
+            } catch {
+                guard binding.isCurrent(), !Task.isCancelled, await ownerIsCurrent() else { throw CancellationError() }
+                throw ClientError.nativeUnavailable
+            }
+            // The adapter compensates a cancelled pending request. Only an actual
+            // success transfers the very same operation to playback and downloads.
+            let operation = created.operation
+            let lease: OperationLease? = created.reply.status == 200
+                ? OperationLease(operation: operation, ownerIsCurrent: ownerIsCurrent,
+                                 transportIsCurrent: { binding.isCurrent() },
+                                 cleanup: { await binding.cancel(operation) }) : nil
+            do {
+                guard await ownerIsCurrent(), binding.isCurrent(), !Task.isCancelled else { throw CancellationError() }
+                guard let media = URL(string: "http://127.0.0.1:\(binding.mediaPort)") else { throw ClientError.badResponse }
+                // No protected report may enter the unscoped legacy outcome store.
+                let stream = try await decodeCreate(origin: media, data: created.reply.body, code: created.reply.status,
+                                                    onRelease: nil, segmentHealth: health, lease: lease)
+                lease?.bindMedia(stream.url)
+                try await lease?.validateOwner()
+                lease?.startMonitoring()
+                return stream
+            } catch {
+                lease?.close()
+                throw error
+            }
+        #endif
+        }
+    }
+
     static func createStream(endpoint: Endpoint, nzbURLs: [String], servers: [String], session: URLSession,
                              timeout: TimeInterval, selection: Selection = Selection(),
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
@@ -601,7 +719,7 @@ enum UsenetNodeClient {
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
                              segmentHealth: SegmentHealth? = nil,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
-        guard let origin = NativeTransportPolicy.localControlBase(base) else { throw ClientError.unsafeEndpoint }
+        guard let origin = legacyControlBase(base) else { throw ClientError.unsafeEndpoint }
         try Task.checkCancellation()
         guard await ownerIsCurrent() else { throw CancellationError() }
         guard selection.isValid else { throw ClientError.invalidSelector }
@@ -649,20 +767,28 @@ enum UsenetNodeClient {
         _ = try? await session.data(for: request, delegate: NoRedirects())
     }
 
-    private static func postCreate(origin: URL, nzbURLs: [String], servers: [String], session: URLSession,
-                                   timeout: TimeInterval, selection: Selection,
-                                   onRelease: (@Sendable (ReleaseReport) -> Void)?,
-                                   segmentHealth: SegmentHealth?,
-                                   lease: OperationLease) async throws -> CreatedStream {
-        let createURL = origin.appendingPathComponent("nzb/create")
-        var body: [String: Any] = ["servers": servers, "nzbUrls": nzbURLs, "operationId": lease.id]
-        if segmentHealth != nil { body["segmentHealth"] = true }
+    private static func createBody(nzbURLs: [String], servers: [String], selection: Selection,
+                                   health: Bool, operation: String?) throws -> Data {
+        var body: [String: Any] = ["servers": servers, "nzbUrls": nzbURLs]
+        if let operation { body["operationId"] = operation }
+        if health { body["segmentHealth"] = true }
         if let index = selection.fileIdx { body["fileIdx"] = index }
         if let pattern = selection.fileMustInclude { body["fileMustInclude"] = pattern }
         if let episode = selection.episode {
             body["episode"] = ["season": episode.season, "episode": episode.episode]
         }
         guard let payload = try? JSONSerialization.data(withJSONObject: body) else { throw ClientError.badResponse }
+        return payload
+    }
+
+    private static func postCreate(origin: URL, nzbURLs: [String], servers: [String], session: URLSession,
+                                   timeout: TimeInterval, selection: Selection,
+                                   onRelease: (@Sendable (ReleaseReport) -> Void)?,
+                                   segmentHealth: SegmentHealth?,
+                                   lease: OperationLease) async throws -> CreatedStream {
+        let createURL = origin.appendingPathComponent("nzb/create")
+        let payload = try createBody(nzbURLs: nzbURLs, servers: servers, selection: selection,
+                                     health: segmentHealth != nil, operation: lease.id)
         var request = URLRequest(url: createURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -673,6 +799,13 @@ enum UsenetNodeClient {
         try Task.checkCancellation()
         try await lease.validateOwner()
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return try await decodeCreate(origin: origin, data: data, code: code, onRelease: onRelease,
+                                      segmentHealth: segmentHealth, lease: lease)
+    }
+
+    private static func decodeCreate(origin: URL, data: Data, code: Int,
+                                     onRelease: (@Sendable (ReleaseReport) -> Void)?,
+                                     segmentHealth: SegmentHealth?, lease: OperationLease?) async throws -> CreatedStream {
         onRelease?(releaseReport(statusCode: code, body: data))
         if code == 422 {
             // A 422 also covers a selector with no matching file. Do not turn every native refusal
@@ -695,7 +828,7 @@ enum UsenetNodeClient {
             }
             throw ClientError.createFailed(code)
         }
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let lease, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let key = object["key"] as? String, !key.isEmpty else { throw ClientError.badResponse }
         // A stream key is one opaque value, never additional query parameters or a fragment.
         let keyCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
@@ -847,6 +980,12 @@ enum UsenetDiskAllowance {
     static func current() -> Int64? {
         let stored = (UserDefaults.standard.object(forKey: settingKey) as? NSNumber)?.int64Value
         return bytes(stored: stored, freeDisk: freeDiskBytes())
+    }
+
+    static func protectedRequest() -> (requested: Int64?, free: Int64?) {
+        let stored = (UserDefaults.standard.object(forKey: settingKey) as? NSNumber)?.int64Value
+        let free = freeDiskBytes().map { max(0, $0) }
+        return (stored.map { $0 == unlimitedSentinel ? (free ?? 0) / 2 : max(0, $0) }, free)
     }
 
     private static func freeDiskBytes() -> Int64? {

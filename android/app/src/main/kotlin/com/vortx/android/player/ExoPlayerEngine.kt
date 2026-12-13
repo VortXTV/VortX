@@ -354,7 +354,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val (audio, subs) = if (tracks != null) mapTracks(tracks) else current.audioTracks to current.subtitleTracks
         _state.value = current.copy(
             positionMs = player.currentPosition.coerceAtLeast(0L),
-            durationMs = player.duration.let { if (it == C.TIME_UNSET) 0L else it },
+            durationMs = current.observedDurationMs(player.duration),
             bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L),
             isPaused = !player.playWhenReady,
             isBuffering = buffering,

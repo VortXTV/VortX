@@ -286,6 +286,7 @@ struct RemoteConfigData: Decodable {
         }
         let sourceOrderComparison: OptionalSwitch?
         let sourceGradeComparison: OptionalSwitch?
+        let protectedUsenetControl: OptionalSwitch?
         let usenetSegmentHealth: OptionalSwitch?
         // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
         // Settings); a remote false stops it on every Apple TV without a build. Android reads the same key.
@@ -712,7 +713,14 @@ actor RemoteConfig {
     /// shipping-correct.
     nonisolated(unsafe) private static var _snapshot: ResolvedConfig = .baked
     nonisolated(unsafe) private static var subtitleContributionRevision: UInt64 = 0
+    nonisolated(unsafe) private static var protectedControlRevision = UUID()
     private static let snapshotLock = NSLock()
+
+    static var protectedUsenetGate: UUID? {
+        snapshotLock.lock(); defer { snapshotLock.unlock() }
+        return _snapshot.isFeatureOn("protectedUsenetControl", default: false) ? protectedControlRevision : nil
+    }
+
     static var snapshot: ResolvedConfig {
         snapshotLock.lock(); defer { snapshotLock.unlock() }
         return _snapshot
@@ -774,6 +782,10 @@ actor RemoteConfig {
             _snapshot.subtitleUploadMaxBytes != resolved.subtitleUploadMaxBytes ||
             _snapshot.endpoint("subtitles") != resolved.endpoint("subtitles") {
             subtitleContributionRevision &+= 1
+        }
+        if _snapshot.isFeatureOn("protectedUsenetControl", default: false) !=
+            resolved.isFeatureOn("protectedUsenetControl", default: false) {
+            protectedControlRevision = UUID()
         }
         _snapshot = resolved
         snapshotLock.unlock()
@@ -1122,6 +1134,7 @@ actor RemoteConfig {
             put("bingePrefetchHandoff", f.bingePrefetchHandoff)
             put("sourceOrderComparison", f.sourceOrderComparison?.value)
             put("sourceGradeComparison", f.sourceGradeComparison?.value)
+            put("protectedUsenetControl", f.protectedUsenetControl?.value)
             put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
             put("ambientScreen", f.ambientScreen)
         }

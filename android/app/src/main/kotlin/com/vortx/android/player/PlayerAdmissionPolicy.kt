@@ -10,16 +10,28 @@ private val knownAudioLanguageCodes: Set<String> = Locale.getISOLanguages().toSe
         setOf("fre", "ger", "chi", "dut", "gre", "cze", "rum", "slo", "per", "ice", "mac", "alb", "arm", "geo", "baq", "wel", "may", "bur", "fil", "pob", "scc", "scr")
 }
 
+/** A decoder can clear its duration when retiring a file. A new file starts with a fresh PlayerState. */
+internal fun PlayerState.observedDurationMs(sampleMs: Long): Long =
+    if (sampleMs > 0L) sampleMs else durationMs
+
 internal fun isJunkPlayerDuration(durationMs: Long, playable: Playable): Boolean {
-    if (playable.isTrailer || durationMs <= 0L) return false
+    if (playable.isLive || playable.isTrailer || durationMs <= 0L) return false
     return durationMs < minimumPlausibleRuntimeMs(playable)
 }
 
 internal fun isJunkPlayerEof(positionMs: Long, durationMs: Long, playable: Playable): Boolean {
-    if (playable.isTrailer) return false
+    if (playable.isLive || playable.isTrailer) return false
     val minimum = minimumPlausibleRuntimeMs(playable)
-    return positionMs < minimum && (playable.expectedDurationMs > 0L || durationMs < minimum)
+    if (durationMs <= 0L) return positionMs < minimum
+    if (durationMs < minimum) return true
+    // Match Apple's PlaybackCompletionEvidence against the actual cut, even when metadata is absent.
+    val tailMs = (durationMs / 100L).coerceIn(2_000L, 30_000L)
+    return positionMs < durationMs - tailMs
 }
+
+/** Manual selections can exit before a mismatch verdict. Back at the same position is still valid. */
+internal fun PlayerState.isRejectedPlayerEnd(playable: Playable): Boolean =
+    hasEnded && isJunkPlayerEof(positionMs, durationMs, playable)
 
 private fun minimumPlausibleRuntimeMs(playable: Playable): Long {
     val expected = playable.expectedDurationMs
@@ -31,7 +43,7 @@ private fun minimumPlausibleRuntimeMs(playable: Playable): Long {
 
 /** Local, cast, and exit writes use the same ratio-poisoning policy, even for a manually chosen file. */
 internal fun canReportPlayerProgress(playable: Playable, positionMs: Long, durationMs: Long): Boolean =
-    !playable.isTrailer && positionMs >= 0L && durationMs > 0L && !isJunkPlayerDuration(durationMs, playable)
+    !playable.isTrailer && positionMs >= 0L && durationMs > 0L && durationMs >= minimumPlausibleRuntimeMs(playable)
 
 internal enum class MountedAudioVerdict { PENDING, ACCEPTED, WRONG, UNVERIFIED }
 

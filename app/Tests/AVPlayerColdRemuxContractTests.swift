@@ -73,6 +73,9 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
 }
 /* HOLDER */
 @MainActor final class FixtureEngine {
+ func retireSubtitleContributionLoad() {}
+ func publishSubtitleContributionLoad(for token: PlayerLoadToken) {}
+ var nativeMediaAdmission: (@Sendable () -> Bool)?
  var coldLocalRemuxPreparation: AVPlayerColdRemuxPreparation?
  var coldLocalRemuxMountTask: Task<Void,Never>?
  var remuxHLSServer: VortXRemuxHLSServer?
@@ -124,6 +127,14 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
   check(timeoutCounter.read() == 1,"original startup timeout callback reaches adopted cold mount")
   if isBaseline { print("BASELINE \(failures) failures / \(count) checks"); exit(failures == 1 ? 1 : 2) }
 
+  let revoked = FixtureEngine(); let blocked = FactoryPlan(); VortXRemuxHLSServer.store.set("revoked",blocked)
+  revoked.nativeMediaAdmission = { true }
+  launch(revoked,key:"revoked"); await waitFor { blocked.snapshot().entered }
+  revoked.nativeMediaAdmission = { false }
+  blocked.release.signal()
+  await waitFor { blocked.snapshot().made && revoked.coldLocalRemuxMountTask == nil }
+  check(blocked.server.snapshot().0 == 0 && revoked.attaches == 0 && revoked.errors.isEmpty,
+        "revoked native lease cannot start a delayed local remux or attach a player item")
   let stopped = FixtureEngine(); let late = FactoryPlan(); VortXRemuxHLSServer.store.set("stopped",late)
   launch(stopped,key:"stopped"); await waitFor { late.snapshot().entered }
   stopped.cancelColdLocalRemuxPreparation(); stopped.activeLoadToken = nil; stopped.itemGeneration += 1

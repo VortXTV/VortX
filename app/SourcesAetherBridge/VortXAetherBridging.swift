@@ -68,6 +68,9 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     /// The text of the active subtitle cue at the displayed frame, or nil when none is showing.
     var onSubtitleText: ((String?) -> Void)? { get set }
 
+    /// Recheck the caller's authority when the next queued load actually enters the engine.
+    @objc optional func authoriseNextLoad(_ current: @escaping () -> Bool)
+
     /// Opens a source. `startPosition` nil starts at the beginning; `autoplay` false holds the session paused
     /// until `play()`. The completion runs once, with nil on success, or an error in
     /// `VortXAetherBridgeErrorDomain` (`cancelled` when a newer load, `cancelLoad()` or `stop()` replaced it).
@@ -77,15 +80,17 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     func play()
     func pause()
     func stop()
-    func seek(to seconds: Double, completion: (() -> Void)?)
+    /// `exact` true lands on `seconds` even on the route that otherwise lands on a nearby keyframe (AV1
+    /// decoded in software); use it for a skip past an intro or credits and a chapter jump, not a scrub.
+    func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?)
     func setRate(_ rate: Double)
     func setVideoSize(_ mode: String)
     /// Seconds; positive presents audio later than video. The engine clamps to +/-2 s.
     func setAudioDelay(_ seconds: Double)
     /// 0...1.
     var volume: Double { get set }
-    /// Whether playback may go on once the app leaves the foreground (iOS: Picture in Picture and background
-    /// audio; tvOS: Picture in Picture keepalive). Starts at the engine's own default, on.
+    /// Whether playback may go on once the app leaves the foreground (iOS: background audio, a native video's
+    /// sound included; tvOS: Picture in Picture keepalive). Starts at the engine's own default, on.
     var keepsPlayingInBackground: Bool { get set }
 
     var currentTime: Double { get }

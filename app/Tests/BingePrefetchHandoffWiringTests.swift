@@ -226,6 +226,10 @@ private enum BingePrefetchHandoffWiringTests {
                        "ScrobbleCoordinator.shared.playbackStopped(", "autoAdvance()"] {
             expect(precedes(tvEOF, tvPremature, effect), "Apple TV's premature-end guard runs before \(effect)")
         }
+        let tvRejection = region(tv, from: "    private func rejectPrematureEOFIfNeeded(", to: "\n    }\n")
+        let tvEarly = region(tvRejection, from: "case let .premature(position, duration):", to: "if let seekEOF,")
+        expect(tvEarly.contains(".disarmBingePrefetch(owner: loadToken,") && tvEarly.contains("bingePrefetchArm = nil"),
+               "Apple TV drops the rejected load's prefetch and frozen URL before either recovery path")
         let tvEndFileError = region(tv, from: "case MPVProperty.endFileError:", to: "case MPVProperty.endFileEof:")
         expect(tvEndFileError.contains(
             "if finalTransportFallback.takeFallback(failedOwner: loadToken, hasStartedPlaying: hasStartedPlaying) {"),

@@ -72,6 +72,7 @@ struct AVPlayerEngineView: PlatformViewRepresentable {
         engine.attachSubtitleOverlay(view.subtitleOverlay)   // draw external srt/vtt subs above the video
         engine.contentIsDolbyVision = coordinator.contentIsDolbyVision   // BEFORE loadFile (pre-attach DV switch)
         if let url = coordinator.playUrl {
+            coordinator.prepareNativeLoad(url, lease: coordinator.nativePlaybackLease, on: engine)
             engine.configureResumeOrigin(seconds: resumeOriginSeconds)
             engine.loadFile(url, headers: coordinator.playHeaders, live: coordinator.playLive)
             if startsPaused { engine.pause() }

@@ -402,7 +402,7 @@ for wf in "$ANDROID_CI_WF" "$RELEASE_WF" "$VALIDATION_WF" "$CODEQL_WF"; do
     sdk_setup="$(awk '/uses: android-actions\/setup-android@/{active=1}
         active && /^[[:space:]]*-[[:space:]]/{exit} active{print}' "$wf")"
     require_grep "$(basename "$wf") installs supported explicit Android SDK packages" \
-        '^[[:space:]]+packages: "platform-tools platforms;android-37\.0 build-tools;36\.0\.0 cmake;4\.1\.2"$' \
+        '^[[:space:]]+packages: "platform-tools platforms;android-37\.2 build-tools;37\.0\.0 cmake;4\.1\.2"$' \
         <(printf '%s\n' "$sdk_setup")
 done
 
@@ -1223,14 +1223,192 @@ node --test "$REPO_ROOT/scripts/tests/release-source-recovery-contract.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/engine-cache-scope.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/pinned-ripgrep.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
-# Protected Aether pins: every release ref resolves its reviewed pins, the next candidate's release build
-# and the packaging lane both hold every package of the AetherEngine 7.53.0 graph to its commit with
-# LibTrueHD absent, and any unlisted release, beta or candidate build fails before resolving.
+# Protected Aether pins: every release ref resolves its reviewed pins, the packaging lane holds every
+# linked package of the AetherEngine 7.82.0 graph to its commit with the trait-gated LibTrueHD absent or
+# exact, and any unlisted release, beta or candidate build fails before resolving.
 python3 -B "$REPO_ROOT/scripts/tests/test_protected_apple_aether.py"
 # The hosted beta checker itself: every protected tag's gates, the raw transport capability probe and the
 # preflight receipts. The frozen release trees it reads must be present (source-contracts.yml fetches them).
 python3 -B "$REPO_ROOT/scripts/tests/test_ci_direct_beta.py"
 python3 -B "$REPO_ROOT/scripts/tests/test_ci_direct_beta_preflight.py"
+
+# --- One reviewed Xcode for every Apple lane that builds the app ------------------------------------
+# Exactly Xcode 27.2 build 27B52 with the 27.2 SDKs, selected by its real path, with no newest-Xcode sort,
+# no xcode-select -p fallback and no glob that could admit a preview or the image default.
+readonly SELECT_XCODE="$REPO_ROOT/scripts/select-release-xcode.sh"
+bash -n "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact app" '^readonly XCODE_APP=/Applications/Xcode_27\.2\.app$' "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact version" '^readonly XCODE_VERSION=27\.2$' "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact build" '^readonly XCODE_BUILD=27B52$' "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact SDK version" '^readonly SDK_VERSION=27\.2$' "$SELECT_XCODE"
+require_grep "release Xcode pin checks all five platform SDKs" \
+    '^readonly SDKS=\(appletvos appletvsimulator iphoneos iphonesimulator macosx\)$' "$SELECT_XCODE"
+require_absent "release Xcode pin never sorts installed Xcodes" 'sort -V' "$SELECT_XCODE"
+require_absent "release Xcode pin has no xcode-select -p fallback" 'xcode-select -p' "$SELECT_XCODE"
+require_absent "release Xcode pin never globs installed Xcodes" 'Xcode_\*|Xcode_\[' "$SELECT_XCODE"
+python3 -B "$REPO_ROOT/scripts/tests/test_select_release_xcode.py"
+# Each lane that builds the app runs on the arm64 xcode-27 image and selects the pinned Xcode as the first
+# step after checkout, so no swiftc or xcodebuild call can reach the image default first.
+python3 - "$REPO_ROOT" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+LANES = (
+    (".github/workflows/release-packaging-validation.yml", "apple-shell-packaging", "Select the pinned release Xcode"),
+    (".github/workflows/source-contracts.yml", "apple-policies", "Select the pinned release Xcode"),
+    # Dispatch only, but it compiles current app sources with swiftc too.
+    (".github/workflows/source-contracts.yml", "apple-hotfix-checks", "Select the pinned release Xcode"),
+    # The hosted beta checkers freeze this historical step name; it now runs the shared exact selection.
+    (".github/workflows/release-tvos.yml", "build-tvos", "Select the newest Xcode on the runner"),
+)
+TOOLCHAIN = re.compile(r"\b(?:swiftc|xcodebuild|xcrun)\b|test-native-watched-retry\.sh|test-native-migration-phase-a\.sh")
+for path, job, name in LANES:
+    text = (root / path).read_text()
+    match = re.search(r"^  " + re.escape(job) + r":\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", text, re.M | re.S)
+    assert match, f"{path}: missing job {job}"
+    block = match.group(1)
+    assert re.findall(r"^    runs-on: (.+)$", block, re.M) == ["xcode-27"], f"{job} must run on xcode-27"
+    # Comments never count as toolchain calls.
+    code = "\n".join(line for line in block.split("\n    steps:\n", 1)[1].splitlines()
+                     if not line.lstrip().startswith("#"))
+    steps = re.split(r"(?m)^      - ", code)[1:]
+    checkout = next(index for index, step in enumerate(steps) if step.startswith("uses: actions/checkout@"))
+    select = steps[checkout + 1]
+    assert select.startswith(f"name: {name}\n"), f"{job}: the first step after checkout must be '{name}'"
+    assert "bash scripts/select-release-xcode.sh" in select, f"{job}: '{name}' must run the shared selection"
+    assert sum("select-release-xcode.sh" in step for step in steps) == 1, f"{job}: select the Xcode once"
+    for step in steps[:checkout + 1]:
+        assert not TOOLCHAIN.search(step), f"{job}: a toolchain step runs before the Xcode selection"
+    for step in steps:
+        assert "sort -V" not in step and "xcode-select -p" not in step, f"{job}: no other Xcode selection"
+    print(f"ok: {job} runs on xcode-27 and selects the pinned Xcode first after checkout")
+PY
+# The release build holds the toolchain and its products to the exact pin, not to a floor.
+show_toolchain="$(awk '/^      - name: Show toolchain$/ {step=1; print; next} step && /^      - / {exit} step {print}' "$APPLE_RELEASE_WF")"
+tvos_metadata="$(awk '/^      - name: Verify tvOS device artifact metadata \(fail closed\)$/ {step=1; print; next} step && /^      - / {exit} step {print}' "$APPLE_RELEASE_WF")"
+require_grep "release build requires exactly Xcode 27.2" '^          XCODE_REQUIRED="27\.2"$' <(printf '%s\n' "$show_toolchain")
+require_grep "release build requires exactly build 27B52" '^          XCODE_BUILD_REQUIRED="27B52"$' <(printf '%s\n' "$show_toolchain")
+require_grep "release build requires exactly tvOS SDK 27.2" '^          TVOS_SDK_REQUIRED="27\.2"$' <(printf '%s\n' "$show_toolchain")
+require_grep "release build compares the whole xcodebuild -version output" \
+    'if \[ "\$XCODE_INFO" != "Xcode \$XCODE_REQUIRED"' <(printf '%s\n' "$show_toolchain")
+require_grep "packaged tvOS executables carry exactly tvOS SDK 27.2" '^          TVOS_SDK_REQUIRED="27\.2"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged tvOS executables compare their SDK exactly" 'if \[ "\$sdk" != "\$TVOS_SDK_REQUIRED" \]' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged tvOS executables keep the 18.0 deployment floor" '^          EXPECTED_MINOS="18\.0"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged VortXTV loads MetalFX only weakly" \
+    '^          assert_metalfx_weak_only "VortXTV" "app/build/ci/Build/Products/Release-appletvos/VortXTV\.app"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged VortXTVLite loads MetalFX only weakly" \
+    'assert_metalfx_weak_only "VortXTVLite" "app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite\.app"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "a strong MetalFX load fails the release" "grep -qvx 'LC_LOAD_WEAK_DYLIB'" <(printf '%s\n' "$tvos_metadata")
+for toolchain_step in "$show_toolchain" "$tvos_metadata"; do
+    require_absent "release toolchain checks keep no at-least floor" 'XCODE_FLOOR|TVOS_SDK_FLOOR|version_at_least' \
+        <(printf '%s\n' "$toolchain_step")
+done
+# The tvOS launch smoke boots the simulator runtime that equals the exact tvOS SDK the toolchain step verified,
+# never merely the newest one installed, and still refuses a runtime below the 18.0 app floor. Only the
+# device selection runs here, with simctl replaced by a fixture: never the step's cleanup trap, which deletes
+# simulator runtimes.
+python3 - "$APPLE_RELEASE_WF" <<'PY'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+workflow = Path(sys.argv[1]).read_text()
+build = re.search(r"^  build-tvos:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.M | re.S).group(1)
+
+
+def step(name):
+    match = re.search(r"^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", build, re.M | re.S)
+    assert match, f"missing build-tvos step: {name}"
+    return match.group(1)
+
+
+SMOKE = "Smoke-test tvOS launch in a simulator (fail closed)"
+environment, body = step(SMOKE).split("        run: |\n", 1)
+script = "\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines()) + "\n"
+END = 'echo "selected tvOS $SIM_RUNTIME simulator: $SIM_NAME ($SIM_UDID)"\n'
+selection = script[script.index("version_at_least() {"):script.index(END) + len(END)]
+assert not re.search(r"\b(?:rm|sudo|trap|xcodebuild)\b", selection), "the selection fragment must stay side effect free"
+assert 'version_at_least "$SIM_RUNTIME" "18.0"' in selection, "the 18.0 app floor check stays"
+
+
+def runtime(version):
+    return "com.apple.CoreSimulator.SimRuntime.tvOS-" + version.replace(".", "-")
+
+
+def device(udid, available=True):
+    return {"udid": udid, "name": "Apple TV " + udid, "isAvailable": available}
+
+
+def select(devices, sdk):
+    with tempfile.TemporaryDirectory() as temporary:
+        tools = Path(temporary)
+        (tools / "devices.json").write_text(json.dumps({"devices": devices}))
+        xcrun = tools / "xcrun"
+        xcrun.write_text('#!/bin/bash\n[ "$*" = "simctl list devices available -j" ] || exit 97\n'
+                         'cat "$(dirname "$0")/devices.json"\n')
+        xcrun.chmod(0o755)
+        return subprocess.run(["bash", "-c", "set -euo pipefail\n" + selection],
+                              env={"PATH": f"{tools}:/usr/bin:/bin", "TVOS_SDK": sdk},
+                              capture_output=True, text=True, timeout=60)
+
+
+installed = {runtime("26.0"): [device("OLDER")], runtime("27.2"): [device("EXACT")],
+             runtime("28.0"): [device("NEWER")], "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [device("PHONE")]}
+result = select(installed, "27.2")
+assert result.returncode == 0, result.stdout + result.stderr
+assert "selected tvOS 27.2 simulator: Apple TV EXACT (EXACT)" in result.stdout, result.stdout
+missing = {key: value for key, value in installed.items() if key != runtime("27.2")}
+for devices in (missing, {**installed, runtime("27.2"): []}, {**installed, runtime("27.2"): [device("EXACT", False)]}):
+    result = select(devices, "27.2")
+    assert result.returncode != 0, result.stdout
+    assert "::error::no tvOS 27.2 simulator runtime" in result.stdout, result.stdout + result.stderr
+result = select(installed, "")
+assert result.returncode != 0 and "::error::" in result.stdout, "an empty toolchain SDK output must fail"
+result = select({runtime("17.4"): [device("FLOOR")]}, "17.4")
+assert result.returncode != 0 and "below the app floor 18.0" in result.stdout, result.stdout + result.stderr
+# The SDK comes from the toolchain step, which verified it, and that step runs first.
+assert "\n          TVOS_SDK: ${{ steps.toolchain.outputs.tvos_sdk }}\n" in environment, "smoke must read the verified SDK"
+toolchain = step("Show toolchain")
+assert toolchain.startswith("        id: toolchain\n"), "the toolchain step keeps its id"
+assert '\n          echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"\n' in toolchain, "the toolchain step outputs its SDK"
+assert build.index("      - name: Show toolchain\n") < build.index(f"      - name: {SMOKE}\n")
+print("ok: tvOS launch smoke boots the runtime equal to the verified tvOS SDK, never the newest, above the 18.0 floor")
+PY
+# No hosted Apple job keeps the Intel image: it tops out at Xcode 26.6, which cannot build AetherEngine 7.82.0.
+# grep exits 1 only when it read every workflow and found no match; a match (0) or a read error (2) fails.
+intel_runner_status=0
+grep -rEq 'runs-on: *macos-[0-9]+-intel' "$REPO_ROOT/.github/workflows" || intel_runner_status=$?
+[ "$intel_runner_status" -eq 1 ] || fail "no workflow runs on an Intel macOS image"
+ok "no workflow runs on an Intel macOS image"
+# Swift source tests compile with the Xcode the job selected (DEVELOPER_DIR), never a hardcoded app path. Each
+# holds that refusal rule itself, so a change to it re-runs the source contracts on pull requests and on main.
+readonly SOURCE_CONTRACTS_WF="$REPO_ROOT/.github/workflows/source-contracts.yml"
+source_contract_paths() {
+    awk -v trigger="  $1:" '$0 == trigger {list=1; next} /^  [a-z_-]+:$/ {list=0} list && /^      - "/' "$SOURCE_CONTRACTS_WF"
+}
+pull_request_paths="$(source_contract_paths pull_request)"
+push_paths="$(source_contract_paths push)"
+[ -n "$pull_request_paths" ] && [ -n "$push_paths" ] || fail "source-contracts.yml path filters not found"
+for swift_test in test-native-qr-join.cjs test-subtitle-mount-owner.cjs test-tv-upnext-precheck.cjs; do
+    require_absent "$swift_test uses the selected Xcode" '/Applications/Xcode\.app' "$REPO_ROOT/scripts/$swift_test"
+    require_grep "$swift_test reads DEVELOPER_DIR" 'process\.env\.DEVELOPER_DIR' "$REPO_ROOT/scripts/$swift_test"
+    require_grep "$swift_test re-runs source contracts on pull requests" "^      - \"scripts/${swift_test//./\\.}\"\$" \
+        <(printf '%s\n' "$pull_request_paths")
+    require_grep "$swift_test re-runs source contracts on main" "^      - \"scripts/${swift_test//./\\.}\"\$" \
+        <(printf '%s\n' "$push_paths")
+done
+# In CI an unset DEVELOPER_DIR (no Xcode selection) fails the Swift source test before anything compiles.
+developer_dir_status=0
+developer_dir_output="$(cd "$REPO_ROOT" && env -u DEVELOPER_DIR GITHUB_ACTIONS=true node scripts/test-native-qr-join.cjs 2>&1)" ||
+    developer_dir_status=$?
+[ "$developer_dir_status" -ne 0 ] && grep -q 'DEVELOPER_DIR is unset: select the release Xcode first' <<<"$developer_dir_output" ||
+    fail "Swift source tests refuse to run in CI without the selected Xcode"
+ok "Swift source tests refuse to run in CI without the selected Xcode"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
     for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF" "$CODEQL_WF"; do

@@ -17,7 +17,19 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private var loadGeneration = 0
     /// Opens only when this generation actually enters its engine load. Cancelling a
     /// completed load Task does not retire the session that Task already opened.
-    private var acceptsCallbacks = false
+    private var enteredSession = false
+    private var loadAdmission: (() -> Bool)?
+    private var acceptsCallbacks: Bool { enteredSession && isLoadAdmitted() }
+
+    private func isLoadAdmitted() -> Bool {
+        guard loadAdmission?() != false else {
+            // Clear callback authority before stop. A synchronous terminal
+            // event from the retired player must not reach the app.
+            cancelLoad()
+            return false
+        }
+        return true
+    }
 
     public static func makePlayer() throws -> VortXAetherBridging {
         VortXAetherBridgePlayer(player: try VortXAetherPlayer())
@@ -81,25 +93,36 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
 
     // MARK: Loading and transport
 
+    private var nextLoadAdmission: (() -> Bool)?
+
+    public func authoriseNextLoad(_ current: @escaping () -> Bool) {
+        nextLoadAdmission = current
+    }
+
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: NSNumber?, autoplay: Bool,
                      completion: @escaping (NSError?) -> Void) {
+        let admission = nextLoadAdmission
         cancelLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
         let start = startPosition?.doubleValue
         loadTask = Task { [weak self] in
-            guard let self, !Task.isCancelled, generation == self.loadGeneration else {
+            guard let self, !Task.isCancelled, generation == self.loadGeneration, admission?() != false else {
                 completion(Self.error(.cancelled))
                 return
             }
-            acceptsCallbacks = true
+            enteredSession = true
+            loadAdmission = admission
+            defer {
+                if generation == loadGeneration, admission?() == false { cancelLoad() }
+            }
             do {
                 try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay)
-                completion(Task.isCancelled || generation != loadGeneration ? Self.error(.cancelled) : nil)
+                completion(Task.isCancelled || generation != loadGeneration || admission?() == false ? Self.error(.cancelled) : nil)
             } catch is CancellationError {
                 completion(Self.error(.cancelled))
             } catch {
-                completion(generation != loadGeneration
+                completion(generation != loadGeneration || admission?() == false
                     ? Self.error(.cancelled) : Self.error(.loadFailed, error.localizedDescription))
             }
         }
@@ -108,24 +131,26 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     /// Retires the physical session synchronously, including one whose load already
     /// completed. No callback may cross the gap before a replacement load enters.
     public func cancelLoad() {
+        nextLoadAdmission = nil
         cancelSubtitlePreparation()
         loadGeneration &+= 1
-        let hadEnteredSession = acceptsCallbacks
-        acceptsCallbacks = false
+        let hadEnteredSession = enteredSession
+        enteredSession = false
+        loadAdmission = nil
         loadTask?.cancel()
         loadTask = nil
         if hadEnteredSession { player.stop() }
     }
 
-    public func play() { player.play() }
+    public func play() { if isLoadAdmitted() { player.play() } }
     public func pause() { player.pause() }
     public func stop() { cancelLoad() }
-    public func seek(to seconds: Double, completion: (() -> Void)?) {
+    public func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
         let generation = loadGeneration
         Task { [weak self] in
-            guard let self, generation == self.loadGeneration else { return }
-            await player.seek(to: seconds)
-            guard generation == loadGeneration else { return }
+            guard let self, generation == self.loadGeneration, acceptsCallbacks else { return }
+            await player.seek(to: seconds, exact: exact)
+            guard generation == loadGeneration, acceptsCallbacks else { return }
             completion?()
         }
     }

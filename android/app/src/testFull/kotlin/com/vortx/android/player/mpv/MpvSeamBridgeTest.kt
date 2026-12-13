@@ -44,6 +44,15 @@ class MpvSeamBridgeTest {
     private fun bridgeWith(observer: RecordingObserver): MpvSeamBridge =
         MpvSeamBridge { listOf(observer) }
 
+    @Test fun `a redirect carries one native parent and inserted range through the terminal bridge`() {
+        val observer = RecordingObserver()
+        val parent = Int.MAX_VALUE.toLong() + 41
+        bridgeWith(observer).eventRedirect(parent, parent + 1, 2)
+        assertEquals(MpvTerminalEvent(MpvTerminalReason.REDIRECT,
+            redirect = MpvTerminalEvent.Redirect(parent, parent + 1, 2)), observer.terminals.single())
+        assertTrue(observer.rawEvents.isEmpty())
+    }
+
     @Test
     fun `end file payloads map to typed terminal callbacks`() {
         val observer = RecordingObserver()
@@ -159,6 +168,7 @@ class MpvSeamBridgeTest {
         val nativeLookups = listOf(
             Triple("event", arrayOf<Any>(intPrim), "(I)V"),
             Triple("eventEndFile", arrayOf<Any>(intPrim, intPrim), "(II)V"),
+            Triple("eventRedirect", arrayOf<Any>(java.lang.Long.TYPE, java.lang.Long.TYPE, intPrim), "(JJI)V"),
             Triple("eventProperty", arrayOf<Any>(stringKlass), "(Ljava/lang/String;)V"),
             Triple("eventProperty", arrayOf<Any>(stringKlass, java.lang.Boolean.TYPE), "(Ljava/lang/String;Z)V"),
             Triple("eventProperty", arrayOf<Any>(stringKlass, java.lang.Long.TYPE), "(Ljava/lang/String;J)V"),

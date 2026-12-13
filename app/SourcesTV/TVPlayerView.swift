@@ -1832,10 +1832,21 @@ struct TVPlayerView: View {
         return chosen == .avfoundation
     }
 
+    private var activeNativeLease: UsenetNodeClient.OperationLease? {
+        if let pendingAdvance, pendingAdvance.issued { return pendingAdvance.debridRef?.nativeUsenetLease }
+        if curURL == nil { return debridRef?.nativeUsenetLease }
+        return curDebridRef?.nativeUsenetLease
+    }
+
+    private func bindNativeSurface() {
+        coordinator.nativePlaybackLease = activeNativeLease
+    }
+
     /// The video surface: the AVFoundation engine when routed there, otherwise libmpv. Both bind to the same
     /// Coordinator and feed the same `handleProperty`, so the surrounding chrome drives either unchanged. This
     /// mirrors `PlayerScreen.playerSurface` on iOS / macOS.
     @ViewBuilder private var playerSurface: some View {
+        let _ = bindNativeSurface()
         if avToMPVHandoff != nil || avToMPVHandoffBlocked {
             Color.black.ignoresSafeArea()
         } else if useAetherEngine {
@@ -4946,7 +4957,9 @@ struct TVPlayerView: View {
                                 recoveryOwner: PlayerLoadToken? = nil,
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
                                 expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
-                                finalTransport: URL? = nil) -> PlayerLoadToken? {
+                                finalTransport: URL? = nil,
+                                nativeSource: UsenetNodeClient.PlaybackSource = .mounted) -> PlayerLoadToken? {
+        guard nativeSource.admits(url, mounted: activeNativeLease) else { return nil }
         // Every accepted source/rebind path funnels through this load command. Retire position telemetry from
         // the outgoing decoder while preserving per-media cancel/completion memory in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
@@ -5012,6 +5025,7 @@ struct TVPlayerView: View {
                 preparedRemux.abandon(reason: "tvOS admission owner or engine mismatch")
             }
         }
+        coordinator.prepareNativeLoad(url, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
         let candidateToken: PlayerLoadToken
@@ -5318,7 +5332,8 @@ struct TVPlayerView: View {
         let viewerWasPaused = playbackDeadlineClock.isPaused
         let issuedToken = loadIntoPlayer(
             newURL, headers: nextHeaders, live: nextIsLive, contentHint: nextHint,
-            resumeOrigin: resume
+            resumeOrigin: resume,
+            nativeSource: .incoming(debridRef?.nativeUsenetLease)
         )
         if pendingAdvance != nil {
             guard let issuedToken else {
@@ -9018,6 +9033,9 @@ struct TVPlayerView: View {
         case .ignore:
             return true
         case let .premature(position, duration):
+            // This end bypasses autoAdvance. Drop only its queued episode before recovery can replace the load.
+            (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: loadToken, reason: "premature-eof")
+            bingePrefetchArm = nil
             if let seekEOF,
                handleExhaustedSeekEOFRecovery(seekEOF, loadToken: loadToken,
                                              resumeOverride: position) { return true }
@@ -11842,7 +11860,8 @@ struct TVPlayerView: View {
                     contentHint: pre.signature, resumeOrigin: resolvedResume,
                     preparedRemux: pre.preparedRemux,
                     expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
-                    finalTransport: finalTransport
+                    finalTransport: finalTransport,
+                    nativeSource: .incoming(pre.debridRef?.nativeUsenetLease)
                 ) else {
                     discardPreparedEpisode(pre, reason: "player rejected prepared episode command")
                     if episodeSwitchIsCurrent(
@@ -12033,7 +12052,8 @@ struct TVPlayerView: View {
                     let nextIsLive = isLiveMeta(newMeta) && !nextIsTorrent
                     guard let issuedToken = loadIntoPlayer(
                         u, headers: nextHeaders, live: nextIsLive,
-                        contentHint: nextHint, resumeOrigin: resolvedResume
+                        contentHint: nextHint, resumeOrigin: resolvedResume,
+                        nativeSource: .incoming(selected.ref?.nativeUsenetLease)
                     ) else {
                         if episodeSwitchIsCurrent(
                             generation: episodeGeneration, sourceGeneration: sourceGeneration,
@@ -13626,7 +13646,12 @@ struct TVPlayerView: View {
             "playback",
             String(format: "seek reason=%@ from=%.3f to=%.3f duration=%.3f", reason, currentTime, target, duration)
         )
-        coordinator.player?.seek(to: target)
+        // Skip and chapter jumps land on their boundary; a scrub keeps the fast keyframe seek.
+        if PlayerSeekPrecision.landsExactly(reason: reason) {
+            coordinator.player?.seekExactly(to: target)
+        } else {
+            coordinator.player?.seek(to: target)
+        }
         if sharesUserSeek { shareWatchPartyControl("seek", at: target) }
     }
 
