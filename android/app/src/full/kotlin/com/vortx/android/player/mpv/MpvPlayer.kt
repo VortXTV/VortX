@@ -31,6 +31,7 @@ import com.vortx.android.player.MpvPrefetchCommandSink
 import com.vortx.android.player.MpvPrefetchHandoff
 import com.vortx.android.player.MpvPrefetchReplaceOutcome
 import com.vortx.android.player.freshPlayerStateForLoad
+import com.vortx.android.player.observedDurationMs
 import com.vortx.android.diagnostics.DiagnosticRedaction
 import com.vortx.android.player.PlayerLoadTimingLedger
 import com.vortx.android.player.DiskCacheSetting
@@ -547,7 +548,9 @@ class MpvPlayer private constructor(
                     sampleStartupPresentation() // Read fresh native facts; never trust this unowned event value.
                     observePrefetchCache()
                 }
-                PROP_DURATION -> _state.update { it.copy(durationMs = (value * 1000).toLong().coerceAtLeast(0L)) }
+                PROP_DURATION -> if (value.isFinite()) {
+                    _state.update { it.copy(durationMs = it.observedDurationMs((value * 1000).toLong())) }
+                }
                 // `demuxer-cache-time` is the ABSOLUTE timestamp (seconds) of the end of the forward cache,
                 // i.e. how far ahead of the playhead the demuxer has loaded. Feeds the scrubber's buffered
                 // band, the mpv analogue of ExoPlayer's `bufferedPosition`. A negative sentinel (no cache
