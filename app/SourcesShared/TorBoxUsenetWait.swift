@@ -221,6 +221,14 @@ struct TorBoxUsenetWait: Sendable {
         return false
     }
 
+    /// Every release `owner` has a row for, so a page can announce each new stage.
+    func statuses(owner: String) -> [String: Status] {
+        statuses.filter { owners[$0.key] == owner }
+    }
+
+    /// True while `token` is the wait the board holds for `key`: a replaced or forgotten wait is not.
+    func holds(_ key: String, token: TorBoxUsenetWaitToken) -> Bool { tokens[key] === token }
+
     /// Starts waiting for one release on `owner`'s behalf and returns the wait to hand to the resolver. A wait
     /// already running for the same release is replaced: one wait per release on this device. One account uses a
     /// device at a time, so a wait under another account forgets the earlier account's waits.

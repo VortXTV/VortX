@@ -74,6 +74,9 @@ import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.launchDetailShare
 import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TraktManualCheckInAction
+import com.vortx.android.ui.components.TorBoxWaitAnnouncer
+import com.vortx.android.ui.components.rememberTorBoxWaitRows
+import com.vortx.android.debrid.TorBoxWaitAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DetailViewModel
@@ -230,6 +233,17 @@ fun TvDetailScreen(
 
     BackHandler { onBack() }
 
+    // TorBox usenet waits: each one shows under its source row while this page is on screen. Leaving the page
+    // (Back, the player, another title) stops waiting; TorBox keeps the job.
+    val torBoxStatuses by remember(viewModel) { viewModel.torBoxWaitStatuses() }
+        .collectAsStateWithLifecycle(emptyMap())
+    DisposableEffect(viewModel) {
+        viewModel.showTorBoxWaits()
+        onDispose { viewModel.leaveTorBoxWaits() }
+    }
+    val torBoxStarting by viewModel.torBoxWaitStarting.collectAsStateWithLifecycle()
+    TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)
+
     // A resolved source -> hand the Playable to the shell (which shows the player) and reset the ViewModel's
     // playback latch, mirroring the phone DetailScreen exactly.
     LaunchedEffect(playback, metaState) {
@@ -336,6 +350,12 @@ private fun TvDetailContent(
     val colors = VortXTheme.colors
     // The release memory the source list was ranked with; the source rows read their release label from it.
     val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
+    // Each TorBox wait shows under its source row (the page above shows, stops and announces them).
+    val torBoxStatuses by remember(viewModel) { viewModel.torBoxWaitStatuses() }
+        .collectAsStateWithLifecycle(emptyMap())
+    val torBoxWaits = rememberTorBoxWaitRows(torBoxStatuses) { key, action ->
+        if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
+    }
     val playFocus = remember { FocusRequester() }
     val secondaryFocus = remember { FocusRequester() }
     val sourcesFocus = remember { FocusRequester() }
@@ -717,6 +737,7 @@ private fun TvDetailContent(
                     onDownload = viewModel::download,
                     onPin = viewModel::pinSource,
                     onUnpin = viewModel::unpinSource,
+                    torBoxWaits = torBoxWaits,
                 )
             }
         }

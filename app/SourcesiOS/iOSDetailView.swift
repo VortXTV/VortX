@@ -623,6 +623,8 @@ struct iOSDetailView: View {
     @State private var randomPickSourceReceipt: SourceListModel.PlaybackReceipt?
     @State private var quickWatchRouteGeneration = 0
     @State private var moviePlaybackMessage: String?
+    /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
+    @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
     @State private var initialResumeGate = OneShotResumeAdmissionGate<TraktSessionID>()
     @State private var downloadPicker: DownloadPickerRequest?   // pre-download quality picker payload (#30 follow-up)
@@ -1199,7 +1201,9 @@ struct iOSDetailView: View {
             // Forward the same pending grant to a series' accepted episode page.
             cancelPendingQuickWatch(revokingRandomPlay: autoPlayEpisode == nil)
             torrentPrime?.cancel(); sourceRefreshDebounce?.cancel(); langChipsDebounce?.cancel()
+            leaveTorBoxWaits()
         }
+        .background(TorBoxUsenetWaitAnnouncer())
         .onValueChange(of: profiles.activeID) { _ in cancelPendingQuickWatch() }
         .onValueChange(of: account.credentialBoundaryGeneration) { _ in cancelPendingQuickWatch() }
         // Debrid cache awareness: as add-ons answer (the load count climbs), check which raw torrents the
@@ -3618,6 +3622,12 @@ struct iOSDetailView: View {
         return true
     }
 
+    /// Back, the player covering the page, or any other way off it: stop this page's TorBox waits. TorBox keeps
+    /// each job, and tapping the source again picks it up.
+    private func leaveTorBoxWaits() {
+        torBoxWaits.leave()
+    }
+
     /// Cancel only unresolved Quick Watch work. A player/trailer already accepted into the presentation slot
     /// belongs to the player lifecycle and must survive the detail view's ordinary disappearance callback.
     private func cancelPendingQuickWatch(revokingRandomPlay: Bool = true) {
@@ -4017,16 +4027,44 @@ struct iOSDetailView: View {
         }
         // A4b: no longer gated on `meta != nil`, a hub-opened title with nil meta still plays a tapped source
         // row off its seed identity (the source list itself renders without meta, so its rows must be playable).
-        guard !preparing else { return }
-        let preparingAttempt = preparation.begin()
-        defer { preparation.finish(preparingAttempt) }
-        // INSTANT FIRST-PLAY: cache-gate the manual resolve on the account-confirmed sets, so only a genuinely
-        // cached tap runs the blocking resolve; a not-confirmed tap returns a nil ref with zero network and
-        // primes+plays the embedded torrent instantly, exactly the pre-511c973 tap-to-play snap.
+        guard !preparing, !torBoxWaits.isWaiting(for: stream) else { return }
+        // A tapped NZB row waits for TorBox with progress and Stop waiting on its own row instead of the page's
+        // preparing state, so the rest of the page stays usable while TorBox prepares it.
+        let torBoxWait = stream.isUsenet ? torBoxWaits.begin(for: stream) : nil
+        // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
+        defer { torBoxWaits.finished(torBoxWait) }
+        let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
+        defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
         let permitsUncachedResolution = canResolveMovieWithoutURL(stream)
-        let ref = await DebridCoordinator.shared.resolvedPlaybackRef(
-            for: stream, confirmedCachedHashes: permitsUncachedResolution ? nil : debridCache.cachedHashes,
-            confirmedUsenetURLs: debridCache.cachedUsenetURLs)
+        let ref: DebridPlaybackRef?
+        if stream.isUsenet {
+            // The viewer's own pick takes the explicit resolve, like Watch, never the cache gate: an NZB TorBox has
+            // not finished is waited for instead of stopping without a word.
+            let started = ProcessInfo.processInfo.systemUptime
+            DiagnosticsLog.log("usenet", "explicit play begin surface=movie_row \(UsenetPlaybackDiagnostics.routes(stream))")
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, titleID: id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
+            DiagnosticsLog.log("usenet", "explicit play surface=movie_row \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
+            switch result {
+            case .ready(let resolved):
+                // The viewer stopped waiting: a late answer from their own usenet providers never starts playing.
+                if torBoxWait?.wait.token.isStopped == true { resolved.nativeUsenetLease?.close(); return }
+                ref = resolved
+            case .unsupported(let message), .failed(let message):
+                // Stopped or still preparing already shows on the row and is announced, so no alert on top.
+                if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {
+                    moviePlaybackMessage = message
+                }
+                return
+            }
+        } else {
+            // INSTANT FIRST-PLAY: cache-gate the manual resolve on the account-confirmed sets, so only a genuinely
+            // cached tap runs the blocking resolve; a not-confirmed tap returns a nil ref with zero network and
+            // primes+plays the embedded torrent instantly, exactly the pre-511c973 tap-to-play snap.
+            ref = await DebridCoordinator.shared.resolvedPlaybackRef(
+                for: stream, confirmedCachedHashes: permitsUncachedResolution ? nil : debridCache.cachedHashes,
+                confirmedUsenetURLs: debridCache.cachedUsenetURLs)
+        }
         var didTransferPlayback = false
         var attemptPrime: Task<Void, Never>?
         defer { if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() } }
@@ -4060,6 +4098,9 @@ struct iOSDetailView: View {
         ) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil,
               admitQueuedSource(pm, ref: ref) else { return }
+        // A wait that finished while something else is playing keeps its Play now offer on the row.
+        guard torBoxWait == nil || presentation == nil else { return }
+        torBoxWait?.played()
         didTransferPlayback = true
         presentation = .player(PlayerLaunch(url: playURL, title: pm.name, headers: stream.requestHeaders,
                                             resume: admittedResume.seconds ?? 0, meta: pm,
@@ -5678,6 +5719,8 @@ struct iOSEpisodeStreams: View {
     @State private var preparation = PlaybackPreparationState()
     private var preparing: Bool { preparation.isActive }
     @State private var episodePlaybackMessage: String?
+    /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
+    @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var launchEnginePreference: PlayerEngineRouter.Override? = nil
     @State private var initialStartGate = OneShotResumeAdmissionGate<TraktSessionID>()
     /// Smart Source Selection (Lane A) auto-pick: when `SourcePreferences.autoPickBest` is on, this page
@@ -5842,7 +5885,9 @@ struct iOSEpisodeStreams: View {
             if initialTraktNextEpisodeOffer != nil { episodeTargetGeneration &+= 1 }
             cancelPendingAutoPick()
             torrentPrime?.cancel(); sourceRefreshDebounce?.cancel()
+            leaveTorBoxWaits()
         }
+        .background(TorBoxUsenetWaitAnnouncer())
         .onValueChange(of: profiles.activeID) { _ in cancelPendingAutoPick() }
         .onValueChange(of: account.credentialBoundaryGeneration) { _ in cancelPendingAutoPick() }
         .onReceive(core.metaDetailsPublisher) { randomPickPlayIntent?.invalidateMetadata($0) }
@@ -6087,6 +6132,12 @@ struct iOSEpisodeStreams: View {
             return false
         }
         return true
+    }
+
+    /// Back, the player covering the page, or any other way off it: stop this page's TorBox waits. TorBox keeps
+    /// each job, and tapping the source again picks it up.
+    private func leaveTorBoxWaits() {
+        torBoxWaits.leave()
     }
 
     /// Cancel only unresolved source-selection work. Once the player presentation is accepted, the player
@@ -6483,15 +6534,21 @@ struct iOSEpisodeStreams: View {
             await playTrailerStream(stream, quickWatchScope: quickWatchScope)
             return
         }
-        guard !preparing,
+        guard !preparing, !torBoxWaits.isWaiting(for: stream),
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
             if stream.isUsenet {
-                DiagnosticsLog.log("usenet", "explicit play surface=episode ignored reason=\(preparing ? "already_preparing" : "page_changed")")
+                let reason = preparing ? "already_preparing" : torBoxWaits.isWaiting(for: stream) ? "already_waiting" : "page_changed"
+                DiagnosticsLog.log("usenet", "explicit play surface=episode ignored reason=\(reason)")
             }
             return
         }
-        let preparingAttempt = preparation.begin()
-        defer { preparation.finish(preparingAttempt) }
+        // A tapped NZB row waits for TorBox with progress and Stop waiting on its own row instead of the page's
+        // preparing state, so the rest of the page stays usable. Automatic picks never wait.
+        let torBoxWait = explicit && stream.isUsenet && quickWatchScope == nil ? torBoxWaits.begin(for: stream) : nil
+        // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
+        defer { torBoxWaits.finished(torBoxWait) }
+        let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil
+        defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }
         let ep = debridHint(for: target)
         let resolverOnly = canResolveEpisodeWithoutURL(stream, target: target)
         let permitsUncachedResolution = EpisodePlaybackIdentity.mayResolveUncachedTorrentPick(
@@ -6502,7 +6559,8 @@ struct iOSEpisodeStreams: View {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=episode \(UsenetPlaybackDiagnostics.routes(stream))")
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
-                for: stream, episode: ep, titleID: meta.id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+                for: stream, episode: ep, titleID: meta.id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs,
+                wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             guard episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
                 if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
@@ -6510,10 +6568,15 @@ struct iOSEpisodeStreams: View {
             }
             switch result {
             case .ready(let resolved):
+                // The viewer stopped waiting: a late answer from their own usenet providers never starts playing.
+                if torBoxWait?.wait.token.isStopped == true { resolved.nativeUsenetLease?.close(); return }
                 ref = resolved
                 isTorrent = false
             case .unsupported(let message), .failed(let message):
-                episodePlaybackMessage = message
+                // Stopped or still preparing already shows on the row and is announced, so no alert on top.
+                if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {
+                    episodePlaybackMessage = message
+                }
                 return
             }
         } else {
@@ -6569,6 +6632,8 @@ struct iOSEpisodeStreams: View {
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
         guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
+        // Playing: the row goes back to a plain source row. A play that could not start keeps Play now.
+        torBoxWait?.played()
         didTransferPlayback = true
         presentation = .player(iOSDetailView.PlayerLaunch(url: playURL, title: name, headers: stream.requestHeaders,
                                             resume: admittedResume.seconds ?? 0, meta: pm,
@@ -8312,6 +8377,7 @@ struct iOSSourceList: View {
     @ViewBuilder private func streamRow(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         let addon = origin.addon
         if let url = stream.playableURL(isEpisode: isEpisode) {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(spacing: Theme.Space.sm) {
                 Button { playSourceRow(stream, url, origin: origin) } label: {
                     iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(addon, stream),
@@ -8353,6 +8419,12 @@ struct iOSSourceList: View {
                     .accessibilityLabel(queuedDownloads.contains(key) ? "Download queued" : "Download this source")
                     .padding(.trailing, Theme.Space.xs)
                 }
+            }
+            // An NZB the viewer chose to wait for: progress, then Play now, under its own row. The strip watches
+            // the wait itself, so it updates although this list skips re-rendering unchanged rows.
+            if stream.isUsenet {
+                TorBoxUsenetWaitStrip(key: stream.torBoxWaitKey) { playSourceRow(stream, url, origin: origin) }
+            }
             }
         } else if canResolveWithoutURL(stream) {
             Button { playUnresolvedSource?(stream, origin, nil) } label: {
