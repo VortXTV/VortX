@@ -296,6 +296,12 @@ class VortxNativeLiveJniTest {
             // Unsupported website aggregates no longer invalidate otherwise valid native data.
             // They remain exact, durable pending source rather than being applied or acknowledged.
             val nativeBeforeDeferred = JSONObject(runtime.session().read().state.getJSONObject("nativeSync").toString())
+            fun assertCheckpointMatches(gateway: NativeAccountCoordinator, committed: String?) {
+                // Object iteration order can differ from the sorted checkpoint encoding.
+                // Preserve array order, numeric tokens and all members in the comparison.
+                val presentation = gateway.session().read().state.toString().toByteArray(Charsets.UTF_8)
+                assertTrue(OHJson.equal(presentation, requireNotNull(committed).toByteArray(Charsets.UTF_8)))
+            }
             for (raw in listOf(
                 JSONObject().put(owner.id, JSONObject().put("name", "Pending web edit")),
                 JSONArray(),
@@ -313,7 +319,7 @@ class VortxNativeLiveJniTest {
                 }
                 assertTrue(runtime.applyDocument(account, deferred) { true })
                 assertDeferred(runtime)
-                assertEquals(runtime.session().read().state.toString(), checkpoints.read(scope))
+                assertCheckpointMatches(runtime, checkpoints.read(scope))
                 runtime.retire(); runtime = coordinator()
                 assertTrue(runtime.applyDocument(account, deferred) { true })
                 assertDeferred(runtime)
@@ -328,7 +334,7 @@ class VortxNativeLiveJniTest {
                 try {
                     assertTrue(first.applyDocument(account, deferred) { true })
                     assertDeferred(first)
-                    assertEquals(first.session().read().state.toString(), firstStore.committed)
+                    assertCheckpointMatches(first, firstStore.committed)
                 } finally { first.retire() }
             }
             // Old-client legacy deltas are held by the kernel (never fatal, never adopted); a carrier
