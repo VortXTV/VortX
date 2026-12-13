@@ -1,0 +1,8 @@
+<resources>
+    <string name="download_caption_keep">Keep selected SRT with this download</string>
+    <string name="download_caption_replace">Replace saved subtitles with selected SRT</string>
+    <string name="download_caption_open">Use saved subtitles</string>
+    <string name="download_caption_forget">Forget saved subtitles</string>
+    <string name="download_caption_local">Only on this device, until you remove this download</string>
+    <string name="download_caption_failed">Couldn’t update saved subtitles. Check the download and try again.</string>
+</resources>

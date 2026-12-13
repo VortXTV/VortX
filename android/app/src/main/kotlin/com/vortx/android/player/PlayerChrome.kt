@@ -262,6 +262,7 @@ internal fun PlayerChrome(
     ownSubtitleFiles: List<ViewerSubtitleFile.Result.Loaded> = emptyList(),
     onSelectOwnSubtitleFile: (ViewerSubtitleFile.Result.Loaded) -> Unit = {},
     onAddSubtitleFile: (() -> Unit)? = null,
+    downloadCaptions: DownloadCaptionActions? = null,
     /// Pool IO/timing belongs to the player host's source/account/profile lifetime, not a sheet.
     pooledSubtitles: List<SubtitlePoolClient.PooledSubtitle> = emptyList(),
     poolLoadingId: Int? = null,
@@ -976,6 +977,9 @@ internal fun PlayerChrome(
                                 onPick = { onSelectOwnSubtitleFile(file) },
                             ),
                         )
+                    }
+                    if (!isTvPlayer && downloadCaptions != null) {
+                        addDownloadCaptions(context, downloadCaptions, subtitleTiming, controlSheet)
                     }
                     if (onAddSubtitleFile != null) {
                         add(SheetOption(subtitleTimingStrings.addFile, false, onPick = onAddSubtitleFile))
@@ -1873,6 +1877,24 @@ private data class SheetOption(
     val spokenLabel: String? = null,
     val onPick: () -> Unit = {},
 )
+
+private fun MutableList<SheetOption>.addDownloadCaptions(
+    context: android.content.Context, actions: DownloadCaptionActions, timing: SubtitleTimingUi,
+    sheet: MutableState<ControlSheet>,
+) {
+    fun pick(action: () -> Unit): () -> Unit = { if (sheet.value == ControlSheet.SUBTITLE && !actions.busy) action() }
+    actions.keep?.let { keep ->
+        val label = if (actions.saved) R.string.download_caption_replace else R.string.download_caption_keep
+        add(SheetOption(context.getString(label), false, detail = context.getString(R.string.download_caption_local),
+            enabled = !actions.busy, dismissOnPick = false, onPick = pick(keep)))
+    }
+    if (actions.saved) {
+        add(SheetOption(context.getString(R.string.download_caption_open), timing.isActive(DOWNLOAD_CAPTION_KEY),
+            isChoice = true, enabled = !actions.busy, onPick = pick(actions.open)))
+        add(SheetOption(context.getString(R.string.download_caption_forget), false, enabled = !actions.busy,
+            dismissOnPick = false, onPick = pick(actions.forget)))
+    }
+}
 
 /** A queued remote or touch click may run after Back but before the row leaves composition. */
 internal fun jellyfinProgressPick(sheet: MutableState<ControlSheet>, offer: JellyfinProgressChoice,

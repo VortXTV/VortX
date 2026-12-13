@@ -410,6 +410,18 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         override fun toString() = "ServerRead(<private>)"
     }
 
+    /** A file URL alone cannot authorize a saved caption. Match the admitted load on the player looper. */
+    internal fun downloadLoad(playable: Playable): Any? {
+        val admission = playable.downloadedPlaybackAdmission ?: return null
+        if (subtitleReleased || !admission.ownerToken.isActive || admission.ownerToken !== originalPlaybackOwner ||
+            Looper.myLooper() !== player.applicationLooper || player.isPlayingAd ||
+            lastPlayable?.downloadedPlaybackAdmission !== admission || lastPlayable?.url != playable.url) return null
+        val item = player.currentMediaItem?.localConfiguration ?: return null
+        return embeddedReferenceLoad?.takeIf { it === item.tag && item.uri.toString() == playable.url }
+    }
+
+    internal fun retainsDownloadLoad(load: Any) = embeddedReferenceLoad === load
+
     /** Capture on the player looper. Workers compare only the one-way load identity. */
     internal fun captureServerLoad(lease: com.vortx.android.mediaserver.MediaServerPlayback): (() -> Boolean)? {
         if (!holdsServerFile(lease)) return null
@@ -1009,6 +1021,13 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         if (!isSubtitleSelectionCurrent(request)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
         if (parsed == null) return PlayerExternalSubtitleSelectionResult.FAILED
         return mountOverlay(request, parsed.presentation, parsed.cues, parsed.alignmentSrtBytes(), language) { true }
+    }
+
+    /** No external track URL, alignment attempt or unguarded prepared variant for a saved local SRT. */
+    internal fun selectDownloadCaption(source: PlayerAddonSubtitleSource, request: PlayerSubtitleSelection):
+        PlayerExternalSubtitleSelectionResult {
+        val snapshot = source.snapshotIfCurrent() ?: return PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        return mountOverlay(request, snapshot.presentation, snapshot.cues, null, "", attempt = false, permitsUse = snapshot::isCurrent)
     }
 
     override suspend fun selectAddonSubtitle(
