@@ -16,7 +16,6 @@ import java.util.UUID
 internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHttp()) {
     companion object {
         const val APP_VERSION = "1"
-        val shared by lazy { JellyfinClient() }
     }
 
     /// The pre-auth `MediaBrowser` header the QuickConnect / AuthenticateByName endpoints require to
@@ -56,7 +55,8 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
         val json = runCatching { JSONObject(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
         val secret = json.opt("Secret") as? String ?: throw MediaServerAuthException.Decode
         val code = json.opt("Code") as? String ?: throw MediaServerAuthException.Decode
-        if (secret.isBlank() || code.length !in 4..12 || code.any { it !in '0'..'9' } || secret in code)
+        if (secret.isBlank() || code.length !in 4..12 || code.any { it !in '0'..'9' } || secret in code ||
+            json.has("DeviceId") && json.opt("DeviceId") != deviceId)
             throw MediaServerAuthException.Decode
         return QuickConnectInit(secret = secret, code = code)
     }
@@ -67,6 +67,7 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
         base: String,
         secret: String,
         deviceId: String,
+        code: String,
         interval: Int = 3,
         expiresIn: Int = 300,
         current: () -> Boolean = { true },
@@ -91,8 +92,11 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
                 requireCurrent()
                 if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
                 if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
-                val approved = runCatching { JSONObject(resp.body).opt("Authenticated") as? Boolean }.getOrNull()
-                    ?: throw MediaServerAuthException.Decode
+                val poll = runCatching { JSONObject(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
+                // Bind both pending and approved states to the exact displayed request.
+                if (poll.opt("Secret") != secret || poll.opt("Code") != code || poll.opt("DeviceId") != deviceId)
+                    throw MediaServerAuthException.Decode
+                val approved = poll.opt("Authenticated") as? Boolean ?: throw MediaServerAuthException.Decode
                 if (approved) break
                 onPending()
             }

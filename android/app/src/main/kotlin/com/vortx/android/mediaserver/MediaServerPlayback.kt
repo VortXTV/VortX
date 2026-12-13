@@ -23,6 +23,7 @@ internal enum class ServerPlaybackIssue(val message: String, val stopRetry: Bool
     SIGN_IN("The server rejected this login. Sign in again in Media servers."),
     DENIED("The server denied playback. Ask its administrator to check your permissions."),
     PLEX_DENIED("Plex denied playback. If you’re away from home, ask the server owner to check remote access and your playback permissions."),
+    DIRECT_PLAY_BANDWIDTH("Plex reported too little bandwidth to play this file directly. Choose a lower-bitrate version if available, or try again later."),
     RATE_LIMITED("The server received too many requests. Wait before trying again or choose another source."),
     UNAVAILABLE("The server is unavailable. Check your connection or choose another source.", stopRetry = false),
 }
@@ -53,6 +54,7 @@ internal class MediaServerPlayback(
     val editionHandle: String? = null,
     internal val segmentReader: ServerSegmentReader? = null,
     private val progressTarget: JellyfinProgressTarget? = null,
+    private val plexPartId: String? = null,
 ) : AutoCloseable {
     internal fun canCheckProgress(durationMs: Long) = kind == MediaServerKind.JELLYFIN &&
         editionHandle != null && authorization != null && progressTarget?.matchesDuration(durationMs) == true && active()
@@ -84,7 +86,11 @@ internal class MediaServerPlayback(
     private fun retire(denial: ServerPlaybackIssue? = null): Boolean {
         val outstanding = synchronized(pending) {
             if (retired.value) return false
-            lastIssue = if (opened || denial == null) ServerPlaybackIssue.ACCESS_ENDED else denial
+            lastIssue = when {
+                denial == ServerPlaybackIssue.DIRECT_PLAY_BANDWIDTH -> denial
+                opened || denial == null -> ServerPlaybackIssue.ACCESS_ENDED
+                else -> denial
+            }
             retired.value = true
             pending.keys.toList().also { pending.clear() }
         }
@@ -132,6 +138,15 @@ internal class MediaServerPlayback(
         }
         try {
             if (!active()) throw IOException("Server playback expired")
+            // PMS documents 509 only for GET /library/parts/{partId}/{changestamp}/{filename}.
+            // A 503 on this route has several meanings. Neither status proves a session cap.
+            if (response.code == 509 && kind == MediaServerKind.PLEX && plexPartId != null &&
+                response.priorResponse == null && response.request.url == request.url &&
+                request.url.queryParameterNames == setOf("X-Plex-Token") &&
+                PLEX_PART.find(request.url.encodedPath)?.groupValues?.get(1) == plexPartId) {
+                retire(ServerPlaybackIssue.DIRECT_PLAY_BANDWIDTH)
+                throw IOException("Direct play bandwidth unavailable")
+            }
             if (response.code == 401 || response.code == 403) {
                 val denial = when {
                     response.code == 401 -> ServerPlaybackIssue.SIGN_IN
@@ -183,6 +198,7 @@ internal class MediaServerPlayback(
     }
 
     private companion object {
+        val PLEX_PART = Regex("""/library/parts/([0-9]+)/[0-9]+/[^/]+$""")
         val RANGE = Regex("""bytes (\d+)-(\d+)/(?:\d+|\*)""", RegexOption.IGNORE_CASE)
     }
 }

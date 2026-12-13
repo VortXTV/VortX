@@ -1,6 +1,5 @@
 package com.vortx.android.mediaserver
 
-import com.vortx.android.player.PlaybackOwnerToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -17,6 +16,7 @@ import java.util.UUID
 /** Shelves are actions created from the signed-in server's reply. No server path, item key,
  *  playback token or external metadata identifier is passed to navigation or saved state. */
 internal class ServerShelf(val label: String, val television: Boolean = false, val page: suspend (Int) -> ServerPage)
+internal class LibraryRequestLimited : Exception()
 internal class ServerPage(
     val rows: List<ServerRow>,
     val next: Int?,
@@ -42,12 +42,12 @@ internal class ServerLibrary(
         const val PAGE_SIZE = 24
         private val guid = Regex("[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
-        fun open(id: UUID, viewer: PlaybackOwnerToken, boundary: Long): ServerLibrary? {
+        fun open(id: UUID, viewer: ServerSettingsViewer, boundary: Long): ServerLibrary? {
             val snapshot = MediaServerRepository.catalogSnapshot()
             val generation = snapshot.generation
             val server = snapshot.configs.singleOrNull { it.id == id } ?: return null
             fun current(): Boolean {
-                if (!viewer.isActive || MediaServerRepository.viewer() !== viewer ||
+                if (!viewer.current() ||
                     MediaServerRepository.configurationBoundary.value != boundary) return false
                 val live = MediaServerRepository.catalogSnapshot()
                 return live.generation == generation && live.configs.singleOrNull { it.id == id } === server
@@ -55,7 +55,7 @@ internal class ServerLibrary(
             if (!current()) return null
             val client = if (server.kind == MediaServerKind.PLEX) MediaServerRepository.plexClientId else ""
             return ServerLibrary(server, client, ::current, {
-                MediaServerRepository.refused(id, generation, viewer, it)
+                MediaServerRepository.refused(id, generation, viewer.owner, it, viewer)
             })
         }
     }
@@ -75,6 +75,7 @@ internal class ServerLibrary(
             if (config.kind == MediaServerKind.JELLYFIN) {
                 add(tvShelf("TV guide", ::channels))
                 add(tvShelf("Recordings", ::recordings))
+                add(shelf("Access and limits", read = ::access))
             }
         }
     }
@@ -91,13 +92,14 @@ internal class ServerLibrary(
             }
         }
 
-    private suspend fun get(path: String, headers: Map<String, String>, television: Boolean = false): JSONObject {
+    private suspend fun get(path: String, headers: Map<String, String>, optional: Boolean = false): JSONObject {
         val base = checkNotNull(MediaServerResolve.normalizedBase(config.baseUrl))
         val response = http.request("GET", base + path, headers, libraryCurrent = ::current)
         currentCoroutineContext().ensureActive()
         check(current())
         // A feature-specific refusal does not revoke the connection's ordinary library access.
-        if (television && response.status == 403) throw MediaServerProviderException.Denied
+        if (optional && response.status == 403) throw MediaServerProviderException.Denied
+        if (response.status == 429) throw LibraryRequestLimited()
         if (response.status == 401 || response.status == 403) {
             retired = true
             refused(response.status)
@@ -119,13 +121,59 @@ internal class ServerLibrary(
             val title = text(item, "Name") ?: return@entries null
             ServerRow(title, details(kind, item, "ProductionYear"), text(item, "Overview", 600))
         }
-        return ServerPage(rows, next)
+        return if (config.kind == MediaServerKind.JELLYFIN && offset == 0 && items.length() == 0)
+            ServerPage(rows, next, "No titles on this page. Open Access and limits to check your server permissions.")
+        else ServerPage(rows, next)
     }
 
     private fun id(value: Any?): String? = (value as? String)?.takeIf(guid::matches)
         ?.replace("-", "")?.lowercase()?.takeUnless { it.all { c -> c == '0' } }
 
-    private suspend fun tvGet(path: String) = get(path, config.accessHeaders(), television = true)
+    private suspend fun tvGet(path: String) = get(path, config.accessHeaders(), optional = true)
+
+    // A user-requested policy read is informational only. Never infer an active stream count,
+    // network location or the cause of a prior playback error from these settings.
+    private suspend fun access(offset: Int): ServerPage {
+        require(offset == 0)
+        val unknown = ServerPage(emptyList(), null, "This server did not confirm your access settings.")
+        val user = id(config.userId) ?: return unknown
+        val me = try {
+            get("/Users/Me", config.accessHeaders(), optional = true)
+        } catch (_: MediaServerProviderException.Denied) {
+            return ServerPage(emptyList(), null, "The server denied this permissions check. Ask its administrator for help.")
+        }
+        if (id(me.opt("Id")) != user) return unknown
+        val policy = me.optJSONObject("Policy") ?: return unknown
+        if (policy.opt("IsDisabled") != false) return unknown
+        val device = config.deviceId?.takeIf(::validServerField)
+        val deviceNote = when {
+            policy.opt("EnableAllDevices") == true && permitsDevice(policy) -> "The account allows all devices."
+            policy.opt("EnableAllDevices") == false && device != null && permitsDevice(policy) ->
+                "This device is on the approved list."
+            device != null && deviceExcluded(me, device) ->
+                "No exact device match in the approved list. Ask the server owner to check device access."
+            else -> "The server did not confirm device approval."
+        }
+        val rows = buildList {
+            add(ServerRow("Device access", deviceNote))
+            when (policy.opt("EnableMediaPlayback")) {
+                false -> add(ServerRow("Playback", "Playback is disabled for this account. Ask the server owner to enable it."))
+                true -> add(ServerRow("Playback", "The account allows playback. Individual files can still be restricted."))
+            }
+            when (policy.opt("EnableAllFolders")) {
+                false -> add(ServerRow("Libraries", "Only selected libraries are shared. Ask the owner to check any missing library."))
+                true -> add(ServerRow("Libraries", "All libraries are shared. Other content restrictions can still apply."))
+            }
+            (policy.opt("MaxActiveSessions") as? Int)?.takeIf { it > 0 }?.let { limit ->
+                add(ServerRow("Active sessions", "Account limit of $limit. If you reach it, sign out on another device."))
+            }
+            (policy.opt("RemoteClientBitrateLimit") as? Int)?.takeIf { it > 0 }?.let { limit ->
+                val mbps = java.math.BigDecimal.valueOf(limit.toLong(), 6).stripTrailingZeros().toPlainString()
+                add(ServerRow("Remote bitrate", "The account limit is $mbps Mbps when the server considers you off its local network."))
+            }
+        }
+        return ServerPage(rows, null)
+    }
 
     private fun permitsDevice(policy: JSONObject): Boolean {
         if (!policy.has("EnableAllDevices")) return !policy.has("EnabledDevices")

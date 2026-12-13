@@ -1,5 +1,6 @@
 package com.vortx.android.mediaserver
 
+import com.vortx.android.player.PlaybackOwnerToken
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -39,6 +40,9 @@ class ServerTelevisionTest {
     ) {
         var now = Instant.parse("2026-12-14T10:00:00Z")
         var active = true
+        var profile = Any()
+        private val owner = PlaybackOwnerToken()
+        private val grant = ServerSettingsViewer(owner, profile)
         var identity = user()
         var service = """{"IsEnabled":true,"EnabledUsers":["$viewer"]}"""
         var body = page(station())
@@ -67,9 +71,10 @@ class ServerTelevisionTest {
         }.build()
         private val base = "https://$host/site"
         val library = ServerLibrary(MediaServerConfig(kind, base, secret, account, UUID.randomUUID(),
-            "Server", listOf(base), device), "client", { active }, { refused.add(it) }, MediaServerHttp(client)) { now }
+            "Server", listOf(base), device), "client", { active && grant.matches(owner, profile) }, { refused.add(it) }, MediaServerHttp(client)) { now }
         val guide get() = library.shelves.single { it.label == "TV guide" }
         val archive get() = library.shelves.single { it.label == "Recordings" }
+        val access get() = library.shelves.single { it.label == "Access and limits" }
 
         fun checkRequests() {
             requests.forEach { request ->
@@ -90,7 +95,7 @@ class ServerTelevisionTest {
         assertEquals(listOf("Libraries"), Fixture(MediaServerKind.PLEX).library.shelves.map { it.label })
         assertEquals(listOf("Movies", "Series"), Fixture(MediaServerKind.EMBY).library.shelves.map { it.label })
         val f = Fixture()
-        assertEquals(listOf("Movies", "Series", "TV guide", "Recordings"), f.library.shelves.map { it.label })
+        assertEquals(listOf("Movies", "Series", "TV guide", "Recordings", "Access and limits"), f.library.shelves.map { it.label })
         assertTrue(f.requests.isEmpty())
         f.body = page("""{"Id":"1","Name":"Film","Type":"Movie"}""")
         assertEquals("Film", f.library.shelves.first().page(0).rows.single().title)
@@ -121,6 +126,84 @@ class ServerTelevisionTest {
             assertTrue(f.guide.page(0).rows.isEmpty())
             assertEquals(listOf(me, info), f.paths)
         }
+    }
+
+    @Test fun onlyAnExplicitAccessReadShowsTheCurrentAccountPolicyAndNeverClaimsALimitWasReached() = runBlocking {
+        val f = Fixture()
+        f.body = page("", count = 0)
+        val first = f.library.shelves.first().page(0)
+        assertTrue(first.rows.isEmpty())
+        assertTrue(first.emptyMessage.contains("Access and limits"))
+        assertEquals(listOf("/site/Items"), f.paths)
+        f.identity = """{"Id":"$viewer","Name":"$secret","Policy":{"IsDisabled":false,
+            "EnableAllDevices":false,"EnabledDevices":["device","$secret"],"EnableAllFolders":false,
+            "EnableMediaPlayback":false,"MaxActiveSessions":3,"RemoteClientBitrateLimit":12500000}}"""
+        val access = f.access.page(0)
+        assertNull(access.next)
+        val text = access.rows.joinToString { it.detail }
+        assertTrue("on the approved list" in text && "selected libraries" in text && "disabled" in text)
+        assertTrue("limit of 3" in text && "12.5 Mbps" in text)
+        assertFalse(secret in text || viewer in text || "pending" in text || "reached" in text)
+        assertTrue(access.rows.all { it.shelves.isEmpty() && it.summary == null })
+        assertEquals(listOf("/site/Items", me), f.paths)
+        f.identity = f.identity.replace("\"device\",", "")
+        assertTrue("No exact device match" in f.access.page(0).rows.first().detail)
+        f.identity = f.identity.replace(viewer, other)
+        assertTrue(f.access.page(0).rows.isEmpty())
+        assertTrue(runCatching { f.access.page(24) }.isFailure)
+        assertEquals(listOf("/site/Items", me, me, me), f.paths)
+        f.checkRequests()
+    }
+
+    @Test fun sameViewerWithRotatedPermissionsCannotPublishAccessOrRevokeALaterSession() = runBlocking {
+        for (status in listOf(200, 401, 403)) {
+            val f = Fixture()
+            f.failure = me to status
+            f.after = { f.profile = Any() }
+            assertTrue(runCatching { f.access.page(0) }.isFailure)
+            assertFalse(f.library.current())
+            assertTrue(f.refused.isEmpty())
+            assertTrue(runCatching { f.library.shelves.first().page(0) }.isFailure)
+            assertEquals(listOf(me), f.paths)
+        }
+    }
+
+    @Test fun administratorAndCaseOnlyMatchesDoNotSuggestDeviceExclusion() = runBlocking {
+        for ((admin, device) in listOf(true to "other", false to "DEVICE")) {
+            val f = Fixture()
+            f.identity = """{"Id":"$viewer","Policy":{"IsDisabled":false,"IsAdministrator":$admin,
+                "EnableAllDevices":false,"EnabledDevices":["$device"]}}"""
+            assertTrue("did not confirm" in f.access.page(0).rows.single().detail)
+        }
+    }
+
+    @Test fun unknownOrZeroPolicyCannotImplyAnUnlimitedAccountOrAPendingDevice() = runBlocking {
+        for (limit in listOf("0", "-1", "null", "1.5", "\"1000000\"", "2147483648")) {
+            val f = Fixture()
+            f.identity = """{"Id":"$viewer","Policy":{"IsDisabled":false,"EnableAllDevices":"false",
+                "EnabledDevices":["other"],"MaxActiveSessions":$limit,"RemoteClientBitrateLimit":$limit}}"""
+            val only = f.access.page(0).rows.single()
+            assertTrue("did not confirm" in only.detail)
+            assertEquals(listOf(me), f.paths)
+        }
+    }
+
+    @Test fun optionalPolicyRefusalAndThrottlePreserveMoviesAndNeverAutoRetry() = runBlocking {
+        val f = Fixture()
+        f.failure = me to 403
+        assertTrue(f.access.page(0).emptyMessage.contains("denied"))
+        f.failure = me to 429
+        assertTrue(runCatching { f.access.page(0) }.exceptionOrNull() is LibraryRequestLimited)
+        assertTrue(f.refused.isEmpty())
+        f.body = page("""{"Id":"1","Name":"Film","Type":"Movie"}""")
+        assertEquals("Film", f.library.shelves.first().page(0).rows.single().title)
+        assertEquals(listOf(me, me, "/site/Items"), f.paths)
+        f.failure = null
+        f.after = { f.active = false }
+        assertTrue(runCatching { f.access.page(0) }.isFailure)
+        f.active = true
+        assertTrue(runCatching { f.access.page(0) }.isFailure)
+        assertEquals(listOf(me, me, "/site/Items", me), f.paths)
     }
 
     @Test fun ambiguousOrUnmatchedDevicePolicyStopsBeforeServiceDiscovery() = runBlocking {

@@ -29,8 +29,9 @@ object PlexClient {
     )
 
     /// Step 1: request the short code accepted by plex.tv/link, not the long browser-auth code.
-    suspend fun requestPin(clientId: String): PlexPin {
-        val resp = MediaServerHttp().request(
+    internal suspend fun requestPin(clientId: String, current: () -> Boolean,
+                                    http: MediaServerHttp = MediaServerHttp(signInCurrent = current)): PlexPin {
+        val resp = http.request(
             method = "POST",
             urlString = "$PINS_URL?strong=false",
             headers = headers(clientId),
@@ -38,39 +39,59 @@ object PlexClient {
         if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach plex.tv.")
         if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
         val json = runCatching { JSONObject(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
-        val id = json.optLongOrNull("id") ?: throw MediaServerAuthException.Decode
-        val code = json.optString("code")
-        if (code.isEmpty()) throw MediaServerAuthException.Decode
+        val id = pinId(json)
+        val code = json.opt("code") as? String ?: throw MediaServerAuthException.Decode
+        if (code.isBlank() || json.has("clientIdentifier") && json.opt("clientIdentifier") != clientId ||
+            !json.isNull("authToken")) throw MediaServerAuthException.Decode
         return PlexPin(id = id, code = code)
+    }
+
+    private fun pinId(json: JSONObject): Long {
+        val id = json.opt("id")
+        if (id !is Int && id !is Long) throw MediaServerAuthException.Decode
+        return (id as Number).toLong().takeIf { it > 0 } ?: throw MediaServerAuthException.Decode
     }
 
     /// Step 2: poll the PIN until it carries an `authToken` (the user entered the code) or it expires.
     /// Returns the plex.tv ACCOUNT token. Honors cancellation (the caller's coroutine scope).
-    suspend fun pollForToken(pin: PlexPin, clientId: String, intervalSec: Int = 2, expiresInSec: Int = 900): String {
+    internal suspend fun pollForToken(pin: PlexPin, clientId: String, intervalSec: Int = 2, expiresInSec: Int = 900,
+                                      current: () -> Boolean = { true },
+                                      http: MediaServerHttp = MediaServerHttp(signInCurrent = current)): String {
         val deadline = nowSeconds() + expiresInSec
         while (nowSeconds() < deadline) {
             delay(maxOf(intervalSec, 1) * 1000L)
-            val resp = MediaServerHttp().request(
+            if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
+            if (nowSeconds() >= deadline) break
+            val resp = http.request(
                 method = "GET",
                 urlString = "$PINS_URL/${pin.id}",
                 headers = headers(clientId),
             )
-            if (resp.isSuccess) {
-                val token = runCatching { JSONObject(resp.body).optString("authToken") }.getOrNull()
-                if (!token.isNullOrEmpty()) return token
-            }
+            if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
+            if (nowSeconds() >= deadline) break
+            if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach plex.tv.")
+            if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
+            val poll = runCatching { JSONObject(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
+            if (pinId(poll) != pin.id || poll.has("code") && poll.opt("code") != pin.code ||
+                poll.has("clientIdentifier") && poll.opt("clientIdentifier") != clientId)
+                throw MediaServerAuthException.Decode
+            if (poll.opt("authToken") === JSONObject.NULL) continue
+            return (poll.opt("authToken") as? String)?.takeIf(::validServerField) ?: throw MediaServerAuthException.Decode
         }
         throw MediaServerAuthException.TimedOut
     }
 
     /// Step 3: discover the account's Plex Media Servers, each with its own access token + reachability-probed
     /// connections (local -> remote -> relay). Mirrors the Apple `plexDiscoverServers`.
-    suspend fun discoverServers(accountToken: String, clientId: String): List<PlexServerCandidate> {
-        val resp = MediaServerHttp().request(
+    internal suspend fun discoverServers(accountToken: String, clientId: String, current: () -> Boolean,
+                                         http: MediaServerHttp = MediaServerHttp(signInCurrent = current)): List<PlexServerCandidate> {
+        if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
+        val resp = http.request(
             method = "GET",
             urlString = "$RESOURCES_URL?includeHttps=1&includeRelay=1",
             headers = headers(clientId) + ("X-Plex-Token" to accountToken),
         )
+        if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
         if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach plex.tv.")
         if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
         val arr = runCatching { JSONArray(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
@@ -79,16 +100,18 @@ object PlexClient {
             val r = arr.optJSONObject(i) ?: continue
             val provides = r.optString("provides").split(",").map { it.trim() }
             if (!provides.contains("server")) continue
-            val machineId = r.optString("clientIdentifier").takeIf { it.isNotEmpty() } ?: continue
             val token = (r.opt("accessToken") as? String)?.takeIf(::validServerField) ?: continue
+            fun safeLabel(value: String) = value.isNotBlank() && token !in value && accountToken !in value
+            val machineId = (r.opt("clientIdentifier") as? String)?.takeIf(::safeLabel) ?: continue
             val conns = r.optJSONArray("connections")
-            val ordered = orderedConnections(conns)
+            val ordered = orderedConnections(conns).filter(::safeLabel)
             if (ordered.isEmpty()) continue
-            val reachable = probeReachable(ordered, token)
+            val reachable = probeReachable(ordered, token, current, http)
+            if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
             val urls = reachable.ifEmpty { ordered }
             out += PlexServerCandidate(
                 machineId = machineId,
-                name = r.optString("name").takeIf { it.isNotEmpty() } ?: "Plex",
+                name = (r.opt("name") as? String)?.takeIf(::safeLabel) ?: "Plex",
                 accessToken = token,
                 urls = urls,
             )
@@ -115,14 +138,17 @@ object PlexClient {
 
     /// Probe each `{uri}/identity` concurrently with a short read; keep the reachable ones in input order.
     /// Fail-soft: an all-unreachable list yields empty and the caller keeps the unprobed order.
-    private suspend fun probeReachable(uris: List<String>, token: String): List<String> = coroutineScope {
+    private suspend fun probeReachable(uris: List<String>, token: String, current: () -> Boolean,
+                                       http: MediaServerHttp): List<String> = coroutineScope {
         uris.map { uri ->
             async {
-                val resp = MediaServerHttp().request(
+                if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
+                val resp = http.request(
                     method = "GET",
                     urlString = "$uri/identity",
                     headers = mapOf("X-Plex-Token" to token, "Accept" to "application/json"),
                 )
+                if (!current()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
                 uri to resp.isSuccess
             }
         }.awaitAll().filter { it.second }.map { it.first }
