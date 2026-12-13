@@ -307,7 +307,8 @@ function onKeydown(e: KeyboardEvent): void {
       // focused after Next each need a fresh press.
       if (e.repeat) {
         const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
-        if (el("source-badge-chooser") || action === "toggle-sources" || action === "show-filtered" || action === "play-stream") return;
+        if (el("source-badge-chooser") || action === "toggle-sources" || action === "show-filtered" ||
+            action === "source-limit" || action === "source-separate" || action === "play-stream") return;
       }
       (document.activeElement as HTMLElement | null)?.click();
       return;

@@ -12,6 +12,17 @@ export function sourceRows(groups: readonly RankedGroup[]): SourceRow[] {
   return groups.flatMap((group) => group.streams.map((stream, index) => ({ group, stream, index })));
 }
 
+/** Apply a list-only limit after sorting. Group identity is the actual installation response,
+ *  since two installations may share a display name or even a transport base. */
+export function firstPerAddon(rows: SourceRow[], count: number): SourceRow[] {
+  const seen = new Map<RankedGroup, number>();
+  return rows.filter(({ group }) => {
+    const index = seen.get(group) ?? 0;
+    seen.set(group, index + 1);
+    return index < count;
+  });
+}
+
 export function paginateSourceRows(rows: readonly SourceRow[], requestedPage: number, pageSize = 40) {
   const size = Number.isFinite(pageSize) ? Math.max(1, Math.floor(pageSize)) : 40;
   const total = rows.length;

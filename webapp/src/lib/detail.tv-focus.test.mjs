@@ -87,6 +87,25 @@ function cleanUp(host) {
   dom.document.activeElement = dom.document.body;
 }
 
+test("a TV keeps focus across separate order controls and expansion", async () => {
+  const host = await overlay({ streams: async () => [
+    titled("a", ["1080p", "720p", "480p", "360p", "1080p uncached"]),
+    titled("b", ["720p"]),
+  ] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-separate"]');
+    assert.deepEqual(focused(host), { action: "source-separate" });
+    await press(host, '[data-action="source-other-sort"][data-sort="size"]');
+    assert.deepEqual(focused(host), { action: "source-other-sort", sort: "size" });
+    for (let i = 0; i < 2; i++) {
+      await press(host, '[data-action="source-limit"]');
+      assert.deepEqual(focused(host), { action: "source-limit" });
+    }
+  } finally { cleanUp(host); }
+});
+
 test("on a TV each source list press keeps the remote on that control, or on what it opened", async () => {
   const host = await overlay();
   try {
