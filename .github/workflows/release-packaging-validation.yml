@@ -188,6 +188,20 @@ jobs:
           --tests com.vortx.android.sync.NativeAccountAttemptTest
           --tests com.vortx.android.engine.NativeWatchedMigrationProducerTest
           --tests com.vortx.android.sync.VortXSyncManagerStaleAddonEnvelopeTest
+          --tests com.vortx.android.sync.VortXSyncManagerBackupSchedulerTest
+          --tests com.vortx.android.engine.NativeNzbSourcesTest
+          --tests com.vortx.android.engine.NativeProviderBatchTest
+          --tests com.vortx.android.engine.NativeXperienceCatalogSourceTest
+          --tests com.vortx.android.engine.VortxNativeSessionTest
+          --tests com.vortx.android.engine.NativeSourceIndexRepositoryTest
+          --tests com.vortx.android.engine.NativeXperienceWriteTest
+          --tests com.vortx.android.engine.SourceListTargetSettlementTest
+          --tests com.vortx.android.library.NativeWatchlistStoreTest
+          --tests com.vortx.android.integrations.ProviderCredentialRaceSourceContractTest
+          --tests com.vortx.android.security.FailClosedCredentialStoreSourceContractTest
+          --tests com.vortx.android.trickplay.CommunityTrickplayConsentContractTest
+          --tests com.vortx.android.ui.tv.TvDebridCloudSearchContractTest
+          --tests com.vortx.android.ui.viewmodel.AndroidParityIntegrationContractTest
           --tests com.vortx.android.ui.viewmodel.PlaybackResolveFenceTest
           --tests com.vortx.android.ui.randompick.RandomPickPolicyTest
           --tests com.vortx.android.ui.randompick.RandomLibraryPickModelTest
@@ -369,6 +383,7 @@ jobs:
           -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true
           --tests com.vortx.android.player.mpv.MpvMetadataLoadIdentityTest
           --tests com.vortx.android.player.mpv.MpvSessionAudioRouteTest
+          --tests com.vortx.android.player.mpv.MpvExternalAudioLoadContractTest
           --tests com.vortx.android.cast.CastHistoryTransactionTest
           --tests com.vortx.android.downloads.OfflinePlaybackIdentityTest
           --tests com.vortx.android.player.BingePrefetchScreenWiringTest
