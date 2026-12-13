@@ -80,6 +80,9 @@ expected = {
         "complete vault witness rejects same encoded replacement and pending only change",
     },
     "com.vortx.android.engine.NativeRepositoryMutationJniTest": {
+        "saved poster keys follow live typed membership and retire on profile or parental change",
+        "TV series preview preserves a dismissed pause and existing watches with one exact undo",
+        "TV series cannot claim a standalone completed film with the same video key",
         "whole series and season use exact isolated inventory and one durable commit",
         "foreign video malformed inventory and failed bulk commit never mutate playback",
         "profile switch during inventory lookup cannot mark either profile",
