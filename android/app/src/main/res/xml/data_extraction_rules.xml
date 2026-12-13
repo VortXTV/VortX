@@ -52,6 +52,7 @@
              at sign-out; a copy elsewhere is not what that device prepared. -->
         <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
         <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
+        <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="Downloads" />
@@ -90,5 +91,6 @@
              at sign-out; a copy elsewhere is not what that device prepared. -->
         <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
         <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
+        <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
     </device-transfer>
 </data-extraction-rules>

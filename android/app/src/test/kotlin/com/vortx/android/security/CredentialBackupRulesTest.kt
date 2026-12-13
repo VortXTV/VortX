@@ -119,6 +119,9 @@ class CredentialBackupRulesTest {
             "vortx_verified_track_facts.xml",
             // The next episodes this device prepared for Up next, per profile (PreparedEpisodePickStore.PREFS_FILE).
             "vortx_prepared_episode_picks.xml",
+            // The active viewer's local caption looks and accessibility priorities.
+            "vortx_caption_looks.xml",
+            "vortx_track_priorities.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles
