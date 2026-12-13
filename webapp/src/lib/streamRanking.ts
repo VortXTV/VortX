@@ -86,7 +86,8 @@ function explicitResolution(t: string): number | null {
     ["1440", 1440],
     ["1080", 1080],
     ["720", 720],
-    ["576", 540],
+    ["576", 576],
+    ["540", 540],
     ["480", 480],
   ];
   for (const [token, value] of table) {
@@ -103,13 +104,29 @@ function resolution(t: string): number {
 }
 
 /** A short resolution tag ("4K" / "1080p" / ...), or "Other" when the release names none: an untagged
- *  source is of unknown quality, not the best one, so its row draws no quality pill. */
+ *  source is of unknown quality, not the best one, so its row draws no quality pill. A 4K tag, numeric or
+ *  not, is only believed when the file is not far too small for 4K (implausibleFor4K), as on the apps. */
 export function qualityLabel(s: Stream): string {
   const t = qualityText(s);
   const r = explicitResolution(t);
-  if (r !== null) return r >= 4000 ? "4K" : `${r}p`;
-  if (bounded(t, "4k") || bounded(t, "uhd")) return "4K";
+  if (r !== null) {
+    if (r >= 4000) return implausibleFor4K(t) ? "Other" : "4K";
+    return `${r}p`;
+  }
+  if ((bounded(t, "4k") || bounded(t, "uhd")) && !implausibleFor4K(t)) return "4K";
   return "Other";
+}
+
+const EPISODE_RE = /s\d{1,2}[ ._-]?e\d{1,2}/;
+
+/** A file far too small to be real 4K: under 1800 MB for a film, under 700 MB for an episode (an SxxEyy token,
+ *  "season" or "episode"). An unknown size cannot be judged. The apps' implausibleForResolution floors. */
+function implausibleFor4K(t: string): boolean {
+  const gb = sizeGB(t);
+  const mb = gb > 0 ? gb * 1024 : sizeMB(t);
+  if (!(mb > 0)) return false;
+  const isEpisode = EPISODE_RE.test(t) || t.includes("season") || t.includes("episode");
+  return mb < (isEpisode ? 700 : 1800);
 }
 
 function sizeGB(t: string): number {
@@ -429,12 +446,14 @@ function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: reado
   return pool.reduce((b, s) => (rankScore(s, sourceOrder, prefer) > rankScore(b, sourceOrder, prefer) ? s : b));
 }
 
-/** A stream's resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare one. */
+/** A stream's advertised resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare
+ *  one. It reads the tag as given, even on a file too small for it, so the quality cap, the resolution floor
+ *  and Hide unknown resolution judge what the add-on claims, as on the apps; only the row's pill doubts it. */
 export function resolutionOf(s: Stream): number | null {
-  const label = qualityLabel(s);
-  if (label === "4K") return 2160;
-  const m = label.match(/^(\d+)p$/);
-  return m ? Number(m[1]) : null;
+  const t = qualityText(s);
+  const r = explicitResolution(t);
+  if (r !== null) return r >= 4000 ? 2160 : r;
+  return bounded(t, "4k") || bounded(t, "uhd") ? 2160 : null;
 }
 
 /** Auto-pick honoring a preferred max resolution: the highest-SCORED playable stream at or under `maxRes`
