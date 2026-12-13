@@ -129,14 +129,17 @@ final class ThemeManager: ObservableObject {
     /// Now derived from the accent's luminance: Ember keeps its signature warm-brown; every other
     /// accent gets a neutral near-black on light/mid fills or near-white on dark fills (max contrast,
     /// no stale hue). Re-reads live when the accent changes, like `accent` itself.
-    var onAccent: Color {
-        if accentID == "vortx" { return themeRGB(0.059, 0.051, 0.039) }   // brand obsidian ink on VortX gold
-        if accentID == "ember" { return themeRGB(0.106, 0.067, 0.043) }   // signature warm ink on ember
-        return accentLuminance > 0.5 ? themeRGB(0.10, 0.10, 0.11) : themeRGB(0.97, 0.97, 0.96)
+    var onAccent: Color { Self.onAccent(for: option) }
+
+    /// The ink for one accent, pure so every accent can be checked without touching the saved choice.
+    nonisolated static func onAccent(for option: AccentOption) -> Color {
+        if option.id == "vortx" { return themeRGB(0.059, 0.051, 0.039) }   // brand obsidian ink on VortX gold
+        if option.id == "ember" { return themeRGB(0.106, 0.067, 0.043) }   // signature warm ink on ember
+        return luminance(option.base) > 0.5 ? themeRGB(0.10, 0.10, 0.11) : themeRGB(0.97, 0.97, 0.96)
     }
 
-    /// Perceived (Rec. 709) luminance of the current accent, for picking the on-accent ink.
-    private var accentLuminance: Double {
+    /// Perceived (Rec. 709) luminance of an accent, for picking the on-accent ink.
+    nonisolated private static func luminance(_ accent: Color) -> Double {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         #if canImport(UIKit)
         UIColor(accent).getRed(&r, green: &g, blue: &b, alpha: &a)
