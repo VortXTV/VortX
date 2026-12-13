@@ -50,6 +50,9 @@ export interface Settings {
   subtitleLang: string; // ISO 639-1, "" = none
   subtitlesMode: SubtitlesMode;
   autoplayTrailers: boolean;
+  // The apps' Playback "Trailer language" row (stremiox.trailerLanguage). Empty follows the audio language, then
+  // the browser's language. Device-local: never in the account sync lists (the playback parser rejects it).
+  trailerLanguage: string;
   mdblistKey: string; // optional MDBList API key for IMDb/RT/TMDB ratings on the detail page
   subtitleScale: number; // 0.7 - 1.8, scales the player's subtitle text (video::cue)
   subtitleBackground: boolean; // legacy translucent-backing flag; superseded by subtitleEdge (kept for migration)
@@ -160,6 +163,7 @@ const DEFAULTS: Settings = {
   subtitleLang: "",
   subtitlesMode: "always",
   autoplayTrailers: true,
+  trailerLanguage: "",
   mdblistKey: "",
   subtitleScale: 1,
   subtitleBackground: true,
@@ -213,6 +217,8 @@ export const SUB_FONT_IDS: readonly SubtitleFont[] = ["modern", "classic"];
 export const SUB_COLOR_IDS: readonly SubtitleColor[] = ["white", "yellow", "soft", "grey"];
 export const SUB_EDGE_IDS: readonly SubtitleEdge[] = ["outline", "shaded", "box"];
 export const SUB_BRIGHTNESS_IDS: readonly SubtitleBrightness[] = ["100", "80", "60", "40"];
+/** The trailer languages the web offers: the same languages as its Audio and Subtitle language rows. */
+export const TRAILER_LANGUAGE_IDS: readonly string[] = ["en", "es", "fr", "de", "it", "pt", "ru", "ja", "ko", "zh", "hi", "ar"];
 export const SOURCE_SORT_IDS: readonly SourceSort[] = ["best", "size", "seeders"];
 export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160];
 
@@ -223,6 +229,9 @@ export const canonSourceSort = (v: unknown): SourceSort =>
 /** A stored brightness level, or full brightness for anything else, so a bad value never darkens subtitles. */
 export const canonSubBrightness = (v: unknown): SubtitleBrightness =>
   (SUB_BRIGHTNESS_IDS as readonly unknown[]).includes(v) ? (v as SubtitleBrightness) : DEFAULTS.subBrightness;
+/** A trailer language the web offers, or empty (follow the audio language) for anything else. */
+export const canonTrailerLanguage = (v: unknown): string =>
+  typeof v === "string" && TRAILER_LANGUAGE_IDS.includes(v) ? v : DEFAULTS.trailerLanguage;
 export const canonMinResolution = (v: unknown): MinResolution =>
   (MIN_RESOLUTION_IDS as readonly unknown[]).includes(v) ? (v as MinResolution) : DEFAULTS.minResolution;
 
@@ -270,6 +279,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleColor: canonSubColor(s.subtitleColor) ?? DEFAULTS.subtitleColor,
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
     subBrightness: canonSubBrightness(s.subBrightness),
+    trailerLanguage: canonTrailerLanguage(s.trailerLanguage),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),

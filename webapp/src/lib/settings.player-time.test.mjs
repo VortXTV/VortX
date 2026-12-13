@@ -110,6 +110,7 @@ function viewPart(start, end) {
 }
 const viewSource = (parts) => stripTypeScriptTypes(parts.join("\n").replace(/^export /gm, ""), { mode: "strip" });
 const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", viewSource([
+  viewPart("const LANGS", "const SKIP_STEPS"),
   viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
   viewPart("function group(", "function row("),
   viewPart("function row(", "function profilesSection("),

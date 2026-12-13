@@ -32,6 +32,7 @@ import {
   canonSubColor,
   canonSubEdge,
   canonSubBrightness,
+  canonTrailerLanguage,
   SUB_BRIGHTNESS_IDS,
   canonMinResolution,
   canonSourceSort,
@@ -254,12 +255,15 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
   );
 }
 
+/** The Playback fields the screen shows beyond the first four arguments. */
+type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "trailerLanguage">;
+
 function playbackSection(
   directLinksOnly: boolean,
   skipStep: number,
   preferredQuality: number,
   autoplay: boolean,
-  player: Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed">,
+  player: PlaybackRowFields,
 ): string {
   const quality = segmented(
     [
@@ -282,6 +286,7 @@ function playbackSection(
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
     row("Skip step", skip, "How far the player skip controls jump") +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
+    trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player);
   return group("Playback", body);
 }
@@ -309,6 +314,16 @@ function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "
     row(TIME_LABEL_COPY.SETTING_CLOCK, toggle("toggle-player-clock", player.showClock), TIME_LABEL_COPY.SETTING_CLOCK_DESCRIPTION) +
     row(TIME_LABEL_COPY.SETTING_HOLD_SPEED, speed, TIME_LABEL_COPY.SETTING_HOLD_SPEED_DESCRIPTION)
   );
+}
+
+/** The apps' Trailer language row. Automatic (empty) follows the audio language, then the browser's language. */
+function trailerLanguageRow(code: string | undefined): string {
+  const options = LANGS.map((l) => {
+    const label = l.code === "" ? "Automatic" : l.name;
+    return `<option value="${escapeHtml(l.code)}"${l.code === (code ?? "") ? " selected" : ""}>${escapeHtml(label)}</option>`;
+  }).join("");
+  const select = `<select class="settings-select" id="trailer-lang" data-select="trailer-lang" aria-label="Trailer language">${options}</select>`;
+  return row("Trailer language", select, "Automatic follows your audio language, then your browser's language.");
 }
 
 function notificationsSection(episodeAlerts: boolean): string {
@@ -829,6 +844,7 @@ function wireSettings(target: HTMLElement): void {
     sel.addEventListener("change", () => {
       if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });
       else if (sel.dataset.select === "subtitle-lang") updateSettings({ subtitleLang: sel.value });
+      else if (sel.dataset.select === "trailer-lang") updateSettings({ trailerLanguage: canonTrailerLanguage(sel.value) });
     });
   });
 
