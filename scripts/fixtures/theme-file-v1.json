@@ -1,0 +1,2578 @@
+{
+ "schema": "vortx.theme-file.fixture",
+ "version": 1,
+ "about": "Shared vectors for the version 1 theme file. The Apple checks (scripts/test-theme-file.sh), the Android unit tests (ThemeFileTest) and the web tests (themeFile.test.mjs) all replay this file, so every device reads, corrects and writes a theme the same way. Inputs given as objects are written out with each platform's own JSON encoder first; inputs given as text are read exactly as written.",
+ "format": "vortx-theme",
+ "themeVersion": 1,
+ "limits": {
+  "maxFileBytes": 65536,
+  "maxDepth": 16,
+  "maxNameLength": 40,
+  "maxAuthorLength": 40,
+  "maxWebCssBytes": 16384,
+  "textScale": {
+   "min": 0.8,
+   "max": 1.4,
+   "default": 1.0
+  },
+  "cornerScale": {
+   "min": 0.5,
+   "max": 1.5,
+   "default": 1.0
+  },
+  "chrome": {
+   "values": [
+    "tinted",
+    "oled"
+   ],
+   "default": "tinted"
+  },
+  "depth": {
+   "values": [
+    "flat",
+    "standard",
+    "deep"
+   ],
+   "default": "standard"
+  }
+ },
+ "inks": {
+  "textPrimary": "#F6F1E9",
+  "textSecondary": "#BCB1A1",
+  "textTertiary": "#9E9485",
+  "inkDark": "#1A1A1C",
+  "inkLight": "#F7F7F5",
+  "playerScrim": "#141110"
+ },
+ "floors": {
+  "text": 4.5,
+  "ui": 3.0,
+  "surfaces": {
+   "canvas": "textTertiary",
+   "surface1": "textTertiary",
+   "surface2": "textSecondary",
+   "surface3": "textSecondary"
+  },
+  "accentAgainst": "canvas",
+  "onAccent": 4.5,
+  "accentBrightAgainst": "canvas",
+  "focusRingAgainst": [
+   "canvas",
+   "surface1"
+  ],
+  "playerAccentAgainst": "playerScrim"
+ },
+ "ladders": {
+  "oled": [
+   "#000000",
+   "#0E0E0F",
+   "#181819",
+   "#242426",
+   "#323234"
+  ],
+  "tintedBrightness": [
+   0.085,
+   0.13,
+   0.175,
+   0.225,
+   0.26
+  ]
+ },
+ "accentBrightMixSteps": 15,
+ "colorKeys": {
+  "optional": [
+   "accentBright",
+   "canvas",
+   "surface1",
+   "surface2",
+   "surface3",
+   "hairline",
+   "focusRing",
+   "playerAccent"
+  ],
+  "derived": [
+   "onAccent"
+  ],
+  "fixed": [
+   "textPrimary",
+   "textSecondary",
+   "textTertiary",
+   "danger",
+   "ok",
+   "warn"
+  ]
+ },
+ "topLevelKeys": [
+  "format",
+  "version",
+  "name",
+  "author",
+  "chrome",
+  "colors",
+  "textScale",
+  "cornerScale",
+  "depth",
+  "webCss"
+ ],
+ "contrastVectors": [
+  {
+   "a": "#FFFFFF",
+   "b": "#000000",
+   "ratio": 21.0
+  },
+  {
+   "a": "#F6F1E9",
+   "b": "#0E1216",
+   "ratio": 16.7243
+  },
+  {
+   "a": "#9E9485",
+   "b": "#16120E",
+   "ratio": 6.2366
+  },
+  {
+   "a": "#BCB1A1",
+   "b": "#393026",
+   "ratio": 6.119
+  },
+  {
+   "a": "#1A1A1C",
+   "b": "#E24F5B",
+   "ratio": 4.5539
+  },
+  {
+   "a": "#F7F7F5",
+   "b": "#7A7A7A",
+   "ratio": 4.0017
+  },
+  {
+   "a": "#4C90E2",
+   "b": "#141110",
+   "ratio": 5.7229
+  },
+  {
+   "a": "#777777",
+   "b": "#777777",
+   "ratio": 1.0
+  }
+ ],
+ "mixVectors": [
+  {
+   "color": "#D97706",
+   "toward": "white",
+   "steps": 15,
+   "result": "#E4A051"
+  },
+  {
+   "color": "#D97706",
+   "toward": "black",
+   "steps": 15,
+   "result": "#985304"
+  },
+  {
+   "color": "#FFFFFF",
+   "toward": "black",
+   "steps": 1,
+   "result": "#FAFAFA"
+  },
+  {
+   "color": "#000000",
+   "toward": "white",
+   "steps": 50,
+   "result": "#FFFFFF"
+  },
+  {
+   "color": "#7A7A7A",
+   "toward": "white",
+   "steps": 0,
+   "result": "#7A7A7A"
+  },
+  {
+   "color": "#123456",
+   "toward": "white",
+   "steps": 7,
+   "result": "#33506E"
+  },
+  {
+   "color": "#ABCDEF",
+   "toward": "black",
+   "steps": 33,
+   "result": "#3A4651"
+  }
+ ],
+ "tintVectors": [
+  {
+   "accent": "#D97706",
+   "brightness": 0.085,
+   "result": "#16120E"
+  },
+  {
+   "accent": "#D97706",
+   "brightness": 0.13,
+   "result": "#211C16"
+  },
+  {
+   "accent": "#D97706",
+   "brightness": 0.175,
+   "result": "#2D261D"
+  },
+  {
+   "accent": "#D97706",
+   "brightness": 0.225,
+   "result": "#393026"
+  },
+  {
+   "accent": "#D97706",
+   "brightness": 0.26,
+   "result": "#42382C"
+  },
+  {
+   "accent": "#4C90E2",
+   "brightness": 0.085,
+   "result": "#0E1216"
+  },
+  {
+   "accent": "#4C90E2",
+   "brightness": 0.13,
+   "result": "#161B21"
+  },
+  {
+   "accent": "#4C90E2",
+   "brightness": 0.175,
+   "result": "#1E252D"
+  },
+  {
+   "accent": "#4C90E2",
+   "brightness": 0.225,
+   "result": "#262F39"
+  },
+  {
+   "accent": "#4C90E2",
+   "brightness": 0.26,
+   "result": "#2C3642"
+  },
+  {
+   "accent": "#9473E6",
+   "brightness": 0.085,
+   "result": "#121016"
+  },
+  {
+   "accent": "#9473E6",
+   "brightness": 0.13,
+   "result": "#1B1921"
+  },
+  {
+   "accent": "#9473E6",
+   "brightness": 0.175,
+   "result": "#25212D"
+  },
+  {
+   "accent": "#9473E6",
+   "brightness": 0.225,
+   "result": "#2F2B39"
+  },
+  {
+   "accent": "#9473E6",
+   "brightness": 0.26,
+   "result": "#363242"
+  },
+  {
+   "accent": "#E24F5B",
+   "brightness": 0.085,
+   "result": "#160F0F"
+  },
+  {
+   "accent": "#E24F5B",
+   "brightness": 0.13,
+   "result": "#211617"
+  },
+  {
+   "accent": "#E24F5B",
+   "brightness": 0.175,
+   "result": "#2D1E1F"
+  },
+  {
+   "accent": "#E24F5B",
+   "brightness": 0.225,
+   "result": "#392728"
+  },
+  {
+   "accent": "#E24F5B",
+   "brightness": 0.26,
+   "result": "#422D2E"
+  },
+  {
+   "accent": "#D1CCC2",
+   "brightness": 0.085,
+   "result": "#161515"
+  },
+  {
+   "accent": "#D1CCC2",
+   "brightness": 0.13,
+   "result": "#212120"
+  },
+  {
+   "accent": "#D1CCC2",
+   "brightness": 0.175,
+   "result": "#2D2C2B"
+  },
+  {
+   "accent": "#D1CCC2",
+   "brightness": 0.225,
+   "result": "#393937"
+  },
+  {
+   "accent": "#D1CCC2",
+   "brightness": 0.26,
+   "result": "#424240"
+  },
+  {
+   "accent": "#808080",
+   "brightness": 0.085,
+   "result": "#161616"
+  },
+  {
+   "accent": "#808080",
+   "brightness": 0.13,
+   "result": "#212121"
+  },
+  {
+   "accent": "#808080",
+   "brightness": 0.175,
+   "result": "#2D2D2D"
+  },
+  {
+   "accent": "#808080",
+   "brightness": 0.225,
+   "result": "#393939"
+  },
+  {
+   "accent": "#808080",
+   "brightness": 0.26,
+   "result": "#424242"
+  },
+  {
+   "accent": "#FF0000",
+   "brightness": 0.085,
+   "result": "#160E0E"
+  },
+  {
+   "accent": "#FF0000",
+   "brightness": 0.13,
+   "result": "#211616"
+  },
+  {
+   "accent": "#FF0000",
+   "brightness": 0.175,
+   "result": "#2D1D1D"
+  },
+  {
+   "accent": "#FF0000",
+   "brightness": 0.225,
+   "result": "#392626"
+  },
+  {
+   "accent": "#FF0000",
+   "brightness": 0.26,
+   "result": "#422C2C"
+  },
+  {
+   "accent": "#00FF00",
+   "brightness": 0.085,
+   "result": "#0E160E"
+  },
+  {
+   "accent": "#00FF00",
+   "brightness": 0.13,
+   "result": "#162116"
+  },
+  {
+   "accent": "#00FF00",
+   "brightness": 0.175,
+   "result": "#1D2D1D"
+  },
+  {
+   "accent": "#00FF00",
+   "brightness": 0.225,
+   "result": "#263926"
+  },
+  {
+   "accent": "#00FF00",
+   "brightness": 0.26,
+   "result": "#2C422C"
+  },
+  {
+   "accent": "#0000FF",
+   "brightness": 0.085,
+   "result": "#0E0E16"
+  },
+  {
+   "accent": "#0000FF",
+   "brightness": 0.13,
+   "result": "#161621"
+  },
+  {
+   "accent": "#0000FF",
+   "brightness": 0.175,
+   "result": "#1D1D2D"
+  },
+  {
+   "accent": "#0000FF",
+   "brightness": 0.225,
+   "result": "#262639"
+  },
+  {
+   "accent": "#0000FF",
+   "brightness": 0.26,
+   "result": "#2C2C42"
+  },
+  {
+   "accent": "#000000",
+   "brightness": 0.085,
+   "result": "#161616"
+  },
+  {
+   "accent": "#000000",
+   "brightness": 0.13,
+   "result": "#212121"
+  },
+  {
+   "accent": "#000000",
+   "brightness": 0.175,
+   "result": "#2D2D2D"
+  },
+  {
+   "accent": "#000000",
+   "brightness": 0.225,
+   "result": "#393939"
+  },
+  {
+   "accent": "#000000",
+   "brightness": 0.26,
+   "result": "#424242"
+  },
+  {
+   "accent": "#FFFFFF",
+   "brightness": 0.085,
+   "result": "#161616"
+  },
+  {
+   "accent": "#FFFFFF",
+   "brightness": 0.13,
+   "result": "#212121"
+  },
+  {
+   "accent": "#FFFFFF",
+   "brightness": 0.175,
+   "result": "#2D2D2D"
+  },
+  {
+   "accent": "#FFFFFF",
+   "brightness": 0.225,
+   "result": "#393939"
+  },
+  {
+   "accent": "#FFFFFF",
+   "brightness": 0.26,
+   "result": "#424242"
+  },
+  {
+   "accent": "#FF00FF",
+   "brightness": 0.085,
+   "result": "#160E16"
+  },
+  {
+   "accent": "#FF00FF",
+   "brightness": 0.13,
+   "result": "#211621"
+  },
+  {
+   "accent": "#FF00FF",
+   "brightness": 0.175,
+   "result": "#2D1D2D"
+  },
+  {
+   "accent": "#FF00FF",
+   "brightness": 0.225,
+   "result": "#392639"
+  },
+  {
+   "accent": "#FF00FF",
+   "brightness": 0.26,
+   "result": "#422C42"
+  }
+ ],
+ "builtInAccents": [
+  {
+   "id": "vortx",
+   "base": "#D97706",
+   "bright": "#F59E0B"
+  },
+  {
+   "id": "ember",
+   "base": "#F2784B",
+   "bright": "#FF9163"
+  },
+  {
+   "id": "ocean",
+   "base": "#4C90E2",
+   "bright": "#6FB0FB"
+  },
+  {
+   "id": "forest",
+   "base": "#60B471",
+   "bright": "#7AD48D"
+  },
+  {
+   "id": "royal",
+   "base": "#9473E6",
+   "bright": "#B18FFB"
+  },
+  {
+   "id": "crimson",
+   "base": "#E24F5B",
+   "bright": "#FB6B76"
+  },
+  {
+   "id": "gold",
+   "base": "#E2B44A",
+   "bright": "#FACD66"
+  },
+  {
+   "id": "rose",
+   "base": "#ED739E",
+   "bright": "#FF8FB5"
+  },
+  {
+   "id": "mono",
+   "base": "#D1CCC2",
+   "bright": "#EBE8E1"
+  }
+ ],
+ "cases": [
+  {
+   "name": "accent only",
+   "about": "A file with just an accent gets the whole palette from it: tinted surfaces, a lighter glow, the focus ring and the player accent.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Harbour",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Harbour",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [],
+    "canonical": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Harbour\",\"chrome\":\"tinted\",\"colors\":{\"accent\":\"#4C90E2\",\"accentBright\":\"#82B1EB\",\"onAccent\":\"#1A1A1C\",\"canvas\":\"#0E1216\",\"surface1\":\"#161B21\",\"surface2\":\"#1E252D\",\"surface3\":\"#262F39\",\"hairline\":\"#2C3642\",\"focusRing\":\"#82B1EB\",\"playerAccent\":\"#4C90E2\"},\"textScale\":1.00,\"cornerScale\":1.00,\"depth\":\"standard\"}"
+   }
+  },
+  {
+   "name": "every field given",
+   "about": "A complete, valid theme keeps every value as written and gets no notes.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Ember Night",
+    "colors": {
+     "accent": "#F2784B",
+     "accentBright": "#FF9163",
+     "canvas": "#120D0B",
+     "surface1": "#1C1512",
+     "surface2": "#271E19",
+     "surface3": "#332720",
+     "hairline": "#3D2F27",
+     "focusRing": "#FFB08F",
+     "playerAccent": "#E24F5B"
+    },
+    "author": "Sam",
+    "chrome": "tinted",
+    "textScale": 1.15,
+    "cornerScale": 0.75,
+    "depth": "deep",
+    "webCss": ".hero-title { letter-spacing: 0.02em; }"
+   },
+   "expect": {
+    "theme": {
+     "name": "Ember Night",
+     "author": "Sam",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#F2784B",
+      "accentBright": "#FF9163",
+      "onAccent": "#1A1A1C",
+      "canvas": "#120D0B",
+      "surface1": "#1C1512",
+      "surface2": "#271E19",
+      "surface3": "#332720",
+      "hairline": "#3D2F27",
+      "focusRing": "#FFB08F",
+      "playerAccent": "#E24F5B"
+     },
+     "textScale": 1.15,
+     "cornerScale": 0.75,
+     "depth": "deep",
+     "webCss": ".hero-title { letter-spacing: 0.02em; }"
+    },
+    "notes": [],
+    "canonical": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Ember Night\",\"author\":\"Sam\",\"chrome\":\"tinted\",\"colors\":{\"accent\":\"#F2784B\",\"accentBright\":\"#FF9163\",\"onAccent\":\"#1A1A1C\",\"canvas\":\"#120D0B\",\"surface1\":\"#1C1512\",\"surface2\":\"#271E19\",\"surface3\":\"#332720\",\"hairline\":\"#3D2F27\",\"focusRing\":\"#FFB08F\",\"playerAccent\":\"#E24F5B\"},\"textScale\":1.15,\"cornerScale\":0.75,\"depth\":\"deep\",\"webCss\":\".hero-title { letter-spacing: 0.02em; }\"}"
+   }
+  },
+  {
+   "name": "short and lowercase hex",
+   "about": "Three digit and lowercase colours are written out as six upper case digits.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Mint",
+    "colors": {
+     "accent": "#6c9",
+     "canvas": "#0a0f0c"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Mint",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#66CC99",
+      "accentBright": "#94DBB8",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0A0F0C",
+      "surface1": "#19211D",
+      "surface2": "#212D27",
+      "surface3": "#2B3932",
+      "hairline": "#32423A",
+      "focusRing": "#94DBB8",
+      "playerAccent": "#66CC99"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [],
+    "canonical": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Mint\",\"chrome\":\"tinted\",\"colors\":{\"accent\":\"#66CC99\",\"accentBright\":\"#94DBB8\",\"onAccent\":\"#1A1A1C\",\"canvas\":\"#0A0F0C\",\"surface1\":\"#19211D\",\"surface2\":\"#212D27\",\"surface3\":\"#2B3932\",\"hairline\":\"#32423A\",\"focusRing\":\"#94DBB8\",\"playerAccent\":\"#66CC99\"},\"textScale\":1.00,\"cornerScale\":1.00,\"depth\":\"standard\"}"
+   }
+  },
+  {
+   "name": "true black derived",
+   "about": "True black uses the fixed true black surfaces whatever the accent.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Pitch",
+    "colors": {
+     "accent": "#9473E6"
+    },
+    "chrome": "oled"
+   },
+   "expect": {
+    "theme": {
+     "name": "Pitch",
+     "chrome": "oled",
+     "colors": {
+      "accent": "#9473E6",
+      "accentBright": "#B49DEE",
+      "onAccent": "#1A1A1C",
+      "canvas": "#000000",
+      "surface1": "#0E0E0F",
+      "surface2": "#181819",
+      "surface3": "#242426",
+      "hairline": "#323234",
+      "focusRing": "#B49DEE",
+      "playerAccent": "#9473E6"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [],
+    "canonical": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Pitch\",\"chrome\":\"oled\",\"colors\":{\"accent\":\"#9473E6\",\"accentBright\":\"#B49DEE\",\"onAccent\":\"#1A1A1C\",\"canvas\":\"#000000\",\"surface1\":\"#0E0E0F\",\"surface2\":\"#181819\",\"surface3\":\"#242426\",\"hairline\":\"#323234\",\"focusRing\":\"#B49DEE\",\"playerAccent\":\"#9473E6\"},\"textScale\":1.00,\"cornerScale\":1.00,\"depth\":\"standard\"}"
+   }
+  },
+  {
+   "name": "true black with a coloured background",
+   "about": "True black keeps the background black and says so; the other surfaces given are kept.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Navy",
+    "colors": {
+     "accent": "#4C90E2",
+     "canvas": "#0B1530",
+     "surface1": "#121C38"
+    },
+    "chrome": "oled"
+   },
+   "expect": {
+    "theme": {
+     "name": "Navy",
+     "chrome": "oled",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#000000",
+      "surface1": "#121C38",
+      "surface2": "#181819",
+      "surface3": "#242426",
+      "hairline": "#323234",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "oledCanvas",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "surfaces too light",
+   "about": "Surfaces that would make text hard to read are darkened in steps until the text passes, each with a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Daylight",
+    "colors": {
+     "accent": "#4C90E2",
+     "canvas": "#FFFFFF",
+     "surface1": "#F0F0F0",
+     "surface2": "#888888",
+     "surface3": "#1E1E1E"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Daylight",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#2E2E2E",
+      "surface1": "#2B2B2B",
+      "surface2": "#444444",
+      "surface3": "#1E1E1E",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "contrastDarkened",
+      "field": "canvas"
+     },
+     {
+      "code": "contrastDarkened",
+      "field": "surface1"
+     },
+     {
+      "code": "contrastDarkened",
+      "field": "surface2"
+     }
+    ]
+   }
+  },
+  {
+   "name": "accent too dark",
+   "about": "An accent that would vanish against the background is lightened until it stands out.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Shadow",
+    "colors": {
+     "accent": "#202020"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Shadow",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#636363",
+      "accentBright": "#929292",
+      "onAccent": "#F7F7F5",
+      "canvas": "#161616",
+      "surface1": "#212121",
+      "surface2": "#2D2D2D",
+      "surface3": "#393939",
+      "hairline": "#424242",
+      "focusRing": "#929292",
+      "playerAccent": "#636363"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "contrastLightened",
+      "field": "accent"
+     }
+    ]
+   }
+  },
+  {
+   "name": "accent with no readable ink",
+   "about": "A mid grey accent where neither ink reaches 4.5 to 1 is lightened until the dark ink does.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Pewter",
+    "colors": {
+     "accent": "#7A7A7A"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Pewter",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#828282",
+      "accentBright": "#A8A8A8",
+      "onAccent": "#1A1A1C",
+      "canvas": "#161616",
+      "surface1": "#212121",
+      "surface2": "#2D2D2D",
+      "surface3": "#393939",
+      "hairline": "#424242",
+      "focusRing": "#A8A8A8",
+      "playerAccent": "#828282"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "contrastLightened",
+      "field": "accent"
+     }
+    ]
+   }
+  },
+  {
+   "name": "dark glow, ring and player accent",
+   "about": "A glow, focus ring and player accent that are too dark are each lightened with their own note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Dim",
+    "colors": {
+     "accent": "#E2B44A",
+     "accentBright": "#30250F",
+     "focusRing": "#202020",
+     "playerAccent": "#301010"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Dim",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#E2B44A",
+      "accentBright": "#6A6252",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16130E",
+      "surface1": "#211E16",
+      "surface2": "#2D281E",
+      "surface3": "#393426",
+      "hairline": "#423C2C",
+      "focusRing": "#6C6C6C",
+      "playerAccent": "#725C5C"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "contrastLightened",
+      "field": "accentBright"
+     },
+     {
+      "code": "contrastLightened",
+      "field": "focusRing"
+     },
+     {
+      "code": "contrastLightened",
+      "field": "playerAccent"
+     }
+    ]
+   }
+  },
+  {
+   "name": "unreadable optional colours",
+   "about": "Optional colours VortX can't read are left out with a note and the usual colour is used.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Typos",
+    "colors": {
+     "accent": "#E24F5B",
+     "accentBright": "red",
+     "canvas": "#12345",
+     "surface1": 5,
+     "hairline": "#GGGGGG",
+     "focusRing": " #FFFFFF"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Typos",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#E24F5B",
+      "accentBright": "#EB848C",
+      "onAccent": "#1A1A1C",
+      "canvas": "#160F0F",
+      "surface1": "#211617",
+      "surface2": "#2D1E1F",
+      "surface3": "#392728",
+      "hairline": "#422D2E",
+      "focusRing": "#EB848C",
+      "playerAccent": "#E24F5B"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "invalidValue",
+      "field": "accentBright"
+     },
+     {
+      "code": "invalidValue",
+      "field": "canvas"
+     },
+     {
+      "code": "invalidValue",
+      "field": "surface1"
+     },
+     {
+      "code": "invalidValue",
+      "field": "hairline"
+     },
+     {
+      "code": "invalidValue",
+      "field": "focusRing"
+     }
+    ]
+   }
+  },
+  {
+   "name": "fixed colours",
+   "about": "Text, warning and status colours are VortX's own; a theme that sets them gets one note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Bold",
+    "colors": {
+     "accent": "#60B471",
+     "textPrimary": "#FFFFFF",
+     "danger": "#FF0000",
+     "ok": "#00FF00"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Bold",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#60B471",
+      "accentBright": "#90CB9C",
+      "onAccent": "#1A1A1C",
+      "canvas": "#111612",
+      "surface1": "#19211B",
+      "surface2": "#222D24",
+      "surface3": "#2C392F",
+      "hairline": "#334236",
+      "focusRing": "#90CB9C",
+      "playerAccent": "#60B471"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "fixedColors",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "unused parts",
+   "about": "Fields VortX doesn't know, at the top level or among the colours, are left out with one note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Extras",
+    "colors": {
+     "accent": "#60B471",
+     "sparkle": "#FFFFFF"
+    },
+    "backdrop": "https://example.invalid/b.jpg",
+    "font": "Fancy"
+   },
+   "expect": {
+    "theme": {
+     "name": "Extras",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#60B471",
+      "accentBright": "#90CB9C",
+      "onAccent": "#1A1A1C",
+      "canvas": "#111612",
+      "surface1": "#19211B",
+      "surface2": "#222D24",
+      "surface3": "#2C392F",
+      "hairline": "#334236",
+      "focusRing": "#90CB9C",
+      "playerAccent": "#60B471"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "notUsed",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "ranges clamped",
+   "about": "Text size and corner rounding outside their ranges move to the nearest end.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Big",
+    "colors": {
+     "accent": "#ED739E"
+    },
+    "textScale": 2.0,
+    "cornerScale": 0.1
+   },
+   "expect": {
+    "theme": {
+     "name": "Big",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#ED739E",
+      "accentBright": "#F29DBB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#161012",
+      "surface1": "#21191C",
+      "surface2": "#2D2125",
+      "surface3": "#392B30",
+      "hairline": "#423137",
+      "focusRing": "#F29DBB",
+      "playerAccent": "#ED739E"
+     },
+     "textScale": 1.4,
+     "cornerScale": 0.5,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "rangeAdjusted",
+      "field": "textScale"
+     },
+     {
+      "code": "rangeAdjusted",
+      "field": "cornerScale"
+     }
+    ]
+   }
+  },
+  {
+   "name": "ranges rounded",
+   "about": "In range values are kept to two decimal places without a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Fine",
+    "colors": {
+     "accent": "#ED739E"
+    },
+    "textScale": 1.234,
+    "cornerScale": 1.5
+   },
+   "expect": {
+    "theme": {
+     "name": "Fine",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#ED739E",
+      "accentBright": "#F29DBB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#161012",
+      "surface1": "#21191C",
+      "surface2": "#2D2125",
+      "surface3": "#392B30",
+      "hairline": "#423137",
+      "focusRing": "#F29DBB",
+      "playerAccent": "#ED739E"
+     },
+     "textScale": 1.23,
+     "cornerScale": 1.5,
+     "depth": "standard"
+    },
+    "notes": []
+   }
+  },
+  {
+   "name": "range values of the wrong kind",
+   "about": "A text size that isn't a number, including true, uses the default with a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Words",
+    "colors": {
+     "accent": "#ED739E"
+    },
+    "textScale": "big",
+    "cornerScale": true
+   },
+   "expect": {
+    "theme": {
+     "name": "Words",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#ED739E",
+      "accentBright": "#F29DBB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#161012",
+      "surface1": "#21191C",
+      "surface2": "#2D2125",
+      "surface3": "#392B30",
+      "hairline": "#423137",
+      "focusRing": "#F29DBB",
+      "playerAccent": "#ED739E"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "invalidValue",
+      "field": "textScale"
+     },
+     {
+      "code": "invalidValue",
+      "field": "cornerScale"
+     }
+    ]
+   }
+  },
+  {
+   "name": "unknown choices",
+   "about": "A background style or depth VortX doesn't offer uses the default with a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Choices",
+    "colors": {
+     "accent": "#D1CCC2"
+    },
+    "chrome": "light",
+    "depth": 3
+   },
+   "expect": {
+    "theme": {
+     "name": "Choices",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D1CCC2",
+      "accentBright": "#DFDBD4",
+      "onAccent": "#1A1A1C",
+      "canvas": "#161515",
+      "surface1": "#212120",
+      "surface2": "#2D2C2B",
+      "surface3": "#393937",
+      "hairline": "#424240",
+      "focusRing": "#DFDBD4",
+      "playerAccent": "#D1CCC2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "invalidValue",
+      "field": "chrome"
+     },
+     {
+      "code": "invalidValue",
+      "field": "depth"
+     }
+    ]
+   }
+  },
+  {
+   "name": "no name",
+   "about": "A theme with no name is called Untitled theme.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "colors": {
+     "accent": "#D97706"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Untitled theme",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "nameMissing",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "name cleaned",
+   "about": "Control characters become spaces, runs of spaces become one and the ends are trimmed.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "  My\tTheme\n\u0007  Two  ",
+    "colors": {
+     "accent": "#D97706"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "My Theme Two",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": []
+   }
+  },
+  {
+   "name": "name too long",
+   "about": "A long name keeps its first 40 characters, counted as Unicode code points.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "A really very long theme name that keeps on going 🌟 forever",
+    "colors": {
+     "accent": "#D97706"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "A really very long theme name that keeps",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "nameShortened",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "emoji name within the limit",
+   "about": "Emoji count as one character each.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟",
+    "colors": {
+     "accent": "#D97706"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟🌟",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": []
+   }
+  },
+  {
+   "name": "author",
+   "about": "A long creator's name is shortened; an empty one is dropped quietly; a non text one gets a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "By line",
+    "colors": {
+     "accent": "#D97706"
+    },
+    "author": "Someone With A Remarkably Long Name Indeed, Truly"
+   },
+   "expect": {
+    "theme": {
+     "name": "By line",
+     "author": "Someone With A Remarkably Long Name Inde",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "authorShortened",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "empty author",
+   "about": "An empty creator's name is dropped quietly.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "No author",
+    "colors": {
+     "accent": "#D97706"
+    },
+    "author": "   "
+   },
+   "expect": {
+    "theme": {
+     "name": "No author",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": []
+   }
+  },
+  {
+   "name": "author of the wrong kind",
+   "about": "A creator's name that isn't text is dropped with a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Number author",
+    "colors": {
+     "accent": "#D97706"
+    },
+    "author": 42
+   },
+   "expect": {
+    "theme": {
+     "name": "Number author",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "invalidValue",
+      "field": "author"
+     }
+    ]
+   }
+  },
+  {
+   "name": "web styles cleaned",
+   "about": "Custom web styles lose @import and outside links and keep everything else.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Styled",
+    "colors": {
+     "accent": "#4C90E2"
+    },
+    "webCss": "@import url(https://example.invalid/x.css);\n.card { background: url(https://example.invalid/a.png) center; border-radius: 4px; }"
+   },
+   "expect": {
+    "theme": {
+     "name": "Styled",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard",
+     "webCss": ".card { background:   center; border-radius: 4px; }"
+    },
+    "notes": [
+     {
+      "code": "webCssImport",
+      "field": null
+     },
+     {
+      "code": "webCssLinks",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "web styles of the wrong kind",
+   "about": "Custom web styles that aren't text are dropped with a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Bad styles",
+    "colors": {
+     "accent": "#4C90E2"
+    },
+    "webCss": [
+     "a{}"
+    ]
+   },
+   "expect": {
+    "theme": {
+     "name": "Bad styles",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "invalidValue",
+      "field": "webCss"
+     }
+    ]
+   }
+  },
+  {
+   "name": "web styles that clean to nothing",
+   "about": "Styles that are only removed parts leave no web styles.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Empty styles",
+    "colors": {
+     "accent": "#4C90E2"
+    },
+    "webCss": "@import 'x.css';  /* nothing else */ "
+   },
+   "expect": {
+    "theme": {
+     "name": "Empty styles",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "webCssImport",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "web styles over the cap",
+   "about": "Custom web styles over 16 KB are left out with a note.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Huge styles",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "webCss",
+    "char": "a",
+    "count": 16385
+   },
+   "expect": {
+    "theme": {
+     "name": "Huge styles",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "webCssTooLarge",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "web styles at the cap",
+   "about": "Custom web styles of exactly 16 KB are kept.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Full styles",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "webCss",
+    "char": "a",
+    "count": 16384
+   },
+   "expect": {
+    "theme": {
+     "name": "Full styles",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [],
+    "webCssLength": 16384
+   }
+  },
+  {
+   "name": "given ink ignored",
+   "about": "The ink on the accent is always worked out by VortX, so a given one is ignored quietly.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Ink",
+    "colors": {
+     "accent": "#4C90E2",
+     "onAccent": "#FF00FF"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "Ink",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": []
+   }
+  },
+  {
+   "name": "unicode escapes",
+   "about": "JSON escapes decode, and a lone surrogate becomes the replacement character.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Caf\\u00e9 \\ud83c\\udf1f \\ud800x\",\"colors\":{\"accent\":\"#4C90E2\"}}",
+   "expect": {
+    "theme": {
+     "name": "Café 🌟 �x",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": []
+   }
+  },
+  {
+   "name": "byte order mark",
+   "about": "A leading byte order mark is ignored.",
+   "text": "﻿{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Bom\",\"colors\":{\"accent\":\"#4C90E2\"}}",
+   "expect": {
+    "theme": {
+     "name": "Bom",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": []
+   }
+  },
+  {
+   "name": "nesting at the limit",
+   "about": "Sixteen levels of nesting are fine (the extra field is just unused).",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Deep\",\"colors\":{\"accent\":\"#4C90E2\"},\"x\":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]}",
+   "expect": {
+    "theme": {
+     "name": "Deep",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "notUsed",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "nesting over the limit",
+   "about": "Seventeen levels of nesting are refused.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Deeper\",\"colors\":{\"accent\":\"#4C90E2\"},\"x\":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "file over the cap",
+   "about": "A file over 64 KB is refused before it is read.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "Padded",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "pad": {
+    "key": "padding",
+    "char": "a",
+    "count": 65536
+   },
+   "expect": {
+    "refused": "tooLarge"
+   }
+  },
+  {
+   "name": "not JSON",
+   "about": "Text that isn't JSON is refused.",
+   "text": "accent: #4C90E2",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "empty file",
+   "about": "An empty file is refused.",
+   "text": "",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "top level array",
+   "about": "A file whose top level isn't an object is refused.",
+   "text": "[{\"format\":\"vortx-theme\",\"version\":1}]",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "trailing comma",
+   "about": "Trailing commas are not JSON and are refused.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"colors\":{\"accent\":\"#4C90E2\"},}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "comment",
+   "about": "Comments are not JSON and are refused.",
+   "text": "{\"format\":\"vortx-theme\",/* hi */\"version\":1,\"colors\":{\"accent\":\"#4C90E2\"}}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "leading zero",
+   "about": "Numbers with leading zeros are not JSON and are refused.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":01,\"colors\":{\"accent\":\"#4C90E2\"}}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "raw control character in a string",
+   "about": "A raw tab inside a JSON string is refused.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"a\tb\",\"colors\":{\"accent\":\"#4C90E2\"}}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "duplicate key",
+   "about": "A file that names the same field twice is refused, so every device reads it the same way.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"colors\":{\"accent\":\"#4C90E2\"},\"colors\":{\"accent\":\"#E24F5B\"}}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "duplicate key through an escape",
+   "about": "Keys are compared after escapes decode.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"a\",\"n\\u0061me\":\"b\",\"colors\":{\"accent\":\"#4C90E2\"}}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "wrong format",
+   "about": "A file for something else is refused.",
+   "input": {
+    "format": "other",
+    "version": 1,
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "no format",
+   "about": "A file with no format is refused.",
+   "input": {
+    "version": 1,
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "newer version",
+   "about": "A theme for a newer version asks for an update.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 2,
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "refused": "newerVersion"
+   }
+  },
+  {
+   "name": "version as text",
+   "about": "A version that isn't a number is refused.",
+   "input": {
+    "format": "vortx-theme",
+    "version": "1",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "fractional version",
+   "about": "A version that isn't a whole number is refused.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1.5,
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "version zero",
+   "about": "Version zero is refused.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 0,
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "no version",
+   "about": "A file with no version is refused.",
+   "input": {
+    "format": "vortx-theme",
+    "colors": {
+     "accent": "#4C90E2"
+    }
+   },
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
+   "name": "no colours",
+   "about": "A theme with no colours has no accent.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "x"
+   },
+   "expect": {
+    "refused": "noAccent"
+   }
+  },
+  {
+   "name": "colours of the wrong kind",
+   "about": "Colours that aren't an object have no accent.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "colors": "#4C90E2"
+   },
+   "expect": {
+    "refused": "noAccent"
+   }
+  },
+  {
+   "name": "unreadable accent",
+   "about": "An accent VortX can't read is refused.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "colors": {
+     "accent": "blue"
+    }
+   },
+   "expect": {
+    "refused": "noAccent"
+   }
+  },
+  {
+   "name": "invalid UTF-8",
+   "about": "Bytes that aren't UTF-8 are refused.",
+   "textBase64": "eyJmb3JtYXQiOiJ2b3J0eC10aGVtZSIsInZlcnNpb24iOjEsIm5hbWUiOiL/IiwiY29sb3JzIjp7ImFjY2VudCI6IiM0QzkwRTIifX0=",
+   "expect": {
+    "refused": "unreadable"
+   }
+  }
+ ],
+ "css": {
+  "allowedAtRules": [
+   "media",
+   "supports",
+   "keyframes",
+   "-webkit-keyframes",
+   "container",
+   "layer"
+  ],
+  "allowedFunctions": [
+   "rgb",
+   "rgba",
+   "hsl",
+   "hsla",
+   "hwb",
+   "lab",
+   "lch",
+   "oklab",
+   "oklch",
+   "color",
+   "color-mix",
+   "light-dark",
+   "calc",
+   "min",
+   "max",
+   "clamp",
+   "round",
+   "mod",
+   "rem",
+   "abs",
+   "sign",
+   "sin",
+   "cos",
+   "tan",
+   "asin",
+   "acos",
+   "atan",
+   "atan2",
+   "pow",
+   "sqrt",
+   "hypot",
+   "log",
+   "exp",
+   "var",
+   "env",
+   "linear-gradient",
+   "radial-gradient",
+   "conic-gradient",
+   "repeating-linear-gradient",
+   "repeating-radial-gradient",
+   "repeating-conic-gradient",
+   "translate",
+   "translatex",
+   "translatey",
+   "translatez",
+   "translate3d",
+   "rotate",
+   "rotatex",
+   "rotatey",
+   "rotatez",
+   "rotate3d",
+   "scale",
+   "scalex",
+   "scaley",
+   "scalez",
+   "scale3d",
+   "skew",
+   "skewx",
+   "skewy",
+   "matrix",
+   "matrix3d",
+   "perspective",
+   "cubic-bezier",
+   "steps",
+   "linear",
+   "blur",
+   "brightness",
+   "contrast",
+   "drop-shadow",
+   "grayscale",
+   "hue-rotate",
+   "invert",
+   "opacity",
+   "saturate",
+   "sepia",
+   "minmax",
+   "repeat",
+   "fit-content",
+   "counter",
+   "counters",
+   "inset",
+   "circle",
+   "ellipse",
+   "polygon",
+   "not",
+   "is",
+   "where",
+   "has",
+   "nth-child",
+   "nth-last-child",
+   "nth-of-type",
+   "nth-last-of-type",
+   "lang",
+   "dir",
+   "selector"
+  ],
+  "allowedDataImages": [
+   "png",
+   "jpeg",
+   "gif",
+   "webp",
+   "avif",
+   "svg+xml"
+  ],
+  "noteOrder": [
+   "webCssImport",
+   "webCssLinks",
+   "webCssRules",
+   "webCssFunctions",
+   "webCssEscapes",
+   "webCssCharacters"
+  ],
+  "cases": [
+   {
+    "name": "plain rules pass through",
+    "input": ":root { --card-radius: 6px; }\n.row:hover .title { color: #FFD27A !important; }",
+    "output": ":root { --card-radius: 6px; }\n.row:hover .title { color: #FFD27A !important; }",
+    "notes": []
+   },
+   {
+    "name": "allowed functions stay",
+    "input": ".x:not(.y):has(> img){background:linear-gradient(90deg, rgb(10 20 30 / 50%), var(--a, hsl(30 50% 50%)));transform:translate(1px,calc(2px + 1em))}",
+    "output": ".x:not(.y):has(> img){background:linear-gradient(90deg, rgb(10 20 30 / 50%), var(--a, hsl(30 50% 50%)));transform:translate(1px,calc(2px + 1em))}",
+    "notes": []
+   },
+   {
+    "name": "@media and @supports stay",
+    "input": "@media (min-width: 900px) { .grid { gap: clamp(8px, 2vw, 24px); } }\n@supports selector(:has(a)) { .a { color: red; } }",
+    "output": "@media (min-width: 900px) { .grid { gap: clamp(8px, 2vw, 24px); } }\n@supports selector(:has(a)) { .a { color: red; } }",
+    "notes": []
+   },
+   {
+    "name": "@keyframes stays",
+    "input": "@keyframes pulse { from { opacity: 1 } to { opacity: 0.5 } }",
+    "output": "@keyframes pulse { from { opacity: 1 } to { opacity: 0.5 } }",
+    "notes": []
+   },
+   {
+    "name": "@import with url",
+    "input": "@import url(https://example.invalid/x.css);\n.a{color:red}",
+    "output": ".a{color:red}",
+    "notes": [
+     "webCssImport"
+    ]
+   },
+   {
+    "name": "@import with a string and media",
+    "input": "@import \"x.css\" screen;.a{color:red}",
+    "output": ".a{color:red}",
+    "notes": [
+     "webCssImport"
+    ]
+   },
+   {
+    "name": "@import in capitals",
+    "input": "@IMPORT 'x.css';.a{color:red}",
+    "output": ".a{color:red}",
+    "notes": [
+     "webCssImport"
+    ]
+   },
+   {
+    "name": "@import spelt with an escape",
+    "input": "@\\69mport 'x.css';.a{color:red}",
+    "output": "@ mport 'x.css';.a{color:red}",
+    "notes": [
+     "webCssEscapes"
+    ]
+   },
+   {
+    "name": "outside link removed",
+    "input": ".a{background:url(https://example.invalid/a.png) no-repeat}",
+    "output": ".a{background:  no-repeat}",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "quoted outside link removed",
+    "input": ".a{background-image:url( \"https://example.invalid/a.png\" )}",
+    "output": ".a{background-image: }",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "protocol relative link removed",
+    "input": ".a{background:url(//example.invalid/a.png)}",
+    "output": ".a{background: }",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "script link removed",
+    "input": ".a{background:url(javascript:alert(1))}",
+    "output": ".a{background: }",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "URL in capitals removed",
+    "input": ".a{background:URL(https://example.invalid/a.png)}",
+    "output": ".a{background: }",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "link inside a variable removed",
+    "input": ".a{--bg:url(https://example.invalid/a.png);background:var(--x, url(https://example.invalid/b.png))}",
+    "output": ".a{--bg: ;background:var(--x,  )}",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "link inside @media removed",
+    "input": "@media screen{.a{cursor:url(https://example.invalid/c.cur), auto}}",
+    "output": "@media screen{.a{cursor: , auto}}",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "built in PNG image kept",
+    "input": ".a{background:url(data:image/png;base64,iVBORw0KGgo=)}",
+    "output": ".a{background:url(data:image/png;base64,iVBORw0KGgo=)}",
+    "notes": []
+   },
+   {
+    "name": "built in SVG image kept with < encoded",
+    "input": ".a{background:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'></svg>\")}",
+    "output": ".a{background:url(\"data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg'>%3C/svg>\")}",
+    "notes": []
+   },
+   {
+    "name": "other data link removed",
+    "input": ".a{background:url(data:text/html;base64,PHNjcmlwdD4=)}",
+    "output": ".a{background: }",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "data image with an escape removed",
+    "input": ".a{background:url(\"data:image/png;base64,\\41\")}",
+    "output": ".a{background: }",
+    "notes": [
+     "webCssLinks"
+    ]
+   },
+   {
+    "name": "image-set removed",
+    "input": ".a{background:image-set(\"https://example.invalid/a.png\" 1x)}",
+    "output": ".a{background: }",
+    "notes": [
+     "webCssFunctions"
+    ]
+   },
+   {
+    "name": "vendor image-set removed",
+    "input": ".a{background:-webkit-image-set(url(a.png) 1x)}",
+    "output": ".a{background: }",
+    "notes": [
+     "webCssFunctions"
+    ]
+   },
+   {
+    "name": "src, image, element, attr and expression removed",
+    "input": ".a{b:src(\"x\");c:image(\"y\");d:element(#z);e:attr(data-x);f:expression(alert(1))}",
+    "output": ".a{b: ;c: ;d: ;e: ;f: }",
+    "notes": [
+     "webCssFunctions"
+    ]
+   },
+   {
+    "name": "disallowed function inside an allowed one",
+    "input": ".a{width:calc(1px + attr(data-w px))}",
+    "output": ".a{width:calc(1px +  )}",
+    "notes": [
+     "webCssFunctions"
+    ]
+   },
+   {
+    "name": "@font-face removed",
+    "input": "@font-face{font-family:X;src:url(https://example.invalid/x.woff2)}\n.a{font-family:X}",
+    "output": ".a{font-family:X}",
+    "notes": [
+     "webCssRules"
+    ]
+   },
+   {
+    "name": "@namespace, @charset and @page removed",
+    "input": "@charset \"utf-8\";@namespace svg url(http://www.w3.org/2000/svg);@page{margin:0}.a{color:red}",
+    "output": ".a{color:red}",
+    "notes": [
+     "webCssRules"
+    ]
+   },
+   {
+    "name": "at rule inside a block stops at the brace",
+    "input": ".a{ @apply foo } .b{color:red}",
+    "output": ".a{  } .b{color:red}",
+    "notes": [
+     "webCssRules"
+    ]
+   },
+   {
+    "name": "escape spelling url removed",
+    "input": ".a{background:u\\72l(https://example.invalid/a.png)}",
+    "output": ".a{background:u  }",
+    "notes": [
+     "webCssFunctions",
+     "webCssEscapes"
+    ]
+   },
+   {
+    "name": "hex escape spelling url removed",
+    "input": ".a{background:\\75 rl(https://example.invalid/a.png)}",
+    "output": ".a{background:  }",
+    "notes": [
+     "webCssFunctions",
+     "webCssEscapes"
+    ]
+   },
+   {
+    "name": "escape between url and bracket",
+    "input": ".a{background:url\\ (https://example.invalid/a.png)}",
+    "output": ".a{background:url (https://example.invalid/a.png)}",
+    "notes": [
+     "webCssEscapes"
+    ]
+   },
+   {
+    "name": "escape in a class name",
+    "input": ".md\\:flex{display:flex}",
+    "output": ".md flex{display:flex}",
+    "notes": [
+     "webCssEscapes"
+    ]
+   },
+   {
+    "name": "comment between letters",
+    "input": "ur/**/l(https://example.invalid/a.png)",
+    "output": "ur",
+    "notes": [
+     "webCssFunctions"
+    ]
+   },
+   {
+    "name": "removed rule between url and bracket",
+    "input": "url@foo;(https://example.invalid/a.png)",
+    "output": "url (https://example.invalid/a.png)",
+    "notes": [
+     "webCssRules"
+    ]
+   },
+   {
+    "name": "strings keep their text",
+    "input": ".a::before{content:\"url(https://example.invalid) @import\"}",
+    "output": ".a::before{content:\"url(https://example.invalid) @import\"}",
+    "notes": []
+   },
+   {
+    "name": "< in a string is escaped",
+    "input": ".a::after{content:\"<3 \\<\"}",
+    "output": ".a::after{content:\"\\3c 3 \\3c \"}",
+    "notes": []
+   },
+   {
+    "name": "< outside a string removed",
+    "input": "</style><script>alert(1)</script>",
+    "output": "/style> script>  /script>",
+    "notes": [
+     "webCssFunctions",
+     "webCssCharacters"
+    ]
+   },
+   {
+    "name": "unterminated string is closed",
+    "input": ".a::after{content:\"open\n.b{color:red}",
+    "output": ".a::after{content:\"open\"\n.b{color:red}",
+    "notes": []
+   },
+   {
+    "name": "unterminated comment removed",
+    "input": ".a{color:red}/* never closed",
+    "output": ".a{color:red}",
+    "notes": []
+   },
+   {
+    "name": "control characters removed",
+    "input": ".a{col\u0000or:red;\u0007}",
+    "output": ".a{color:red;}",
+    "notes": [
+     "webCssCharacters"
+    ]
+   },
+   {
+    "name": "Windows line endings",
+    "input": "a{color:red}\r\nb{color:blue}\r",
+    "output": "a{color:red}\nb{color:blue}",
+    "notes": []
+   },
+   {
+    "name": "function names in capitals stay",
+    "input": ".a{color:RGB(1 2 3);width:Calc(1px + 2px)}",
+    "output": ".a{color:RGB(1 2 3);width:Calc(1px + 2px)}",
+    "notes": []
+   },
+   {
+    "name": "spaces inside a built in image link are tidied",
+    "input": ".a{background:url(  data:image/gif;base64,R0lGOD  )}",
+    "output": ".a{background:url(data:image/gif;base64,R0lGOD)}",
+    "notes": []
+   },
+   {
+    "name": "escaped emoji removed whole",
+    "input": ".a\\😀b{color:red}",
+    "output": ".a b{color:red}",
+    "notes": [
+     "webCssEscapes"
+    ]
+   },
+   {
+    "name": "emoji outside escapes stay",
+    "input": ".😀{content:\"🌟\"}",
+    "output": ".😀{content:\"🌟\"}",
+    "notes": []
+   },
+   {
+    "name": "vendor keyframes stay",
+    "input": "@-webkit-keyframes spin{to{transform:rotate(1turn)}}",
+    "output": "@-webkit-keyframes spin{to{transform:rotate(1turn)}}",
+    "notes": []
+   }
+  ]
+ },
+ "copy": {
+  "untitledName": "Untitled theme",
+  "refusals": {
+   "tooLarge": "This theme file is too big. Theme files can be up to 64 KB.",
+   "unreadable": "This isn't a theme file VortX can read.",
+   "newerVersion": "This theme was made for a newer version of VortX. Update VortX to use it.",
+   "noAccent": "This theme has no accent colour, so VortX can't use it."
+  },
+  "notes": {
+   "nameMissing": "This theme had no name, so it's called Untitled theme.",
+   "nameShortened": "The theme's name was shortened to 40 characters.",
+   "authorShortened": "The creator's name was shortened to 40 characters.",
+   "invalidValue": "VortX couldn't read the {field} in this theme, so it used the default.",
+   "oledCanvas": "True black keeps the background black, so this theme's background colour wasn't used.",
+   "contrastDarkened": "The {field} was too light for text to stay easy to read, so it was made darker.",
+   "contrastLightened": "The {field} was too dark to stand out clearly, so it was made lighter.",
+   "rangeAdjusted": "The {field} was outside the range VortX supports, so it was set to the nearest value.",
+   "fixedColors": "VortX keeps its own text, warning and status colours, so the theme's versions weren't used.",
+   "notUsed": "Some parts of this file aren't used by VortX themes, so they were left out.",
+   "webCssTooLarge": "The custom web styles were over 16 KB, so they were left out.",
+   "webCssImport": "Custom web styles can't load other style sheets, so those lines were removed.",
+   "webCssLinks": "Custom web styles can only use built in images, so links to other files were removed.",
+   "webCssRules": "Some @ rules in the custom web styles aren't supported, so they were removed.",
+   "webCssFunctions": "Some functions in the custom web styles aren't supported, so they were removed.",
+   "webCssEscapes": "Backslash escapes outside quotes were removed from the custom web styles.",
+   "webCssCharacters": "Some characters that can't be used in custom web styles were removed."
+  },
+  "fields": {
+   "author": "creator's name",
+   "chrome": "background style",
+   "depth": "depth setting",
+   "textScale": "text size",
+   "cornerScale": "corner rounding",
+   "webCss": "custom web styles",
+   "accent": "accent colour",
+   "accentBright": "accent glow colour",
+   "canvas": "background colour",
+   "surface1": "panel colour",
+   "surface2": "button colour",
+   "surface3": "highlight colour",
+   "hairline": "divider colour",
+   "focusRing": "focus ring colour",
+   "playerAccent": "player accent colour"
+  }
+ }
+}
