@@ -122,11 +122,24 @@ const EPISODE_RE = /s\d{1,2}[ ._-]?e\d{1,2}/;
 /** A file far too small to be real 4K: under 1800 MB for a film, under 700 MB for an episode (an SxxEyy token,
  *  "season" or "episode"). An unknown size cannot be judged. The apps' implausibleForResolution floors. */
 function implausibleFor4K(t: string): boolean {
+  return smallerThan(t, 700, 1800);
+}
+
+/** The apps' implausibleForResolution: a 4K tag on a file too small for 4K, or a 1080p tag on a file under
+ *  150 MB for an episode or 600 MB for a film. 720p and below are never doubted: small files are normal there. */
+function implausibleForResolution(t: string): boolean {
+  if (t.includes("2160") || bounded(t, "4k") || bounded(t, "uhd")) return implausibleFor4K(t);
+  if (bounded(t, "1080p?")) return smallerThan(t, 150, 600);
+  return false;
+}
+
+/** Whether the stated file size is under the episode or film floor in MB; an unknown size is never doubted. */
+function smallerThan(t: string, episodeMB: number, filmMB: number): boolean {
   const gb = sizeGB(t);
   const mb = gb > 0 ? gb * 1024 : sizeMB(t);
   if (!(mb > 0)) return false;
   const isEpisode = EPISODE_RE.test(t) || t.includes("season") || t.includes("episode");
-  return mb < (isEpisode ? 700 : 1800);
+  return mb < (isEpisode ? episodeMB : filmMB);
 }
 
 function sizeGB(t: string): number {
@@ -165,6 +178,9 @@ function isCached(s: Stream, text: string): boolean {
 
 const scoreCache = new WeakMap<Stream, number>();
 
+/** The apps' fake quality sink: larger than the top source type's weight plus the whole quality spread. */
+const IMPLAUSIBLE_SIZE_SINK = 100_000;
+
 /** Base quality score: resolution + source class + HDR + size + audio + cached, best-first. */
 export function score(s: Stream): number {
   const cached = scoreCache.get(s);
@@ -190,6 +206,9 @@ export function score(s: Stream): number {
   else if (t.includes("dts")) value += 20;
   // Cached/instant dominates within its tier.
   if (isCached(s, t)) value += 8000;
+  // A file far too small for the resolution it states sinks below every real source, whatever its type, as on
+  // the apps, so Watch never picks a doubted 4K file over a real 1080p one.
+  if (implausibleForResolution(t)) value -= IMPLAUSIBLE_SIZE_SINK;
   scoreCache.set(s, value);
   return value;
 }
