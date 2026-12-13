@@ -157,8 +157,12 @@ class DebridPlaybackProvenanceTest {
         val coordinator = flat("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
         assertTrue("the permission is off unless a caller grants it",
             coordinator.contains("permitsUsenetFallbackCreate: Boolean = false, ): DebridPlaybackRef? = try {"))
-        assertTrue("without the permission the claim is never attempted", coordinator.contains(
-            "claimFallbackCreate = { url -> permitsUsenetFallbackCreate && UsenetFallbackCreates.claim("))
+        assertTrue("no incomplete or unavailable provider set can create a fallback job", coordinator.contains(
+            "val fullSet = loginBlock == null && NativeNzbInputs.eligibleServers(addon) == addon && " +
+                "NativeNzbInputs.eligibleServers(saved) == saved && " +
+                "candidate.source?.usenetServers.orEmpty().let { it.isEmpty() || it == addon }"))
+        assertTrue("the complete set and explicit permission must both precede the one-use claim", coordinator.contains(
+            "claimFallbackCreate = { url -> fullSet && permitsUsenetFallbackCreate && UsenetFallbackCreates.claim("))
         assertFalse("the coordinator never grants the permission itself",
             coordinator.contains("permitsUsenetFallbackCreate = true"))
         val resolver = flat("src/main/kotlin/com/vortx/android/engine/NativePlaybackResolver.kt")
@@ -168,7 +172,10 @@ class DebridPlaybackProvenanceTest {
         val repository = flat("src/main/kotlin/com/vortx/android/engine/NativeCatalogRepository.kt")
         assertEquals("the repository grants the permission from the tapped-source entry only", 1,
             Regex("permitsUsenetFallbackCreate = true").findAll(repository).count())
-        assertTrue(repository.contains("override suspend fun resolveExplicitPick(source: StreamSource, episode: Episode?)"))
+        assertTrue(repository.contains("override suspend fun resolveExplicitPick(source: StreamSource, episode: Episode?): " +
+            "Result<Playable> = resolveForeground(source, episode, permitsUsenetFallbackCreate = true)"))
+        assertTrue(repository.contains("override suspend fun resolveForDownload(source: StreamSource, episode: Episode?): " +
+            "Result<Playable> = resolveForeground(source, episode, permitsUsenetFallbackCreate = false, download = true)"))
         // The detail page's source row is the tap. Automatic play, episode advance, play-best, downloads and
         // in-player switches keep the plain entry.
         val viewModel = flat("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")

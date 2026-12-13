@@ -3,7 +3,7 @@ import CryptoKit
 
 /// A non-reversible reference scoped to the viewer. Never save a configured transport URL.
 enum PlaybackInstallation {
-    // DevicePlaybackMemory.ownerKey changes before account adoption is published.
+    // The device playback owner changes before account adoption is published.
     // Main profile IDs can be reused. Automatic proof belongs to both owners.
     static func token(for base: String, profile: String) -> String? {
         guard let account = UserDefaults.standard.string(forKey: "vortx.devicePlaybackMemory.owner"),
