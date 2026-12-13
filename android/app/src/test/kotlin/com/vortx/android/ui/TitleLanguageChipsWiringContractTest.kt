@@ -72,8 +72,8 @@ class TitleLanguageChipsWiringContractTest {
         )
         for (file in files) {
             val text = source(file)
-            assertFalse("$file has an em dash", text.contains('—'))
-            assertFalse("$file has an en dash", text.contains('–'))
+            assertFalse("$file has an em dash", text.contains('\u2014'))
+            assertFalse("$file has an en dash", text.contains('\u2013'))
         }
     }
 
