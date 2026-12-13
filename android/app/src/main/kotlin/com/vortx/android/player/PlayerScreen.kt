@@ -511,6 +511,9 @@ fun PlayerScreen(
         }
     }
     val currentSubtitleSessionKey by rememberUpdatedState(playbackSessionKey)
+    val trackViewer = remember {
+        com.vortx.android.sources.TrackViewer.current(subtitleApplication)?.takeIf { it.epoch === originalPlaybackOwner }
+    }
     fun withCurrentSubtitleOwnerState(action: () -> Boolean): Boolean {
         val original = originalPlaybackOwner ?: return false
         if (!original.isActive) return false
@@ -3088,6 +3091,21 @@ fun PlayerScreen(
         sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
         builtEngine === engine && engineHolder.get() === engine &&
         !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
+
+    val playingRow = sourceSwitchState.currentSource
+    if (trackViewer != null && playingRow != null && currentPlayable.torrentObservation != null &&
+        !awaitingQuality && evidenceActive()) {
+        val witness = remember(playbackSessionKey, engine) {
+            sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)
+        }
+        RecordPlayedAudio(trackViewer, currentPlayable, playingRow, engine, playerState) { record ->
+            withCurrentSubtitleOwnerState {
+                witness?.invoke() == true && evidenceActive() && !admission.pending.value &&
+                    sourceSwitchState.currentSource === playingRow && sourceSwitchState.playable === currentPlayable &&
+                    castManager.state.value.let { !it.isConnected || it.owner != castOwner } && record()
+            }
+        }
+    }
 
     val serverLease = currentPlayable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
     val jellyfinPlayback by rememberUpdatedState(newValue = { expected: com.vortx.android.mediaserver.MediaServerPlayback ->

@@ -54,6 +54,8 @@ internal fun parseMpvTrackSnapshot(json: String?, selectedVideoId: Int? = null):
                 },
                 lang = track.optString("lang").ifEmpty { null },
                 selected = track.optBoolean("selected", false),
+                fileAudio = type == "audio" && track.opt("external") == false &&
+                    track.opt("selected") == true && track.opt("lang") is String && track.opt("id") == id,
                 forced = track.optBoolean("forced", false),
                 channels = if (type == "audio") track.optInt("demux-channel-count", 0) else 0,
                 disposition = TrackDisposition(

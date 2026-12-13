@@ -613,6 +613,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                     title = format.label ?: format.language ?: "Track ${audio.size + subs.size + 1}",
                     lang = format.language,
                     selected = group.isTrackSelected(trackIndex),
+                    fileAudio = group.type == C.TRACK_TYPE_AUDIO && group.getTrackSupport(trackIndex) == C.FORMAT_HANDLED,
                     // Carry the container's forced disposition so TrackSelector's forced-subtitle policy
                     // can key off the flag (not the title text), matching the mpv engine.
                     forced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,

@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.vortx.android.player.TrackSelector
 import com.vortx.android.profile.LastStreamStore
 import java.security.MessageDigest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -317,13 +319,8 @@ private fun isHex(character: Char): Boolean = character in '0'..'9' || character
  * opens it again and records its reading, which also refreshes its place. Reading facts never writes, except
  * once at an owner's first use described below.
  *
- * The facts belong to one owner: the signed-in account, or the signed-out device, the same fence as the last
- * played source ([LastStreamStore.activateAccount]) and the per-series subtitle choices ([SeriesSubtitleMemory]).
- * The saved value names its owner as a digest, so no account id is stored. Until the session manager confirms who
- * owns the device, and while it cannot tell, nothing is read or written. Another owner's facts are cleared before
- * this owner's first use, so the next account never reads what the previous one played: the Android form of the
- * Apple purge at every account boundary (`DevicePlaybackMemory`). Facts belong to the account, not to one profile,
- * so deleting a profile keeps them, as on Apple.
+ * The app's shared store belongs to a confirmed viewer. A digest covers account, active profile and
+ * account slot. Unconfirmed viewers cannot open it. Opening another viewer clears the earlier facts.
  *
  * Thread-safe: every read and change takes one lock, and a change saves under it, so the saved value is always
  * the newest one. Preferences apply their writes in memory at once and to disk later, so a save never waits for
@@ -372,11 +369,13 @@ class VerifiedTrackFactsStore internal constructor(
     private var loadedOwner: String? = null
     private var files: Map<String, VerifiedTrackFacts> = emptyMap()
     private var revision = 0L
+    private val updates = MutableStateFlow(0L)
+    internal val changes = updates.asStateFlow()
 
     /** The confirmed owner's facts; empty while no owner is confirmed. */
-    fun snapshot(): Snapshot {
-        val tag = confirmedOwnerTag() ?: return Snapshot.EMPTY
+    fun snapshot(expectedOwner: String? = null): Snapshot {
         return synchronized(lock) {
+            val tag = confirmedOwnerTag(expectedOwner) ?: return@synchronized Snapshot.EMPTY
             admit(tag)
             Snapshot(files, revision)
         }
@@ -394,15 +393,17 @@ class VerifiedTrackFactsStore internal constructor(
         reading: VerifiedTrackFacts.Reading,
         key: VerifiedTrackFacts.FileKey,
         at: Double = System.currentTimeMillis() / MILLIS_PER_SECOND,
+        expectedOwner: String? = null,
     ): Boolean {
         val fresh = VerifiedTrackFacts.fromReading(reading, at) ?: return false
-        val tag = confirmedOwnerTag() ?: return false
         synchronized(lock) {
+            val tag = confirmedOwnerTag(expectedOwner) ?: return false
             admit(tag)
             val merged = files[key.rawValue]?.mergedWith(fresh) ?: fresh
             files = trimmed(files + (key.rawValue to merged), capacity)
             revision += 1
             storage.write(encode(files, tag))
+            updates.value = revision
         }
         return true
     }
@@ -413,10 +414,12 @@ class VerifiedTrackFactsStore internal constructor(
             files = emptyMap()
             revision += 1
             storage.write(null)
+            updates.value = revision
         }
     }
 
-    private fun confirmedOwnerTag(): String? = owner()?.takeIf { it.isNotBlank() }?.let(::ownerTag)
+    private fun confirmedOwnerTag(expected: String?): String? =
+        owner()?.takeIf { it.isNotBlank() && (expected == null || it == expected) }?.let(::ownerTag)
 
     /**
      * Under [lock]: makes [files] the facts [tag] saved. A saved value another owner left, or one that names no
@@ -453,10 +456,12 @@ class VerifiedTrackFactsStore internal constructor(
 
         /** The app's one store. */
         fun shared(context: Context): VerifiedTrackFactsStore = instance ?: synchronized(this) {
+            val app = context.applicationContext
             instance ?: VerifiedTrackFactsStore(
                 PreferencesStorage(
-                    context.applicationContext.getSharedPreferences(PREFERENCES_FILE, Context.MODE_PRIVATE),
+                    app.getSharedPreferences(PREFERENCES_FILE, Context.MODE_PRIVATE),
                 ),
+                owner = { TrackViewer.current(app as? com.vortx.android.VortXApplication)?.scope },
             ).also { instance = it }
         }
 

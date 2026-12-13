@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,7 +35,6 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.singularity.LanguageIndexClient
 import com.vortx.android.singularity.TitleLanguageObservations
 import com.vortx.android.singularity.TitleLanguageRow
-import com.vortx.android.sources.VerifiedTrackFactsStore
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassChip
 import kotlinx.coroutines.Dispatchers
@@ -70,7 +70,8 @@ private const val SOURCE_SETTLE_MS = 400L
  * Only a real IMDb title id has a row. [groups] null means the sources are not in yet, or are reloading.
  */
 @Composable
-fun rememberTitleLanguageChips(
+internal fun rememberTitleLanguageChips(
+    playedTracks: PlayedTracks?,
     titleId: String?,
     isSeries: Boolean,
     groups: List<StreamGroup>?,
@@ -78,11 +79,11 @@ fun rememberTitleLanguageChips(
 ): List<LanguageIndexClient.Chip> {
     val appContext = LocalContext.current.applicationContext
     val contentKey = remember(titleId) { LanguageIndexClient.titleContentKey(titleId) }
-    var chips by remember(contentKey) { mutableStateOf(emptyList<LanguageIndexClient.Chip>()) }
+    var chips by remember(contentKey, playedTracks?.viewer) { mutableStateOf(emptyList<LanguageIndexClient.Chip>()) }
     var witnesses by remember(contentKey) { mutableStateOf<TitleLanguageRow.Witnesses?>(null) }
-    val seenSources = remember(contentKey) { TitleLanguageRow.SeenSources() }
+    val seenSources = key(playedTracks?.viewer) { remember(contentKey) { TitleLanguageRow.SeenSources() } }
     val sources = groups.orEmpty()
-    val returns = rememberResumeCount()
+    val returns = rememberResumeCount() to playedTracks
 
     LaunchedEffect(contentKey, isSeries) {
         val key = contentKey ?: return@LaunchedEffect
@@ -101,12 +102,13 @@ fun rememberTitleLanguageChips(
         val key = contentKey ?: return@LaunchedEffect
         val known = witnesses ?: return@LaunchedEffect
         if (sources.any { it.streams.isNotEmpty() }) delay(SOURCE_SETTLE_MS)
+        val facts = playedTracks?.takeIf { it.current() }?.snapshot
         val outcome = withContext(Dispatchers.IO) {
-            val facts = VerifiedTrackFactsStore.shared(appContext).snapshot()
             val listed = seenSources.add(TitleLanguageObservations.claims(sources))
-            val observed = TitleLanguageObservations.from(listed) { facts.facts(it) }
+            val observed = TitleLanguageObservations.from(listed) { facts?.facts(it) }
             TitleLanguageRow.outcome(observed, known, RemoteConfig.current().langIndexMinSeen, limit)
         }
+        if (facts != null && playedTracks?.current?.invoke() != true) return@LaunchedEffect
         chips = outcome.chips
         outcome.contribution?.let { told ->
             LanguageIndexClient.contributeLater(appContext, key, told.audio, told.sub, told.provenance)

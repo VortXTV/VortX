@@ -87,6 +87,7 @@ import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
+import com.vortx.android.ui.components.rememberPlayedTracks
 import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
@@ -297,7 +298,8 @@ fun DetailScreen(
     val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
-    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision)
+    val playedTracks = rememberPlayedTracks(viewModel, streamsState)
+    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val watchlisted by viewModel.watchlisted.collectAsStateWithLifecycle()
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     // DET meta recovery: a non-`tt` catalog id nothing could resolve shows the terminal "Details
@@ -452,6 +454,7 @@ fun DetailScreen(
     // Title language chips ("Also available in"): the languages this title's sources, the files played on this
     // device and the community say it comes in. Display only; Apple's iPhone row, placed after the credits.
     val titleLanguageChips = rememberTitleLanguageChips(
+        playedTracks = playedTracks,
         titleId = castImdbId,
         isSeries = castType == MediaType.SERIES,
         groups = (streamsState as? UiState.Success)?.data,

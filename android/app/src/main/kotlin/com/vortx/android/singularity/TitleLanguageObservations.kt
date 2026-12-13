@@ -3,6 +3,7 @@ package com.vortx.android.singularity
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.VerifiedTrackFacts
+import com.vortx.android.sources.playedAudioKey
 
 /**
  * What a title's sources say about its languages, before the community and TMDB weigh in.
@@ -57,6 +58,8 @@ internal data class TitleLanguageObservations(
                 if (verified != null) {
                     verified.audioLanguages.mapNotNullTo(heardAudio, LanguageIndexClient::foldLanguage)
                     verified.subtitleLanguages.mapNotNullTo(heardSubs, LanguageIndexClient::foldLanguage)
+                    // Hearing one audio track says nothing about the file's subtitle inventory.
+                    if (verified.subtitleLanguages.isEmpty()) claimedSub += claim.sub
                 } else {
                     claimedAudio += claim.audio
                     claimedSub += claim.sub
@@ -94,9 +97,7 @@ internal data class TitleLanguageObservations(
          * md5 its add-on names. A torrent without a file index (a season pack) names no single file.
          */
         fun fileKey(source: StreamSource): VerifiedTrackFacts.FileKey? {
-            source.infoHash?.takeIf { it.isNotBlank() }?.let { hash ->
-                return VerifiedTrackFacts.FileKey.torrent(hash, source.fileIdx)
-            }
+            if (!source.infoHash.isNullOrBlank()) return source.playedAudioKey()
             return source.usenetKnownHash?.takeIf { it.isNotBlank() }?.let(VerifiedTrackFacts.FileKey::nzb)
         }
 

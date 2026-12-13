@@ -3281,6 +3281,16 @@ class DetailViewModel(
     /** UI and deliberate playback share the same choice. A stale proof is never a provider hint. */
     internal val torrentRouteGeneration: Long? get() = sourceRequestFence.currentToken()?.generation
 
+    internal fun admitsPlayedTracks(
+        viewer: com.vortx.android.sources.TrackViewer, generation: Long?, shown: UiState<List<StreamGroup>>,
+    ): Boolean {
+        val request = sourceRequestFence.currentToken() ?: return false
+        return seriesOwner === viewer.epoch && PlaybackOwnerEpoch.isCurrent(viewer.epoch) &&
+            request.generation == generation && sourceRequestFence.accepts(request, viewer.profileId) &&
+            request.targetId == _selectedEpisodeId.value && shown === _streams.value &&
+            isRouteAdmissionCurrent() && viewModelScope.coroutineContext[Job]?.isActive == true
+    }
+
     internal fun torrentRoutePlan(): TorrentRoutePlan? {
         val epoch = PlaybackOwnerEpoch.capture() ?: return null
         val request = sourceRequestFence.currentToken() ?: return null

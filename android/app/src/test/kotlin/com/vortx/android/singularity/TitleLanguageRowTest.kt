@@ -32,7 +32,7 @@ class TitleLanguageRowTest {
         isTorrent = infoHash != null,
         infoHash = infoHash,
         fileIdx = fileIdx,
-    )
+    ).withDeclaredIndex(fileIdx)
 
     private fun listing(vararg sources: StreamSource) = listOf(StreamGroup(addon = "Torrentio", streams = sources.toList()))
 

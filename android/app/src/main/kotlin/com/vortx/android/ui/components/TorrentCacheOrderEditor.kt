@@ -76,16 +76,20 @@ internal fun TorrentCacheOrderEditor(keys: DebridKeys, owner: DebridOwnerToken?,
     }
 }
 
-/** Read the route once for the current list, then render only local service names on each row. */
+/** The same row and TalkBack text on phone and TV. Playback observations never enter the route plan. */
 @Composable
-internal fun rememberTorrentLabels(viewModel: DetailViewModel, event: Long): (StreamSource) -> String? {
+internal fun rememberTorrentLabels(viewModel: DetailViewModel, event: Long, played: PlayedTracks?): (StreamSource) -> String? {
     val evidence = viewModel.cacheEvidence.collectAsState().value
     val order = TorrentCacheOrder.changes.collectAsState().value
     val profile = ProfileStore.sharedOrNull()?.activeProfile?.collectAsState()?.value?.id
     val request = viewModel.torrentRouteGeneration
-    return remember(viewModel, request, event, profile, order, evidence) {
-        val plan = viewModel.torrentRoutePlan()
-        val label: (StreamSource) -> String? = { plan?.label(it) }
+    val plan = remember(viewModel, request, event, profile, order, evidence) { viewModel.torrentRoutePlan() }
+    return remember(plan, played) {
+        val label: (StreamSource) -> String? = { source ->
+            val route = plan?.label(source)
+            val audio = played?.label(source)
+            if (route == null) audio else if (audio == null) route else "$route · $audio"
+        }
         label
     }
 }

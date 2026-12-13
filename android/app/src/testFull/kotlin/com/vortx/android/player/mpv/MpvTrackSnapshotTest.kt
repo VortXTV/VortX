@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MpvTrackSnapshotTest {
+    @Test fun playedAudioMustBeSelectedAndExplicitlyInternal() {
+        val tracks = requireNotNull(parseMpvTrackSnapshot("""[
+          {"id":1,"type":"audio","lang":"ja","selected":true,"external":false},
+          {"id":2,"type":"audio","lang":"en","selected":true,"external":true},
+          {"id":3,"type":"audio","lang":"de","selected":true},
+          {"id":4,"type":"audio","lang":"es","selected":true,"external":"false"},
+          {"id":5,"type":"audio","lang":"fr","selected":false,"external":false},
+          {"id":6,"type":"sub","lang":"it","selected":true,"external":false}
+        ]"""))
+        assertEquals(listOf(true, false, false, false, false), tracks.audio.map { it.fileAudio })
+        assertFalse(tracks.subtitles.single().fileAudio)
+    }
+
     @Test fun onlyUniqueSelectedVideoCanReportThePublicDolbyVisionProfileAndLevel() {
         val active = """{"id":7,"type":"video","selected":true,"dolby-vision-profile":7,"dolby-vision-level":6}"""
         val other = """{"id":8,"type":"video","selected":false,"dolby-vision-profile":8,"dolby-vision-level":9}"""

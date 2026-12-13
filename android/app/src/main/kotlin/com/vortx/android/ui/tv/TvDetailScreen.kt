@@ -78,6 +78,7 @@ import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTorrentLabels
+import com.vortx.android.ui.components.rememberPlayedTracks
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.TorBoxWaitAnnouncer
@@ -436,7 +437,8 @@ private fun TvDetailContent(
     val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()
-    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision)
+    val playedTracks = rememberPlayedTracks(viewModel, streamsState)
+    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision, playedTracks)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
     com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
 
@@ -493,6 +495,7 @@ private fun TvDetailContent(
     // Title language chips ("Also available in"), Apple TV's row: worked out before the person overlay can take
     // the page so opening a cast member does not throw the row away.
     val titleLanguageChips = rememberTitleLanguageChips(
+        playedTracks = playedTracks,
         titleId = detail.id,
         isSeries = detail.type == MediaType.SERIES,
         groups = (streamsState as? UiState.Success)?.data,
