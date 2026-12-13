@@ -10,6 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class IPTVCleanupCoordinatorTest {
+    private val ownerDigest = "a".repeat(64)
     private val registration = IPTVRegistration(
         slug = "slug1",
         manifestUrl = "https://iptv.vortx.tv/c/slug1/manifest.json",
@@ -27,6 +28,65 @@ class IPTVCleanupCoordinatorTest {
         name = "IPTV",
         rawDescriptorJson = "{}",
     )
+
+    @Test
+    fun `a fresh process never adopts a legacy or different account cleanup`() = runBlocking {
+        for (origin in listOf(null, "b".repeat(64))) {
+            val persistence = FakePersistence()
+            val store = IPTVPlaylistStore(persistence)
+            assertTrue(store.add(playlist, credentials))
+            assertTrue(store.beginCleanup(IPTVPendingCleanup(playlist.id, playlist.transportUrl,
+                IPTVCleanupOrigin.REMOVE, ownerDigest = origin)))
+            val journal = persistence.cleanupJson
+            val actor = actions().copy(installedAddons = { error("must not query another account") },
+                removeAddon = { error("must not uninstall") }, revoke = { error("must not revoke") })
+            val restarted = IPTVCleanupCoordinator(IPTVPlaylistStore(persistence), actor)
+            assertFalse(restarted.resumeAll())
+            assertFalse(restarted.resume(playlist.id))
+            assertEquals(journal, persistence.cleanupJson)
+            assertEquals(listOf(playlist), IPTVPlaylistStore(persistence).playlists())
+            assertTrue(persistence.credentials.isNotEmpty())
+        }
+    }
+
+    @Test
+    fun `viewer replacement during a suspended lookup cannot remove a same URL add-on or revoke the slug`() = runBlocking {
+        val persistence = FakePersistence()
+        val store = IPTVPlaylistStore(persistence)
+        assertTrue(store.add(playlist, credentials))
+        assertTrue(store.beginCleanup(IPTVPendingCleanup(playlist.id, playlist.transportUrl,
+            IPTVCleanupOrigin.REMOVE, ownerDigest = ownerDigest)))
+        var current = true
+        var calls = 0
+        val actor = actions().copy(isCurrent = { current },
+            installedAddons = { current = false; Result.success(listOf(addon)) },
+            removeAddon = { calls++; Result.success(Unit) }, revoke = { calls++; true })
+        assertFalse(IPTVCleanupCoordinator(store, actor).resume(playlist.id))
+        val pending = (store.pendingCleanupState() as IPTVPendingCleanupRead.Available).cleanups.single()
+        assertFalse(pending.addonRemoved)
+        assertFalse(pending.workerRevoked)
+        assertFalse(IPTVCleanupCoordinator(store, actor.copy(ownerDigest = "b".repeat(64),
+            isCurrent = { true })).resumeAll())
+        assertEquals(0, calls)
+        assertTrue(IPTVCleanupCoordinator(store, actions()).resumeAll())
+    }
+
+    @Test
+    fun `replacement journal at the same slug cannot inherit another owners stage`() = runBlocking {
+        val store = IPTVPlaylistStore(FakePersistence())
+        val old = IPTVPendingCleanup(playlist.id, playlist.transportUrl,
+            IPTVCleanupOrigin.REMOVE, ownerDigest = ownerDigest)
+        assertTrue(store.beginCleanup(old))
+        val replacement = old.copy(ownerDigest = "b".repeat(64))
+        val actor = actions().copy(installedAddons = {
+            assertTrue(store.finishCleanup(playlist.id))
+            assertTrue(store.beginCleanup(replacement))
+            Result.success(emptyList())
+        })
+        assertFalse(IPTVCleanupCoordinator(store, actor).resume(playlist.id))
+        assertFalse(store.whilePending(old) { error("stale row must never be acknowledged") })
+        assertEquals(listOf(replacement), (store.pendingCleanupState() as IPTVPendingCleanupRead.Available).cleanups)
+    }
 
     @Test
     fun `journal rejection prevents install and reports an unconfirmed failed revoke`() = runBlocking {
@@ -99,6 +159,7 @@ class IPTVCleanupCoordinatorTest {
                     slug = registration.slug,
                     transportUrl = registration.manifestUrl,
                     origin = IPTVCleanupOrigin.ADD_ROLLBACK,
+                    ownerDigest = ownerDigest,
                 ),
             ),
             (IPTVPlaylistStore(persistence).pendingCleanupState() as IPTVPendingCleanupRead.Available).cleanups,
@@ -116,6 +177,7 @@ class IPTVCleanupCoordinatorTest {
                     slug = playlist.id,
                     transportUrl = playlist.transportUrl,
                     origin = IPTVCleanupOrigin.REMOVE,
+                    ownerDigest = ownerDigest,
                 ),
             ),
         )
@@ -175,6 +237,7 @@ class IPTVCleanupCoordinatorTest {
                     slug = playlist.id,
                     transportUrl = playlist.transportUrl,
                     origin = IPTVCleanupOrigin.REMOVE,
+                    ownerDigest = ownerDigest,
                 ),
             ),
         )
@@ -281,6 +344,7 @@ class IPTVCleanupCoordinatorTest {
                     slug = playlist.id,
                     transportUrl = playlist.transportUrl,
                     origin = IPTVCleanupOrigin.ADD_ROLLBACK,
+                    ownerDigest = ownerDigest,
                 ),
             ),
         )
@@ -527,6 +591,8 @@ class IPTVCleanupCoordinatorTest {
         removeAddon: suspend (InstalledAddon) -> Result<Unit> = { Result.success(Unit) },
         revoke: suspend (String) -> Boolean = { true },
     ) = IPTVCleanupActions(
+        ownerDigest = ownerDigest,
+        isCurrent = { true },
         installedAddons = { Result.success(listOf(addon)) },
         removeAddon = removeAddon,
         revoke = revoke,

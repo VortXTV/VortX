@@ -6,6 +6,8 @@ import com.vortx.android.data.AddonAccountReadiness
 import com.vortx.android.data.AddonAccountSetupRequiredException
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.AddonManagementSnapshot
+import com.vortx.android.data.AddonViewer
+import com.vortx.android.data.addonViewers
 import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.InstalledAddon
@@ -32,6 +34,11 @@ class AddonsViewModel(
     val state: StateFlow<UiState<List<InstalledAddon>>> = _state.asStateFlow()
     val accountReadiness: StateFlow<AddonAccountReadiness> = repo.addonAccountReadiness()
         .stateIn(viewModelScope, SharingStarted.Eagerly, AddonAccountReadiness.Checking)
+    private val _viewer = MutableStateFlow<AddonViewer?>(null)
+    internal val viewer = _viewer.asStateFlow()
+
+    internal fun retains(expected: AddonViewer?): Boolean =
+        expected != null && expected === viewer.value && expected.isCurrent()
 
     val health = healthStore.status
 
@@ -138,7 +145,8 @@ class AddonsViewModel(
         }
     }
 
-    fun onUrlChange(value: String) {
+    internal fun onUrlChange(value: String, expected: AddonViewer? = viewer.value) {
+        if (expected?.canEdit != true || !retains(expected)) return
         _urlInput.value = value
         _installMessage.value = null
     }
@@ -148,7 +156,8 @@ class AddonsViewModel(
     private val _pendingUpdate = MutableStateFlow<String?>(null)
     val pendingUpdate: StateFlow<String?> = _pendingUpdate.asStateFlow()
 
-    fun install() {
+    internal fun install(expected: AddonViewer? = viewer.value) {
+        if (expected?.canEdit != true || !retains(expected)) return
         val url = _urlInput.value.trim()
         if (url.isEmpty() || _installing.value) return
         // A pasted /configure PAGE is not an installable manifest (it mints a per-user manifest only after
@@ -169,14 +178,15 @@ class AddonsViewModel(
             _pendingUpdate.value = url
             return
         }
-        runInstall(url, replacingExisting = false)
+        runInstall(expected, url, replacingExisting = false)
     }
 
     /// Confirm the Update-if-installed dialog: re-install the pending URL and report "Updated." on success.
-    fun confirmUpdate() {
+    internal fun confirmUpdate(expected: AddonViewer? = viewer.value) {
+        if (expected?.canEdit != true || !retains(expected)) return
         val url = _pendingUpdate.value ?: return
         _pendingUpdate.value = null
-        runInstall(url, replacingExisting = true)
+        runInstall(expected, url, replacingExisting = true)
     }
 
     /// Dismiss the Update-if-installed dialog, leaving the add-on and the typed URL untouched.
@@ -184,11 +194,14 @@ class AddonsViewModel(
         _pendingUpdate.value = null
     }
 
-    private fun runInstall(url: String, replacingExisting: Boolean) {
+    private fun runInstall(expected: AddonViewer, url: String, replacingExisting: Boolean) {
         if (_installing.value) return
+        _installing.value = true
         viewModelScope.launch {
-            _installing.value = true
-            repo.installAddon(url).fold(
+            if (!retains(expected)) return@launch
+            val result = expected.repo.installAddon(url)
+            if (!retains(expected)) return@launch
+            result.fold(
                 onSuccess = {
                     _installMessage.value = (if (replacingExisting) "Updated." else "Installed.") to false
                     _urlInput.value = ""
@@ -203,10 +216,12 @@ class AddonsViewModel(
         }
     }
 
-    fun remove(addon: InstalledAddon) {
+    internal fun remove(addon: InstalledAddon, expected: AddonViewer? = viewer.value) {
+        if (expected?.canEdit != true || !retains(expected) || addon.isProtected) return
         viewModelScope.launch {
-            repo.removeAddon(addon)
-            load()
+            if (!retains(expected)) return@launch
+            expected.repo.removeAddon(addon)
+            if (retains(expected)) load()
         }
     }
 
@@ -224,6 +239,20 @@ class AddonsViewModel(
     private val _changeUrlDone = MutableStateFlow(0)
     val changeUrlDone: StateFlow<Int> = _changeUrlDone.asStateFlow()
 
+    init {
+        viewModelScope.launch {
+            repo.addonViewers().collect { next ->
+                _urlInput.value = ""
+                _pendingUpdate.value = null
+                _installing.value = false
+                _installMessage.value = null
+                _changeUrlMessage.value = null
+                _changingUrl.value = false
+                _viewer.value = next
+            }
+        }
+    }
+
     fun onChangeUrlOpen() {
         _changeUrlMessage.value = null
     }
@@ -231,14 +260,18 @@ class AddonsViewModel(
     /// Swap an installed add-on's manifest URL (Apple `EditAddonURLView.update`): install the new URL
     /// first, then drop the old without tombstoning. On success the sheet dismisses; on failure it stays
     /// open with the error so the user can fix the URL.
-    fun changeAddonUrl(addon: InstalledAddon, newUrl: String) {
+    internal fun changeAddonUrl(addon: InstalledAddon, newUrl: String, expected: AddonViewer? = viewer.value) {
+        if (expected?.canEdit != true || !retains(expected) || addon.isProtected || addon.isOfficial) return
         val trimmed = newUrl.trim()
         if (trimmed.isEmpty() || _changingUrl.value) return
         _changingUrl.value = true
         _changeUrlMessage.value = null
         viewModelScope.launch {
             try {
-                repo.changeAddonUrl(addon, trimmed).fold(
+                if (!retains(expected)) return@launch
+                val result = expected.repo.changeAddonUrl(addon, trimmed)
+                if (!retains(expected)) return@launch
+                result.fold(
                     onSuccess = {
                         _changeUrlDone.value += 1
                         load()
@@ -249,7 +282,7 @@ class AddonsViewModel(
                     },
                 )
             } finally {
-                _changingUrl.value = false
+                if (retains(expected)) _changingUrl.value = false
             }
         }
     }
@@ -331,9 +364,10 @@ class AddonsViewModel(
     /// Change the profile that produced this row, retaining its original Session/revision through
     /// queued IO and acknowledgment. Disabled add-ons remain in management and installed state;
     /// only the profile's active catalog/source registry excludes them.
-    fun toggleAddon(addon: InstalledAddon) {
-        if (_loadingManagement.value || visibilityOperation != null) return
+    internal fun toggleAddon(addon: InstalledAddon, expected: AddonViewer? = viewer.value) {
+        if (!retains(expected) || _loadingManagement.value || visibilityOperation != null) return
         val snapshot = managementSnapshot ?: return
+        if (snapshot.viewerToken !== expected?.token) return
         val generation = managementGeneration
         val operation = Any()
         var reserved = false
@@ -384,10 +418,12 @@ class AddonsViewModel(
     /// Persist a new add-on PRIORITY order from the reorder list's drop (Apple
     /// `AddonsView.swift:476 .onMove` -> `applyInAppAddonOrder`): each drop applies immediately, so
     /// leaving reorder mode needs no separate save step.
-    fun applyOrder(transportUrls: List<String>) {
+    internal fun applyOrder(transportUrls: List<String>, expected: AddonViewer? = viewer.value) {
+        if (expected == null || !retains(expected) || managementSnapshot?.viewerToken !== expected.token) return
         viewModelScope.launch {
-            repo.applyAddonOrder(transportUrls)
-            load(showLoading = false)
+            if (!retains(expected)) return@launch
+            expected.repo.applyAddonOrder(transportUrls)
+            if (retains(expected)) load(showLoading = false)
         }
     }
 }

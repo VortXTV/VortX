@@ -1882,9 +1882,13 @@ internal class NativeCatalogRepository(
     /** Installed rows in the order Home lists their catalogs; focused tests feed synthetic descriptors. */
     internal fun homeCatalogAddonRows(read: VortxNativeRead, descriptors: List<JSONObject>): List<InstalledAddon> =
         inHomeAddonOrder(read, installedAddonRows(read, descriptors)) { it.transportUrl }
-    override suspend fun installedAddons() = attempt {
+    override suspend fun installedAddons() = installedAddons(null)
+    private suspend fun installedAddons(token: Any?) = attempt {
         val session = addonSession()
-        session.withCurrentRead { installedAddonRows(it) }
+        session.withCurrentRead {
+            check(token == null || session.addonViewer.value === token) { "Add-on viewer changed" }
+            installedAddonRows(it)
+        }
     }
     override suspend fun homeCatalogAddons() = attempt {
         val session = addonSession()
@@ -1898,6 +1902,44 @@ internal class NativeCatalogRepository(
             AddonAccountReadiness.SetupRequired
         }
     }.distinctUntilChanged().flowOn(Dispatchers.IO)
+    internal fun addonViewers(): Flow<AddonViewer?> = kotlinx.coroutines.flow.channelFlow<AddonViewer?> {
+        sessionChanges.collectLatest {
+            val mounted = try { addonSession() } catch (_: AddonAccountSetupRequiredException) {
+                send(null)
+                return@collectLatest
+            }
+            mounted.addonViewer.collect { token ->
+                val result = attempt {
+                    mounted.withCurrentRead { read ->
+                        check(mounted.addonViewer.value === token && session() === mounted)
+                        check(profile(read).getString("addons") in setOf("share_primary", "own"))
+                        val main = read.owner.profileID == read.owner.scope.ownerProfileID
+                        AddonViewer(addonOwner(read) == read.owner.profileID, addonEditor(token), token,
+                            if (main) read.owner.scope.digest else null) {
+                            mounted.addonViewer.value === token && runCatching { session() === mounted }.getOrDefault(false)
+                        }
+                    }
+                }
+                send(result.getOrNull())
+            }
+        }
+    }.distinctUntilChanged { old, new -> old?.token === new?.token }.flowOn(Dispatchers.IO)
+
+    // Keep the original profile grant across the IO hop, including QR deliveries and batch imports.
+    // The native read still owns every manifest request and commit at its exact resource revision.
+    private fun addonEditor(token: Any): CatalogRepository = object : CatalogRepository by this@NativeCatalogRepository {
+        override suspend fun installedAddons() = this@NativeCatalogRepository.installedAddons(token)
+        override suspend fun installAddon(url: String) = this@NativeCatalogRepository.installAddon(url, token)
+        override suspend fun removeAddon(addon: InstalledAddon) = this@NativeCatalogRepository.removeAddon(addon, token)
+        override suspend fun changeAddonUrl(oldAddon: InstalledAddon, newUrl: String) =
+            this@NativeCatalogRepository.changeAddonUrl(oldAddon, newUrl, token)
+        override suspend fun applyAddonOrder(transportUrls: List<String>) =
+            this@NativeCatalogRepository.applyAddonOrder(transportUrls, token)
+    }
+    private fun VortxNativeSession.addonRead(token: Any?) = withCurrentRead { read ->
+        check(token == null || addonViewer.value === token) { "Add-on viewer changed. Reopen Add-ons." }
+        read
+    }
     private class AddonManagementOwner(
         val issuer: NativeCatalogRepository,
         val session: VortxNativeSession,
@@ -1918,7 +1960,8 @@ internal class NativeCatalogRepository(
                 action(); true
             } else false
         }
-        return AddonManagementSnapshot(installedAddonRows(read), authority, publication)
+        val rows = homeCatalogAddonRows(read, addonDescriptors(session, read))
+        return AddonManagementSnapshot(rows, authority, session.addonViewer.value, publication)
     }
     /** Reuse the exact installed transport and native viewer from the displayed management snapshot.
      * The caller must use snapshot.publishIfCurrent for both reading and changing the device setting. */
@@ -1967,8 +2010,9 @@ internal class NativeCatalogRepository(
         val path = uri.rawPath.trimEnd('/').let { if (it.endsWith("/manifest.json")) it else "$it/manifest.json" }
         URI("${uri.scheme.lowercase()}://${uri.rawAuthority.lowercase()}$path").toASCIIString()
     }.getOrNull()
-    override suspend fun installAddon(url: String) = attempt {
-        val session = addonSession(); val read = session.read(); val normalized = requireNotNull(normalizedAddonUrl(url))
+    override suspend fun installAddon(url: String) = installAddon(url, null)
+    private suspend fun installAddon(url: String, token: Any?) = attempt {
+        val session = addonSession(); val read = session.addonRead(token); val normalized = requireNotNull(normalizedAddonUrl(url))
         check(addonOwner(read) == read.owner.profileID) { "Shared profiles customize visibility; install add-ons from the owner profile" }
         val addon = VortxResourceAddon.fromTransportUrl(normalized)
         val response = session.load("install", read.owner, listOf(VortxResourceRequest(VortxResourceRequest.Resource.MANIFEST, "", "") to listOf(addon))).single()
@@ -1979,13 +2023,21 @@ internal class NativeCatalogRepository(
                 .put("manifest", manifest).put("flags", JSONObject().put("official", false).put("protected", false)))), read.owner)
         }; Unit
     }
-    override suspend fun removeAddon(addon: InstalledAddon) = attempt {
-        val session = session(); val read = session.read()
+    override suspend fun removeAddon(addon: InstalledAddon) = removeAddon(addon, null)
+    private suspend fun removeAddon(addon: InstalledAddon, token: Any?) = attempt {
+        val session = session(); val read = session.addonRead(token)
         check(addonOwner(read) == read.owner.profileID) { "Shared profiles customize visibility; remove add-ons from the owner profile" }
+        if (token != null) {
+            val current = installedAddonRows(read, addonDescriptors(session, read))
+            check(!addon.isProtected && current.singleOrNull { it.transportUrl == addon.transportUrl } == addon) {
+                "Add-on changed. Reload installed add-ons."
+            }
+        }
         session.dispatch(listOf(action("remove_addon").put("profileId", addonOwner(read)).put("transportUrl", addon.transportUrl)), read.owner); Unit
     }
-    override suspend fun changeAddonUrl(oldAddon: InstalledAddon, newUrl: String) = attempt {
-        val session = addonSession(); val read = session.read(); val bucket = addonOwner(read)
+    override suspend fun changeAddonUrl(oldAddon: InstalledAddon, newUrl: String) = changeAddonUrl(oldAddon, newUrl, null)
+    private suspend fun changeAddonUrl(oldAddon: InstalledAddon, newUrl: String, token: Any?) = attempt {
+        val session = addonSession(); val read = session.addonRead(token); val bucket = addonOwner(read)
         check(bucket == read.owner.profileID) { "Shared profiles cannot replace account add-ons" }
         val before = addonDescriptors(read)
         val oldKey = AddonOrder.normalize(oldAddon.transportUrl)
@@ -2052,8 +2104,9 @@ internal class NativeCatalogRepository(
         host.put(read.owner.profileID, raw).put("modifiedSeconds", maxOf(System.currentTimeMillis() / 1000.0, host.optDouble("modifiedSeconds", 0.0) + 0.001))
         session.dispatch(listOf(action("patch_profile").put("id", read.owner.profileID).put("edits", JSONArray().put(JSONObject().put("field", "disabledAddons").put("value", JSONArray(values.toList()))))), read.owner, host)
     }
-    override suspend fun applyAddonOrder(transportUrls: List<String>) = attempt {
-        val session = session(); val read = session.read()
+    override suspend fun applyAddonOrder(transportUrls: List<String>) = applyAddonOrder(transportUrls, null)
+    private suspend fun applyAddonOrder(transportUrls: List<String>, token: Any?) = attempt {
+        val session = session(); val read = session.addonRead(token)
         val shared = read.owner.profileID != addonOwner(read)
         val actions = if (shared) emptyList() else listOf(action("reorder_addons").put("profileId", addonOwner(read)).put("transportUrls", JSONArray(transportUrls)))
         session.dispatch(actions, read.owner, NativeAddonPreferences.reorderedHost(read, transportUrls, shared)); Unit

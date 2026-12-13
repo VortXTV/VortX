@@ -29,6 +29,7 @@ import com.vortx.android.net.VortXEdgeAuth
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.addonViewers
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.PreviewAuthRepository
 import com.vortx.android.data.PreviewCatalogRepository
@@ -418,12 +419,13 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         launchIPTVStartupCleanup(
             scope = applicationScope,
             initialize = { IPTVPlaylists.init(this) },
-            resumeAll = {
+            resumeAll = replay@{
                 awaitAccountSyncStartup()
-                val repo = catalogRepository
+                val viewer = catalogRepository.addonViewers().first()
+                if (viewer?.mainOwnerDigest == null || !viewer.canEdit || !viewer.isCurrent()) return@replay false
                 IPTVCleanupCoordinator(
                     store = IPTVPlaylists.cleanupStore(),
-                    actions = iptvCleanupActions(repo),
+                    actions = iptvCleanupActions(viewer),
                 ).resumeAll()
             },
             onFailure = {

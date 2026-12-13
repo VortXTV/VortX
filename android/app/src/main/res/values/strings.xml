@@ -291,6 +291,9 @@
 
     <!-- Installed add-on manifest health, shared by phone/tablet and Android TV. -->
     <string name="addons_title">Add-ons</string>
+    <string name="iptv_main_profile">Switch to Main to manage Live TV playlists.</string>
+    <string name="iptv_cleanup_unverified">An older playlist cleanup is on hold because its account could not be verified. No action has been taken.</string>
+    <string name="addon_shared_profile">This profile shares add-ons with Main. You can turn them on or off and change their order just for this profile. Switch to Main to install, configure or remove add-ons.</string>
     <string name="addon_health_not_checked">Not checked</string>
     <string name="addon_health_checking">Checking…</string>
     <string name="addon_health_online_ms">Online %1$d ms</string>

@@ -46,6 +46,7 @@ import com.vortx.android.ui.viewmodel.AddonStoreViewModel
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddonStoreScreen(viewModel: AddonStoreViewModel, onBack: () -> Unit, modifier: Modifier = Modifier) {
+    val viewer = viewModel.viewer.collectAsStateWithLifecycle().value
     val state by viewModel.state.collectAsStateWithLifecycle()
     val query by viewModel.query.collectAsStateWithLifecycle()
     val filtered by viewModel.filtered.collectAsStateWithLifecycle()
@@ -68,7 +69,8 @@ fun AddonStoreScreen(viewModel: AddonStoreViewModel, onBack: () -> Unit, modifie
         ) {
             item {
                 Text(
-                    text = "Browse the community add-on collection and install with one tap. Each shows " +
+                    text = if (viewer?.canEdit != true) "Browse community add-ons and their current status."
+                    else "Browse the community add-on collection and install with one tap. Each shows " +
                         "whether it is reachable right now. Installed add-ons sync to your account and the " +
                         "official apps.",
                     style = VortXTheme.type.body.copy(color = colors.textSecondary),
@@ -110,7 +112,9 @@ fun AddonStoreScreen(viewModel: AddonStoreViewModel, onBack: () -> Unit, modifie
                                 // its install confirms (isInstalled reads the same underlying state).
                                 isInstalled = installed.let { viewModel.isInstalled(addon) },
                                 isInstalling = addon.transportUrl in installing,
-                                onInstall = { viewModel.install(addon) },
+                                onInstall = if (viewer?.canEdit == true && viewer.isCurrent()) {
+                                    { viewModel.install(addon, viewer) }
+                                } else null,
                             )
                         }
                     }
@@ -126,7 +130,7 @@ private fun StoreRow(
     health: AddonHealth,
     isInstalled: Boolean,
     isInstalling: Boolean,
-    onInstall: () -> Unit,
+    onInstall: (() -> Unit)?,
 ) {
     val colors = VortXTheme.colors
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -175,7 +179,7 @@ private fun StoreRow(
                         Icon(VortXIcons.checkmarkCircle, contentDescription = null, tint = colors.accentBright, modifier = Modifier.size(18.dp))
                         Text("Installed", style = VortXTheme.type.label.copy(color = colors.accentBright))
                     }
-                } else {
+                } else if (onInstall != null) {
                     Chip(
                         label = if (isInstalling) "Installing…" else "Install",
                         selected = true,

@@ -167,6 +167,7 @@ fun TvSettingsScreen(
     LaunchedEffect(appContext) { SkipConfig.init(appContext) }
     var skipProvider by remember { mutableStateOf(SkipConfig.provider) }
     var route by remember { mutableStateOf(TvSettingsRoute.ROOT) }
+    var pairingViewer by remember(repo) { mutableStateOf<Any?>(null) }
     val settingsListState = rememberLazyListState()
     val debridServicesFocus = remember { FocusRequester() }
     val addonsFocus = remember { FocusRequester() }
@@ -266,6 +267,7 @@ fun TvSettingsScreen(
         )
         TvAddonPairingScreen(
             viewModel = pairingVm,
+            viewerToken = pairingViewer,
             onBack = { route = TvSettingsRoute.ADDONS },
             modifier = modifier,
         )
@@ -281,7 +283,7 @@ fun TvSettingsScreen(
             viewModel = addonsVm,
             onBack = ::returnFromAddons,
             onDiscover = { route = TvSettingsRoute.ADDON_STORE },
-            onInstallByQr = { route = TvSettingsRoute.ADDON_PAIRING },
+            onInstallByQr = { pairingViewer = it; route = TvSettingsRoute.ADDON_PAIRING },
             onOpenAccount = if (syncManager != null) ({ route = TvSettingsRoute.ADDON_ACCOUNT }) else null,
             modifier = modifier,
         )

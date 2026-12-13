@@ -280,6 +280,12 @@ internal class IPTVPlaylistStore(private val persistence: IPTVPersistence) {
         return writePendingCleanups(listOf(cleanup) + current)
     }
 
+    /** Do not acknowledge a replacement journal row after a suspend point. No IO callbacks here. */
+    fun whilePending(expected: IPTVPendingCleanup, update: () -> Boolean): Boolean = withLock {
+        val rows = pendingCleanupState() as? IPTVPendingCleanupRead.Available ?: return false
+        rows.cleanups.singleOrNull { it.slug == expected.slug } == expected && update()
+    }
+
     fun markCleanupCommitted(slug: String): Boolean =
         withLock { updateCleanup(slug) { it.copy(disposition = IPTVCleanupDisposition.COMMITTED) } }
 
@@ -322,6 +328,7 @@ internal class IPTVPlaylistStore(private val persistence: IPTVPersistence) {
                 JSONObject()
                     .put("slug", cleanup.slug)
                     .put("transportUrl", cleanup.transportUrl)
+                    .put("ownerDigest", cleanup.ownerDigest)
                     .put("origin", cleanup.origin.wire)
                     .put("disposition", cleanup.disposition.wire)
                     .put("localRemoved", cleanup.localRemoved)
@@ -337,9 +344,13 @@ internal class IPTVPlaylistStore(private val persistence: IPTVPersistence) {
         val transportUrl = obj.optString("transportUrl").takeIf { it.isNotEmpty() } ?: return null
         val origin = IPTVCleanupOrigin.fromWire(obj.optString("origin")) ?: return null
         val disposition = IPTVCleanupDisposition.fromWire(obj.optString("disposition")) ?: return null
+        val owner = if (!obj.has("ownerDigest")) null else {
+            (obj.opt("ownerDigest") as? String)?.takeIf { it.matches(Regex("[a-f0-9]{64}")) } ?: return null
+        }
         return IPTVPendingCleanup(
             slug = slug,
             transportUrl = transportUrl,
+            ownerDigest = owner,
             origin = origin,
             disposition = disposition,
             localRemoved = obj.optBoolean("localRemoved", false),
@@ -668,6 +679,8 @@ internal data class IPTVPendingCleanup(
     val localRemoved: Boolean = false,
     val addonRemoved: Boolean = false,
     val workerRevoked: Boolean = false,
+    // Only Main may edit the account-wide playlist store. Older ownerless rows remain held.
+    val ownerDigest: String? = null,
 )
 
 internal sealed interface IPTVPendingCleanupRead {

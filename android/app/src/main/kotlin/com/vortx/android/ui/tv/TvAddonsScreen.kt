@@ -93,17 +93,25 @@ internal fun TvAddonsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onDiscover: () -> Unit = {},
-    onInstallByQr: () -> Unit = {},
+    onInstallByQr: (Any) -> Unit = {},
     onOpenAccount: (() -> Unit)? = null,
 ) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
+    val observed by viewModel.state.collectAsStateWithLifecycle()
+    val viewer = viewModel.viewer.collectAsStateWithLifecycle().value
+    val management by viewModel.routeManagement.collectAsStateWithLifecycle()
     val accountReadiness by viewModel.accountReadiness.collectAsStateWithLifecycle()
     val canManageAddons = accountReadiness == AddonAccountReadiness.Ready
+    val viewerCurrent = viewModel.retains(viewer)
+    val canEdit = canManageAddons && viewerCurrent && viewer?.canEdit == true
+    val state = if (observed is UiState.Success) {
+        management?.takeIf { viewerCurrent && it.viewerToken === viewer?.token }?.let { UiState.Success(it.addons) }
+            ?: UiState.Loading
+    } else observed
     val health by viewModel.health.collectAsStateWithLifecycle()
     val installed = (state as? UiState.Success)?.data.orEmpty()
     val latestInstalled by rememberUpdatedState(installed)
     val backFocus = remember { FocusRequester() }
-    var moveFocus by remember { mutableStateOf<TvAddonMoveFocus?>(null) }
+    var moveFocus by remember(viewer) { mutableStateOf<TvAddonMoveFocus?>(null) }
     var moveFocusSequence by remember { mutableStateOf(0) }
 
     fun moveAddon(transportUrl: String, direction: TvAddonMoveDirection) {
@@ -111,15 +119,15 @@ internal fun TvAddonsScreen(
         // add-on removed since composition, and newly installed rows participate in the move order.
         val latestUrls = latestInstalled.map(InstalledAddon::transportUrl)
         val result = tvAddonMove(latestUrls, transportUrl, direction) ?: return
-        viewModel.applyOrder(result.order)
+        viewModel.applyOrder(result.order, viewer)
         moveFocusSequence += 1
         moveFocus = TvAddonMoveFocus(transportUrl, result.focusDirection)
     }
 
     // Per-add-on Configure QR (Apple `ConfigureAddonView` tvOS path): TV has no browser, so it shows the
     // add-on's configuration page as a QR to finish on a phone. Null when no Configure sheet is open.
-    var configureAddon by remember { mutableStateOf<InstalledAddon?>(null) }
-    if (canManageAddons) configureAddon?.let { addon ->
+    var configureAddon by remember(viewer) { mutableStateOf<InstalledAddon?>(null) }
+    if (canEdit) configureAddon?.let { addon ->
         TvAddonConfigureDialog(addon = addon, onDismiss = { configureAddon = null })
     }
     var showCommunityProviders by remember { mutableStateOf(false) }
@@ -171,14 +179,19 @@ internal fun TvAddonsScreen(
                 item { TvAddonAction(label = "Open VortX Account", onClick = onOpenAccount) }
             }
         }
+        if (canManageAddons && viewerCurrent && !canEdit) item {
+            Text(stringResource(R.string.addon_shared_profile), style = VortXTheme.type.body)
+        }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md)) {
-                if (canManageAddons) {
+                if (canEdit && viewer?.token != null) {
                     TvAddonAction(
                         label = stringResource(R.string.addon_install_by_qr),
-                        onClick = onInstallByQr,
+                        onClick = { if (viewModel.retains(viewer)) viewer?.token?.let(onInstallByQr) },
                         modifier = Modifier.width(260.dp),
                     )
+                }
+                if (canManageAddons) {
                     TvAddonAction(
                         label = stringResource(R.string.addon_discover),
                         onClick = onDiscover,
@@ -222,9 +235,9 @@ internal fun TvAddonsScreen(
                             health = health[AddonHealthStore.normalizeUrl(addon.transportUrl)]
                                 ?: AddonHealth.Unknown,
                             // A protected add-on switched off elsewhere can always be switched back on.
-                            onClick = { if (!addon.isProtected || addon.isDisabled) viewModel.toggleAddon(addon) },
-                            onConfigure = if (addon.isConfigurable) {
-                                { configureAddon = addon }
+                            onClick = { if (!addon.isProtected || addon.isDisabled) viewModel.toggleAddon(addon, viewer) },
+                            onConfigure = if (canEdit && addon.isConfigurable) {
+                                { if (viewModel.retains(viewer)) configureAddon = addon }
                             } else {
                                 null
                             },
