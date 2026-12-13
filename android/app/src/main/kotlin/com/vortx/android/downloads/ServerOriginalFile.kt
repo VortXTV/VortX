@@ -101,10 +101,13 @@ internal data class ServerOriginalFile(
             (!source.has("PartCount") || source.number("PartCount") == 1L)
     }
 
+    fun verificationUrl(config: MediaServerConfig) =
+        base(config).newBuilder().addPathSegment("Items").addQueryParameter("Ids", item)
+            .addQueryParameter("UserId", config.userId).addQueryParameter("Fields", "MediaSources,Etag,PlayAccess,CanDownload").build()
+
     suspend fun verify(config: MediaServerConfig, current: () -> Boolean) {
-        val url = base(config).newBuilder().addPathSegment("Items").addQueryParameter("Ids", item)
-            .addQueryParameter("UserId", config.userId).addQueryParameter("Fields", "MediaSources").build()
-        val response = MediaServerHttp(oneOpen(current)).request("GET", url.toString(), config.accessHeaders(), libraryCurrent = current)
+        val response = MediaServerHttp(oneOpen(current)).request("GET", verificationUrl(config).toString(),
+            config.accessHeaders(), libraryCurrent = current)
         check(current())
         if (response.status == 401 || response.status == 403) throw ServerDownloadDenied(response.status)
         check(response.status == 200)

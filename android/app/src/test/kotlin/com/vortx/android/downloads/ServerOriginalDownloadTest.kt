@@ -37,6 +37,24 @@ class ServerOriginalDownloadTest {
         .put("Etag", "version1").put("IndexNumber", 2).put("ParentIndexNumber", 1).put("PartCount", 1)
         .put("MediaSources", JSONArray().put(JSONObject().put("Id", item).put("Size", 8).put("Container", "mkv")))
 
+    @Test fun freshReadProjectsBothTheOriginalValidatorAndExplicitDownloadPermission() {
+        val url = file.verificationUrl(config)
+        assertEquals("/box/Items", url.encodedPath)
+        assertEquals(user, url.queryParameter("UserId"))
+        assertEquals(item, url.queryParameter("Ids"))
+        val fields = url.queryParameter("Fields")!!.split(',').toSet()
+        val projected = fresh().put("PlayAccess", "Full")
+        for (field in listOf("MediaSources", "Etag", "CanDownload", "PlayAccess")) {
+            if (field !in fields) projected.remove(field)
+        }
+        assertTrue(file.matches(projected))
+        assertTrue("PlayAccess" in fields)
+        assertFalse(file.matches(projected.put("PlayAccess", "None")))
+        assertThrows(IllegalArgumentException::class.java) {
+            file.verificationUrl(config.copy(kind = MediaServerKind.EMBY))
+        }
+    }
+
     @Test fun permissionIsSeparateFromPlaybackAndOnlyAnExactSingleOriginalCanPass() {
         assertTrue(file.matches(fresh()))
         for (invalid in listOf(false, "true", 1, JSONObject.NULL, null)) {

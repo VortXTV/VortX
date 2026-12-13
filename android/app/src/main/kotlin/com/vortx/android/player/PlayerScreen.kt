@@ -2,6 +2,8 @@ package com.vortx.android.player
 
 import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.mediaserver.serverPlaybackIssue
+import com.vortx.android.mediaserver.serverSegmentReader
+import com.vortx.android.mediaserver.ServerSegmentReader
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
@@ -140,6 +142,7 @@ import com.vortx.android.skip.AutoSkipCountdownPolicy
 import com.vortx.android.skip.AutoSkipCountdownState
 import com.vortx.android.skip.AutoSkipSegmentKey
 import com.vortx.android.skip.SegmentResolver
+import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipTimestampService
 import com.vortx.android.trickplay.CommunityTrickplay
@@ -1679,6 +1682,25 @@ fun PlayerScreen(
         }
     }
 
+    // No marker request on mount, focus or source change. A new file, engine, duration or viewer
+    // retires both the one-playback permission and its server-only prompt boundaries.
+    val serverReader = currentPlayable.serverSegmentReader(playerState.durationMs)?.takeIf {
+        sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && !playerExitRequested &&
+            builtEngine === engine && engineHolder.get() === engine && !sourceSwitchState.isSwitching &&
+            !playerState.hasEnded && !effectiveError && !castOwned && withCurrentSubtitleOwnerState { true }
+    }
+    val currentServerReader by rememberUpdatedState(serverReader)
+    var markerChoice by remember(playbackSessionKey, engine, serverReader) {
+        mutableStateOf(ServerSegmentReader.Choice())
+    }
+    fun serverReaderCurrent(): Boolean = serverReader != null && currentServerReader === serverReader &&
+        sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && !playerExitRequested &&
+        sourceSwitchState.sessionKey == playbackSessionKey &&
+        currentPlayable.serverSegmentReader(engine.state.value.durationMs) === serverReader &&
+        builtEngine === engine && engineHolder.get() === engine && !sourceSwitchState.isSwitching &&
+        !engine.state.value.hasEnded && !engine.state.value.hasError && !castOwned &&
+        withCurrentSubtitleOwnerState { true }
+
     fun isCurrentAutoSkipAction(owner: AutoSkipActionOwner, segment: SkipSegment): Boolean {
         val current = owner.engine.state.value
         val positionSec = current.positionMs.coerceAtLeast(0L) / 1000.0
@@ -1686,6 +1708,7 @@ fun PlayerScreen(
             engine === owner.engine &&
             engineHolder.get() === owner.engine &&
             playbackSessionKey == owner.sessionKey &&
+            (!segment.serverPrompt || (!markerChoice.markers.isNullOrEmpty() && serverReaderCurrent())) &&
             autoSkipIdentity == owner.mediaId &&
             autoSkipCountdown.activeSegment == AutoSkipSegmentKey(segment) &&
             positionSec >= segment.start &&
@@ -2562,17 +2585,10 @@ fun PlayerScreen(
     // future live Settings change once the player-settings screen lands (Round 6).
     LaunchedEffect(engine) { engine.applySubtitleStyle() }
 
-    // Skip segments (intro / recap / credits) for this title, fetched ONCE the engine reports a real
-    // duration (the crowd providers are keyed + clamped by runtime). Fail-soft: no [Playable.mediaRef]
-    // (an unmappable id / the offline preview), a title with no crowd data, or a flaky edge simply leaves
-    // an empty list and no skip button ever shows. Mirrors the Apple player's skip gate, which loads
-    // SkipTimestampService.candidates once it has the imdb id + duration and resolves them through
-    // SegmentResolver. This is the READ side; the in-player submit editor (SkipDBClient) is a later round.
-    var skipSegments by remember(playbackSessionKey) { mutableStateOf<List<SkipSegment>>(emptyList()) }
+    // Keep the existing title lookup and editor independent. Server evidence never enters the
+    // shared cache, submit form or provider requests, including when the title has no IMDb mapping.
+    var titleMarkers by remember(playbackSessionKey) { mutableStateOf<List<SegmentCandidate>>(emptyList()) }
     var skipLookupComplete by remember(playbackSessionKey) { mutableStateOf(false) }
-    // TV skip-pill dismissal (Back-to-dismiss while the chrome is hidden): the `start` of the segment the
-    // viewer waved off, so its pill stays hidden until the next segment. Reset per playback session and
-    // cleared on a skip. Only ever set on TV (isTvPlayer); the phone leaves it null so the pill is unchanged.
     LaunchedEffect(playbackSessionKey, playerState.durationMs > 0L) {
         val ref = currentPlayable.mediaRef
         val imdb = ref?.imdb
@@ -2587,9 +2603,31 @@ fun PlayerScreen(
             durationSeconds = durationSec,
             confirmedSpecial = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable) == 0,
         )
-        skipSegments = SegmentResolver.resolve(candidates, durationSec)
+        titleMarkers = candidates
         skipLookupComplete = true
     }
+    LaunchedEffect(playbackSessionKey, engine, serverReader, markerChoice) {
+        val request = markerChoice
+        if (!request.checking || serverReader == null || !serverReaderCurrent()) return@LaunchedEffect
+        val mounted = sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId) ?: return@LaunchedEffect
+        val result = request.resolve(serverReader, currentPlayable) {
+            // IO sees the synchronous exit/switch fence, terminal evidence and cancellation without
+            // depending on a Compose disposal or the main thread repainting the Settings sheet.
+            val state = engine.state.value
+            if (mounted() && engineHolder.get() === engine && originalPlaybackOwner?.isActive == true &&
+                !state.hasEnded && !state.hasError) state.durationMs else 0L
+        }
+        if (markerChoice === request && serverReaderCurrent()) {
+            markerChoice = if (mounted()) result else ServerSegmentReader.Choice()
+        }
+    }
+    val skipSegments = remember(titleMarkers, markerChoice.markers, playerState.durationMs) {
+        SegmentResolver.resolve(titleMarkers + markerChoice.markers.orEmpty(), playerState.durationMs / 1000.0)
+    }
+    val visibleSkip = if (!controlsLocked && !pip.isInPip && !castOwned && !effectiveError &&
+        !playerState.hasEnded && !sourceSwitchState.isSwitching && !playerExitRequested) {
+        activeSkipSegment(skipSegments, playerState.positionMs)
+    } else null
 
     // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
     // locked, errored, or exiting player cannot spend countdown time. The decision is retained as Compose
@@ -2637,12 +2675,12 @@ fun PlayerScreen(
             positionMs = positionMs,
             durationMs = latestState.durationMs.takeIf { it > 0L },
             playbackActive = playbackActive,
-            delaySeconds = autoSkipDelaySeconds.toDouble(),
+            delaySeconds = activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds) ?: 0.0,
         )
         autoSkipCountdown = nextCountdown
         autoSkipDecision = decision
 
-        if (decision is AutoSkipCountdownDecision.Skip && activeSegment != null) {
+        if (decision is AutoSkipCountdownDecision.Skip && activeSegment != null && !activeSegment.serverPrompt) {
             // Re-check all ownership immediately before the seek. A source switch, user seek, engine
             // replacement, or cast/PiP transition may have invalidated this decision since the sample.
             val currentEngineState = expectedEngine.state.value
@@ -3239,15 +3277,11 @@ fun PlayerScreen(
                     // pill (rather than leaving the player), so the couch reaches the skip without raising the
                     // whole transport bar. The phone host passes isTvPlayer=false, so this is inert there and
                     // Back keeps its "leave the player" meaning.
-                    val activeSkip = if (isTvPlayer) {
-                        activeSkipSegment(skipSegments, latestState.positionMs)
-                    } else {
-                        null
-                    }
+                    val activeSkip = visibleSkip.takeIf { isTvPlayer }
                     val skipPillVisible = activeSkip != null &&
                         activeSkip.start != dismissedSkipStart &&
                         !autoSkipCountdown.isSuppressed(activeSkip)
-                    val countdownPromptVisible = skipPillVisible &&
+                    val countdownPromptVisible = skipPillVisible && activeSkip?.serverPrompt == false &&
                         (autoSkipDecision as? AutoSkipCountdownDecision.Prompt)
                             ?.segment == activeSkip?.let(::AutoSkipSegmentKey)
                     val activeSkipOwner = activeSkip?.let {
@@ -3683,6 +3717,18 @@ fun PlayerScreen(
             // HDR tone-map (mpv-only). The chrome persists the mode; the host re-applies it to the live engine.
             hdrToneMapAvailable = engine.hdrToneMapAvailable,
             onApplyHdrToneMap = { engine.applyHdrToneMap() },
+            serverSkipAction = serverReader?.let {
+                val choice = markerChoice
+                val label = when {
+                    choice.checking -> R.string.server_markers_cancel
+                    choice.markers == null -> R.string.server_markers_check
+                    choice.markers.isEmpty() -> R.string.server_markers_retry
+                    else -> R.string.server_markers_hide
+                }
+                ServerSkipAction(label) {
+                    if (markerChoice === choice && serverReaderCurrent()) markerChoice = choice.picked()
+                }
+            },
             // Skip-time editor: offered only for a submittable title (an IMDb id, not live), on either engine.
             onSubmitSkipTime = if (
                 !currentPlayable.isTrailer && com.vortx.android.player.extras.SkipEditPolicy.canEdit(
@@ -3719,15 +3765,7 @@ fun PlayerScreen(
         // While locked, the skip affordance is withheld too: it is a tappable seek, exactly the class
         // of accidental input the lock exists to prevent. Withheld in PiP for the same reason the
         // chrome is: nothing in the small window is tappable by the app.
-        if (
-            !controlsLocked &&
-            !pip.isInPip &&
-            !castOwned &&
-            !effectiveError &&
-            !playerState.hasEnded &&
-            !sourceSwitchState.isSwitching &&
-            !playerExitRequested
-        ) {
+        if (visibleSkip != null) {
             val skipActionOwner = AutoSkipActionOwner(
                 mediaId = autoSkipIdentity,
                 sessionKey = playbackSessionKey,
@@ -3937,8 +3975,8 @@ private fun activeSkipSegment(segments: List<SkipSegment>, positionMs: Long): Sk
 
 /// The Skip Intro / Skip Recap / Skip Credits button. Renders only while the playhead is inside one of the
 /// resolved [segments]; a tap seeks to that segment's end (ms). Positioned bottom-right, above the
-/// transport bar, as ember glass matching the player's other badges. The active-segment recompute is keyed
-/// on the whole SECOND (not the raw ms position) so it re-derives at most once per second, not per frame.
+/// transport bar, as ember glass matching the player's other badges. Match the exact TV input sample
+/// because adjacent markers can change within a single second.
 /// A live countdown gets a separate, reachable 48dp X action; Off keeps the manual Skip pill without X.
 @Composable
 internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
@@ -3956,13 +3994,11 @@ internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
     dismissedStart: Double? = null,
 ) {
     if (segments.isEmpty()) return
-    val active = remember(segments, positionMs / 1000L) {
-        activeSkipSegment(segments, positionMs)
-    } ?: return
+    val active = activeSkipSegment(segments, positionMs) ?: return
     if (active.start == dismissedStart || countdownState.isSuppressed(active)) return
     val activeKey = AutoSkipSegmentKey(active)
     val remainingSeconds = (decision as? AutoSkipCountdownDecision.Prompt)
-        ?.takeIf { it.segment == activeKey }
+        ?.takeIf { !active.serverPrompt && it.segment == activeKey }
         ?.remainingSeconds
         ?.let { kotlin.math.ceil(it).toInt().coerceAtLeast(1) }
     val words = playerSkipWords(active.kind)

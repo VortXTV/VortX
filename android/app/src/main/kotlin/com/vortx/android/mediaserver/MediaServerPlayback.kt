@@ -51,6 +51,7 @@ internal class MediaServerPlayback(
     private val kind: MediaServerKind? = null,
     // Opaque file identity for in-process switches only. Never inferred from a title or URL.
     val editionHandle: String? = null,
+    internal val segmentReader: ServerSegmentReader? = null,
 ) : AutoCloseable {
     @Volatile private var lastIssue: ServerPlaybackIssue? = null
     val issue: ServerPlaybackIssue? get() = if (closed) null else lastIssue

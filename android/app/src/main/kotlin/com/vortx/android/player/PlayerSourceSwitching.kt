@@ -42,6 +42,12 @@ internal class PlayerSourceSwitchCoordinator {
 
     fun ownsOuterSession(outerSessionId: Long): Boolean = liveAuthority.get()?.outerSessionId == outerSessionId
 
+    /** Background item reads cannot adopt a later source request, even after a failed switch settles. */
+    fun captureSourceWitness(outerSessionId: Long): (() -> Boolean)? {
+        val captured = liveAuthority.get()?.takeIf { it.outerSessionId == outerSessionId } ?: return null
+        return { liveAuthority.get() === captured }
+    }
+
     fun beginRequest(outerSessionId: Long): PlayerSourceSwitchAuthority? = synchronized(lock) {
         val live = liveAuthority.get()?.takeIf { it.outerSessionId == outerSessionId } ?: return@synchronized null
         PlayerSourceSwitchAuthority(
