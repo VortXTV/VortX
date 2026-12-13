@@ -189,10 +189,27 @@ class NativeDurableWatchReceiptJniTest {
                     assertNotEquals(changed, committed)
                     val after = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "owner"))
                     assertEquals(1, after.getJSONArray("history").length())
-                    assertEquals(0, after.getJSONArray("continueWatching").length())
-                    if (episode != null) assertEquals(episode.id,
-                        after.getJSONObject("watchedVideoIdsByTitle").getJSONArray(context.contentId).getString(0))
-                    else assertEquals(1, after.getJSONObject("watchedTitles").getInt(context.contentId))
+                    val resume = after.getJSONObject("resumeById")
+                    assertTrue(resume.has(context.videoId) && resume.isNull(context.videoId))
+                    val continuing = after.getJSONArray("continueWatching")
+                    if (episode == null) {
+                        assertEquals(0, continuing.length())
+                        assertEquals(1, after.getJSONObject("watchedTitles").getInt(context.contentId))
+                    } else {
+                        // A completed episode keeps the series in Up Next, without resuming the finished file.
+                        assertEquals(1, continuing.length())
+                        val anchor = continuing.getJSONObject(0)
+                        assertEquals(context.contentId, anchor.getString("metaId"))
+                        assertEquals(episode.id, anchor.getString("videoId"))
+                        assertEquals("series", anchor.getString("type"))
+                        assertTrue(anchor.getBoolean("watched"))
+                        assertEquals(0L, anchor.getLong("offsetMs"))
+                        assertTrue(nativeContinueWatchingItem(anchor, emptyList()).preferredEpisode?.upNext == true)
+                        assertFalse(after.getJSONObject("watchedTitles").has(context.contentId))
+                        val watched = after.getJSONObject("watchedVideoIdsByTitle").getJSONArray(context.contentId)
+                        assertEquals(1, watched.length())
+                        assertEquals(episode.id, watched.getString(0))
+                    }
                     read()
                     assertTrue(checkNotNull(menu.localReview(checkNotNull(menu.preview()))).watched)
                     val count = server.reads
