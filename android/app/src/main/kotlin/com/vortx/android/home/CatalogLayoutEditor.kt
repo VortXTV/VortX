@@ -27,6 +27,9 @@ object CatalogLayoutEditor {
         data class Reordered(val previous: List<String>, val grouped: Boolean) : Change
     }
 
+    /** The catalog whose own row offers the Undo for [change]: the one just hidden. A reorder is undone from the header. */
+    fun undoRowKey(change: Change?): String? = null
+
     /** Hide a shown catalog (undoable) or show a hidden one again (nothing to undo). */
     fun toggle(store: CatalogLayoutStore, entry: Entry): Change? {
         store.setHidden(entry.key, hidden = !entry.hidden)

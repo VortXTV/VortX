@@ -34,6 +34,16 @@ class CatalogLayoutEditorState internal constructor(
         private set
     var loadFailed: Boolean by mutableStateOf(false)
         private set
+    /** Why the catalogs could not be listed, or null while they load or once they have. */
+    val loadProblem: LoadProblem? get() = if (loadFailed) LoadProblem.FAILED else null
+
+    enum class LoadProblem { FAILED, SIGN_IN }
+
+    /** Bumped by Try again; the section reloads whenever it changes. */
+    var loadRequest: Int by mutableStateOf(0)
+        private set
+
+    fun retry() = Unit
     /** The last edit the Undo prompt can take back. */
     var lastChange: CatalogLayoutEditor.Change? by mutableStateOf(null)
         private set

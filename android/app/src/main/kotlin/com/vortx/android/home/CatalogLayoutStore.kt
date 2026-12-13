@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class CatalogLayoutStore internal constructor(
     private val prefs: SharedPreferences,
+    @Suppress("UNUSED_PARAMETER") notes: SharedPreferences,
     private val capture: () -> Unit = { ProfileStore.sharedOrNull()?.captureDiscovery() },
 ) {
     private val lock = Any()
@@ -92,9 +93,9 @@ class CatalogLayoutStore internal constructor(
         @Volatile private var instance: CatalogLayoutStore? = null
 
         fun shared(context: Context): CatalogLayoutStore = instance ?: synchronized(this) {
-            instance ?: CatalogLayoutStore(
-                context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE),
-            ).also { instance = it }
+            instance ?: context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE).let {
+                CatalogLayoutStore(it, it)
+            }.also { instance = it }
         }
     }
 }

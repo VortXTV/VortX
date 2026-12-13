@@ -1453,11 +1453,14 @@ internal class NativeCatalogRepository(
         })
     }
 
-    private fun installedAddonRows(read: VortxNativeRead): List<InstalledAddon> {
+    private fun installedAddonRows(read: VortxNativeRead, descriptors: List<JSONObject> = addonDescriptors(read)): List<InstalledAddon> {
         val disabled = NativeAddonPreferences.disabled(read)
-        val ctx = JSONObject().put("profile", JSONObject().put("addons", JSONArray(addonDescriptors(read))))
+        val ctx = JSONObject().put("profile", JSONObject().put("addons", JSONArray(descriptors)))
         return EngineState.parseInstalledAddons(ctx.toString()).map { it.copy(isDisabled = AddonOrder.normalize(it.transportUrl) in disabled) }
     }
+    /** Installed rows in the order Home lists their catalogs; focused tests feed synthetic descriptors. */
+    internal fun homeCatalogAddonRows(read: VortxNativeRead, descriptors: List<JSONObject>): List<InstalledAddon> =
+        installedAddonRows(read, descriptors)
     override suspend fun installedAddons() = attempt {
         val session = addonSession()
         session.withCurrentRead { installedAddonRows(it) }

@@ -1,5 +1,6 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.backup.SettingsBackup
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.HomeUpdate
@@ -63,7 +64,7 @@ class CatalogLayoutApplyTest {
         val prefs = LayoutMemoryPreferences()
         ProfileDiscoveryPreferencesStore.apply(
             ProfileDiscoveryPreferences(hiddenCatalogs = listOf(b), catalogOrder = listOf(c, a)), resetUnset = true, prefs = prefs)
-        val store = CatalogLayoutStore(prefs, capture = {})
+        val store = CatalogLayoutStore(prefs, LayoutMemoryPreferences(), capture = {})
         assertEquals(CatalogLayout(hidden = setOf(b), order = listOf(c, a)), store.state.value)
 
         ProfileDiscoveryPreferencesStore.apply(ProfileDiscoveryPreferences(), resetUnset = true, prefs = prefs)
@@ -73,7 +74,7 @@ class CatalogLayoutApplyTest {
     @Test fun `local edits write the shared fields, capture the profile and retire the note`() {
         val prefs = LayoutMemoryPreferences()
         var captures = 0
-        val store = CatalogLayoutStore(prefs, capture = { captures++ })
+        val store = CatalogLayoutStore(prefs, LayoutMemoryPreferences(), capture = { captures++ })
         assertFalse(store.noteSeen)
 
         store.setHidden(b, hidden = true)
@@ -88,9 +89,26 @@ class CatalogLayoutApplyTest {
         assertEquals(4, captures)
     }
 
+    @Test fun `the note flag stays on this device and never rides a settings backup`() {
+        val settings = LayoutMemoryPreferences()
+        val device = LayoutMemoryPreferences()
+        val store = CatalogLayoutStore(settings, device, capture = {})
+        store.markNoteSeen()
+        store.setHidden(b, hidden = true)
+        assertTrue(store.noteSeen)
+        assertFalse("the settings file a backup reads never holds the flag",
+            settings.all.containsKey(CatalogLayoutStore.NOTE_SEEN_KEY))
+        val restored = SettingsBackup.makeBackup(settings.all, bundleId = "com.vortx.test")
+            ?.let(SettingsBackup::restoreValues).orEmpty()
+        assertFalse(restored.containsKey(CatalogLayoutStore.NOTE_SEEN_KEY))
+        // The next launch on this device still remembers it.
+        assertTrue(CatalogLayoutStore(settings, device, capture = {}).noteSeen)
+        assertFalse(CatalogLayoutStore(settings, LayoutMemoryPreferences(), capture = {}).noteSeen)
+    }
+
     @Test fun `an edit keeps saved keys for catalogs this device cannot see`() {
         val prefs = LayoutMemoryPreferences()
-        val store = CatalogLayoutStore(prefs, capture = {})
+        val store = CatalogLayoutStore(prefs, LayoutMemoryPreferences(), capture = {})
         store.setOrder(listOf(a, "elsewhere|movie|x", b))
         store.saveVisibleOrder(listOf(b, a))
         assertEquals(listOf(b, a, "elsewhere|movie|x"), store.state.value.order)
@@ -100,7 +118,7 @@ class CatalogLayoutApplyTest {
         val prefs = LayoutMemoryPreferences()
         ProfileDiscoveryPreferencesStore.apply(
             ProfileDiscoveryPreferences(hiddenCatalogs = listOf(b), catalogOrder = listOf(c, a)), resetUnset = true, prefs = prefs)
-        val store = CatalogLayoutStore(prefs, capture = {})
+        val store = CatalogLayoutStore(prefs, LayoutMemoryPreferences(), capture = {})
         val fixture = fixture(store, listOf(continueRow, row(a), row(b), row(c)))
         runCurrent()
 
@@ -124,7 +142,7 @@ class CatalogLayoutApplyTest {
         val prefs = LayoutMemoryPreferences()
         ProfileDiscoveryPreferencesStore.apply(
             ProfileDiscoveryPreferences(hiddenCatalogs = emptyList(), catalogOrder = listOf(b, a)), resetUnset = true, prefs = prefs)
-        val fixture = fixture(CatalogLayoutStore(prefs, capture = {}), listOf(continueRow, row(a), row(b)))
+        val fixture = fixture(CatalogLayoutStore(prefs, LayoutMemoryPreferences(), capture = {}), listOf(continueRow, row(a), row(b)))
         runCurrent()
         assertEquals(listOf("continue", b, a), fixture.viewModel.rowIds())
         assertFalse(fixture.viewModel.catalogLayoutNote.value)
@@ -132,7 +150,7 @@ class CatalogLayoutApplyTest {
     }
 
     @Test fun `no note after the viewer hid a row on this device`() = runTest {
-        val store = CatalogLayoutStore(LayoutMemoryPreferences(), capture = {})
+        val store = CatalogLayoutStore(LayoutMemoryPreferences(), LayoutMemoryPreferences(), capture = {})
         val fixture = fixture(store, listOf(continueRow, row(a), row(b)))
         runCurrent()
         store.setHidden(a, hidden = true)

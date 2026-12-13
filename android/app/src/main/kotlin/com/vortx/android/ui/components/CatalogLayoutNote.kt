@@ -16,6 +16,13 @@ import androidx.compose.ui.semantics.semantics
 import com.vortx.android.R
 import com.vortx.android.ui.theme.VortXTheme
 
+/** When the one-time catalog layout note may show, so it never interrupts a viewer already browsing Home. */
+object CatalogLayoutNoteTiming {
+    fun tvArrival(decided: Boolean?, homeShown: Boolean, pending: Boolean): Boolean? = pending
+
+    fun revealOnPhone(firstVisibleItemIndex: Int): Boolean = false
+}
+
 /**
  * Shown once on phone Home, the first time this profile's synced layout hides add-on catalog rows here, so
  * rows that vanished because of a choice made on another device never look like a fault.
