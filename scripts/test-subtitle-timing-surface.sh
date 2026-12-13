@@ -16,7 +16,10 @@
 #    copy rule (app/Sources/Player/ViewerSubtitleDropCopy.swift) with the real parser span of
 #    SubtitleCueRenderer.swift and the real local source, compiled with
 #    app/Tests/ViewerSubtitleFileTests.swift and run under the same network-denying sandbox.
-# 4. The twins check (scripts/tests/test_subtitle_timing_twins.py).
+# 4. The Apple TV line picker's Siri Remote, VoiceOver and keyboard search (app/Sources/Player/
+#    SubtitleLinePickerRemote.swift over the real picker) and its wiring in TVPlayerView.swift
+#    (app/Tests/SubtitleLinePickerRemoteTests.swift).
+# 5. The twins check (scripts/tests/test_subtitle_timing_twins.py).
 # No app build, simulator, device, engine or network.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -149,6 +152,17 @@ compile app/SourcesShared/AddonPairingProtocol.swift \
   app/Tests/ViewerSubtitleFileTests.swift -o "$out/viewer-file-tests"
 mkdir -p "$out/tmp"
 TMPDIR="$PWD/$out/tmp" /usr/bin/sandbox-exec -f "$out/deny-network.sb" "$out/viewer-file-tests"
+
+# The Apple TV line picker's remote, VoiceOver and keyboard search over the real picker, and the player's wiring.
+compile "$out/engine-double.swift" \
+  app/SourcesShared/SubtitleReferenceNativeQuery.swift \
+  app/SourcesShared/SubtitleTimingContract.swift \
+  app/SourcesShared/SubtitleTimingMath.swift \
+  app/SourcesShared/SubtitleTimingState.swift \
+  app/SourcesShared/SubtitleTimingTools.swift \
+  app/Sources/Player/SubtitleLinePickerRemote.swift \
+  app/Tests/SubtitleLinePickerRemoteTests.swift -o "$out/line-picker-remote-tests"
+"$out/line-picker-remote-tests"
 
 python3 -m unittest scripts/tests/test_subtitle_timing_twins.py
 echo "subtitle timing surface: PASS"
