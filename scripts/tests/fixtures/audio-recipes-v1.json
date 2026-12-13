@@ -1,0 +1,52 @@
+{
+  "schema": "vortx.audio-recipes",
+  "version": 1,
+  "conventions": {
+    "scope": "The session audio presets of the VortX Player (libmpv) on Apple and Android, one row per preset in menu order. This file is the one table every copy is checked against: the Swift preset enum, the Kotlin preset enum, the Android mpv seam and its host harness. Editing a graph here without editing every copy fails the twins check; editing a graph at all is an audible change that needs a device check first.",
+    "graph": "The lavfi filter graph mpv runs, byte for byte. null means no added processing: Normal never adds a filter.",
+    "filter": "mpv's af entry for a preset is filterName + '=[' + graph + ']'. The af add argument puts the label in front: '@' + filterLabel + ':' + that entry. The af readback reports the label without the '@'.",
+    "native": "The number that crosses the Android JNI seam for the preset. Kotlin only ever sends this number; the seam owns the graph text.",
+    "label": "The preset's name in the player menu, in English, on every platform.",
+    "forbiddenGraphFilters": "Filters no preset graph may use: volume, channel mixing and delay belong to the viewer's own controls, never to a preset.",
+    "players": "Player names exactly as the Player Engine menus show them. Presets run only on the presets player. A preset row on any other player carries a note that names the player the source is actually playing on."
+  },
+  "filterName": "lavfi",
+  "filterLabel": "vortx-session-audio-preset",
+  "presets": [
+    {
+      "id": "normal",
+      "native": 0,
+      "label": "Normal",
+      "graph": null
+    },
+    {
+      "id": "dialogue",
+      "native": 1,
+      "label": "Dialogue",
+      "graph": "equalizer=f=1800:t=q:w=1:g=3,alimiter=limit=0.95:level=0"
+    },
+    {
+      "id": "night",
+      "native": 2,
+      "label": "Night",
+      "graph": "acompressor=threshold=0.125:ratio=4:attack=20:release=250:makeup=1"
+    }
+  ],
+  "forbiddenGraphFilters": [
+    "volume",
+    "pan",
+    "adelay"
+  ],
+  "players": {
+    "presets": "VortX Player",
+    "apple": {
+      "vortxPlayer": "VortX Player",
+      "avPlayer": "AVPlayer",
+      "aetherEngine": "AetherEngine"
+    },
+    "android": {
+      "vortxPlayer": "VortX Player",
+      "media3": "Media3"
+    }
+  }
+}
