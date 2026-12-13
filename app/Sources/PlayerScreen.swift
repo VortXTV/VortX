@@ -972,6 +972,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     private(set) var cycle: UInt64 = 0
     private var activeTouches: Set<TouchID> = []
     private var multiTouchOwned = false
+    private var holdOwned = false
     private var tapDelivered = false
     private var pinchDelivered = false
 
@@ -980,6 +981,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         if activeTouches.isEmpty {
             cycle &+= 1
             multiTouchOwned = false
+            holdOwned = false
             tapDelivered = false
             pinchDelivered = false
         }
@@ -1006,8 +1008,16 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         return true
     }
 
+    /// Press and hold for speed: only one finger still down may hold, and the hold owns its cycle so letting go
+    /// is never also a tap that toggles the controls.
+    mutating func claimHold() -> UInt64? {
+        guard cycle != 0, activeTouches.count == 1, !multiTouchOwned else { return nil }
+        holdOwned = true
+        return cycle
+    }
+
     mutating func consumeTap(_ expectedCycle: UInt64) -> Bool {
-        guard cycle != 0, expectedCycle == cycle, !multiTouchOwned, !tapDelivered else { return false }
+        guard cycle != 0, expectedCycle == cycle, !multiTouchOwned, !holdOwned, !tapDelivered else { return false }
         tapDelivered = true
         return true
     }
@@ -1016,6 +1026,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         cycle &+= 1
         activeTouches.removeAll()
         multiTouchOwned = true
+        holdOwned = true
         tapDelivered = true
         pinchDelivered = true
     }

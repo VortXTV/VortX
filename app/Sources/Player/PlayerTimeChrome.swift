@@ -83,6 +83,10 @@ struct PlayerHoldSpeed: Equatable, Sendable {
         var locked: Bool
         var menuOpen: Bool
         var scrubbing: Bool
+
+        /// Whether a press is worth listening for. The speed is left out on purpose: the hold itself changes it,
+        /// and a press that stopped being listened for mid hold would end at once.
+        var allowsHold: Bool { playing && !live && !voiceOverRunning && !locked && !menuOpen && !scrubbing }
     }
 
     /// How long a press waits before it holds, the same 450 ms the web player uses.
@@ -96,8 +100,7 @@ struct PlayerHoldSpeed: Equatable, Sendable {
     let holdRate: Double
 
     static func begin(_ conditions: Conditions, currentRate: Double, storedSpeed: Double?) -> PlayerHoldSpeed? {
-        guard conditions.playing, !conditions.live, !conditions.voiceOverRunning, !conditions.locked,
-              !conditions.menuOpen, !conditions.scrubbing else { return nil }
+        guard conditions.allowsHold else { return nil }
         let hold = PlayerTimeLabelCore.parseHoldSpeed(storedSpeed)
         let current = currentRate.isFinite && currentRate > 0 ? currentRate : 1
         guard hold > current + rateTolerance else { return nil }
