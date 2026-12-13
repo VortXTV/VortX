@@ -128,6 +128,12 @@ object SettingsBackup {
         // Settings > Game controller (ControllerActionTable.SETTING_KEY): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys (Apple twin lists the same).
         "vortx.input.controllerEnabled",
+        // Settings > Ambient screen (AmbientIdleController): whether this television shows ambient when idle, after
+        // how long, and with personal or generic art. Chosen for the screen in this room, and the pinned engine's
+        // website parser rejects unknown synced keys (Apple twin lists the same).
+        "vortx.ambient.enabled",
+        "vortx.ambient.delayMinutes",
+        "vortx.ambient.genericArt",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */

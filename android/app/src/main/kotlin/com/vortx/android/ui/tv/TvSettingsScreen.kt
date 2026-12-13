@@ -55,6 +55,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
+import com.vortx.android.ambient.AmbientIdleController
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.BuildConfig
 import androidx.compose.foundation.layout.widthIn
@@ -187,6 +188,10 @@ fun TvSettingsScreen(
     // TV-2: the Play Next "Continue Watching" row Show/Hide toggle. Seeded from the same key the publisher
     // reads; turning it off clears the published rows immediately (an on flip republishes on the next CW tick).
     var showCwOnHome by remember { mutableStateOf(TopShelfSettings.showContinueWatching(appContext)) }
+    // Ambient screen (TvAmbientScreen.kt): off until the viewer turns it on; all three stay on this device.
+    var ambientEnabled by remember { mutableStateOf(TvAmbientSettings.enabled(appContext)) }
+    var ambientDelay by remember { mutableStateOf(TvAmbientSettings.delayMinutes(appContext)) }
+    var ambientGeneric by remember { mutableStateOf(TvAmbientSettings.genericArt(appContext)) }
     // New-episode alerts (F5), same key `stremiox.notifyNewEpisodes` as every other surface. Enabling arms
     // the library sweep and (API 33+) requests POST_NOTIFICATIONS in context.
     var notifyNewEpisodes by remember { mutableStateOf(NewEpisodeNotifications.isEnabled(appContext)) }
@@ -206,6 +211,8 @@ fun TvSettingsScreen(
         ?: remember { mutableStateOf(null) })
 
     if (route == TvSettingsRoute.PROFILES) {
+        // Never cover the profile list or its PIN steps with the ambient screen.
+        TvAmbientBlocker()
         TvProfilesScreen(onBack = { route = TvSettingsRoute.ROOT; restoreProfilesFocus = true }, onSelected = onProfileSelected, modifier = modifier)
         return
     }
@@ -549,6 +556,49 @@ fun TvSettingsScreen(
                             TopShelfSettings.setShowContinueWatching(appContext, next)
                         },
                     )
+                }
+            }
+
+            if (show("ambient", "screen saver", "screensaver", "idle", "dim", "artwork", "appearance")) item {
+                TvSettingsSection(stringResource(R.string.ambient_setting_title)) {
+                    TvToggleRow(
+                        label = stringResource(R.string.ambient_setting_title),
+                        detail = stringResource(R.string.ambient_setting_detail),
+                        checked = ambientEnabled,
+                        onToggle = {
+                            val next = !ambientEnabled
+                            ambientEnabled = next
+                            TvAmbientSettings.setEnabled(appContext, next)
+                        },
+                    )
+                    if (ambientEnabled) {
+                        TvToggleRow(
+                            label = stringResource(R.string.ambient_generic_title),
+                            detail = stringResource(R.string.ambient_generic_detail),
+                            checked = ambientGeneric,
+                            onToggle = {
+                                val next = !ambientGeneric
+                                ambientGeneric = next
+                                TvAmbientSettings.setGenericArt(appContext, next)
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (ambientEnabled && show("ambient", "screen saver", "screensaver", "idle", "dim", "artwork", "appearance", "delay", "minutes", "start")) item {
+                TvSettingsSection(stringResource(R.string.ambient_delay_title)) {
+                    AmbientIdleController.DELAY_CHOICES.forEach { minutes ->
+                        TvOptionRow(
+                            label = stringResource(R.string.ambient_delay_choice, minutes),
+                            detail = null,
+                            selected = minutes == ambientDelay,
+                            onClick = {
+                                ambientDelay = minutes
+                                TvAmbientSettings.setDelayMinutes(appContext, minutes)
+                            },
+                        )
+                    }
                 }
             }
 
