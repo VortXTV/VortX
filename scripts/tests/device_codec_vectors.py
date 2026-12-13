@@ -96,6 +96,11 @@ INVALID_COMMANDS = [
     ("nested too deep", b'{"type":"play","x":{"y":{"z":[1]}}}'),
     ("trailing bytes", b'{"type":"play"}x'),
     ("unsafe integer", b'{"positionMs":9007199254740993,"type":"seek"}'),
+    # A member named __proto__ is an ordinary member everywhere, so it is an unknown field like any other.
+    ("a member named __proto__ holding an object", b'{"__proto__":{},"type":"play"}'),
+    ("a member named __proto__ holding a number", b'{"__proto__":1,"type":"play"}'),
+    ("a source key hidden in a member named __proto__",
+     b'{"__proto__":{"sourceKey":"https://other.example/x"},"mediaId":"tt1","type":"open"}'),
 ]
 
 
@@ -197,6 +202,7 @@ def device_link_vectors():
     raw("not an object", "malformed", "[]")
     raw("empty", "malformed", "")
     raw("null", "malformed", "null")
+    raw("a member named __proto__", "malformed", good.replace("{", '{"__proto__":1,', 1))
 
     for index, (label, plain) in enumerate(INVALID_COMMANDS):
         wire = seal_wire(plain, 300 + index, T0, "invalid " + label)[0]
@@ -363,6 +369,8 @@ INVALID_PAYLOADS = [
     ("a newer payload", enc({"items": [ADDON], "v": 2})),
     ("whitespace", b'{"items": [{"type":"addon","url":"https://addon.example/manifest.json"}],"v":1}'),
     ("items not a list", enc({"items": ADDON, "v": 1})),
+    bad([dict(ADDON, **{"__proto__": 1})], "an item member named __proto__"),
+    ("a payload member named __proto__", enc({"__proto__": 1, "items": [ADDON], "v": 1})),
 ]
 
 
@@ -410,6 +418,7 @@ def send_to_tv_fixture():
     add("padded sender key", "malformed", seal_envelope(plain, "pad", edit=lambda e: e.update(sender=e["sender"] + "="))[0])
     add("whitespace", "malformed", good.replace(",", ", ", 1))
     add("not json", "malformed", "send")
+    add("a member named __proto__", "malformed", good.replace("{", '{"__proto__":1,', 1))
     for label, plain_bad in INVALID_PAYLOADS:
         reason = r.payload_reason(plain_bad)
         add("payload: " + label, reason, seal_envelope(plain_bad, "invalid " + label)[0])

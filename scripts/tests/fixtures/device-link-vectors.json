@@ -674,6 +674,12 @@
    "outcome": "malformed"
   },
   {
+   "id": "a member named __proto__",
+   "wire": "{\"__proto__\":1,\"box\":\"_z20oj-tnIZYkNqK0MwcDAK1fIYjkjMzmW7cU_QM7w\",\"from\":\"dos3c0ufn6Tt9xQVwGlnvw\",\"nonce\":\"WJ7Cp9JgyJHW22a_\",\"sentAt\":1765432100000,\"seq\":7,\"sig\":\"D51nYlUq5Kfs1fH4f8L1AACVu73ZoOQsEeJxfIxvfqTYrVfbaFGYrEZY8ismgbBbu5P85gX-ri61_MI3rWmhCQ\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
+   "receiver": "receiver",
+   "outcome": "malformed"
+  },
+  {
    "id": "command: unknown type",
    "wire": "{\"box\":\"V0v8FgNACHzJ_h-fqXpnmimKIzvIdElaH30vM1dDhThQ\",\"from\":\"dos3c0ufn6Tt9xQVwGlnvw\",\"nonce\":\"dtd-vzXjX12qSFno\",\"sentAt\":1765432100000,\"seq\":300,\"sig\":\"wqGT3VUfFpj-u94Hr701-K4cjo2kjWkH3uxdu9GuE-jU_S7kR5KXhb5d-_3mZNEwwRIkEar1AmXis-WdN15oCg\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
    "receiver": "receiver",
@@ -898,6 +904,24 @@
   {
    "id": "command: unsafe integer",
    "wire": "{\"box\":\"cNLBmfw9fkx3NweZEwqwNKxJ1z8uW75FfiztGZzSgYIet9Hro57TyG4G3Uj0JCdHPsZkdf2Bi2jk9YjZ0Q\",\"from\":\"dos3c0ufn6Tt9xQVwGlnvw\",\"nonce\":\"H_wb634WQ06PpRaS\",\"sentAt\":1765432100000,\"seq\":337,\"sig\":\"LpBfUw3tMuy7JHUIc9WmPNYadvkXtiR3Qoii6wfp2Z71DPB0jdiDNHmMTMsIRXp92RcT6n0tqzxtxDSfmiHqBQ\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
+   "receiver": "receiver",
+   "outcome": "invalidCommand"
+  },
+  {
+   "id": "command: a member named __proto__ holding an object",
+   "wire": "{\"box\":\"9v2kbSoIqyIwuFlRc4ceZiKlUQmdDzB3JbAnKCBz9Fn9d4YmnT4_qdQcBLQzTw\",\"from\":\"dos3c0ufn6Tt9xQVwGlnvw\",\"nonce\":\"r48wCsW1JgFHIOwl\",\"sentAt\":1765432100000,\"seq\":338,\"sig\":\"rvDU4EHCuwsewU5enRdONZhttCjSzeCrJOzo2BTgc9VN2Vz9Z3gqxHlicytp6hRS2OsBlvLk5jEx0E4EZm9UBA\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
+   "receiver": "receiver",
+   "outcome": "invalidCommand"
+  },
+  {
+   "id": "command: a member named __proto__ holding a number",
+   "wire": "{\"box\":\"0JIv7pezzOBf2m2j7_7aZjlkc8wNZjhkULOWA8gYqyU4_xGnE73stzUgt8p2\",\"from\":\"dos3c0ufn6Tt9xQVwGlnvw\",\"nonce\":\"zLfcHu5TX8eolVtq\",\"sentAt\":1765432100000,\"seq\":339,\"sig\":\"4D0zFNHOabiGWvjvx2i6zT5A1nER5toV8LjAtrzh9k7dUJitggzY-sX9VKxnv40WJARq-_ZjBnZ9vWAMoYzyDQ\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
+   "receiver": "receiver",
+   "outcome": "invalidCommand"
+  },
+  {
+   "id": "command: a source key hidden in a member named __proto__",
+   "wire": "{\"box\":\"TgOpfpVRQwKI-IFpXbdRCGQntXKu7ZtL0SkZs9EEAVI-dUNjSAO5YkTHUT09kk12Z76x9yRBe4V2Wvg-QYE8AEc5aWpNDyBI-ve6bNkSW2cGAardoWFFvotK_Sw2VVBfe1ju\",\"from\":\"dos3c0ufn6Tt9xQVwGlnvw\",\"nonce\":\"E9E6gUdJWLI9ZkVU\",\"sentAt\":1765432100000,\"seq\":340,\"sig\":\"k8uwZU729n77jQnpV4LBfPM2QRLd-gjcrQsPfPcZt-uM74DwSnvfx30cfwx_9kLU3FN-c6qXNXju0jGkkYLMCA\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
    "receiver": "receiver",
    "outcome": "invalidCommand"
   }
