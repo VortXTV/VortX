@@ -437,6 +437,28 @@ extension UsenetNodeClient {
                   "a failed local try never starts repeated TorBox downloads")
         } else { check(false, "a failed local try never starts repeated TorBox downloads") }
 
+        // A failed or refused TorBox create never uses up that one download: the next tap may still start it,
+        // and only once TorBox acknowledges a create does the next tap stop asking.
+        let refusedCreateStream = FixtureStream(usenetURLs: ["https://fixture.invalid/refused-create/provider-timeout"],
+                                                usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        await FixtureCloudResolver.shared.setError(.providerError("fixture"))
+        let refusedCreate = await ownProviders.resolveExplicitUsenetPlayback(for: refusedCreateStream)
+        let refusedCreateAllowed = await FixtureCloudResolver.shared.lastAllowCreate
+        await FixtureCloudResolver.shared.setError(nil)
+        let retriedCreate = await CoordinatorFixture(savedServers: ownProviders.savedServers)
+            .resolveExplicitUsenetPlayback(for: refusedCreateStream)
+        let retriedCreateAllowed = await FixtureCloudResolver.shared.lastAllowCreate
+        var refusedCreateFailed = false
+        if case .failed = refusedCreate { refusedCreateFailed = true }
+        var retriedCreatePlayed = false
+        if case .ready(let ref) = retriedCreate { retriedCreatePlayed = ref.usenetRoute == .torBoxCloud }
+        check(refusedCreateFailed && refusedCreateAllowed == true && retriedCreatePlayed && retriedCreateAllowed == true,
+              "a refused TorBox create gives the one download back for the next tap")
+        _ = await CoordinatorFixture(savedServers: ownProviders.savedServers)
+            .resolveExplicitUsenetPlayback(for: refusedCreateStream)
+        let spentCreateAllowed = await FixtureCloudResolver.shared.lastAllowCreate
+        check(spentCreateAllowed == false, "an acknowledged TorBox create spends the one download")
+
         // An indexer refusal never starts a TorBox download (TorBox would fetch the same refused link), and the
         // message names the indexer, not TorBox.
         let refusedStream = FixtureStream(usenetURLs: ["https://fixture.invalid/indexer-refused"],
@@ -553,6 +575,13 @@ extension UsenetNodeClient {
             for: stream, usenetResolveTimeout: .milliseconds(10))
         check(deadlineResult == nil && deadlineStarted.duration(to: .now) < .seconds(1),
               "actual coordinator deadline cancels cloud polling within caller budget")
+        // A viewer's TorBox wait is not cut off at the caller's budget: the TorBox leg gets the wait's own limit.
+        await FixtureCloudResolver.shared.setDelay(.milliseconds(300))
+        let outlastingWait = TorBoxUsenetWait(limit: .seconds(2), onUpdate: { _ in })
+        let outlasted = await CoordinatorFixture().resolvedPlaybackRef(
+            for: stream, usenetResolveTimeout: .milliseconds(10), usenetWait: outlastingWait)
+        check(outlasted?.usenetRoute == .torBoxCloud,
+              "a viewer's TorBox wait outlasts the caller's budget and plays the same job")
         await FixtureCloudResolver.shared.setDelay(nil)
         await FixtureCloudResolver.shared.setError(.notReady)
         let explicitPending = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: stream)
@@ -560,8 +589,64 @@ extension UsenetNodeClient {
             check(message.contains("TorBox is still preparing") && !message.contains("Native playback supports"),
                   "actual explicit pending result explains same-job Retry instead of an archive failure")
         } else { check(false, "actual explicit pending result explains same-job Retry instead of an archive failure") }
+        let autoHadWait = await FixtureCloudResolver.shared.lastHadWait
+        check(autoHadWait == false, "a tap with no wait keeps TorBox's short bounded check")
+        // A viewer waiting on TorBox: the wait reaches the cloud resolve, and its limit says TorBox carries on.
+        let pendingUpdates = FixtureWaitUpdates()
+        let pendingWait = TorBoxUsenetWait(onUpdate: { pendingUpdates.append($0) })
+        let waitedPending = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: stream, wait: pendingWait)
+        let pendingHadWait = await FixtureCloudResolver.shared.lastHadWait
+        if case .failed(let message) = waitedPending {
+            check(pendingHadWait == true && message == TorBoxUsenetWait.stillPreparingMessage
+                  && pendingUpdates.snapshot() == [.stillPreparing(nil), .ended],
+                  "a wait that reaches its limit says TorBox carries on preparing")
+        } else { check(false, "a wait that reaches its limit says TorBox carries on preparing") }
         await FixtureCloudResolver.shared.setError(nil)
+        // Back before or during the wait: no other route is tried and the message says the job carries on.
+        let stoppedWait = TorBoxUsenetWait(onUpdate: { _ in })
+        stoppedWait.token.stop()
+        let cloudBeforeStop = await FixtureCloudResolver.shared.calls
+        let localBeforeStop = try await creates().count
+        let stopped = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: stream, wait: stoppedWait)
+        let cloudAfterStop = await FixtureCloudResolver.shared.calls
+        let localAfterStop = try await creates().count
+        if case .failed(let message) = stopped {
+            check(message == TorBoxUsenetWait.stoppedMessage && cloudAfterStop == cloudBeforeStop + 1
+                  && localAfterStop == localBeforeStop,
+                  "Back stops the wait, keeps the TorBox job and tries nothing else")
+        } else { check(false, "Back stops the wait, keeps the TorBox job and tries nothing else") }
+        // Back before TorBox holds a job: nothing was started there, so the message never says TorBox carries on.
         await FixtureCloudResolver.shared.setExistingJob(false)
+        let earlyStop = TorBoxUsenetWait(onUpdate: { _ in })
+        earlyStop.token.stop()
+        let noJobStream = FixtureStream(usenetURLs: ["https://fixture.invalid/stopped-before-job"],
+                                        usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let stoppedEarly = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: noJobStream, wait: earlyStop)
+        if case .failed(let message) = stoppedEarly {
+            check(message == TorBoxUsenetWait.stoppedBeforeJobMessage && !message.contains("TorBox"),
+                  "Back before TorBox holds a job never says TorBox carries on")
+        } else { check(false, "Back before TorBox holds a job never says TorBox carries on") }
+        await FixtureCloudResolver.shared.setExistingJob(true)
+        // A wait that ends ready plays the same job and calls ready once.
+        let readyUpdates = FixtureWaitUpdates()
+        let readyWait = TorBoxUsenetWait(onUpdate: { readyUpdates.append($0) })
+        let waitedReady = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: stream, wait: readyWait)
+        if case .ready(let ref) = waitedReady {
+            check(ref.usenetRoute == .torBoxCloud && readyUpdates.snapshot() == [.ready, .ended],
+                  "a wait that ends ready plays and calls ready once")
+        } else { check(false, "a wait that ends ready plays and calls ready once") }
+        await FixtureCloudResolver.shared.setExistingJob(false)
+        // The viewer's own providers play it: TorBox is never asked, and the coordinator ends the wait so no row
+        // keeps showing it.
+        let nativeUpdates = FixtureWaitUpdates()
+        let nativeWait = TorBoxUsenetWait(onUpdate: { nativeUpdates.append($0) })
+        let nativePlayed = await CoordinatorFixture().resolveExplicitUsenetPlayback(
+            for: stream, episode: .init(season: 0, episode: 4), wait: nativeWait)
+        if case .ready(let ref) = nativePlayed {
+            ref.nativeUsenetLease?.close()
+            check(ref.usenetRoute != .torBoxCloud && nativeUpdates.snapshot() == [.ended],
+                  "a wait the viewer's own providers answer ends without TorBox")
+        } else { check(false, "a wait the viewer's own providers answer ends without TorBox") }
 
         let fallbackWarmGate = FixtureWarmGate()
         let fallbackCoordinator = CoordinatorFixture(warmGate: fallbackWarmGate)

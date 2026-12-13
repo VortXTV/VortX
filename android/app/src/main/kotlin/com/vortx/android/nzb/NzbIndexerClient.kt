@@ -73,6 +73,25 @@ internal class NzbIndexerClient(
         return URI.create(endpoint.toASCIIString() + "?" + query)
     }
 
+    /** The connection test's caps request (`t=caps`). The key is sent because some indexers want it even here. */
+    internal fun capsRequest(endpoint: URI, apiKey: String): URI = testRequest(endpoint, apiKey, linkedMapOf("t" to "caps"))
+
+    /**
+     * The connection test's key check: the latest single release, with no query text. Caps alone cannot prove the
+     * key, because most indexers answer caps without one.
+     */
+    internal fun testSearchRequest(endpoint: URI, apiKey: String): URI =
+        testRequest(endpoint, apiKey, linkedMapOf("t" to "search", "limit" to "1"))
+
+    private fun testRequest(endpoint: URI, apiKey: String, params: LinkedHashMap<String, String>): URI {
+        require(apiKey.isNotBlank())
+        val validated = NzbIndexerEndpointPolicy.validate(endpoint).getOrThrow()
+        params["o"] = "xml"
+        params["apikey"] = apiKey
+        val query = params.entries.joinToString("&") { (key, value) -> "${encode(key)}=${encode(value)}" }
+        return URI.create(validated.toASCIIString() + "?" + query)
+    }
+
     private suspend fun decodeResponse(response: NzbHttpResponse): Response {
         if (response.code !in 200..299) throw NzbFailure.Transport
         if (response.body.size > MAX_RESPONSE_BYTES) throw NzbFailure.TooLarge
@@ -80,8 +99,24 @@ internal class NzbIndexerClient(
     }
 
     internal fun parse(bytes: ByteArray): Response {
-        if (bytes.size > MAX_RESPONSE_BYTES || containsXmlDeclarationAttack(bytes)) throw NzbFailure.Malformed
         val handler = RssHandler()
+        parseSafely(bytes, handler)
+        return handler.errorCode?.let(Response::Error) ?: Response.Releases(handler.releases)
+    }
+
+    /**
+     * A caps document, or the indexer's numeric refusal. The refusal's description text is never read: only fixed
+     * codes reach the user, as with the engine's refusal codes.
+     */
+    internal fun parseCaps(bytes: ByteArray): CapsResponse {
+        val handler = CapsHandler()
+        parseSafely(bytes, handler)
+        return handler.errorCode?.let(CapsResponse::Error)
+            ?: CapsResponse.Caps(NzbIndexerCapabilities(movieSearch = handler.movieSearch, tvSearch = handler.tvSearch))
+    }
+
+    private fun parseSafely(bytes: ByteArray, handler: DefaultHandler) {
+        if (bytes.size > MAX_RESPONSE_BYTES || containsXmlDeclarationAttack(bytes)) throw NzbFailure.Malformed
         try {
             SAXParserFactory.newInstance().apply {
                 isNamespaceAware = false
@@ -99,7 +134,6 @@ internal class NzbIndexerClient(
         } catch (_: Exception) {
             throw NzbFailure.Malformed
         }
-        return handler.errorCode?.let(Response::Error) ?: Response.Releases(handler.releases)
     }
 
     private fun containsXmlDeclarationAttack(bytes: ByteArray): Boolean {
@@ -161,7 +195,29 @@ internal class NzbIndexerClient(
         }
     }
 
+    /** Reads only what the connection test needs from caps: the root, any refusal code, and the two search kinds. */
+    private class CapsHandler : DefaultHandler() {
+        var errorCode: Int? = null
+        var movieSearch = false
+        var tvSearch = false
+        private var rootSeen = false
+
+        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes) {
+            val name = (localName?.takeIf(String::isNotEmpty) ?: qName.orEmpty()).substringAfter(':').lowercase()
+            if (!rootSeen) {
+                rootSeen = true
+                if (name != "caps" && name != "error") throw NzbFailure.Malformed
+                // A refusal without a numeric code carries nothing the test may show; it is no Newznab answer.
+                if (name == "error") errorCode = attributes.getValue("code")?.toIntOrNull() ?: throw NzbFailure.Malformed
+            }
+            val available = attributes.getValue("available").equals("yes", ignoreCase = true)
+            if (name == "movie-search") movieSearch = available
+            if (name == "tv-search") tvSearch = available
+        }
+    }
+
     internal sealed interface Response { data class Releases(val releases: List<NzbRelease>) : Response; data class Error(val code: Int) : Response }
+    internal sealed interface CapsResponse { data class Caps(val capabilities: NzbIndexerCapabilities) : CapsResponse; data class Error(val code: Int) : CapsResponse }
     private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name()).replace("+", "%20")
     private fun episodeTokenMatches(title: String, season: Int, episode: Int): Boolean = Regex("(?i)s%02de%02d(?![0-9])".format(season, episode)).containsMatchIn(title)
 

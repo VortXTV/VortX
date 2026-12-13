@@ -58,11 +58,23 @@ final class TorBoxFixture: @unchecked Sendable {
         var expectedFileID: Int? = 9
         var onLookup: (@Sendable () -> Void)? = nil
         var onRequestDL: (@Sendable () -> Void)? = nil
+        /// The create reply: a refused create answers success=false, a failed one a non-2xx status.
+        var createStatus = 200
+        var createSuccess = true
+        /// What a pending job reports: TorBox sends progress from 0 to 1 and the ETA in seconds.
+        var pendingProgress: Any? = nil
+        var pendingETA: Any? = nil
+        /// Job looks (by count) that answer `blipStatus` instead of the job, like a brief TorBox or network blip.
+        /// A status of 0 drops the connection instead.
+        var blipPolls: Set<Int> = []
+        var blipStatus = 503
     }
     private var state = State()
     func reset(_ value: State = .init()) { lock.withLock { state = value } }
     func snapshot() -> State { lock.withLock { state } }
     func ready() { lock.withLock { state.readyAt = 0 } }
+    /// The connection is back: no more blips, and the job is ready.
+    func reconnectReady() { lock.withLock { state.blipPolls = []; state.readyAt = 0 } }
     func setStatus(_ status: Int) { lock.withLock { state.lookupStatus = status } }
     func response(_ request: URLRequest) -> (Int, Data) {
         lock.withLock {
@@ -72,6 +84,11 @@ final class TorBoxFixture: @unchecked Sendable {
             let body: [String: Any]
             switch url.lastPathComponent {
             case "createusenetdownload":
+                if state.createStatus != 200 { return (state.createStatus, Data("{}".utf8)) }
+                guard state.createSuccess else {
+                    body = ["success": false, "error": "fixture refusal", "data": NSNull()]
+                    break
+                }
                 state.creates += 1
                 body = ["success": true, "data": state.omitCreatedID ? [:] : ["usenetdownload_id": "42"]]
             case "mylist":
@@ -79,9 +96,10 @@ final class TorBoxFixture: @unchecked Sendable {
                 if state.lookupStatus != 200 { return (state.lookupStatus, Data("{}".utf8)) }
                 if query.contains(where: { $0.name == "id" }) || state.creates > 0 {
                     state.polls += 1
+                    if state.blipPolls.contains(state.polls) { return (state.blipStatus, Data("{}".utf8)) }
                 }
                 let ready = state.polls >= state.readyAt
-                let item: [String: Any] = [
+                var item: [String: Any] = [
                     "id": 42, "hash": state.hash, "download_finished": ready,
                     "download_present": ready, "download_state": state.jobState ?? (ready ? "completed" : "downloading"),
                     "files": ready ? state.videos.map { video -> [String: Any] in
@@ -90,6 +108,8 @@ final class TorBoxFixture: @unchecked Sendable {
                         return file
                     } : []
                 ]
+                item["progress"] = ready ? 1 : (state.pendingProgress ?? NSNull())
+                item["eta"] = ready ? 0 : (state.pendingETA ?? NSNull())
                 if query.contains(where: { $0.name == "id" }) {
                     precondition(query.first(where: { $0.name == "id" })?.value == "42")
                     body = ["success": true, "data": item]
@@ -110,6 +130,15 @@ final class TorBoxFixture: @unchecked Sendable {
         }
     }
 }
+#if !TORBOX_USENET_BASELINE && !TORBOX_USENET_SELECTOR_BASELINE
+/// Every update one wait published, in order.
+final class WaitUpdates: @unchecked Sendable {
+    private let lock = NSLock()
+    private var updates: [TorBoxUsenetWait.Update] = []
+    func append(_ update: TorBoxUsenetWait.Update) { lock.withLock { updates.append(update) } }
+    func snapshot() -> [TorBoxUsenetWait.Update] { lock.withLock { updates } }
+}
+#endif
 final class FixtureOwner: @unchecked Sendable {
     private let lock = NSLock()
     private var current = true
@@ -129,6 +158,8 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let (status, data) = TorBoxFixture.shared.response(request)
+        // Status 0 stands for a dropped connection: no reply at all.
+        if status == 0 { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
                                        headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -309,6 +340,345 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
         print("PASS invalid local selector preserves pending job and same-ID Retry")
     }
 
+    #if !TORBOX_USENET_BASELINE && !TORBOX_USENET_SELECTOR_BASELINE
+    static func require(_ condition: Bool, _ label: String) {
+        guard condition else { print("FAIL \(label)"); exit(1) }
+    }
+
+    static func makeWait(_ updates: WaitUpdates, token: TorBoxUsenetWaitToken = TorBoxUsenetWaitToken(),
+                         limit: Duration = .seconds(60), pause: Duration = .zero,
+                         offlineGrace: Duration = .seconds(60)) -> TorBoxUsenetWait {
+        TorBoxUsenetWait(token: token, limit: limit,
+                         schedule: .init(early: pause, earlyCount: 10, later: pause, offlineGrace: offlineGrace),
+                         onUpdate: { updates.append($0) })
+    }
+
+    static func waitResolve(_ resolver: TorBoxUsenetResolver, _ wait: TorBoxUsenetWait) async throws -> URL {
+        try await resolver.resolve(nzbUrl: nzb, knownHash: "fixture-hash", fileMustInclude: nil,
+                                   fileIdx: 0, episode: .init(season: 2, episode: 34), wait: wait)
+    }
+
+    static func progressCases() {
+        typealias P = TorBoxUsenetProgress
+        let downloading = P.observe(state: "Downloading", progress: 0.256, eta: 125, ready: false)
+        require(downloading.stage == .downloading && downloading.percent == 25 && downloading.secondsRemaining == 125,
+                "progress reads TorBox's state, 0 to 1 progress and ETA seconds")
+        for state in ["queued", "fetching", "paused"] {
+            require(P.observe(state: state, progress: nil, eta: nil, ready: false).stage == .queued,
+                    "\(state) is shown as waiting for TorBox")
+        }
+        for state in ["verifying", "repairing", "extracting", "processing"] {
+            require(P.observe(state: state, progress: 1, eta: nil, ready: false).stage == .finishing,
+                    "\(state) is shown as finishing")
+        }
+        require(P.observe(state: "completed", progress: 1, eta: nil, ready: false).stage == .finishing,
+                "a completed job still listing its files is finishing, not ready")
+        let ready = P.observe(state: "cached", progress: 0.2, eta: 40, ready: true)
+        require(ready.stage == .ready && ready.percent == 100 && ready.secondsRemaining == nil,
+                "a ready job is complete with nothing left to wait for")
+        for state in ["failed", "failed (encrypted)", "failed (uploading)", "missing", "reported missing", "error", "cancelled"] {
+            require(P.observe(state: state, progress: 0.5, eta: 30, ready: false).stage == .failed
+                    && P.isTerminalFailure(state), "\(state) ends the wait")
+        }
+        require(!P.isTerminalFailure("downloading") && !P.isTerminalFailure(nil), "live states keep the wait going")
+        require(P.observe(state: "downloading", progress: 1.7, eta: nil, ready: false).percent == 100
+                && P.observe(state: "downloading", progress: -0.2, eta: nil, ready: false).percent == 0
+                && P.observe(state: "downloading", progress: .nan, eta: nil, ready: false).fraction == nil,
+                "progress outside 0 to 1 is clamped and a non-number is dropped")
+        require(P.observe(state: "downloading", progress: 0.1, eta: 0, ready: false).secondsRemaining == nil
+                && P.observe(state: "downloading", progress: 0.1, eta: -4, ready: false).secondsRemaining == nil
+                && P.observe(state: "downloading", progress: 0.1, eta: 9_000_000, ready: false).secondsRemaining == nil,
+                "an unknown or unusable ETA is left out")
+        require(P.observe(state: "something new", progress: 0.3, eta: nil, ready: false).stage == .downloading
+                && P.observe(state: nil, progress: nil, eta: nil, ready: false).stage == .queued,
+                "an unknown live state is shown as downloading once it moves, else waiting")
+        print("PASS progress reads state, percent and ETA and classifies every TorBox state")
+    }
+
+    @MainActor static func boardCases() async {
+        let board = TorBoxUsenetWaitBoard()
+        let a = "owner-a", b = "owner-b"
+        let key = TorBoxUsenetWait.key(nzbURL: nzb, knownHash: "Fixture-Hash")
+        require(key == "fixture-hash" && TorBoxUsenetWait.key(nzbURL: nzb, knownHash: nil)
+                == TorBoxUsenetResolver.identifier(forNzbURL: nzb), "the board keys a release like the job ledger")
+        let first = board.begin(key, owner: a)
+        let progress = TorBoxUsenetProgress.observe(state: "downloading", progress: 0.4, eta: 60, ready: false)
+        first.onUpdate(.progress(progress))
+        for _ in 0..<200 where board.status(key, owner: a) != .waiting(progress) { await Task.yield() }
+        require(board.status(key, owner: a) == .waiting(progress) && board.isWaiting(key, owner: a),
+                "the board shows live progress")
+        first.onUpdate(.ready)
+        for _ in 0..<200 where board.status(key, owner: a) != .ready { await Task.yield() }
+        require(board.status(key, owner: a) == .ready && !board.isWaiting(key, owner: a), "the board offers to play when ready")
+        // A late progress line from the same wait never takes the offer away.
+        board.apply(.progress(progress), key: key, token: first.token, sequence: 1)
+        require(board.status(key, owner: a) == .ready, "an out-of-order progress update cannot replace ready")
+        // Back after the job is ready, or a late end, keeps the offer to play.
+        board.stop(key, owner: a)
+        require(board.status(key, owner: a) == .ready, "Back after ready keeps the offer to play")
+        board.apply(.ended, key: key, token: first.token, sequence: 50)
+        first.onUpdate(.ended)
+        for _ in 0..<200 { await Task.yield() }
+        require(board.status(key, owner: a) == .ready, "an ended wait keeps its final status")
+
+        let second = board.begin(key, owner: a)
+        require(first.token.isStopped && !second.token.isStopped, "a new wait for the same release replaces the old one")
+        board.apply(.failed, key: key, token: first.token, sequence: 99)
+        require(board.status(key, owner: a) == .waiting(nil), "a replaced wait cannot publish")
+        board.stop(key, owner: a)
+        require(second.token.isStopped && board.status(key, owner: a) == .stopped, "Back stops waiting and says so")
+        board.apply(.ready, key: key, token: second.token, sequence: 5)
+        require(board.status(key, owner: a) == .stopped, "a stopped wait cannot publish")
+
+        // Still preparing and failed are final too: a later Back never replaces them.
+        for (label, final, shown) in [("still preparing", TorBoxUsenetWait.Update.stillPreparing(progress),
+                                       TorBoxUsenetWaitBoard.Status.stillPreparing(progress)),
+                                      ("failed", .failed, .failed)] {
+            let wait = board.begin(key, owner: a)
+            board.apply(final, key: key, token: wait.token, sequence: 1)
+            board.stop(key, owner: a)
+            require(board.status(key, owner: a) == shown, "Back after \(label) keeps it")
+        }
+        // A wait that ends with no word from TorBox is forgotten, not left spinning.
+        let ending = board.begin(key, owner: a)
+        board.apply(.progress(progress), key: key, token: ending.token, sequence: 1)
+        board.apply(.ended, key: key, token: ending.token, sequence: 2)
+        require(board.status(key, owner: a) == nil && !board.isWaiting(key, owner: a),
+                "a wait that ends without a TorBox verdict is forgotten")
+
+        // Another account never sees, stops or keeps this account's waits.
+        let mine = board.begin(key, owner: a)
+        require(board.status(key, owner: b) == nil && !board.isWaiting(key, owner: b),
+                "another account never sees this account's wait")
+        board.stop(key, owner: b)
+        board.clear(key, owner: b)
+        require(!mine.token.isStopped && board.isWaiting(key, owner: a), "another account cannot stop this account's wait")
+        let theirs = board.begin("other-release", owner: b)
+        require(mine.token.isStopped && board.status(key, owner: a) == nil && board.isWaiting("other-release", owner: b),
+                "a wait under a new account forgets the earlier account's waits")
+        board.clearAll()
+        require(theirs.token.isStopped && board.status("other-release", owner: b) == nil,
+                "a sign-out or key change forgets every wait")
+        _ = board.begin(key, owner: a)
+        board.clear(key, owner: a)
+        require(board.status(key, owner: a) == nil && !board.isWaiting(key, owner: a), "clearing forgets the release")
+        print("PASS the wait board keeps final statuses, forgets ended waits and never shows one account's wait to another")
+    }
+
+    static func waitCases(session: URLSession) async throws {
+        progressCases()
+        await boardCases()
+
+        // An uncached NZB keeps waiting past the old bounded poll, publishing progress, then plays.
+        fixture.reset(.init(readyAt: 15, pendingProgress: 0.25, pendingETA: 120))
+        let waiting = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let updates = WaitUpdates()
+        let url = try await waitResolve(waiting, makeWait(updates))
+        let waited = fixture.snapshot()
+        let seen = updates.snapshot()
+        let readyEvents = seen.filter { $0 == .ready }.count
+        let firstProgress: TorBoxUsenetProgress? = seen.lazy.compactMap { if case .progress(let p) = $0 { return p } else { return nil } }.first
+        require(url.path == "/fixture-video.mkv" && waited.polls == 15 && waited.creates == 1,
+                "a wait outlasts the bounded poll and plays the same job")
+        require(firstProgress?.stage == .downloading && firstProgress?.percent == 25 && firstProgress?.secondsRemaining == 120,
+                "the wait publishes TorBox's state, percent and ETA")
+        require(readyEvents == 1 && seen.last == .ready, "the ready callback runs once, after the link is ready")
+        require(seen.contains { if case .progress(let p) = $0 { return p.stage == .ready } else { return false } },
+                "the last progress shows the job ready")
+        print("PASS the wait reads progress past the old 30 second poll and calls ready once")
+
+        // TorBox may send numbers as text or decimals; a progress line never breaks the job read.
+        fixture.reset(.init(readyAt: 2, pendingProgress: "0.5", pendingETA: 12.6))
+        let lenient = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let lenientUpdates = WaitUpdates()
+        _ = try await waitResolve(lenient, makeWait(lenientUpdates))
+        let lenientProgress: TorBoxUsenetProgress? = lenientUpdates.snapshot().lazy.compactMap { if case .progress(let p) = $0 { return p } else { return nil } }.first
+        require(lenientProgress?.percent == 50 && lenientProgress?.secondsRemaining == 13,
+                "text and decimal numbers are read, not rejected")
+        print("PASS text and decimal progress values are read without failing the job")
+
+        // Back stops waiting at once and keeps the TorBox job, so a later play continues it.
+        fixture.reset(.init(pendingProgress: 0.1))
+        let stopping = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let token = TorBoxUsenetWaitToken()
+        let stopUpdates = WaitUpdates()
+        let stopTask = Task { try await waitResolve(stopping, makeWait(stopUpdates, token: token, pause: .seconds(30))) }
+        while fixture.snapshot().polls == 0 { try await Task.sleep(for: .milliseconds(1)) }
+        let clock = ContinuousClock()
+        let stoppedAt = clock.now
+        token.stop()
+        var stoppedAsCancellation = false
+        do { _ = try await stopTask.value } catch is CancellationError { stoppedAsCancellation = true } catch {}
+        let stopElapsed = clock.now - stoppedAt
+        let stoppedWaiting = await stopping.isWaiting(nzbURL: nzb, knownHash: "fixture-hash")
+        let stoppedHasJob = await stopping.hasJob(nzbURL: nzb, knownHash: "fixture-hash")
+        require(stoppedAsCancellation && stopElapsed < .seconds(5), "Back ends the wait at once")
+        require(fixture.snapshot().polls == 1 && fixture.snapshot().creates == 1,
+                "Back sends no further request and never cancels the TorBox job")
+        require(stoppedWaiting && stoppedHasJob, "Back keeps the job for the next play")
+        require(!stopUpdates.snapshot().contains(.ready), "a stopped wait never offers to play")
+        fixture.ready()
+        _ = try await resolve(stopping)
+        require(fixture.snapshot().creates == 1, "the next play continues the same TorBox job")
+        let early = TorBoxUsenetWaitToken()
+        early.stop()
+        fixture.reset()
+        do { _ = try await waitResolve(stopping, makeWait(WaitUpdates(), token: early)); require(false, "a stopped wait must not start") }
+        catch is CancellationError {}
+        require(fixture.snapshot().requests.isEmpty, "a wait stopped before it starts sends nothing")
+        print("PASS Back stops waiting at once and keeps the TorBox job for the next play")
+
+        // The wait limit ends the wait, says TorBox is still preparing, and keeps the job.
+        fixture.reset(.init(pendingProgress: 0.5))
+        let limited = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let limitUpdates = WaitUpdates()
+        let limitStarted = clock.now
+        do {
+            _ = try await waitResolve(limited, makeWait(limitUpdates, limit: .milliseconds(60), pause: .milliseconds(5)))
+            require(false, "a job that never finishes must not play")
+        } catch { require(error as? DebridError == .notReady, "the limit ends as still preparing") }
+        let limitedWaiting = await limited.isWaiting(nzbURL: nzb, knownHash: "fixture-hash")
+        let lastLimit = limitUpdates.snapshot().last
+        require(clock.now - limitStarted < .seconds(5) && fixture.snapshot().creates == 1 && limitedWaiting,
+                "the limit stops polling and keeps the job")
+        if case .stillPreparing(let last) = lastLimit {
+            require(last?.percent == 50, "the limit reports the last progress")
+        } else { require(false, "the limit reports still preparing") }
+        require(TorBoxUsenetWait.standardLimit == .seconds(600), "the owner's wait is ten minutes")
+        print("PASS the wait limit says still preparing and keeps the job")
+
+        // Every TorBox failure state ends the wait at once, with or without a viewer waiting.
+        for state in ["failed (encrypted)", "missing", "reported missing"] {
+            fixture.reset(.init(jobState: state))
+            let failing = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            let failUpdates = WaitUpdates()
+            do { _ = try await waitResolve(failing, makeWait(failUpdates)); require(false, "\(state) must not play") }
+            catch { require(error as? DebridError == .providerError("TorBox Usenet job failed"), "\(state) is a failed job") }
+            let retired = await failing.hasJob(nzbURL: nzb, knownHash: "fixture-hash")
+            require(!retired && fixture.snapshot().polls == 1 && failUpdates.snapshot().last == .failed,
+                    "\(state) ends the wait after one look and retires the job")
+            fixture.reset(.init(jobState: state))
+            let bounded = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            do { _ = try await resolve(bounded); require(false, "\(state) must not play") }
+            catch { require(error as? DebridError == .providerError("TorBox Usenet job failed") && fixture.snapshot().polls == 1,
+                            "\(state) ends an unattended poll too") }
+        }
+        print("PASS failed, missing and other TorBox failure states end the wait at once")
+
+        // A ten-minute wait rides out a spell offline or a busy TorBox, however many looks fail in it, and never a
+        // refused key.
+        for (label, status) in [("a dropped connection", 0), ("a busy TorBox", 503)] {
+            fixture.reset(.init(readyAt: 7, blipPolls: [2, 3, 4, 5], blipStatus: status))
+            let blipped = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            let blipUpdates = WaitUpdates()
+            do {
+                _ = try await waitResolve(blipped, makeWait(blipUpdates))
+                require(fixture.snapshot().creates == 1 && blipUpdates.snapshot().last == .ready,
+                        "four failed looks in a row from \(label) do not end a wait")
+            } catch { require(false, "four failed looks in a row from \(label) do not end a wait") }
+        }
+        // A long spell offline ends as still preparing: TorBox keeps the job, and nothing says TorBox failed.
+        fixture.reset(.init(pendingProgress: 0.3, blipPolls: Set(2...400), blipStatus: 0))
+        let outage = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let outageUpdates = WaitUpdates()
+        do {
+            _ = try await waitResolve(outage, makeWait(outageUpdates, pause: .milliseconds(5),
+                                                       offlineGrace: .milliseconds(80)))
+            require(false, "an outage must not play")
+        } catch { require(error as? DebridError == .notReady, "a long spell offline ends as still preparing") }
+        let outageWaiting = await outage.isWaiting(nzbURL: nzb, knownHash: "fixture-hash")
+        let outageSeen = outageUpdates.snapshot()
+        if case .stillPreparing(let last) = outageSeen.last {
+            require(last?.percent == 30 && outageWaiting && !outageSeen.contains(.failed),
+                    "a long spell offline keeps the job and never says TorBox failed")
+        } else { require(false, "a long spell offline ends as still preparing") }
+        fixture.reconnectReady()
+        _ = try await resolve(outage)
+        require(fixture.snapshot().creates == 1, "after an outage the next play continues the same TorBox job")
+        fixture.reset(.init(blipPolls: [2], blipStatus: 401))
+        let refusedKey = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let refusedUpdates = WaitUpdates()
+        do { _ = try await waitResolve(refusedKey, makeWait(refusedUpdates)); require(false, "a refused key must not play") }
+        catch { require(error as? DebridError == .invalidKey && fixture.snapshot().polls == 2
+                        && refusedUpdates.snapshot().last == .failed, "a refused key ends the wait at once") }
+        print("PASS a wait rides out a spell offline, ends a long one as still preparing, and ends at once on a refused key")
+
+        // TorBox never asked (the download was withheld): the wait does not claim TorBox failed.
+        fixture.reset()
+        let withheld = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let withheldUpdates = WaitUpdates()
+        do {
+            _ = try await withheld.resolve(nzbUrl: nzb, knownHash: "fixture-hash", fileMustInclude: nil, fileIdx: 0,
+                                           episode: .init(season: 2, episode: 34), allowCreate: false,
+                                           wait: makeWait(withheldUpdates))
+            require(false, "a withheld create must not play")
+        } catch { require(error as? DebridError == .notCached, "a withheld create is not cached") }
+        require(withheldUpdates.snapshot() == [.ended] && fixture.snapshot().creates == 0,
+                "a wait TorBox was never asked about ends without reporting a TorBox failure")
+        print("PASS a wait TorBox was never asked about reports no TorBox failure")
+
+        // Only TorBox's own verdict says failed: a create that never reached TorBox, or met a busy TorBox, just ends.
+        for (label, state, expected) in [("a dropped connection", TorBoxFixture.State(createStatus: 0), TorBoxUsenetWait.Update.ended),
+                                         ("a busy TorBox", TorBoxFixture.State(createStatus: 503), .ended),
+                                         ("a refused create", TorBoxFixture.State(createSuccess: false), .failed)] {
+            fixture.reset(state)
+            let creating = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            let createUpdates = WaitUpdates()
+            do { _ = try await waitResolve(creating, makeWait(createUpdates)); require(false, "\(label) must not play") }
+            catch {}
+            require(createUpdates.snapshot() == [expected], "\(label) on the create ends the wait as \(expected)")
+        }
+        print("PASS only TorBox's own verdict reports a failure; a create that never reached TorBox just ends")
+
+        // An account change while waiting ends the wait without a TorBox verdict.
+        fixture.reset(.init(pendingProgress: 0.2))
+        let changing = FixtureOwner()
+        let owned = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let ownedUpdates = WaitUpdates()
+        let ownedWait = makeWait(ownedUpdates, pause: .milliseconds(5))
+        let ownedTask = Task {
+            try await owned.resolve(nzbUrl: nzb, knownHash: "fixture-hash", fileMustInclude: nil, fileIdx: 0,
+                                    episode: .init(season: 2, episode: 34), ownerIsCurrent: { changing.isCurrent() },
+                                    wait: ownedWait)
+        }
+        while fixture.snapshot().polls < 2 { try await Task.sleep(for: .milliseconds(1)) }
+        changing.retire()
+        do { _ = try await ownedTask.value; require(false, "a wait for a retired account must not play") } catch {}
+        require(ownedUpdates.snapshot().last == .ended && !ownedUpdates.snapshot().contains(.failed),
+                "an account change ends the wait without a TorBox verdict")
+        print("PASS an account change ends the wait without a TorBox verdict")
+
+        // An already-finished job plays at once and still calls ready.
+        fixture.reset(.init(readyAt: 0, existing: true))
+        let finished = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let finishedUpdates = WaitUpdates()
+        _ = try await waitResolve(finished, makeWait(finishedUpdates))
+        require(finishedUpdates.snapshot().last == .ready && fixture.snapshot().creates == 0,
+                "a finished job is ready at once")
+        print("PASS an already finished job calls ready at once")
+
+        // The one fallback download is spent only by a create TorBox acknowledged.
+        for (label, failure) in [("failed", TorBoxFixture.State(createStatus: 500)),
+                                 ("refused", TorBoxFixture.State(createSuccess: false))] {
+            fixture.reset(failure)
+            let claims = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            let claimed = await claims.claimFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+            do { _ = try await resolve(claims); require(false, "a \(label) create must not play") } catch {}
+            await claims.releaseFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+            let reclaimed = await claims.claimFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+            require(claimed && reclaimed && fixture.snapshot().creates == 0,
+                    "a \(label) create gives the one download back")
+            fixture.reset()
+            do { _ = try await resolve(claims); require(false, "a pending job must not play") }
+            catch { require(error as? DebridError == .notReady, "an acknowledged create is pending") }
+            await claims.releaseFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+            let spent = await claims.claimFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+            require(!spent && fixture.snapshot().creates == 1, "an acknowledged create spends the one download")
+        }
+        print("PASS a failed or refused create gives the one fallback download back; an acknowledged one spends it")
+    }
+    #endif
+
     static func main() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TorBoxFixtureProtocol.self]
@@ -322,6 +692,12 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
             try await conflictingEpisodeCase(session: session)
             return
         }
+        #if !TORBOX_USENET_BASELINE && !TORBOX_USENET_SELECTOR_BASELINE
+        if CommandLine.arguments.dropFirst().first == "--torbox-wait" {
+            try await waitCases(session: session)
+            return
+        }
+        #endif
 
         #if TORBOX_USENET_BASELINE
         fixture.reset(.init(readyAt: 0, existing: true))
@@ -345,6 +721,9 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
                      "baseline incorrectly lets a stale negative cache snapshot hide its acknowledged job")
         #else
         try await selectorCases(session: session)
+        #if !TORBOX_USENET_SELECTOR_BASELINE
+        try await waitCases(session: session)
+        #endif
         fixture.reset()
         let resolver = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero, pollAttempts: 3)
         do { _ = try await resolve(resolver); preconditionFailure("pending must not mint media") }

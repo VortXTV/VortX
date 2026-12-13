@@ -64,7 +64,7 @@ else
       if [[ -n $fallback_baseline ]]; then
         # Old worker, with only the new argument's shape added (unused). No owner checks supplied.
         sed -n '/    func resolveUsenet(nzbUrl:/,/^    }/p' "$fallback_baseline" \
-          | sed '1s/) async throws -> URL {/, inheritedNativeOwner: UsenetLocalResolver.NativeOwner? = nil) async throws -> URL {/'
+          | sed '1s/) async throws -> URL {/, inheritedNativeOwner: UsenetLocalResolver.NativeOwner? = nil, wait: TorBoxUsenetWait? = nil) async throws -> URL {/'
       else
         sed -n '/    func resolveUsenet(nzbUrl:/,/^    }/p' app/SourcesShared/DebridResolver.swift
       fi
@@ -98,7 +98,7 @@ else
     app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift
     app/SourcesShared/UsenetRoutingPolicy.swift app/SourcesShared/UsenetIndexerRefusals.swift
     app/SourcesShared/UsenetPlaybackDiagnostics.swift app/SourcesShared/UsenetReleaseMemory.swift
-    app/SourcesShared/UsenetReleaseOutcomes.swift)
+    app/SourcesShared/UsenetReleaseOutcomes.swift app/SourcesShared/TorBoxUsenetWait.swift)
 fi
 {
   printf '%s\n' 'import Foundation' '@MainActor final class PlaybackHooks {'

@@ -7,6 +7,7 @@
 
 import { getSettings, updateSettings, onSettingsChange, type Settings, type Background, type SubtitlesMode } from "./settings";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
+import { forgetLiveProfile } from "./liveGuide";
 
 /** The subset of Settings a profile owns (its "look" + preferred languages). */
 type ProfileLook = Pick<Settings, "accentID" | "background" | "textScale" | "audioLang" | "subtitleLang" | "subtitlesMode">;
@@ -222,6 +223,8 @@ export function deleteProfile(id: string): void {
   persist(next);
   // Its saved subtitle timing (device-local, under store.ts's `${base}.${scope}` key) goes with it.
   try { localStorage.removeItem(`${SUBTITLE_TIMING_STORE_KEY}.${id}`); } catch { /* storage unavailable */ }
+  // So do its Live TV favourites, recent channels and reminders.
+  forgetLiveProfile(id);
   if (activeProfileId() === id) setActiveProfile(next[0].id);
 }
 

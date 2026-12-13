@@ -4,8 +4,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.nzb.NzbIndexerConnectionTest
 import com.vortx.android.nzb.NzbIndexerStore
+import com.vortx.android.nzb.NzbIndexerTestReport
+import com.vortx.android.nzb.NzbTestStart
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.usenet.UsenetProviderStore
@@ -19,7 +24,31 @@ internal fun ConfiguredNzbIndexerSettingsScreen(onBack: () -> Unit, modifier: Mo
         NzbIndexerStore(context, keys::ownerToken,
             { ProfileStore.sharedOrNull()?.activeProfileId ?: UserProfile.OWNER_ID }, keys::mutateCurrentOwner)
     }
-    NzbIndexerSettingsScreen(store = store, onBack = onBack, modifier = modifier)
+    val tester = remember { NzbIndexerConnectionTest() }
+    NzbIndexerSettingsScreen(
+        store = store,
+        onBack = onBack,
+        modifier = modifier,
+        testIndexer = { draft, typedKey, scope ->
+            // The shared rule picks the key (as on Apple). A saved key goes to the request only, never into Compose
+            // state, and only for the saved indexer's own site and the account and profile this page was opened under.
+            val start = withContext(Dispatchers.IO) {
+                val current = scope != null && store.isCurrent(scope)
+                val savedEndpoint = if (scope != null && current) {
+                    (store.read(scope) as? NzbIndexerStore.Read.Ready)?.document?.indexers?.firstOrNull { it.id == draft.id }?.endpoint
+                } else {
+                    null
+                }
+                NzbIndexerConnectionTest.start(current, draft.endpoint, typedKey, savedEndpoint) {
+                    if (scope != null) store.keyFor(draft.id, scope) else null
+                }
+            }
+            when (start) {
+                is NzbTestStart.Send -> tester.run(draft.endpoint, start.apiKey)
+                is NzbTestStart.Settle -> NzbIndexerTestReport(start.outcome, null, emptyList())
+            }
+        },
+    )
 }
 
 @Composable

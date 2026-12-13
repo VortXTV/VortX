@@ -32,6 +32,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Forward30
 import androidx.compose.material.icons.filled.Replay30
@@ -50,6 +53,7 @@ import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SkipNext
@@ -61,6 +65,8 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -71,6 +77,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
@@ -80,6 +87,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -93,7 +101,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vortx.android.R
@@ -1978,7 +1989,9 @@ private fun lineClock(ms: Long): String {
 /**
  * "Match a line I heard" (design S3): the active subtitle's lines around the paused position, the nearest
  * focused, in a lazy list. Opened while playing it shows the prompt and one focused Pause control and no list,
- * and nothing covers the picture until the viewer pauses.
+ * and nothing covers the picture until the viewer pauses. A search box over the lines lists only those holding
+ * the words typed, whatever their case, accents and punctuation (SubtitleLineSearch), and keeps the viewer's
+ * line in focus while it matches.
  */
 @Composable
 private fun SubtitleLinePickerSheet(
@@ -1990,16 +2003,28 @@ private fun SubtitleLinePickerSheet(
     onDismiss: () -> Unit,
 ) {
     val isTvPlayer = LocalPlayerChromeIsTv.current
-    BackHandler { onDismiss() }
+    // The words searched for; they stay through a rotation while the sheet is open.
+    var query by rememberSaveable { mutableStateOf("") }
+    // Back empties a search first, then closes the sheet.
+    BackHandler { if (query.isNotEmpty()) query = "" else onDismiss() }
     val waiting = picker.waiting
     val lines = picker.lines
-    val focusPosition = lines.indexOfFirst { it.index == picker.focusIndex }.coerceAtLeast(0)
+    // The viewer's own line: the nearest at the pause, then whichever line the remote last moved to. A search
+    // that hides it focuses the match nearest to it, and clearing the search returns to it.
+    var selected by remember(picker.focusIndex) { mutableStateOf(picker.focusIndex) }
+    val rows = remember(picker, query, selected) { picker.rows(query, selected) }
     val focus = remember { FocusRequester() }
+    // Left from any line is the search box, so a remote is one press from it however long the list is.
+    val searchFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
     LaunchedEffect(waiting, lines.size, picker.focusIndex) {
-        if (!waiting && lines.isNotEmpty()) listState.scrollToItem(focusPosition)
+        if (!waiting && rows.shown.isNotEmpty()) listState.scrollToItem(rows.focusPosition)
         withFrameNanos { }
         runCatching { focus.requestFocus() }
+    }
+    // Each new search brings its best match into view.
+    LaunchedEffect(query) {
+        if (rows.shown.isNotEmpty()) listState.scrollToItem(rows.focusPosition)
     }
     Box(
         modifier = Modifier
@@ -2035,13 +2060,59 @@ private fun SubtitleLinePickerSheet(
                     Text(text = strings.linePause, color = emberAccent, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 }
             } else {
+                // Search moves to the best match, so a remote goes from the words straight to the line.
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text(text = strings.lineSearch) },
+                    leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                    trailingIcon = if (query.isEmpty()) null else {
+                        {
+                            IconButton(onClick = { query = "" }) {
+                                Icon(Icons.Filled.Clear, contentDescription = strings.lineSearchClear)
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        imeAction = ImeAction.Search,
+                    ),
+                    keyboardActions = KeyboardActions(onSearch = { runCatching { focus.requestFocus() } }),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = emberAccent,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.35f),
+                        focusedLabelColor = emberAccent,
+                        unfocusedLabelColor = Color.White.copy(alpha = 0.7f),
+                        focusedLeadingIconColor = Color.White.copy(alpha = 0.7f),
+                        unfocusedLeadingIconColor = Color.White.copy(alpha = 0.7f),
+                        focusedTrailingIconColor = Color.White,
+                        unfocusedTrailingIconColor = Color.White.copy(alpha = 0.7f),
+                        cursorColor = emberAccent,
+                    ),
+                    modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
+                )
+                // Present while the lines are listed, so TalkBack says "No lines match your search" as it appears.
+                Box(modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }) {
+                    if (rows.findsNothing) {
+                        Text(text = strings.lineNoMatch, color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp,
+                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp))
+                    }
+                }
                 LazyColumn(state = listState, modifier = Modifier.fillMaxWidth()) {
-                    itemsIndexed(lines, key = { _, line -> line.index }) { position, line ->
+                    itemsIndexed(rows.shown, key = { _, line -> line.index }) { position, line ->
+                        val best = line.index == rows.focus
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
-                                .then(if (position == focusPosition) Modifier.focusRequester(focus) else Modifier)
+                                .then(if (position == rows.focusPosition) Modifier.focusRequester(focus) else Modifier)
+                                .focusProperties { left = searchFocus }
+                                .onFocusChanged { if (it.isFocused) selected = line.index }
+                                .semantics { this.selected = best }
                                 .clickable(role = Role.Button) { onPick(line.index) }
                                 .heightIn(min = 48.dp)
                                 .padding(vertical = 8.dp, horizontal = 4.dp),

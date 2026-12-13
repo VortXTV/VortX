@@ -86,6 +86,7 @@ class StremioXViewModelFactory(
             forYouStore = appContext?.let(com.vortx.android.foryou.ForYouStore::shared),
             forYouTitle = appContext?.let { context -> com.vortx.android.foryou.ForYouText(context)::title }
                 ?: ::englishForYouTitle,
+            catalogLayout = appContext?.let(com.vortx.android.home.CatalogLayoutStore::shared),
         ) as T
         modelClass.isAssignableFrom(DiscoverViewModel::class.java) -> DiscoverViewModel(
             repo,

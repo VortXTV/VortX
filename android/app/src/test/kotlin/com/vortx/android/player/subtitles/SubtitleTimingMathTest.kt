@@ -23,7 +23,7 @@ class SubtitleTimingMathTest {
         // the timing page and the transition table, and SubtitleTimingToolsTest the two hand tools' event
         // sequences. A new group needs an owner.
         val stateGroups = setOf("mountLedger", "timingPage", "transitions")
-        val toolGroups = setOf("lineTool", "earTool")
+        val toolGroups = setOf("lineTool", "earTool", "lineSearchKey", "lineSearch")
         assertEquals(MATH_GROUPS + stateGroups + toolGroups, groups)
         MATH_GROUPS.forEach { assertTrue("$it has vectors", vectors.getJSONArray(it).length() > 0) }
     }

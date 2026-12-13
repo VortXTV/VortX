@@ -149,6 +149,8 @@ private typealias VortXSyncManager = Manager
     /// How many of the next uploads wait for the test to answer them, like a slow server.
     var holdUploads = 0
     var heldUploads: Int { transportWaiters.count }
+    /// How many of the next uploads the server refuses, after any hold.
+    var refuseUploads = 0
     var uploadsStarted = 0
     var uploads = 0
 
@@ -172,6 +174,10 @@ private typealias VortXSyncManager = Manager
             }
         }
         guard isCurrent(capture) else { return false }
+        if refuseUploads > 0 {
+            refuseUploads -= 1
+            return false
+        }
         uploads += 1
         return true
     }
@@ -435,6 +441,98 @@ private typealias VortXSyncManager = Manager
                    == ["sync upload result=deferred reason=upload_in_flight"],
                "replay: one manual result line and one deferred line for its one wait")
     }
+
+    /// Sync now's own upload meets a slow server: the Settings screen holds Back for the whole action.
+    static func slowOwnUploadChecks() async {
+        DiagnosticsLog.lines = []
+        let slow = WorkerHost()
+        slow.holdUploads = 1
+        let tap = Task { () async -> Manager.ConflictResolutionOutcome in
+            await slow.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        }
+        await settle { @MainActor () -> Bool in slow.heldUploads == 1 }
+        // Well past the limit; a Sync now still waiting on its own PUT has written no result line yet.
+        try? await Task.sleep(for: .milliseconds(300))
+        expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "pending"),
+               "Sync now stops waiting for its own slow upload at the limit and reports pending")
+        let outcome = await tap.value
+        expect(outcome == .pending && slow.heldUploads == 1 && slow.uploads == 0 && slow.uploadsStarted == 1,
+               "the limit removes only the wait: the slow upload is still sending")
+        expect(slow.nativePushQueue.hasPendingPush && slow.nativeDurablePushPending && slow.pendingSync != nil,
+               "the request stays queued, durably, so its worker sends it after the slow upload")
+        slow.answerHeldUpload()
+        await settle { @MainActor () -> Bool in slow.uploads == 1 }
+        expect(slow.uploads == 1 && slow.waits == 0, "the slow upload was never cancelled and lands")
+        expect(!slow.nativePushQueue.hasPendingPush && !slow.nativeDurablePushPending,
+               "the landed upload covers the request queued at the limit, which held no edit of its own")
+        let worker = slow.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await worker.value
+        expect(slow.uploads == 1 && slow.uploadsStarted == 1 && !slow.nativePushQueue.hasPendingPush
+               && !slow.nativeDurablePushPending,
+               "the queued worker wakes to nothing left and does not send the same data again")
+
+        // An edit made after the limit is not in the slow upload: the worker still sends it.
+        let edited = WorkerHost()
+        edited.holdUploads = 1
+        let editedTap = Task { () async -> Manager.ConflictResolutionOutcome in
+            await edited.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        }
+        await settle { @MainActor () -> Bool in edited.heldUploads == 1 }
+        let editedOutcome = await editedTap.value
+        edited.nativeMutationDidCommit(credentialCapture: edited.credentialAuthority.capture())
+        edited.answerHeldUpload()
+        await settle { @MainActor () -> Bool in edited.uploads == 1 }
+        expect(editedOutcome == .pending && edited.nativePushQueue.hasPendingPush && edited.nativeDurablePushPending,
+               "a slow upload that lands keeps an edit made after the limit pending")
+        let editedWorker = edited.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await editedWorker.value
+        expect(edited.uploads == 2 && !edited.nativePushQueue.hasPendingPush && !edited.nativeDurablePushPending,
+               "the worker sends that edit once and nothing is left pending")
+
+        // A slow upload the server refuses leaves the request queued: the worker sends it again.
+        let refused = WorkerHost()
+        refused.holdUploads = 1
+        refused.refuseUploads = 1
+        let refusedOutcome = await refused.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        refused.answerHeldUpload()
+        await settle { @MainActor () -> Bool in refused.heldUploads == 0 && refused.waits == 0 }
+        expect(refusedOutcome == .pending && refused.uploads == 0 && refused.nativePushQueue.hasPendingPush
+               && refused.nativeDurablePushPending,
+               "a refused slow upload leaves its request queued, durably")
+        let refusedWorker = refused.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await refusedWorker.value
+        expect(refused.uploads == 1 && refused.uploadsStarted == 2 && !refused.nativePushQueue.hasPendingPush
+               && !refused.nativeDurablePushPending,
+               "the worker sends the refused request once more and it lands")
+
+        // A fast own upload is unchanged: completed, acknowledged, no second upload.
+        let quick = WorkerHost()
+        quick.nativePushQueue.request()
+        quick.nativeDurablePushPending = true
+        let quickOutcome = await quick.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        expect(quickOutcome == .completed && quick.uploads == 1 && !quick.nativePushQueue.hasPendingPush
+               && !quick.nativeDurablePushPending && quick.pendingSync == nil,
+               "an own upload that answers in time completes and acknowledges what it captured")
+
+        // Leaving Settings while the own upload is slow: the wait ends, the upload does not.
+        let leaving = WorkerHost()
+        leaving.holdUploads = 1
+        let leavingTap = Task { () async -> Manager.ConflictResolutionOutcome in await leaving.pushThisDeviceForSyncNow() }
+        await settle { @MainActor () -> Bool in leaving.heldUploads == 1 }
+        leavingTap.cancel()
+        let leftOutcome = await leavingTap.value
+        expect(leftOutcome == .failed && leaving.heldUploads == 1 && leaving.uploads == 0,
+               "cancelling Sync now stops its wait and leaves its own upload sending")
+        leaving.answerHeldUpload()
+        await settle { @MainActor () -> Bool in leaving.uploads == 1 }
+        expect(leaving.uploads == 1, "the upload Sync now left behind still lands")
+    }
     static func main() async {
         let existingReceive = Manager()
         let receiveID = existingReceive.occupyReceive()
@@ -538,6 +636,7 @@ private typealias VortXSyncManager = Manager
                "TV cannot retry a stale decision against the same account's replacement sign-in")
         await manualSyncChecks()
         await workerChecks()
+        await slowOwnUploadChecks()
         await diagnosticsChecks()
         print("Apple account recovery: \(checks) focused checks passed")
     }

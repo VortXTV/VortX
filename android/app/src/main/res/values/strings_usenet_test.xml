@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Indexer Test button (NZB indexers editor, phone and TV). Word for word the same as Apple; the shared
+         fixture scripts/fixtures/nzb-indexer-test-v1.json and NzbIndexerTestCopyTest keep them equal. -->
+    <string name="usenet_test_button">Test connection</string>
+    <string name="usenet_test_running">Testing…</string>
+    <string name="usenet_test_hint">Checks the address and API key without saving them.</string>
+    <string name="usenet_test_note">A test uses up to two of the indexer\'s API requests.</string>
+    <string name="usenet_test_time_taken">Time taken: %1$s seconds.</string>
+
+    <string name="usenet_test_working">Connected. Your API key works.</string>
+    <string name="usenet_test_search_refused">Connected, but the indexer turned down a test search (code %1$d), so searches may come back empty.</string>
+    <string name="usenet_test_refused_key">The indexer didn\'t accept this API key. Copy it again from your account page on the indexer\'s site.</string>
+    <string name="usenet_test_refused_suspended">The indexer says this account is suspended. Check your account on the indexer\'s site.</string>
+    <string name="usenet_test_refused_not_allowed">This account isn\'t allowed to use the indexer\'s API. Check your membership on the indexer\'s site.</string>
+    <string name="usenet_test_refused_api_disabled">The indexer has switched its API off for now. Try again later.</string>
+    <string name="usenet_test_refused_request_limit">You\'ve reached this indexer\'s request limit for now. Searches will work again once it resets.</string>
+    <string name="usenet_test_refused_download_limit">You\'ve reached this indexer\'s download limit for now. It will work again once the limit resets.</string>
+    <string name="usenet_test_refused_other">The indexer refused the test (code %1$d). Check your account on the indexer\'s site.</string>
+    <string name="usenet_test_not_newznab">Something answered at this address, but it isn\'t a Newznab API. Check the address; it usually ends in /api.</string>
+    <string name="usenet_test_server_trouble">The indexer is having trouble right now (error %1$d). Try again later.</string>
+    <string name="usenet_test_unexpected_answer">The indexer gave an unexpected answer (error %1$d). Check the address, or try again later.</string>
+    <string name="usenet_test_blocked">The indexer\'s site turned this connection away (error %1$d). Check the address and API key. A VPN or network filter can also cause this.</string>
+    <string name="usenet_test_unreachable">Couldn\'t reach this indexer. Check the address and your internet connection.</string>
+    <string name="usenet_test_timed_out">The indexer took too long to answer. Try again in a moment.</string>
+    <string name="usenet_test_insecure">Couldn\'t make a secure connection to this indexer. Check the address.</string>
+    <string name="usenet_test_redirected">This address sends VortX somewhere else. Enter the indexer\'s API address instead; it usually ends in /api.</string>
+    <string name="usenet_test_invalid_address">Enter a valid HTTPS address for the indexer first.</string>
+    <string name="usenet_test_missing_key">Enter the indexer\'s API key first.</string>
+    <string name="usenet_test_saved_key_other_site">This address is on a different site from the saved one, so VortX won\'t send the saved API key there. Enter the API key for this address.</string>
+    <string name="usenet_test_profile_changed">The active account or profile changed. Reopen this page.</string>
+
+    <string name="usenet_test_capabilities_both">Movie and TV searches are supported.</string>
+    <string name="usenet_test_capabilities_movie_only">Movie searches are supported, but TV searches aren\'t listed.</string>
+    <string name="usenet_test_capabilities_tv_only">TV searches are supported, but movie searches aren\'t listed.</string>
+    <string name="usenet_test_capabilities_neither">Movie and TV searches aren\'t listed, so results may be limited.</string>
+</resources>

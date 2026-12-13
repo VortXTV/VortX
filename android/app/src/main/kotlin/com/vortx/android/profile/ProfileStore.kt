@@ -142,8 +142,9 @@ internal fun playlistScopeTransition(
  * isolation becomes real the moment a switch happens.
  */
 class ProfileStore private constructor(context: Context) {
+    private val appContext: Context = context.applicationContext
     private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
 
     private val overlay = WatchOverlayStore(prefs)
     private val restoreProfileGeneration = AtomicLong()
@@ -835,6 +836,8 @@ class ProfileStore private constructor(context: Context) {
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }
         com.vortx.android.player.subtitles.SubtitleTimingMemory.purgeProfile(prefs, profile.id)
+        // Its Live TV favourites, recent channels and reminders go too: the next profile could take its id.
+        com.vortx.android.iptv.LiveTVPreferences.forgetProfile(appContext, profile.id)
         SwitchOutcome.SameAccount
     }
 

@@ -9,8 +9,9 @@
 //     <a>/<button>, so a geometry-based "nearest focusable in the pressed direction" walk drives them.
 //   - OK / Enter activates the focused element (synthesizes a click, which the app's delegated body click
 //     handler + native anchors already handle).
-//   - BACK (webOS keyCode 461, Tizen 10009) is context-aware: close the player, else leave Detail, else
-//     head to Home, else exit the app to the launcher. Mirrors the app's own Escape handling in main.ts.
+//   - BACK (webOS keyCode 461, Tizen 10009) is context-aware: in the player it closes an open menu, then hides
+//     a visible control bar, then closes the player; else leave Detail, else head to Home, else exit the app to
+//     the launcher. Mirrors the app's own Escape handling in main.ts.
 //   - A `tv` class on <html> so tv.css applies the overscan-safe, 10-foot presentation.
 //
 // The HTML5 <video> + hls.js playback path is untouched: while the player overlay is open this layer
@@ -19,6 +20,7 @@
 
 import { el } from "./dom";
 import { isPlayerOpen, dismissPlayerSurface, close as closePlayer } from "./player";
+import { hidePlayerControls } from "./playerControls";
 import { navigate, parseRoute } from "./router";
 
 // TV remote key codes that are not the standard arrows/Enter. webOS and Tizen each send their own BACK.
@@ -197,12 +199,13 @@ function move(dir: Dir): void {
   if (best) focusEl(best);
 }
 
-/** BACK: close the player's innermost open surface (a menu, a subtitle timing tool), else the player, else
- *  leave Detail, else head to Home, else exit to the launcher. Mirrors the Escape handling in playerControls.ts
- *  and main.ts, extended with the top-level exit a TV Back button needs. */
+/** BACK: close the player's innermost open surface (a menu, a subtitle timing tool), else hide its visible
+ *  control bar (as a TV viewer expects, so one press never ends playback they only wanted to tidy), else the
+ *  player, else leave Detail, else head to Home, else exit to the launcher. Mirrors the Escape handling in
+ *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. */
 function back(): void {
   if (isPlayerOpen()) {
-    if (!dismissPlayerSurface()) closePlayer();
+    if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return;
   }
   const detail = el("detail-host");

@@ -1,21 +1,79 @@
+import "../styles/live.css";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, fetchCatalog } from "../lib/addon";
-import { posterCard } from "./board";
+import { escapeHtml, httpUrl } from "../lib/dom";
+import { icon } from "../lib/icons";
+import { activeProfileId, onProfilesChange } from "../lib/profiles";
+import { hashFor, parseRoute } from "../lib/router";
+import {
+  LiveChannelNumbers, LiveLibraryPolicy, LiveNumberEntry, LivePrefs, LiveReminderPolicy, onLiveMemoryPurged,
+  cells, channelsFrom, guideWindow, isLiveType, isOn, keyOf, marks, metaUrl, programmes, segments, shiftedWindow,
+} from "../lib/liveGuide";
+import type { LiveGuideChannel, LiveGuideProgramme, LiveGuideWindow, LiveNumberState, LiveStorage } from "../lib/liveGuide";
 
-// Live TV: catalogs whose type is tv / channel. Most installs have none (Cinemeta serves movie + series
-// only), so this is usually a clean empty state pointing at Add-ons; when a live/channels add-on is
-// installed, its channels show as a grid. (Previously the Live tab wrongly rendered the Discover view
-// forced to "tv", which showed a "Discover" heading + Movie/Series chips + "No catalogs for this type".)
+// Live TV: the channels from every installed live catalog. Above them sit the profile's own Favourites and Recent
+// channels with a Previous chip, and a TV guide view lays each channel's schedule across time (from its add-on's
+// meta). In the guide, typing a channel number jumps to it. A reminder set in the guide shows as a banner here
+// from two minutes before the programme; the web never asks for notification permission. The rules live in
+// lib/liveGuide.ts, shared with Apple and Android.
 
-const LIVE_TYPES = new Set(["tv", "channel"]);
+const GUIDE_HOURS = 2;
+const SCHEDULE_FRESH_MS = 15 * 60_000;
+const MAX_LOADS = 4;
+const BANNER_TICK_MS = 15_000;
+
+type Schedule = { state: "loading" } | { state: "loaded"; list: LiveGuideProgramme[]; at: number } | { state: "none"; at: number };
+
+let prefs: LivePrefs | null = null;
+let channels: LiveGuideChannel[] = [];
+let view: "channels" | "guide" = "channels";
+let favouritesOnly = false;
+let guideSpan: LiveGuideWindow = guideWindow(Date.now(), GUIDE_HOURS);
+const schedules = new Map<string, Schedule>();
+let loads = 0;
+const queue: LiveGuideChannel[] = [];
+let entry: LiveNumberState = LiveNumberEntry.empty;
+let missing: number | null = null;
+let numberTimer = 0;
+let bannerShown = "";
+let teardown: (() => void) | null = null;
 
 function liveRefs(addons: Addon[]) {
-  return catalogRefs(addons).filter((r) => LIVE_TYPES.has(r.def.type));
+  return catalogRefs(addons).filter((r) => isLiveType(r.def.type));
 }
 
-/** Render the Live shell: a "Live" heading + either a channels grid (filled by loadLive) or, when no
- *  live add-on is installed, a clean empty state. */
+function memory(): LivePrefs {
+  if (!prefs) prefs = new LivePrefs(deviceStorage(), activeProfileId());
+  return prefs;
+}
+
+// Kept for this visit when the browser refuses storage.
+let visitOnly: Map<string, string> | null = null;
+
+function deviceStorage(): LiveStorage {
+  try {
+    const storage = window.localStorage;
+    void storage.length;
+    return storage;
+  } catch {
+    const values = (visitOnly = new Map<string, string>());
+    return { getItem: (k) => values.get(k) ?? null, setItem: (k, v) => void values.set(k, v), removeItem: (k) => void values.delete(k) };
+  }
+}
+
+// Sign-out, another account adopting the browser, or a deleted profile: the memory this page read is gone, so it
+// reads it again (and repaints when open) rather than show or save the old lists.
+onLiveMemoryPurged(() => {
+  visitOnly?.clear();
+  prefs?.refresh();
+});
+
+/** Render the Live shell: a heading and either the channels (filled by loadLive) or, with no live add-on, an empty state. */
 export function renderLive(host: HTMLElement, addons: Addon[]): void {
+  teardown?.();
+  bannerShown = "";
+  entry = LiveNumberEntry.empty;
+  missing = null;
   if (!liveRefs(addons).length) {
     host.innerHTML = `
       <div class="discover">
@@ -30,34 +88,456 @@ export function renderLive(host: HTMLElement, addons: Addon[]): void {
     return;
   }
   host.innerHTML = `
-    <div class="discover">
+    <div class="discover live-page" id="live-root">
       <div class="discover-head"><h1 class="page-title">Live</h1></div>
-      <div class="grid" id="live-grid" role="list">${skeleton()}</div>
+      <div id="live-banner" role="status" aria-live="polite"></div>
+      <div class="live-bar" id="live-bar"></div>
+      <div id="live-body"><div class="grid" role="list">${skeleton()}</div></div>
+      <div id="live-number" class="live-number" role="status" aria-live="assertive" hidden></div>
     </div>`;
 }
 
-/** Fetch the live catalogs and paint the channels grid (de-duped across catalogs). */
+/** Fetch the live catalogs, then paint and wire the page. */
 export async function loadLive(addons: Addon[]): Promise<void> {
   const refs = liveRefs(addons);
-  const grid = document.getElementById("live-grid");
-  if (!refs.length || !grid) return;
-  const pages = await Promise.all(refs.map((r) => fetchCatalog(r, 0)));
-  const seen = new Set<string>();
-  const items: MetaItem[] = [];
-  for (const page of pages) {
-    for (const m of page) {
-      if (seen.has(m.id)) continue;
-      seen.add(m.id);
-      items.push(m);
+  const root = document.getElementById("live-root");
+  if (!refs.length || !root) return;
+  const pages = await Promise.all(refs.map((ref) => fetchCatalog(ref, 0)));
+  if (!root.isConnected) return;
+  channels = channelsFrom(refs.map((ref, i) => ({ addonBase: ref.addon.transportUrl, items: pages[i] })));
+  memory().bind(activeProfileId());
+  wire(root);
+  paint();
+}
+
+function wire(root: HTMLElement): void {
+  const alive = () => root.isConnected;
+  const onClick = (event: MouseEvent) => handleClick(event);
+  const onKey = (event: KeyboardEvent) => { if (alive()) handleKey(event); else stop(); };
+  const stopPrefs = memory().subscribe(() => { if (alive()) paint(); });
+  const stopProfiles = onProfilesChange(() => memory().bind(activeProfileId()));
+  const timer = window.setInterval(() => { if (alive()) paintBanner(); else stop(); }, BANNER_TICK_MS);
+  root.addEventListener("click", onClick);
+  document.addEventListener("keydown", onKey, true);
+  function stop(): void {
+    root.removeEventListener("click", onClick);
+    document.removeEventListener("keydown", onKey, true);
+    window.clearInterval(timer);
+    window.clearTimeout(numberTimer);
+    stopPrefs();
+    stopProfiles();
+    teardown = null;
+  }
+  teardown = stop;
+}
+
+function paint(): void {
+  paintBanner();
+  paintBar();
+  const body = document.getElementById("live-body");
+  if (!body) return;
+  if (!channels.length) {
+    body.innerHTML = `<p class="muted">No live channels available right now.</p>`;
+    return;
+  }
+  body.innerHTML = view === "guide" ? guideMarkup() : channelsMarkup();
+  if (view === "guide") observeRows(body);
+}
+
+// ---- The bar: Channels / TV guide, and the previous channel ---------------------------------------------------------
+
+function paintBar(): void {
+  const bar = document.getElementById("live-bar");
+  if (!bar) return;
+  const previousKey = memory().previousKey;
+  const previous = previousKey ? LiveLibraryPolicy.channels([previousKey], channels)[0] : undefined;
+  const tab = (id: typeof view, label: string) =>
+    `<button class="chip${view === id ? " selected" : ""}" type="button" data-action="live-view" data-view="${id}" aria-pressed="${view === id}">${label}</button>`;
+  bar.innerHTML = `
+    ${tab("channels", "Channels")}${tab("guide", "TV guide")}
+    ${previous ? `<a class="chip" href="${escapeHtml(detailHref(previous))}" data-action="live-open" data-key="${escapeHtml(keyOf(previous))}"
+        aria-label="Previous channel, ${escapeHtml(previous.name)}">${icon("back")}Previous: ${escapeHtml(previous.name)}</a>` : ""}`;
+}
+
+// ---- Channels: Favourites, Recent channels, then every channel ------------------------------------------------------
+
+function channelsMarkup(): string {
+  const live = memory();
+  const favourites = LiveLibraryPolicy.channels(live.favourites, channels);
+  const recents = LiveLibraryPolicy.channels(live.recents, channels);
+  const rail = (id: string, title: string, list: LiveGuideChannel[]) => list.length ? `
+    <section class="rail-section" aria-labelledby="${id}">
+      <h2 class="rail-title" id="${id}">${title}</h2>
+      <div class="rail" role="list">${list.map(card).join("")}</div>
+    </section>` : "";
+  return `${rail("live-favourites", "Favourites", favourites)}${rail("live-recents", "Recent channels", recents)}
+    <section class="rail-section" aria-labelledby="live-all">
+      <h2 class="rail-title" id="live-all">All channels</h2>
+      <div class="grid" role="list">${channels.map(card).join("")}</div>
+    </section>`;
+}
+
+function card(channel: LiveGuideChannel): string {
+  const name = escapeHtml(channel.name);
+  const art = httpUrl(channel.logo);
+  return `
+    <div class="card-wrap live-card" role="listitem">
+      <a class="poster" href="${escapeHtml(detailHref(channel))}" data-action="live-open" data-key="${escapeHtml(keyOf(channel))}" title="${name}">
+        ${art ? `<img class="poster-art live-art" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="" />`
+          : `<div class="poster-art live-art poster-art-empty" aria-hidden="true">${name.slice(0, 1)}</div>`}
+        <span class="poster-name">${name}</span>
+      </a>
+      ${favouriteButton(channel, "live-fav")}
+    </div>`;
+}
+
+function favouriteButton(channel: LiveGuideChannel, cls: string): string {
+  const on = memory().isFavourite(keyOf(channel));
+  const label = `${on ? "Remove" : "Add"} ${channel.name} ${on ? "from" : "to"} favourites`;
+  return `<button class="${cls}${on ? " on" : ""}" type="button" data-action="live-fav" data-key="${escapeHtml(keyOf(channel))}"
+    aria-pressed="${on}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">${icon("star")}</button>`;
+}
+
+// ---- The guide --------------------------------------------------------------------------------------------------------
+
+function guideMarkup(): string {
+  const live = memory();
+  const numbers = LiveChannelNumbers.numbers(channels);
+  const shown = favouritesOnly ? channels.filter((c) => live.isFavourite(keyOf(c))) : channels;
+  const span = guideSpan.end - guideSpan.start;
+  const now = Date.now();
+  const ruler = marks(guideSpan).map((t) =>
+    `<span style="left:${(((t - guideSpan.start) / span) * 100).toFixed(3)}%">${escapeHtml(time(t))}</span>`).join("");
+  const nowLine = now >= guideSpan.start && now < guideSpan.end
+    ? `<div class="live-now" style="left:${(((now - guideSpan.start) / span) * 100).toFixed(3)}%" aria-hidden="true"></div>` : "";
+  const favouritesChip = live.favourites.length || favouritesOnly
+    ? `<button class="chip${favouritesOnly ? " selected" : ""}" type="button" data-action="live-favs-only" aria-pressed="${favouritesOnly}">${icon("star")}Favourites</button>` : "";
+  const rows = shown.length ? shown.map((c) => row(c, numbers.get(keyOf(c)) ?? 0, now)).join("")
+    : `<p class="muted live-empty">No favourite channels yet. Use the star beside a channel to add it.</p>`;
+  return `
+    <div class="live-guide">
+      <div class="live-guide-bar">
+        <button class="chip" type="button" data-action="live-page" data-step="-3">Earlier</button>
+        <button class="chip" type="button" data-action="live-page" data-step="0">Now</button>
+        <button class="chip" type="button" data-action="live-page" data-step="3">Later</button>
+        ${favouritesChip}
+        <span class="muted small">${escapeHtml(new Date(guideSpan.start).toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" }))}</span>
+        <span class="muted small live-hint">Type a channel number to jump to it.</span>
+      </div>
+      <div class="live-grid">
+        <div class="live-ruler" aria-hidden="true"><span class="live-ruler-pad"></span><div class="live-ruler-track">${ruler}</div></div>
+        <div class="live-rows" role="list">${rows}<div class="live-now-wrap" aria-hidden="true">${nowLine}</div></div>
+      </div>
+    </div>`;
+}
+
+function row(channel: LiveGuideChannel, number: number, now: number): string {
+  const key = escapeHtml(keyOf(channel));
+  const art = httpUrl(channel.logo);
+  return `
+    <div class="live-row" role="listitem" data-row="${key}">
+      <div class="live-chan">
+        <span class="live-num" aria-label="Channel ${number}">${number}</span>
+        ${art ? `<img class="live-logo" loading="lazy" referrerpolicy="no-referrer" src="${escapeHtml(art)}" alt="" />` : ""}
+        <span class="live-chan-name">${escapeHtml(channel.name)}</span>
+        ${favouriteButton(channel, "live-fav-mini")}
+      </div>
+      <div class="live-track">${track(channel, now)}</div>
+    </div>`;
+}
+
+function track(channel: LiveGuideChannel, now: number): string {
+  const schedule = schedules.get(keyOf(channel));
+  const open = (label: string) => `<a class="live-cell live-cell-wide" href="${escapeHtml(detailHref(channel))}" data-action="live-open"
+    data-key="${escapeHtml(keyOf(channel))}"><span class="live-cell-title">${label}</span></a>`;
+  if (!schedule || schedule.state === "loading") return open("Loading the schedule");
+  if (schedule.state === "none") return open(`Watch ${escapeHtml(channel.name)}`);
+  const laid = segments(cells(schedule.list, guideSpan, 100 / ((guideSpan.end - guideSpan.start) / 60_000), 1.5));
+  if (!laid.some((s) => s.kind === "cell")) return open("Nothing listed in this window");
+  const live = memory();
+  return laid.map((segment) => {
+    if (segment.kind === "gap") return "";
+    const { programme, x, width } = segment.cell;
+    const onAir = isOn(programme, now);
+    const reminded = live.hasReminder(keyOf(channel), programme.start);
+    const range = `${time(programme.start)} to ${time(programme.end)}`;
+    const label = `${programme.title}, ${range}${onAir ? ", on now" : ""}${reminded ? ", reminder set" : ""}`;
+    const remind = LiveReminderPolicy.canRemind(programme, now)
+      ? `<button class="live-remind${reminded ? " on" : ""}" type="button" data-action="live-remind" data-key="${escapeHtml(keyOf(channel))}"
+          data-start="${programme.start}" aria-pressed="${reminded}" aria-label="${escapeHtml(`${reminded ? "Cancel reminder" : "Remind me"}: ${programme.title} at ${time(programme.start)}`)}">${BELL}</button>` : "";
+    return `
+      <div class="live-cell${onAir ? " on-air" : ""}" style="left:${x.toFixed(3)}%;width:${width.toFixed(3)}%">
+        <a href="${escapeHtml(detailHref(channel))}" data-action="live-open" data-key="${escapeHtml(keyOf(channel))}" aria-label="${escapeHtml(label)}">
+          <span class="live-cell-title">${reminded ? BELL : ""}${escapeHtml(programme.title)}</span>
+          <span class="live-cell-time">${escapeHtml(range)}</span>
+        </a>${remind}
+      </div>`;
+  }).join("");
+}
+
+/** Ask each row's add-on for its schedule only once the row is on screen, a few at a time. */
+function observeRows(body: HTMLElement): void {
+  const rows = [...body.querySelectorAll<HTMLElement>("[data-row]")];
+  const request = (node: HTMLElement) => {
+    const channel = channels.find((c) => keyOf(c) === node.dataset.row);
+    if (channel) requestSchedule(channel);
+  };
+  if (!("IntersectionObserver" in window)) return rows.forEach(request);
+  const observer = new IntersectionObserver((entries) => {
+    for (const item of entries) {
+      if (!item.isIntersecting) continue;
+      observer.unobserve(item.target);
+      request(item.target as HTMLElement);
+    }
+  }, { rootMargin: "200px 0px" });
+  rows.forEach((node) => observer.observe(node));
+}
+
+function requestSchedule(channel: LiveGuideChannel): void {
+  const current = schedules.get(keyOf(channel));
+  if (current && (current.state === "loading" || Date.now() - current.at < SCHEDULE_FRESH_MS)) return;
+  schedules.set(keyOf(channel), { state: "loading" });
+  queue.push(channel);
+  pump();
+}
+
+function pump(): void {
+  while (loads < MAX_LOADS && queue.length) {
+    const channel = queue.shift() as LiveGuideChannel;
+    loads += 1;
+    void loadSchedule(channel).then((schedule) => {
+      loads -= 1;
+      schedules.set(keyOf(channel), schedule);
+      repaintRow(channel);
+      pump();
+    });
+  }
+}
+
+async function loadSchedule(channel: LiveGuideChannel): Promise<Schedule> {
+  const url = metaUrl(channel);
+  const at = Date.now();
+  if (!url) return { state: "none", at };
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
+    if (!response.ok) return { state: "none", at };
+    const data = (await response.json()) as { meta?: MetaItem };
+    const list = programmes(data?.meta?.videos);
+    return list.length ? { state: "loaded", list, at } : { state: "none", at };
+  } catch {
+    return { state: "none", at };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function repaintRow(channel: LiveGuideChannel): void {
+  if (view !== "guide") return;
+  const node = [...document.querySelectorAll<HTMLElement>("[data-row]")].find((n) => n.dataset.row === keyOf(channel));
+  const target = node?.querySelector<HTMLElement>(".live-track");
+  if (target) target.innerHTML = track(channel, Date.now());
+}
+
+// ---- Typed channel numbers (the guide only) ---------------------------------------------------------------------------
+
+function handleKey(event: KeyboardEvent): void {
+  if (view !== "guide" || parseRoute().name !== "live" || event.ctrlKey || event.metaKey || event.altKey) return;
+  const target = event.target as HTMLElement | null;
+  if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
+  if (/^[0-9]$/.test(event.key)) {
+    event.preventDefault();
+    missing = null;
+    const step = LiveNumberEntry.type(entry, Number(event.key), Date.now(), channels.length);
+    entry = step.entry;
+    if (step.ready !== null) commitNumber(); else waitForNumber();
+  } else if (event.key === "Enter" && entry.digits) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    commitNumber();
+  } else if (event.key === "Backspace" && entry.digits) {
+    event.preventDefault();
+    entry = LiveNumberEntry.deleteLast(entry);
+    if (entry.digits) waitForNumber(); else window.clearTimeout(numberTimer);
+    paintNumber();
+  } else if (event.key === "Escape" && (entry.digits || missing !== null)) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    clearNumber();
+  }
+}
+
+function waitForNumber(): void {
+  window.clearTimeout(numberTimer);
+  numberTimer = window.setTimeout(commitNumber, LiveNumberEntry.TIMEOUT_MS);
+  paintNumber();
+}
+
+function commitNumber(): void {
+  window.clearTimeout(numberTimer);
+  const number = LiveNumberEntry.number(entry);
+  entry = LiveNumberEntry.empty;
+  if (number === null) return paintNumber();
+  const channel = LiveChannelNumbers.channel(number, channels);
+  if (channel) {
+    missing = null;
+    paintNumber();
+    openChannel(channel);
+    return;
+  }
+  missing = number;
+  paintNumber();
+  numberTimer = window.setTimeout(clearNumber, 2_000);
+}
+
+function clearNumber(): void {
+  window.clearTimeout(numberTimer);
+  entry = LiveNumberEntry.empty;
+  missing = null;
+  paintNumber();
+}
+
+function paintNumber(): void {
+  const node = document.getElementById("live-number");
+  if (!node) return;
+  const typed = LiveNumberEntry.number(entry);
+  if (typed === null && missing === null) {
+    node.hidden = true;
+    node.innerHTML = "";
+    return;
+  }
+  const preview = typed !== null ? LiveChannelNumbers.channel(typed, channels) : null;
+  const caption = missing !== null ? `No channel ${missing}` : preview ? preview.name : "Channel number";
+  node.hidden = false;
+  node.innerHTML = `<span class="live-number-digits">${escapeHtml(entry.digits || String(missing))}</span>
+    <span class="live-number-caption">${escapeHtml(caption)}</span>`;
+}
+
+// ---- Reminder banner --------------------------------------------------------------------------------------------------
+
+function paintBanner(): void {
+  const node = document.getElementById("live-banner");
+  if (!node) return;
+  const now = Date.now();
+  const reminder = memory().dueReminders(now)[0];
+  const started = !!reminder && reminder.start <= now;
+  // Watch shows only while the channel is listed: its catalog may still be loading, or its add-on was removed.
+  const listed = !!reminder && LiveLibraryPolicy.channels([reminder.channelKey], channels).length > 0;
+  const shown = reminder ? `${LiveReminderPolicy.id(reminder)}:${started}:${listed}` : "";
+  if (shown === bannerShown) return;
+  bannerShown = shown;
+  if (!reminder) {
+    node.innerHTML = "";
+    return;
+  }
+  const id = escapeHtml(LiveReminderPolicy.id(reminder));
+  node.innerHTML = `
+    <div class="live-banner">
+      <span class="live-banner-icon" aria-hidden="true">${BELL}</span>
+      <div class="live-banner-text">
+        <strong>${started ? "On now" : "Starting soon"}</strong>
+        <span class="live-banner-title">${escapeHtml(reminder.title)}</span>
+        <span class="muted small">${escapeHtml(`${reminder.channelName} at ${time(reminder.start)}`)}</span>
+        ${listed ? "" : `<span class="muted small">This channel is not available right now</span>`}
+      </div>
+      ${listed ? `<button class="chip selected" type="button" data-action="live-watch" data-id="${id}">${icon("play")}Watch</button>` : ""}
+      <button class="chip${listed ? "" : " selected"}" type="button" data-action="live-dismiss" data-id="${id}">Dismiss</button>
+    </div>`;
+}
+
+// ---- Clicks -----------------------------------------------------------------------------------------------------------
+
+function handleClick(event: MouseEvent): void {
+  const node = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-action^='live-']");
+  if (!node) return;
+  const live = memory();
+  switch (node.dataset.action) {
+    case "live-open": {
+      // The link itself navigates. Filing the channel in the recents repaints the page, and a link taken out of
+      // the page mid-click does not navigate, so the recents wait for the next tick.
+      const key = node.dataset.key;
+      if (key) window.setTimeout(() => live.recordOpened(key), 0);
+      return;
+    }
+    case "live-view":
+      view = node.dataset.view === "guide" ? "guide" : "channels";
+      if (view === "guide") guideSpan = guideWindow(Date.now(), GUIDE_HOURS);
+      clearNumber();
+      paint();
+      return;
+    case "live-page": {
+      const step = Number(node.dataset.step);
+      guideSpan = step ? shiftedWindow(guideSpan, step) : guideWindow(Date.now(), GUIDE_HOURS);
+      paint();
+      return;
+    }
+    case "live-favs-only":
+      favouritesOnly = !favouritesOnly;
+      paint();
+      return;
+    case "live-fav":
+      event.preventDefault();
+      if (node.dataset.key) live.toggleFavourite(node.dataset.key);
+      refocus(node);
+      return;
+    case "live-remind": {
+      event.preventDefault();
+      const channel = channels.find((c) => keyOf(c) === node.dataset.key);
+      const schedule = channel ? schedules.get(keyOf(channel)) : undefined;
+      const programme = schedule?.state === "loaded" ? schedule.list.find((p) => p.start === Number(node.dataset.start)) : undefined;
+      if (!channel || !programme) return;
+      live.toggleReminder({ channelKey: keyOf(channel), channelName: channel.name, title: programme.title, start: programme.start, end: programme.end });
+      refocus(node);
+      return;
+    }
+    case "live-watch": {
+      // The channel opens first; only then is the reminder used up. One that is not listed keeps its reminder.
+      const reminder = live.reminders.find((r) => LiveReminderPolicy.id(r) === node.dataset.id);
+      if (!reminder) return;
+      const channel = live.watchReminder(reminder, (key) => LiveLibraryPolicy.channels([key], channels)[0]);
+      if (channel) openChannel(channel);
+      return;
+    }
+    case "live-dismiss": {
+      const reminder = live.reminders.find((r) => LiveReminderPolicy.id(r) === node.dataset.id);
+      if (reminder) live.dismissReminder(reminder);
+      return;
     }
   }
-  grid.innerHTML = items.length
-    ? items.map((m) => posterCard(m)).join("")
-    : `<p class="muted">No live channels available right now.</p>`;
 }
+
+/** After a repaint, put keyboard focus back on the same control so the star or bell keeps its place. */
+function refocus(node: HTMLElement): void {
+  const selector = `[data-action="${node.dataset.action}"][data-key="${CSS.escape(node.dataset.key ?? "")}"]` +
+    (node.dataset.start ? `[data-start="${CSS.escape(node.dataset.start)}"]` : "");
+  const row = node.closest<HTMLElement>(".live-row");
+  const section = node.closest<HTMLElement>("section[aria-labelledby]");
+  const scope = row ? `[data-row="${CSS.escape(row.dataset.row ?? "")}"] `
+    : section ? `section[aria-labelledby="${CSS.escape(section.getAttribute("aria-labelledby") ?? "")}"] ` : "";
+  const target = document.querySelector<HTMLElement>(`#live-body ${scope}${selector}`)
+    ?? document.querySelector<HTMLElement>(`#live-body ${selector}`);
+  target?.focus();
+}
+
+function openChannel(channel: LiveGuideChannel): void {
+  memory().recordOpened(keyOf(channel));
+  location.hash = detailHref(channel);
+}
+
+function detailHref(channel: LiveGuideChannel): string {
+  return hashFor({ name: "detail", type: channel.type, id: channel.id });
+}
+
+function time(ms: number): string {
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+const BELL = `<svg class="ico" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"><path fill="currentColor" d="M12 3a6 6 0 0 0-6 6v3.6L4.3 15.4A1 1 0 0 0 5.2 17h13.6a1 1 0 0 0 .9-1.6L18 12.6V9a6 6 0 0 0-6-6zm-2.4 15.5a2.5 2.5 0 0 0 4.8 0z"/></svg>`;
 
 function skeleton(): string {
   return Array.from({ length: 12 })
     .map(() => `<div class="poster poster-skeleton" aria-hidden="true"><div class="poster-art"></div></div>`)
     .join("");
 }
+

@@ -1,0 +1,106 @@
+import SwiftUI
+
+// Signature stubs for the Live TV list screens in scripts/test-live-guide-views.sh, on top of
+// ForYouViewStubs.swift, NetworkShareViewStubs.swift and LiveGuideViewStubs.swift. Each mirrors the real
+// declaration's name, labels and shape; behavior is irrelevant.
+
+extension Theme.Palette { static let hairline = Color.gray }
+
+struct CoreDescriptor {
+    let transportUrl: String
+    var providesMeta: Bool { true }
+}
+
+extension CoreBridge {
+    var liveBoardRows: [CoreBoardRow] { [] }
+    var addons: [CoreDescriptor] { [] }
+    func ensureLiveCatalogsLoaded() {}
+}
+
+#if os(tvOS)
+let kPosterWidth: CGFloat = 200
+
+@propertyWrapper
+struct VisibleCore: DynamicProperty {
+    @MainActor init() {}
+    @MainActor var wrappedValue: CoreBridge { CoreBridge.shared }
+}
+
+final class StremioAccount: ObservableObject { var isSignedIn: Bool { false } }
+
+struct FocusedHero: Hashable {}
+
+extension CoreMeta { var focusedHero: FocusedHero { FocusedHero() } }
+
+extension FocusedItemModel {
+    func focus(_ hero: FocusedHero) {}
+    func seedIfEmpty(_ hero: FocusedHero?) {}
+    static func configureMetaSources(transportUrls: [String]) {}
+}
+
+struct BrowseHeroBackdrop: View {
+    @ObservedObject var model: FocusedItemModel
+    var detailsTop: CGFloat = 90
+    var detailsBottom: CGFloat? = nil
+    var body: some View { Color.clear }
+}
+
+extension View {
+    func heroBottomStrip(height: CGFloat = 470) -> some View { frame(height: height) }
+}
+
+struct CoreEmptyState: View {
+    let systemImage: String
+    let title: String
+    let message: String
+    var showsSignInButton = false
+    var body: some View { Text(title) }
+    static var signedOut: CoreEmptyState { CoreEmptyState(systemImage: "person", title: "", message: "") }
+}
+
+struct CardFocusStyle: ButtonStyle {
+    var scale: CGFloat = 1.08
+    func makeBody(configuration: Configuration) -> some View { configuration.label }
+}
+
+struct FocusReporter: View {
+    let onFocus: () -> Void
+    var body: some View { Color.clear }
+}
+#else
+struct FeaturedHeroItem: Identifiable, Hashable {
+    let id: String
+    let type: String
+    let name: String
+    let backdrop: String?
+    let logo: String?
+    static func from(meta: CoreMeta) -> FeaturedHeroItem {
+        FeaturedHeroItem(id: meta.id, type: meta.type, name: meta.name, backdrop: nil, logo: meta.logo)
+    }
+}
+
+struct iOSDetailView: View {
+    let id: String
+    let type: String
+    var title: String? = nil
+    var seedBackdrop: String? = nil
+    var seedLogo: String? = nil
+    var body: some View { Text(id) }
+}
+
+enum TabScrollKeys { static let live = "vortx.tab.live" }
+
+extension View {
+    func scrollToTopAnchor() -> some View { self }
+    func scrollToTopOnBump(_ key: String) -> some View { self }
+    func popToRootOnBump<Element>(_ key: String, path: Binding<[Element]>) -> some View { self }
+    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true) -> some View { self }
+}
+
+struct ContentUnavailableViewCompat: View {
+    let title: String
+    let systemImage: String
+    let message: String
+    var body: some View { Text(title) }
+}
+#endif

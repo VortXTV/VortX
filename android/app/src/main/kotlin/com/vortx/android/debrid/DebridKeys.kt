@@ -445,11 +445,23 @@ class DebridKeys private constructor(
     /// must use this result rather than claiming that a mutation was saved. The instance monitor stays outside
     /// the process migration lock, matching every other two-lock path, and neither lock spans suspension.
     @Synchronized
-    fun setKey(service: DebridService, value: String): Boolean = setKeyLocked(service, value, null)
+    fun setKey(service: DebridService, value: String): Boolean = forgettingTorBoxWaits(service, value) {
+        setKeyLocked(service, value, null)
+    }
 
     @Synchronized
     internal fun setKey(service: DebridService, value: String, expected: DebridOwnerToken): Boolean =
-        setKeyLocked(service, value, expected)
+        forgettingTorBoxWaits(service, value) { setKeyLocked(service, value, expected) }
+
+    /** Another TorBox key is another TorBox account: its waits and their final words no longer apply. */
+    private inline fun forgettingTorBoxWaits(service: DebridService, value: String, write: () -> Boolean): Boolean {
+        val previous = if (service == DebridService.TOR_BOX) key(service) else null
+        val written = write()
+        if (written && service == DebridService.TOR_BOX && previous != value.trim()) {
+            TorBoxUsenetWaitBoard.shared.clearAll()
+        }
+        return written
+    }
 
     private fun setKeyLocked(service: DebridService, value: String, expected: DebridOwnerToken?): Boolean {
         if (nativeMode) {
@@ -1008,6 +1020,9 @@ class DebridKeys private constructor(
             } else if (observedCredentialOwner != owner) {
                 observedCredentialOwner = owner
                 advanceCredentialRevisionLocked()
+                // No TorBox wait outlives the account that began it. Forgetting is enough under this lock: each wait's
+                // own look is fenced by account and ends it.
+                TorBoxUsenetWaitBoard.shared.forgetAll()
             }
         }
 

@@ -361,7 +361,28 @@ internal class DebridCoordinator(
         expectedOwner: DebridOwnerToken? = null,
         playbackIsCurrent: () -> Boolean = { true },
         playbackLifetimeIsCurrent: () -> Boolean = { true },
+        /** A viewer waiting on TorBox for this tapped NZB, with live progress (TorBoxUsenetWaitBoard.begin). */
+        usenetWait: TorBoxUsenetWait? = null,
         permitsUsenetFallbackCreate: Boolean = false,
+    ): DebridPlaybackRef? = try {
+        resolvePlaybackRefOnce(candidate, episode, confirmedCachedHashes, confirmedUsenetURLs, expectedOwner,
+            playbackIsCurrent, playbackLifetimeIsCurrent, usenetWait, permitsUsenetFallbackCreate)
+    } finally {
+        // Every way out ends the wait, so no row keeps showing it: the viewer's own providers played it, TorBox was
+        // never asked, the account changed or the play was cancelled. The board keeps a final word TorBox already gave.
+        usenetWait?.onUpdate(TorBoxUsenetWait.Update.Ended)
+    }
+
+    private suspend fun resolvePlaybackRefOnce(
+        candidate: DebridCandidate,
+        episode: DebridResolver.Episode?,
+        confirmedCachedHashes: Set<String>?,
+        confirmedUsenetURLs: Set<String>?,
+        expectedOwner: DebridOwnerToken?,
+        playbackIsCurrent: () -> Boolean,
+        playbackLifetimeIsCurrent: () -> Boolean,
+        usenetWait: TorBoxUsenetWait?,
+        permitsUsenetFallbackCreate: Boolean,
     ): DebridPlaybackRef? {
         val owner = expectedOwner ?: keys.ownerToken() ?: return null
         if (!keys.isCurrent(owner)) return null
@@ -391,6 +412,7 @@ internal class DebridCoordinator(
                     savedServers = NativeNzbInputs.saved((providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()),
                     confirmedCached = confirmedUsenetURLs,
                     torBoxConfigured = keys.isConfigured(DebridService.TOR_BOX, owner),
+                    timeoutMs = usenetRouteTimeoutMs(usenetWait),
                     isCurrent = current,
                     local = { urls, providers ->
                         releaseAttempts.begin()
@@ -408,7 +430,8 @@ internal class DebridCoordinator(
                     torBox = { url, allowCreate ->
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
-                                episode, owner, allowCreate = allowCreate)
+                                episode, owner, allowCreate = allowCreate, wait = usenetWait,
+                                onCreateAcknowledged = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) })
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
@@ -417,6 +440,9 @@ internal class DebridCoordinator(
                     claimFallbackCreate = { url ->
                         permitsUsenetFallbackCreate &&
                             UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
+                    },
+                    releaseFallbackCreate = { url ->
+                        UsenetFallbackCreates.release(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
                     },
                 )
             } catch (cancel: CancellationException) {
@@ -871,3 +897,10 @@ internal class DebridCoordinator(
         const val FRESH_LINK_WINDOW_MS = 20L * 60L * 1_000L
     }
 }
+
+/**
+ * The usenet route's whole budget: own providers and TorBox's bounded check, plus a viewer's TorBox wait when one
+ * was passed, so the route never cuts a wait short of its own limit.
+ */
+internal fun usenetRouteTimeoutMs(wait: TorBoxUsenetWait?): Long =
+    NativeNzbRouting.DEFAULT_TIMEOUT_MS + (wait?.limitMs ?: 0L)

@@ -159,6 +159,54 @@ private typealias C = SubtitleTimingContract
     check(late.linePicker?.list?.cues.first?.text == "corrected", "the new list is the corrected file")
 }
 
+/// A remote's search (design S3): the picker lists the matching lines, keeps the search through a new read of
+/// the list, and a pick from the matches takes the normal hand path.
+@MainActor private func aRemoteSearchKeepsToTheMatches() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    player.runJobs()
+    check(coordinator.linePicker?.focus == 1, "the line nearest the pause is the viewer's line")
+    coordinator.searchLines("ONE")
+    check(coordinator.linePicker?.listing.lines == [0] && coordinator.linePicker?.focus == 0,
+          "a search lists the matching line and focuses it")
+    coordinator.searchLines("")
+    check(coordinator.linePicker?.focus == 1 && coordinator.linePicker?.listing.lines == [0, 1],
+          "clearing the search returns to the viewer's line")
+    coordinator.searchLines("ONE")
+    coordinator.moveLineFocus(1)
+    check(coordinator.linePicker?.focus == 0, "the remote never moves onto a line the search hides")
+    coordinator.searchLines("")
+    check(coordinator.linePicker?.focus == 0, "the line the remote is on becomes the viewer's line")
+    coordinator.searchLines("one")
+    coordinator.playbackSeeked()
+    coordinator.playbackPaused(atMs: 62_000, byTool: false)
+    player.runJobs()
+    check(coordinator.linePicker?.query == "one" && coordinator.linePicker?.focus == 0,
+          "a new pause keeps the search")
+    coordinator.searchLines("nobody")
+    check(coordinator.linePicker?.listing.lines == [] && coordinator.linePicker?.focus == nil,
+          "a search with no match lists nothing")
+    coordinator.searchLines("t w o")
+    check(coordinator.linePicker?.listing.lines == [], "the words are compared as typed, spaces and all")
+    coordinator.searchLines("two")
+    check(coordinator.pickLine(1) == false && delayWrites(player) == ["applyDelay(0.8)"],
+          "a pick from the matches takes the normal hand path")
+
+    let moving = FakePlayer()
+    let late = makeCoordinator(moving)
+    mountAndShow(late, moving, key: Fixture.keyA, url: Fixture.urlA, prepares: true)
+    late.openLineTool(paused: true, positionMs: 1_700)
+    moving.runJobs()
+    late.searchLines("Corrected")
+    check(late.linePicker?.listing.lines == [], "the original file has no such line")
+    late.didReceive(.verdict(url: Fixture.urlA, Fixture.rate(shiftMs: 430)))
+    moving.runJobs()
+    check(late.linePicker?.query == "Corrected" && late.linePicker?.listing.lines == [0]
+          && late.linePicker?.focus == 0, "a new read of the list keeps the search and lists its match")
+}
+
 @MainActor private func listsAreReadOffTheMainThreadOnly() {
     let player = FakePlayer()
     let onMain: SubtitleTimingLineWorker = { read, done in done(read()) }
@@ -282,6 +330,7 @@ private typealias C = SubtitleTimingContract
     group("a seek while open drops the anchor", seekWhileOpenDropsTheAnchor)
     group("the line list follows the file on screen", theListFollowsTheFileOnScreen)
     group("line lists are read off the main thread only", listsAreReadOffTheMainThreadOnly)
+    group("a remote search keeps to the matches and survives a new pause", aRemoteSearchKeepsToTheMatches)
     group("a tool result past the bound is refused", tooFarIsRefused)
     group("the ear tool on a remote marks twice and asks", earToolOnARemote)
     group("the ear tool on touch takes one press each", earToolOnTouch)

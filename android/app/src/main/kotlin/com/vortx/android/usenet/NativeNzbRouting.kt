@@ -13,10 +13,13 @@ import kotlinx.coroutines.withTimeout
 
 /** One request per ordered provider array: article fallback belongs to Rust, not host-level singletons. */
 internal object NativeNzbRouting {
+    /** The whole route's budget: own providers first, then TorBox's bounded check. */
+    const val DEFAULT_TIMEOUT_MS = 110_000L
+
     suspend fun resolve(
         mirrors: List<String>, addonServers: List<String>, savedServers: List<String>,
         confirmedCached: Set<String>?, torBoxConfigured: Boolean,
-        timeoutMs: Long = 110_000, isCurrent: () -> Boolean,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS, isCurrent: () -> Boolean,
         local: suspend (List<String>, List<String>) -> NativeNzbPlayback,
         /**
          * The cloud leg; `allowCreate` false means reuse an existing TorBox job only, never start a download.
@@ -28,6 +31,8 @@ internal object NativeNzbRouting {
          * (timeout, incomplete or damaged NZB, unsupported archive) may start that one download.
          */
         claimFallbackCreate: (url: String) -> Boolean = { false },
+        /** Gives back a claim the TorBox leg did not spend (its create failed, was refused, or never ran). */
+        releaseFallbackCreate: (url: String) -> Unit = {},
     ): NativeNzbPlayback? {
         var retained: NativeNzbPlayback? = null
         var transferred = false
@@ -76,13 +81,16 @@ internal object NativeNzbRouting {
                             // NZB below; an existing or finished TorBox job for this NZB is still used.
                             val url = cached ?: urls.first()
                             var allowCreate = saved.isEmpty()
+                            var claimed = false
                             // Never for an indexer refusal: TorBox would fetch the same refused link.
                             if (!allowCreate && failedLocal && UsenetLocalFailure.cloudCanRecover(localReason) &&
                                 claimFallbackCreate(url)) {
                                 allowCreate = true
+                                claimed = true
                                 DiagnosticsLog.log("usenet", "route=torbox one download allowed after local reason=$localReason")
                             }
-                            val result = torBox(url, allowCreate)
+                            // Only a create TorBox acknowledged spends the claim; anything else gives it back.
+                            val result = try { torBox(url, allowCreate) } finally { if (claimed) releaseFallbackCreate(url) }
                             current()
                             DiagnosticsLog.log("usenet", "route=torbox allow_create=$allowCreate local_failed=$failedLocal " +
                                 "outcome=${if (result != null) "ready" else "none"}")

@@ -19,7 +19,8 @@ import org.junit.Test
 class SubtitleTimingChromeContractTest {
     private val contract = JSONObject(SubtitleTimingFixtures.file("subtitle-timing-contract.json").readText())
     private val copy = contract.getJSONObject("copy")
-    private val strings = source("src/main/res/values/strings.xml")
+    /** strings.xml, plus the line search words kept in a resource file of their own. */
+    private val strings = source("src/main/res/values/strings.xml") + source("src/main/res/values/strings_subtitle_line_search.xml")
     private val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
     private val timingChrome = source("src/main/kotlin/com/vortx/android/player/SubtitleTimingChrome.kt")
     private val earBar = source("src/main/kotlin/com/vortx/android/player/SubtitleEarTimingBar.kt")
@@ -99,6 +100,34 @@ class SubtitleTimingChromeContractTest {
         assertTrue(list.contains("SubtitleTimingMemory.poolSubtitleKey(sub.id.toString())"))
         assertTrue(list.contains("subtitleTiming.isActive(file.subtitleKey)"))
         assertTrue(timingChrome.contains("R.string.subtitle_timing_b_fits"))
+    }
+
+    @Test fun theLinePickerSearchesItsLinesAndKeepsTheTvFocusTrap() {
+        val sheet = chrome.substringAfter("private fun SubtitleLinePickerSheet(").substringBefore("\n}\n")
+        assertTrue("the sheet keeps the TV focus trap", "tvOverlayFocusTrapModifier(isTvPlayer)" in sheet)
+        assertTrue("a search box over the lines", "OutlinedTextField(" in sheet)
+        // The rows are the picker's own (SubtitleLinePickerRowsTest checks what they hold): the sheet draws them,
+        // marks and focuses the one they name, and says so when they find nothing.
+        assertTrue("the rows come from the picker's search", "picker.rows(query, selected)" in sheet)
+        assertTrue("the list draws those rows", "itemsIndexed(rows.shown," in sheet)
+        assertFalse("never every line under a search", "itemsIndexed(lines" in sheet)
+        assertTrue("the marked row is the one the rows name", "line.index == rows.focus" in sheet)
+        assertTrue("focus goes to that row", "position == rows.focusPosition" in sheet)
+        assertTrue("a search with no match is the rows' to say", "if (rows.findsNothing)" in sheet)
+        // A remote is one press from the search wherever its focus is: Left from any line.
+        assertTrue("the search box can take focus", "modifier = Modifier.fillMaxWidth().focusRequester(searchFocus)" in sheet)
+        assertTrue("Left from a line goes to the search box", "focusProperties { left = searchFocus }" in sheet)
+        assertTrue("the box is named by its prompt", "strings.lineSearch" in sheet)
+        assertTrue("the clear control is named for TalkBack", "contentDescription = strings.lineSearchClear" in sheet)
+        assertTrue("a search with no match says so", "strings.lineNoMatch" in sheet)
+        assertTrue("TalkBack hears that nothing matches", "LiveRegionMode.Polite" in sheet)
+        assertTrue("the search survives a rotation", "rememberSaveable" in sheet)
+        assertTrue("Back clears a search before it closes the sheet",
+            Regex("""BackHandler\s*\{\s*if \(query""").containsMatchIn(sheet))
+        assertTrue("names and made-up words are never corrected", "autoCorrectEnabled = false" in sheet)
+        for (id in listOf("T_LINE_SEARCH", "T_LINE_SEARCH_CLEAR", "T_LINE_NO_MATCH")) {
+            assertTrue("$id is read from its resource", "R.string.${resourceName(id)}" in timingChrome)
+        }
     }
 
     @Test fun theNoticeIsOnePillOverThePictureAndNeverADialog() {

@@ -1073,7 +1073,7 @@ final class VortXSyncManager: ObservableObject {
             try ownerHistoryRead.originalRead.withActive {}
         } else {
             let checkpoint = try await initialRecovery.authenticatedCheckpoint(probe)
-            let remote = try document["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+            let remote = try VortxSyncSignpost.carrier(document["nativeSync"], as: VortxJSON.self)
             validatedSync = try VortxNativeSession.authenticatedAccountSync(scope: scope, ownerName: owner.name,
                 snapshot: checkpoint, nativeSync: remote, abi: VortxCABI())
         }
@@ -2104,9 +2104,7 @@ final class VortXSyncManager: ObservableObject {
                       try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
                 try cloudAuthority.withActive {}
                 let material = prepared?.material
-                let remoteNative = try document["nativeSync"].map {
-                    try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0))
-                }
+                let remoteNative = try VortxSyncSignpost.carrier(document["nativeSync"], as: VortxJSON.self)
                 if let material, hadCheckpoint || remoteNative != nil {
                     stage = "legacy_compatibility"
                     let reconciliation = try VortxNativeSession.validateLegacyCompatibility(scope: scope, ownerName: owners[0].name,
@@ -2166,7 +2164,7 @@ final class VortXSyncManager: ObservableObject {
                                                     ownerHistoryLocalCheckpointPreparation: self.makeOwnerHistoryLocalCheckpointPreparation(capture: capture, scope: scope))
                 do {
                     stage = "account_merge"
-                    let hostRemote = try document["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+                    let hostRemote = try VortxSyncSignpost.carrier(document["nativeHostPreferences"], as: VortxJSON.self)
                     let watchlists = try self.nativeLegacyWatchlists(document)
                     let websiteEvents = try Self.nativeWebsiteEvents(document)
                     let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(document)
@@ -2175,7 +2173,9 @@ final class VortXSyncManager: ObservableObject {
                         _ = try await session.dispatch([String(decoding: JSONEncoder().encode(action), as: UTF8.self)], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: material, hostRemote: hostRemote,
                             legacyWatchlists: watchlists, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, websiteBaseline: VortxNativeProfileEditHost.baselines(roster.profiles),
                             sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
-                            hostRemoteRaw: try OwnerHistoryExactJSON.Object(documentBytes)["nativeHostPreferences"])
+                            hostRemoteRaw: try VortxSyncSignpost.interval("SyncExactParse", { () throws -> OwnerHistoryExactJSON.Object in
+                                try OwnerHistoryExactJSON.Object(documentBytes)
+                            })["nativeHostPreferences"])
                     }
                     try cloudAuthority.withActive {}
                     guard self.isCurrent(capture), !Task.isCancelled, ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
@@ -3924,7 +3924,9 @@ final class VortXSyncManager: ObservableObject {
         let acctId = account?.id ?? ""
         let isV2 = stored.hasPrefix(VortXSyncCrypto.docV2Prefix)
         if !isV2, Self.sawDocV2(acctId) { return nil }             // legacy after v2 seen -> tamper
-        let pt = VortXSyncCrypto.openDocument(dataKey: dataKey, stored: stored, accountId: acctId, version: version)
+        let pt = VortxSyncSignpost.interval("SyncOpen") { () -> Data? in
+            VortXSyncCrypto.openDocument(dataKey: dataKey, stored: stored, accountId: acctId, version: version)
+        }
         if pt != nil, isV2 { Self.markSawDocV2(acctId) }           // this account is now on v2
         return pt
     }
@@ -3932,7 +3934,9 @@ final class VortXSyncManager: ObservableObject {
     private static func decodeDecryptedSyncDocument(_ plaintext: Data) throws -> [String: Any] {
         // Validate original numeric lexemes, duplicate keys and Unicode before Foundation can
         // round/drop them. Those values later become authenticated per-profile overlay witnesses.
-        return try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
+        return try VortxSyncSignpost.interval("SyncParse") { () throws -> [String: Any] in
+            try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
+        }
     }
 
     /// Download the full encrypted account file even when profile migration cannot mount.
@@ -4982,7 +4986,9 @@ final class VortXSyncManager: ObservableObject {
               SyncDocumentRevisionPolicy.next(after: baseRevision) == version,
               !hasPendingAccountDocApply(for: capture), let capturedDataKey = dataKey,
               let pt = plaintextData ?? (try? JSONSerialization.data(withJSONObject: obj)),
-              let ct = VortXSyncCrypto.sealDocument(dataKey: capturedDataKey, plaintext: pt, accountId: capturedAccountID, version: version, writeV2: writeV2) else {
+              let ct = VortxSyncSignpost.interval("SyncSeal", { () -> String? in
+                  VortXSyncCrypto.sealDocument(dataKey: capturedDataKey, plaintext: pt, accountId: capturedAccountID, version: version, writeV2: writeV2)
+              }) else {
             DiagnosticsLog.log("sync", "upload result=blocked stage=local_preflight")
             return .error
         }
@@ -5726,8 +5732,8 @@ final class VortXSyncManager: ObservableObject {
             }
             guard isCurrent(capture), sourceIsCurrent() else { return nil }
             try cloudAuthority.withActive {}
-            let remote = try doc["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
-            let hostRemote = try doc["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+            let remote = try VortxSyncSignpost.carrier(doc["nativeSync"], as: VortxJSON.self)
+            let hostRemote = try VortxSyncSignpost.carrier(doc["nativeHostPreferences"], as: VortxJSON.self)
             exportedDirtySettings = dirtySettings
             var globalEdits = try nativeGlobalEdits()
             exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
@@ -5738,7 +5744,9 @@ final class VortXSyncManager: ObservableObject {
             exportStage = "legacy_watchlists"
             let legacyWatchlists = try self.nativeLegacyWatchlists(doc)
             exportStage = "host_carrier_read"
-            let hostRemoteRaw = try OwnerHistoryExactJSON.Object(originalPlaintext)["nativeHostPreferences"]
+            let hostRemoteRaw = try VortxSyncSignpost.interval("SyncExactParse", { () throws -> OwnerHistoryExactJSON.Object in
+                try OwnerHistoryExactJSON.Object(originalPlaintext)
+            })["nativeHostPreferences"]
             exportStage = "native_merge"
             var receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
                                                                                legacyMaterial: prepared?.material, hostEdits: globalEdits, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, legacyWatchlists: legacyWatchlists,
@@ -5945,12 +5953,14 @@ final class VortXSyncManager: ObservableObject {
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: profileID) else { throw VortxNativeError.superseded }
         try cloudAuthority.withActive {}
         if standDownIfSuperseded, nativeDocumentCommitGeneration != commitGeneration { throw VortxNativeError.superseded }
-        let remote = try doc["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
-        let hostRemote = try doc["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+        let remote = try VortxSyncSignpost.carrier(doc["nativeSync"], as: VortxJSON.self)
+        let hostRemote = try VortxSyncSignpost.carrier(doc["nativeHostPreferences"], as: VortxJSON.self)
         let receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
             legacyMaterial: prepared?.material, websiteEvents: Self.nativeWebsiteEvents(doc), websiteAddonEvents: Self.nativeWebsiteAddonEvents(doc),
             legacyWatchlists: nativeLegacyWatchlists(doc), sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
-            hostRemoteRaw: try OwnerHistoryExactJSON.Object(originalPlaintext)["nativeHostPreferences"], publicationSource: cloudAuthority)
+            hostRemoteRaw: try VortxSyncSignpost.interval("SyncExactParse", { () throws -> OwnerHistoryExactJSON.Object in
+                try OwnerHistoryExactJSON.Object(originalPlaintext)
+            })["nativeHostPreferences"], publicationSource: cloudAuthority)
         try cloudAuthority.withActive {}
         let merged = receipt.presentation
         guard isCurrent(capture), ProfileStore.shared.activeID == profileID else { throw VortxNativeError.superseded }
@@ -7002,9 +7012,11 @@ final class VortXSyncManager: ObservableObject {
     /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
     /// account already runs is not a failure: wait for that exact operation, then upload this device and
     /// acknowledge the generation it captured, as flushBackgroundSync does, so the worker does not repeat
-    /// it. The wait is bounded (Android's manual sync uses the same 20 seconds) because the Settings screen
-    /// holds its Back button for the whole action; at the limit the request stays queued and the outcome is
-    /// `.pending`, never `.failed`.
+    /// it. The whole wait, this device's own upload included, is bounded (Android's manual sync uses the same
+    /// 20 seconds) because the Settings screen holds its Back button for the whole action; at the limit the
+    /// request stays queued and the outcome is `.pending`, never `.failed`. A slow own upload is never
+    /// cancelled: it keeps sending, and the queued request uploads after it only when it fails or an edit
+    /// arrived since it started.
     func pushThisDeviceForSyncNow(waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
         let capture = credentialAuthority.capture()
         let capturedDataKey = dataKey
@@ -7040,16 +7052,40 @@ final class VortXSyncManager: ObservableObject {
                 break
             }
             let generation = nativePushQueue.generation
-            var queued = false
-            let accepted = await syncUp(credentialCapture: capture, reportQueued: { () -> Void in queued = true })
-            deferralLogged = queued
+            let coverage = ManualUploadCoverage(generation)
+            // Its own task, so the limit (or leaving Settings) stops only this wait, never the upload.
+            let upload = Task { @MainActor () async -> ManualUploadResult in
+                var queued = false
+                let accepted = await self.syncUp(credentialCapture: capture, reportQueued: { () -> Void in queued = true })
+                // Acknowledge in the same turn the upload ends, before a worker waiting on it runs again,
+                // so that worker finds nothing left to upload.
+                if accepted, self.isCurrent(capture), self.dataKey == capturedDataKey {
+                    self.nativePushQueue.acknowledge(coverage.generation, accepted: true)
+                    if !self.nativePushQueue.hasPendingPush { self.nativeDurablePushPending = false }
+                }
+                return ManualUploadResult(accepted: accepted, queued: queued)
+            }
+            let answered = await Self.value(of: upload, upTo: deadline - clock.now)
             guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
-            if accepted {
-                nativePushQueue.acknowledge(generation, accepted: true)
-                if !nativePushQueue.hasPendingPush { nativeDurablePushPending = false }
+            guard let answered else {
+                // Still sending at the limit: queue this request, durably, so its worker uploads after the slow one
+                // if that one fails or the app closes first.
+                if !requestQueued {
+                    let editedSinceCapture = nativePushQueue.generation != generation
+                    nativeMutationDidCommit(credentialCapture: capture)
+                    // With no edit since the upload captured its generation, that request carries no edit of its
+                    // own: a slow upload that lands covers it too, so its worker does not send the same data again.
+                    if !editedSinceCapture { coverage.generation = nativePushQueue.generation }
+                }
+                outcome = .pending
+                break
+            }
+            deferralLogged = answered.queued
+            if answered.accepted {
                 outcome = .completed
                 break
             }
+            let queued = answered.queued
             // Another operation took the slot while this upload was suspended before claiming it.
             // syncUp already queued this request behind it; wait for that operation while time remains.
             guard queued else { break }
@@ -7060,6 +7096,30 @@ final class VortXSyncManager: ObservableObject {
             }
         }
         return outcome
+    }
+
+    /// What Sync now's own upload answered: accepted, or refused because another upload took the slot first.
+    private struct ManualUploadResult: Sendable { let accepted: Bool; let queued: Bool }
+    /// The generation Sync now's own upload acknowledges when it lands: the one it captured, or the edit-free request queued behind it at the limit.
+    @MainActor private final class ManualUploadCoverage { var generation: UInt64; init(_ generation: UInt64) { self.generation = generation } }
+
+    /// The task's value when it finishes within `limit`. Nil when the limit runs out first or the caller is
+    /// cancelled. Either way only the wait ends: the task keeps running, so a slow upload is never cut off.
+    nonisolated private static func value<Value: Sendable>(of task: Task<Value, Never>, upTo limit: Duration) async -> Value? {
+        let (answers, answer) = AsyncStream.makeStream(of: Value?.self)
+        Task { () async -> Void in
+            answer.yield(await task.value)
+            answer.finish()
+        }
+        let timer = Task { () async -> Void in
+            if limit > .zero { try? await Task.sleep(for: limit) }
+            answer.yield(nil)
+            answer.finish()
+        }
+        var iterator = answers.makeAsyncIterator()
+        let first = await iterator.next()
+        timer.cancel()
+        return first ?? nil
     }
 
     /// The user saw the three-way conflict prompt (shown only after accountHasSyncData() positively READ the
