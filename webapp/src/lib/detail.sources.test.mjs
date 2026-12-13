@@ -346,6 +346,25 @@ test("when the filters hide every source the title says so and offers Show anywa
   });
 });
 
+test("hiding them again after Show anyway closes the list it opened, leaving one way back", async () => {
+  await withSettings({ hideWords: "cam" }, async () => {
+    fixture(movie, async () => [titled("a", ["Film CAM", "Film HDCAM"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    const showControls = () => (host.innerHTML.match(/data-action="show-filtered"/g) ?? []).length;
+    await action("show-filtered");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1"]);
+    assert.equal(showControls(), 1, "one control while they are shown");
+    assert.match(host.innerHTML, /data-action="show-filtered">Hide them again</);
+    await action("show-filtered");
+    assert.equal(showControls(), 1, "one way to show them again");
+    assert.match(host.innerHTML, /data-action="show-filtered">Show anyway</);
+    assert.doesNotMatch(host.innerHTML, /stream-panel|source-tools/, "no empty list is left open");
+    await action("show-filtered");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1"], "Show anyway opens it again");
+  });
+});
+
 test("range and codec filters narrow the list only, count each choice, and reset for the next title", async () => {
   await withSettings({}, async () => {
     const f = fixture(movie, async () => [titled("a", ["Film 2160p DV HEVC", "Film 1080p HDR10 x264", "Film 1080p x265", "Film 720p"])]);
