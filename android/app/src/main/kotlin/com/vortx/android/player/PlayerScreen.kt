@@ -3488,12 +3488,12 @@ fun PlayerScreen(
             onApplyHdrToneMap = { engine.applyHdrToneMap() },
             // Skip-time editor: offered only for a submittable title (an IMDb id, not live), on either engine.
             onSubmitSkipTime = if (
-                com.vortx.android.player.extras.SkipEditPolicy.canEdit(
+                !currentPlayable.isTrailer && com.vortx.android.player.extras.SkipEditPolicy.canEdit(
                     isLiveContent = currentPlayable.isLive,
                     contentId = currentPlayable.mediaRef?.imdb ?: "",
                 )
             ) {
-                { showSkipEditor = true }
+                { if (withCurrentSubtitleOwnerState { true } && !sourceSwitchState.isSwitching) showSkipEditor = true }
             } else {
                 null
             },
@@ -3621,17 +3621,30 @@ fun PlayerScreen(
 
         // Skip-time editor overlay, drawn above the chrome. Opened from the Player Settings sheet for a
         // submittable title; seeded from the live playhead. Withheld in PiP (the tiny window is video-only).
-        val skipImdb = currentPlayable.mediaRef?.imdb
-        if (showSkipEditor && skipImdb != null && !pip.isInPip) {
-            com.vortx.android.player.extras.SkipSubmitEditor(
-                imdbId = skipImdb,
-                season = currentPlayable.mediaRef?.season,
-                episode = currentPlayable.mediaRef?.episode,
-                currentPositionMs = latestState.positionMs,
-                durationMs = latestState.durationMs,
-                emberAccent = emberAccent,
-                onDismiss = { showSkipEditor = false },
-            )
+        val skipMedia = currentPlayable.mediaRef
+        val skipImdb = skipMedia?.imdb
+        if (showSkipEditor && skipMedia != null && skipImdb != null && !pip.isInPip) {
+            key(playbackSessionKey, engine) {
+                com.vortx.android.player.extras.SkipSubmitEditor(
+                    isSeries = skipMedia.isSeries,
+                    imdbId = skipImdb,
+                    season = com.vortx.android.player.extras.skipSubmissionSeason(currentPlayable),
+                    episode = skipMedia.episode,
+                    currentPositionMs = latestState.positionMs,
+                    durationMs = latestState.durationMs,
+                    emberAccent = emberAccent,
+                    current = {
+                        showSkipEditor && !currentPlayable.isLive && !currentPlayable.isTrailer &&
+                            sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) &&
+                            sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                            builtEngine === engine && engineHolder.get() === engine &&
+                            !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+                            !stallError && !engine.state.value.hasError &&
+                            withCurrentSubtitleOwnerState { true } && originalPlaybackOwner?.isActive == true
+                    },
+                    onDismiss = { showSkipEditor = false },
+                )
+            }
         }
     }
 }

@@ -1,128 +1,132 @@
 package com.vortx.android.skip
 
-import android.util.Log
+import com.vortx.android.player.extras.SkipEditPolicy.Submission
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
 import org.json.JSONObject
+import java.net.URL
 
-/// Submission client for skip segments, the Kotlin port of `app/SourcesShared/SkipDBClient.swift`. A submit
-/// fires up to THREE legs concurrently:
-///  - skip.vortx.tv (our self-hosted, keyless worker): ALWAYS, no API key required. This is the
-///    authoritative leg; overall success means our worker accepted the segment. VortX edge-signed.
-///  - api.skipdb.tv (the community database we mirror reads from): best-effort, ONLY when the user has
-///    configured a skipdb.tv API key. A missing key or a community-side failure never blocks success.
-///  - the user's optional custom SkipDB-compatible provider: best-effort, ONLY when configured. A
-///    THIRD-PARTY host, so it is NOT VortX edge-signed.
-/// Reads are handled by [SkipTimestampService].
+/** A single explicit edit fans out only to the destinations shown in that editor. */
 object SkipDBClient {
+    private const val COMMUNITY = "https://api.skipdb.tv"
 
-    private const val TAG = "skipsubmit"
+    enum class Destination(val label: String) { PRIMARY("VortX"), COMMUNITY("Community"), CUSTOM("Custom") }
 
-    /// Thrown only when the authoritative skip.vortx.tv leg fails. Carries a user-facing message.
-    class SkipDBException(val code: Int, val serverMessage: String?) : Exception(
-        when (code) {
-            429 -> serverMessage ?: "Too many submissions, try again in a bit."
-            400 -> serverMessage ?: "That segment was rejected (check the times)."
-            else -> serverMessage ?: "Skip submission failed ($code)."
+    enum class Outcome(val label: String) {
+        SUBMITTED("submitted"), APPROVED("approved"), PENDING("pending review"),
+        DUPLICATE("already approved"), CONFLICT("overlapping edit"), INVALID("check segment"),
+        LIMITED("try later"), REJECTED("rejected"), UNCERTAIN("unconfirmed"), CANCELLED("cancelled"),
+    }
+
+    data class Receipt(val destination: Destination, val outcome: Outcome)
+
+    class Report(val receipts: List<Receipt>) {
+        val stored = receipts.any {
+            it.destination == Destination.PRIMARY && (it.outcome == Outcome.SUBMITTED || it.outcome == Outcome.APPROVED)
+        }
+        val message = receipts.joinToString("\n") { it.destination.label + " " + it.outcome.label }
+    }
+
+    class Destinations(val communityKey: String?, val customBase: String?, val customKey: String?) {
+        companion object {
+            fun configured() = Destinations(SkipConfig.skipDBKey(), CustomSkipProvider.baseURL(), SkipConfig.customSkipKey())
+        }
+
+        val enabled = buildList {
+            add(Destination.PRIMARY)
+            if (communityKey != null) add(Destination.COMMUNITY)
+            if (customBase != null) {
+                val endpoint = runCatching { URL(customBase) }.getOrNull()
+                val community = endpoint != null && endpoint.host.trimEnd('.').equals("api.skipdb.tv", ignoreCase = true) &&
+                    (endpoint.port == -1 || endpoint.port == 443) && endpoint.path.all { it == '/' }
+                if (communityKey == null || !community) add(Destination.CUSTOM)
+            }
+        }
+
+        fun summary(edit: Submission): String =
+            if (enabled.size > 1 && !edit.compatible) "Send to VortX only · Check length for other destinations"
+            else "Send to " + enabled.joinToString(" · ") { it.label }
+
+        fun matches(active: Destinations, leg: Destination) = when (leg) {
+            Destination.PRIMARY -> true
+            Destination.COMMUNITY -> communityKey == active.communityKey
+            Destination.CUSTOM -> customBase == active.customBase && customKey == active.customKey
+        }
+    }
+
+    /** Retain the worker's explicit nulls. Mirrors coerce null to zero, so omit absent fields there. */
+    private fun Submission.body(primary: Boolean) = JSONObject().apply {
+        put("imdb_id", imdbId)
+        put("segment_type", kind)
+        put("start_ms", startMs)
+        put("end_ms", endMs)
+        if (primary || season != null) put("season", season ?: JSONObject.NULL)
+        if (primary || episode != null) put("episode", episode ?: JSONObject.NULL)
+        if (primary || durationMs != null) put("duration_ms", durationMs ?: JSONObject.NULL)
+    }.toString()
+
+    private fun outcome(response: SkipHttp.Result): Outcome {
+        val reply = runCatching { JSONObject(response.body) }.getOrNull()
+        val status = reply?.opt("status")
+        return when (response.status) {
+            SkipHttp.CANCELLED -> Outcome.CANCELLED
+            0 -> Outcome.UNCERTAIN
+            400, 422 -> Outcome.INVALID
+            409 -> when {
+                status == "already_approved" -> Outcome.DUPLICATE
+                (reply?.opt("conflicting_segment_id") as? Number)?.toLong()?.let { it > 0 } == true -> Outcome.CONFLICT
+                else -> Outcome.REJECTED
+            }
+            429 -> Outcome.LIMITED
+            in 200..299 -> when {
+                reply?.opt("ok") == false || reply?.opt("error") is String -> Outcome.REJECTED
+                status == "approved" -> Outcome.APPROVED
+                status == "pending" -> Outcome.PENDING
+                status == "already_approved" -> Outcome.DUPLICATE
+                status == "failed" || status == "rejected" || status == "error" -> Outcome.REJECTED
+                status != null && status != "submitted" && status != "accepted" && status != "ok" -> Outcome.UNCERTAIN
+                response.status == 202 -> Outcome.PENDING
+                response.body.isEmpty() || reply?.opt("ok") == true || status != null -> Outcome.SUBMITTED
+                else -> Outcome.UNCERTAIN
+            }
+            else -> Outcome.REJECTED
+        }
+    }
+
+    internal suspend fun submit(
+        edit: Submission,
+        destinations: Destinations,
+        current: () -> Boolean,
+        configured: () -> Destinations = { Destinations.configured() },
+        transport: suspend (String, Map<String, String>, String, () -> Boolean) -> SkipHttp.Result = { url, headers, body, allowed ->
+            SkipHttp.request("POST", url, headers, body, SkipHttp.SUBMIT_TIMEOUT_MS, submissionAllowed = allowed)
         },
-    )
-
-    /// Shared body shape for both legs. `season`/`episode` are omitted (or sent as 0) for a film; both
-    /// endpoints treat either as "no episode". `segmentType` is intro|recap|outro|preview (credits map to
-    /// "outro" upstream of here). Mirrors Apple `SkipDBClient.SubmitRequest`.
-    data class SubmitRequest(
-        val imdbId: String,
-        val season: Int?,
-        val episode: Int?,
-        val segmentType: String,
-        val startMs: Int,
-        val endMs: Int,
-        val durationMs: Int?,
-    ) {
-        fun toJson(): String {
-            val o = JSONObject()
-            o.put("imdb_id", imdbId)
-            o.put("season", season ?: JSONObject.NULL)
-            o.put("episode", episode ?: JSONObject.NULL)
-            o.put("segment_type", segmentType)
-            o.put("start_ms", startMs)
-            o.put("end_ms", endMs)
-            o.put("duration_ms", durationMs ?: JSONObject.NULL)
-            return o.toString()
+    ): Report = supervisorScope {
+        suspend fun send(leg: Destination): Outcome {
+            val primary = leg == Destination.PRIMARY
+            if (edit.issue != null || (!primary && !edit.compatible)) return Outcome.INVALID
+            val allowed = { current() && (primary || (destinations.matches(configured(), leg) && current())) }
+            if (!allowed()) return Outcome.CANCELLED
+            val (url, key) = when (leg) {
+                Destination.PRIMARY -> SkipHttp.SUBMISSION_URL to null
+                Destination.COMMUNITY -> "$COMMUNITY/api/segments" to destinations.communityKey
+                Destination.CUSTOM -> (destinations.customBase + "/api/segments") to destinations.customKey
+            }
+            val endpoint = runCatching { URL(url) }.getOrNull() ?: return Outcome.INVALID
+            if (endpoint.userInfo != null || endpoint.ref != null || endpoint.query != null) return Outcome.INVALID
+            val headers = if (key == null) emptyMap() else mapOf("Authorization" to "Bearer $key")
+            return try {
+                outcome(transport(url, headers, edit.body(primary), allowed))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A timed-out POST may have arrived. Never retry it implicitly or surface raw errors.
+                Outcome.UNCERTAIN
+            }
         }
-    }
-
-    /// Submit to all databases. Throws [SkipDBException] only when the authoritative skip.vortx.tv leg
-    /// fails; the community + custom legs are best-effort and their outcome is logged but never surfaced.
-    /// Mirrors Apple `SkipDBClient.submit`.
-    ///
-    /// Uses [supervisorScope], NOT [kotlinx.coroutines.coroutineScope]: the authoritative vortx leg can
-    /// throw, and under a plain coroutineScope that failure would cancel the sibling community/custom
-    /// children mid-flight, so the best-effort legs would NOT always run to completion, exactly when the
-    /// primary fails. A SupervisorJob keeps the children independent, so the community/custom legs still
-    /// finish while the vortx failure is surfaced via its own `await()`, matching Apple's async-let, where
-    /// the best-effort legs are awaited independently and always complete.
-    suspend fun submit(req: SubmitRequest) = supervisorScope {
-        // Run all legs concurrently. The community + custom legs are gated on their own config.
-        val vortx = async { submitToVortX(req) }
-        val community = async { submitToCommunity(req) }
-        val custom = async { submitToCustom(req) }
-        // The best-effort legs never throw; await them so their tasks complete and log (a vortx failure
-        // cannot cancel them under supervisorScope).
-        community.await()
-        custom.await()
-        // Authoritative leg: propagate its failure to the caller.
-        vortx.await()
-    }
-
-    /// Our keyless worker. No Authorization header; VortX edge-signed by [SkipHttp].
-    private suspend fun submitToVortX(req: SubmitRequest) {
-        val res = SkipHttp.request(
-            method = "POST",
-            urlString = "https://skip.vortx.tv/skip/contribute",
-            body = req.toJson(),
-            timeoutMs = SkipHttp.SUBMIT_TIMEOUT_MS,
-        )
-        if (res.status == 0) throw SkipDBException(res.status, null)
-        if (res.status !in 200..299) {
-            // Errors come back as {"ok": false, "error": "..."}; surface the message ONLY when `error` is a
-            // genuine JSON string (Apple's `JSONValue.stringValue` returns nil for a bool/number, falling
-            // back to the generic per-code message), so a non-string `error` value does not leak here.
-            val msg = runCatching {
-                val o = JSONObject(res.body)
-                if (o.has("error") && o.get("error") is String) o.getString("error").ifBlank { null } else null
-            }.getOrNull()
-            throw SkipDBException(res.status, msg)
-        }
-    }
-
-    /// The community skipdb.tv leg. Best-effort: no key means no submission and no error; any failure is
-    /// logged, not thrown. We give back to the database we read from when the user opts in with a key.
-    private suspend fun submitToCommunity(req: SubmitRequest) {
-        val key = SkipConfig.skipDBKey() ?: return // no key: silently skip, our worker has it
-        val res = SkipHttp.request(
-            method = "POST",
-            urlString = "https://api.skipdb.tv/api/segments",
-            headers = mapOf("Authorization" to "Bearer $key"),
-            body = req.toJson(),
-            timeoutMs = SkipHttp.SUBMIT_TIMEOUT_MS,
-        )
-        if (!res.isSuccess) Log.i(TAG, "skipdb.tv submit returned ${res.status} (best-effort, ignored)")
-    }
-
-    /// The user's optional custom SkipDB-compatible leg. Best-effort, exactly like the community leg. NOT
-    /// VortX edge-signed: third-party host.
-    private suspend fun submitToCustom(req: SubmitRequest) {
-        val base = CustomSkipProvider.baseURL() ?: return // no/invalid URL: silently skip
-        val headers = SkipConfig.customSkipKey()?.let { mapOf("Authorization" to "Bearer $it") } ?: emptyMap()
-        val res = SkipHttp.request(
-            method = "POST",
-            urlString = "$base/api/segments",
-            headers = headers,
-            body = req.toJson(),
-            timeoutMs = SkipHttp.SUBMIT_TIMEOUT_MS,
-        )
-        if (!res.isSuccess) Log.i(TAG, "custom skip provider submit returned ${res.status} (best-effort, ignored)")
+        Report(destinations.enabled.map { leg -> async { Receipt(leg, send(leg)) } }.awaitAll())
     }
 
     /// Remove the cached VortX skip entry for an episode so the next fetch picks up the submission. Mirrors

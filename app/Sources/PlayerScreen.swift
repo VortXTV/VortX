@@ -972,6 +972,7 @@ private struct PlayerSkipEditorLayout: View {
     let typeControls: () -> AnyView
     let timeControls: () -> AnyView
     let actions: () -> AnyView
+    let note: String?
     let error: String?
 
     var body: some View {
@@ -995,6 +996,10 @@ private struct PlayerSkipEditorLayout: View {
                 PlayerSkipEditorSection(content: actions)
             }
             #endif
+            if let note {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let error {
                 Text(error).font(.caption2).foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -2288,7 +2293,8 @@ struct PlayerScreen: View {
     @State private var skipDBEditEnd: Double = 30
     @State private var skipDBSubmitting = false
     @State private var skipDBSubmitResult: Bool? = nil
-    @State private var skipDBSubmitError: String? = nil
+    @State private var skipDBReceipt: String?
+    @State private var skipDBEditor: SkipDBClient.Editor?
     @State private var skipDBSubmittedKeys: Set<String> = []
     @State private var skipDBPreviewing = false
     @State private var skipDBPreviewReturnPosition: Double?
@@ -11150,7 +11156,13 @@ struct PlayerScreen: View {
         skipDBEditType = .intro
         skipDBShowEndTime = true
         skipDBSubmitResult = nil
-        skipDBSubmitError = nil
+        skipDBReceipt = nil
+        skipDBSubmitting = false
+        skipDBEditor = nil
+        if let load = coordinator.player?.activeLoadToken, let meta = curMeta {
+            skipDBEditor = .init(meta: meta, load: load, session: playbackSessionID,
+                                 sourceGeneration: sourceSwitchGeneration, episodeGeneration: episodeSwitchGeneration)
+        }
         skipDBPreviewing = false
     }
 
@@ -11163,12 +11175,39 @@ struct PlayerScreen: View {
         return secs
     }
 
+    private func skipSubmission(_ meta: PlaybackMeta) -> SkipEditPolicy.Submission {
+        .init(mediaType: meta.type, imdbId: meta.libraryId, season: meta.season, episode: meta.episode,
+              kind: skipDBEditType.rawValue, startSeconds: skipDBEditStart,
+              endSeconds: !skipDBShowEndTime && duration > 0 ? duration : skipDBEditEnd,
+              durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: duration,
+                  fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds))
+    }
+
+    private func skipDBCurrent(_ editor: SkipDBClient.Editor) -> Bool {
+        showSkipDBEdit && skipDBEditor?.id == editor.id && !playbackExited && !isLive && !isTrailer
+            && !hasUncommittedIssuedMedia && !persistenceBlockedForExit && pendingAdvance == nil && supersededAdvance == nil
+            && assetSanityAttempt.isAccepted(owner: editor.load)
+            && curMeta == editor.meta && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            && editor.owns(load: coordinator.player?.activeLoadToken, session: playbackSessionID,
+                           sourceGeneration: sourceSwitchGeneration, episodeGeneration: episodeSwitchGeneration)
+    }
+
+    private func skipDBIssue(_ meta: PlaybackMeta) -> String? {
+        guard let editor = skipDBEditor, meta == editor.meta, skipDBCurrent(editor) else { return "Reopen the editor for this source." }
+        return skipSubmission(meta).issue
+    }
+
+    private func skipDBSummary(_ meta: PlaybackMeta) -> String? {
+        skipDBEditor?.destinations.summary(for: skipSubmission(meta))
+    }
+
     private func skipDBEditBar(meta: PlaybackMeta) -> PlayerSkipEditorLayout {
         PlayerSkipEditorLayout(
             typeControls: { skipDBEditTypeControls(meta: meta) },
             timeControls: { skipDBEditTimeControls() },
             actions: { skipDBEditActions(meta: meta) },
-            error: skipDBSubmitError
+            note: skipDBReceipt ?? skipDBSummary(meta),
+            error: skipDBIssue(meta)
         )
     }
 
@@ -11179,12 +11218,12 @@ struct PlayerScreen: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.45))
                 Menu {
-                    ForEach(SkipDBSubmitView.SegmentType.allCases) { t in
+                    ForEach(SkipDBSubmitView.SegmentType.available(in: meta.type)) { t in
                         Button {
                             skipDBEditType = t
                             skipDBSubmitResult = nil
-                            skipDBSubmitError = nil
-                            if t == .outro {
+                            skipDBReceipt = nil
+                            if t == .outro && duration.isFinite && duration > 0 {
                                 skipDBShowEndTime = false
                                 skipDBEditEnd = duration > 0 ? duration : skipDBEditEnd
                             } else {
@@ -11214,6 +11253,7 @@ struct PlayerScreen: View {
                     }
                 }
             }
+            .disabled(skipDBSubmitting)
         )
     }
 
@@ -11223,13 +11263,13 @@ struct PlayerScreen: View {
             HStack(spacing: 6) {
                 skipDBTimeControl(label: "Start", seconds: $skipDBEditStart, isEnd: false)
 
-                if skipDBEditType == .outro && !skipDBShowEndTime {
+                if skipDBEditType == .outro && !skipDBShowEndTime && duration.isFinite && duration > 0 {
                     Button {
                         skipDBShowEndTime = true
                     } label: {
                         HStack(spacing: 4) {
                             Text("End").font(.caption2).foregroundStyle(.white.opacity(0.5))
-                            Text("episode end")
+                            Text("stream end")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.white.opacity(0.35))
                             Image(systemName: "plus.circle")
@@ -11249,7 +11289,7 @@ struct PlayerScreen: View {
 
                     skipDBTimeControl(label: "End", seconds: $skipDBEditEnd, isEnd: true)
 
-                    if skipDBEditType == .outro {
+                    if skipDBEditType == .outro && duration.isFinite && duration > 0 {
                         Button {
                             skipDBShowEndTime = false
                             skipDBEditEnd = duration > 0 ? duration : skipDBEditEnd
@@ -11259,7 +11299,7 @@ struct PlayerScreen: View {
                                 .foregroundStyle(.white.opacity(0.5))
                         }
                         .buttonStyle(.plain)
-                        .skipDBTooltip("Use episode end instead")
+                        .skipDBTooltip("Use stream end instead")
                     }
 
                     if skipDBEditType == .intro, let estimateMs = skipDBIntroEstimateMs {
@@ -11282,6 +11322,9 @@ struct PlayerScreen: View {
                     }
                 }
             }
+            .disabled(skipDBSubmitting)
+            .onValueChange(of: skipDBEditStart) { _ in skipDBReceipt = nil; skipDBSubmitResult = nil }
+            .onValueChange(of: skipDBEditEnd) { _ in skipDBReceipt = nil; skipDBSubmitResult = nil }
         )
     }
 
@@ -11338,13 +11381,16 @@ struct PlayerScreen: View {
                 if skipDBSubmitting {
                     ProgressView().controlSize(.small).tint(Theme.Palette.accent).padding(.horizontal, 4)
                 } else if skipDBSubmitResult == true {
-                    Label("Submitted!", systemImage: "checkmark.circle.fill")
+                    Label("Submitted", systemImage: "checkmark.circle.fill")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.green)
-                        .onTapGesture { skipDBSubmitResult = nil }
+                        .onTapGesture { skipDBSubmitResult = nil; skipDBReceipt = nil }
+                } else if skipDBReceipt != nil {
+                    Button("Edit") { skipDBReceipt = nil; skipDBSubmitResult = nil }
+                        .font(.caption.weight(.semibold))
                 } else {
                     Button {
-                        Task { await doSkipDBSubmit(meta: meta) }
+                        doSkipDBSubmit(meta: meta)
                     } label: {
                         Text(alreadySubmitted ? "Resubmit" : "Submit")
                             .font(.caption.weight(.semibold))
@@ -11353,7 +11399,7 @@ struct PlayerScreen: View {
                             .background(alreadySubmitted ? Color.yellow : Color.white, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(skipDBEditStart >= skipDBEditEnd)
+                    .disabled(skipDBIssue(meta) != nil)
                 }
 
                 Button {
@@ -11429,6 +11475,7 @@ struct PlayerScreen: View {
     }
 
     private func skipDBFormatTime(_ sec: Double) -> String {
+        guard sec.isFinite, sec <= Double(Int32.max) else { return "–" }
         let total = max(0, sec)
         let m = Int(total) / 60
         let s = total - Double(m * 60)
@@ -11459,38 +11506,27 @@ struct PlayerScreen: View {
         }
     }
 
-    /// Submit the edited segment. Always goes keyless to skip.vortx.tv; also to skipdb.tv when the
-    /// user has a community key (best-effort, handled inside SkipDBClient). Credits map to "outro"
-    /// via the editor's SegmentType raw value.
-    private func doSkipDBSubmit(meta: PlaybackMeta) async {
+    /// Submit the edited segment. Freeze the draft at the tap, before scheduling any work.
+    private func doSkipDBSubmit(meta: PlaybackMeta) {
+        guard let editor = skipDBEditor, !skipDBSubmitting, skipDBReceipt == nil, skipDBIssue(meta) == nil else { return }
+        let request = skipSubmission(meta)
+        let cut = duration
         skipDBSubmitting = true
-        skipDBSubmitError = nil
-        let effectiveEnd = (!skipDBShowEndTime && duration > 0) ? duration : skipDBEditEnd
-        let req = SkipDBClient.SubmitRequest(
-            imdb_id: meta.libraryId,
-            season: meta.season,
-            episode: meta.episode,
-            segment_type: skipDBEditType.rawValue,
-            start_ms: Int(skipDBEditStart * 1000),
-            end_ms: Int(effectiveEnd * 1000),
-            duration_ms: SkipEditPolicy.submissionDurationMs(
-                playerDurationSeconds: duration,
-                fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds)
-        )
-        do {
-            try await SkipDBClient.submit(req)
-            await SkipDBClient.invalidateCache(imdbId: meta.libraryId, season: meta.season,
-                                               episode: meta.episode, durationSeconds: duration)
-            let key = "\(meta.libraryId):\(meta.season ?? 0):\(meta.episode ?? 0):\(skipDBEditType.rawValue)"
-            skipDBSubmittedKeys.insert(key)
-            skipDBSubmitResult = true
-            invalidateSkipLookup()
-            fetchSkipTimestamps()
-        } catch {
-            skipDBSubmitResult = false
-            skipDBSubmitError = error.localizedDescription
+        Task { @MainActor in
+            let report = await SkipDBClient.submit(request, to: editor.destinations, current: { skipDBCurrent(editor) })
+            guard skipDBCurrent(editor) else { return }
+            if report.stored {
+                await SkipDBClient.invalidateCache(imdbId: meta.libraryId, season: meta.season,
+                                                   episode: meta.episode, durationSeconds: cut)
+                guard skipDBCurrent(editor) else { return }
+                skipDBSubmittedKeys.insert("\(meta.libraryId):\(meta.season ?? 0):\(meta.episode ?? 0):\(request.kind)")
+                invalidateSkipLookup()
+                fetchSkipTimestamps()
+            }
+            skipDBSubmitResult = report.stored
+            skipDBReceipt = report.message
+            skipDBSubmitting = false
         }
-        skipDBSubmitting = false
     }
     #endif
 

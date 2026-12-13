@@ -5,6 +5,8 @@ import SwiftUI
 /// scrub to the right point and tap Submit. The inline `skipDBEditBar` in PlayerScreen is the primary
 /// editor on iOS/Mac; this sheet shares the `SegmentType` enum and stays available as a form-based path.
 struct SkipDBSubmitView: View {
+    let mediaType: String
+    let isCurrent: @MainActor () -> Bool
     let imdbId: String
     let season: Int?
     let episode: Int?
@@ -23,10 +25,15 @@ struct SkipDBSubmitView: View {
     @State private var endSec: Double
     @State private var submitting = false
     @State private var submitResult: SubmitResult?
+    @State private var destinations: SkipDBClient.Destinations?
+    @State private var presentation = UUID()
 
     enum SegmentType: String, CaseIterable, Identifiable {
         case intro, recap, outro, preview
         var id: String { rawValue }
+        static func available(in mediaType: String) -> [Self] {
+            allCases.filter { $0 != .recap || mediaType.lowercased() == "series" }
+        }
         var label: String {
             switch self {
             case .intro: "Intro"
@@ -38,13 +45,14 @@ struct SkipDBSubmitView: View {
     }
 
     enum SubmitResult {
-        case success
-        case failure(String)
+        case report(SkipDBClient.Report)
     }
 
-    init(imdbId: String, season: Int?, episode: Int?, episodeTitle: String,
+    init(mediaType: String, isCurrent: @escaping @MainActor () -> Bool, imdbId: String, season: Int?, episode: Int?, episodeTitle: String,
          currentTimeSec: Double, durationSec: Double,
          existingSegments: [SkipDBSegmentItem], onSubmitted: @escaping () -> Void) {
+        self.mediaType = mediaType
+        self.isCurrent = isCurrent
         self.imdbId = imdbId
         self.season = season
         self.episode = episode
@@ -55,7 +63,7 @@ struct SkipDBSubmitView: View {
         self.onSubmitted = onSubmitted
         // Pre-fill start to current playhead; end to start + 30s as a sane default.
         _startSec = State(initialValue: max(0, currentTimeSec))
-        _endSec   = State(initialValue: max(currentTimeSec + 30, currentTimeSec + 1))
+        _endSec = State(initialValue: min(max(0, currentTimeSec) + 30, durationSec > 0 ? durationSec : .infinity))
     }
 
     var body: some View {
@@ -74,11 +82,21 @@ struct SkipDBSubmitView: View {
                 }
                 #endif
                 episodeSection
-                if !existingSegments.isEmpty { existingSection }
-                inputSection
+                if !editableSegments.isEmpty { existingSection.disabled(submitting) }
+                inputSection.disabled(submitting)
                 submitSection
             }
             .formStyle(.grouped)
+            .onAppear {
+                presentation = UUID()
+                destinations = .configured()
+                submitting = false
+                submitResult = nil
+            }
+            .onDisappear { destinations = nil }
+            .onValueChange(of: selectedType) { _ in submitResult = nil }
+            .onValueChange(of: startSec) { _ in submitResult = nil }
+            .onValueChange(of: endSec) { _ in submitResult = nil }
             // navigationTitle + the cancellation ToolbarItem bridge into the single shared window
             // NSToolbar on macOS and crash in _insertNewItemWithItemIdentifier; iOS/tvOS only.
             #if !os(macOS)
@@ -113,9 +131,13 @@ struct SkipDBSubmitView: View {
         }
     }
 
+    private var editableSegments: [SkipDBSegmentItem] {
+        existingSegments.filter { SegmentType.available(in: mediaType).contains($0.skipDBType) }
+    }
+
     private var existingSection: some View {
         Section("Existing segments (tap to correct)") {
-            ForEach(existingSegments) { seg in
+            ForEach(editableSegments) { seg in
                 Button {
                     selectedType = seg.skipDBType
                     startSec = seg.startSec
@@ -140,7 +162,7 @@ struct SkipDBSubmitView: View {
     private var inputSection: some View {
         Section {
             Picker("Type", selection: $selectedType) {
-                ForEach(SegmentType.allCases) { t in
+                ForEach(SegmentType.available(in: mediaType)) { t in
                     Text(t.label).tag(t)
                 }
             }
@@ -162,8 +184,10 @@ struct SkipDBSubmitView: View {
 
     private var submitSection: some View {
         Section {
+            if let destinations { Text(destinations.summary(for: edit)) }
+            if let issue = edit.issue { Text(issue).foregroundStyle(.red) }
             Button {
-                Task { await doSubmit() }
+                doSubmit()
             } label: {
                 HStack {
                     Spacer()
@@ -176,20 +200,8 @@ struct SkipDBSubmitView: View {
                     Spacer()
                 }
             }
-            .disabled(submitting || startSec >= endSec)
-
-            if let result = submitResult {
-                switch result {
-                case .success:
-                    Label("Submitted, thank you!", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                case .failure(let msg):
-                    Label(msg, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                }
-            }
-        } footer: {
-            Text("Submissions feed VortX's own skip database and help everyone on the title.")
+            .disabled(submitting || destinations == nil || !isCurrent() || edit.issue != nil || submitResult != nil)
+            if case .report(let report) = submitResult { Text(report.message) }
         }
     }
 
@@ -214,34 +226,37 @@ struct SkipDBSubmitView: View {
 
     // MARK: - Submit
 
-    private func doSubmit() async {
+    private var edit: SkipEditPolicy.Submission {
+        .init(mediaType: mediaType, imdbId: imdbId, season: season, episode: episode, kind: selectedType.rawValue,
+              startSeconds: startSec, endSeconds: endSec,
+              durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: durationSec, fallbackRuntimeSeconds: nil))
+    }
+
+    private func doSubmit() {
+        let draft = edit
+        let id = presentation
+        let current: @MainActor () -> Bool = { presentation == id && destinations != nil && isCurrent() }
+        guard let destinations, current(), !submitting, submitResult == nil, draft.issue == nil else { return }
         submitting = true
-        submitResult = nil
-        let req = SkipDBClient.SubmitRequest(
-            imdb_id: imdbId,
-            season: season,
-            episode: episode,
-            segment_type: selectedType.rawValue,
-            start_ms: Int(startSec * 1000),
-            end_ms: Int(endSec * 1000),
-            duration_ms: durationSec > 0 ? Int(durationSec * 1000) : nil
-        )
-        do {
-            try await SkipDBClient.submit(req)
-            await SkipDBClient.invalidateCache(imdbId: imdbId, season: season,
-                                               episode: episode, durationSeconds: durationSec)
-            submitResult = .success
-            onSubmitted()
-        } catch {
-            submitResult = .failure(error.localizedDescription)
+        Task { @MainActor in
+            let report = await SkipDBClient.submit(draft, to: destinations, current: current)
+            guard current() else { return }
+            if report.stored {
+                await SkipDBClient.invalidateCache(imdbId: imdbId, season: season,
+                                                   episode: episode, durationSeconds: durationSec)
+                guard current() else { return }
+            }
+            submitting = false
+            submitResult = .report(report)
+            if report.stored { onSubmitted() }
         }
-        submitting = false
     }
 
     // MARK: - Helpers
 
     private func formatTime(_ sec: Double) -> String {
-        let s = max(0, Int(sec))
+        guard sec.isFinite, sec >= 0, sec <= Double(Int32.max) else { return "–" }
+        let s = Int(sec)
         return String(format: "%d:%02d", s / 60, s % 60)
     }
 }
