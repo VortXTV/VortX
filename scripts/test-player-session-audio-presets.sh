@@ -5,8 +5,8 @@ preset_root="$(cd "$preset_script_dir/.." && pwd)"
 mkdir -p "$preset_root/app/build"
 preset_receipt="$(mktemp -d "$preset_root/app/build/player-session-audio-presets.XXXXXX")"
 preset_phase="input-conservation"
-# The one recipe table (Normal, Dialogue, Night) the Swift test replays; scripts/tests/test_audio_recipe_twins.py
-# pins the Kotlin enum and the Android mpv seam to the same file.
+# The one recipe table (Normal, Dialogue, Night) the Swift test replays; scripts/tests/test_audio_recipe_twins.py,
+# run below, pins the Kotlin enum, the Android mpv seam and its host harness to the same file.
 preset_recipes="$preset_root/scripts/tests/fixtures/audio-recipes-v1.json"
 preset_sources=(
   "$preset_recipes"
@@ -17,6 +17,7 @@ preset_sources=(
   "$preset_root/app/Tests/PlayerSessionAudioPresetTests.swift"
   "$preset_root/scripts/test-player-session-audio-presets.sh"
   "$preset_root/scripts/test-apple-playback-recovery.sh"
+  "$preset_root/scripts/tests/test_audio_recipe_twins.py"
 )
 preset_finish() {
   local preset_status=$?
@@ -56,6 +57,10 @@ export VECLIB_MAXIMUM_THREADS=1
 export SWIFTPM_MAXIMUM_CONCURRENT_OPERATIONS=1
 export UV_THREADPOOL_SIZE=1
 printf 'compiler_jobs=1\ncompiler_threads=1\nOMP_NUM_THREADS=1\nVECLIB_MAXIMUM_THREADS=1\nSWIFTPM_MAXIMUM_CONCURRENT_OPERATIONS=1\nUV_THREADPOOL_SIZE=1\nprivate_module_cache=%s\n' "$preset_receipt/module-cache" > "$preset_receipt/resources.txt"
+# Source and fixture checks only. CI reaches this runner through scripts/test-apple-playback-recovery.sh, so the
+# Android seam, its harness, the Kotlin numbers and both menus' player names are checked on every Apple run.
+preset_phase="recipe-twins"
+nice -n 15 python3 -B "$preset_root/scripts/tests/test_audio_recipe_twins.py" 2>&1 | tee "$preset_receipt/recipe-twins.log"
 preset_phase="source-contracts-and-extraction"
 node --input-type=module - "$preset_root" "$preset_receipt" <<'NODE' 2>&1 | tee "$preset_receipt/source-contracts.log"
 import assert from 'node:assert/strict';
