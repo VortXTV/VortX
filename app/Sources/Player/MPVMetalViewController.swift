@@ -793,6 +793,17 @@ private final class TVOSMemorySampleThrottle: @unchecked Sendable {
 }
 #endif
 
+#if os(macOS)
+private enum MacVolumeHeadroom {
+    static func levels(maximum: Double, format: String?, spdif: String?, volume: Double, audible: Bool) -> [Int] {
+        guard audible, maximum.isFinite, spdif == "", let format,
+              ["s16", "s16p", "s32", "s32p", "float", "floatp", "double", "doublep"].contains(format),
+              [100.0, 110, 120].contains(volume) else { return [] }
+        return [110, 120].filter { Double($0) <= maximum }
+    }
+}
+#endif
+
 final class MPVMetalViewController: PlatformViewController {
     private nonisolated let native = MPVNativeState()
     private nonisolated var nativeContext: MPVNativeHandle? { native.currentContext }
@@ -2206,6 +2217,9 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func invalidateLoadToken() {
+        #if os(macOS)
+        resetMacVolumeBoost()
+        #endif
         native.retireContributionLoad()
         retireSubtitleAlignment()
         resetSubtitleTimingSeam()
@@ -2626,6 +2640,9 @@ final class MPVMetalViewController: PlatformViewController {
     ) -> PlayerLoadToken {
         // A rejected replacement cannot lend its authority to the old seek-recovery source.
         guard admitsNativeLoad(url, preserving: preservingSeekEOFRecovery) else { return PlayerLoadToken() }
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return PlayerLoadToken() }
+        #endif
         // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
         native.retireContributionLoad()
         // Even a retry/rejected replacement retires work prepared before this new load intent.
@@ -5034,6 +5051,9 @@ final class MPVMetalViewController: PlatformViewController {
     func setAudioTrack(_ id: Int) {
         guard !startMuted else { return }
         guard TrackSelector.shouldApplyAudioSelection(id, to: tracks(ofType: "audio")) else { return }
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
         #if os(tvOS)
         armSeekCacheHold()   // an aid change triggers a demuxer refresh-seek that discards + re-reads the forward cache
         #endif
@@ -6577,15 +6597,81 @@ final class MPVMetalViewController: PlatformViewController {
     /// first frame or when nothing is open.
     var playbackPositionSeconds: Double { getDouble("time-pos") }
 
+    #if os(macOS)
+    // Explicitly chosen for the current load only. Never raise volume-max or
+    // restore a boost from preferences, a previous load or an output change.
+    private(set) var macVolumeBoost: Int?
+
+    var macVolumeLevels: [Int] {
+        guard !startMuted, let owner = activeLoadToken, callbackLoadToken(requiresLoadedFile: true) == owner,
+              getDouble("volume") == Double(macVolumeBoost ?? 100) else { return [] }
+        return MacVolumeHeadroom.levels(maximum: getDouble("options/volume-max"),
+            format: getString("audio-out-params/format"), spdif: getString("audio-spdif"),
+            volume: Double(macVolumeBoost ?? 100), audible: getString("mute") == "no" &&
+                getInt("audio-out-params/channel-count") > 0 && getInt("audio-out-params/samplerate") > 0)
+    }
+
+    func macVolumeChoices(playerVolume: Double, muted: Bool) -> [Int] {
+        let levels = playerVolume == 100 && !muted ? macVolumeLevels : []
+        guard !levels.isEmpty || macVolumeBoost != nil else { return [] }
+        return [100] + levels
+    }
+
+    @discardableResult
+    func setMacVolumeLevel(_ level: Int, owner: PlayerLoadToken) -> Bool {
+        guard let handle = mpv, activeLoadToken == owner, callbackLoadToken(requiresLoadedFile: true) == owner
+        else { return false }
+        if level == 100 { return resetMacVolumeBoost() }
+        guard macVolumeLevels.contains(level),
+              mpv_set_property_string(handle, "volume", String(level)) >= 0 else { return false }
+        macVolumeBoost = level
+        guard getDouble("volume") == Double(level), activeLoadToken == owner else {
+            resetMacVolumeBoost()
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func resetMacVolumeBoost() -> Bool {
+        guard macVolumeBoost != nil else { return true }
+        guard let handle = mpv else { macVolumeBoost = nil; return true }
+        guard let raw = getString("volume"), let current = Double(raw), current.isFinite, current >= 0 else {
+            // Keep revocation pending. An unreadable level may already be quieter.
+            setFlag("mute", true)
+            return false
+        }
+        if current <= 100 {
+            macVolumeBoost = nil
+            return true
+        }
+        guard mpv_set_property_string(handle, "volume", "100") >= 0,
+              getDouble("volume") == 100 else {
+            setFlag("mute", true)
+            return false
+        }
+        macVolumeBoost = nil
+        return true
+    }
+    #endif
+
     /// Live audio volume on mpv's 0...100 scale (`volume` property; 100 = source level). Clamped 0...100.
     /// Independent of `mute`, so the chrome can restore the level after an unmute.
     func setVolume(_ volume0to100: Double) {
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
         let v = max(0, min(100, volume0to100))
         setString("volume", String(format: "%.0f", v))
     }
 
     /// Mute / unmute the live audio output (mpv `mute`) without disturbing the `volume` level.
-    func setMuted(_ muted: Bool) { setFlag("mute", muted) }
+    func setMuted(_ muted: Bool) {
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
+        setFlag("mute", muted)
+    }
 
     /// Whether VideoToolbox hardware decoding is currently requested (the player's Decoder option).
     private(set) var hardwareDecoding = true
@@ -6691,6 +6777,9 @@ final class MPVMetalViewController: PlatformViewController {
     /// `channelPolicy` reads `AudioOutputMode.current`, so persisting first makes it reflect `mode`.
     /// Setting `audio-spdif` to "" (when leaving Passthrough) tells mpv to decode to PCM again.
     func setAudioOutputMode(_ mode: AudioOutputMode) {
+        #if os(macOS)
+        guard resetMacVolumeBoost() else { return }
+        #endif
         // Determine effective bitstream intent first, preserving tvOS's decoded-PCM safety fallback.
         #if os(tvOS)
         let spdif: String? = nil
@@ -7801,6 +7890,14 @@ final class MPVMetalViewController: PlatformViewController {
                     if !self.startMuted, self.probeChannel.description != "trailer" {
                         self.pollNegotiatedAudio(loadToken: loadedToken, attemptsRemaining: 10)
                     }
+                #if os(macOS)
+                case MPV_EVENT_AUDIO_RECONFIG:
+                    guard let owner = self.callbackLoadToken(requiresLoadedFile: true) else { break }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.activeLoadToken == owner else { return }
+                        self.resetMacVolumeBoost()
+                    }
+                #endif
                 case MPV_EVENT_VIDEO_RECONFIG:
                     // The video output was (re)configured for the now-current file/params. This EVENT is
                     // not value-coalesced like the sig-peak property observer, so it fires reliably on

@@ -23,7 +23,77 @@ function block(source, marker) {
   if (depth) throw new Error('Unbalanced declaration');
   return source.slice(start, end);
 }
-const policy = block(text, 'private struct PlayerVideoTouchPolicy<');
+const mpv = fs.readFileSync(path.join(repo, 'app/Sources/Player/MPVMetalViewController.swift'), 'utf8');
+const mockVolume = `
+private typealias PlayerLoadToken = Int
+private final class FakeVolumeEngine {
+    var activeLoadToken: Int? = 8
+    var mpv: Int? = 1
+    var macVolumeBoost: Int?
+    var volume = 100.0
+    var simulateBadRead = false
+    var badRead: String?
+    var startMuted = false
+    var muted = false
+    var bitstream = ""
+    var accepted = true
+    var writes: [String] = []
+    func callbackLoadToken(requiresLoadedFile: Bool) -> Int? { activeLoadToken }
+    func getDouble(_ key: String) -> Double { key == "volume" ? volume : 120 }
+    func getInt(_ key: String) -> Int { 2 }
+    func getString(_ key: String) -> String? {
+        switch key {
+        case "volume": return simulateBadRead ? badRead : String(volume)
+        case "audio-out-params/format": return "float"
+        case "audio-spdif": return bitstream
+        case "mute": return muted ? "yes" : "no"
+        default: return nil
+        }
+    }
+    func setFlag(_ key: String, _ value: Bool) { precondition(key == "mute"); muted = value }
+    func mpv_set_property_string(_ handle: Int, _ name: String, _ value: String) -> Int {
+        precondition(name == "volume"); writes.append(value)
+        if !accepted { return -1 }
+        volume = Double(value)!
+        return 0
+    }
+    ${block(mpv, 'var macVolumeLevels:')}
+    ${block(mpv, 'func macVolumeChoices(')}
+    ${block(mpv, 'func setMacVolumeLevel(')}
+    @discardableResult
+    ${block(mpv, 'private func resetMacVolumeBoost(')}
+}`;
+const policy = [
+  mockVolume,
+  block(text, 'private struct PlayerVideoTouchPolicy<'),
+  block(text, 'private enum PlayerPictureAdjustment'),
+  block(text, 'private struct PlayerBrightnessLease'),
+  block(text, 'private struct PlayerMomentaryKey'),
+  block(mpv, 'private enum MacVolumeHeadroom'),
+].join('\n');
+for (const line of ['allowedScrollTypesMask = .all', 'swipe.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]',
+  'ownership.claimSwipe()', 'recognizer.state == .ended', 'cancelAdjustment()', 'PlayerPictureAdjustment.pointerStep',
+  'UIApplication.willResignActiveNotification', 'IOSPlaybackIdleTimer.restoreBrightness', '.keyDown, .keyUp',
+  'NSWindow.didResignKeyNotification', 'NSApplication.didResignActiveNotification', 'momentary.release(',
+  'beginHoldSpeed()', 'endHoldSpeed()', 'controller.setMacVolumeLevel(']) {
+  if (!text.includes(line)) throw Error('Missing gesture route: '+line);
+}
+for (const marker of ['func invalidateLoadToken()', 'private func loadFile(', 'func setAudioOutputMode(', 'func setMuted(']) {
+  if (!block(mpv, marker).includes('resetMacVolumeBoost()')) throw Error('Missing boost retirement at '+marker);
+}
+const menu = block(text, 'private var macVolumeRows:');
+if (menu.split('controller.macVolumeChoices(playerVolume: playerVolume, muted: playerMuted)').length !== 3) {
+  throw Error('Menu and activation must recheck actual boost choices');
+}
+const boost = block(mpv, 'func setMacVolumeLevel(');
+for (const line of ['macVolumeLevels', 'requiresLoadedFile: true', 'mpv_set_property_string', 'getDouble("volume")']) {
+  if (!boost.includes(line)) throw Error('Missing boost check: '+line);
+}
+const settings = fs.readFileSync(path.join(repo, 'app/SourcesiOS/iOSSettingsView.swift'), 'utf8');
+for (const body of [text, settings]) {
+  if (!body.includes('@AppStorage("vortx.player.verticalSwipes") private var verticalSwipes = false')) throw Error('Missing opt-in');
+}
+if (text.includes('MPVolumeView') || text.includes('setSystemVolume')) throw Error('Swipe must stay inside player volume');
 if (target.endsWith('PlayerScreen.swift')) {
   const view = block(text, '@MainActor private struct PlayerVideoInteractionSurface: UIViewRepresentable');
   for (const required of [

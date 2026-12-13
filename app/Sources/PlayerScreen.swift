@@ -13,13 +13,41 @@ import UIKit
 @MainActor private enum IOSPlaybackIdleTimer {
     static var lease = PlaybackIdleTimerLease<UUID>()
 
-    static func claim(_ owner: UUID) { lease.claim(owner) }
+    private static weak var adjustedScreen: UIScreen?
+    private static var brightness = PlayerBrightnessLease()
+
+    static func claim(_ owner: UUID) {
+        if !lease.owns(owner) { restoreScreen() }
+        lease.claim(owner)
+    }
+
+    static func adjustBrightness(_ owner: UUID, screen: UIScreen, level: Double) {
+        guard lease.owns(owner) else { return }
+        if adjustedScreen !== screen { restoreScreen() }
+        let previous = Double(screen.brightness)
+        screen.brightness = CGFloat(level)
+        brightness.record(previous: previous, applied: Double(screen.brightness))
+        adjustedScreen = screen
+    }
+
+    static func restoreBrightness(_ owner: UUID) {
+        if lease.owns(owner) { restoreScreen() }
+    }
+
+    private static func restoreScreen() {
+        if let screen = adjustedScreen, let level = brightness.takeRestore(current: Double(screen.brightness)) {
+            screen.brightness = CGFloat(level)
+        }
+        adjustedScreen = nil
+        brightness = PlayerBrightnessLease()
+    }
     static func update(_ owner: UUID, preventIdle: Bool) {
         guard lease.owns(owner) else { return }
         UIApplication.shared.isIdleTimerDisabled = preventIdle
     }
     static func release(_ owner: UUID) {
         guard lease.release(owner) else { return }
+        restoreScreen()
         UIApplication.shared.isIdleTimerDisabled = false
     }
 }
@@ -343,8 +371,10 @@ private struct PlayerSeekSliderSurface: View {
                                buffer: buffer, duration: duration, width: size.width,
                                accent: accent, animated: animated,
                                onScrubChanged: onScrubChanged, onEditingChanged: onEditingChanged)
-#if os(macOS)
             .onContinuousHover { phase in
+                #if os(iOS)
+                guard UIDevice.current.userInterfaceIdiom == .pad else { return }
+                #endif
                 guard !scrubbing else { return }
                 switch phase {
                 case .active(let location):
@@ -354,7 +384,6 @@ private struct PlayerSeekSliderSurface: View {
                     onHoverPreviewChanged(nil)
                 }
             }
-#endif
             .overlay {
                 PlayerChapterMarkers(fractions: chapterFractions, trackWidth: trackWidth,
                                      sliderInset: sliderInset, height: size.height)
@@ -1072,6 +1101,58 @@ private enum PlayerVideoSizeGesturePolicy {
     }
 }
 
+private enum PlayerPictureAdjustment {
+    enum Side { case brightness, volume }
+
+    static func side(x: Double, width: Double, dx: Double, dy: Double) -> Side? {
+        guard width.isFinite, width > 0, dx.isFinite, dy.isFinite, abs(dy) >= 10,
+              abs(dy) > abs(dx) * 1.5, x >= 24, x <= width - 24, abs(x - width / 2) > 16 else { return nil }
+        return x < width / 2 ? .brightness : .volume
+    }
+
+    static func level(_ side: Side, from start: Double, dy: Double, height: Double) -> Double? {
+        guard (0...1).contains(start), height.isFinite, height > 0, dy.isFinite else { return nil }
+        return min(1, max(side == .brightness ? 0.05 : 0, start - dy / height))
+    }
+
+    static func pointerStep(dx: Double, dy: Double) -> Int? {
+        guard dx.isFinite, dy.isFinite, abs(dy) >= 1, abs(dy) > abs(dx) * 1.5 else { return nil }
+        return dy < 0 ? 1 : -1
+    }
+}
+
+private struct PlayerBrightnessLease {
+    private var original: Double?
+    private var last: Double?
+
+    mutating func record(previous: Double, applied: Double) {
+        if last != previous { original = previous }
+        last = applied
+    }
+
+    mutating func takeRestore(current: Double) -> Double? {
+        defer { self = Self() }
+        return current == last ? original : nil
+    }
+}
+
+private struct PlayerMomentaryKey {
+    private var held: UInt16?
+
+    mutating func press(_ code: UInt16, repeating: Bool, start: () -> Bool) -> Bool {
+        if let held { return held == code }
+        guard !repeating, start() else { return false }
+        held = code
+        return true
+    }
+
+    mutating func release(_ code: UInt16? = nil) -> Bool {
+        guard let held, code == nil || code == held else { return false }
+        self.held = nil
+        return true
+    }
+}
+
 /// An exclusive recognizer prevents a completed pinch from also toggling controls. It lives below
 /// the chrome, so slider drags and control taps retain their own independent targets.
 private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
@@ -1079,6 +1160,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     private var activeTouches: Set<TouchID> = []
     private var multiTouchOwned = false
     private var holdOwned = false
+    private var swipeOwned = false
     private var tapDelivered = false
     private var pinchDelivered = false
 
@@ -1088,6 +1170,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             cycle &+= 1
             multiTouchOwned = false
             holdOwned = false
+            swipeOwned = false
             tapDelivered = false
             pinchDelivered = false
         }
@@ -1102,8 +1185,18 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         // cycle may reset it; a failed pinch must not strand the next ordinary tap.
     }
 
+    mutating func claimSwipe() -> UInt64? {
+        guard activeTouches.count == 1, !multiTouchOwned, !holdOwned, !swipeOwned else { return nil }
+        swipeOwned = true
+        return cycle
+    }
+
+    func ownsSwipe(_ expected: UInt64) -> Bool {
+        cycle == expected && swipeOwned && !multiTouchOwned && !holdOwned
+    }
+
     mutating func claimPinch() -> UInt64? {
-        guard cycle != 0 else { return nil }
+        guard cycle != 0, !swipeOwned else { return nil }
         multiTouchOwned = true
         return cycle
     }
@@ -1117,7 +1210,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     /// Press and hold for speed: only one finger still down may hold, and the hold owns its cycle so letting go
     /// is never also a tap that toggles the controls.
     mutating func claimHold() -> UInt64? {
-        guard cycle != 0, activeTouches.count == 1, !multiTouchOwned else { return nil }
+        guard cycle != 0, activeTouches.count == 1, !multiTouchOwned, !swipeOwned else { return nil }
         holdOwned = true
         return cycle
     }
@@ -1130,7 +1223,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     }
 
     mutating func consumeTap(_ expectedCycle: UInt64) -> Bool {
-        guard cycle != 0, expectedCycle == cycle, !multiTouchOwned, !holdOwned, !tapDelivered else { return false }
+        guard cycle != 0, expectedCycle == cycle, !multiTouchOwned, !holdOwned, !swipeOwned, !tapDelivered else { return false }
         tapDelivered = true
         return true
     }
@@ -1185,6 +1278,12 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     let pinchEnabled: Bool
     /// Press and hold for speed is listened for only where a hold can start (PlayerHoldSpeed.Conditions).
     let holdEnabled: Bool
+    let inputOwner: PlayerLoadToken?
+    let swipes: Bool
+    let volume: Double?
+    let pointerSeekEnabled: Bool
+    let adjust: (PlayerLoadToken, PlayerPictureAdjustment.Side, UIScreen, Double) -> Void
+    let seek: (PlayerLoadToken, Int) -> Void
     let onTap: () -> Void
     let onPinch: (CGFloat) -> Void
     /// A hold is due; the player decides the speeds. Returns false when the player turned the hold down, so
@@ -1211,7 +1310,13 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         hold.numberOfTouchesRequired = 1
         hold.allowedTouchTypes = [UITouch.TouchType.direct, UITouch.TouchType.pencil, UITouch.TouchType.indirectPointer]
             .map { NSNumber(value: $0.rawValue) }
-        for recognizer in [tap as UIGestureRecognizer, pinch, hold] {
+        let swipe = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.swiped(_:)))
+        swipe.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        swipe.maximumNumberOfTouches = 1
+        let wheel = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.scrolled(_:)))
+        wheel.allowedTouchTypes = []
+        wheel.allowedScrollTypesMask = .all
+        for recognizer in [tap as UIGestureRecognizer, pinch, hold, swipe, wheel] {
             recognizer.delegate = context.coordinator
             recognizer.cancelsTouchesInView = false
             recognizer.delaysTouchesBegan = false
@@ -1221,9 +1326,15 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         context.coordinator.tap = tap
         context.coordinator.pinch = pinch
         context.coordinator.hold = hold
+        context.coordinator.swipe = swipe
+        context.coordinator.wheel = wheel
+        context.coordinator.picture = view
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.cancelAdjustment),
+            name: UIApplication.willResignActiveNotification, object: nil)
         view.began = { [weak coordinator = context.coordinator] touches in
             guard let coordinator else { return }
             coordinator.tapCycle = coordinator.ownership.began(touches)
+            if coordinator.adjustment != nil { coordinator.cancelAdjustment() }
         }
         view.finished = { [weak coordinator = context.coordinator] touches in
             coordinator?.ownership.finished(touches)
@@ -1250,6 +1361,18 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         coordinator.pinch?.isEnabled = pinchEnabled && !locked
         // Turning the hold off mid press (a pause, a menu) cancels it, which ends the hold and restores the speed.
         coordinator.hold?.isEnabled = holdEnabled && !locked
+        if coordinator.inputOwner != inputOwner || locked ||
+            (coordinator.adjustment != nil && (!swipes || coordinator.volume != volume)) ||
+            (coordinator.wheelOwner != nil && !pointerSeekEnabled) {
+            coordinator.cancelAdjustment()
+        }
+        coordinator.inputOwner = inputOwner
+        coordinator.volume = volume
+        coordinator.adjust = adjust
+        coordinator.seek = seek
+        coordinator.swipe?.isEnabled = swipes && inputOwner != nil && !locked
+        coordinator.wheel?.isEnabled = pointerSeekEnabled && inputOwner != nil && !locked &&
+            UIDevice.current.userInterfaceIdiom == .pad
         view.isAccessibilityElement = true
         view.accessibilityTraits = .button
         view.accessibilityLabel = locked ? "Unlock player controls" : "Show player controls"
@@ -1257,6 +1380,10 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
 
     static func dismantleUIView(_ view: TouchView, coordinator: Coordinator) {
         coordinator.attached = false
+        NotificationCenter.default.removeObserver(coordinator)
+        coordinator.cancelAdjustment()
+        coordinator.adjust = nil
+        coordinator.seek = nil
         coordinator.ownership.invalidate()
         coordinator.pinchCycle = nil
         if coordinator.holdCycle != nil { coordinator.onHoldEnded() }
@@ -1274,6 +1401,25 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         var began: ((Set<ObjectIdentifier>) -> Void)?
         var finished: ((Set<ObjectIdentifier>) -> Void)?
         var activate: (() -> Bool)?
+        private var feedback: UILabel?
+
+        func showAdjustment(_ text: String?) {
+            guard let text else { feedback?.removeFromSuperview(); feedback = nil; return }
+            if feedback == nil {
+                let label = UILabel()
+                label.textColor = .white
+                label.backgroundColor = .black.withAlphaComponent(0.8)
+                label.layer.cornerRadius = 10
+                label.clipsToBounds = true
+                label.font = .preferredFont(forTextStyle: .headline)
+                label.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(label)
+                NSLayoutConstraint.activate([label.centerXAnchor.constraint(equalTo: centerXAnchor),
+                                             label.centerYAnchor.constraint(equalTo: centerYAnchor)])
+                feedback = label
+            }
+            feedback?.text = text
+        }
 
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             began?(Set(touches.map(ObjectIdentifier.init)))
@@ -1303,11 +1449,81 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         var onHoldBegan: () -> Bool = { false }
         var onHoldEnded: () -> Void = {}
 
-        /// The three recognizers run side by side; the touch policy, not a failure dependency, decides which
+        weak var swipe: UIPanGestureRecognizer?
+        weak var wheel: UIPanGestureRecognizer?
+        weak var picture: TouchView?
+        var inputOwner: PlayerLoadToken?
+        var volume: Double?
+        var adjust: ((PlayerLoadToken, PlayerPictureAdjustment.Side, UIScreen, Double) -> Void)?
+        var seek: ((PlayerLoadToken, Int) -> Void)?
+        var adjustment: (cycle: UInt64, side: PlayerPictureAdjustment.Side, start: Double, screen: UIScreen)?
+        var wheelOwner: PlayerLoadToken?
+
+        private var activeScreen: UIScreen? {
+            guard attached, !locked, !UIAccessibility.isVoiceOverRunning, !UIAccessibility.isSwitchControlRunning,
+                  let window = picture?.window, window.isKeyWindow, let scene = window.windowScene,
+                  scene.activationState == .foregroundActive else { return nil }
+            return scene.screen
+        }
+
+        @objc func cancelAdjustment() {
+            adjustment = nil
+            wheelOwner = nil
+            picture?.showAdjustment(nil)
+        }
+
+        @objc func swiped(_ recognizer: UIPanGestureRecognizer) {
+            guard recognizer.isEnabled, let owner = inputOwner, let view = picture, let screen = activeScreen,
+                  recognizer.state == .began || recognizer.state == .changed || recognizer.state == .ended
+            else { cancelAdjustment(); return }
+            let delta = recognizer.translation(in: view)
+            if recognizer.state == .began {
+                let x = recognizer.location(in: view).x - delta.x
+                guard let side = PlayerPictureAdjustment.side(x: Double(x), width: Double(view.bounds.width),
+                                                              dx: Double(delta.x), dy: Double(delta.y)),
+                      let start = side == .brightness ? Double(screen.brightness) : volume,
+                      let cycle = ownership.claimSwipe() else { return }
+                adjustment = (cycle, side, start, screen)
+            }
+            guard let drag = adjustment, drag.screen === screen, ownership.ownsSwipe(drag.cycle),
+                  let level = PlayerPictureAdjustment.level(drag.side, from: drag.start, dy: Double(delta.y),
+                                                             height: Double(view.bounds.height))
+            else { cancelAdjustment(); return }
+            if recognizer.state == .ended {
+                cancelAdjustment()
+                guard drag.side != .brightness || drag.start == Double(screen.brightness) else { return }
+                adjust?(owner, drag.side, screen, level)
+            } else {
+                let label = drag.side == .brightness ? String(localized: "Brightness") : String(localized: "Player volume")
+                view.showAdjustment("  \(label)  \(Int((level * 100).rounded()))%  ")
+            }
+        }
+
+        @objc func scrolled(_ recognizer: UIPanGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                wheelOwner = activeScreen != nil && adjustment == nil ? inputOwner : nil
+            case .ended:
+                defer { wheelOwner = nil }
+                let delta = recognizer.translation(in: picture)
+                guard recognizer.isEnabled, activeScreen != nil, let wheelOwner, wheelOwner == inputOwner,
+                      let step = PlayerPictureAdjustment.pointerStep(dx: Double(delta.x), dy: Double(delta.y)) else { return }
+                seek?(wheelOwner, step)
+            case .failed, .cancelled: wheelOwner = nil
+            default: break
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            // Scrolling has no finger or button contact. A direct drag must never seek.
+            gestureRecognizer !== wheel
+        }
+
+        /// The picture recognizers run side by side; the touch policy, not a failure dependency, decides which
         /// one acts for a touch cycle.
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            let mine: [UIGestureRecognizer?] = [tap, pinch, hold]
+            let mine: [UIGestureRecognizer?] = [tap, pinch, hold, swipe]
             return mine.contains { $0 === gestureRecognizer } && mine.contains { $0 === other }
         }
 
@@ -1363,13 +1579,17 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
 @MainActor private struct MacPlayerKeyboardShortcuts: NSViewRepresentable {
     let handle: @MainActor (PlayerKeyboardAction, Bool) -> Bool
 
-    func makeNSView(context: Context) -> ShortcutView {
-        let view = ShortcutView()
-        view.handle = handle
-        return view
-    }
+    let holdOwner: PlayerLoadToken?
+    let onHoldBegan: () -> Bool
+    let onHoldEnded: () -> Void
+
+    func makeNSView(context: Context) -> ShortcutView { ShortcutView() }
 
     func updateNSView(_ view: ShortcutView, context: Context) {
+        if view.owner != holdOwner { view.cancelHold(deferred: true) }
+        view.owner = holdOwner
+        view.begin = onHoldBegan
+        view.end = onHoldEnded
         view.handle = handle
     }
 
@@ -1379,27 +1599,58 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
 
     final class ShortcutView: NSView {
         var handle: ((PlayerKeyboardAction, Bool) -> Bool)?
+        var owner: PlayerLoadToken?
+        var begin: (() -> Bool)?
+        var end: (() -> Void)?
+        private var momentary = PlayerMomentaryKey()
         private var monitor: Any?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             removeMonitor()
-            guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window, window.isKeyWindow, event.window === window,
-                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
-                      let action = Self.action(for: event),
+            guard let window else { return }
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(lostFocus), name: NSWindow.didResignKeyNotification, object: window)
+            center.addObserver(self, selector: #selector(lostFocus), name: NSApplication.didResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(lostFocus), name: NSMenu.didBeginTrackingNotification, object: nil)
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+                guard let self else { return event }
+                // Release by physical key even if the keyboard layout, modifiers or focus changed.
+                if event.type == .keyUp {
+                    guard self.momentary.release(event.keyCode) else { return event }
+                    self.end?()
+                    return nil
+                }
+                guard let window = self.window, window.isKeyWindow, event.window === window,
+                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField) else { return event }
+                if self.owner != nil, event.charactersIgnoringModifiers?.lowercased() == "h",
+                   event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                   let begin = self.begin, self.momentary.press(event.keyCode, repeating: event.isARepeat, start: begin) {
+                    return nil
+                }
+                guard let action = Self.action(for: event),
                       self.handle?(action, event.isARepeat) == true else { return event }
                 return nil
             }
         }
 
+        @objc private func lostFocus() { cancelHold(deferred: false) }
+
+        func cancelHold(deferred: Bool) {
+            guard momentary.release(), let end else { return }
+            if deferred { Task { @MainActor in end() } } else { end() }
+        }
+
         func retire() {
-            handle = nil
             removeMonitor()
+            handle = nil
+            begin = nil
+            end = nil
         }
 
         private func removeMonitor() {
+            cancelHold(deferred: true)
+            NotificationCenter.default.removeObserver(self)
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
         }
@@ -2127,6 +2378,9 @@ struct PlayerScreen: View {
     // In-player volume (D5). Persisted 0...100 (libmpv `volume` scale; AVPlayer maps to 0...1) so the level
     // survives across plays; mute is a separate persisted flag so muting never loses the level. Applied to the
     // live engine at playback start and on every change. iOS/Mac only (tvOS uses the system/TV volume).
+    #if os(iOS)
+    @AppStorage("vortx.player.verticalSwipes") private var verticalSwipes = false
+    #endif
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     @AppStorage("stremiox.playerMuted") private var playerMuted = false
     @State private var appliedVolume = false               // the launch volume/mute apply runs once per load
@@ -3265,6 +3519,9 @@ struct PlayerScreen: View {
             #if os(iOS)
             PlayerVideoInteractionSurface(locked: isLocked, pinchEnabled: touchPinchEnabled,
                 holdEnabled: holdSpeedConditions.allowsHold,
+                inputOwner: pictureInputOwner, swipes: verticalSwipes, volume: playerMuted ? nil : playerVolume / 100,
+                pointerSeekEnabled: !effectivelyLive && duration.isFinite && duration > 0 && isSeekable,
+                adjust: applyPictureAdjustment, seek: seekFromPointer,
                 onTap: { if isLocked { revealUnlockChip() } else { toggleControls() } },
                 onPinch: handleVideoPinch,
                 onHoldBegan: { beginHoldSpeed() },
@@ -3402,7 +3659,11 @@ struct PlayerScreen: View {
 
         }
         #if os(macOS)
-        .background { MacPlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction).allowsHitTesting(false) }
+        .background {
+            MacPlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction, holdOwner: speedKeyOwner,
+                onHoldBegan: { speedKeyOwner != nil && beginHoldSpeed() }, onHoldEnded: { endHoldSpeed() })
+                .allowsHitTesting(false)
+        }
         .background {
             // Scroll over the picture or the bar to seek by the skip step, up for forward.
             MacPlayerWheelSeek(enabled: wheelSeekEnabled) { step in
@@ -3415,6 +3676,12 @@ struct PlayerScreen: View {
         #if os(iOS)
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
+        .onValueChange(of: verticalSwipes) { enabled in
+            if !enabled { IOSPlaybackIdleTimer.restoreBrightness(playbackIdleTimerOwner) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            IOSPlaybackIdleTimer.restoreBrightness(playbackIdleTimerOwner)
+        }
         #endif
         .tint(Theme.Palette.accent)
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
@@ -10827,6 +11094,31 @@ struct PlayerScreen: View {
             toggle: { Haptics.tap(); viewerToggleFromWatchPartyInput(); scheduleHide() })
     }
 
+    private var pictureInputOwner: PlayerLoadToken? {
+        guard acceptsPlayerKeyboardTransport, !castOwnsPlayback, !reconnecting, !buffering,
+              holdSpeedPress == nil, subtitleTiming.earTool == nil,
+              IOSPlaybackIdleTimer.lease.owns(playbackIdleTimerOwner) else { return nil }
+        return coordinator.player?.activeLoadToken
+    }
+
+    private func applyPictureAdjustment(_ owner: PlayerLoadToken, side: PlayerPictureAdjustment.Side,
+                                        screen: UIScreen, level: Double) {
+        guard verticalSwipes, pictureInputOwner == owner else { return }
+        switch side {
+        case .brightness:
+            IOSPlaybackIdleTimer.adjustBrightness(playbackIdleTimerOwner, screen: screen, level: level)
+        case .volume:
+            guard !playerMuted else { return }
+            setPlayerVolume((level * 100).rounded())
+        }
+        noteInteraction()
+    }
+
+    private func seekFromPointer(_ owner: PlayerLoadToken, step: Int) {
+        guard pictureInputOwner == owner, isSeekable else { return }
+        _ = handlePlayerKeyboardAction(step > 0 ? .seekForward : .seekBackward, false)
+    }
+
     private var touchPinchEnabled: Bool {
         !isLocked && panel == nil && !touchOptionsVisible && !showExternalChooser &&
         !showShare && !loadFailed && !scrubbing
@@ -10881,6 +11173,12 @@ struct PlayerScreen: View {
     }
 
     #if os(macOS)
+    private var speedKeyOwner: PlayerLoadToken? {
+        guard holdSpeedConditions.allowsHold, acceptsPlayerKeyboardTransport, subtitleTiming.earTool == nil,
+              !buffering, !reconnecting else { return nil }
+        return coordinator.player?.activeLoadToken
+    }
+
     /// Scroll to seek listens only where the arrow keys would seek.
     private var wheelSeekEnabled: Bool {
         acceptsPlayerKeyboardTransport && !effectivelyLive && duration.isFinite && duration > 0
@@ -13652,6 +13950,27 @@ struct PlayerScreen: View {
         }
     }
 
+    #if os(macOS)
+    private var macVolumeRows: [Row] {
+        guard let controller = coordinator.player as? MPVMetalViewController,
+              let owner = controller.activeLoadToken else { return [] }
+        let levels = controller.macVolumeChoices(playerVolume: playerVolume, muted: playerMuted)
+        guard !levels.isEmpty else { return [] }
+        let title = Row(label: String(localized: "Volume boost · this video only"), isHeader: true)
+        return [title] + levels.map { level in
+            Row(label: level == 100 ? String(localized: "Off") : "\(level)%",
+                detail: level == 100 ? "" : String(localized: "Louder audio may distort"),
+                selected: (controller.macVolumeBoost ?? 100) == level) { [weak controller] in
+                guard let controller, (coordinator.player as? MPVMetalViewController) === controller,
+                      !playbackExited, !switchingEpisode, pendingAdvance == nil,
+                      controller.macVolumeChoices(playerVolume: playerVolume, muted: playerMuted).contains(level)
+                else { return }
+                controller.setMacVolumeLevel(level, owner: owner)
+            }
+        }
+    }
+    #endif
+
     /// Both Apple player surfaces use the same session policy/recipes; no track/volume/sync writes.
     private var audioPresetRows: [Row] {
         let engine = coordinator.player as? MPVMetalViewController
@@ -13694,9 +14013,15 @@ struct PlayerScreen: View {
                 applyVideoSize(m.raw)
             } }
         case .speed:
-            return speeds.map { s in Row(label: speedLabel(s), selected: abs(speed - s) < 0.01) {
+            var choices = speeds.map { s in Row(label: speedLabel(s), selected: abs(speed - s) < 0.01) {
                 setPlaybackSpeed(s)
             } }
+            #if os(macOS)
+            if !effectivelyLive {
+                choices.append(Row(label: String(localized: "Hold H to speed up temporarily"), isHeader: true))
+            }
+            #endif
+            return choices
         case .episodes:
             // The season's episodes, current one highlighted; tapping switches in place (goToEpisode).
             var rows = [Row(label: "Refresh episode list") {
@@ -13935,6 +14260,9 @@ struct PlayerScreen: View {
             } else {
                 rs.append(Row(label: String(localized: "Audio output is managed by the system"), isHeader: true))
             }
+            #if os(macOS)
+            rs.append(contentsOf: macVolumeRows)
+            #endif
             rs.append(contentsOf: audioPresetRows)
             return rs
         case .quality:

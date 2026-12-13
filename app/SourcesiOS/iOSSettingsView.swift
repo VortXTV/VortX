@@ -205,6 +205,9 @@ struct iOSSettingsView: View {
     @AppStorage(DownloadManager.autoDeleteWatchedDefaultsKey) private var autoDeleteWatched = false
     /// Default player volume 0-100 (D5): the level a new playback starts at. The in-player volume slider
     /// writes this same key, so the last level persists; this picker sets it explicitly. Read by PlayerScreen.
+    #if os(iOS)
+    @AppStorage("vortx.player.verticalSwipes") private var verticalSwipes = false
+    #endif
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     // Empty string == built-in libmpv player; otherwise an ExternalPlayer.Target id to auto-open in.
     @AppStorage(ExternalPlayer.defaultKey) private var defaultExternalPlayer = ""
@@ -986,6 +989,15 @@ struct iOSSettingsView: View {
                     Text(pct == 100 ? "Max (100%)" : "\(pct)%").tag(pct)
                 }
             }
+            #if os(iOS)
+            Toggle("Swipe to adjust brightness and volume", isOn: $verticalSwipes)
+                .tint(Theme.Palette.accent)
+            Text("Swipe up or down on the left for brightness or the right for player volume. Lift to apply. Brightness returns when you leave the player.")
+                .font(.caption).foregroundStyle(.secondary)
+            #elseif os(macOS)
+            Text("Hold H while watching to use the faster speed. Release it to return to your previous speed.")
+                .font(.caption).foregroundStyle(.secondary)
+            #endif
             // Auto-add a title to the Library once ~60s of it has played (D8). Default ON. The engine adds it
             // through the account library on the main profile; overlay profiles are skipped (never touch the
             // account library). A manual removal is remembered so a title is not force-re-added on replay.
