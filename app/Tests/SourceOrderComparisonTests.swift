@@ -17,9 +17,14 @@ struct VortxCABI: VortxRuntimeABI {
 @MainActor enum RemoteConfig {
     struct Snapshot {
         var on = false
+        var grades = false
         func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
-            precondition(key == "sourceOrderComparison" && !fallback)
-            return on
+            precondition(!fallback)
+            switch key {
+            case "sourceOrderComparison": return on
+            case "sourceGradeComparison": return grades
+            default: preconditionFailure()
+            }
         }
     }
     static var snapshot = Snapshot()
@@ -60,13 +65,205 @@ struct VortxCABI: VortxRuntimeABI {
         return sample
     }
 
+    @MainActor private static func gradeReports(
+        _ sample: Trial.Input, current: @escaping @MainActor @Sendable () -> Bool = { true },
+        resolve: Trial.Resolve?
+    ) async -> [Trial.Report] {
+        let reports = OSAllocatedUnfairLock(initialState: [Trial.Report]())
+        let task = Trial.start(sample, mode: .grades, current: current, resolve: resolve, consume: { report in
+            reports.withLock { $0.append(report) }
+        })
+        await task?.value
+        return reports.withLock { $0 }
+    }
+
+    @MainActor private static func checkGrades(_ sample: Trial.Input, pair: Trial.Input) async throws {
+        let fresh = DebridCacheAwareness(confirmedCacheSnapshot: (1, []))
+        func mode() -> Trial.Mode? { Trial.admission(for: fresh, rankedHashes: [])?.mode }
+        let noQuery: Trial.Resolve = { _ in preconditionFailure("revoked or unexpected query") }
+        let episode = SourceTitleMatch.Target(title: "private", season: 1, episode: 2)
+        precondition(!Trial.acceptsTarget(mode: .grades, title: nil, streamID: nil))
+        precondition(!Trial.acceptsTarget(mode: .grades, title: episode, streamID: nil))
+        precondition(!Trial.acceptsTarget(mode: .grades, title: episode, streamID: " "))
+        precondition(Trial.acceptsTarget(mode: .grades, title: episode, streamID: "opaque"))
+        let unscoped = SourceTitleMatch.Target(title: "title without episode numbers")
+        precondition(Trial.acceptsTarget(mode: .legacy, title: unscoped, streamID: nil))
+        precondition(!Trial.acceptsTarget(mode: .grades, title: unscoped, streamID: nil))
+        for type in ["series", "channel", ""] {
+            precondition(!Trial.acceptsTarget(mode: .grades, title: unscoped, streamID: nil,
+                                              metaID: "a", selectedID: "a", selectedType: type))
+        }
+        precondition(!Trial.acceptsTarget(mode: .grades, title: unscoped, streamID: nil,
+                                          metaID: "a", selectedID: "b", selectedType: "movie"))
+        precondition(Trial.acceptsTarget(mode: .grades, title: unscoped, streamID: nil,
+                                         metaID: "a", selectedID: "a", selectedType: "movie"))
+        precondition(mode() == .legacy)
+        let missing = await gradeReports(pair, resolve: noQuery)
+        precondition(missing.isEmpty)
+        RemoteConfig.snapshot.grades = true
+        precondition(mode() == .grades)
+        RemoteConfig.snapshot.on = false
+        precondition(mode() == nil)
+        RemoteConfig.snapshot.on = true
+        VXProbe.enabled = false
+        precondition(mode() == nil)
+        VXProbe.enabled = true
+        precondition(mode() == .grades)
+
+        // Two file indices share a hash, two occurrences are equal, and the host keeps
+        // the cached row first. A contrary reply is only a position count.
+        let chosen = sample.ranked.map { $0.stream.fileIdx }
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let result = await gradeReports(sample) { request in
+            calls.withLock { $0 += 1 }
+            let fields = try OwnerHistoryExactJSON.Object(Data(request.utf8))
+            let kind = try fields.text("kind"), content = try fields.text("contentKind")
+            precondition(Set(fields.fields.keys) == ["kind", "version", "contentKind", "streams", "cached"])
+            precondition(fields["version"] == Data("1".utf8) && kind == "compare_streams" && content == "movie")
+            let rows = try JSONDecoder().decode([[String: String]].self, from: fields.required("streams"))
+            let flags = try JSONDecoder().decode([Bool].self, from: fields.required("cached"))
+            precondition(rows == ["1080p WEB-DL", "2160p WEB-DL", "1080p WEB-DL", "1080p WEB-DL"].map { ["title": $0] })
+            precondition(flags == [false, false, true, false])
+            return #"{"kind":"compare_streams","version":1,"order":[1,2,0,3]}"#
+        }
+        require(calls.withLock { $0 } == 1 && result.count == 1 && result[0].agreement == 2 &&
+                sample.ranked.map { $0.stream.fileIdx } == chosen, "one comparison leaves handles and order untouched")
+
+        let identity = #"{"kind":"compare_streams","version":1,"order":[0,1]}"#
+        let series = await gradeReports(pair) { request in
+            precondition(request.contains("series") && !request.contains("private") && !request.contains("opaque"))
+            return identity
+        }
+        precondition(series.first?.agreement == 2)
+        var invalid = ["", "{}", #"{"kind":"streams","ranked":[]}"#, #"{"kind":"error","error":"private"}"#,
+                       identity + "junk", String(repeating: " ", count: 132_000) + identity,
+                       identity.replacingOccurrences(of: "compare_streams", with: "streams"),
+                       identity.replacingOccurrences(of: "{", with: #"{"extra":true,"#),
+                       identity.replacingOccurrences(of: "{", with: #"{"\u0076ersion":1,"#),
+                       identity.replacingOccurrences(of: "{", with: #"{"order":[1,0],"#)]
+        invalid += ["0", "2", "true", "1.0", "1e0", #""1""#, "null"].map {
+                identity.replacingOccurrences(of: ":1,", with: ":\($0),")
+            }
+        invalid += ["[]", "[0]", "[0,1,2]", "[0,0]", "[0,2]", "[-0,1]", "[1,-1]", "[0,true]", "[null,1]",
+                 "[0,1.0]", "[0,1e0]", #"[0,"1"]"#, "[1,18446744073709551616]"].map {
+                identity.replacingOccurrences(of: "[0,1]", with: $0)
+            }
+        for reply in invalid {
+            let before = calls.withLock { $0 }
+            let rejected = await gradeReports(pair) { _ in calls.withLock { $0 += 1 }; return reply }
+            precondition(rejected.count == 1 && rejected[0].agreement == nil && calls.withLock { $0 } == before + 1)
+            precondition(!rejected[0].diagnostic.contains("private"))
+        }
+        enum Unavailable: Error { case privateFailure }
+        let failed = await gradeReports(pair) { _ in throw Unavailable.privateFailure }
+        precondition(failed.count == 1 && failed[0].agreement == nil && !failed[0].diagnostic.contains("private"))
+
+        // Admission, projected, opened, delivery. No downgrade to a second query.
+        for revokeAt in 1...4 {
+            let visits = OSAllocatedUnfairLock(initialState: 0)
+            let before = calls.withLock { $0 }
+            let dropped = await gradeReports(pair, current: {
+                if visits.withLock({ $0 += 1; return $0 }) == revokeAt { RemoteConfig.snapshot.grades = false }
+                return true
+            }, resolve: { _ in calls.withLock { $0 += 1 }; return identity })
+            precondition(dropped.isEmpty && calls.withLock { $0 } == before + (revokeAt == 4 ? 1 : 0))
+            RemoteConfig.snapshot.grades = true
+        }
+        let owner = OSAllocatedUnfairLock(initialState: true)
+        let closed = OSAllocatedUnfairLock(initialState: 0)
+        let old = Trial.start(pair, mode: .grades, current: { owner.withLock { $0 } }, open: {
+            owner.withLock { $0 = false }
+            return Trial.Connection(resolve: noQuery, close: { closed.withLock { $0 += 1 } })
+        }, consume: { _ in preconditionFailure("stale result") })
+        await old?.value
+        precondition(closed.withLock { $0 } == 1)
+        let checks = OSAllocatedUnfairLock(initialState: 0)
+        let lostOwner = await gradeReports(pair, current: {
+            checks.withLock { $0 += 1; return $0 == 1 }
+        }, resolve: noQuery)
+        precondition(lostOwner.isEmpty)
+        RemoteConfig.snapshot.grades = false
+    }
+
+    @MainActor private static func checkGradeLabels() async throws {
+        RemoteConfig.snapshot.grades = true
+        defer { RemoteConfig.snapshot.grades = false }
+        #if canImport(VortxEngine)
+        if let expected = ProcessInfo.processInfo.environment["VORTX_EXPECT_SOURCE_GRADES"] {
+            precondition(expected == "1" || expected == "0")
+            for episode in [false, true] {
+                for (low, high) in [("1080p", "1440p"), ("540p", "576p")] {
+                    let rows = try [row(low, file: 0), row(high, file: 1)]
+                    let group = CoreStreamSourceGroup(id: "A", addon: "private", streams: rows)
+                    let mixed = fixture([group], episode: episode)!
+                    let reports = await gradeReports(mixed, resolve: nil)
+                    precondition(reports.count == 1 && reports[0].agreement == (expected == "1" ? 2 : nil))
+                }
+            }
+            print("PASS: linked movie and episode grade comparisons, supported=\(expected)")
+        }
+        #endif
+        let grades = ["2160p", "1440p", "1080p", "720p", "576p", "540p", "480p", "Other"]
+        let formats = [("The Web HDTV", " HDTV"), ("web-rip", " WebRip"), ("WEB_DL", " WEB-DL"),
+                       ("WEB-DL Blu-Ray", " BluRay"), ("BluRay Remux", " Remux"), ("Web", ""),
+                       ("Dolby Vision HDR10+ Atmos x265", " DV HDR10+ Atmos HEVC"),
+                       ("notremux atmospheric dav1d", "")]
+        var vectors: [(String, String)] = []
+        for grade in grades {
+            for (text, suffix) in formats {
+                vectors.append(("\(grade) \(text) 2160 seeds", grade + suffix))
+            }
+        }
+        let extras = [("UHD 1080p", "1080p"), ("4K 2560x1440", "1440p"),
+                      ("720p 2160 seeds", "720p"), ("1024×576 H264", "576p H.264"),
+                      ("960 x 540 AV1", "540p AV1"), ("UHD {720p}", "2160p"),
+                      ("4K HDTV Web", "2160p HDTV"), ("uhd hdr10", "2160p HDR10"),
+                      ("x1080p 540 seeds", "Other"), ("480p HDR avc", "480p HDR H.264")]
+        for episode in [false, true] {
+            for examples in [vectors, extras] {
+                let streams = try examples.enumerated().map { try row($0.element.0, file: $0.offset) }
+                let group = CoreStreamSourceGroup(id: "hidden", addon: "private", streams: streams)
+                let rows = streams.map { (addon: group.addon, groupID: group.id, stream: $0) }
+                let sample = Trial.Input(groups: [group], ranked: rows, cachedHashes: [], episode: episode)!
+                let expected = examples.map { ["title": $0.1] }
+                let report = await gradeReports(sample) { request in
+                    let fields = try OwnerHistoryExactJSON.Object(Data(request.utf8))
+                    let incoming = try JSONDecoder().decode([[String: String]].self, from: fields.required("streams"))
+                    let kind = try fields.text("contentKind")
+                    precondition(incoming == expected && kind == (episode ? "series" : "movie"))
+                    let indices = expected.indices.map(String.init).joined(separator: ",")
+                    return #"{"kind":"compare_streams","version":1,"order":[\#(indices)]}"#
+                }
+                precondition(report.count == 1 && report[0].agreement == examples.count)
+            }
+        }
+        let direct = ["1080p", "1080p not cached ⚡", "1080p non-cached", "1080p [RD download]",
+                      "1080p not instant", "1080p cached ❌", "1080p cached false", "1080p ⏳"]
+        var streams = try direct.map { name in
+            let data = try JSONSerialization.data(withJSONObject: ["url": "https://fixture.invalid/opaque", "name": name])
+            return try JSONDecoder().decode(CoreStream.self, from: data)
+        }
+        streams.append(try row("1080p ⚡ [RD+] cached"))
+        streams.append(try stream(#"{"name":"1080p ⚡","infoHash":"unconfirmed"}"#))
+        let group = CoreStreamSourceGroup(id: "A", addon: "private", streams: streams)
+        let rows = streams.map { (addon: group.addon, groupID: group.id, stream: $0) }
+        let sample = Trial.Input(groups: [group], ranked: rows, cachedHashes: [], episode: false)!
+        let report = await gradeReports(sample) { request in
+            let fields = try OwnerHistoryExactJSON.Object(Data(request.utf8))
+            let flags = try JSONDecoder().decode([Bool].self, from: fields.required("cached"))
+            precondition(flags == [true] + Array(repeating: false, count: 9))
+            return #"{"kind":"compare_streams","version":1,"order":[0,1,2,3,4,5,6,7,8,9]}"#
+        }
+        precondition(report.first?.agreement == 10)
+    }
+
     @MainActor static func main() async throws {
         func group(_ streams: [CoreStream], id: String = "A") -> CoreStreamSourceGroup {
             CoreStreamSourceGroup(id: id, addon: "private", streams: streams)
         }
         let cached = DebridCacheAwareness(confirmedCacheSnapshot: (0, ["instant"]))
         let fresh = DebridCacheAwareness(confirmedCacheSnapshot: (1, []))
-        func accepted() -> Int? { Trial.admission(for: cached, rankedHashes: ["instant"]) }
+        func accepted() -> Int? { Trial.admission(for: cached, rankedHashes: ["instant"])?.capture }
         require(accepted() == nil, "no default opt-in")
         RemoteConfig.snapshot.on = true
         require(accepted() == nil, "probe disabled")
@@ -74,7 +271,7 @@ struct VortxCABI: VortxRuntimeABI {
         require(accepted() == 0, "current cache with both switches on")
         CredentialScopeRegistry.shared.generation = 1
         require(accepted() == nil && Trial.admission(for: fresh, rankedHashes: ["instant"]) == nil &&
-                Trial.admission(for: fresh, rankedHashes: []) == 1, "retired owner or inherited cache excluded")
+                Trial.admission(for: fresh, rankedHashes: [])?.capture == 1, "retired owner or inherited cache excluded")
         let many = Set((0...64).map(String.init))
         require(Trial.admission(for: .init(confirmedCacheSnapshot: (1, many)), rankedHashes: many) == nil,
                 "oversized cache is skipped")
@@ -146,6 +343,7 @@ struct VortxCABI: VortxRuntimeABI {
         #else
         require(Trial.compare(sample).agreement == nil, "unavailable runtime")
         #endif
+        RemoteConfig.snapshot.on = true
         let always = { @MainActor @Sendable () -> Bool in true }
         let messages = OSAllocatedUnfairLock(initialState: [String]())
         let record: @MainActor @Sendable (Trial.Report) -> Void = { report in
@@ -171,6 +369,8 @@ struct VortxCABI: VortxRuntimeABI {
         }
         await Trial.start(sample, current: always, resolve: projection, consume: record)?.value
         await Trial.start(sample, current: always, resolve: { _ in "private" }, consume: record)?.value
+        try await checkGrades(sample, pair: pair)
+        try await checkGradeLabels()
         let result = messages.withLock { $0 }
         require(result.count == 2 && result[0].contains("agreement=2/4") && result[1].contains("rejected") &&
                 !result.joined().contains("private"), "bounded worker discards cancelled and stale replies, emits only counts and time")

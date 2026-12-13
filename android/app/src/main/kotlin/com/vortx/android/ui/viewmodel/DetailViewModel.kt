@@ -612,14 +612,14 @@ class DetailViewModel(
     private val singularity = SourceIndexServeSource()
     private val communityJs = CommunityJsProviderSource(app)
     private val sourceSticky = SeriesSourceSticky(app)
-    private val sourceModel = SourceListModel(viewModelScope, sourceSticky = sourceSticky)
+    private val sourceModel = SourceListModel(viewModelScope, sourceSticky = sourceSticky, comparisonType = type)
     private val sourcePrefs = SourcePreferencesStore(app)
     private val sourcePins = SourcePinStore(app) {
         ProfileStore.sharedOrNull()?.activeProfileId ?: SourcePinStore.DEFAULT_PROFILE
     }
     private val trackPrefs = TrackPreferencesStore(app)
     private val sourceRequestFence = SourceRequestFence(sourceSticky.currentProfileId())
-    private var comparisonAccess: Pair<Long, Any>? = null
+    private var comparisonAccess: Triple<Long, Any, VortxRankingShadow.Mode>? = null
 
     private fun currentComparisonAccess(token: SourceRequestFence.Token): Any? {
         if (!VortxRankingShadow.shared.enabled()) return null
@@ -1008,6 +1008,7 @@ class DetailViewModel(
                         sourceModel.comparePublishedOrder(st) {
                             sourcesReady && _streams.value === shown && isRouteAdmissionCurrent() &&
                                 currentComparisonAccess(token) === access.second &&
+                                VortxRankingShadow.shared.mode() == access.third &&
                                 sourceRequestFence.accepts(token, sourceSticky.currentProfileId()) &&
                                 acceptsDetailSourceSelection(
                                     DetailSourceSelectionRevision(st.requestGeneration, _sourceAudioLanguageHint.value),
@@ -1191,7 +1192,9 @@ class DetailViewModel(
             sourceRequestFence.begin(profileId, episodeId)
         }
         // Bind only a fresh load. A re-rank, restored context or prepared handoff cannot re-authorize old rows.
-        comparisonAccess = currentComparisonAccess(token)?.let { token.generation to it }
+        comparisonAccess = currentComparisonAccess(token)?.let { access ->
+            VortxRankingShadow.shared.mode()?.let { mode -> Triple(token.generation, access, mode) }
+        }
         sourcePublicationBridge.clear()
         sourceSelectionRevision = DetailSourceSelectionRevision(token.generation, _sourceAudioLanguageHint.value)
         // Install the witness before launch: an immediate cached source update may not suspend.

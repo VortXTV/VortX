@@ -15,7 +15,7 @@ sources=(app/SourcesShared/RankingMemo.swift app/SourcesShared/StreamRanking.swi
     app/SourcesShared/UsenetReleaseMemory.swift app/SourcesShared/SourceTitleMatch.swift
     app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/SourceSettlementPolicy.swift
     app/Sources/Player/AudioLanguagePolicy.swift app/Tests/SourceOrderComparisonTests.swift
-    app/SourcesShared/SourceOrderComparison.swift "$out/Models.swift")
+    app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/SourceOrderComparison.swift "$out/Models.swift")
 if [[ -n "${VORTX_FFI_HEADER:-}${VORTX_FFI_LIBRARY:-}" ]]; then
   [[ -f "$VORTX_FFI_HEADER" && -f "$VORTX_FFI_LIBRARY" ]]
   cp "$VORTX_FFI_HEADER" "$out/vortx_ffi.h"

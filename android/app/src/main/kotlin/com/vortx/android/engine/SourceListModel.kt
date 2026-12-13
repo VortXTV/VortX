@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerEpoch
@@ -64,6 +65,7 @@ class SourceListModel(
     private val scope: CoroutineScope,
     private val coalesceMs: Long = COALESCE_MS,
     private val sourceSticky: SeriesSourceSticky? = null,
+    private val comparisonType: MediaType? = null,
 ) {
     private val _state = MutableStateFlow(SourceListState())
 
@@ -214,7 +216,8 @@ class SourceListModel(
         val tb = torbox ?: return
         val sing = singularity ?: return
         val js = communityJs
-        val compareOwner = if (VortxRankingShadow.shared.enabled()) PlaybackOwnerEpoch.capture() else null
+        val mode = VortxRankingShadow.shared.mode()
+        val compareOwner = if (mode != null) PlaybackOwnerEpoch.capture() else null
         val ctx = context.value
         val raw = rawGroups.value
         val media = mediaServerGroups.value
@@ -261,8 +264,8 @@ class SourceListModel(
             rawGroupsHash = raw.hashCode(),
             mediaServerGroupsHash = media.hashCode(),
         )
-        comparison = if (compareOwner == null) null else eligible?.takeIf(VortxRankingShadow::bounded)?.let {
-            VortxRankingShadow.Input(it, assembled.groups, ctx.streamId != null, compareOwner)
+        comparison = if (compareOwner == null || mode == null) null else eligible?.takeIf(VortxRankingShadow::bounded)?.let {
+            VortxRankingShadow.capture(it, assembled.groups, compareOwner, mode, comparisonType, ctx.streamId)
         }
         _state.value = assembled
     }
