@@ -892,6 +892,10 @@ struct TVPlayerView: View {
     @State private var sleepAtEpisodeEnd = false          // stop at episode end instead of auto-advancing
     @State private var sleepTask: Task<Void, Never>? = nil
     @AppStorage("stremiox.seekStep") private var seekStep = "10"   // skip step in seconds ("10"/"15"/"30"), shared with iOS
+    /// What the label beside the progress bar shows (Total, Time left or Ends at) and whether the bar shows the
+    /// time of day. Device-local keys shared with iPhone, iPad, Mac, Android and the web (PlayerTimeLabel.swift).
+    @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+    @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
     private var seekStepSeconds: Double { Double(seekStep) ?? 10 }
     @State private var apiSkipCandidates: [SegmentCandidate] = []   // crowd-sourced spans for the current title
@@ -1153,7 +1157,7 @@ struct TVPlayerView: View {
     }
 
     /// Which on-screen control is currently highlighted (driven by remote left/right, not SwiftUI focus).
-    private enum Control: Hashable { case close, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit }
+    private enum Control: Hashable { case close, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit }
     private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem }
     @State private var queueSelectedEntryID: UUID?
     @State private var selected: Control = .play
@@ -3404,11 +3408,15 @@ struct TVPlayerView: View {
         return c
     }
 
-    /// Left/right: seek when on the scrubber, otherwise move within the button row. `.close` is alone.
+    /// Left/right: seek when on the scrubber, otherwise move within the button row. `.close` is alone, and Left
+    /// from the time label goes back to the bar beside it.
     private func horizontal(_ d: Int) {
         switch selected {
         case .scrub: scrubBy(d)
         case .close: flashControls()
+        case .timeLabel:
+            if d < 0, PlayerTVBarRow.leftOfTimeLabel == .scrub { selected = .scrub }
+            flashControls()
         default:
             let row = buttonRow
             let i = row.firstIndex(of: selected) ?? 0
@@ -3423,30 +3431,40 @@ struct TVPlayerView: View {
     /// into the controls" work, replacing the old flat left/right-only list.
     private func vertical(_ d: Int) {
         commitScrubIfNeeded()
-        // Live has no scrubber row (it shows a LIVE indicator instead), so up/down skips straight
-        // between the close button and the transport row, never landing on the absent `.scrub`.
-        if isCurrentLiveStream {
-            switch selected {
-            case .close: if d > 0 { selected = lastButton }
-            default:     if d < 0 { selected = .close }
-            }
-            flashControls()
-            return
-        }
+        // Live has no scrubber row (it shows a LIVE indicator instead), so up/down skips straight between the
+        // close button and the transport row. The time label beside the bar is its own stop between Close and
+        // the bar, so Left and Right on the bar keep seeking (PlayerTVBarRow).
+        let row: PlayerTVBarRow
         switch selected {
-        case .close:
-            if d > 0 { selected = .scrub }
-        case .scrub:
-            selected = d < 0 ? .close : lastButton
-        default:                                   // a button-row control
-            if d < 0 { selected = .scrub }
+        case .close: row = .close
+        case .timeLabel: row = .timeLabel
+        case .scrub: row = .scrub
+        default: row = .buttons
+        }
+        switch PlayerTVBarRow.vertical(from: row, direction: d, live: isCurrentLiveStream,
+                                       labelShown: timeLabelShown) {
+        case .close: selected = .close
+        case .timeLabel: selected = .timeLabel
+        case .scrub: selected = .scrub
+        case .buttons: if row != .buttons { selected = lastButton }
         }
         flashControls()
+    }
+
+    /// The time label has a value to show: not live, and the duration is known.
+    private var timeLabelShown: Bool { !isCurrentLiveStream && duration.isFinite && duration > 0 }
+
+    private var timeLabelMode: PlayerTimeLabelCore.Mode { PlayerTimeLabelCore.parseTimeLabelMode(timeLabelModeRaw) }
+
+    /// The label's credits input: the resolved skip segments (only credits count).
+    private var timeLabelSegments: [PlayerTimeLabelCore.Segment] {
+        skipSegments.map { PlayerTimeLabelCore.Segment(kind: $0.kind.rawValue, start: $0.start) }
     }
 
     private func activate(_ c: Control) {
         switch c {
         case .close:   saveProgress(at: currentTime); leavePlayback()
+        case .timeLabel: PlayerTimeChrome.cycleMode(); flashControls()
         case .scrub:   scrubbing ? commitScrub() : toggle()
         case .restart: restart()
         case .back:    seek(-seekStepSeconds)
@@ -3624,6 +3642,9 @@ struct TVPlayerView: View {
                 ctrlButton(.close, "chevron.left")
                 Spacer(minLength: Theme.Space.lg)
                 VStack(alignment: .trailing, spacing: 6) {
+                    if showPlayerClock {
+                        TVPlayerClock()
+                    }
                     if !curTitle.isEmpty {
                         Text(displayTitle).font(Theme.Typography.sectionTitle)
                             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
@@ -10970,14 +10991,6 @@ struct TVPlayerView: View {
         return "E\(e.episodeNumber) · \(e.episodeTitle)"
     }
 
-    /// Wall-clock time the title will finish ("Ends 10:45 PM"), from the remaining runtime. Tracks the
-    /// scrub position while scrubbing. nil for live / before the duration is known.
-    private var endsAtClock: String? {
-        guard duration > 0 else { return nil }
-        let remaining = max(0, duration - (scrubbing ? scrubTarget : currentTime))
-        return "Ends \(Date().addingTimeInterval(remaining).formatted(date: .omitted, time: .shortened))"
-    }
-
     /// Auto-advance when an episode ends: next episode if there is one, otherwise leave the player.
     /// Only the hand-off to playNext opens an armed libmpv prefetch; every other way out of an episode's end
     /// removes the appended entry before keep-open goes off (BingePrefetchHandoff.swift).
@@ -13774,8 +13787,8 @@ struct TVPlayerView: View {
     private var trickplayControls: some View {
         let shown = scrubbing ? scrubTarget : currentTime
         let frac = duration > 0 ? min(1, max(0, shown / duration)) : 0
-        // Wide enough for the longest side label, the "Ends 10:45 PM" wall-clock line, at tvOS caption
-        // size. The earlier 130 fit "1:23:45" but clipped the ends-at clock to its first digits (#71).
+        // Wide enough for the longest side label, "Ends 10:45 PM" in its focused pill. The earlier 130 fit
+        // "1:23:45" but clipped the ends-at clock to its first digits (#71).
         let sideWidth: CGFloat = 210
         let spacing = Theme.Space.md
         let bubbleWidth: CGFloat = 480
@@ -13812,17 +13825,9 @@ struct TVPlayerView: View {
                         .vortxPlayerTimeLabelProtection()
                         .frame(width: sideWidth, alignment: .leading)
                     scrubber
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(timeString(duration)).font(.callout.monospacedDigit())
-                            .foregroundStyle(.white)
-                            .vortxPlayerTimeLabelProtection()
-                        if let ends = endsAtClock {
-                            Text(ends).font(.caption.monospacedDigit())
-                                .foregroundStyle(.white)
-                                .vortxPlayerTimeLabelProtection()
-                        }
-                    }
-                    .frame(width: sideWidth, alignment: .trailing)
+                    TVPlayerTimeLabel(mode: timeLabelMode, position: shown, duration: duration, rate: playSpeed,
+                                      segments: timeLabelSegments, focused: selected == .timeLabel)
+                        .frame(width: sideWidth, alignment: .trailing)
                 }
                 .frame(maxHeight: .infinity, alignment: .bottom)
             }
@@ -13879,14 +13884,18 @@ struct TVPlayerView: View {
         hideDeadline = Date().addingTimeInterval(Self.controlsAutoHideSeconds)
     }
 
-    /// The one hide loop. Polls twice a second; hides the bar once the deadline passes
-    /// and no options panel is open. Cancelled in onDisappear.
+    /// The one hide loop. Polls twice a second; hides the bar once the deadline passes and no options panel is
+    /// open. The bar stays while paused, so the paused picture keeps its time, clock and controls, and while
+    /// VoiceOver runs, so a control never vanishes while it is spoken; Back still hides it. Play restarts the
+    /// wait through showControls. Cancelled in onDisappear.
     private func startHideLoop() {
         hideTask?.cancel()
         hideTask = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
-                if showInfo, !showOptions, !loadFailed, Date() >= hideDeadline {
+                if PlayerBarAutoHide.hides(shown: showInfo, optionsOpen: showOptions, loadFailed: loadFailed,
+                                           deadlinePassed: Date() >= hideDeadline, paused: isPaused,
+                                           voiceOverRunning: PlayerAssistiveTechnology.voiceOverRunning) {
                     withAnimation { showInfo = false }
                 }
                 maybePromptStillWatching()   // "Still watching?" idle guard rides the same 2/s poll
@@ -14138,16 +14147,28 @@ struct TVPlayerView: View {
 
         if showInfo {
             var controls: [Control] = [.close]
+            if timeLabelShown { controls.append(.timeLabel) }
             if !isCurrentLiveStream { controls.append(.scrub) }
             controls.append(contentsOf: buttonRow)
-            return controls.map { control in
+            // The clock is read, never selected: it leads the list so VoiceOver can say the time first.
+            let clock: [RemoteCatcher.AccessibilityItem] = showPlayerClock
+                ? [.init(id: "status.clock", label: PlayerTimeChrome.deviceClock(now: Date()).accessibility,
+                         traits: .staticText, isEnabled: false)]
+                : []
+            return clock + controls.map { control in
                 var traits: UIAccessibilityTraits = control == .scrub ? .adjustable : .button
                 if selected == control { traits.insert(.selected) }
+                let hint: String?
+                switch control {
+                case .scrub: hint = "Swipe up or down to seek"
+                case .timeLabel: hint = PlayerTimeLabelCore.copy["LABEL_HINT"]
+                default: hint = nil
+                }
                 return .init(
                     id: "control.\(controlAccessibilityID(control))",
                     label: controlAccessibilityLabel(control),
                     value: control == .scrub ? "\(timeString(scrubbing ? scrubTarget : currentTime)) of \(timeString(duration))" : nil,
-                    hint: control == .scrub ? "Swipe up or down to seek" : nil,
+                    hint: hint,
                     traits: traits,
                     isAdjustable: control == .scrub
                 )
@@ -14191,6 +14212,7 @@ struct TVPlayerView: View {
     private func controlAccessibilityID(_ control: Control) -> String {
         switch control {
         case .close: return "close"
+        case .timeLabel: return "time-label"
         case .scrub: return "scrub"
         case .restart: return "restart"
         case .back: return "seek-back"
@@ -14214,6 +14236,7 @@ struct TVPlayerView: View {
     private func controlAccessibilityLabel(_ control: Control) -> String {
         switch control {
         case .close: return "Close player"
+        case .timeLabel: return timeLabelAccessibility
         case .scrub: return "Playback position"
         case .restart: return "Restart from beginning"
         case .back: return "Skip back \(seekStep) seconds"
@@ -14255,11 +14278,11 @@ struct TVPlayerView: View {
             }
             return
         }
-        if let control = ([Control.close] + buttonRow + [.scrub]).first(where: {
+        if let control = ([Control.close, .timeLabel] + buttonRow + [.scrub]).first(where: {
             "control.\(controlAccessibilityID($0))" == identity
         }) {
             selected = control
-            if control != .close && control != .scrub { lastButton = control }
+            if ![.close, .timeLabel, .scrub].contains(control) { lastButton = control }
         }
         if identity == "still-watching.continue" { stillWatchingWantsStop = false }
         if identity == "still-watching.stop" { stillWatchingWantsStop = true }
@@ -14290,7 +14313,7 @@ struct TVPlayerView: View {
             cancelAutomaticSkip(segment)
             return
         }
-        if let control = ([Control.close] + buttonRow + [.scrub]).first(where: {
+        if let control = ([Control.close, .timeLabel] + buttonRow + [.scrub]).first(where: {
             "control.\(controlAccessibilityID($0))" == identity
         }) {
             selected = control
@@ -14320,6 +14343,16 @@ struct TVPlayerView: View {
         guard identity == "control.scrub" else { return }
         selected = .scrub
         scrubBy(direction)
+    }
+
+    /// What VoiceOver reads for the time label: the label as spoken text, then the credits time when it shows.
+    private var timeLabelAccessibility: String {
+        guard let label = PlayerTimeChrome.deviceLabel(mode: timeLabelMode, position: scrubbing ? scrubTarget : currentTime,
+                                                       duration: duration, rate: playSpeed,
+                                                       segments: timeLabelSegments, now: Date()) else {
+            return PlayerTimeLabelCore.copy["MODE_TOTAL"] ?? "Total"
+        }
+        return [label.accessibility, label.creditsAccessibility].compactMap { $0 }.joined(separator: ", ")
     }
 
     private func timeString(_ t: Double) -> String {
@@ -14813,6 +14846,67 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
                     self.updateFocusIfNeeded()
                 }
             }
+        }
+    }
+}
+
+/// The time beside the Apple TV progress bar: Total, Time left or Ends at at the current playback rate, with the
+/// credits time under Ends at when a credits segment lies ahead (PlayerTimeLabelCore). The remote selects it like
+/// a button, Up from the bar, so Left and Right on the bar keep seeking, and Select moves it to the next mode. It
+/// redraws once a second only while it shows a time of day, so Ends at keeps moving while the picture is paused.
+private struct TVPlayerTimeLabel: View {
+    let mode: PlayerTimeLabelCore.Mode
+    let position: Double
+    let duration: Double
+    let rate: Double
+    let segments: [PlayerTimeLabelCore.Segment]
+    let focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if PlayerTimeChrome.needsWallClockTick(mode: mode, showClock: false) {
+            TimelineView(.periodic(from: .now, by: 1)) { context in readout(now: context.date) }
+        } else {
+            readout(now: Date())
+        }
+    }
+
+    @ViewBuilder private func readout(now: Date) -> some View {
+        if let label = PlayerTimeChrome.deviceLabel(mode: mode, position: position, duration: duration, rate: rate,
+                                                    segments: segments, now: now) {
+            VStack(alignment: .trailing, spacing: 2) {
+                // The selected label wears the same solid accent pill as a selected transport disc, the 10-foot
+                // focus mark; at rest it keeps the time label protection over bright pictures.
+                Text(label.text).font(.callout.monospacedDigit())
+                    .foregroundStyle(focused
+                        ? (Theme.Palette.playerGlassUsesCrimson ? Color.white : Theme.Palette.canvas)
+                        : Color.white)
+                    .padding(.horizontal, focused ? 14 : 0).padding(.vertical, focused ? 4 : 0)
+                    .background {
+                        if focused { Capsule().fill(Theme.Palette.playerGlassAccent) }
+                    }
+                    .vortxPlayerTimeLabelProtection()
+                    .scaleEffect(reduceMotion || !focused ? 1 : 1.08, anchor: .trailing)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)
+                if let credits = label.credits {
+                    Text(credits).font(.caption.monospacedDigit())
+                        .foregroundStyle(.white)
+                        .vortxPlayerTimeLabelProtection()
+                }
+            }
+        }
+    }
+}
+
+/// The time of day on the Apple TV bar when Settings > Show clock is on, in the device's 12 or 24 hour style.
+/// The bar stays up while paused, so the paused picture shows it too. Redraws at each new minute.
+private struct TVPlayerClock: View {
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let clock = PlayerTimeChrome.deviceClock(now: context.date)
+            Text(clock.text).font(.title3.monospacedDigit().weight(.semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .accessibilityLabel(clock.accessibility)
         }
     }
 }
