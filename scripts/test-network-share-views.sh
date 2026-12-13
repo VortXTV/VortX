@@ -27,7 +27,9 @@ check() {
   xcrun --sdk "$sdk" swiftc -typecheck -swift-version 5 -target "$target" "$@"
   printf 'type-checked: %s\n' "$target"
 }
-check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" app/SourcesTV/TVNetworkSharesView.swift
+check appletvsimulator arm64-apple-tvos18.0-simulator "${shared[@]}" -D NEXTCLOUD_TV_SHARE_VIEWS \
+  app/SourcesShared/QRCodeImage.swift app/SourcesTV/NextcloudTVSession.swift app/SourcesTV/NextcloudTVWire.swift \
+  app/SourcesTV/NextcloudTVView.swift app/SourcesTV/TVNetworkSharesView.swift
 check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiOS/iOSNetworkSharesView.swift
 check macosx arm64-apple-macos14.0 "${shared[@]}" app/SourcesiOS/iOSNetworkSharesView.swift
 echo "network share views: type-checked on tvOS, iOS and macOS"
