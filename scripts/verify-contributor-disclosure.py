@@ -209,6 +209,7 @@ def macho(blob, platform, executable=False):
     check((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 2 if executable else 1), "mach-format")
     check(1 <= count <= 8192 and 32 + length <= len(blob))
     cursor, table, version, sections, trie = 32, None, None, 0, None
+    unwind_end = 0
     for _ in range(count):
         command, size = struct.unpack_from("<II", blob, cursor)
         check(size >= 8 and size % 8 == 0 and cursor + size <= 32 + length)
@@ -223,9 +224,18 @@ def macho(blob, platform, executable=False):
             names = [blob[cursor + 8:cursor + 24]]
             for i in range(nsects):
                 at = cursor + 72 + i * 80
-                names.extend([blob[at:at+16], blob[at+16:at+32]])
+                label, group = blob[at:at+16], blob[at+16:at+32]
+                names.extend([label, group])
                 flags, = struct.unpack_from("<I", blob, at + 64)
-                check(not flags & 0x02000000, "debug-section")
+                # Darwin's relocatable linker marks compact unwind records S_ATTR_DEBUG.
+                # Accept only the exact section and bounded array of arm64 records.
+                if flags & 0x02000000 or label == b"__compact_unwind":
+                    length_bytes, start, alignment = struct.unpack_from("<QII", blob, at + 40)
+                    check(not executable and not unwind_end and flags == 0x02000000 and
+                          label == b"__compact_unwind" and group == b"__LD".ljust(16, b"\0") and
+                          alignment == 3 and start % 8 == 0 and length_bytes and length_bytes % 32 == 0 and
+                          32 + length <= start and start + length_bytes <= len(blob), "debug-section")
+                    unwind_end = start + length_bytes
             check(all(not DEBUG.search(n.lower()) for n in names), "debug-section")
             sections += nsects
         elif command in (0x80000033, 0x80000022, 0x22):
@@ -240,18 +250,21 @@ def macho(blob, platform, executable=False):
         cursor += size
     check(cursor == 32 + length and table and version and sections, "mach-metadata")
     symbols, count, start, length = table
-    check(0 < count <= 1_000_000 and symbols >= cursor and start >= symbols + count * 16)
+    check(0 < count <= 1_000_000 and symbols >= max(cursor, unwind_end) and start >= symbols + count * 16)
     check(length <= 32 * MIB and length > 0)
     names = sized(blob, start, length)
     exposed = set()
     known_names = set()
     for index in range(count):
-        offset, flags, section, _, value = struct.unpack_from("<IBBHQ", blob, symbols + index * 16)
+        offset, flags, section, descriptor, value = struct.unpack_from("<IBBHQ", blob, symbols + index * 16)
         name = string_at(names, offset)
         known_names.add(name)
         check(not flags & 0xe0, "debug-stab")
         if not flags & 1:
-            check(not name or re.fullmatch(rb"[Ll](?:tmp|BB|BE)[0-9_]+", name), "named-local")
+            # ld -r anonymizes some local section labels to l001, l002, ...
+            check(not executable and flags == 0x0e and 0 < section <= sections and descriptor == 0 and
+                  (not name or re.fullmatch(rb"(?:[Ll](?:tmp|BB|BE)[0-9_]+|l(?!000)[0-9]{3})", name)),
+                  "named-local")
             continue
         verify_symbol(name)
         check(not flags & 0x10, "private-external")
