@@ -10915,9 +10915,11 @@ struct PlayerScreen: View {
     private func liveChannelButton(previous: Bool) -> PlayerTouchIconButton? {
         guard let navigation = liveNavigation, navigation.isCurrent, !castOwnsPlayback, watchPartyPanelModel == nil,
               let station = previous ? navigation.steps.previous : navigation.steps.next else { return nil }
-        let label = previous ? "Previous channel" : "Next channel"
+        let label = previous
+            ? String(localized: "Previous channel, \(station.name), choose source")
+            : String(localized: "Next channel, \(station.name), choose source")
         return PlayerTouchIconButton(icon: previous ? "backward.end.fill" : "forward.end.fill",
-                                     label: "\(label), \(station.name), choose source") {
+                                     label: label) {
             openLiveChannel(station)
         }
     }
@@ -10929,7 +10931,7 @@ struct PlayerScreen: View {
               curMeta?.type == navigation.steps.current.type, curMeta?.videoId == navigation.steps.current.id,
               curMeta?.libraryId == navigation.steps.current.id else { return }
         if !navigation.open(station, leave: { leavePlayback() }) {
-            showEngineNotice("The channel list has changed. Open Live TV to choose a channel.")
+            showEngineNotice(String(localized: "The channel list has changed. Open Live TV to choose a channel."))
         }
     }
 

@@ -4964,19 +4964,19 @@ struct TVPlayerView: View {
               curMeta?.type == navigation.steps.current.type, curMeta?.videoId == navigation.steps.current.id,
               curMeta?.libraryId == navigation.steps.current.id else { return }
         if !navigation.open(station, leave: { showOptions = false; leavePlayback() }) {
-            showEngineNote("The channel list has changed. Open Live TV to choose a channel.")
+            showEngineNote(String(localized: "The channel list has changed. Open Live TV to choose a channel."))
         }
     }
 
     private func playerSettingsRows() -> [OptionRow] {
         var rows: [OptionRow] = []
         if isCurrentLiveStream, let navigation = liveNavigation, navigation.isCurrent, watchPartyModel == nil {
-            rows.append(OptionRow(label: "Live TV · Choose source", isHeader: true))
+            rows.append(OptionRow(label: String(localized: "Live TV · Choose source"), isHeader: true))
             if let previous = navigation.steps.previous {
-                rows.append(OptionRow(label: "Previous channel", detail: previous.name) { openLiveChannel(previous) })
+                rows.append(OptionRow(label: String(localized: "Previous channel"), detail: previous.name) { openLiveChannel(previous) })
             }
             if let next = navigation.steps.next {
-                rows.append(OptionRow(label: "Next channel", detail: next.name) { openLiveChannel(next) })
+                rows.append(OptionRow(label: String(localized: "Next channel"), detail: next.name) { openLiveChannel(next) })
             }
         }
         if !isTrailer {
