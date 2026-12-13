@@ -991,6 +991,19 @@ struct PreparedEpisodeRetentionPolicyTests {
             busy.evaluate(targetEpisodeID: "show:1:2", position: 770, duration: 1_000, now: 520) == nil,
             "the retry waits out its backoff"
         )
+        do {
+            let delay = PreparedEpisodeRewarmPolicy.RetryBudget.delay
+            var budget = PreparedEpisodeRewarmPolicy.RetryBudget()
+            expect(
+                budget.refused(statusCode: 503, confirmingForbidden: false, now: 100) == .retryScheduled(at: 100 + delay)
+                    && budget.takeDueRetry(now: 100 + delay - 0.001) == nil,
+                "a scheduled retry is not due a moment before its backoff ends"
+            )
+            expect(
+                budget.takeDueRetry(now: 100 + delay) == false && budget.takeDueRetry(now: 100 + delay + 1) == nil,
+                "it is due exactly when the backoff ends, and is taken once"
+            )
+        }
         let busyRetry = busy.evaluate(
             targetEpisodeID: "show:1:2", position: 790, duration: 1_000,
             now: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay

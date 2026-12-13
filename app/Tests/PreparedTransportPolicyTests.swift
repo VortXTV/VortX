@@ -102,6 +102,28 @@ struct PreparedTransportPolicyTests {
         expect(rejection(capture(receipt(finalURL: URL(string: "https://user:pass@cdn.example.test/f.mkv")!)))
                    == .credentials,
                "a final URL carrying credentials is never adopted")
+        expect(rejection(capture(receipt(finalURL: URL(string: "https://SECRETTOKEN@cdn.example.test/f.mkv")!)))
+                   == .credentials
+                   && rejection(capture(receipt(finalURL: URL(string: "https://:SECRETTOKEN@cdn.example.test/f.mkv")!)))
+                   == .credentials,
+               "a token in the user name alone, or in the password alone, is a credential too")
+        expect(rejection(capture(receipt(total: size + 1))) == .size,
+               "a longer body than the add-on's size hint is another file")
+        expect(rejection(capture(receipt(hops: [.init(statusCode: 303, fromHost: "addon.example.test",
+                                                      toHost: "cdn42.debrid.example.test")]))) == nil
+                   && rejection(capture(receipt(hops: [.init(statusCode: 308, fromHost: "addon.example.test",
+                                                             toHost: "cdn42.debrid.example.test")]))) == nil
+                   && rejection(capture(receipt(hops: [.init(statusCode: 301, fromHost: "addon.example.test",
+                                                             toHost: "cdn42.debrid.example.test")]))) == nil,
+               "a 301, 303 or 308 to another host resolves as a 302 does")
+        expect(rejection(capture(receipt(hops: [.init(statusCode: 304, fromHost: "addon.example.test",
+                                                      toHost: "cdn42.debrid.example.test")]))) == .noRedirect,
+               "a 304 is not a redirect")
+        expect(PreparedTransportPolicy.isFresh(resolvedAt: now, now: now.addingTimeInterval(599))
+                   && !PreparedTransportPolicy.isFresh(resolvedAt: now, now: now.addingTimeInterval(600))
+                   && !PreparedTransportPolicy.isFresh(resolvedAt: now, now: now.addingTimeInterval(-1))
+                   && PreparedTransportPolicy.isFresh(resolvedAt: now, now: now),
+               "one age rule for adoption and for the frozen prefetch URL: under ten minutes, clock not reversed")
         let redacted = captured.map { String(describing: $0) + String(reflecting: $0) } ?? ""
         expect(!redacted.isEmpty && !redacted.contains("SECRETTOKEN") && !redacted.contains("KEY")
                    && redacted.contains("cdn42.debrid.example.test"),

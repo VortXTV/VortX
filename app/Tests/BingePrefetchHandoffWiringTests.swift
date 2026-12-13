@@ -79,8 +79,23 @@ private enum BingePrefetchHandoffWiringTests {
         expect(count(controller, "setString(\"demuxer-max-bytes\"") == 0
                && count(controller, "mpv_set_property_string(mpv, \"demuxer-max-bytes\"") == 0,
                "every runtime cap write goes through the arm-aware writeDemuxerMaxBytes")
-        expect(controller.contains("bingePrefetch.clamp(requestedBytes:"),
-               "writeDemuxerMaxBytes clamps to the prefetch cap while a prefetch is bounded")
+        let capWrite = region(controller, from: "    private func writeDemuxerMaxBytes(", to: "\n    }\n")
+        expect(capWrite.contains("setString(Self.demuxerMaxBytesOption, bingePrefetch.demuxerMaxBytesValue(requested: requested))"),
+               "writeDemuxerMaxBytes sends the handoff's value: the prefetch cap or the shared cap while bounded")
+        let arm = region(controller, from: "    func armBingePrefetch(", to: "\n    }\n")
+        expect(arm.contains("diskCacheArmed: diskCacheOnDiskArmed"),
+               "a core with cache-on-disk armed never arms (the byte cap would not bound the prefetch)")
+        let observer = region(controller, from: "case \"eof-reached\":", to: "case MPVProperty.trackList")
+        expect(observer.contains("let flag = UnsafePointer<Int32>(OpaquePointer(property.data))?.pointee")
+                   && observer.contains("synthesizeKeptOpenEOF(owner: owner, flag: flag, seekEvidence: evidence)")
+                   && !observer.contains("== 1"),
+               "the eof-reached observer hands mpv's raw flag to the pure kept-open decision")
+        let cacheSample = region(controller, from: "    private func observeBingePrefetchCache(", to: "\n    }\n")
+        expect(cacheSample.contains("bingePrefetch.observeCache(owner: owner, demuxerEOF: MPVDemuxerCacheSnapshot.read(from: mpv).flag(\"eof\"))"),
+               "the cache sample hands the raw eof flag to the handoff")
+        let seek = region(controller, from: "    private func seekLeavesPrefetchCache(", to: "\n    }\n")
+        expect(seek.contains("bingePrefetch.observeSeek(target: target, cachedStart: MPVDemuxerCacheSnapshot.read(from: mpv).double(\"seekable-start\"))"),
+               "a seek hands its target and the cached start to the handoff, which decides whether it left the cache")
 
         let endFile = region(controller, from: "case MPV_EVENT_END_FILE:", to: "case MPV_EVENT_SHUTDOWN:")
         expect(precedes(endFile, "MPV_END_FILE_REASON_EOF", "claimEndOfFile(loadToken)"),
@@ -88,7 +103,12 @@ private enum BingePrefetchHandoffWiringTests {
         expect(controller.contains("func synthesizeKeptOpenEOF(") && controller.contains("claimEndOfFile(owner)"),
                "eof-reached on the kept-open file runs through the same dedupe")
         let synth = region(controller, from: "func synthesizeKeptOpenEOF(", to: "\n    }\n")
-        expect(synth.contains("handleEndFileEOF("),
+        expect(synth.contains("bingeEOFDedupe.keptOpenEnd(flag: flag, keptOpenOwner: bingePrefetch.armed?.owner")
+                   && synth.contains("activeOwner: mpv == nil ? nil : activeLoadToken")
+                   && synth.contains("acceptsCurrentTerminalSeekEvent(seekEvidence, owner: owner)"),
+               "the kept-open end is decided by the pure dedupe from the raw flag, the arm and the active load")
+        expect(precedes(synth, "case .disarm:", "disarmBingePrefetch(owner: owner, reason: \"eof-unaccepted\")")
+                   && precedes(synth, "case .end:", "handleEndFileEOF(loadToken: owner, seekEvidence: seekEvidence)"),
                "the synthesized end of file reuses handleEndFileEOF (premature reopen policy unchanged)")
         expect(controller.contains("bingePrefetch.unexpectedAdvance(startedEntryID:"),
                "START_FILE of the appended entry that the app never replaced into is removed")
@@ -106,19 +126,61 @@ private enum BingePrefetchHandoffWiringTests {
         // MARK: Player
 
         expect(player.contains("armBingePrefetchIfEligible("), "PlayerScreen arms from the playback tick")
-        let arm = region(player, from: "    private func armBingePrefetchIfEligible(", to: "\n    }\n")
-        expect(arm.contains("BingePrefetchArmGate.hold("), "arming goes through the pure gate")
-        expect(arm.contains("BingePrefetchArmGate.stillWatchingDue("), "arming mirrors the still-watching count")
-        expect(arm.contains("isTransportSettled("), "arming waits for the last rewarm or refresh")
-        expect(arm.contains("episodeAdvanceInFlightTarget == nil"), "arming never races an advance")
+        let playerArm = region(player, from: "    private func armBingePrefetchIfEligible(", to: "\n    }\n")
+        expect(playerArm.contains("BingePrefetchArmGate.hold("), "arming goes through the pure gate")
+        expect(playerArm.contains("BingePrefetchArmGate.stillWatchingDue("), "arming mirrors the still-watching count")
+        expect(playerArm.contains("transportSettled: nextEpisodeAttemptPolicy.isTransportSettled("),
+               "arming waits for the last rewarm or refresh")
+        expect(playerArm.contains("let advanceIdle = episodeAdvanceInFlightTarget == nil")
+                   && playerArm.contains("advanceInFlight: !advanceIdle,"), "arming never races an advance")
+        expect(playerArm.contains("autoplayAdvances: BingeEpisodeEndRoute.route(endState) == .nextEpisode,"),
+               "arming asks the same end-of-episode route the end-of-file branch takes")
+        for field in ["sleepAtEpisodeEnd: sleepAtEpisodeEnd", "upNextSuppressed: upNextSuppressed",
+                      "skipEditActive: skipEditActive", "PlaybackTitleQueue.shared.ownsActive(playbackQueueToken",
+                      "downloadedEpisode: downloadedPlayback != nil && isEpisodePlaybackContext",
+                      "nextEpisodeAvailable: canNextEpisode", "playbackExited: playbackExited"] {
+            expect(playerArm.contains(field), "the arm's end state reads \(field)")
+        }
+        expect(playerArm.contains("resolvedAt: finalTransport == nil ? nil : prepared.transport?.resolvedAt"),
+               "the arm record keeps the frozen final URL's capture time for its age limit")
 
         let eof = region(player, from: "        case MPVProperty.endFileEof:", to: "        default: break")
         expect(precedes(eof, "defer", "disarmBingePrefetch("),
                "every end-of-episode branch that does not advance disarms")
-        expect(precedes(eof, "keepsBingePrefetch = true", "goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)"),
+        expect(eof.contains("var keepsBingePrefetch = false\n"), "an end of file disarms unless it advances")
+        expect(count(eof, "keepsBingePrefetch = true") == 1
+                   && eof.contains("keepsBingePrefetch = true\n                    goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)"),
                "only the auto-advance keeps the arm for its replace")
-        expect(player.contains(".finalTransport(forEpisode: es.meta.videoId, sourceURL: es.url"),
-               "the advance opens the frozen armed URL")
+        expect(player.contains("BingePrefetchArmRecord.advanceTransport(\n                bingePrefetchArm,"
+                               + " reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,")
+                   && player.contains("episodeID: es.meta.videoId, sourceURL: es.url, now: Date(), adopt: adoptTransport)"),
+               "the advance opens the frozen armed URL only while mpv can still reuse it and it is fresh")
+        let endFileError = region(player, from: "case MPVProperty.endFileError:", to: "case MPVProperty.endFileEof:")
+        expect(endFileError.contains(
+            "if finalTransportFallback.takeFallback(failedOwner: loadToken, hasStartedPlaying: hasStartedPlaying) {"),
+               "a final URL that fails before its first frame takes its one add-on link reopen")
+
+        // MARK: Apple TV
+
+        let tvArm = region(tv, from: "    private func armBingePrefetchIfEligible(", to: "\n    }\n")
+        expect(tvArm.contains("autoplayAdvances: BingeEpisodeEndRoute.route(endState) == .nextEpisode,")
+                   && tvArm.contains("nextEpisodeAvailable: hasNextEpisode")
+                   && tvArm.contains("sleepAtEpisodeEnd: sleepAtEpisodeEnd, upNextSuppressed: upNextSuppressed"),
+               "Apple TV arms on the same end-of-episode route as its autoAdvance")
+        expect(tvArm.contains("advanceInFlight: pendingAdvance != nil,")
+                   && tvArm.contains("transportSettled: preloadPolicy.isReady(for: target)"),
+               "Apple TV arming never races an advance and waits for its refresh")
+        expect(tvArm.contains("resolvedAt: finalTransport == nil ? nil : pre.transport?.resolvedAt"),
+               "the Apple TV arm record keeps the frozen final URL's capture time")
+        expect(tv.contains("guard !autoAdvanceDecision() else { return }\n        (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch("),
+               "every Apple TV end that does not hand off to playNext disarms")
+        expect(tv.contains("BingePrefetchArmRecord.advanceTransport(\n                    bingePrefetchArm,"
+                           + " reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,"),
+               "the Apple TV advance reuses the frozen URL only while mpv can and it is fresh")
+        let tvEndFileError = region(tv, from: "case MPVProperty.endFileError:", to: "case MPVProperty.endFileEof:")
+        expect(tvEndFileError.contains(
+            "if finalTransportFallback.takeFallback(failedOwner: loadToken, hasStartedPlaying: hasStartedPlaying) {"),
+               "Apple TV takes the same one add-on link reopen")
 
         // MARK: Policy, remote switch, parity
 
