@@ -1,0 +1,27 @@
+<resources>
+    <string name="caption_preview">Subtitle preview</string>
+    <string name="caption_sample">Almost there.\nLook up!</string>
+    <string name="caption_position">Position</string>
+    <string name="caption_bottom">Bottom</string>
+    <string name="caption_raised">Raised</string>
+    <string name="caption_top">Top</string>
+    <string name="caption_bold">Bold</string>
+    <string name="caption_off">Off</string>
+    <string name="caption_on">On</string>
+    <string name="caption_default">Default</string>
+    <string name="caption_text_opacity">Text opacity</string>
+    <string name="caption_outline">Outline</string>
+    <string name="caption_strong">Strong</string>
+    <string name="caption_box_opacity">Background opacity</string>
+    <string name="caption_save">Save as style %1$d</string>
+    <string name="caption_apply">Apply style %1$d</string>
+    <string name="caption_clear">Clear style %1$d</string>
+    <string name="caption_reset">Reset appearance</string>
+    <string name="caption_saved">Saved styles</string>
+    <string name="caption_local">Extra controls and saved styles apply to this profile on this device.</string>
+    <string name="caption_limits">For text subtitles. Outline thickness varies by player. Images and styled tracks may keep their own appearance or position.</string>
+    <string name="caption_unavailable">Choose a profile to change subtitle appearance.</string>
+    <string name="caption_edit">Edit subtitle style</string>
+    <string name="caption_done">Done</string>
+    <string name="caption_size">Fine size</string>
+</resources>

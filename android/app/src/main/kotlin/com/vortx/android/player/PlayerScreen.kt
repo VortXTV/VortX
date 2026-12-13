@@ -519,7 +519,6 @@ fun PlayerScreen(
         // renew this instance: its final gate and native handle retain the original owner cell.
         return withCurrentSubtitleOwnerState { true } && originalPlaybackOwner?.isActive == true && action()
     }
-    var subtitleStyle by remember(playbackSessionKey) { mutableStateOf(SubtitleStyle.current(context)) }
     var audioDelaySeconds by remember(playbackSessionKey) { mutableStateOf(0.0) }
     var audioOutputMode by remember(playbackSessionKey) { mutableStateOf(AudioOutputMode.current(context)) }
     // Hardware/software decode (mpv-only). Defaults to hardware (mediacodec, the DV/HDR passthrough path);
@@ -1912,6 +1911,11 @@ fun PlayerScreen(
     fun admitCurrentSubtitleEngine(action: () -> Boolean): Boolean = withCurrentSubtitleOwner {
         latestSubtitleEngine === engine && action()
     }
+    fun admitCaptionAction(action: () -> Boolean): Boolean = admitCurrentSubtitleEngine {
+        engineHolder.get() === engine && action()
+    }
+    val captionSettings = rememberCaptionSettings().forPlayer(::admitCaptionAction)
+    val subtitleStyle = captionSettings.style
     fun togglePreferredPrimarySubtitle(): Boolean =
         admitCurrentSubtitleEngine {
             // Media3 can display a protected add-on overlay absent from its track inventory.
@@ -3251,14 +3255,15 @@ fun PlayerScreen(
                 onEarClose = subtitleTimingHost::closeEar,
             ),
             subtitleStyle = subtitleStyle,
+            captionSettings = captionSettings,
             pooledSubtitles = pooledSubtitles,
             poolLoadingId = poolLoadingId,
             onSelectPooledSubtitle = ::selectPooledSubtitle,
             onChangeSubtitleStyle = { next ->
                 showControls()
-                SubtitleStyle.save(context, next)
-                subtitleStyle = SubtitleStyle.current(context)
-                engine.applySubtitleStyle()
+                if (captionSettings.apply(next) { SubtitleStyle.save(context, next) }) {
+                    admitCaptionAction { engine.applySubtitleStyle(); true }
+                }
             },
             audioDelayAvailable = engine.audioDelayAvailable,
             audioDelaySeconds = audioDelaySeconds,

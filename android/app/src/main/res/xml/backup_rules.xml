@@ -50,4 +50,5 @@
     <!-- The next episodes this device prepared for Up next, per profile, for the owner signed in here. Forgotten
          at sign-out; a copy elsewhere is not what that device prepared. -->
     <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
+    <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
 </full-backup-content>

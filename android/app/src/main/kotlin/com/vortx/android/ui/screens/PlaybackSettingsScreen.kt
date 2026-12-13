@@ -3,13 +3,11 @@ package com.vortx.android.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -36,14 +34,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
 import com.vortx.android.model.LanguagePriority
@@ -64,6 +58,11 @@ import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.PlayerVolumeSettings
 import com.vortx.android.player.SeekStepSetting
 import com.vortx.android.player.StillWatchingSettings
+import com.vortx.android.player.CaptionEditor
+import com.vortx.android.player.SubtitlePreview
+import com.vortx.android.player.captionGroups
+import com.vortx.android.player.rememberCaptionSettings
+import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.skip.SkipConfig
 import com.vortx.android.trickplay.CommunityTrickplay
@@ -122,7 +121,9 @@ fun PlaybackSettingsScreen(
     var audioMode by remember { mutableStateOf(AudioOutputMode.current(appContext)) }
     var cacheBytes by remember { mutableStateOf(DiskCacheSetting.storedBytes(appContext)) }
     var perfOverride by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
-    var subtitleStyle by remember { mutableStateOf(SubtitleStyle.current(appContext)) }
+    val captions = rememberCaptionSettings()
+    val subtitleStyle = captions.style
+    var editingCaptions by remember(captions.viewer) { mutableStateOf(false) }
     var trackPrefs by remember { mutableStateOf(trackStore.current) }
     var subtitlesOnlyPreferred by remember { mutableStateOf(trackStore.subtitlesOnlyPreferred) }
     var preferAddonSubtitles by remember { mutableStateOf(trackStore.prefersAddonSubtitles) }
@@ -158,13 +159,82 @@ fun PlaybackSettingsScreen(
     }
 
     fun updateSubtitles(next: SubtitleStyle) {
-        subtitleStyle = next
-        SubtitleStyle.save(appContext, next)
+        captions.apply(next) { SubtitleStyle.save(appContext, next) }
     }
 
     fun updateTracks(next: TrackPreferences) {
         trackPrefs = next
         trackStore.save(next)
+    }
+
+    if (editingCaptions && captions.available) {
+        CaptionEditor(
+            onClose = { editingCaptions = false },
+            preview = {
+                SubtitlePreview(style = subtitleStyle)
+                TextButton(onClick = { editingCaptions = false }) { Text(stringResource(R.string.caption_done)) }
+            },
+            controls = {
+                PickerRow(
+                    label = "Font",
+                    options = SubtitleStyle.fonts,
+                    selectedId = subtitleStyle.fontId,
+                    onSelect = { updateSubtitles(subtitleStyle.copy(fontId = it)) },
+                )
+                PickerRow(
+                    label = "Size",
+                    options = SubtitleStyle.sizes,
+                    selectedId = subtitleStyle.sizeId,
+                    onSelect = { updateSubtitles(subtitleStyle.copy(sizeId = it)) },
+                )
+                StepperRow(
+                    // Apple renders this as "Fine size  ·  N%" (iOSSettingsView.swift:1367).
+                    label = "Fine size  ·  ${(subtitleStyle.sizeScale * 100).roundToInt()}%",
+                    canDecrease = subtitleStyle.sizeScale > SubtitleStyle.SIZE_SCALE_RANGE.start,
+                    canIncrease = subtitleStyle.sizeScale < SubtitleStyle.SIZE_SCALE_RANGE.endInclusive,
+                    // SubtitleStyle.save clamps and rounds, so the stepper cannot walk out of range or
+                    // accumulate binary-float drift across taps.
+                    onDecrease = {
+                        updateSubtitles(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale - SubtitleStyle.SIZE_SCALE_STEP))
+                    },
+                    onIncrease = {
+                        updateSubtitles(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale + SubtitleStyle.SIZE_SCALE_STEP))
+                    },
+                )
+                PickerRow(
+                    label = "Color",
+                    options = SubtitleStyle.colors,
+                    selectedId = subtitleStyle.colorId,
+                    onSelect = { updateSubtitles(subtitleStyle.copy(colorId = it)) },
+                )
+                PickerRow(
+                    label = "Brightness",
+                    options = SubtitleStyle.brightnessLevels.map { it.id to it.label },
+                    selectedId = subtitleStyle.brightnessId,
+                    onSelect = { updateSubtitles(subtitleStyle.copy(brightnessId = it)) },
+                )
+                PickerRow(
+                    label = "Background",
+                    options = SubtitleStyle.backgrounds,
+                    selectedId = subtitleStyle.backgroundId,
+                    onSelect = { updateSubtitles(subtitleStyle.copy(backgroundId = it)) },
+                )
+                captionGroups(subtitleStyle).forEach { group ->
+                    PickerRow(
+                        label = group.title,
+                        options = group.choices.mapIndexed { index, choice -> index.toString() to choice.title },
+                        selectedId = group.choices.indexOfFirst { it.selected }.toString(),
+                        onSelect = { updateSubtitles(group.choices[it.toInt()].next) },
+                    )
+                }
+                Text(stringResource(R.string.caption_saved), style = VortXTheme.type.sectionTitle)
+                Text(stringResource(R.string.caption_local), style = VortXTheme.type.label)
+                savedCaptionActions(captions, ::updateSubtitles).forEach { action ->
+                    TextButton(onClick = action.run) { Text(action.title) }
+                }
+                Text(stringResource(R.string.caption_limits), style = VortXTheme.type.label)
+            },
+        )
     }
 
     Scaffold(
@@ -347,56 +417,12 @@ fun PlaybackSettingsScreen(
 
             SettingsSection(
                 title = "Subtitle style",
-                footer = "Styles the built-in player's subtitles. Pick which subtitle track to show from " +
-                    "the player while watching.",
+                footer = stringResource(if (captions.available) R.string.caption_limits else R.string.caption_unavailable),
             ) {
                 SubtitlePreview(style = subtitleStyle)
-                PickerRow(
-                    label = "Font",
-                    options = SubtitleStyle.fonts,
-                    selectedId = subtitleStyle.fontId,
-                    onSelect = { updateSubtitles(subtitleStyle.copy(fontId = it)) },
-                )
-                PickerRow(
-                    label = "Size",
-                    options = SubtitleStyle.sizes,
-                    selectedId = subtitleStyle.sizeId,
-                    onSelect = { updateSubtitles(subtitleStyle.copy(sizeId = it)) },
-                )
-                StepperRow(
-                    // Apple renders this as "Fine size  ·  N%" (iOSSettingsView.swift:1367).
-                    label = "Fine size  ·  ${(subtitleStyle.sizeScale * 100).roundToInt()}%",
-                    canDecrease = subtitleStyle.sizeScale > SubtitleStyle.SIZE_SCALE_RANGE.start,
-                    canIncrease = subtitleStyle.sizeScale < SubtitleStyle.SIZE_SCALE_RANGE.endInclusive,
-                    // SubtitleStyle.save clamps and rounds, so the stepper cannot walk out of range or
-                    // accumulate binary-float drift across taps.
-                    onDecrease = {
-                        updateSubtitles(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale - SubtitleStyle.SIZE_SCALE_STEP))
-                        subtitleStyle = SubtitleStyle.current(appContext)
-                    },
-                    onIncrease = {
-                        updateSubtitles(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale + SubtitleStyle.SIZE_SCALE_STEP))
-                        subtitleStyle = SubtitleStyle.current(appContext)
-                    },
-                )
-                PickerRow(
-                    label = "Color",
-                    options = SubtitleStyle.colors,
-                    selectedId = subtitleStyle.colorId,
-                    onSelect = { updateSubtitles(subtitleStyle.copy(colorId = it)) },
-                )
-                PickerRow(
-                    label = "Brightness",
-                    options = SubtitleStyle.brightnessLevels.map { it.id to it.label },
-                    selectedId = subtitleStyle.brightnessId,
-                    onSelect = { updateSubtitles(subtitleStyle.copy(brightnessId = it)) },
-                )
-                PickerRow(
-                    label = "Background",
-                    options = SubtitleStyle.backgrounds,
-                    selectedId = subtitleStyle.backgroundId,
-                    onSelect = { updateSubtitles(subtitleStyle.copy(backgroundId = it)) },
-                )
+                TextButton(onClick = { editingCaptions = true }, enabled = captions.available) {
+                    Text(stringResource(R.string.caption_edit))
+                }
             }
 
             SettingsSection(
@@ -822,51 +848,6 @@ private fun performanceFooter(constrained: Boolean, reduced: Boolean): String {
 // SettingsSection / OptionRow / PickerRow / StepperRow now live in SettingsControls.kt so the Sources
 // screen renders from the SAME controls rather than a look-alike set. Only the subtitle preview below is
 // still local: it is specific to this screen and has no second caller.
-
-/// A live sample rendered from the SAME computed properties the ExoPlayer path uses, so the preview cannot
-/// drift from playback: [SubtitleStyle.foregroundColorArgb], [SubtitleStyle.backgroundColorArgb] and
-/// [SubtitleStyle.exoTextSizeFraction] (a fraction of the view height, which is exactly how ExoPlayer's
-/// `setFractionalTextSize` sizes captions). Sizing the preview box the same way means the percentage the
-/// stepper reports is the percentage the viewer sees.
-///
-/// The Modern look is the thin-outline + soft-shadow treatment, not a font face: this port deliberately
-/// does not select a face (see the divergence note on SubtitleStyle), so the preview must not imply one.
-@Composable
-private fun SubtitlePreview(style: SubtitleStyle) {
-    val colors = VortXTheme.colors
-    val previewHeight = 96.dp
-    val density = LocalDensity.current
-    val textSize = with(density) { (previewHeight.toPx() * style.exoTextSizeFraction).toSp() }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = VortXTheme.spacing.sm)
-            .height(previewHeight)
-            .clip(RoundedCornerShape(VortXTheme.radius.card))
-            // A neutral stand-in for video, so the outline/shaded/box treatments are all legible against
-            // something. Not the app canvas: subtitles never sit on the app background in practice.
-            .background(colors.surface1),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            "The quick brown fox",
-            textAlign = TextAlign.Center,
-            style = VortXTheme.type.body.copy(
-                color = Color(style.foregroundColorArgb),
-                fontSize = textSize,
-                fontWeight = if (style.isModern) FontWeight.Medium else FontWeight.Bold,
-                shadow = androidx.compose.ui.graphics.Shadow(
-                    color = Color.Black,
-                    offset = androidx.compose.ui.geometry.Offset(0f, 2f),
-                    blurRadius = if (style.isModern) 6f else 3f,
-                ),
-            ),
-            modifier = Modifier
-                .background(Color(style.backgroundColorArgb))
-                .padding(horizontal = VortXTheme.spacing.xs),
-        )
-    }
-}
 
 /**
  * The Video quality footer. The section shows only where the built-in libmpv player is bundled (the full

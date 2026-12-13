@@ -180,6 +180,7 @@ internal fun PlayerChrome(
     /// The hand tools' own surfaces (design S2, S3): the frame rate list, the line picker and the ear bar.
     subtitleTimingTools: SubtitleTimingToolActions = SubtitleTimingToolActions(),
     subtitleStyle: SubtitleStyle,
+    captionSettings: CaptionSettings,
     onChangeSubtitleStyle: (SubtitleStyle) -> Unit,
     audioDelayAvailable: Boolean,
     audioDelaySeconds: Double,
@@ -1010,6 +1011,11 @@ internal fun PlayerChrome(
                     style = subtitleStyle,
                     onChangeStyle = onChangeSubtitleStyle,
                     copy = subtitleSettingsCopy,
+                    groups = if (captionSettings.available) captionGroups(subtitleStyle) else emptyList(),
+                    saved = savedCaptionActions(captionSettings, onChangeSubtitleStyle),
+                    limit = stringResource(if (captionSettings.available) R.string.caption_limits else R.string.caption_unavailable),
+                    savedTitle = stringResource(R.string.caption_saved),
+                    local = stringResource(R.string.caption_local),
                 ),
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
@@ -1791,6 +1797,11 @@ private fun subtitleSettingsOptions(
     style: SubtitleStyle,
     onChangeStyle: (SubtitleStyle) -> Unit,
     copy: SubtitleSettingsCopy,
+    groups: List<CaptionGroup>,
+    saved: List<CaptionAction>,
+    limit: String,
+    savedTitle: String,
+    local: String,
 ): List<SheetOption> = buildList {
     add(SheetOption(copy.timing, false, enabled = false, isHeader = true))
     timing.statusRows.forEach { status ->
@@ -1802,6 +1813,8 @@ private fun subtitleSettingsOptions(
     }
 
     add(SheetOption(copy.style, false, enabled = false, isHeader = true))
+    add(SheetOption(limit, false, enabled = false, isStatus = true))
+    if (groups.isEmpty()) return@buildList
     SubtitleStyle.fonts.forEach { (id, label) ->
         add(
             SheetOption(
@@ -1885,6 +1898,19 @@ private fun subtitleSettingsOptions(
                 onPick = { onChangeStyle(style.copy(backgroundId = id)) },
             ),
         )
+    }
+    groups.forEach { group ->
+        add(SheetOption(group.title, false, enabled = false, isHeader = true))
+        group.choices.forEach { choice ->
+            add(SheetOption(choice.title, choice.selected, isChoice = true, dismissOnPick = false) {
+                onChangeStyle(choice.next)
+            })
+        }
+    }
+    add(SheetOption(savedTitle, false, enabled = false, isHeader = true))
+    add(SheetOption(local, false, enabled = false, isStatus = true))
+    saved.forEach { action ->
+        add(SheetOption(action.title, action.selected, dismissOnPick = false, onPick = action.run))
     }
 }
 
