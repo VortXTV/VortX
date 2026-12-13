@@ -2280,7 +2280,7 @@ dependencies = [
 [[package]]
 name = "librqbit"
 version = "8.1.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=7b79b45d62dd06716661ff196a845e76330a140f#7b79b45d62dd06716661ff196a845e76330a140f"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e398eb352b9396ae02e86557a9edd191d51065e9#e398eb352b9396ae02e86557a9edd191d51065e9"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2423,7 +2423,7 @@ dependencies = [
 [[package]]
 name = "librqbit-dualstack-sockets"
 version = "0.7.0"
-source = "git+https://github.com/VortXTV/vortx-core?rev=7b79b45d62dd06716661ff196a845e76330a140f#7b79b45d62dd06716661ff196a845e76330a140f"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e398eb352b9396ae02e86557a9edd191d51065e9#e398eb352b9396ae02e86557a9edd191d51065e9"
 dependencies = [
  "backon",
  "futures",
@@ -2490,8 +2490,8 @@ dependencies = [
 
 [[package]]
 name = "librqbit-upnp"
-version = "9.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=7b79b45d62dd06716661ff196a845e76330a140f#7b79b45d62dd06716661ff196a845e76330a140f"
+version = "9.1.0"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e398eb352b9396ae02e86557a9edd191d51065e9#e398eb352b9396ae02e86557a9edd191d51065e9"
 dependencies = [
  "anyhow",
  "bstr",
@@ -2569,9 +2569,9 @@ dependencies = [
 
 [[package]]
 name = "lzma-rust2"
-version = "0.24.0"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "490750560fa7851fbbf5d3ab1a8750f09350ed361ed8aed85b1e1e40587812ee"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
 
 [[package]]
 name = "markup5ever"
@@ -2598,6 +2598,16 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
 
 [[package]]
 name = "memchr"
@@ -5048,7 +5058,7 @@ checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
 [[package]]
 name = "vortx-archive"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=7b79b45d62dd06716661ff196a845e76330a140f#7b79b45d62dd06716661ff196a845e76330a140f"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e398eb352b9396ae02e86557a9edd191d51065e9#e398eb352b9396ae02e86557a9edd191d51065e9"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5064,7 +5074,7 @@ dependencies = [
 [[package]]
 name = "vortx-nntp"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=7b79b45d62dd06716661ff196a845e76330a140f#7b79b45d62dd06716661ff196a845e76330a140f"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e398eb352b9396ae02e86557a9edd191d51065e9#e398eb352b9396ae02e86557a9edd191d51065e9"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -5075,6 +5085,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tracing",
  "url",
  "vortx-nzb",
  "webpki-roots",
@@ -5084,16 +5095,19 @@ dependencies = [
 [[package]]
 name = "vortx-nzb"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=7b79b45d62dd06716661ff196a845e76330a140f#7b79b45d62dd06716661ff196a845e76330a140f"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e398eb352b9396ae02e86557a9edd191d51065e9#e398eb352b9396ae02e86557a9edd191d51065e9"
 dependencies = [
+ "crc32fast",
+ "md-5",
  "serde",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "vortx-streaming-server"
 version = "0.0.1"
-source = "git+https://github.com/VortXTV/vortx-core?rev=7b79b45d62dd06716661ff196a845e76330a140f#7b79b45d62dd06716661ff196a845e76330a140f"
+source = "git+https://github.com/VortXTV/vortx-core?rev=e398eb352b9396ae02e86557a9edd191d51065e9#e398eb352b9396ae02e86557a9edd191d51065e9"
 dependencies = [
  "anyhow",
  "async-trait",

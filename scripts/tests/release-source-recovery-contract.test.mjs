@@ -14,9 +14,9 @@ const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
 const normalNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
 const beta058FirstNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
-// Desktop is outside the seven mobile/Apple release assets; adoption remains a separate gate. f08bb89b9 adopted
-// vortx-core 7b79b45d6 (archive and constant-time dependency updates) for Desktop alone.
-const desktopNative = '7b79b45d62dd06716661ff196a845e76330a140f';
+// Keep a separate desktop pin so a mobile change cannot advance the Tauri server implicitly.
+const desktopNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
+const previousDesktopNative = '7b79b45d62dd06716661ff196a845e76330a140f';
 const historicalNative = '0c201563c6aa54eeb0545b55ad01582c0c3bcae3';
 const beta1RecordedNative = '7e3e68be5bf2b11c65d158c1823be94bd1608d1b';
 const playerDigest = '737073f587b4d78c0436d3dc08c40bfab72b26e3d3a3ac3eab11a7a3a1c288d1'; // immutable historical checkout only
@@ -352,7 +352,7 @@ test('Desktop engine source invariant rejects actual pure pin and lock mutations
   const mutations = [
     ['old manifest pin', manifest.replace(desktopNative, oldPin), lock],
     ['short manifest pin', manifest.replace(desktopNative, desktopNative.slice(0, 7)), lock],
-    ['mobile pin without Desktop adoption', manifest.replaceAll(desktopNative, normalNative), lock.replaceAll(desktopNative, normalNative)],
+    ['superseded desktop revision', manifest.replaceAll(desktopNative, previousDesktopNative), lock.replaceAll(desktopNative, previousDesktopNative)],
     ['wrong manifest repository', manifest.replace(repository, 'https://github.com/Other/vortx-core'), lock],
     ['duplicate manifest dependency', manifest + manifest.split('\n')[1] + '\n', lock],
     ['old query revision', manifest, lock.replace('?rev=' + desktopNative, '?rev=' + oldPin)],
