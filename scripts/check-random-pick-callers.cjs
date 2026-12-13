@@ -142,7 +142,47 @@ function contracts(files) {
   need(handoffs.length === 4, 'four real TV content handoff sites');
   for (const m of handoffs) need(/guard consumeRandomPlay\(randomAttempt(?:, ref: (?:ref|win\.ref))?\) else \{ return \}/.test(resolving.slice(Math.max(0,m.index-220),m.index)), 'final handoff must atomically consume');
   need((resolving.match(/playbackQueueToken: playbackQueueToken/g) || []).length === 4, 'all TV accepted source handoffs freeze the original queue token');
-  for (const name of ['playExtra', 'playFullTrailerInApp', 'openTrailerInYouTubeApp']) need(method(tv, name).includes('randomPlayIntent?.revoke()'), 'manual trailer revokes pending content Play');
+  // A valid TV trailer action supersedes pending content Play synchronously, before scheduling work.
+  // Follow the button, extra and shelf call sites through the shared claim, including external fallback.
+  const trailerSource = tv.replace(/\/\/[^\n]*/g, '');
+  const trailerBody = name => {
+    const fn = method(trailerSource, name);
+    return fn.slice(fn.indexOf('{') + 1).replace(/\s+/g, ' ').trim();
+  };
+  need(trailerBody('beginTrailerAction').startsWith(
+    'guard presenter.request == nil, fencedMeta?.hasSamePresentation(as: m) == true else { return nil } ' +
+    'let owner = PlaybackMutationTarget.capture(core: core) guard owner.stillOwnsCurrentContext(core: core) else { return nil } ' +
+    'retireTrailerAction() randomPlayIntent?.revoke() return TrailerAction(id: trailerActionID, presentation: presenter.requestGeneration, owner: owner, meta: m)'),
+    'manual trailer must revoke pending content Play before returning its admitted action');
+  need(trailerBody('retireTrailerAction').startsWith('trailerActionID = UUID() trailerActionTask?.cancel() trailerActionTask = nil') &&
+    trailerSource.includes('.onDisappear {\n            retireTrailerAction()'), 'TV trailer dismissal retires the outstanding action');
+  need(trailerBody('ownsTrailerAction').startsWith('!Task.isCancelled && action.id == trailerActionID && presenter.request == nil ' +
+    '&& action.presentation == presenter.requestGeneration && action.owner.stillOwnsCurrentContext(core: core) ' +
+    '&& fencedMeta?.hasSamePresentation(as: action.meta) == true }'), 'TV trailer must still own the viewer, title and presentation');
+  const task = 'trailerActionTask = Task { @MainActor in guard ownsTrailerAction(action) else { return } ';
+  need(trailerSource.includes('Button { playExtra(video) } label: {') &&
+    trailerBody('playExtra').startsWith('guard let m = fencedMeta, TrailerRequest.videoID(video.key) != nil, let action = beginTrailerAction(m) else { return } ') &&
+    trailerBody('playExtra').includes(task + 'let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) guard ownsTrailerAction(action) else { return }'),
+    'TV extra claims before resolving and rechecks the same action afterwards');
+  const chip = trailerBody('trailerChip');
+  need(chip.includes('Button { startTrailerAction(m, external: false) } label:') && chip.includes('Button { startTrailerAction(m, external: true) } label:'),
+    'both TV trailer buttons enter the shared action path');
+  need(trailerBody('startTrailerAction').startsWith('guard let action = beginTrailerAction(m) else { return } ' + task +
+    'if external { await openTrailerInYouTubeApp(action) } else { await playFullTrailerInApp(m, action: action) }'),
+    'TV trailer buttons must capture before scheduling and forward the exact action');
+  const fullTrailer = trailerBody('playFullTrailerInApp');
+  need(trailerSource.includes('.task(id: shelfTrailerTaskID) { await playShelfTrailerIfClaimed() }') &&
+    trailerBody('playShelfTrailerIfClaimed').startsWith('guard let claim = shelfTrailerClaim, let m = fencedMeta, hasFullTrailer(m), claim() else { return } await playFullTrailerInApp(m)') &&
+    fullTrailer.startsWith('guard !Task.isCancelled, let action = tap ?? beginTrailerAction(m), ownsTrailerAction(action),'),
+    'TV full trailer requires the original tap or a new shelf claim');
+  need(fullTrailer.includes('await AddonURLGuard.validate(direct, access: .publicNetwork) == nil guard ownsTrailerAction(action) else { return }') &&
+    fullTrailer.includes('await preferredTrailerYouTubeID(m), ownsTrailerAction(action) else { return }') &&
+    fullTrailer.includes('await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) guard ownsTrailerAction(action), let url ='),
+    'TV full trailer rechecks ownership after each asynchronous lookup');
+  need(trailerBody('openTrailerInYouTubeApp').startsWith('guard let yt = await preferredTrailerYouTubeID(action.meta), ownsTrailerAction(action) else { return } ' +
+    'YouTubeAppOpener.openTrailer(youTubeID: yt) { opened in guard !opened, ownsTrailerAction(action) else { return } ' +
+    'trailerActionTask = Task { @MainActor in await playFullTrailerInApp(action.meta, action: action)'),
+    'TV external trailer and its in-app fallback must retain the original action');
   need(resolving.includes('!randomHandedOff { win.ref.nativeUsenetLease?.close() }') && resolving.includes('!randomHandedOff { ref.nativeUsenetLease?.close() }'), 'rejected pending resolver releases native lease');
   for (const term of ['access.isCurrent(profiles: profiles, core: core), originIsCurrent?() == true', 'RandomPickPolicy.EpisodeSource(current) == source', 'policy.consume(claim, current: current)', 'case .consumed, .revoked: return false', 'access.isNavigationCurrent(profiles: profiles, core: core)', 'access.matchesPublishedNavigationProfiles(incoming, pickedThisLaunch: pickedThisLaunch)']) need(intent.includes(term), 'shared intent missing ' + term);
   need(method(intent, 'bind').includes('eligibleEpisodes(meta.videos ?? [], now: Date()).contains(video)'), 'one-time full inventory membership/ambiguity proof');
@@ -200,6 +240,18 @@ const mutations = [
   ['app/SourcesTV/DetailView.swift', 'playbackQueueToken?.routingToken(\n                                contentID: meta.id, videoID: v.id, type: meta.type)', 'playbackQueueToken', 'unrelated TV manual episode inherits exact-episode queue capability'],
   ['app/SourcesTV/DetailView.swift', 'startProposal: startProposal,\n            randomAttempt: randomAttempt', 'startProposal: startProposal', 'fallback drops original claim'],
   ['app/SourcesTV/DetailView.swift', 'randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.', '', 'manual source loses to old auto resolver'],
+  ['app/SourcesTV/DetailView.swift', 'randomPlayIntent?.revoke()\n        return TrailerAction', '// randomPlayIntent?.revoke()\n        return TrailerAction', 'trailer does not revoke pending Play'],
+  ['app/SourcesTV/DetailView.swift', 'trailerActionTask?.cancel()', '', 'replaced trailer still running'],
+  ['app/SourcesTV/DetailView.swift', 'action.presentation == presenter.requestGeneration', 'true', 'trailer outlives another presentation'],
+  ['app/SourcesTV/DetailView.swift', 'let action = beginTrailerAction(m) else { return }', 'let action = staleAction else { return }', 'extra skips trailer claim'],
+  ['app/SourcesTV/DetailView.swift', 'startTrailerAction(m, external: false)', '', 'primary trailer bypasses shared handler'],
+  ['app/SourcesTV/DetailView.swift', 'startTrailerAction(m, external: true)', '', 'external trailer bypasses shared handler'],
+  ['app/SourcesTV/DetailView.swift', 'guard let action = beginTrailerAction(m)', 'guard let action = staleAction', 'trailer buttons skip fresh claim'],
+  ['app/SourcesTV/DetailView.swift', 'await playFullTrailerInApp(m, action: action)', 'await playFullTrailerInApp(m)', 'primary trailer discards tap identity'],
+  ['app/SourcesTV/DetailView.swift', 'tap ?? beginTrailerAction(m)', 'tap', 'shelf trailer loses its own claim'],
+  ['app/SourcesTV/DetailView.swift', 'guard ownsTrailerAction(action), let url =', 'guard let url =', 'resolved trailer overwrites a newer action'],
+  ['app/SourcesTV/DetailView.swift', 'guard !opened, ownsTrailerAction(action)', 'guard !opened', 'late external callback skips ownership'],
+  ['app/SourcesTV/DetailView.swift', 'await playFullTrailerInApp(action.meta, action: action)', 'await playFullTrailerInApp(action.meta)', 'external fallback renews stale claim'],
   ['app/SourcesTV/DetailView.swift', 'downloadLaunchID = nil\n            randomPlayIntent?.revoke()\n', 'downloadLaunchID = nil\n', 'TV source list disappearance keeps a pending Play'],
   ['app/SourcesTV/DetailView.swift', 'downloadLaunchID = nil\n            randomPlayIntent?.revoke()\n', 'randomPlayIntent?.revoke()\n', 'TV source list disappearance keeps a completed-download launch'],
   ['app/SourcesShared/RandomPickPlayIntent.swift', 'access.isCurrent(profiles: profiles, core: core), originIsCurrent?() == true', 'access.isCurrent(profiles: profiles, core: core)', 'stale ticket origin bypassed'],
