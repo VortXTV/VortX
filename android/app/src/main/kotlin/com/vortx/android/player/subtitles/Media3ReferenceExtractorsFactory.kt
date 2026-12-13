@@ -9,9 +9,12 @@ import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.text.SubtitleParser
+import com.vortx.android.player.ExoMetadataInputs
+import com.vortx.android.player.Mp4DolbyVision
 import java.io.IOException
 
 /** Inject only into the primary PROGRESSIVE source, never HLS, a sidecar or a merged audio leg. */
@@ -46,12 +49,16 @@ internal class Media3ReferenceExtractor(
 ) : Extractor by delegate {
     private class Tee(val downstream: TrackOutput, val output: Media3ReferenceTrackOutput)
     private val extractorIdentity = Any()
+    private var dolby: Mp4DolbyVision? = null
     private val textOutputs = LinkedHashMap<Int, Tee>()
     private var initialized = false
 
     override fun getUnderlyingImplementation(): Extractor = delegate.underlyingImplementation
 
     override fun init(output: ExtractorOutput) {
+        dolby = (capture.loadIdentity as? ExoMetadataInputs.Load)?.dolby
+            ?.takeIf { it.attach(delegate is Mp4Extractor ||
+                try { delegate.underlyingImplementation is Mp4Extractor } catch (_: RuntimeException) { false }) }
         if (!capture.initialize(extractorIdentity)) {
             capture.fail() // A replacement extractor must not reuse the former extractor's EOS witness.
             delegate.init(output)
@@ -87,14 +94,21 @@ internal class Media3ReferenceExtractor(
 
     override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
         capture.beginRead(extractorIdentity, input.position)
+        val observer = dolby?.takeIf { it.reading }
         val result = try {
-            delegate.read(input, seekPosition)
+            delegate.read(if (observer == null) input else DolbyHeaderInput(input, observer), seekPosition)
         } catch (error: IOException) {
+            dolby?.retire()
             capture.fail()
             throw error
         } catch (error: RuntimeException) {
+            dolby?.retire()
             capture.fail()
             throw error
+        }
+        if (observer?.reading == true) {
+            try { observer.consumedThrough(input.position) } catch (_: RuntimeException) { observer.retire() }
+            if (observer.reading && result != Extractor.RESULT_CONTINUE) observer.retire()
         }
         val capturedResult = when (result) {
             Extractor.RESULT_CONTINUE -> Media3EmbeddedReferenceCapture.ReadResult.CONTINUE
@@ -110,16 +124,43 @@ internal class Media3ReferenceExtractor(
     }
 
     override fun seek(position: Long, timeUs: Long) {
+        dolby?.seek(position)
         if (initialized) capture.seek(extractorIdentity, position, timeUs)
         delegate.seek(position, timeUs)
     }
 
     override fun release() {
+        dolby?.retire()
         if (initialized) {
             capture.retire()
             textOutputs.values.forEach { it.output.release() }
             textOutputs.clear()
         }
         delegate.release()
+    }
+}
+
+/** Read-through only. Never request, seek, peek, modify, log or retain any additional bytes. */
+@UnstableApi
+internal class DolbyHeaderInput(
+    private val input: ExtractorInput,
+    private val observation: Mp4DolbyVision,
+) : ExtractorInput by input {
+    private fun observationPosition(): Long {
+        if (!observation.reading) return -1
+        return try { input.position } catch (_: RuntimeException) { observation.retire(); -1 }
+    }
+
+    override fun readFully(target: ByteArray, offset: Int, length: Int) {
+        val start = observationPosition()
+        input.readFully(target, offset, length)
+        if (observation.reading) observation.read(start, target, offset, length)
+    }
+
+    override fun readFully(target: ByteArray, offset: Int, length: Int, allowEndOfInput: Boolean): Boolean {
+        val start = observationPosition()
+        val success = input.readFully(target, offset, length, allowEndOfInput)
+        if (success && observation.reading) observation.read(start, target, offset, length)
+        return success
     }
 }

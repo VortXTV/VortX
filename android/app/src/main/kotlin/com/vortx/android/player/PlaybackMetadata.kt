@@ -10,6 +10,8 @@ data class PlaybackMetadata(
     val filterOutputRange: PlaybackDynamicRange? = null,
     /** Native selector paired with this input. Null while decoder and selection callbacks disagree. */
     val audioTrackId: Int? = null,
+    /** Facts from the active video. The profile alone cannot establish a layer or content mapping. */
+    val dolbyVision: DolbyVisionInput? = null,
 ) {
     fun pills(): List<PlaybackMetadataPill> = buildList {
         if (width > 0 && height > 0) {
