@@ -84,6 +84,46 @@ class NativeDurableWatchReceiptJniTest {
         } } finally { directory.listFiles()?.forEach { it.delete() }; directory.delete() }
     }
 
+    @Test fun editionResumeUsesTheReviewedLocalEngineWithoutServerTraffic() = runBlocking {
+        val expected = System.getenv("VORTX_EXPECT_EDITION_RESUME") ?: "0"
+        require(expected == "0" || expected == "1") { "Expected edition capability must be 0 or 1" }
+        val native = bindings()
+        val queries = mutableListOf<JSONObject>()
+        val observed = object : VortxRuntimeBindings by native {
+            override fun resolve(handle: Long, request: String): String? {
+                val input = JSONObject(request)
+                if (input.optString("kind") == "edition_resume") queries.add(input)
+                return native.resolve(handle, request)
+            }
+        }
+        VortxNativeSession.open(scope, "Owner", observed, Store(), noNetwork(), true).use { session ->
+            val fixture = EditionFixture()
+            val repo = NativeCatalogRepository(editionResume = fixture.gate { true }) { session }
+            val first = fixture.play(repo)
+            try {
+                assertEquals(0L, first.startPositionMs)
+                val token = repo.beginPlaybackSession(first.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                repo.endPlaybackSession(token, 20001, 100000).getOrThrow()
+            } finally { first.playbackLease?.close() }
+            val resume = session.resolve(JSONObject().put("kind", "resume_point").put("id", "tt123456"))
+                .getJSONObject("resume")
+            assertEquals(20001L, resume.getLong("offsetMs"))
+            assertEquals(100000L, resume.getLong("durationMs"))
+            assertTrue(resume.getLong("updatedAt") > 0L)
+            val again = fixture.play(repo)
+            try {
+                assertEquals(if (expected == "1") 20001L else 0L, again.startPositionMs)
+            } finally { again.playbackLease?.close() }
+            val query = queries.single()
+            assertEquals(20001L, query.getLong("offsetMs"))
+            assertEquals(resume.getLong("updatedAt"), query.getLong("updatedAt"))
+            assertEquals(query.getString("selectedEdition"), query.getString("recordedEdition"))
+            val different = fixture.play(repo, fixture.selection(hit = fixture.hit.copy(sizeBytes = 17000001)))
+            try { assertEquals(0L, different.startPositionMs) } finally { different.playbackLease?.close() }
+            assertEquals(1, queries.size)
+        }
+    }
+
     @Test fun `partial or zero playback cannot issue receipt from an earlier watched record`() = runBlocking {
         open(Store()).use { session ->
             val repository = repository { session }
