@@ -95,6 +95,8 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
         object NotReady : DebridException("torrent added but not ready in time")
         /** The viewer stopped waiting for TorBox (Back). The TorBox job carries on in the account. */
         object WaitStopped : DebridException("stopped waiting for TorBox; the job carries on")
+        /** The viewer stopped waiting before the wait reached TorBox, so nothing is said about a TorBox job. */
+        object WaitStoppedBeforeJob : DebridException("stopped waiting before TorBox was asked")
         class Provider(detail: String, cause: Throwable? = null) : DebridException("provider error: $detail", cause)
     }
 

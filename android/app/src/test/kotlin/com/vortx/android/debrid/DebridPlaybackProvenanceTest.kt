@@ -113,6 +113,10 @@ class DebridPlaybackProvenanceTest {
             "Stopped waiting. TorBox carries on preparing this NZB in your account, so select this source again later to play it.",
             usenetPlaybackFailure(DebridResolver.DebridException.WaitStopped).message,
         )
+        assertEquals(
+            "Stopped waiting.",
+            usenetPlaybackFailure(DebridResolver.DebridException.WaitStoppedBeforeJob).message,
+        )
         // An own-provider failure names its actual cause, not a generic or TorBox message.
         val refused = com.vortx.android.usenet.NativeNzbTransport.Unavailable("nzb_indexer_error_code_501")
         assertEquals(com.vortx.android.usenet.UsenetFailureMessages.forLocalReason("nzb_indexer_error_code_501"),

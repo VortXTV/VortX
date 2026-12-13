@@ -174,7 +174,8 @@ class TorBoxUsenetWaitTest {
         val early = TorBoxUsenetWaitToken().apply { stop() }
         val before = fixture.paths.size
         val result = runCatching { resolver.resolveUsenet(fixture.nzb, fixture.hash, wait = TorBoxUsenetWait(early) {}) }
-        assertTrue(result.exceptionOrNull() === DebridResolver.DebridException.WaitStopped)
+        assertTrue("Back before the wait reached TorBox claims nothing about a TorBox job",
+            result.exceptionOrNull() === DebridResolver.DebridException.WaitStoppedBeforeJob)
         assertEquals("a wait stopped before it starts sends nothing", before, fixture.paths.size)
     }
 
@@ -243,6 +244,36 @@ class TorBoxUsenetWaitTest {
         assertTrue(refused.exceptionOrNull() === DebridResolver.DebridException.InvalidKey)
         assertEquals(2, fixture.looks.get())
         assertEquals(TorBoxUsenetWait.Update.Failed, refusedUpdates.last())
+    }
+
+    @Test
+    fun aJobStillPreparingOrAStoppedWaitNeverOpensTheBreaker() = runBlocking {
+        fixture.progress = 0.2
+        val resolver = fixture.resolver()
+        repeat(ProviderCircuitBreaker.CONSECUTIVE_FAILURE_THRESHOLD + 1) { round ->
+            val result = runCatching {
+                resolver.resolveUsenet(fixture.nzb, fixture.hash,
+                    wait = TorBoxUsenetWait(limitMs = 20, schedule = TorBoxUsenetWait.Schedule(5, 10, 5)) {})
+            }
+            assertTrue("round $round is still preparing", result.exceptionOrNull() === DebridResolver.DebridException.NotReady)
+        }
+        val token = TorBoxUsenetWaitToken()
+        val looked = fixture.looks.get()
+        val waiting = async {
+            runCatching {
+                resolver.resolveUsenet(fixture.nzb, fixture.hash,
+                    wait = TorBoxUsenetWait(token, schedule = TorBoxUsenetWait.Schedule(30_000, 10, 30_000)) {})
+            }
+        }
+        withTimeout(5_000) { while (fixture.looks.get() == looked) delay(1) }
+        token.stop()
+        assertTrue(withTimeout(5_000) { waiting.await() }.exceptionOrNull() === DebridResolver.DebridException.WaitStopped)
+        assertTrue("preparing and Back are healthy TorBox work",
+            ProviderCircuitBreaker.shared.shouldAttempt(DebridService.TOR_BOX.id, fixture.hash))
+        fixture.readyAt = 0
+        val sent = fixture.paths.size
+        assertEquals("https://cdn.fixture.invalid/video.mkv", resolver.resolveUsenet(fixture.nzb, fixture.hash))
+        assertTrue("the next play reaches TorBox", fixture.paths.size > sent)
     }
 
     @Test
