@@ -100,6 +100,9 @@ import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PerformanceMode
+import com.vortx.android.player.PlayerTimeChrome
+import com.vortx.android.player.PlayerTimeLabel
+import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.profile.ProfileStore
@@ -198,6 +201,7 @@ fun TvSettingsScreen(
     // could never be turned on. This is its first (and the natural 10-foot) writer: refresh-rate matching is a
     // TV-panel setting. Same key/default as Apple, so the account restores one value.
     var matchFrameRate by remember { mutableStateOf(MatchFrameRateSetting.isEnabled(appContext)) }
+    var showPlayerClock by remember { mutableStateOf(PlayerTimeLabelSettings.showClock(appContext)) }
     // The 10-foot settings search: filters which sections render. Blank shows everything.
     var settingsQuery by remember { mutableStateOf("") }
 
@@ -393,7 +397,7 @@ fun TvSettingsScreen(
 
     if (route == TvSettingsRoute.PLAYBACK) {
         BackHandler { route = TvSettingsRoute.ROOT }
-        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)
+        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showPlayerTime = false)
         return
     }
 
@@ -624,7 +628,7 @@ fun TvSettingsScreen(
             if (show(
                     "playback", "player", "still watching", "seek", "volume", "default volume",
                     "match frame rate", "afr", "refresh rate", "24p", "community scrub previews",
-                    "trickplay", "scrub", "trailers",
+                    "trickplay", "scrub", "trailers", "time label", "time left", "ends at", "total time", "clock",
                 )
             ) item {
                 TvSettingsSection("Playback") {
@@ -643,6 +647,19 @@ fun TvSettingsScreen(
                             val next = !matchFrameRate
                             matchFrameRate = next
                             MatchFrameRateSetting.setEnabled(appContext, next)
+                        },
+                    )
+                    // The time beside the progress bar and the clock in the player controls (device-local, the
+                    // same keys as the phone, Apple and the web). The TV player has no hold to speed up yet.
+                    TvPlayerTimeLabelChoice()
+                    TvToggleRow(
+                        label = stringResource(R.string.player_time_setting_clock),
+                        detail = stringResource(R.string.player_time_setting_clock_description),
+                        checked = showPlayerClock,
+                        onToggle = {
+                            val next = !showPlayerClock
+                            showPlayerClock = next
+                            PlayerTimeLabelSettings.setShowClock(appContext, next)
                         },
                     )
                 }
@@ -1105,6 +1122,33 @@ private fun TvEffectChoice(title: String, detail: String, key: String, options: 
         TvOptionRow(label = label, detail = null, selected = stored == value) {
             stored = value
             VisualEffects.set(context, key, value)
+        }
+    }
+}
+
+/// The player time label choice (Total, Time left, Ends at) as radio rows, like [TvEffectChoice]. The player
+/// switches it too: Select on the time in the controls.
+@Composable
+private fun TvPlayerTimeLabelChoice() {
+    val context = LocalContext.current.applicationContext
+    var mode by remember { mutableStateOf(PlayerTimeLabelSettings.mode(context)) }
+    Column(
+        modifier = Modifier.padding(start = VortXTheme.spacing.xs, top = VortXTheme.spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            stringResource(R.string.player_time_setting_label),
+            style = VortXTheme.type.cardTitle.copy(color = VortXTheme.colors.textPrimary),
+        )
+        Text(
+            stringResource(R.string.player_time_setting_label_description),
+            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
+        )
+    }
+    PlayerTimeLabel.Mode.entries.forEach { option ->
+        TvOptionRow(label = stringResource(PlayerTimeChrome.modeNameRes(option)), detail = null, selected = option == mode) {
+            mode = option
+            PlayerTimeLabelSettings.setMode(context, option)
         }
     }
 }
