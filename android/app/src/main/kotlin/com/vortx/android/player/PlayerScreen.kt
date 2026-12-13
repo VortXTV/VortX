@@ -3224,6 +3224,15 @@ fun PlayerScreen(
     }
 
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
+    val soundRoute = routeChangedAtMs
+    val savedSoundPreset = rememberSavedSoundPreset(
+        captionSettings.viewer, engine, playbackSessionKey, soundRoute, playerState, soundPanelActive(),
+    ) { action ->
+        withCurrentSubtitleOwnerState {
+            soundPanelActive() && !pip.isInPip && routeChangedAtMs == soundRoute &&
+                engine.state.value.audioTracks == playerState.audioTracks && action()
+        }
+    }
     val serverFile = serverLease
     val serverRead = if (serverFile != null && controlSheet.value == ControlSheet.INFO && evidenceActive())
         (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) else null
@@ -3709,6 +3718,7 @@ fun PlayerScreen(
             audioOutputModeAvailable = engine.audioOutputModeAvailable,
             audioOutputMode = audioOutputMode,
             sessionAudioPreset = playerState.sessionAudioPreset,
+            savedSoundPreset = savedSoundPreset,
             onSelectSessionAudioPreset = { preset ->
                 showControls()
                 if (soundPanelActive() && engine.state.value.sessionAudioPreset.canSelect(preset)) {
