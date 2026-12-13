@@ -117,6 +117,8 @@ class CredentialBackupRulesTest {
             // The tracks this device's players verified inside the files its owner played here
             // (VerifiedTrackFactsStore.PREFERENCES_FILE).
             "vortx_verified_track_facts.xml",
+            // The next episodes this device prepared for Up next, per profile (PreparedEpisodePickStore.PREFS_FILE).
+            "vortx_prepared_episode_picks.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles

@@ -53,7 +53,7 @@ class PlayerTvFocusContractTest {
     fun `TV scrubber is a real focus target and consumes directional seek keys`() {
         val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
         val scrubber = source("src/main/kotlin/com/vortx/android/player/extras/SeekBarStyle.kt")
-        val chromeScrubberCall = chrome.substringAfter("StyledScrubber(").substringBefore("            Text(\n                text = formatTime(duration)")
+        val chromeScrubberCall = chrome.substringAfter("StyledScrubber(").substringBefore("            PlayerTimeLabelButton(")
         val remoteFocusBlock = scrubber.substringAfter("val remoteFocus = if").substringBefore("    Canvas(")
 
         assertTrue(chromeScrubberCall.contains("tvSeekStepMs = seekStepMs"))

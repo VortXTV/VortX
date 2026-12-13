@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /// The full VortX token palette (DESIGN-SYSTEM.md §2 "Palette") as consumed values, resolved once per
 /// accent/OLED combination by [vortxColors]. [canvas]/[surface1..3]/[hairline] are accent-tinted (see
@@ -98,17 +99,26 @@ private fun tintedDark(accent: Color, brightness: Float): Color {
     return Color(AndroidColor.HSVToColor(floatArrayOf(hue, saturation, brightness)))
 }
 
-/// Ink that sits ON the accent fill. Ports `ThemeManager.onAccent`: VortX keeps the brand obsidian ink,
-/// Ember keeps its signature warm-brown ink, every other accent picks near-black or near-white by the
-/// accent's own luminance so the ink never reads "leftover orange" on a non-warm accent.
+/// Ink that sits ON the accent fill (primary buttons, the BEST, Instant and Pinned pills). Ports
+/// `ThemeManager.onAccent`: VortX keeps the brand obsidian ink, Ember keeps its signature warm-brown ink,
+/// every other accent takes the near-black or near-white ink, whichever reads better on it by the WCAG
+/// contrast ratio, near-black on a tie: the same rule a theme file's ink follows. A plain brightness
+/// cut-off gave Crimson the near-white ink at 3.6:1.
 private fun onAccentFor(accent: VortXAccent): Color = when (accent.id) {
     VortXAccents.vortx.id -> Color(0xFF0F0D0A)
     VortXAccents.ember.id -> Color(0xFF1B110B)
-    else -> if (luminance(accent.base) > 0.5f) Color(0xFF1A1A1C) else Color(0xFFF7F7F5)
+    else -> {
+        val fill = rgb(accent.base)
+        if (ThemeFileColor.contrast(DarkInk, fill) >= ThemeFileColor.contrast(LightInk, fill)) Color(0xFF1A1A1C)
+        else Color(0xFFF7F7F5)
+    }
 }
 
-/// Rec. 709 perceived luminance, matching `ThemeManager.accentLuminance`.
-private fun luminance(color: Color): Float =
-    max(0f, min(1f, 0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue))
+private val DarkInk = ThemeFileRgb(0x1A, 0x1A, 0x1C)
+private val LightInk = ThemeFileRgb(0xF7, 0xF7, 0xF5)
+
+private fun rgb(color: Color) = ThemeFileRgb(channel(color.red), channel(color.green), channel(color.blue))
+
+private fun channel(value: Float): Int = (max(0f, min(1f, value)) * 255f).roundToInt()
 
 val LocalVortXColors = staticCompositionLocalOf { vortxColors(VortXAccents.default, oled = false) }

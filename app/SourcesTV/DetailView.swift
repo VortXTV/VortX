@@ -3399,6 +3399,8 @@ struct CoreStreamList: View {
     @State private var showPlayerPicker = false
     @State private var sourcePlaybackMessage: String?
     @State private var usenetResolutionInFlight = false
+    /// The TorBox waits this page began for explicit NZB plays; leaving the page stops them and keeps the jobs.
+    @State private var torBoxWaits = TorBoxUsenetWaitPage()
     @State private var hasSeatedFocus = false      // one-shot: seat focus on Watch Now once, then leave the user alone
     /// Focus anchors are visible action controls: Watch/Resume owns `.primary`, and the first secondary action
     /// owns `.secondary`. Setting either target performs a real row transition; no dummy button is inserted.
@@ -4105,7 +4107,9 @@ struct CoreStreamList: View {
             sourceRefreshDebounce = nil
             sourceRefreshPlaybackGate.reset()
             cancelSourceContribution(reason: "detail disappeared")
+            leaveTorBoxWaits()
         }
+        .background(TorBoxUsenetWaitAnnouncer())
         // First-download storage-eviction warning (#30). Apple TV has no user-visible file system and the
         // OS can reclaim app storage under pressure, so a saved download may be removed by the system. Show
         // this once; on confirm we remember the ack and run the queued download, on cancel we drop it.
@@ -4483,6 +4487,12 @@ struct CoreStreamList: View {
         }
     }
 
+    /// Back, the player taking over, or any other way off the page: stop this page's TorBox waits. TorBox keeps
+    /// each job, and selecting the source again picks it up.
+    private func leaveTorBoxWaits() {
+        torBoxWaits.leave()
+    }
+
     private func cancelSourceContribution(reason: String) {
         let wasActive = sourceContributionTask != nil
         sourceContributionTask?.cancel()
@@ -4555,7 +4565,8 @@ struct CoreStreamList: View {
             return
         }
         if stream.isUsenet {
-            guard !usenetResolutionInFlight else { return }
+            // A row already waiting for TorBox shows its progress and Stop waiting, so tapping it again adds nothing.
+            guard !usenetResolutionInFlight, !torBoxWaits.isWaiting(for: stream) else { return }
             usenetResolutionInFlight = true
         }
         let proposedStart = proposedInitialStart(fromStart: false)
@@ -4817,17 +4828,30 @@ struct CoreStreamList: View {
         let permitsUncachedResolution = EpisodePlaybackIdentity.mayResolveUncachedTorrentPick(
             isExplicitChoice: explicit || explicitSourceChoice, resolverOnlyEligible: resolverOnly)
         let ref: DebridPlaybackRef?
+        // The viewer's own tap on an NZB row waits for TorBox with progress on the row; nothing else does.
+        var torBoxWait: TorBoxUsenetWaitTicket?
+        // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
+        defer { torBoxWaits.finished(torBoxWait) }
         if explicit, stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=tv \(UsenetPlaybackDiagnostics.routes(stream))")
+            torBoxWait = torBoxWaits.begin(for: stream)
+            // A wait shows on its own row and can take minutes, so it does not hold the page's other NZB rows.
+            if torBoxWait != nil { usenetResolutionInFlight = false }
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
                 for: stream, episode: targetHint, titleID: meta?.libraryId,
-                torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+                torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             switch result {
-            case .ready(let resolved): ref = resolved
+            case .ready(let resolved):
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
+                ref = resolved
             case .unsupported(let message), .failed(let message):
-                sourcePlaybackMessage = message
+                guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
+                // Stopped or still preparing already shows on the row and is announced, so no alert on top.
+                if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {
+                    sourcePlaybackMessage = message
+                }
                 return
             }
         } else if canResolveNatively(stream) {
@@ -4846,7 +4870,8 @@ struct CoreStreamList: View {
                 ref.nativeUsenetLease?.close(); return
             }
             var randomHandedOff = false
-            defer { if randomAttempt != nil && !randomHandedOff { ref.nativeUsenetLease?.close() } }
+            defer { if !randomHandedOff { ref.nativeUsenetLease?.close() } }
+            guard torBoxWait == nil || presenter.request == nil else { return }
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
@@ -4858,8 +4883,10 @@ struct CoreStreamList: View {
                 startProposal,
                 currentSessionID: TraktAuth.storedSessionID
             ) else { return }
+            // Clear the row only once the play has been admitted.
             guard consumeRandomPlay(randomAttempt, ref: ref) else { return }
             randomHandedOff = true
+            torBoxWait?.played()
             presenter.request = PlaybackRequest(url: ref.url, title: title, meta: meta, episodes: episodes,
                                                 seriesInventoryAuthority: seriesInventoryAuthority,
                                                 sourceHint: StreamRanking.signature(stream), torrent: false,
@@ -4946,14 +4973,20 @@ struct CoreStreamList: View {
     @ViewBuilder private func streamRow(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         let addon = origin.addon
         if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
-            Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(addon, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
-                .buttonStyle(RowFocusStyle())
-                .accessibilityHint("Press to play. Long-press for player options and source actions.")
-                .contextMenu {
-                    sourcePlayerMenu(stream, origin: origin)
-                    Divider()
-                    pinMenu(addon, stream)
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(addon, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
+                    .buttonStyle(RowFocusStyle())
+                    .accessibilityHint("Press to play. Long-press for player options and source actions.")
+                    .contextMenu {
+                        sourcePlayerMenu(stream, origin: origin)
+                        Divider()
+                        pinMenu(addon, stream)
+                    }
+                // An NZB the viewer chose to wait for: progress, then Play now, under its own row.
+                if stream.isUsenet {
+                    TorBoxUsenetWaitStrip(key: stream.torBoxWaitKey) { play(stream, sourceOrigin: origin) }
                 }
+            }
         } else {
             // Non-playable (Ratings/RPDB, external/youtube): keep it FOCUSABLE via an inert Button so
             // the tvOS focus engine can land here and keep scrolling DOWN past it. A bare non-focusable

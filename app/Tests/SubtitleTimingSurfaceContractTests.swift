@@ -164,14 +164,40 @@ private func mountContract(_ value: String) -> Bool {
         && !value.contains("private func alignAddonSubtitle")
 }
 
+/// `note` comes before `select` in `section`, and never after it.
+private func notesBeforeSelecting(_ section: String, note: String, select: String) -> Bool {
+    containsInOrder(section, [note, select]) && !containsInOrder(section, [select, note])
+}
+
+/// The automatic and restoring embedded selections (finding F14): the engine switch's recovery choice, the
+/// re-applied Off and embedded choices, and the load decision all reach the coordinator before the player
+/// selects, exactly like a viewer's pick.
+private func embeddedSelectionSitesContract(_ value: String) -> Bool {
+    let tracks = functionSection(value, "private func autoSelectTracks(")
+    let recovery = structureSection(tracks, "case let .selectEmbedded(id):", "case .applyImmediately:")
+    let decision = structureSection(tracks, "let decision = subtitleLoadDecision(preferences)", "DiagnosticsLog.log(")
+    let reapply = functionSection(value, "private func reapplySubtitleChoice(")
+    let off = structureSection(reapply, "case .off:", "case let .embedded(lang, title):")
+    let embedded = structureSection(reapply, "case let .embedded(lang, title):", "case let .external(")
+    return notesBeforeSelecting(recovery, note: "noteEmbeddedSubtitleTiming(id)",
+                                select: "coordinator.player?.setSubtitleTrack(id)")
+        && notesBeforeSelecting(decision, note: "if decision.visible { noteEmbeddedSubtitleTiming(decision.track) }",
+                                select: "coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)")
+        && notesBeforeSelecting(off, note: "noteEmbeddedSubtitleTiming(-1)",
+                                select: "coordinator.player?.setSubtitleTrack(-1)")
+        && notesBeforeSelecting(embedded, note: "noteEmbeddedSubtitleTiming(id)",
+                                select: "coordinator.player?.setSubtitleTrack(id)")
+}
+
 /// Embedded picks and Off reach the coordinator (rule 1 and rule 6). A pick resets the delay to the new track's
 /// saved or original timing before the track is selected, so its first cue never shows with the delay of the
-/// subtitle before it.
+/// subtitle before it. The automatic and restoring selections follow the same order.
 private func embeddedContract(_ value: String) -> Bool {
     let pick = functionSection(value, "private func selectPrimarySubtitleTrack(")
     let note = functionSection(value, "private func noteEmbeddedSubtitleTiming(")
-    return containsInOrder(pick, ["noteEmbeddedSubtitleTiming(id)", "coordinator.player?.setSubtitleTrack(id)"])
-        && !containsInOrder(pick, ["coordinator.player?.setSubtitleTrack(id)", "noteEmbeddedSubtitleTiming(id)"])
+    return notesBeforeSelecting(pick, note: "noteEmbeddedSubtitleTiming(id)",
+                                select: "coordinator.player?.setSubtitleTrack(id)")
+        && embeddedSelectionSitesContract(value)
         && containsInOrder(note, [
             "subtitleTiming.subtitleEnded()",
             "SubtitleTimingCoordinator.embeddedKey(language: track.lang, title: track.title)",
@@ -294,6 +320,8 @@ enum SubtitleTimingSurfaceContractTests {
             check(handlerContract(surface), "\(surfaceName) one effect handler owns every delay write")
             check(mountContract(surface), "\(surfaceName) every external mount goes through the coordinator")
             check(embeddedContract(surface), "\(surfaceName) embedded picks and Off reach the coordinator")
+            check(embeddedSelectionSitesContract(surface),
+                  "\(surfaceName) recovery, re-applied and automatic embedded choices reach the coordinator before selecting")
             check(communityContract(surface), "\(surfaceName) the community seed is offered, fenced, to the coordinator")
             check(stepContract(surface), "\(surfaceName) steps go to the coordinator")
             check(postContract(surface), "\(surfaceName) the post keeps its fences and sends the allowed value")
@@ -367,6 +395,27 @@ enum SubtitleTimingSurfaceContractTests {
                 replaceFirstAfter($0, marker: "private func selectPrimarySubtitleTrack(",
                                   old: "noteEmbeddedSubtitleTiming(id)\n        coordinator.player?.setSubtitleTrack(id)",
                                   with: "coordinator.player?.setSubtitleTrack(id)\n        noteEmbeddedSubtitleTiming(id)")
+            }
+            // Finding F14: every other embedded selection site, each swapped back to select-then-reset.
+            requireRejectedMutant("17 \(surfaceName) recovery-choice-selected-before-reset", original: surface) {
+                replaceFirstAfter($0, marker: "case let .selectEmbedded(id):",
+                                  old: "noteEmbeddedSubtitleTiming(id)\n                    coordinator.player?.setSubtitleTrack(id)",
+                                  with: "coordinator.player?.setSubtitleTrack(id)\n                    noteEmbeddedSubtitleTiming(id)")
+            }
+            requireRejectedMutant("18 \(surfaceName) load-decision-selected-before-reset", original: surface) {
+                replaceFirstAfter($0, marker: "let decision = subtitleLoadDecision(preferences)",
+                                  old: "if decision.visible { noteEmbeddedSubtitleTiming(decision.track) }\n            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)",
+                                  with: "coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)\n            if decision.visible { noteEmbeddedSubtitleTiming(decision.track) }")
+            }
+            requireRejectedMutant("19 \(surfaceName) reapplied-off-selected-before-reset", original: surface) {
+                replaceFirstAfter($0, marker: "private func reapplySubtitleChoice(",
+                                  old: "noteEmbeddedSubtitleTiming(-1)\n            coordinator.player?.setSubtitleTrack(-1)",
+                                  with: "coordinator.player?.setSubtitleTrack(-1)\n            noteEmbeddedSubtitleTiming(-1)")
+            }
+            requireRejectedMutant("20 \(surfaceName) reapplied-embedded-selected-before-reset", original: surface) {
+                replaceFirstAfter($0, marker: "private func reapplySubtitleChoice(",
+                                  old: "noteEmbeddedSubtitleTiming(id)\n            coordinator.player?.setSubtitleTrack(id)",
+                                  with: "coordinator.player?.setSubtitleTrack(id)\n            noteEmbeddedSubtitleTiming(id)")
             }
         }
 

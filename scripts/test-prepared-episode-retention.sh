@@ -37,3 +37,18 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   app/Tests/PreparedEpisodePickStoreTests.swift \
   -o "$test_dir/pick"
 "$test_dir/pick"
+
+# Compile the production admission check with the RAM-only profile and sticky-store fixtures.
+{
+  cat app/Tests/AppleCWPendingStartTests.swift
+  sed -n '/^@MainActor private struct iOSContinueWatchingStart {/,/^}$/p' app/SourcesiOS/iOSRootView.swift
+} > "$test_dir/PendingStart.swift"
+xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/Sources/Player/AudioLanguagePolicy.swift \
+  app/SourcesShared/SeriesSourceSticky.swift \
+  app/Tests/SeriesStickyFixtureSupport.swift \
+  app/SourcesShared/NextEpisodePreparationWork.swift \
+  app/SourcesShared/PreparedEpisodeRetentionPolicy.swift \
+  app/SourcesShared/PreparedEpisodePickStore.swift \
+  "$test_dir/PendingStart.swift" -o "$test_dir/pending-start"
+"$test_dir/pending-start"

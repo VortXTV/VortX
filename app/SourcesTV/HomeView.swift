@@ -1050,6 +1050,7 @@ struct CoreContinueWatchingRow: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(items) { item in
+                        let play = directResume(item)
                         VStack(alignment: .leading) {
                         PosterCard(title: item.name, poster: item.poster,
                                    type: item.type, id: item.id, progress: displayProgress[item.id] ?? item.progress,
@@ -1063,7 +1064,7 @@ struct CoreContinueWatchingRow: View {
                                                model.focus(item.focusedHero)
                                            }
                                        } : nil,
-                                   directPlay: directResume(item),
+                                   directPlay: play,
                                    onDetails: { openDetails(item) })
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(
@@ -1071,6 +1072,8 @@ struct CoreContinueWatchingRow: View {
                                     ? item.name
                                     : "\(item.name), From \(intent?.source.label ?? "Trakt")"
                             )
+                            // An Up next card with a prepared episode plays it rather than opening the title.
+                            .accessibilityHint(item.isUpNext && play != nil ? Text("Plays the next episode") : Text(verbatim: ""))
                         if let caption = captions[item.id] {
                             Text(caption).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                         }
@@ -1187,9 +1190,11 @@ struct CoreContinueWatchingRow: View {
         // Resolve its captured target through Detail; never borrow this device's last stream.
         guard intent?.source != .simkl else { return nil }
         let pid = profiles.activeID
-        // Up next: the remembered link is the finished episode. Detail picks the next one.
+        // Up next: the remembered link is the finished episode. The next episode the player prepared starts
+        // directly while it still fits this profile and source choice; otherwise Detail picks the next one.
         if item.isUpNext {
-            LastStreamStore.logResume("upNext", libraryId: item.id, profileID: pid); return nil
+            guard let entry = preparedUpNextEntry(item, profileID: pid) else { return nil }
+            return { startPreparedUpNext(item, entry: entry, profileID: pid) }
         }
         guard let entry = LastStreamStore.entry(for: item.id, profileID: pid) else {
             LastStreamStore.logResume("noEntry", libraryId: item.id, profileID: pid); return nil
@@ -1207,149 +1212,231 @@ struct CoreContinueWatchingRow: View {
             type: entry.type, season: entry.season, episode: entry.episode,
             videoID: entry.videoId
         )
-        let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
         if hasEpisodicPhysicalIdentity, let cwVideo = item.state.videoId, cwVideo != entry.videoId {
             LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
         }
         LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)
-        return {
-            guard isActive, detailTarget == nil, presenter.request == nil,
-                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-            let requestID = UUID()
-            let presentation = presenter.requestGeneration
-            continueWatchingRequestID = requestID
-            guard traktSessionID == nil
-                    || TraktAuth.storedSessionID == traktSessionID else { return }
-            let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
-                                    name: entry.name, poster: entry.poster,
-                                    season: entry.season, episode: entry.episode)
-            // Reresolve the EXACT stored source FIRST (same debrid file, fresh link), so the card tap resumes
-            // the source the user chose instead of replaying a stale, expired URL and dead-ending into the
-            // cross-source auto-pick ("Tried N sources / this source didn't load"). CWResume mints a fresh
-            // link for the SAME file when the entry carries debrid provenance; a non-debrid entry returns the
-            // stored url unchanged (refreshed == false), so those paths are byte-identical to before.
-            // Seed the community pool with the FULL assembled source groups this resume produces. A card resume
-            // never opens the detail view, so the detail-view hoard never runs for it; the resume kicks a
-            // background loadMeta (below, on every branch) that fills streamGroups, and this polls for that then
-            // fires the same full-group hoard the detail view uses. The older single-source hoard no-op'd for
-            // debrid/direct resumes (the common case), so those playbacks seeded nothing. Fire-and-forget,
-            // deduped per content, gated inside SourceIndexClient (consent + fleet flag). No-op when the library
-            // id is not a real imdb id or no groups assemble.
-            // IDENTITY FENCE (REQ-260721-38): the key is built from the library item id, but the groups
-            // below are polled by the STORED entry's videoId, and those are two independent ids. The old
-            // guard compared episode NUMBERS, which cannot catch a title mismatch: item tt1375666 with a
-            // stored video tt0903747:1:1 published the latter's groups under tt1375666:1:1. `resumeContentID`
-            // compares canonical TITLE HEADS and returns nil when they disagree, which SKIPS the pool
-            // contribution only. Playback below is untouched: a mismatch never blocks the user's own resume.
-            if traktSessionID == nil,
-               let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: entry.videoId,
-                                                           season: entry.season, episode: entry.episode) {
-                let streamId = entry.videoId
-                resumeHoardTask?.cancel()
-                resumeHoardTask = Task(priority: .utility) {
-                    await SourceIndexClient.hoardResumedGroupsAfterPlayback(
-                        contentID: cid
-                    ) {
-                        CoreBridge.shared.streamGroups(forStreamId: streamId)
-                    }
+        return { startRemembered(item, entry: entry, profileID: pid, upNextLock: nil) }
+    }
+
+    /// The next episode a player prepared for this Up next card, in the remembered-link shape the direct start
+    /// plays. Nil (with one diagnostics line) keeps the detail-page path. The same decision as iPhone: the
+    /// finished episode, a live web link, the binge keep-source choice the pick was ranked under, torrents
+    /// allowed, thirty-minute freshness, plus the Kids setting the ranking ran under.
+    private func preparedUpNextEntry(_ item: CoreCWItem, profileID pid: UUID?) -> LastStreamStore.Entry? {
+        let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
+        let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
+        let decision = PreparedEpisodePickPolicy.upNextDecision(
+            pick: pick, seriesID: item.id,
+            finishedVideoID: item.state.videoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
+            choice: PreparedEpisodePickPolicy.KeepSourceChoice(
+                addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
+                resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue
+            ),
+            torrentsDisabled: PlaybackSettings.torrentsDisabled,
+            now: Date(),
+            activeIsKids: ProfileStore.activeIsKids()
+        )
+        guard decision == .startDirectly, let pick else {
+            if case .fallback(let reason) = decision {
+                LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
+            }
+            return nil
+        }
+        LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
+        return LastStreamStore.Entry(
+            videoId: pick.videoID, url: pick.url, title: pick.title,
+            season: pick.season, episode: pick.episode, name: pick.name,
+            poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
+            bingeGroup: pick.bingeGroup, torrent: pick.torrent, savedAt: pick.preparedAt,
+            headers: pick.headers, debridService: pick.debridService, infoHash: pick.infoHash,
+            debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
+            fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
+        )
+    }
+
+    /// An Up next press. The card was decided when it rendered, so decide again now, then capture the profile,
+    /// PIN and Kids setting the press belongs to. A pick that no longer fits opens the detail page, the same
+    /// place an Up next card without a pick goes.
+    private func startPreparedUpNext(_ item: CoreCWItem, entry rendered: LastStreamStore.Entry, profileID pid: UUID?) {
+        guard isActive, detailTarget == nil, presenter.request == nil,
+              intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+        guard let lock = currentProfileLock(), lock.profileID == pid, upNextStartIsCurrent(lock),
+              preparedUpNextEntry(item, profileID: pid) == rendered else {
+            openDetails(item)
+            return
+        }
+        startRemembered(item, entry: rendered, profileID: pid, upNextLock: lock)
+    }
+
+    private func currentProfileLock() -> PreparedEpisodePickPolicy.ProfileLock? {
+        guard let profile = profiles.active, profiles.activeID == profile.id else { return nil }
+        return PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)
+    }
+
+    /// An ordinary resume carries no lock. An Up next start goes on only under the profile, PIN and Kids setting it
+    /// was pressed under, with no profile picker or PIN owed and no player already up (one start at a time keeps
+    /// Apple TV inside one player's memory budget).
+    private func upNextStartIsCurrent(_ lock: PreparedEpisodePickPolicy.ProfileLock?) -> Bool {
+        guard let lock else { return true }
+        return PreparedEpisodePickPolicy.admitsUpNextStart(
+            captured: lock, current: currentProfileLock(),
+            pickerOwed: profiles.needsPicker,
+            playerPresented: presenter.request != nil
+        )
+    }
+
+    /// Start a remembered link (or a prepared Up next episode, with `upNextLock`) straight into the player.
+    private func startRemembered(_ item: CoreCWItem, entry: LastStreamStore.Entry, profileID pid: UUID?,
+                                 upNextLock: PreparedEpisodePickPolicy.ProfileLock?) {
+        let hasEpisodicPhysicalIdentity = EpisodePlaybackIdentity.isEpisodicContext(
+            type: entry.type, season: entry.season, episode: entry.episode,
+            videoID: entry.videoId
+        )
+        let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
+        let startsUpNext = upNextLock != nil
+        // The card's offset belongs to the finished episode; the next one starts at its own resume point.
+        let startAt: Double? = startsUpNext ? nil : item.resumeSeconds
+        guard isActive, detailTarget == nil, presenter.request == nil, upNextStartIsCurrent(upNextLock),
+              intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+        let requestID = UUID()
+        let presentation = presenter.requestGeneration
+        continueWatchingRequestID = requestID
+        guard traktSessionID == nil
+                || TraktAuth.storedSessionID == traktSessionID else { return }
+        let meta = PlaybackMeta(libraryId: item.id, videoId: entry.videoId, type: entry.type,
+                                name: entry.name, poster: entry.poster,
+                                season: entry.season, episode: entry.episode)
+        // Reresolve the EXACT stored source FIRST (same debrid file, fresh link), so the card tap resumes
+        // the source the user chose instead of replaying a stale, expired URL and dead-ending into the
+        // cross-source auto-pick ("Tried N sources / this source didn't load"). CWResume mints a fresh
+        // link for the SAME file when the entry carries debrid provenance; a non-debrid entry returns the
+        // stored url unchanged (refreshed == false), so those paths are byte-identical to before.
+        // Seed the community pool with the FULL assembled source groups this resume produces. A card resume
+        // never opens the detail view, so the detail-view hoard never runs for it; the resume kicks a
+        // background loadMeta (below, on every branch) that fills streamGroups, and this polls for that then
+        // fires the same full-group hoard the detail view uses. The older single-source hoard no-op'd for
+        // debrid/direct resumes (the common case), so those playbacks seeded nothing. Fire-and-forget,
+        // deduped per content, gated inside SourceIndexClient (consent + fleet flag). No-op when the library
+        // id is not a real imdb id or no groups assemble.
+        // The key is built from the library item id, but the groups
+        // below are polled by the STORED entry's videoId, and those are two independent ids. The old
+        // guard compared episode NUMBERS, which cannot catch a title mismatch: item tt1375666 with a
+        // stored video tt0903747:1:1 published the latter's groups under tt1375666:1:1. `resumeContentID`
+        // compares canonical TITLE HEADS and returns nil when they disagree, which SKIPS the pool
+        // contribution only. Playback below is untouched: a mismatch never blocks the user's own resume.
+        if traktSessionID == nil,
+           let cid = SourceIndexClient.resumeContentID(itemID: item.id, videoID: entry.videoId,
+                                                       season: entry.season, episode: entry.episode) {
+            let streamId = entry.videoId
+            resumeHoardTask?.cancel()
+            resumeHoardTask = Task(priority: .utility) {
+                await SourceIndexClient.hoardResumedGroupsAfterPlayback(
+                    contentID: cid
+                ) {
+                    CoreBridge.shared.streamGroups(forStreamId: streamId)
                 }
             }
-            Task { @MainActor in
-                guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                      presenter.requestGeneration == presentation, presenter.request == nil,
-                      intent?.isCurrent(core: core, profiles: profiles) != false,
-                      traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
-                let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
-                let (resolvedURL, refreshed) = await CWResume.resolvedURL(for: entry)
-                guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                      presenter.requestGeneration == presentation, presenter.request == nil,
-                      !resolvedURL.isFileURL,
-                      intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-                guard traktSessionID == nil
-                        || TraktAuth.storedSessionID == traktSessionID else { return }
-                let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
-                if hasEpisodicPhysicalIdentity, entry.torrent == true,
-                   entry.fileIdx == nil, !refreshed {
-                    LastStreamStore.logResume(
-                        "episodeTorrentMissingFileIdx", libraryId: item.id, profileID: pid
-                    )
-                    return
-                }
-                if refreshed, let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
-                   let hash = entry.infoHash, !hash.isEmpty {
-                    // Fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
-                    // honors the user's chosen source, exactly as a manual source-row tap would. Carry the debrid
-                    // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
-                    NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=FRESH path=exact-source", service.rawValue, hashShort, entry.fileIdx.map(String.init) ?? "-")
-                    let requestType = usesSeriesLifecycle ? "series" : entry.type
-                    bridge.loadMeta(type: requestType, id: item.id,
-                                    streamType: requestType, streamId: entry.videoId)
-                    let eps = await prefetchEpisodes(bridge, itemID: item.id,
-                                                     usesSeriesLifecycle: usesSeriesLifecycle)
-                    guard !Task.isCancelled, continueWatchingRequestID == requestID,
-                          presenter.requestGeneration == presentation, presenter.request == nil,
-                          intent?.isCurrent(core: core, profiles: profiles) != false else { return }
-                    guard traktSessionID == nil
-                            || TraktAuth.storedSessionID == traktSessionID else { return }
-                    let groups = bridge.streamGroups(forStreamId: entry.videoId)
-                    let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
-                                              forceDirect: true)
-                    let engineVideoID = source.flatMap {
-                        bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
-                                         hasEpisodicPhysicalIdentity: hasEpisodicPhysicalIdentity,
-                                         groups: groups, resolvedURL: resolvedURL)
-                    }
-                    let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
-                                                torrentId: entry.debridTorrentId, fileId: entry.debridFileId,
-                                                fileIdx: entry.fileIdx)
-                    presenter.request = PlaybackRequest(
-                        url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
-                        sourceHint: entry.qualityText, torrent: false,
-                        bingeGroup: entry.bingeGroup, headers: entry.headers,
-                        debridRef: ref, sourceStream: source,
-                        enginePlayerVideoId: engineVideoID,
-                        wasExplicitPick: true, wasResume: true,
-                        // Resume at the exact offset printed on this card. For Trakt-sourced cards this
-                        // deliberately overrides the unrelated local/account position for this one play.
-                        startAtSeconds: item.resumeSeconds)
-                    return
-                }
-                // No fresh link (non-debrid entry, or the source is genuinely gone): replay the stored url as
-                // before. Kick off a background load of the title's streams so a stale stored link auto-hops to a
-                // FRESH source instead of dead-ending; the stored link still plays immediately. This runs for
-                // BOTH movie and series so every resume branch assembles the title's stream groups, which also
-                // gives the resume-path community hoard (above) the groups it polls for (series was previously
-                // left unloaded here, so a series fallback resume seeded nothing).
-                NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=NIL path=fallback-stored-url", entry.debridService ?? "-", hashShort, entry.fileIdx.map(String.init) ?? "-")
-                if bridge.metaDetails?.meta?.id != item.id
-                    || bridge.streamGroups(forStreamId: entry.videoId).isEmpty
-                    || (usesSeriesLifecycle && (bridge.metaDetails?.meta?.videos?.isEmpty ?? true)) {
-                    let requestType = usesSeriesLifecycle ? "series" : entry.type
-                    bridge.loadMeta(type: requestType, id: item.id,
-                                    streamType: requestType, streamId: entry.videoId)
-                }
+        }
+        Task { @MainActor in
+            guard !Task.isCancelled, continueWatchingRequestID == requestID,
+                  presenter.requestGeneration == presentation, presenter.request == nil,
+                  upNextStartIsCurrent(upNextLock),
+                  intent?.isCurrent(core: core, profiles: profiles) != false,
+                  traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
+            let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
+            let (resolvedURL, refreshed) = await CWResume.resolvedURL(for: entry)
+            guard !Task.isCancelled, continueWatchingRequestID == requestID,
+                  presenter.requestGeneration == presentation, presenter.request == nil,
+                  !resolvedURL.isFileURL, upNextStartIsCurrent(upNextLock),
+                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+            guard traktSessionID == nil
+                    || TraktAuth.storedSessionID == traktSessionID else { return }
+            let bridge = CoreBridge.shared   // this row has no `core` env-object; use the shared engine bridge
+            if hasEpisodicPhysicalIdentity, entry.torrent == true,
+               entry.fileIdx == nil, !refreshed {
+                LastStreamStore.logResume(
+                    "episodeTorrentMissingFileIdx", libraryId: item.id, profileID: pid
+                )
+                return
+            }
+            if refreshed, let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
+               let hash = entry.infoHash, !hash.isEmpty {
+                // Fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
+                // honors the user's chosen source, exactly as a manual source-row tap would. Carry the debrid
+                // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
+                NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=FRESH path=exact-source", service.rawValue, hashShort, entry.fileIdx.map(String.init) ?? "-")
+                let requestType = usesSeriesLifecycle ? "series" : entry.type
+                bridge.loadMeta(type: requestType, id: item.id,
+                                streamType: requestType, streamId: entry.videoId)
                 let eps = await prefetchEpisodes(bridge, itemID: item.id,
                                                  usesSeriesLifecycle: usesSeriesLifecycle)
                 guard !Task.isCancelled, continueWatchingRequestID == requestID,
                       presenter.requestGeneration == presentation, presenter.request == nil,
+                      upNextStartIsCurrent(upNextLock),
                       intent?.isCurrent(core: core, profiles: profiles) != false else { return }
                 guard traktSessionID == nil
                         || TraktAuth.storedSessionID == traktSessionID else { return }
                 let groups = bridge.streamGroups(forStreamId: entry.videoId)
-                let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
+                let source = resumeSource(entry: entry, url: resolvedURL, groups: groups,
+                                          forceDirect: true)
                 let engineVideoID = source.flatMap {
                     bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
                                      hasEpisodicPhysicalIdentity: hasEpisodicPhysicalIdentity,
-                                     groups: groups, resolvedURL: nil)
+                                     groups: groups, resolvedURL: resolvedURL)
                 }
-                if let source { tvPrimeTorrentStream(source) }
+                let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
+                                            torrentId: entry.debridTorrentId, fileId: entry.debridFileId,
+                                            fileIdx: entry.fileIdx)
                 presenter.request = PlaybackRequest(
-                    url: resolvedURL, title: entry.title, meta: meta,
-                    episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
-                    headers: entry.headers, sourceStream: source,
-                    enginePlayerVideoId: engineVideoID, wasResume: true,
-                    startAtSeconds: item.resumeSeconds)
+                    url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
+                    sourceHint: entry.qualityText, torrent: false,
+                    bingeGroup: entry.bingeGroup, headers: entry.headers,
+                    debridRef: ref, sourceStream: source,
+                    enginePlayerVideoId: engineVideoID,
+                    // A prepared Up next episode continues the binge's own choice; it is not a manual pick.
+                    wasExplicitPick: !startsUpNext, wasResume: true,
+                    // Resume at the exact offset printed on this card. For Trakt-sourced cards this
+                    // deliberately overrides the unrelated local/account position for this one play.
+                    startAtSeconds: startAt)
+                return
             }
+            // No fresh link (non-debrid entry, or the source is genuinely gone): replay the stored url as
+            // before. Kick off a background load of the title's streams so a stale stored link auto-hops to a
+            // FRESH source instead of dead-ending; the stored link still plays immediately. This runs for
+            // BOTH movie and series so every resume branch assembles the title's stream groups, which also
+            // gives the resume-path community hoard (above) the groups it polls for (series was previously
+            // left unloaded here, so a series fallback resume seeded nothing).
+            NSLog("[cw-probe] tv directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=NIL path=fallback-stored-url", entry.debridService ?? "-", hashShort, entry.fileIdx.map(String.init) ?? "-")
+            if bridge.metaDetails?.meta?.id != item.id
+                || bridge.streamGroups(forStreamId: entry.videoId).isEmpty
+                || (usesSeriesLifecycle && (bridge.metaDetails?.meta?.videos?.isEmpty ?? true)) {
+                let requestType = usesSeriesLifecycle ? "series" : entry.type
+                bridge.loadMeta(type: requestType, id: item.id,
+                                streamType: requestType, streamId: entry.videoId)
+            }
+            let eps = await prefetchEpisodes(bridge, itemID: item.id,
+                                             usesSeriesLifecycle: usesSeriesLifecycle)
+            guard !Task.isCancelled, continueWatchingRequestID == requestID,
+                  presenter.requestGeneration == presentation, presenter.request == nil,
+                  upNextStartIsCurrent(upNextLock),
+                  intent?.isCurrent(core: core, profiles: profiles) != false else { return }
+            guard traktSessionID == nil
+                    || TraktAuth.storedSessionID == traktSessionID else { return }
+            let groups = bridge.streamGroups(forStreamId: entry.videoId)
+            let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
+            let engineVideoID = source.flatMap {
+                bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
+                                 hasEpisodicPhysicalIdentity: hasEpisodicPhysicalIdentity,
+                                 groups: groups, resolvedURL: nil)
+            }
+            if let source { tvPrimeTorrentStream(source) }
+            presenter.request = PlaybackRequest(
+                url: resolvedURL, title: entry.title, meta: meta,
+                episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
+                headers: entry.headers, sourceStream: source,
+                enginePlayerVideoId: engineVideoID, wasResume: true,
+                startAtSeconds: startAt)
         }
     }
 

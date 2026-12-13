@@ -292,6 +292,17 @@ enum BingeSourceMemoryRaceContractTests {
         expect(StreamRanking.continuityLanguageMismatch(frenchWithEnglishSubs, desired: "en"), "English subtitles cannot satisfy English audio")
         expect(!StreamRanking.continuityLanguageMismatch(french, desired: "fra"), "viewer-selected French remains valid")
         expect(!StreamRanking.continuityLanguageMismatch(unknown, desired: "en"), "unknown language is never rejected from metadata")
+        // An add-on name that carries only the quality ahead of the release name: the source list reads the title
+        // words between the two as the title, so binge must not call the same release foreign and drop it.
+        let qualityOnlyNameTitleWord = stream(#"{"url":"https://cdn.invalid/harbor.mkv","name":"Lantern\n1080p","description":"The.French.Harbor.S01E02.1080p.WEB-DL.x264"}"#)
+        expect(!StreamRanking.continuityLanguageMismatch(qualityOnlyNameTitleWord, desired: "en"),
+               "a language word in the title after a quality-only add-on name is not a foreign audio claim")
+        let qualityOnlyNameRussianTitle = stream(#"{"url":"https://cdn.invalid/doll.mkv","name":"Lantern\n1080p","description":"Russian.Doll.S01E02.1080p.WEB.H264"}"#)
+        expect(!StreamRanking.continuityLanguageMismatch(qualityOnlyNameRussianTitle, desired: "en"),
+               "binge agrees with the source list that a title word is not the audio language")
+        let qualityOnlyNameFrenchTag = stream(#"{"url":"https://cdn.invalid/harbor-fr.mkv","name":"Lantern\n1080p","description":"The.Harbor.2026.S01E02.1080p.FRENCH.WEB-DL.x264"}"#)
+        expect(StreamRanking.continuityLanguageMismatch(qualityOnlyNameFrenchTag, desired: "en"),
+               "a real FRENCH tag after the year is still a foreign audio claim")
         expect(StreamRanking.rankedCandidates([group("Chosen", [french])], continuity: nil,
             sticky: preference, preserveChosenRelease: true, desiredAudioLanguage: "en").first?.id == french.id,
             "all-foreign set still resolves for actual-inventory validation")
