@@ -143,7 +143,7 @@ actor ProviderCircuitBreaker {
     }
     func recordSuccess(provider: String, sourceID: String) {}
 }
-struct FixtureStream: Sendable {
+struct FixtureStream: Sendable, Equatable {
     let usenetURLs: [String]
     let servers: [String]?
     var usenetServers: [String] { UsenetStreamValidation.nntpServers(servers) }

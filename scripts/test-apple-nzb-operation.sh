@@ -84,6 +84,10 @@ else
         sed -n '/    func resolveUsenet(nzbUrl:/,/^    }/p' app/SourcesShared/DebridResolver.swift
       fi
       sed -n '/^enum TorBoxUsenetCacheGate {/,/^}/p' app/SourcesShared/DebridResolver.swift
+      printf '%s\n' 'var hasAnyResolver: Bool { get async { true } }'
+      sed -n '/^    enum WatchResolution:/,/^    }/p' app/SourcesShared/DebridResolver.swift
+      printf '%s\n' '    @MainActor'
+      sed -n '/^    func resolveFirstPlayable(/,/^    }/p' app/SourcesShared/DebridResolver.swift
       sed -n '/    enum ExplicitUsenetResolution:/,/^    }/p' app/SourcesShared/DebridResolver.swift
       sed -n '/    func resolveExplicitUsenetPlayback(/,/^    }/p' app/SourcesShared/DebridResolver.swift
       sed -n '/    @MainActor func recoverUsenetPlayback(/,/^    }/p' app/SourcesShared/DebridResolver.swift
@@ -183,7 +187,6 @@ if [[ $protected_test == 1 ]]; then
     sed -n '/^private final class Fixture:/,/^}/p' app/Tests/ProtectedNzbControlTests.swift | sed '1s/private //'
     printf '%s\n' 'extension UsenetProviderStore {' '@MainActor'
     sed -n '/^    static func save(_ list: UsenetProviderServerList, ownerCapture/,/^    }/p' app/SourcesShared/UsenetProvider.swift
-    sed -n '/^    private static func releaseIdentities(/,/^    }/p' app/SourcesShared/UsenetProvider.swift
     printf '%s\n' '@MainActor'
     sed -n '/^    static func clear(ownerCapture/,/^    }/p' app/SourcesShared/UsenetProvider.swift
     printf '%s\n' '}' 'enum StremioServer {' 'static var nativeTransportBase: String? { VortxNativeServer.publishedBaseURL }'

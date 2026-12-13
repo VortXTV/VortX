@@ -95,13 +95,17 @@ private enum UsenetNodeRoutingContractTests {
         check("resolver returns Node redirect endpoint rather than raw NZB",
               nodeClient.contains("origin.appendingPathComponent(\"nzb/stream\")")
                 && nodeClient.contains("?key=\\(encodedKey)") && resolver.contains("RoutedStream(url: created.url"))
-        check("coordinator supplies add-on mirrors and servers", coordinator.contains("nzbURLs: stream.usenetURLs, servers: stream.usenetServers"))
+        check("coordinator keeps original provider membership until route admission",
+              coordinator.contains("nzbURLs: stream.usenetURLs, servers: stream.servers ?? []")
+                && coordinator.contains("savedServers: providerSnapshot,"))
         check("explicit NZB playback has a typed result while auto retains optional resolution", coordinator.contains("enum ExplicitUsenetResolution")
               && coordinator.contains("func resolveExplicitUsenetPlayback") && coordinator.contains("func resolvedPlaybackRef"))
         check("CoreBridge server data stays on the private engine-player path", bridge.contains("private func rawStreamDict")
               && bridge.contains("func loadEnginePlayer(for stream: CoreStream"))
         let refusals = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/UsenetIndexerRefusals.swift"), encoding: .utf8)
         let sourceList = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/SourceListModel.swift"), encoding: .utf8)
+        check("saved-only release lookups exclude original add-on hints before validation",
+              sourceList.contains("(nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? [])"))
         check("an indexer refusal demotes exactly the own-indexer groups CoreBridge builds",
               bridge.contains("id: \"nzbindexer:\" + config.id") && refusals.contains("indexerGroupPrefix = \"nzbindexer:\"")
                 && sourceList.contains("UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)")

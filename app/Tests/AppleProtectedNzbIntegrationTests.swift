@@ -165,7 +165,31 @@ enum EmbeddedNzbIntegration {
         if !ProcessInfo.processInfo.arguments.contains("--vortx-protected-usenet-control") {
             MobileProbe.setEnabled(true)
             precondition(VortxNativeServer.protectedSession == nil)
-            print("PASS remote flag cannot opt in a legacy process")
+            // Simulate a legacy tap paused before reading the saved list. Its
+            // now-empty snapshot cannot turn the earlier tap into cloud consent.
+            let capture = CredentialScopeRegistry.shared.capture()
+            let gate = FixtureWarmGate()
+            let coordinator = CoordinatorFixture(warmGate: gate)
+            let cloudOnly = FixtureStream(usenetURLs: ["https://fixture.invalid/example"],
+                                          usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+            let saved = UsenetProviderServer(name: "Saved", host: "news.invalid", port: 563,
+                                             username: "fixture", password: "sample", maxConnections: 2, useSSL: true)
+            precondition(UsenetProviderStore.save(.init(servers: [saved]), ownerCapture: capture))
+            let before = await FixtureCloudResolver.shared.calls
+            let pending = Task { await coordinator.resolveExplicitUsenetPlayback(for: cloudOnly) }
+            while !(await gate.entered) { await Task.yield() }
+            precondition(UsenetProviderStore.clear(ownerCapture: capture))
+            await gate.release()
+            _ = await pending.value
+            let after = await FixtureCloudResolver.shared.calls
+            precondition(after == before, "a legacy tap outlived its provider list")
+            let unguarded = UsenetLocalResolver.captureNativeOwner()
+            let guarded = unguarded.forUsenet()
+            precondition(UsenetProviderStore.save(.init(servers: [saved]), ownerCapture: capture))
+            let unaffected = await unguarded.isCurrent()
+            let revoked = await guarded.isCurrent()
+            precondition(unaffected && !revoked, "provider edits invalidate only Usenet")
+            print("PASS remote flag cannot opt in a legacy process and provider edits retire legacy taps")
             return
         }
         if ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {
@@ -432,6 +456,14 @@ enum EmbeddedNzbIntegration {
         let refused = await attempt()
         let final = await cloud.calls
         precondition(refused == nil && final == original && StremioServer.usenetEndpoint == nil)
+        let badHint = FixtureStream(usenetURLs: stream.usenetURLs, usenetServers: ["invalid"],
+                                    fileIdx: nil, fileMustInclude: nil)
+        let noMembershipProof = await coordinator.resolveExplicitUsenetPlayback(for: badHint)
+        if case .ready = noMembershipProof { fatalError("an omitted protected provider authorised cloud creation") }
+        let marked = await coordinator.resolveExplicitUsenetPlayback(for: stream, torBoxCachedUsenetURLs: Set(stream.usenetURLs))
+        if case .ready = marked { fatalError("cached label created a paid job after a protected refusal") }
+        let cachedPermission = await cloud.lastAllowCreate
+        precondition(cachedPermission == false)
         await cloud.setExistingJob(true)
         let reused = await attempt()
         let allowed = await cloud.lastAllowCreate

@@ -266,10 +266,10 @@ enum StreamRanking {
     /// everything else reads the device memory.
     static func releaseVerdict(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> UsenetReleaseMemory.Verdict? {
         guard s.isUsenet else { return nil }
-        if let captured = snapshot ?? UsenetReleaseMemory.readingOverride.get() {
-            return captured.verdict(forNZBURLs: s.usenetURLs)
-        }
-        return UsenetReleaseMemory.shared.verdict(forNZBURLs: s.usenetURLs)
+        // Another row can share this link. A saved-only lookup cannot establish
+        // absence on the add-on's original providers, including rejected hints.
+        let memory = snapshot ?? UsenetReleaseMemory.readingOverride.get() ?? UsenetReleaseMemory.shared.snapshot()
+        return memory.verdict(forNZBURLs: s.usenetURLs, includesMissing: s.servers?.isEmpty != false)
     }
 
     /// The row label for a remembered release: "Unavailable" when it was missing on every provider, "Played

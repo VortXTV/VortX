@@ -232,8 +232,11 @@ enum UsenetNodeClient {
         let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         let succeeded = (200...299).contains(statusCode)
         let key = object?["key"] as? String
+        if succeeded ? object?["error"] != nil : object?["key"] != nil {
+            return ReleaseReport(postHash: nil, missingOnEveryProvider: false, opened: false)
+        }
         return ReleaseReport(postHash: postHash(object?["postHash"]),
-                             missingOnEveryProvider: !succeeded && object?["error"] as? String == missingOnEveryProviderCode,
+                             missingOnEveryProvider: statusCode == 502 && object?["error"] as? String == missingOnEveryProviderCode,
                              opened: succeeded && !(key ?? "").isEmpty)
     }
 
@@ -265,6 +268,7 @@ enum UsenetNodeClient {
         let nzbURLs: [String]
         let postHashes: [String]
         let servers: [String]
+        let complete: Bool
     }
 
     /// The engine's answer, entry for entry in request order (nil: nothing known).
@@ -284,20 +288,59 @@ enum UsenetNodeClient {
         }
         let links = unique(nzbURLs.filter { !$0.isEmpty && $0.utf8.count <= outcomeLinkByteLimit })
         let posts = unique(postHashes.compactMap { postHash($0) })
-        let endpoints = unique(servers.compactMap(outcomeServer))
+        // A lookup projects credentials away. Check every original member before
+        // deduplicating endpoints, so a refused route cannot be erased.
+        let validated = servers.count <= providerLimit ? servers.compactMap(outcomeServer) : []
+        let endpoints = validated.count == servers.count ? unique(validated) : []
         return OutcomeLookup(nzbURLs: Array(links.prefix(outcomeLookupLimit)),
                              postHashes: Array(posts.prefix(outcomeLookupLimit)),
-                             servers: Array(endpoints.prefix(outcomeLookupLimit)))
+                             servers: Array(endpoints.prefix(outcomeLookupLimit)),
+                             complete: validated.count == servers.count && endpoints.count <= outcomeLookupLimit)
     }
 
-    /// `nntps://user:password@News.Example:563/8` -> `nntps://news.example:563/1`. Nil for anything that is not
-    /// an NNTP server the engine would accept.
+    static let providerLimit = 16
+
+    /// Reject malformed names and prohibited literals before building a partial
+    /// route. The transport must still enforce its own DNS and connection policy.
+    private static func eligibleHost(_ raw: String) -> Bool {
+        var host = raw.lowercased()
+        if host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, host.utf8.count <= 253,
+              !["localhost", "local", "home.arpa"].contains(where: { host == $0 || host.hasSuffix("." + $0) })
+        else { return false }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard let last = labels.last, labels.count > 1 else { return false }
+        if last.allSatisfy(\.isNumber) {
+            let bytes = labels.compactMap { UInt8($0) }
+            guard labels.count == 4, bytes.count == 4,
+                  bytes.map(String.init).joined(separator: ".") == host else { return false }
+            switch (bytes[0], bytes[1], bytes[2]) {
+            case (0, _, _), (10, _, _), (127, _, _), (224..., _, _), (100, 64...127, _),
+                 (169, 254, _), (172, 16...31, _), (192, 168, _), (192, 0, 0), (192, 0, 2),
+                 (192, 88, 99), (198, 18...19, _), (198, 51, 100), (203, 0, 113):
+                return false
+            default: return true
+            }
+        }
+        if last.hasPrefix("0x"), last.dropFirst(2).allSatisfy(\.isHexDigit) { return false }
+        return labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-"
+                && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
+    }
+
+    /// The lookup accepts a validated login or its login-free projection.
     static func outcomeServer(_ raw: String) -> String? {
         guard var parts = URLComponents(string: raw), let scheme = parts.scheme?.lowercased(),
-              scheme == "nntp" || scheme == "nntps", let host = parts.percentEncodedHost, !host.isEmpty,
-              parts.query == nil, parts.fragment == nil else { return nil }
-        let port = parts.port ?? (scheme == "nntps" ? 563 : 119)
-        guard (1...65535).contains(port) else { return nil }
+              scheme == "nntps", let host = parts.percentEncodedHost, eligibleHost(host),
+              parts.query == nil, parts.fragment == nil, let port = parts.port, (1...65535).contains(port),
+              let connections = Int(parts.path.dropFirst()), (1...100).contains(connections),
+              parts.path == "/" + String(connections) else { return nil }
+        if parts.user != nil || parts.password != nil {
+            guard let user = parts.user, let password = parts.password,
+                  [user, password].allSatisfy({ (1...1024).contains($0.utf8.count)
+                      && $0.rangeOfCharacter(from: .controlCharacters) == nil }) else { return nil }
+        }
         parts = URLComponents()
         parts.scheme = scheme
         parts.percentEncodedHost = host.lowercased()
@@ -309,6 +352,7 @@ enum UsenetNodeClient {
     /// The JSON body of a lookup; `servers` is left out when empty, so the engine judges by the providers it
     /// last used.
     static func outcomeLookupBody(_ lookup: OutcomeLookup) -> Data? {
+        guard lookup.complete else { return nil }
         var body: [String: Any] = ["nzbUrls": lookup.nzbURLs, "postHashes": lookup.postHashes]
         if !lookup.servers.isEmpty { body["servers"] = lookup.servers }
         return try? JSONSerialization.data(withJSONObject: body)
@@ -338,7 +382,7 @@ enum UsenetNodeClient {
 
     /// The engine's answer to `lookup`, or nil for a refusal or an answer that does not match the request.
     static func releaseOutcomes(statusCode: Int, body: Data, for lookup: OutcomeLookup) -> ReleaseOutcomes? {
-        guard statusCode == 200, let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+        guard lookup.complete, statusCode == 200, let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let links = object["links"] as? [Any], let posts = object["posts"] as? [Any],
               links.count == lookup.nzbURLs.count, posts.count == lookup.postHashes.count else { return nil }
         return ReleaseOutcomes(links: links.map { releaseOutcome($0, fromPosts: false) },
@@ -362,7 +406,7 @@ enum UsenetNodeClient {
     }
 
     static func releaseOutcomesLookup(base: String, lookup: OutcomeLookup, session: URLSession) async -> OutcomeLookupResult {
-        guard let origin = legacyControlBase(base) else { return .failed }
+        guard lookup.complete, let origin = legacyControlBase(base) else { return .failed }
         switch await advertisesReleaseOutcomes(origin: origin, session: session) {
         case false?: return .notAdvertised
         case nil: return .failed
@@ -867,7 +911,7 @@ enum UsenetLocalFailure: Equatable {
                                           "nzb_claim_mismatch", "yenc_crc", "archive_volume_gap", "article_missing"]
 
     init(reason: String) {
-        if reason.contains(UsenetNodeClient.missingOnEveryProviderCode) {
+        if reason == "http_502_" + UsenetNodeClient.missingOnEveryProviderCode {
             self = .missingOnEveryProvider
         } else if let range = reason.range(of: "nzb_indexer_error") {
             let code = reason[range.upperBound...].hasPrefix("_code_")
@@ -903,8 +947,14 @@ enum UsenetLocalFailure: Equatable {
     /// one: TorBox would fetch the same refused link. A release missing on the viewer's own providers may
     /// still be on TorBox's.
     static func cloudCanRecover(_ reason: String) -> Bool {
-        switch UsenetLocalFailure(reason: reason) {
-        case .providerTimeout, .incomplete, .unsupportedArchive, .missingOnEveryProvider: return true
+        // A timeout can occur before provider admission. Recognise only
+        // fixed recoverable reasons here, with the route proof checked separately.
+        switch reason {
+        case "unsupported_archive", "http_422_unsupported_archive_or_encoding",
+             "http_502_article_integrity_failed", "http_502_nzb_segment_gap", "http_502_nzb_duplicate_segment",
+             "http_502_nzb_claim_mismatch", "http_502_yenc_crc", "http_502_archive_volume_gap",
+             "http_502_article_missing", "http_502_missing_on_every_provider":
+            return true
         default: return false
         }
     }
