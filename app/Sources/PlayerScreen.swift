@@ -1849,6 +1849,7 @@ struct PlayerScreen: View {
     let title: String
     var headers: [String: String]? = nil                    // behaviorHints.proxyHeaders for header-gated CDNs
     var resumeSeconds: Double = 0                            // saved position to resume from
+    var trackerResume: AcceptedTrackerResume? = nil
     var hasNext: Bool = false                               // show the Next Episode button
     // Continue-Watching / quality-continuity parity with tvOS: when set, the working link is recorded
     // into LastStreamStore once playback actually starts, so a later CW tap can resume this exact
@@ -2129,6 +2130,7 @@ struct PlayerScreen: View {
     @AppStorage("stremiox.playerMuted") private var playerMuted = false
     @State private var appliedVolume = false               // the launch volume/mute apply runs once per load
     @State private var appliedSize = false
+    @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedInitialResume = false   // the launch-offset seek runs once; switches use nudgeResume
     @State private var markedWatched = false           // ~90%/EOF watched marker fires once per title (mirrors tvOS)
     private var watchedDwell: WatchedPlaybackDwell<PlayerLoadToken> {
@@ -2507,7 +2509,8 @@ struct PlayerScreen: View {
     /// advance's, then the launch resume. Retries and surfaces with no owned request fall back to this, so an
     /// advanced episode never inherits the launch episode's offset.
     private var episodeResumeOrigin: Double {
-        RetryResumeTargetPolicy.episodeOrigin(
+        let resumeSeconds = trackerLaunchOffset
+        return RetryResumeTargetPolicy.episodeOrigin(
             pendingAdvanceResume: pendingAdvance?.requestedResume,
             committedAdvanceResume: committedAdvanceResume,
             launchResume: resumeSeconds
@@ -3459,6 +3462,7 @@ struct PlayerScreen: View {
             // request headers), loopback URLs, and trailers (a direct trailer URL is structurally identical
             // to a debrid movie URL, so it would otherwise be hijacked) stay in the built-in player.
             if downloadedPlayback == nil, !isTrailer, (headers?.isEmpty ?? true),
+               trackerResume?.isCurrent(for: curMeta) != false,
                let externalHandoffLoadToken = coordinator.player?.activeLoadToken {
                 let externalHandoff = ExternalPlayer.HandoffIdentity(
                     url: url,
@@ -3781,6 +3785,9 @@ struct PlayerScreen: View {
         guard loadToken == coordinator.player?.activeLoadToken,
               assetSanityAttempt.owner != loadToken else { return }
         assetSanityAttempt.begin(owner: loadToken)
+        if trackerResume != nil {
+            trackerAttempt.bind(loadToken, generation: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0)
+        }
         terminalRetiredAssetSanityOwner = nil
         assetSanityTrackListToken = nil
         assetSanityRequestedResume = max(0, requestedResumeOrigin)
@@ -3850,6 +3857,42 @@ struct PlayerScreen: View {
             || incomingAudioInventory.permitsCommit(owner: loadToken)
     }
 
+    /// The offered time belongs to the old cut. Wait for this file's source
+    /// duration, including AV remuxes whose player clock can start at zero.
+    private var trackerLaunchOffset: Double {
+        guard trackerResume != nil else { return resumeSeconds }
+        return trackerAttempt.applied ?? 0
+    }
+
+    private func applyTrackerResume(owner: PlayerLoadToken, duration: Double) {
+        guard let trackerResume, let player = coordinator.player, player.activeLoadToken == owner,
+              assetSanityDeferredStartToken == owner, pendingAdvance == nil, hasStartedPlaying,
+              !effectivelyLive, !castOwnsPlayback, !isTrailer, downloadedPlayback == nil else { return }
+        // If the attempt was replaced, or this source cannot seek, protect existing
+        // local progress without replaying the original percentage on the successor.
+        let local = trackerAttempt.protectsLocal ? trackerResume.currentLocal(for: curMeta) : nil
+        let generation = (player as? AVPlayerEngineController)?.currentItemGeneration
+        let target = isSeekable && permitsDecoderResumeSeek
+            ? trackerAttempt.consume(trackerResume, owner: owner, generation: generation ?? 0,
+                                     meta: curMeta, duration: duration)
+            : nil
+        let floor = max(local ?? 0, target ?? 0)
+        if floor > (suppressedResumeFloor ?? 0), let media = resumeMediaIdentity(for: owner) {
+            suppressedResumeFloor = floor
+            retiredResumePersistenceFloor = .init(media: media, seconds: floor)
+        }
+        guard let target else { return }
+        assetSanityRequestedResume = target
+        currentTime = target
+        lastReported = target
+        appliedInitialResume = true
+        // The controller maps source time into the current AV window or remounts
+        // at the requested source time. Never seek the raw playlist directly.
+        player.seekForResume(to: target)
+        if (player as? AVPlayerEngineController)?.currentItemGeneration != generation { return }
+        armPostFrameResumeSeekWatchdog(target: target)
+    }
+
     private func publishAssetSanityStartEffectsIfNeeded(
         loadToken: PlayerLoadToken,
         position: Double
@@ -3883,6 +3926,7 @@ struct PlayerScreen: View {
               historyStartEffectsToken != loadToken,
               let historyDuration = automaticHistoryDuration(owner: loadToken) else { return }
         historyStartEffectsToken = loadToken
+        applyTrackerResume(owner: loadToken, duration: historyDuration)
         if let m = curMeta {
             _ = PlaybackTitleQueue.shared.acceptStarted(playbackQueueToken, meta: m)
             if !effectivelyLive {
@@ -4601,7 +4645,7 @@ struct PlayerScreen: View {
                 // (it would yank a mid-playback switch back to the original 0:00 launch offset).
                 if !appliedInitialResume, d > 0 {
                     appliedInitialResume = true
-                    let initialResume = assetSanityAttempt.owner.map { $0 == loadToken } == true ? assetSanityRequestedResume : resumeSeconds
+                    let initialResume = assetSanityAttempt.owner.map { $0 == loadToken } == true ? assetSanityRequestedResume : trackerLaunchOffset
                     if initialResume.isFinite, initialResume >= d,
                        coordinator.player?.ownsLoadResumeOrigin(seconds: initialResume) == true {
                         coordinator.player?.seek(to: 0) // preserve the existing out-of-range fresh-start rule
@@ -7083,6 +7127,7 @@ struct PlayerScreen: View {
 
     /// A user seek supersedes either phase of the deferred resume transaction.
     private func cancelPendingResumeForUserSeek() {
+        if trackerResume != nil { trackerAttempt.cancel() }
         let oldTarget = pendingLibmpvResumeSeek ?? postFrameResumeSeekWatchdogTarget ?? deferredResumeAttempt.targetSeconds
         // The duration-polling phase can still be running before a deferred seek exists.
         // Retire it as well, or it can seek back to the launch offset after newer input.
@@ -7100,6 +7145,7 @@ struct PlayerScreen: View {
     }
 
     private func handleDeferredResumeUserSeek(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {
+        if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
         let initialTarget = InitialResumeUserIntentPolicy.target(
             applied: appliedInitialResume,
@@ -10621,6 +10667,7 @@ struct PlayerScreen: View {
             selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent,
             takeOver: {
                 guard isCurrent() else { return }
+                if trackerResume != nil { trackerAttempt.cancel() }
                 // This pause belongs to the local engine. Do not route it through the remote transport.
                 watchedDwell.reset(); localNNTPStallRecovery.suspend(); recoveryPauseIntent = true
                 playbackDeadlineClock.setPaused(true, now: ProcessInfo.processInfo.systemUptime)

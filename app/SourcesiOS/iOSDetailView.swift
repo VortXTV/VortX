@@ -634,6 +634,7 @@ struct iOSDetailView: View {
     @State private var quickWatchTask: Task<Void, Never>?
     @State private var randomPickSourceReceipt: SourceListModel.PlaybackReceipt?
     @State private var quickWatchRouteGeneration = 0
+    @State private var trackerPlaybackTask: Task<Void, Never>?
     @State private var moviePlaybackMessage: String?
     /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
@@ -788,6 +789,7 @@ struct iOSDetailView: View {
         let headers: [String: String]?       // behaviorHints.proxyHeaders, carried through to the player
         let resume: Double
         let meta: PlaybackMeta
+        var trackerResume: AcceptedTrackerResume? = nil
         /// Quality signature + torrent flag of the launching stream, recorded into LastStreamStore on
         /// playback start (CW direct-resume + quality-continuity parity with tvOS).
         var qualityText: String? = nil
@@ -1213,6 +1215,8 @@ struct iOSDetailView: View {
             ratingsGeneration = nil
             ratingsTask?.cancel(); ratingsTask = nil
             // Forward the same pending grant to a series' accepted episode page.
+            trackerPlaybackTask?.cancel()
+            trackerPlaybackTask = nil
             cancelPendingQuickWatch(revokingRandomPlay: autoPlayEpisode == nil)
             torrentPrime?.cancel(); sourceRefreshDebounce?.cancel(); langChipsDebounce?.cancel()
             leaveTorBoxWaits()
@@ -1280,7 +1284,7 @@ struct iOSDetailView: View {
             case .player(let launch):
                 PlayerScreen(
                     url: launch.url, title: launch.title, headers: launch.debridRef == nil ? launch.headers : nil, resumeSeconds: launch.resume,
-                    recordMeta: launch.meta, recordQualityText: launch.qualityText,
+                    trackerResume: launch.trackerResume, recordMeta: launch.meta, recordQualityText: launch.qualityText,
                     recordBingeGroup: launch.bingeGroup, recordIsTorrent: launch.isTorrent,
                     recordDebridRef: launch.debridRef,
                     initialSourceStream: launch.sourceStream,
@@ -2897,7 +2901,8 @@ struct iOSDetailView: View {
             if movieReady, let suggestion = movieTraktSuggestion,
                let stamp = resumeTimecode(suggestion.seconds) {
                 Button {
-                    Task {
+                    trackerPlaybackTask?.cancel()
+                    trackerPlaybackTask = Task {
                         await playMovie(resumeSuggestion: suggestion, explicitSourceChoice: true)
                     }
                 } label: {
@@ -3732,7 +3737,8 @@ struct iOSDetailView: View {
     /// never render a timecode we cannot actually compute. (`state.duration` is milliseconds, like
     /// `state.timeOffset`; see LibraryPortability's `durationMs: Int(state.duration)`.)
     private var movieDurationSeconds: Double? {
-        if let d = core.metaDetails?.libraryItem?.state.duration, d > 0 { return d / 1000.0 }
+        if let row = core.metaDetails?.libraryItem, row.id == moviePlaybackMeta.libraryId,
+           row.state.duration.isFinite, row.state.duration > 0 { return row.state.duration / 1000.0 }
         return meta?.runtimeSeconds
     }
 
@@ -3740,10 +3746,9 @@ struct iOSDetailView: View {
     /// this is NOT consulted by `movieResumeSeconds` or by `playMovie`'s own `resume(_:)`, so the primary
     /// Resume button is byte-identical with or without Trakt. All of the policy (toggle, staleness band,
     /// clamps) lives in `TraktPlaybackShadow` so iOS and tvOS cannot drift apart on it.
-    private var movieTraktSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? {
-        TraktPlaybackShadow.shared.suggestion(for: moviePlaybackMeta,
-                                              localSeconds: movieResumeSeconds,
-                                              durationSeconds: movieDurationSeconds)
+    private var movieTraktSuggestion: AcceptedTrackerResume? {
+        AcceptedTrackerResume.offer(for: moviePlaybackMeta, localSeconds: movieResumeSeconds,
+                                    durationSeconds: movieDurationSeconds)
     }
 
     /// #11: the selected source's spec line for the primary CTA ("4K · DV · Remux · Atmos · 24.5 GB"),
@@ -3787,7 +3792,7 @@ struct iOSDetailView: View {
     private func proposedResume(
         _ pm: PlaybackMeta,
         fromStart: Bool,
-        resumeSuggestion: AccountBoundResumeSuggestion<TraktSessionID>?
+        resumeSuggestion: AcceptedTrackerResume?
     ) async -> AccountBoundResumeProposal<TraktSessionID> {
         if let resumeSuggestion {
             return resumeSuggestion.proposal
@@ -3819,12 +3824,21 @@ struct iOSDetailView: View {
 
     private func playMovie(
         fromStart: Bool = false,
-        resumeSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? = nil,
+        resumeSuggestion: AcceptedTrackerResume? = nil,
         explicitSourceChoice: Bool = false,
         quickWatchScope: CinemaQuickWatchScope? = nil
     ) async {
         guard initialTraktNextEpisodeOffer == nil else { return }
+        if resumeSuggestion == nil { trackerPlaybackTask?.cancel() }
+        guard resumeSuggestion == nil || (!Task.isCancelled && presentation == nil &&
+            resumeSuggestion?.isCurrent(for: moviePlaybackMeta) == true) else { return }
         if quickWatchScope == nil { cancelPendingQuickWatch() }
+        let route = quickWatchRouteGeneration
+        @MainActor func trackerChoiceIsCurrent() -> Bool {
+            guard let resumeSuggestion else { return true }
+            return !Task.isCancelled && presentation == nil && route == quickWatchRouteGeneration
+                && resumeSuggestion.isCurrent(for: moviePlaybackMeta)
+        }
         // A4b: no longer gated on `meta != nil`, a hub-opened title with nil/mismatched Cinemeta meta still
         // has a resolved best stream (off the same groups the list renders) and plays off its seed identity.
         guard !preparing, let stream = movieBest else { return }
@@ -3845,7 +3859,7 @@ struct iOSDetailView: View {
            let hash = entry.infoHash, !hash.isEmpty,
            !(PlaybackSettings.torrentsDisabled && entry.torrent == true) {
             let (url, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
-            guard !Task.isCancelled, await playbackOwner.isCurrent() else { return }
+            guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent() else { return }
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
             }
@@ -3862,13 +3876,14 @@ struct iOSDetailView: View {
                 }
                 guard !Task.isCancelled, await playbackOwner.isCurrent(),
                       initialContinueWatchingIntent?.isCurrent() != false,
+                      trackerChoiceIsCurrent(),
                       let admittedResume = initialResumeGate.admit(
                     resumeProposal,
                     currentSessionID: TraktAuth.storedSessionID
                 ) else { return }
                 guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: nil, meta: pm) else { return }
                 presentation = .player(PlayerLaunch(url: url, title: pm.name, headers: entry.headers,
-                                                    resume: admittedResume.seconds ?? 0, meta: pm,
+                                                    resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion,
                                                     qualityText: entry.qualityText, bingeGroup: entry.bingeGroup,
                                                     isTorrent: false,
                                                     debridRef: DebridPlaybackRef(url: url, service: service,
@@ -3897,6 +3912,7 @@ struct iOSDetailView: View {
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
             }
+            guard trackerChoiceIsCurrent() else { return }
             core.loadEnginePlayer(for: win.stream)
             let pm = moviePlaybackMeta
             let resumeProposal = await proposedResume(
@@ -3909,6 +3925,7 @@ struct iOSDetailView: View {
             }
             guard !Task.isCancelled, await playbackOwner.isCurrent(),
                   initialContinueWatchingIntent?.isCurrent() != false,
+                  trackerChoiceIsCurrent(),
                   let admittedResume = initialResumeGate.admit(
                 resumeProposal,
                 currentSessionID: TraktAuth.storedSessionID
@@ -3916,7 +3933,7 @@ struct iOSDetailView: View {
             guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: win.ref, meta: pm) else { return }
             didTransferPlayback = true
             presentation = .player(PlayerLaunch(url: win.ref.url, title: pm.name, headers: win.stream.requestHeaders,
-                                                resume: admittedResume.seconds ?? 0, meta: pm,
+                                                resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion,
                                                 qualityText: StreamRanking.signature(win.stream),
                                                 bingeGroup: win.stream.behaviorHints?.bingeGroup,
                                                 isTorrent: false, debridRef: win.ref,
@@ -3925,7 +3942,7 @@ struct iOSDetailView: View {
                                                 playbackQueueToken: playbackQueueToken))
             return
         }
-        guard !Task.isCancelled, await playbackOwner.isCurrent() else { return }
+        guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent() else { return }
         guard selection.permitsFallback else {
             if let quickWatchScope, !quickWatchScopeIsCurrent(quickWatchScope) { return }
             moviePlaybackMessage = "This source could not be resolved. Try another source or check your debrid account."
@@ -3980,6 +3997,7 @@ struct iOSDetailView: View {
             }
             return
         }
+        guard trackerChoiceIsCurrent() else { return }
         let prime = ref == nil
         if prime { primePlayback(stream) } else { core.loadEnginePlayer(for: stream) }
         if prime { attemptPrime = torrentPrime }
@@ -3995,6 +4013,7 @@ struct iOSDetailView: View {
             guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
         }
         guard initialContinueWatchingIntent?.isCurrent() != false,
+              trackerChoiceIsCurrent(),
               let admittedResume = initialResumeGate.admit(
             resumeProposal,
             currentSessionID: TraktAuth.storedSessionID
@@ -4002,7 +4021,7 @@ struct iOSDetailView: View {
         guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }
         didTransferPlayback = true
         presentation = .player(PlayerLaunch(url: url, title: pm.name, headers: stream.requestHeaders,
-                                            resume: admittedResume.seconds ?? 0, meta: pm,
+                                            resume: admittedResume.seconds ?? 0, meta: pm, trackerResume: resumeSuggestion,
                                             qualityText: StreamRanking.signature(stream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,

@@ -75,6 +75,7 @@ struct PlaybackRequest: Identifiable {
     /// the stored resume point untouched: VortX remains the sole resume authority and re-records its own
     /// position from here as playback proceeds. Takes precedence over `startFromZero` (a caller sets one).
     var startAtSeconds: Double? = nil
+    var trackerResume: AcceptedTrackerResume? = nil
     /// Identity for a queue-admitted launch. The queue token is not a source URL or a watch receipt;
     /// TVPlayerView uses it only to acknowledge accepted first-frame/completion ownership.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
@@ -349,6 +350,7 @@ struct RootView: View {
                              startedFromExplicitPick: req.wasExplicitPick, startedFromResume: req.wasResume, startedPreparedUpNext: req.preparedUpNext,
                              initialPreparedChoice: req.preparedChoice,
                              startFromZero: req.startFromZero, startAtSeconds: req.startAtSeconds,
+                             trackerResume: req.trackerResume,
                              playbackQueueToken: req.playbackQueueToken,
                              onPlaybackIdentityCommitted: {
                                  presenter.recordCommittedPlayback($0, requestID: req.id)
