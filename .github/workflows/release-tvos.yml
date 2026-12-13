@@ -212,7 +212,7 @@ jobs:
       VORTX_NATIVE_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.native_only }}
       BUILD_SOURCE_SHA: ${{ inputs.recovery_source_commit || github.sha }}
       # Normal new app sources advance independently of admitted historical recovery cuts.
-      NORMAL_NATIVE_REVISION: 4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac
+      NORMAL_NATIVE_REVISION: aec13c1ba9097b1b941c8d0bcc1d1b851b995318
     # GitHub-owned actions are SHA-pinned too (a mutable tag -- even on an actions/* repo -- can be
     # repointed, and this job holds ENGINE_REPO_TOKEN + the release secrets). Each pin carries the
     # tag it resolved from.
@@ -327,7 +327,7 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$BUILD_SOURCE_SHA" ] && [ -z "$(git status --porcelain)" ] || exit 1
           if [ -z "$RECOVERY_SOURCE" ]; then
             [ "$BUILD_SOURCE_SHA" = "$GITHUB_SHA" ] && [ "$RECOVERY_OUTCOME" = skipped ] && [ -z "$ADMITTED_SOURCE$ADMITTED_NATIVE_REVISION" ] || exit 1
-            [ "$NORMAL_NATIVE_REVISION" = 4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac ] || exit 1
+            [ "$NORMAL_NATIVE_REVISION" = aec13c1ba9097b1b941c8d0bcc1d1b851b995318 ] || exit 1
             NATIVE_REVISION="$NORMAL_NATIVE_REVISION"
           else
             [ "$RECOVERY_OUTCOME" = success ] && [ "$RECOVERY_SOURCE" = "$BUILD_SOURCE_SHA" ] && [ "$ADMITTED_SOURCE" = "$BUILD_SOURCE_SHA" ] || exit 1
@@ -701,13 +701,17 @@ jobs:
           echo "$workdir/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Rust nightly with rust-src (tvOS is a tier 3 target)
-        # Dated nightly, matching the engines' rust-toolchain.toml pin: the xcframework scripts run
-        # cargo with --manifest-path from repo root, so the engines' directory-based toolchain pin
-        # cannot govern them; the scripts select +nightly-2026-07-19 explicitly and this step installs
-        # exactly that toolchain. A floating `nightly` here would rebuild with a different rustc daily.
+        # The recovered app uses its frozen builder. Keep the live ABI probe on the same compiler.
         run: |
-          rustup toolchain install nightly-2026-07-19 --profile minimal --component rust-src
-          rustup +nightly-2026-07-19 target add aarch64-apple-ios aarch64-apple-ios-sim
+          set -euo pipefail
+          case "$VORTX_ENGINE_SOURCE_REVISION" in
+            aec13c1ba9097b1b941c8d0bcc1d1b851b995318) toolchain=nightly-2026-12-13 ;;
+            0c201563c6aa54eeb0545b55ad01582c0c3bcae3) toolchain=nightly-2026-07-19 ;;
+            *) echo "::error::no reviewed toolchain for this native revision"; exit 1 ;;
+          esac
+          rustup toolchain install "$toolchain" --profile minimal --component rust-src
+          rustup "+$toolchain" target add aarch64-apple-ios aarch64-apple-ios-sim
+          echo "NATIVE_RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
 
       - name: Cache cargo
         id: cache-cargo
@@ -768,6 +772,8 @@ jobs:
           # The authenticated normal selection requires the new ABI on ALL five slices.
           # Admitted immutable recovery sources retain their original resource-host gate.
           case "$EXPECTED_NATIVE_REVISION" in
+            aec13c1ba9097b1b941c8d0bcc1d1b851b995318)
+              ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-server ;;
             4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac)
               ./scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework owner-history ;;
             2ea2e0f27dd2e53b7b28228435ca35a70f92831f)
@@ -794,7 +800,7 @@ jobs:
         # verifier's OSO check falls back to the rust toolchain's llvm-nm; install it here so it is
         # present on cold AND warm runs (the verifier still runs on a cache hit).
         run: |
-          rustup component add llvm-tools-preview 2>/dev/null || true
+          rustup "+$NATIVE_RUST_TOOLCHAIN" component add llvm-tools-preview 2>/dev/null || true
           ./scripts/verify-apple-engine-artifacts.sh
 
       # Persist only the already-proved native SDK component, not an app/test result.
@@ -817,10 +823,10 @@ jobs:
           # This remains a strict disk-backed checkpoint gate, including Complete file
           # protection; an unavailable protection class fails rather than weakening it.
           source "$PWD/scripts/native-rust-toolchain-env.sh"
-          NATIVE_RUST_LLVM_PATH="$(native_rust_llvm_library_path nightly-2026-07-19)"
+          NATIVE_RUST_LLVM_PATH="$(native_rust_llvm_library_path "$NATIVE_RUST_TOOLCHAIN")"
           DYLD_LIBRARY_PATH="$NATIVE_RUST_LLVM_PATH" \
           MACOSX_DEPLOYMENT_TARGET=14.0 \
-            cargo +nightly-2026-07-19 build --locked \
+            cargo "+$NATIVE_RUST_TOOLCHAIN" build --locked \
             --manifest-path vortx-core/Cargo.toml -p vortx-ffi \
             --no-default-features --features resource-host --release --target aarch64-apple-darwin
           VORTX_FFI_HEADER="$PWD/app/Vendor/VortxEngine.xcframework/macos-arm64/Headers/vortx/vortx_ffi.h" \

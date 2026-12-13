@@ -61,8 +61,8 @@ fi
 # objects no nm can read fall through to an explicit per-archive deferral below (not a silent pass).
 LLVM_NM="$(command -v llvm-nm 2>/dev/null || true)"
 if [ -z "$LLVM_NM" ]; then
-  _sr="$(rustc +nightly-2026-07-19 --print sysroot 2>/dev/null || rustc --print sysroot 2>/dev/null || true)"
-  _host="$(rustc +nightly-2026-07-19 -vV 2>/dev/null | /usr/bin/awk '/^host:/{print $2}')"
+  _sr="$(rustc +nightly-2026-12-13 --print sysroot 2>/dev/null || rustc --print sysroot 2>/dev/null || true)"
+  _host="$(rustc +nightly-2026-12-13 -vV 2>/dev/null | /usr/bin/awk '/^host:/{print $2}')"
   [ -n "${_sr:-}" ] && [ -n "${_host:-}" ] && [ -x "$_sr/lib/rustlib/$_host/bin/llvm-nm" ] && LLVM_NM="$_sr/lib/rustlib/$_host/bin/llvm-nm"
 fi
 

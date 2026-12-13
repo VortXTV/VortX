@@ -226,12 +226,12 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 # directory, while LLVM lives in the toolchain root's lib. Fail before builds
 # if the installed pinned tools cannot load, and keep the lookup command-scoped.
 source "$REPO_ROOT/scripts/native-rust-toolchain-env.sh"
-NATIVE_RUST_LLVM_PATH="$(native_rust_llvm_library_path nightly-2026-07-19)"
+NATIVE_RUST_LLVM_PATH="$(native_rust_llvm_library_path nightly-2026-12-13)"
 
 # Tier-2 targets install prebuilt components; the tier-3 tvOS triples have none to install
 # (build-std compiles std from rust-src), so they are deliberately absent here.
 if [ "$STAGED_MACOS" != 1 ]; then
-    rustup +nightly-2026-07-19 target add aarch64-apple-ios aarch64-apple-ios-sim 2>/dev/null || true
+    rustup +nightly-2026-12-13 target add aarch64-apple-ios aarch64-apple-ios-sim 2>/dev/null || true
 fi
 
 # The per-slice feature sets. `kernel` = the pure frozen kernel ABI; `server` = kernel + the
@@ -252,7 +252,7 @@ build_slice() { # <triple> <sdk> <kernel|server>
     CARGO_PROFILE_RELEASE_PANIC=abort \
     DYLD_LIBRARY_PATH="$NATIVE_RUST_LLVM_PATH" \
     SDKROOT="$(xcrun --sdk "$2" --show-sdk-path)" \
-        cargo +nightly-2026-07-19 build --locked $BUILDSTD --manifest-path "$ENGINE_DIR/Cargo.toml" \
+        cargo +nightly-2026-12-13 build --locked $BUILDSTD --manifest-path "$ENGINE_DIR/Cargo.toml" \
         -p vortx-ffi $features --release --target "$1"
 }
 
@@ -290,7 +290,7 @@ if [ "$STAGED_MACOS" = 1 ]; then
     SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
     SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
     CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_PANIC=abort DYLD_LIBRARY_PATH="$NATIVE_RUST_LLVM_PATH" \
-        SDKROOT="$SDKROOT" cargo +nightly-2026-07-19 build --locked --offline -j 1 $BUILDSTD \
+        SDKROOT="$SDKROOT" cargo +nightly-2026-12-13 build --locked --offline -j 1 $BUILDSTD \
         --manifest-path "$ENGINE_DIR/Cargo.toml" -p vortx-ffi $FEATURES_KERNEL --release \
         --target aarch64-apple-darwin
     localize aarch64-apple-darwin macos 14.0 "$SDK_VERSION"
@@ -331,7 +331,7 @@ header_file=root/"macos-arm64"/"Headers"/"vortx"/"vortx_ffi.h"
 assert sha(header_file)==header, "packaged header differs from source header"
 receipt={"schema":"staged-macos-arm64-v1","engineRevision":revision,"engineClean":True,
  "triple":"aarch64-apple-darwin","sdk":"macosx","sdkVersion":sdk,"deploymentFloor":"14.0",
- "rustToolchain":"nightly-2026-07-19","mode":"kernel-resource-host",
+ "rustToolchain":"nightly-2026-12-13","mode":"kernel-resource-host",
  "features":["resource-host","panic_abort"],"cargo":{"locked":True,"offline":True,"jobs":1},
  "inputs":{"headerSha256":header,"cargoLockSha256":lock,"builderSha256":builder,
  "resolverSha256":resolver,"toolchainEnvSha256":toolchain_env,
@@ -400,7 +400,7 @@ echo "- slice audit (exports must be vortx_* only; server column from _vortx_ser
 for slice in ios-arm64 ios-arm64-simulator tvos-arm64 tvos-arm64-simulator macos-arm64; do
     syms="$(nm -m -gU "$OUT/$slice/$LIB" | awk '/ external / && !/ private external / { print $NF }' | sort -u)"
     unexpected="$(printf '%s\n' "$syms" | sed '/^_vortx_/d; /^$/d')"
-    [ -z "$unexpected" ] || { echo "unexpected public native exports in $slice: $unexpected" >&2; exit 1; }
+    [ -z "$unexpected" ] || { echo "unexpected public native exports in $slice (names withheld)" >&2; exit 1; }
     if echo "$syms" | grep -q '^_vortx_server_start$'; then kind=server-inclusive; else kind=kernel-only; fi
     echo "  $slice [$kind]: $(echo "$syms" | tr '\n' ' ')"
 done

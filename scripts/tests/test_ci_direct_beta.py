@@ -814,7 +814,8 @@ class NativeBeta058Contract(NativeBeta12Contract):
     def test_only_exact_protected_tag_candidate_and_build_are_admitted(self):
         self.assertEqual(MODULE.build_tag(self.tag), self.candidate)
         self.assertEqual(MODULE.expected_engine(self.tag), self.engine)
-        self.assertEqual(MODULE.NATIVE_058_ENGINE, self.engine)
+        self.assertEqual(MODULE.NATIVE_058_BETA1_ENGINE, NativeBeta058Contract.engine)
+        self.assertNotEqual(MODULE.NATIVE_058_BETA1_ENGINE, MODULE.NATIVE_058_BETA2_ENGINE)
         self.assertEqual(MODULE.tag_version(self.tag), self.version)
         self.assertEqual(MODULE.PROTECTED_RELEASES[self.tag], (self.candidate, self.build, self.preflight_mode))
         self.assertEqual(MODULE.source_versions(self.project(), self.gradle(), self.version, self.tag), self.build)
@@ -1078,7 +1079,9 @@ class NativeBeta058Contract(NativeBeta12Contract):
                          {name: subset.get(name, 0) for name in classes})
 
     @staticmethod
-    def jni_contents(tag, source, classes, subset, engine):
+    def jni_contents(tag, source, classes, subset, engine, toolchain=None):
+        if toolchain is None:
+            toolchain = "nightly-2026-12-13" if tag == "v0.5.8-beta.2" else "nightly-2026-07-19"
         contents, names, hashes = {}, {}, {}
         for class_name, count in classes.items():
             cases = "".join(f'<testcase name="case {index}" classname="{class_name}" time="0"/>' for index in range(count))
@@ -1088,7 +1091,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
             hashes[f"TEST-{class_name}.xml"] = hashlib.sha256(raw).hexdigest()
             names[class_name] = [f"case {index}" for index in range(subset.get(class_name, 0))]
         host = {"schema": 1, "appSource": source, "engineSource": engine, "features": "jni,server,resource-host",
-                "toolchain": "nightly-2026-07-19", "hostTarget": "x86_64-unknown-linux-gnu",
+                "toolchain": toolchain, "hostTarget": "x86_64-unknown-linux-gnu",
                 "librarySha256": "1" * 64, "sourceInputsSha256": "2" * 64}
         accepted = {**host, "postRuntimeLibrarySha256": "1" * 64, "postRuntimeSourceInputsSha256": "2" * 64,
                     "testClasses": dict(classes), "executed": sum(classes.values()),
@@ -1110,11 +1113,11 @@ class NativeBeta058Contract(NativeBeta12Contract):
                  self.tag, "exact host JNI result"),
                 ("previous engine", self.jni_contents(self.tag, self.source, classes, subset, previous),
                  self.tag, "host JNI identity"),
-                ("new roster under Beta 15", self.jni_contents(self.tag, self.source, classes, subset, previous),
+                ("new roster under Beta 15", self.jni_contents(NativeBeta15Contract.tag, self.source, classes, subset, previous),
                  NativeBeta15Contract.tag, "exact host JNI result")):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, message):
                 MODULE.protected_android_gate(changed, tag, self.source)
-        MODULE.protected_android_gate(self.jni_contents(self.tag, self.source, old_classes, old_subset, previous),
+        MODULE.protected_android_gate(self.jni_contents(NativeBeta15Contract.tag, self.source, old_classes, old_subset, previous),
                                       NativeBeta15Contract.tag, self.source)
 
     def test_android_marker_and_evidence_names_follow_the_tag_roster(self):
@@ -1336,8 +1339,21 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
              "v0.5.8-beta.2-candidate.1": "44375796520459fee7cdf55e4715fa81d0177f0a"}
     frozen_source = None
     build = "304"
+    engine = "aec13c1ba9097b1b941c8d0bcc1d1b851b995318"
     preflight_mode = "beta058-2-candidate-preflight"
     rejected_candidates = ("1", "3", "4", "9")
+
+    def test_beta_1_and_2_reject_exchanged_native_pins_and_host_compilers(self):
+        self.assertEqual(MODULE.NATIVE_058_BETA2_ENGINE, self.engine)
+        for current, other, wrong_toolchain in (
+                (self, NativeBeta058Contract, "nightly-2026-07-19"),
+                (NativeBeta058Contract, self, "nightly-2026-12-13")):
+            classes, subset, _, _ = MODULE.jni_tables(current.tag)
+            for engine, compiler in ((other.engine, None), (current.engine, wrong_toolchain)):
+                evidence = self.jni_contents(current.tag, self.source, classes, subset, engine, compiler)
+                with self.subTest(tag=current.tag, engine=engine, compiler=compiler), self.assertRaisesRegex(
+                        ValueError, "host JNI identity"):
+                    MODULE.protected_android_gate(evidence, current.tag, self.source)
 
     def test_beta_1_and_2_require_their_own_dispatch_and_preflight(self):
         for current, other in ((self, NativeBeta058Contract), (NativeBeta058Contract, self)):
