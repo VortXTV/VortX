@@ -115,6 +115,30 @@ class PlayerChromeOverflowPolicyTest {
         assertFalse(volume.contains(".size(28.dp)\n                        .clickable(onClick = onToggleMute)"))
     }
 
+    @Test
+    fun `touch levels remain phone only and route to the player with window reset on exit`() {
+        val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
+        val sheet = chrome.substringAfter("private fun VolumeSheet(").substringBefore("private fun PlayerErrorOverlay(")
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        assertTrue(chrome.contains("if (isTvPlayer) \"Volume\" else \"Volume and brightness\""))
+        val brightness = sheet.substringAfter("if (!isTvPlayer) {").substringBefore("private fun PlayerLevelSlider(")
+        val slider = sheet.substringAfter("private fun PlayerLevelSlider(")
+        assertTrue(sheet.contains("if (!isTvPlayer) {"))
+        assertTrue(brightness.contains("windowBrightnessFraction(activity)"))
+        assertTrue(brightness.contains("Use device brightness"))
+        assertTrue(slider.contains("contentDescription = label"))
+        assertTrue(slider.contains("stateDescription = if (muted)"))
+        assertTrue(slider.contains(".heightIn(min = 48.dp)"))
+        assertTrue(slider.contains("tvOverlayFocusExitModifier(isTvPlayer)"))
+        assertTrue(sheet.contains("Modifier.verticalScroll(rememberScrollState())"))
+        assertTrue(sheet.contains("setWindowBrightnessFraction("))
+        assertTrue(sheet.contains("clearWindowBrightness("))
+        assertTrue(sheet.contains("onSetVolume("))
+        assertTrue(screen.contains("clearWindowBrightness(activity)"))
+        assertFalse(sheet.contains("setStreamVolume"))
+        assertFalse(sheet.contains("Settings.System"))
+    }
+
     private fun fullyPopulatedPlacement() = playerChromeActionPlacement(
         hasQualityChoices = true,
         hasEpisodes = true,

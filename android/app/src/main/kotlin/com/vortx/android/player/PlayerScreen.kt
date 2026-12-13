@@ -3027,9 +3027,11 @@ fun PlayerScreen(
         }
     }
 
+    val touchGuard = remember(engine) { PlayerTouchGuard() }
     PlayerSurfaceBox(
         modifier = modifier
             .fillMaxSize()
+            .pointerInput(touchGuard) { guardPictureContacts(touchGuard) { gestureHud = null } }
             .focusRequester(rootFocus)
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
@@ -3232,6 +3234,10 @@ fun PlayerScreen(
             seekable = playerState.durationMs > 0L && !currentPlayable.isLive && !overlayOpen && !controlsLocked &&
                 !pip.isInPip && !effectiveError,
             holdable = !isTvPlayer && !playerState.isPaused,
+            pinchEnabled = !isTvPlayer && !controlsLocked && !overlayOpen && !pip.isInPip && !effectiveError &&
+                !playerExitRequested,
+            touchGuard = touchGuard,
+            onPinch = ::setPlayerScaleMode,
             partyState = partySession?.state,
             wheelStepMs = seekStepMs,
             backStepMs = backStepMs,
@@ -3260,8 +3266,8 @@ fun PlayerScreen(
                         )
                     }
                 }
-                .pointerInput(engine, controlsLocked, pip.isInPip, effectiveError, stillWatchingPrompt) {
-                    if (controlsLocked || pip.isInPip || effectiveError || stillWatchingPrompt) return@pointerInput
+                .pointerInput(engine, controlsLocked, pip.isInPip, effectiveError, stillWatchingPrompt, overlayOpen) {
+                    if (controlsLocked || pip.isInPip || effectiveError || stillWatchingPrompt || overlayOpen) return@pointerInput
                     detectPlayerDragGestures(
                         currentPositionMs = { latestState.positionMs },
                         currentDurationMs = { latestState.durationMs },
