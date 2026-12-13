@@ -12,7 +12,6 @@ import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.usenet.UsenetPlaybackProviders
 import com.vortx.android.usenet.NativeNzbInputs
-import com.vortx.android.usenet.NativeNzbPlayback
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.usenet.ProtectedNzbRuntime
 import com.vortx.android.usenet.ProtectedNzbCommands
@@ -73,6 +72,7 @@ internal class DebridCoordinator(
     private val nativeUsenetEnabled: Boolean = true,
     nzbTransport: NativeNzbTransport? = null,
     private val protectedRuntime: ProtectedNzbRuntime? = VortxServer.protectedRuntime,
+    private val usenetNowNanos: () -> Long = System::nanoTime,
 ) {
     private val nativeNzbTransport by lazy { nzbTransport ?: NativeNzbTransport(serverBase = {
         val context = appContext ?: throw NativeNzbTransport.Unavailable()
@@ -449,31 +449,24 @@ internal class DebridCoordinator(
                     isCurrent = current,
                     protectedLocal = protectedRuntime != null,
                     local = { urls, providers ->
+                        val budget = NativeNzbRouting.LocalBudget(nowNanos = usenetNowNanos)
                         releaseAttempts.begin()
                         val route = this
                         val strict = NativeNzbTransport.Selection(candidate.fileIdx, candidate.fileMustInclude, episode?.season, episode?.episode)
-                        suspend fun attempt(selection: NativeNzbTransport.Selection): NativeNzbPlayback {
-                            if (protectedRuntime == null) return nativeNzbTransport.create(urls, providers,
-                                timeoutMs = 35_000, selection = selection, playbackIsCurrent = playbackCurrent,
-                                onRelease = hearRelease, isCurrent = current)
-                            val started = System.nanoTime()
-                            val session = pinned.get() ?: withTimeoutOrNull(35_000L) { protectedRuntime.await() }
+                        budget.select(strict, protectedRuntime != null, hearRelease) { selection, remaining, report ->
+                            if (protectedRuntime == null) return@select nativeNzbTransport.create(urls, providers,
+                                timeoutMs = remaining, selection = selection, playbackIsCurrent = playbackCurrent,
+                                onRelease = report, isCurrent = current)
+                            val session = pinned.get() ?: withTimeoutOrNull(remaining) { protectedRuntime.await() }
                                 ?: throw NativeNzbRouting.ControlUnavailable()
                             val proof = session.authority
                             if (proof.epoch !== epoch || proof.account != owner ||
                                 (providerRevision != null && providerRevision != proof.revision) || !current())
                                 throw NativeNzbRouting.ControlUnavailable()
                             pinned.set(session)
-                            val elapsed = (System.nanoTime() - started) / 1_000_000L
-                            return session.create(route, urls, providers, selection, playbackCurrent, hearRelease, current,
-                                timeoutMs = 35_000L - elapsed,
+                            session.create(route, urls, providers, selection, playbackCurrent, report, current,
+                                timeoutMs = budget.remainingMs(), budget = budget,
                                 restricted = restricted.takeIf { route == ProtectedNzbCommands.Route.SAVED }, completeSet = fullSet)
-                        }
-                        try {
-                            attempt(strict)
-                        } catch (unmatched: NativeNzbTransport.SelectionUnmatched) {
-                            // Our episode numbers matched no file: follow the add-on's own file pattern instead.
-                            attempt(strict.addonPatternOnly ?: throw NativeNzbTransport.Unavailable())
                         }
                     },
                     torBox = { url, allowCreate ->

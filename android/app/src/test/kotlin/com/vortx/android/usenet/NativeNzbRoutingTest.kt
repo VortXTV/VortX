@@ -23,6 +23,102 @@ class NativeNzbRoutingTest {
 
     private fun withExplicitPlay(action: suspend () -> Unit) = runBlocking { withProviderPlay({ true }, action) }
 
+    @Test fun selectionAndPatternRetrySpendOneMonotonicBudgetAndOnlyTheTerminalReplyCounts() = runBlocking {
+        var nanos = Long.MAX_VALUE - 10_000_000L
+        val budget = NativeNzbRouting.LocalBudget { nanos }
+        val strict = NativeNzbTransport.Selection(3, "episode", 1, 2)
+        val attempts = mutableListOf<Pair<NativeNzbTransport.Selection, Long>>()
+        val heard = mutableListOf<NativeNzbTransport.ReleaseReport>()
+        val report = NativeNzbTransport.releaseReport(502, """{"error":"missing_on_every_provider","postHash":"${"a".repeat(64)}"}""")
+        val result = budget.select(strict, protectedLocal = false, report = { heard += it }) { selection, remaining, release ->
+            attempts += selection to remaining
+            if (selection == strict) {
+                nanos += 21_555_000_001L
+                release(report)
+                throw NativeNzbTransport.SelectionUnmatched()
+            }
+            NativeNzbPlayback("ok", AutoCloseable {})
+        }
+        assertEquals("ok", result.url)
+        assertTrue(heard.isEmpty())
+        assertEquals(listOf(strict to 35_000L, strict.addonPatternOnly to 13_444L), attempts)
+        assertEquals(35_000L, NativeNzbRouting.LocalBudget { nanos }.remainingMs())
+        assertEquals(7L, NativeNzbRouting.LocalBudget(7L) { nanos }.remainingMs())
+        assertEquals(35_000L, NativeNzbRouting.LocalBudget(Long.MAX_VALUE) { nanos }.remainingMs())
+        nanos -= 22_000_000_000L
+        assertEquals(0L, budget.remainingMs())
+    }
+
+    @Test fun onlyACorrelatedInTimeMissingReplyCanContributeNegativeEvidence() = runBlocking {
+        val missing = NativeNzbTransport.ReleaseReport("a".repeat(64), missingOnEveryProvider = true, opened = false)
+        for (failure in listOf(engineFailure(), engineFailure(hash = "b".repeat(64)), engineFailure(admitted = false),
+            NativeNzbTransport.Unavailable("provider_timeout"))) {
+            val heard = mutableListOf<NativeNzbTransport.ReleaseReport>()
+            val actual = runCatching {
+                NativeNzbRouting.LocalBudget().select(NativeNzbTransport.Selection(), true, { heard += it }) { _, _, release ->
+                    release(missing)
+                    throw failure
+                }
+            }.exceptionOrNull()
+            assertSame(failure, actual)
+            assertEquals(if (failure.coveredPost == missing.postHash) listOf(missing) else emptyList(), heard)
+        }
+    }
+
+    @Test fun shorterOuterDeadlineCancelsEvenWhenTheLocalClockHasTimeLeft() = kotlinx.coroutines.test.runTest {
+        var submissions = 0
+        val result = kotlinx.coroutines.withTimeoutOrNull(50L) {
+            NativeNzbRouting.resolve(mirrors, addon, saved, null, true, isCurrent = { true },
+                local = { _, _ ->
+                    NativeNzbRouting.LocalBudget { 0L }.select(NativeNzbTransport.Selection(1, "episode"), true,
+                        { fail("Canceled release evidence") }) { _, _, _ ->
+                        submissions++
+                        awaitCancellation()
+                    }
+                },
+                torBox = { _, _ -> fail("Caller deadline cannot start a cloud fallback"); null })
+        }
+        assertNull(result)
+        assertEquals(1, submissions)
+    }
+
+    @Test fun aLateSelectionCannotRetryPublishOrAuthorizePaidRecovery() = withExplicitPlay {
+        val strict = NativeNzbTransport.Selection(1, "episode")
+        for (outcome in listOf("retry", "missing", "opened", "cancel")) {
+            var now = 0L
+            var calls = 0
+            var closes = 0
+            val budget = NativeNzbRouting.LocalBudget { now }
+            val failure = runCatching {
+                NativeNzbRouting.resolve(mirrors, emptyList(), saved, null, true, isCurrent = { true },
+                    local = { _, _ ->
+                        budget.select(strict, false, { fail("Late release evidence") }) { _, _, release ->
+                            calls++
+                            now = 34_999_999_999L
+                            release(NativeNzbTransport.releaseReport(502,
+                                """{"error":"missing_on_every_provider","postHash":"${"a".repeat(64)}"}"""))
+                            when (outcome) {
+                                "retry" -> throw NativeNzbTransport.SelectionUnmatched()
+                                "missing" -> throw engineFailure()
+                                "cancel" -> throw CancellationException("caller")
+                                else -> NativeNzbPlayback("late", AutoCloseable { closes++ })
+                            }
+                        }
+                    },
+                    claimFallbackCreate = { fail("No coverage"); true },
+                    torBox = { _, create -> assertFalse(create); null })
+            }.exceptionOrNull()
+            if (outcome == "cancel") assertTrue(failure is CancellationException)
+            else {
+                assertTrue(failure is NativeNzbTransport.Unavailable)
+                assertNull((failure as NativeNzbTransport.Unavailable).coveredPost)
+                assertNotEquals(NativeNzbTransport.MISSING_ON_EVERY_PROVIDER, failure.reason)
+            }
+            assertEquals(1, calls)
+            assertEquals(if (outcome == "opened") 1 else 0, closes)
+        }
+    }
+
     @Test fun restrictedAccountsNeverProveAbsenceOrConsentToAPaidFallback() = withExplicitPlay {
         val owner = DebridOwnerToken(DebridOwnerScope.SignedOutLocal, 1)
         val normal = UsenetProviderServer("one", "One", "news.example", 563, "name", "pass", 4, true)

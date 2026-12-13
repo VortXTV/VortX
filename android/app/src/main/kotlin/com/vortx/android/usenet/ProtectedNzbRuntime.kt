@@ -242,10 +242,11 @@ internal class ProtectedNzbRuntime(
             report: (NativeNzbTransport.ReleaseReport) -> Unit, current: () -> Boolean, timeoutMs: Long,
             restricted: NativeNzbInputs.RestrictedSaved? = null,
             completeSet: Boolean = true,
+            budget: NativeNzbRouting.LocalBudget = NativeNzbRouting.LocalBudget(timeoutMs),
         ): NativeNzbPlayback {
             if (restricted != null && (!owner.launch.permits(restricted) || route != ProtectedNzbCommands.Route.SAVED ||
                     restricted.servers != providers)) throw NativeNzbTransport.Unavailable(UsenetLoginBlock.RESTRICTED.reason)
-            val allowed = { admitted() && current() && lifetime() }
+            val allowed = { admitted() && current() && lifetime() && budget.remainingMs() > 0 }
             val operation = Operation(lifetime)
             var missingParts: Int? = null
             var gapBytes: Long? = null
@@ -262,7 +263,7 @@ internal class ProtectedNzbRuntime(
                     val health = healthEnabled()
                     if (health) payload.put("segmentHealth", true)
                     val response = commands.submit(owner, route, payload.toString().toByteArray(),
-                        disk = authority.disk, restricted = restricted, isCurrent = allowed) ?: throw NativeNzbRouting.ControlUnavailable()
+                        disk = authority.disk, restricted = restricted, budget = budget, isCurrent = allowed) ?: throw NativeNzbRouting.ControlUnavailable()
                     operation.bind(response.lease)
                     received = true
                     if (!allowed()) throw NativeNzbRouting.ControlUnavailable()

@@ -20,6 +20,60 @@ internal object NativeNzbRouting {
 
     class ControlUnavailable : IllegalStateException("Local server unavailable")
 
+    /** One clock per provider array, including runtime admission and the optional pattern retry. */
+    class LocalBudget(timeoutMs: Long = 35_000L, private val nowNanos: () -> Long = System::nanoTime) {
+        private val started = nowNanos()
+        private val allowance = timeoutMs.coerceIn(0L, 35_000L) * 1_000_000L
+
+        fun remainingMs(): Long {
+            val elapsed = nowNanos() - started
+            return if (elapsed in 0L until allowance) (allowance - elapsed) / 1_000_000L else 0L
+        }
+
+        suspend fun select(
+            strict: NativeNzbTransport.Selection, protectedLocal: Boolean,
+            report: (NativeNzbTransport.ReleaseReport) -> Unit,
+            request: suspend (NativeNzbTransport.Selection, Long, (NativeNzbTransport.ReleaseReport) -> Unit) -> NativeNzbPlayback,
+        ): NativeNzbPlayback {
+            suspend fun remaining(): Long {
+                currentCoroutineContext().ensureActive()
+                val left = remainingMs()
+                if (left > 0) return left
+                if (protectedLocal) throw ControlUnavailable()
+                throw NativeNzbTransport.Unavailable("provider_timeout")
+            }
+
+            suspend fun attempt(selection: NativeNzbTransport.Selection): NativeNzbPlayback {
+                // Only the final, in-time reply can contribute release evidence.
+                var heard: NativeNzbTransport.ReleaseReport? = null
+                val ready = try {
+                    request(selection, remaining()) { heard = it }
+                } catch (failure: NativeNzbTransport.Unavailable) {
+                    remaining()
+                    heard?.takeIf { it.missingOnEveryProvider && it.postHash != null &&
+                        it.postHash == failure.coveredPost && failure.reason == NativeNzbTransport.MISSING_ON_EVERY_PROVIDER
+                    }?.let(report)
+                    throw failure
+                }
+                try {
+                    remaining()
+                    heard?.let(report)
+                    return ready
+                } catch (failure: Throwable) {
+                    ready.lease.close()
+                    throw failure
+                }
+            }
+
+            return try {
+                attempt(strict)
+            } catch (_: NativeNzbTransport.SelectionUnmatched) {
+                // Only the add-on's own pattern can relax our episode or file selection.
+                attempt(strict.addonPatternOnly ?: throw NativeNzbTransport.Unavailable())
+            }
+        }
+    }
+
     /** Narrow an existing gesture through the existing-job read and the final create reservation.
      * Background callers never receive a new gesture, even on the cloud-only route. */
     suspend fun <T> cloud(allowCreate: Boolean, current: () -> Boolean, request: suspend (Boolean) -> T): T =
