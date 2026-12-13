@@ -34,6 +34,11 @@ ARM = 'dffba6fc6b535617a765d6371d2abc28b031633d909d048273a71bbb28f9688b'
 API_ROSTER = 25
 OLD = 'tvos-arm64-simulator'
 NEW = 'tvos-arm64_x86_64-simulator'
+# Git starts `git maintenance run --auto` after commit, fetch, merge and similar commands, detached in the
+# background by default. It creates and removes lock files inside .git while later steps read and copy
+# that .git. No git command here starts it, in the background or the foreground.
+GIT = ('git', '-c', 'maintenance.auto=false', '-c', 'maintenance.autoDetach=false',
+       '-c', 'gc.auto=0', '-c', 'gc.autoDetach=false')
 
 
 def need(ok, message):
@@ -52,6 +57,10 @@ def read(path):
 
 def run(args):
     return subprocess.check_output([str(x) for x in args], text=True).strip()
+
+
+def git(repository, *args):
+    return run([*GIT, '-C', repository, *args])
 
 
 def tokens(data):
@@ -113,10 +122,10 @@ def no_ambient_cargo(source):
 
 
 def source_clean(source):
-    need(run(['git','-C',source,'rev-parse','HEAD']) == SOURCE, 'source commit differs')
-    need(run(['git','-C',source,'rev-parse','HEAD^{tree}']) == SOURCE_TREE, 'source tree differs')
-    need(not run(['git','-C',source,'status','--porcelain','--untracked-files=all']), 'dirty library source')
-    need(not run(['git','-C',source,'ls-files','--others','--ignored','--exclude-standard']), 'ignored source inputs are forbidden')
+    need(git(source,'rev-parse','HEAD') == SOURCE, 'source commit differs')
+    need(git(source,'rev-parse','HEAD^{tree}') == SOURCE_TREE, 'source tree differs')
+    need(not git(source,'status','--porcelain','--untracked-files=all'), 'dirty library source')
+    need(not git(source,'ls-files','--others','--ignored','--exclude-standard'), 'ignored source inputs are forbidden')
     need(sha(read(source/'dolby_vision/Cargo.lock')) == LOCK, 'library lock changed')
     no_ambient_cargo(source)
 
@@ -132,25 +141,37 @@ def patch_bytes(package):
 
 def patched_clean(patched):
     # The copy keeps the pristine commit as HEAD and carries exactly the reviewed patch in its index.
-    need(run(['git','-C',patched,'rev-parse','HEAD']) == SOURCE, 'patched source base differs')
-    need(run(['git','-C',patched,'write-tree']) == PATCHED_TREE, 'patched source tree differs')
-    need(run(['git','-C',patched,'diff','--cached','--name-only']) == PATCHED_FILES, 'patch changed unreviewed files')
-    need(not run(['git','-C',patched,'diff','--name-only']), 'patched source differs from its reviewed index')
-    need(not run(['git','-C',patched,'ls-files','--others','--exclude-standard']), 'untracked patched source inputs')
-    need(not run(['git','-C',patched,'ls-files','--others','--ignored','--exclude-standard']), 'ignored source inputs are forbidden')
+    need(git(patched,'rev-parse','HEAD') == SOURCE, 'patched source base differs')
+    need(git(patched,'write-tree') == PATCHED_TREE, 'patched source tree differs')
+    need(git(patched,'diff','--cached','--name-only') == PATCHED_FILES, 'patch changed unreviewed files')
+    need(not git(patched,'diff','--name-only'), 'patched source differs from its reviewed index')
+    need(not git(patched,'ls-files','--others','--exclude-standard'), 'untracked patched source inputs')
+    need(not git(patched,'ls-files','--others','--ignored','--exclude-standard'), 'ignored source inputs are forbidden')
     need(sha(read(patched/'dolby_vision/Cargo.lock')) == LOCK, 'library lock changed')
     no_ambient_cargo(patched)
+
+
+def copy_checkout(source, destination):
+    # A git lock file only marks a write in progress and holds no repository content. Background git can
+    # create or remove one between the copy's listing and its read, and a copied index.lock would refuse
+    # the copy's own index refresh, so no lock file in the checkout's .git is copied. Everything else is
+    # copied as before, and every object the checks below read must still be present in the copy.
+    def git_locks(directory, names):
+        if Path(directory).relative_to(source).parts[:1] != ('.git',):
+            return ()
+        return {name for name in names if name.endswith('.lock')}
+    shutil.copytree(source, destination, symlinks=True, ignore=git_locks)
 
 
 def prepare_patched(source, package, patched, root):
     owned(patched, root, fresh=True)
     source_clean(source)
     body = patch_bytes(package)
-    shutil.copytree(source, patched, symlinks=True)
+    copy_checkout(source, patched)
     # The copied index still holds the pristine checkout's file stat data; git apply --index refuses
     # files whose stat data differs, so refresh it against the copy before applying.
-    run(['git','-C',patched,'update-index','-q','--refresh'])
-    subprocess.run(['git','-C',str(patched),'apply','--index','-'], input=body, check=True)
+    git(patched,'update-index','-q','--refresh')
+    subprocess.run([*GIT,'-C',str(patched),'apply','--index','-'], input=body, check=True)
     patched_clean(patched)
     source_clean(source)
 
@@ -171,7 +192,7 @@ def bind_build(build):
 
 def package_owned(package, root):
     owned(package, root)
-    gitdir = Path(run(['git','-C',package,'rev-parse','--path-format=absolute','--git-common-dir']))
+    gitdir = Path(git(package,'rev-parse','--path-format=absolute','--git-common-dir'))
     owned(gitdir, root)
 
 
@@ -263,7 +284,7 @@ def manifest(root):
 
 
 def verify_provider(package, provider):
-    need(run(['git', '-C', package, 'rev-parse', 'HEAD']) == PACKAGE, 'upstream package revision changed')
+    need(git(package, 'rev-parse', 'HEAD') == PACKAGE, 'upstream package revision changed')
     original = read(package/'Dovi.xcframework'/OLD/'Headers/dovi.h')
     need(sha(original) == HEADER, 'upstream header changed')
     generated = read(provider/'install/include/libdovi/rpu_parser.h')
@@ -305,7 +326,7 @@ def extend(package, provider, work):
     need(not os.path.lexists(work) and work.is_absolute(), 'fresh absolute extension work directory required')
     need(package not in work.parents and provider not in work.parents,
          'extension work must be outside package and provider inputs')
-    need(not run(['git', '-C', package, 'status', '--porcelain', '--untracked-files=all']), 'package must be pristine before extension')
+    need(not git(package, 'status', '--porcelain', '--untracked-files=all'), 'package must be pristine before extension')
     receipt = verify_provider(package, provider)
     xc = package/'Dovi.xcframework'
     before = manifest(xc)
@@ -406,12 +427,12 @@ def main():
         need(args.source is not None and args.provider is not None, 'source/provider required')
         owned(args.provider,args.owned_root,fresh=True)
         source_clean(args.source)
-        need(run(['git','-C',package,'rev-parse','HEAD']) == PACKAGE, 'package commit differs')
-        need(not run(['git','-C',package,'status','--porcelain','--untracked-files=all']), 'dirty package')
+        need(git(package,'rev-parse','HEAD') == PACKAGE, 'package commit differs')
+        need(not git(package,'status','--porcelain','--untracked-files=all'), 'dirty package')
         patch_bytes(package)
     elif args.mode == 'prepare-patched':
         need(args.source is not None and args.patched is not None, 'source/patched required')
-        need(run(['git','-C',package,'rev-parse','HEAD']) == PACKAGE, 'package commit differs')
+        need(git(package,'rev-parse','HEAD') == PACKAGE, 'package commit differs')
         prepare_patched(args.source, package, args.patched, args.owned_root)
     elif args.mode == 'check-patched':
         need(args.source is not None and args.patched is not None, 'source/patched required')
@@ -422,7 +443,7 @@ def main():
         need(args.work is not None, '--work required')
         owned(args.work,args.owned_root)
         receipt = json.loads(read(args.work/'extension-receipt.json'))
-        need(run(['git', '-C', package, 'rev-parse', 'HEAD']) == PACKAGE == receipt['packageCommit'], 'upstream revision changed after extension')
+        need(git(package, 'rev-parse', 'HEAD') == PACKAGE == receipt['packageCommit'], 'upstream revision changed after extension')
         need(manifest(package/'Dovi.xcframework') == receipt['after'], 'installed extension changed')
     else:
         need(args.provider is not None, '--provider required')

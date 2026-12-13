@@ -235,11 +235,18 @@ class StagingPermissionTests(unittest.TestCase):
                 self.assertFalse(work.exists())
 
 
+# A commit otherwise starts `git maintenance run --auto` detached in the background, which adds and removes
+# .git/objects/maintenance.lock while the fixture copies that .git.
+NO_BACKGROUND_MAINTENANCE = {"maintenance.auto=false", "maintenance.autoDetach=false", "gc.auto=0", "gc.autoDetach=false"}
+
+
 def git(directory, *args, **kwargs):
     environment = {**os.environ, "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    settings = [part for setting in sorted(NO_BACKGROUND_MAINTENANCE) for part in ("-c", setting)]
     return subprocess.check_output(["git", "-C", str(directory), "-c", "user.name=fixture",
-                                    "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *args],
+                                    "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                                    *settings, *args],
                                    env=environment, text=True, **kwargs).strip()
 
 
@@ -251,6 +258,29 @@ PATCH_BODY = (b"diff --git a/dolby_vision/src/capi.rs b/dolby_vision/src/capi.rs
 
 def header(names):
     return "\n".join(f"int32_t {name}(void);" for name in names).encode()
+
+
+class Listing(list):
+    """A finished directory listing that os.scandir's callers can still use as a context manager."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+def scandir_then(directory, change):
+    """os.scandir that lists `directory`, then lets `change` act before the caller reads any entry."""
+    listed = os.scandir
+
+    def scandir(path="."):
+        if isinstance(path, int) or Path(os.fspath(path)) != directory:
+            return listed(path)
+        with listed(path) as entries:
+            listing = list(entries)
+        return Listing(change(listing))
+    return scandir
 
 
 class PatchedSourceTests(unittest.TestCase):
@@ -324,6 +354,113 @@ class PatchedSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dirty library source"):
             provider.prepare_patched(self.source, self.package, self.patched, self.root)
         self.assertFalse(os.path.lexists(self.patched))
+
+    def assert_bound_copy_without_git_locks(self):
+        provider.patched_clean(self.patched)
+        provider.source_clean(self.source)
+        self.assertEqual([], sorted((self.patched / ".git").rglob("*.lock")))
+        # Only lock files inside .git stay behind; the source's own Cargo.lock is copied like any file.
+        self.assertEqual((self.source / "dolby_vision/Cargo.lock").read_bytes(),
+                         (self.patched / "dolby_vision/Cargo.lock").read_bytes())
+
+    def test_a_git_lock_that_vanishes_during_the_copy_cannot_break_preparation(self):
+        # Git's detached auto maintenance holds .git/objects/maintenance.lock for a moment. Here the lock
+        # goes away after the copy has listed its directory and before the copy reads it, every time.
+        lock = self.source / ".git/objects/maintenance.lock"
+        lock.write_bytes(b"")
+
+        def unlock(entries):
+            lock.unlink()
+            return entries
+
+        with mock.patch.object(provider.shutil.os, "scandir", scandir_then(lock.parent, unlock)):
+            provider.prepare_patched(self.source, self.package, self.patched, self.root)
+        self.assertFalse(os.path.lexists(lock))
+        self.assert_bound_copy_without_git_locks()
+
+    def test_a_git_lock_present_during_the_copy_is_never_carried_into_the_patched_copy(self):
+        # Another git process holds the source index lock while the copy runs. The copy must not inherit it:
+        # a copied index.lock would refuse the copy's own index refresh. The source keeps its lock untouched.
+        lock = self.source / ".git/index.lock"
+        lock.write_bytes(b"")
+        provider.prepare_patched(self.source, self.package, self.patched, self.root)
+        self.assertTrue(lock.is_file())
+        self.assert_bound_copy_without_git_locks()
+
+    def test_an_object_missing_from_the_copy_still_fails_closed(self):
+        # Only lock files are left behind. An object that vanishes mid-copy, or that the copy never sees,
+        # still stops preparation: the copy itself, or the reviewed tree check after it.
+        blob = git(self.source, "rev-parse", "HEAD:dolby_vision/Cargo.lock")
+        stored = self.source / ".git/objects" / blob[:2] / blob[2:]
+        self.assertTrue(stored.is_file())
+        saved = stored.read_bytes()
+
+        def vanish(entries):
+            stored.unlink()
+            return entries
+
+        def unseen(entries):
+            return [entry for entry in entries if entry.name != stored.name]
+
+        for label, change, failure in (("vanishes after listing", vanish, shutil.Error),
+                                       ("never listed", unseen, subprocess.CalledProcessError)):
+            with self.subTest(object=label):
+                with mock.patch.object(provider.shutil.os, "scandir", scandir_then(stored.parent, change)), \
+                        self.assertRaises(failure):
+                    provider.prepare_patched(self.source, self.package, self.patched, self.root)
+                if not stored.exists():
+                    stored.write_bytes(saved)
+                shutil.rmtree(self.patched)
+        provider.source_clean(self.source)
+
+    def test_every_provider_git_command_keeps_background_maintenance_off(self):
+        calls = []
+        check_output, run = provider.subprocess.check_output, provider.subprocess.run
+
+        def record_output(args, *rest, **options):
+            calls.append([str(arg) for arg in args])
+            return check_output(args, *rest, **options)
+
+        def record_run(args, *rest, **options):
+            calls.append([str(arg) for arg in args])
+            return run(args, *rest, **options)
+
+        with mock.patch.object(provider.subprocess, "check_output", record_output), \
+                mock.patch.object(provider.subprocess, "run", record_run):
+            provider.prepare_patched(self.source, self.package, self.patched, self.root)
+            provider.package_owned(self.source, self.root)
+        commands, unguarded = set(), []
+        for argv in calls:
+            self.assertEqual("git", argv[0], argv)
+            settings, position = set(), 1
+            while argv[position] in ("-c", "-C"):
+                if argv[position] == "-c":
+                    settings.add(argv[position + 1])
+                position += 2
+            commands.add(argv[position])
+            if not NO_BACKGROUND_MAINTENANCE <= settings:
+                unguarded.append(" ".join(argv[position:]))
+        self.assertLessEqual({"rev-parse", "status", "ls-files", "update-index", "apply", "write-tree", "diff"}, commands)
+        self.assertEqual([], unguarded)
+
+
+class FixtureGitTests(unittest.TestCase):
+    """The fixture copies .git right after a commit, so its git must never leave maintenance running."""
+
+    def test_fixture_commits_never_start_git_maintenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory) / "repository"
+            repository.mkdir()
+            (repository / "file").write_text("fixture\n")
+            trace = Path(directory) / "trace.json"
+            with mock.patch.dict(os.environ, {"GIT_TRACE2_EVENT": str(trace)}):
+                git(repository, "init", "-q")
+                git(repository, "add", "-A")
+                git(repository, "commit", "-q", "-m", "fixture")
+            events = [json.loads(line) for line in trace.read_text().splitlines()]
+        children = [event["argv"] for event in events if event["event"] == "child_start"]
+        self.assertTrue(any(event["event"] == "cmd_name" and event["name"] == "commit" for event in events))
+        self.assertEqual([], [argv for argv in children if "maintenance" in argv or "gc" in argv])
 
 
 def producer_receipt(**changes):

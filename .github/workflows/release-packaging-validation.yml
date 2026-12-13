@@ -552,6 +552,13 @@ jobs:
         run: |
           set -euo pipefail
           git init "$RUNNER_TEMP/aether-dovi-source"
+          # A fetch otherwise starts `git maintenance run --auto` detached in the background; it adds and
+          # removes lock files in this .git while the provider copies it. This checkout's own config keeps
+          # it off for every git command run on it, here and in the later steps.
+          git -C "$RUNNER_TEMP/aether-dovi-source" config maintenance.auto false
+          git -C "$RUNNER_TEMP/aether-dovi-source" config maintenance.autoDetach false
+          git -C "$RUNNER_TEMP/aether-dovi-source" config gc.auto 0
+          git -C "$RUNNER_TEMP/aether-dovi-source" config gc.autoDetach false
           git -C "$RUNNER_TEMP/aether-dovi-source" remote add origin https://github.com/quietvoid/dovi_tool.git
           git -C "$RUNNER_TEMP/aether-dovi-source" fetch --depth=1 origin d1abe0e27ff2c7ab3339614d06db9f8a058af6b2
           git -C "$RUNNER_TEMP/aether-dovi-source" checkout --detach FETCH_HEAD
