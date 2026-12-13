@@ -1978,9 +1978,14 @@ extension DebridCoordinator {
             return .ready(ref)
         }
         guard !Task.isCancelled else { return .failed("NZB playback was cancelled.") }
-        // Back while waiting: nothing else is tried, and the TorBox job carries on.
-        if wait?.token.isStopped == true { return .failed(TorBoxUsenetWait.stoppedMessage) }
         let nzb = TorBoxUsenetCacheGate.preferredNZB(stream.usenetURLs, confirmed: nil, marked: torBoxCachedUsenetURLs)
+        // Back while waiting: nothing else is tried. Only a job TorBox holds carries on in the account.
+        if wait?.token.isStopped == true {
+            let held: Bool
+            if let nzb { held = await torboxUsenet?.hasJob(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true }
+            else { held = false }
+            return .failed(held ? TorBoxUsenetWait.stoppedMessage : TorBoxUsenetWait.stoppedBeforeJobMessage)
+        }
         // The NZB the own providers last tried, which keys their failure reason.
         let localNZB: String?
         #if VORTX_NO_EMBEDDED_SERVER
