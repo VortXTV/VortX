@@ -39,8 +39,9 @@ enum SourcePlayerChoicePolicy {
 // only needs the link it returns.
 @MainActor
 enum InfuseReturnCoordinator {
-    static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?) async -> URL? {
-        InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds)
+    static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?,
+                          subtitle: ExternalSubtitle? = nil) async -> URL? {
+        InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
     }
 }
 

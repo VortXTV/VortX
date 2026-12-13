@@ -44,6 +44,21 @@ enum InfuseReturnPolicyTests {
         check("nested URLs never split the outer query", items.count == 5 && !(link.query ?? "").contains("&b="))
         check("no start under a second", InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: 0.4)
               .flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems }?.contains { $0.name == "position" } == false)
+        // The chosen subtitle rides Infuse's documented `sub` parameter, and only as a web address Infuse can fetch.
+        let subtitleURL = URL(string: "https://subs.example.test/en.srt?k=a&b=c")!
+        let withSubtitle = InfuseDeepLink.playURL(stream: stream, metadata: episode, startSeconds: nil,
+                                                  subtitle: ExternalSubtitle(url: subtitleURL))!
+        let subtitleItems = URLComponents(url: withSubtitle, resolvingAgainstBaseURL: false)!.queryItems!
+        check("the chosen subtitle is passed as sub", subtitleItems.first { $0.name == "sub" }?.value == subtitleURL.absoluteString)
+        check("the subtitle never splits the outer query", !(withSubtitle.query ?? "").contains("&b=c"))
+        check("no subtitle means no sub", !items.contains { $0.name == "sub" })
+        check("Infuse cannot fetch a file, an app-only or a loopback subtitle",
+              ExternalSubtitle(url: URL(fileURLWithPath: "/tmp/en.srt")) == nil
+              && ExternalSubtitle(url: URL(string: "http://127.0.0.1:11470/sub.vtt")!) == nil
+              && ExternalSubtitle(url: URL(string: "http://localhost/sub.vtt")!) == nil
+              && ExternalSubtitle(url: URL(string: "http://[::1]/sub.vtt")!) == nil
+              && ExternalSubtitle(url: URL(string: "data:text/vtt,WEBVTT")!) == nil)
+        check("a plain web subtitle is accepted", ExternalSubtitle(url: URL(string: "http://192.168.1.5/en.srt")!) != nil)
         check("garbage starts are dropped", InfuseReturnPolicy.startPosition(.nan) == nil
               && InfuseReturnPolicy.startPosition(-5) == nil && InfuseReturnPolicy.startPosition(1e12) == nil)
         check("handoff keeps the profile in canonical case", handoff.profileID == "8e6a3c1d-0000-4000-8000-000000000001")
