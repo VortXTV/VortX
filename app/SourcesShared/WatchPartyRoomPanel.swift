@@ -31,6 +31,7 @@ final class WatchPartyPanelModel: ObservableObject {
     private var connected = false
     private var isHost = false
     private var sessionAuth: Auth?
+    private var leaving = false
     private var initialReplayTask: Task<Void, Never>?
     private var initialReplayObligation = WatchPartyReplayObligation()
     private var outboundControlInFlight = false
@@ -226,6 +227,8 @@ final class WatchPartyPanelModel: ObservableObject {
     }
 
     func cancelAndDisconnect() {
+        guard !leaving else { return }
+        leaving = true
         clearReview()
         operationID = UUID() // invalidate UI continuations before closing the session
         initialReplayTask?.cancel(); initialReplayTask = nil; initialReplayObligation.cancel()
@@ -235,17 +238,14 @@ final class WatchPartyPanelModel: ObservableObject {
         let id = operationID
         // An unclaimed or retired membership has no authority to send a leave.
         let auth = sessionAuth
+        sessionAuth = nil
         inviteURL = nil; status = "Disconnected"; errorText = nil
-        guard let auth else { client.cancel(); isBusy = false; connected = false; isHost = false; return }
-        // Reserve the model until leave has synchronously revoked local authority and sent best-effort
-        // cleanup; create/join are blocked while this task is queued or suspended.
+        guard let auth else { client.cancel(); leaving = false; isBusy = false; return }
+        // Close synchronously. Repeated Leave taps must not retire the single pending cleanup.
         isBusy = true
-        Task { @MainActor [client = self.client, currentAuth = self.currentAuth, weak self] in
-            await client.leave(auth: auth, currentAuth: currentAuth)
+        client.leave(auth: auth, currentAuth: currentAuth) { [weak self] in
             guard let self, self.operationID == id else { return }
-            self.connected = false
-            self.isHost = false
-            self.sessionAuth = nil
+            self.leaving = false
             self.isBusy = false
         }
     }
