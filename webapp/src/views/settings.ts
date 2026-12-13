@@ -31,6 +31,8 @@ import {
   canonSubFont,
   canonSubColor,
   canonSubEdge,
+  canonSubBrightness,
+  SUB_BRIGHTNESS_IDS,
   canonMinResolution,
   canonSourceSort,
   type Settings,
@@ -39,6 +41,7 @@ import {
   type SubtitleFont,
   type SubtitleColor,
   type SubtitleEdge,
+  type SubtitleBrightness,
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
@@ -138,7 +141,7 @@ export function renderSettings(target: HTMLElement): void {
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
       ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming)}
-      ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge)}
+      ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge, s.subBrightness)}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
       ${aboutSection()}
@@ -467,7 +470,13 @@ function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: Su
   return group("Audio & Subtitles", body, "Preferred languages are requested when a source offers multiple tracks.");
 }
 
-function subtitleStyleSection(scale: number, font: SubtitleFont, color: SubtitleColor, edge: SubtitleEdge): string {
+function subtitleStyleSection(
+  scale: number,
+  font: SubtitleFont,
+  color: SubtitleColor,
+  edge: SubtitleEdge,
+  brightness: SubtitleBrightness,
+): string {
   const fontSeg = segmented(
     [
       { value: "modern", label: "Modern", on: font === "modern" },
@@ -498,11 +507,18 @@ function subtitleStyleSection(scale: number, font: SubtitleFont, color: Subtitle
     "set-sub-size",
     "size",
   );
+  // The apps' brightness levels. It dims whichever colour is chosen, so the hue stays the same.
+  const brightnessSeg = segmented(
+    SUB_BRIGHTNESS_IDS.map((id) => ({ value: id, label: `${id}%`, on: brightness === id })),
+    "set-sub-brightness",
+    "brightness",
+  );
   const body =
     row("Font", fontSeg) +
     row("Size", sizeSeg) +
     row("Fine size", stepper("sub-size", Math.round(scale * 100), scale <= SUB_MIN + 0.001, scale >= SUB_MAX - 0.001, "subtitle")) +
     row("Color", `<div class="swatches">${colorSwatches}</div>`) +
+    row("Brightness", brightnessSeg, "Dims the subtitle colour, which is easier on the eyes over a bright HDR picture.") +
     row("Background", edgeSeg);
   return group("Subtitle Style", body, "Styles the player's subtitle track.");
 }
@@ -685,6 +701,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ subtitleFont: canonSubFont(d.font) ?? "modern" });
     case "set-sub-color":
       return commit({ subtitleColor: canonSubColor(d.color) ?? "white" });
+    case "set-sub-brightness":
+      return commit({ subBrightness: canonSubBrightness(d.brightness) });
     case "set-sub-edge":
       return commit({ subtitleEdge: canonSubEdge(d.edge) ?? "outline" });
     case "set-sub-size":

@@ -34,6 +34,8 @@ export type Performance = "auto" | "full" | "reduced";
 export type SubtitleFont = "modern" | "classic";
 export type SubtitleColor = "white" | "yellow" | "soft" | "grey";
 export type SubtitleEdge = "outline" | "shaded" | "box";
+/** Subtitle brightness in percent (SubtitleStyle.brightnessLevels on Apple, SubtitleStyle on Android). */
+export type SubtitleBrightness = "100" | "80" | "60" | "40";
 export type SourceType = "debrid" | "usenet" | "torrent" | "direct";
 /** The order a title's source list starts in: the ranked order, largest file or most seeders first. */
 export type SourceSort = "best" | "size" | "seeders";
@@ -79,6 +81,9 @@ export interface Settings {
   subtitleFont: SubtitleFont;
   subtitleColor: SubtitleColor;
   subtitleEdge: SubtitleEdge; // outline / drop-shadow / box / none (the app's "Background" subtitle row)
+  // The apps' Subtitle Style "Brightness" row (stremiox.sub.brightness): dims the chosen colour, hue kept.
+  // Device-local: never in the account sync lists, because the account's playback parser rejects unknown keys.
+  subBrightness: SubtitleBrightness;
   // Audio & Subtitles. Device-local: never in the account sync lists (the native apps sync their own key).
   subtitleAutoTiming: boolean; // "Automatic subtitle timing"; the web player cannot check timing itself yet
   // Player controls (playerTimeLabel.ts). Device-local: never in the account sync lists, because the account's
@@ -178,6 +183,7 @@ const DEFAULTS: Settings = {
   subtitleFont: "modern",
   subtitleColor: "white",
   subtitleEdge: "outline",
+  subBrightness: "100",
   subtitleAutoTiming: AUTO_TIMING_DEFAULT,
   timeLabelMode: DEFAULT_TIME_LABEL_MODE,
   showClock: DEFAULT_SHOW_CLOCK,
@@ -206,6 +212,7 @@ export const SAFETY_IDS: readonly SafetyFilter[] = ["off", "balanced", "strict"]
 export const SUB_FONT_IDS: readonly SubtitleFont[] = ["modern", "classic"];
 export const SUB_COLOR_IDS: readonly SubtitleColor[] = ["white", "yellow", "soft", "grey"];
 export const SUB_EDGE_IDS: readonly SubtitleEdge[] = ["outline", "shaded", "box"];
+export const SUB_BRIGHTNESS_IDS: readonly SubtitleBrightness[] = ["100", "80", "60", "40"];
 export const SOURCE_SORT_IDS: readonly SourceSort[] = ["best", "size", "seeders"];
 export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160];
 
@@ -213,6 +220,9 @@ export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160]
 const canonBool = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
 export const canonSourceSort = (v: unknown): SourceSort =>
   (SOURCE_SORT_IDS as readonly unknown[]).includes(v) ? (v as SourceSort) : DEFAULTS.defaultSourceSort;
+/** A stored brightness level, or full brightness for anything else, so a bad value never darkens subtitles. */
+export const canonSubBrightness = (v: unknown): SubtitleBrightness =>
+  (SUB_BRIGHTNESS_IDS as readonly unknown[]).includes(v) ? (v as SubtitleBrightness) : DEFAULTS.subBrightness;
 export const canonMinResolution = (v: unknown): MinResolution =>
   (MIN_RESOLUTION_IDS as readonly unknown[]).includes(v) ? (v as MinResolution) : DEFAULTS.minResolution;
 
@@ -259,6 +269,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleFont: canonSubFont(s.subtitleFont) ?? DEFAULTS.subtitleFont,
     subtitleColor: canonSubColor(s.subtitleColor) ?? DEFAULTS.subtitleColor,
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
+    subBrightness: canonSubBrightness(s.subBrightness),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
@@ -354,9 +365,26 @@ export function applySettings(s: Settings = getSettings()): void {
 
   // Subtitle style: the player's native <track> cues read these via `video::cue` (see app.css).
   root.style.setProperty("--sub-scale", String(s.subtitleScale));
-  root.style.setProperty("--sub-color", SUB_COLORS[s.subtitleColor] ?? SUB_COLORS.white);
+  root.style.setProperty("--sub-color", subtitleColorHex(s.subtitleColor, s.subBrightness));
   root.style.setProperty("--sub-font", SUB_FONTS[s.subtitleFont] ?? SUB_FONTS.modern);
   applySubtitleEdge(root, s.subtitleEdge);
+}
+
+/** The preset colour at the chosen brightness: the exact colour the player draws (SubtitleStyle.colorHex twin). */
+export function subtitleColorHex(color: SubtitleColor, brightness: SubtitleBrightness): string {
+  const base = SUB_COLORS[color] ?? SUB_COLORS.white;
+  return dimmedHex(base, Number(canonSubBrightness(brightness)) / 100);
+}
+
+/** Multiply each channel of a "#rrggbb" colour by `factor` (clamped to 0...1), lowering brightness and keeping
+ *  the hue; at 1 the colour comes back unchanged. Anything that is not six hex digits is returned as given. */
+export function dimmedHex(hex: string, factor: number): string {
+  const digits = hex.startsWith("#") ? hex.slice(1) : hex;
+  if (!/^[0-9a-f]{6}$/i.test(digits)) return hex;
+  const f = Math.min(Math.max(Number.isFinite(factor) ? factor : 1, 0), 1);
+  const value = parseInt(digits, 16);
+  const channel = (shift: number) => Math.round(((value >> shift) & 0xff) * f).toString(16).padStart(2, "0");
+  return `#${channel(16)}${channel(8)}${channel(0)}`;
 }
 
 /** Map the subtitle "Background" choice to the cue backing + text edge (`video::cue` reads both vars). The
