@@ -75,7 +75,7 @@ import kotlin.math.sign
 /// standard mobile-player drags every touch player ships and VortX previously lacked.
 ///
 ///   - LEFT-half vertical drag  = screen brightness (window-level override, never the system setting)
-///   - RIGHT-half vertical drag = media volume (STREAM_MUSIC, the same stream the hardware keys drive)
+///   - RIGHT-half vertical drag = player volume (the same value as the volume sheet)
 ///   - horizontal drag          = seek, committed ON RELEASE with a live target-time HUD during the
 ///                                drag (committing per-frame would thrash both engines' demuxers)
 ///
@@ -520,6 +520,9 @@ internal fun BoxScope.PlayerTouchSurface(
     userSpeed: Float,
     seekable: Boolean,
     holdable: Boolean,
+    pinchEnabled: Boolean,
+    touchGuard: PlayerTouchGuard,
+    onPinch: (VideoScaleMode) -> Unit,
     partyState: StateFlow<WatchPartyClientSession.UiState>?,
     wheelStepMs: Long,
     backStepMs: Long = wheelStepMs,
@@ -539,6 +542,8 @@ internal fun BoxScope.PlayerTouchSurface(
     val playing = rememberUpdatedState(userSpeed)
     val allowed = rememberUpdatedState(seekable && holdable && !inParty)
     val exploring = rememberUpdatedState(touchExploration)
+    val canPinch = rememberUpdatedState(pinchEnabled && !touchExploration)
+    val changeScale = rememberUpdatedState(onPinch)
     val wheelOn = rememberUpdatedState(seekable)
     val wheelStep = rememberUpdatedState(wheelStepMs)
     val wheelBack = rememberUpdatedState(backStepMs)
@@ -549,25 +554,110 @@ internal fun BoxScope.PlayerTouchSurface(
             .playerHoldToSpeed(
                 key = engine,
                 holdSpeedFor = {
-                    PlayerHoldMath.holdSpeedFor(allowed.value, exploring.value, holdSpeed, playing.value)
+                    PlayerHoldMath.holdSpeedFor(allowed.value && !touchGuard.multiple, exploring.value, holdSpeed, playing.value)
                 },
                 onHoldStart = { speed ->
                     engine.setPlaybackSpeed(speed.toFloat())
                     held = speed
+                    touchGuard.endHold = { released ->
+                        if (released) engine.setPlaybackSpeed(playing.value)
+                        held = null
+                    }
                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 },
-                onHoldEnd = { released ->
-                    if (released) engine.setPlaybackSpeed(playing.value)
-                    held = null
-                },
+                onHoldEnd = touchGuard::finishHold,
             )
             .playerWheelSeek(
                 enabled = { wheelOn.value },
                 stepMs = { forward -> if (forward) wheelStep.value else wheelBack.value },
                 onSeekBy = { wheelSeek.value(it) },
-            ),
+            )
+            .pointerInput(engine) {
+                detectPlayerPinch(
+                    enabled = { canPinch.value },
+                    guard = touchGuard,
+                    onPinch = { changeScale.value(it) },
+                )
+            },
     )
     HoldSpeedPill(held, emberAccent)
+}
+
+/// The picture and chrome are siblings. The parent sees both contacts even when the picture
+/// receives no event at all for a second finger landing on a button.
+internal class PlayerTouchGuard {
+    var pictureFirst = false
+    var multiple = false
+    var interrupted = false
+    var endHold: ((Boolean) -> Unit)? = null
+
+    fun finishHold(released: Boolean) {
+        val finish = endHold ?: return
+        endHold = null
+        finish(released)
+    }
+}
+
+internal suspend fun PointerInputScope.guardPictureContacts(guard: PlayerTouchGuard, clearPreview: () -> Unit) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        guard.pictureFirst = false
+        guard.multiple = false
+        guard.interrupted = false
+        do {
+            val contacts = awaitPointerEvent(PointerEventPass.Initial).changes
+            if (!guard.multiple && contacts.size > 1) {
+                guard.multiple = true
+                if (guard.pictureFirst) {
+                    guard.finishHold(released = true)
+                    clearPreview()
+                }
+            }
+            if (guard.multiple && guard.pictureFirst) {
+                if (contacts.size != 2 || contacts.any { !it.pressed }) guard.interrupted = true
+                contacts.forEach { it.consume() }
+            }
+        } while (contacts.any { it.pressed })
+    }
+}
+
+/// Only two fingers on the picture may zoom. A deliberate change of span picks one of the
+/// existing aspect ratio modes, once per press. The parent owns cancellation through the last lift.
+internal suspend fun PointerInputScope.detectPlayerPinch(
+    enabled: () -> Boolean,
+    guard: PlayerTouchGuard,
+    onPinch: (VideoScaleMode) -> Unit,
+) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (guard.multiple) {
+            // A control was pressed first. Leave its own path alone and discard the secondary
+            // picture contact, including movement after the viewer lets go of the control.
+            var contacts = currentEvent.changes
+            while (true) {
+                contacts.forEach { it.consume() }
+                if (contacts.none { it.pressed }) break
+                contacts = awaitPointerEvent(PointerEventPass.Initial).changes
+            }
+            return@awaitEachGesture
+        }
+        guard.pictureFirst = true
+        var startSpan = 0f
+        while (enabled()) {
+            val contacts = awaitPointerEvent(PointerEventPass.Initial).changes
+            if (!enabled() || guard.interrupted || contacts.none { it.pressed }) break
+            if (!guard.multiple) continue
+            if (contacts.size != 2 || contacts.any { !it.pressed || it.type != PointerType.Touch }) break
+            val span = (contacts[0].position - contacts[1].position).getDistance()
+            if (!span.isFinite() || span <= 0f) break
+            if (startSpan == 0f) {
+                startSpan = span
+            } else if (abs(span - startSpan) > max(viewConfiguration.touchSlop, startSpan * 0.12f)) {
+                onPinch(if (span > startSpan) VideoScaleMode.ZOOM else VideoScaleMode.FIT)
+                break
+            }
+        }
+    }
 }
 
 /// Press and hold to play faster through [detectPlayerHoldToSpeed]. A gesture cancelled because the [key] changed

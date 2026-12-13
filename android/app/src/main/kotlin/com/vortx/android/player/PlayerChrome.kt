@@ -44,6 +44,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
+import androidx.compose.material.icons.filled.BrightnessMedium
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Forward10
@@ -72,6 +73,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -97,6 +99,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.Role
@@ -1129,7 +1133,7 @@ internal fun PlayerChrome(
                     }
                     add(
                         SheetOption(
-                            label = "Volume",
+                            label = if (isTvPlayer) "Volume" else "Volume and brightness",
                             selected = false,
                             detail = if (playerMuted || playerVolume <= 0.0) "Muted" else "${playerVolume.roundToInt()}%",
                             onPick = { openMoreSubsheet(ControlSheet.VOLUME) },
@@ -2406,9 +2410,8 @@ private fun ControlSelectionSheet(
     }
 }
 
-/// The in-player Volume sheet: a horizontal level slider (0..100) plus a Mute toggle, driving the engine
-/// through [onSetVolume] / [onToggleMute] (the same value the right-half swipe moves). A lightweight glass
-/// panel matching the other control sheets. Mirrors the Apple in-player volume slider + mute.
+/// Player volume, mute and, on touch devices, a window brightness control. Both sliders adjust
+/// the same values as the gestures on the bare picture.
 @Composable
 private fun VolumeSheet(
     volume: Double,
@@ -2423,9 +2426,11 @@ private fun VolumeSheet(
     // Start on the labeled mute control rather than relying on focus search to discover the slider.
     val muteFocus = remember { FocusRequester() }
     BackHandler { onDismiss() }
-    LaunchedEffect(Unit) {
-        withFrameNanos { }
-        runCatching { muteFocus.requestFocus() }
+    LaunchedEffect(isTvPlayer) {
+        if (isTvPlayer) {
+            withFrameNanos { }
+            runCatching { muteFocus.requestFocus() }
+        }
     }
     Box(
         modifier = Modifier
@@ -2439,74 +2444,124 @@ private fun VolumeSheet(
                 .align(Alignment.BottomCenter)
                 .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
+                .then(if (isTvPlayer) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .padding(horizontal = 16.dp, vertical = 12.dp)
                 .then(tvOverlayFocusTrapModifier(isTvPlayer)),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "Volume",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = if (muted || volume <= 0.0) {
-                        Icons.AutoMirrored.Filled.VolumeOff
-                    } else {
-                        Icons.AutoMirrored.Filled.VolumeUp
-                    },
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(28.dp),
-                )
-                Slider(
-                    value = (volume / 100.0).toFloat().coerceIn(0f, 1f),
-                    onValueChange = { onSetVolume((it * 100.0)) },
-                    colors = SliderDefaults.colors(
-                        thumbColor = emberAccent,
-                        activeTrackColor = emberAccent,
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 12.dp)
-                        .then(tvOverlayFocusExitModifier(isTvPlayer)),
-                )
-                Text(
-                    text = "${(volume).roundToInt()}%",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    modifier = Modifier.width(44.dp),
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .focusRequester(muteFocus)
-                    .then(tvOverlayFocusExitModifier(isTvPlayer))
-                    .clickable(role = Role.Button, onClick = onToggleMute)
-                    .heightIn(min = 48.dp)
-                    .padding(vertical = 10.dp, horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (muted) "Unmute" else "Mute",
-                    color = if (muted) emberAccent else Color.White,
-                    fontWeight = if (muted) FontWeight.SemiBold else FontWeight.Normal,
-                    fontSize = 15.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                if (muted) {
-                    Icon(
-                        imageVector = Icons.Filled.Check,
-                        contentDescription = null,
-                        tint = emberAccent,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
+            PlayerLevelControls(volume, muted, emberAccent, isTvPlayer, onSetVolume, onToggleMute, muteFocus)
         }
+    }
+}
+
+@Composable
+internal fun PlayerLevelControls(
+    volume: Double,
+    muted: Boolean,
+    emberAccent: Color,
+    isTvPlayer: Boolean,
+    onSetVolume: (Double) -> Unit,
+    onToggleMute: () -> Unit,
+    muteFocus: FocusRequester,
+) {
+    Text("Volume", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+    PlayerLevelSlider(
+        label = "Player volume",
+        icon = if (muted || volume <= 0.0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+        fraction = (volume / 100.0).toFloat().coerceIn(0f, 1f),
+        muted = muted,
+        emberAccent = emberAccent,
+        isTvPlayer = isTvPlayer,
+        onChange = { onSetVolume(it * 100.0) },
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .focusRequester(muteFocus)
+            .then(tvOverlayFocusExitModifier(isTvPlayer))
+            .clickable(role = Role.Button, onClick = onToggleMute)
+            .heightIn(min = 48.dp)
+            .padding(vertical = 10.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = if (muted) "Unmute" else "Mute",
+            color = if (muted) emberAccent else Color.White,
+            fontWeight = if (muted) FontWeight.SemiBold else FontWeight.Normal,
+            fontSize = 15.sp,
+            modifier = Modifier.weight(1f),
+        )
+        if (muted) {
+            Icon(
+                imageVector = Icons.Filled.Check,
+                contentDescription = null,
+                tint = emberAccent,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+    if (!isTvPlayer) {
+        val activity = LocalContext.current.findActivity() ?: return
+        var brightness by remember(activity) { mutableStateOf(windowBrightnessFraction(activity)) }
+        Text("Brightness", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        PlayerLevelSlider(
+            label = "Screen brightness",
+            icon = Icons.Filled.BrightnessMedium,
+            fraction = brightness,
+            muted = false,
+            emberAccent = emberAccent,
+            isTvPlayer = false,
+            onChange = {
+                setWindowBrightnessFraction(activity, it)
+                brightness = windowBrightnessFraction(activity)
+            },
+        )
+        TextButton(
+            onClick = {
+                clearWindowBrightness(activity)
+                brightness = windowBrightnessFraction(activity)
+            },
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Text("Use device brightness", color = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun PlayerLevelSlider(
+    label: String,
+    icon: ImageVector,
+    fraction: Float,
+    muted: Boolean,
+    emberAccent: Color,
+    isTvPlayer: Boolean,
+    onChange: (Float) -> Unit,
+) {
+    val percentage = "${(fraction * 100).roundToInt()}%"
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(imageVector = icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+        Slider(
+            value = fraction,
+            onValueChange = { if (it.isFinite()) onChange(it.coerceIn(0f, 1f)) },
+            colors = SliderDefaults.colors(thumbColor = emberAccent, activeTrackColor = emberAccent),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp)
+                .semantics {
+                    contentDescription = label
+                    stateDescription = if (muted) "Muted, $percentage" else percentage
+                }
+                .then(tvOverlayFocusExitModifier(isTvPlayer)),
+        )
+        Text(
+            text = percentage,
+            color = Color.White,
+            fontSize = 13.sp,
+            modifier = Modifier.clearAndSetSemantics { }.width(44.dp),
+        )
     }
 }
 
