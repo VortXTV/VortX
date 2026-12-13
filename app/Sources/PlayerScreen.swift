@@ -3746,7 +3746,12 @@ struct PlayerScreen: View {
         }
         .sheet(isPresented: $showShare) { ShareSheet(items: [curURL ?? url]) }
         .sheet(isPresented: $showWatchParty, onDismiss: { invalidateWatchPartyOwner() }) {
-            if let watchPartyPanelModel { WatchPartyRoomPanel(model: watchPartyPanelModel) }
+            if let watchPartyPanelModel {
+                ScrollView { WatchPartyRoomPanel(model: watchPartyPanelModel) }
+                    #if os(macOS)
+                    .frame(minWidth: 460, minHeight: 460)
+                    #endif
+            }
         }
         .sheet(item: $grabbedFrame) { ShareSheet(items: [$0.url]) }
     }
@@ -6476,6 +6481,11 @@ struct PlayerScreen: View {
         WatchPartyPanelModel(performControl: { [self] control in applyWatchPartyControl(control) },
             currentAuth: { watchPartyAuthOwner.captureWatchPartyAuth() },
             currentContext: { [self] in currentWatchPartyContext },
+            inviteAllowed: WatchPartyPanelModel.inviteAdmission(),
+            localTitle: { [self] in
+                guard let meta = curMeta else { return nil }
+                return WatchPartyInviteLink.localTitle(name: meta.name, season: meta.season, episode: meta.episode)
+            },
             currentPlaybackSnapshot: { [self] in currentWatchPartyPlaybackSnapshot },
             ownerGeneration: { [self] in watchPartyOwnerGeneration },
             ownerWillReconnect: { [self] in watchPartyOwnerGeneration = UUID() })

@@ -143,6 +143,7 @@ final class ControlledHTTP {
     }
 
     private(set) var requests: [Request] = []
+    private(set) var leaveAttempts = 0
     private var queued: [Reply] = []
     var retainNextRequestAfterCancellation = false
     private(set) var boundaryValid = true
@@ -160,6 +161,10 @@ final class ControlledHTTP {
             request.url?.fragment == nil && request.httpMethod == "POST" &&
             hosts == Set(["api.vortx.tv"]) && limit == AuthenticatedHTTPTransport.controlResponseLimit
         let path = request.url?.path ?? ""
+        if path == "/v1/watch-parties/\(SyntheticParty.room)/leave" {
+            leaveAttempts += 1
+            return AuthenticatedHTTPResponse(data: Data("{}".utf8), statusCode: 200)
+        }
         let kind: Kind
         if path == "/v1/watch-parties" { kind = .create }
         else if path == "/v1/watch-parties/\(SyntheticParty.room)/join" { kind = .join }

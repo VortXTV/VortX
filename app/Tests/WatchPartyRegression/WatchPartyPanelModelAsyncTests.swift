@@ -17,7 +17,11 @@ private final class PanelModelFixture {
     private(set) var model: WatchPartyPanelModel!
     var ownerGeneration = UUID()
     let target = PlaybackMutationTarget(syntheticID: UUID())
-    let loadToken = PlayerLoadToken(syntheticID: UUID())
+    var loadToken = PlayerLoadToken(syntheticID: UUID())
+    var mayReview = true
+    var now: TimeInterval = 100
+    var titleToken = SyntheticParty.title
+    var sessionID = "synthetic-model-playback-session"
     var localPosition: Int64 = 100
     var isPlaying = false
     private(set) var snapshotPositions: [Int64] = []
@@ -26,17 +30,16 @@ private final class PanelModelFixture {
     private(set) var roomKey: Data?
     private var cancellations: [@MainActor () -> Void] = []
 
-    init() throws {
+    init(accountID: String = "01234567-89ab-cdef-0123-456789abcdef") throws {
         let transport = ControlledTransport()
         let authority = CredentialScopeRegistry()
         self.transport = transport
         self.authority = authority
-        let accountID = "01234567-89ab-cdef-0123-456789abcdef"
         guard let scope = CredentialScope(canonicalRemoteAccountID: accountID),
               let capture = authority.tryBind(scope),
               authority.establishAuthenticatedOwner(capture) != nil,
               let auth = VortXWatchPartyAuthCapturePolicy.capture(
-                isSignedIn: true, bearer: "synthetic-model-account-session-only", accountID: accountID,
+                isSignedIn: true, bearer: "synthetic-model-session-\(accountID)", accountID: accountID,
                 profileID: UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
                 generation: 7, credential: capture, authority: authority, profileGeneration: UUID()) else {
             throw AsyncHarnessError.assertion("real isolated model auth capture")
@@ -56,6 +59,9 @@ private final class PanelModelFixture {
             },
             currentAuth: { [weak self] in self?.currentAuth },
             currentContext: { [weak self] in self?.context },
+            inviteAllowed: { [weak self] in self?.mayReview == true },
+            localTitle: { WatchPartyInviteLink.localTitle(name: "Sample film", season: 2, episode: 3) },
+            previewTime: { [weak self] in self?.now ?? 0 },
             currentPlaybackSnapshot: { [weak self] in
                 guard let self else { return nil }
                 self.snapshotPositions.append(self.localPosition)
@@ -70,8 +76,8 @@ private final class PanelModelFixture {
     }
 
     var context: WatchPartyClientSession.ApplyContext {
-        .init(target: target, auth: auth, titleToken: SyntheticParty.title,
-              playbackSessionID: "synthetic-model-playback-session", loadToken: loadToken,
+        .init(target: target, auth: auth, titleToken: titleToken,
+              playbackSessionID: sessionID, loadToken: loadToken,
               localOwnerGeneration: ownerGeneration)
     }
 
@@ -79,6 +85,21 @@ private final class PanelModelFixture {
         let job = AsyncHarnessJob(operation)
         cancellations.append { job.cancel() }
         return job
+    }
+
+    func link() throws -> URL {
+        guard let link = WatchPartyInviteLink.make(roomID: SyntheticParty.room, inviteCode: SyntheticParty.invite,
+                                                    roomKey: Data(repeating: 5, count: 32)) else {
+            throw AsyncHarnessError.missingHandle
+        }
+        return link
+    }
+
+    func review() throws -> UUID {
+        model.review(try link().absoluteString)
+        guard let preview = model.preview else { throw AsyncHarnessError.missingHandle }
+        try asyncRequire(preview.title == "Sample film · S2 E3", "only local playback details reach the preview")
+        return preview.id
     }
 
     func createHost() async throws -> ControlledSocket {
@@ -286,8 +307,155 @@ struct WatchPartyPanelModelAsyncTestRunner {
     }
 
     @MainActor
+    static func reviewRequiresConsent() async throws {
+        let fixture = try PanelModelFixture()
+        defer { fixture.cleanup() }
+        let first = try fixture.review()
+        let second = try fixture.review()
+        await fixture.model.confirm(first)
+        try asyncRequire(fixture.model.preview?.id == second, "a replaced invitation cannot spend the new review")
+        fixture.model.decline(second)
+        await fixture.model.confirm(second)
+        let raw = try fixture.link().absoluteString
+        try asyncRequire(WatchPartyInviteLink.parse(raw.replacingOccurrences(of: "vortx.tv", with: "VORTX.TV")) != nil,
+                         "the canonical route still accepts case-insensitive DNS names")
+        for bad in [raw + "&v=1", raw + " ", raw + "#", raw + String(repeating: "x", count: 1_025),
+                    raw.replacingOccurrences(of: "/watch-party", with: "/%77atch-party"),
+                    raw.replacingOccurrences(of: "#v=1", with: "?other=1#v=1"),
+                    raw.replacingOccurrences(of: "#v=1", with: "#v=2")] {
+            let previous = try fixture.review()
+            fixture.model.review(bad)
+            await fixture.model.confirm(previous)
+            try asyncRequire(fixture.model.preview == nil && fixture.model.errorText?.contains(SyntheticParty.invite) == false,
+                             "invalid input retires the previous invite and returns a fixed message")
+        }
+        try asyncRequire(WatchPartyInviteLink.localTitle(name: raw, season: nil, episode: nil) == nil,
+                         "a link is never the displayed title")
+        try asyncRequire(fixture.transport.http.requests.isEmpty && fixture.transport.sockets.isEmpty &&
+                         fixture.ownerRotations == 0 && fixture.performedControls.isEmpty,
+                         "preview, invalid input and decline are local only")
+    }
+
+    @MainActor
+    static func changedPreviewIsInert() async throws {
+        for reason in ["auth", "profile", "owner", "load", "session", "title", "expired", "backwards"] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let id = try fixture.review()
+            switch reason {
+            case "auth": fixture.currentAuth = nil
+            case "profile": fixture.mayReview = false
+            case "owner": fixture.ownerGeneration = UUID()
+            case "load": fixture.loadToken = PlayerLoadToken(syntheticID: UUID())
+            case "session": fixture.sessionID = "other-playback"
+            case "title": fixture.titleToken = "another-title"
+            case "expired": fixture.now += 121
+            default: fixture.now -= 1
+            }
+            await fixture.model.confirm(id)
+            try asyncRequire(fixture.model.preview == nil && fixture.transport.http.requests.isEmpty &&
+                             fixture.transport.sockets.isEmpty && fixture.ownerRotations == 0,
+                             "an old preview cannot start a guest session")
+        }
+    }
+
+    @MainActor
+    static func pendingRequiresSameViewer() async throws {
+        let fixture = try PanelModelFixture()
+        let other = try PanelModelFixture()
+        defer { fixture.cleanup(); other.cleanup() }
+        let pending = WatchPartyPendingInvite.shared
+        let link = try fixture.link()
+        try asyncRequire(pending.receive(link, for: fixture.auth), "pending link accepted locally")
+        other.model.reviewPending()
+        try asyncRequire(other.model.preview == nil && !pending.hasInvite, "pending invite cannot follow a different profile generation")
+        let old = try fixture.review()
+        try asyncRequire(pending.receive(link, for: fixture.auth), "incoming link replaces earlier consent")
+        await fixture.model.confirm(old)
+        fixture.model.reviewPending()
+        guard let preview = fixture.model.preview else { throw AsyncHarnessError.missingHandle }
+        fixture.model.decline(preview.id)
+        fixture.model.reviewPending()
+        try asyncRequire(fixture.model.preview == nil && !pending.hasInvite && fixture.transport.http.requests.isEmpty &&
+                         other.transport.http.requests.isEmpty, "declining a pending invite cannot reopen or join it")
+    }
+
+    @MainActor
+    static func confirmedGuestJoinsOnce() async throws {
+        let fixture = try PanelModelFixture()
+        defer { fixture.cleanup() }
+        let id = try fixture.review()
+        fixture.transport.http.enqueue(.joined(40, role: "guest"))
+        fixture.transport.http.enqueue(.ticket)
+        let join = fixture.job { await fixture.model.confirm(id) }
+        try await asyncEventually("confirmed guest alone opens a socket") { fixture.transport.sockets.count == 1 }
+        await fixture.model.confirm(id)
+        guard let socket = fixture.transport.sockets.first else { throw AsyncHarnessError.missingHandle }
+        try await asyncEventually("guest proof") { socket.challenges.count == 1 && socket.pending.count == 1 }
+        guard let nonce = socket.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+        try socket.deliver(.proof(nonce, sequence: 40))
+        try await join.value("guest connected following consent")
+        await fixture.model.confirm(id)
+        try asyncRequire(fixture.transport.http.requests.map(\.kind) == [.join, .ticket] &&
+                         fixture.transport.http.boundaryValid && fixture.transport.socketBoundaryValid &&
+                         fixture.model.status == "Connected · guest" && fixture.model.preview == nil,
+                         "exactly one join and ticket follow the one-use choice")
+    }
+
+    @MainActor
+    static func replacementGuestLeavesOnlyAsItsOwner() async throws {
+        let other = try PanelModelFixture(accountID: "11234567-89ab-cdef-0123-456789abcdef")
+        defer { other.cleanup() }
+        for switchAccount in [true, false] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let host = try await fixture.createHost()
+            let id = try fixture.review()
+            fixture.transport.http.enqueue(.joined(40, role: "guest"))
+            fixture.transport.http.enqueue(.ticket)
+            let join = fixture.job { await fixture.model.confirm(id) }
+            try await asyncEventually("replacement guest socket") { fixture.transport.sockets.count == 2 }
+            let guest = fixture.transport.sockets[1]
+            try await asyncEventually("replacement guest proof") {
+                guest.challenges.count == 1 && guest.pending.count == 1
+            }
+            guard let nonce = guest.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+            try guest.deliver(.proof(nonce, sequence: 40))
+            try await join.value("host replaced by confirmed guest")
+            try asyncRequire(host.closeCount > 0 && fixture.model.status == "Connected · guest" &&
+                             fixture.transport.http.leaveAttempts == 0, "the guest owns the replacement session")
+            if switchAccount { fixture.currentAuth = other.auth }
+            fixture.model.cancelAndDisconnect()
+            try await asyncEventually("guest disconnect settles") { !fixture.model.isBusy && guest.closeCount > 0 }
+            try asyncRequire(fixture.transport.http.leaveAttempts == (switchAccount ? 0 : 1),
+                             "only the account which accepted the guest receipt may send a leave")
+        }
+    }
+
+    @MainActor
+    static func lateJoinDoesNotConnect() async throws {
+        let fixture = try PanelModelFixture()
+        defer { fixture.cleanup() }
+        let id = try fixture.review()
+        let join = fixture.job { await fixture.model.confirm(id) }
+        try await asyncEventually("join held") { !fixture.transport.http.pending(.join).isEmpty }
+        guard let request = fixture.transport.http.pending(.join).first else { throw AsyncHarnessError.missingHandle }
+        fixture.loadToken = PlayerLoadToken(syntheticID: UUID())
+        try fixture.transport.http.complete(request.id, .joined(40, role: "guest"))
+        try await join.value("retired guest request settles")
+        try asyncRequire(fixture.transport.http.requests.map(\.kind) == [.join] && fixture.transport.sockets.isEmpty &&
+                         fixture.model.status == "Disconnected", "replacement load blocks ticket and client publication")
+    }
+
+    @MainActor
     static func main() async {
         let groups: [(String, @MainActor () async throws -> Void)] = [
+            ("invite review and decline are local", reviewRequiresConsent),
+            ("stale viewer or media cannot confirm", changedPreviewIsInert),
+            ("pending invite is viewer scoped and one use", pendingRequiresSameViewer),
+            ("confirmed guest joins only once", confirmedGuestJoinsOnce),
+            ("replacement guest leaves only as its owner", replacementGuestLeavesOnlyAsItsOwner),
+            ("late join response cannot authorise a socket", lateJoinDoesNotConnect),
             ("slow outbound retains and coalesces ready replay", slowOutboundCoalescesReadiness),
             ("actual replay samples snapshot after same-turn local seek", snapshotSampledAtGuardedTaskEntry),
             ("actual replay task canceled before actor entry emits no reserve", cancelBeforeReplayTaskEntry),

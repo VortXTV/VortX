@@ -12,6 +12,15 @@ final class WatchPartyPanelModel: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var errorText: String?
 
+    struct Preview {
+        let id = UUID()
+        let title: String?
+    }
+    @Published private(set) var preview: Preview?
+    private var approval: (invite: WatchPartyInvite, context: Context, revision: UUID, opened: TimeInterval)?
+    private let inviteAllowed: @MainActor () -> Bool
+    private let localTitle: @MainActor () -> String?
+    private let previewTime: @MainActor () -> TimeInterval
     private let client: WatchPartyClientSession
     private let currentAuth: @MainActor () -> Auth?
     private let currentContext: @MainActor () -> Context?
@@ -32,6 +41,9 @@ final class WatchPartyPanelModel: ObservableObject {
          performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool,
          currentAuth: @escaping @MainActor () -> Auth?,
          currentContext: @escaping @MainActor () -> Context?,
+         inviteAllowed: @escaping @MainActor () -> Bool,
+         localTitle: @escaping @MainActor () -> String?,
+         previewTime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          currentPlaybackSnapshot: @escaping @MainActor () -> WatchPartyWire.Control? = { nil },
          ownerGeneration: @escaping @MainActor () -> UUID,
          ownerWillReconnect: @escaping @MainActor () -> Void = {}) {
@@ -39,11 +51,15 @@ final class WatchPartyPanelModel: ObservableObject {
         self.performControl = performControl
         self.currentAuth = currentAuth
         self.currentContext = currentContext
+        self.inviteAllowed = inviteAllowed
+        self.localTitle = localTitle
+        self.previewTime = previewTime
         self.currentPlaybackSnapshot = currentPlaybackSnapshot
         self.ownerGeneration = ownerGeneration
         self.ownerWillReconnect = ownerWillReconnect
         client.onDisconnected = { [weak self] in
             guard let self, self.connected else { return }
+            self.clearReview()
             self.connected = false
             self.isHost = false
             self.sessionAuth = nil
@@ -73,7 +89,7 @@ final class WatchPartyPanelModel: ObservableObject {
     private let performControl: @MainActor (WatchPartyWire.Control) -> Bool
 
     func create() async {
-        guard !isBusy else { return }
+        guard !isBusy, preview == nil else { return }
         guard let previousAuth = currentAuth(), let previousContext = currentContext(),
               previousContext.auth == previousAuth,
               previousContext.localOwnerGeneration == ownerGeneration() else {
@@ -85,13 +101,14 @@ final class WatchPartyPanelModel: ObservableObject {
             show("Playback changed. Reopen Watch Party and retry."); return
         }
         let id = begin("Creating room…")
-        sessionAuth = auth
         do {
             let (receipt, key) = try await client.create(auth: auth, currentAuth: currentAuth)
             guard isCurrent(id), currentAuth() == auth, let context = currentContext(),
                   context.localOwnerGeneration == ownerGeneration(),
                   let url = WatchPartyInviteLink.make(roomID: receipt.roomId,
                                                      inviteCode: receipt.inviteCode, roomKey: key) else { throw WatchPartyClientSession.Failure.ownerChanged }
+            // Creating a replacement tears down the old member synchronously. Bind only the accepted receipt.
+            sessionAuth = auth
             inviteURL = url
             isHost = true
             try await client.connect(snapshot: receipt.snapshot, localOwnerGeneration: context.localOwnerGeneration,
@@ -105,33 +122,87 @@ final class WatchPartyPanelModel: ObservableObject {
         } catch { failIfCurrent(id) }
     }
 
-    func join(_ rawLink: String) async {
+    private func inviteContext() -> Context? {
+        guard inviteAllowed(), let auth = currentAuth(), auth.profileID != nil,
+              let context = currentContext(), context.auth == auth,
+              context.localOwnerGeneration == ownerGeneration(),
+              context.target.stillOwnsCurrentContext(core: CoreBridge.shared),
+              !context.playbackSessionID.isEmpty,
+              WatchPartyWire.canonicalTitleToken(context.titleToken) != nil else { return nil }
+        return context
+    }
+
+    private func samePlayback(_ expected: Context, _ current: Context) -> Bool {
+        expected.auth == current.auth && expected.target == current.target &&
+            expected.titleToken == current.titleToken && expected.playbackSessionID == current.playbackSessionID &&
+            expected.loadToken == current.loadToken
+    }
+
+    func review(_ rawLink: String) {
+        present(WatchPartyInviteLink.parse(rawLink))
+    }
+
+    func reviewPending() {
+        let pending = WatchPartyPendingInvite.shared
+        if let approval, approval.revision != pending.revision { clearReview() }
+        guard !isBusy, pending.hasInvite else { return }
+        present(pending.take(for: currentAuth()))
+    }
+
+    private func present(_ invite: WatchPartyInvite?) {
         guard !isBusy else { return }
-        guard let url = URL(string: rawLink), let invite = WatchPartyInviteLink.parse(url),
-              let previousAuth = currentAuth(), let previousContext = currentContext(),
-              previousContext.auth == previousAuth,
-              previousContext.localOwnerGeneration == ownerGeneration() else {
-            show("Paste a complete VortX Watch Party invite and start a title first."); return
+        clearReview()
+        guard let invite, let context = inviteContext() else {
+            show("Use a complete Watch Party invite while signed in and playing a title.")
+            return
+        }
+        errorText = nil
+        approval = (invite, context, WatchPartyPendingInvite.shared.revision, previewTime())
+        preview = Preview(title: localTitle())
+    }
+
+    private func clearReview() {
+        approval = nil
+        preview = nil
+    }
+
+    func decline(_ id: UUID) {
+        if preview?.id == id { clearReview() }
+    }
+
+    /// A tap spends only this review. Its two-minute local limit is not the room's expiry.
+    func confirm(_ reviewID: UUID) async {
+        guard !isBusy, let preview, preview.id == reviewID, let approval else { return }
+        clearReview()
+        let elapsed = previewTime() - approval.opened
+        guard !Task.isCancelled, elapsed.isFinite, elapsed >= 0, elapsed < 120,
+              approval.revision == WatchPartyPendingInvite.shared.revision,
+              let before = inviteContext(), samePlayback(approval.context, before),
+              before.localOwnerGeneration == approval.context.localOwnerGeneration,
+              preview.title == localTitle() else {
+            show("The review is no longer current. Review the invite again."); return
         }
         ownerWillReconnect()
-        guard let auth = currentAuth(), let context = currentContext(), context.auth == auth,
-              context.localOwnerGeneration == ownerGeneration() else {
+        guard let context = inviteContext(), samePlayback(before, context) else {
             show("Playback changed. Reopen Watch Party and retry."); return
         }
         let id = begin("Joining room…")
-        sessionAuth = auth
+        let auth = context.auth
+        let invite = approval.invite
+        // The transport rechecks this closure before HTTP, after waits and before opening a socket.
+        let authorised: @MainActor () -> Auth? = { [weak self] in
+            guard let self, self.isCurrent(id), let now = self.inviteContext(),
+                  self.samePlayback(context, now), now.localOwnerGeneration == context.localOwnerGeneration else { return nil }
+            return now.auth
+        }
         do {
             let receipt = try await client.join(roomId: invite.roomID, inviteCode: invite.inviteCode,
-                                                roomKey: invite.roomKey, auth: auth, currentAuth: currentAuth)
-            guard isCurrent(id), currentAuth() == auth, currentContext()?.localOwnerGeneration == context.localOwnerGeneration else {
-                throw WatchPartyClientSession.Failure.ownerChanged
-            }
+                                                roomKey: invite.roomKey, auth: auth, currentAuth: authorised)
+            guard authorised() == auth else { throw WatchPartyClientSession.Failure.ownerChanged }
+            sessionAuth = auth
             try await client.connect(snapshot: receipt.snapshot, localOwnerGeneration: context.localOwnerGeneration,
-                                     auth: auth, currentAuth: currentAuth)
-            guard isCurrent(id), currentAuth() == auth, currentContext()?.localOwnerGeneration == context.localOwnerGeneration else {
-                throw WatchPartyClientSession.Failure.ownerChanged
-            }
-            if WatchPartyPendingInvite.shared.invite == invite { _ = WatchPartyPendingInvite.shared.consume() }
+                                     auth: auth, currentAuth: authorised)
+            guard authorised() == auth else { throw WatchPartyClientSession.Failure.ownerChanged }
             inviteURL = nil; isBusy = false; status = "Connected · guest"; errorText = nil
             connected = true
             isHost = false
@@ -155,13 +226,15 @@ final class WatchPartyPanelModel: ObservableObject {
     }
 
     func cancelAndDisconnect() {
+        clearReview()
         operationID = UUID() // invalidate UI continuations before closing the session
         initialReplayTask?.cancel(); initialReplayTask = nil; initialReplayObligation.cancel()
         queuedLocalControl = nil
         ownerWillReconnect()
         connected = false; isHost = false
         let id = operationID
-        let auth = sessionAuth ?? currentAuth()
+        // An unclaimed or retired membership has no authority to send a leave.
+        let auth = sessionAuth
         inviteURL = nil; status = "Disconnected"; errorText = nil
         guard let auth else { client.cancel(); isBusy = false; connected = false; isHost = false; return }
         // Reserve the model until leave has synchronously revoked local authority and sent best-effort
@@ -308,40 +381,100 @@ final class WatchPartyPanelModel: ObservableObject {
 
 struct WatchPartyRoomPanel: View {
     @ObservedObject var model: WatchPartyPanelModel
+    @ObservedObject private var pending = WatchPartyPendingInvite.shared
     @State private var inviteText = ""
+    private enum Focus: Hashable { case entry, decline }
+    @FocusState private var focus: Focus?
+
+    init(model: WatchPartyPanelModel) { self.model = model }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Watch Party").font(.title2.weight(.semibold))
             Text(model.status).foregroundStyle(.secondary)
             if let error = model.errorText { Text(error).foregroundStyle(.red).font(.callout) }
-            HStack {
-                Button("Create room") { Task { await model.create() } }.disabled(model.isBusy)
-                #if !os(tvOS)
-                if let invite = model.inviteURL { ShareLink(item: invite) { Label("Share invite", systemImage: "square.and.arrow.up") } }
-                #endif
-                Button("Leave") { model.cancelAndDisconnect() }
-            }
-            #if os(macOS)
-            TextField("Paste full invite link", text: $inviteText).autocorrectionDisabled()
-            #else
-            TextField("Paste full invite link", text: $inviteText, axis: .vertical)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-            #endif
-            Button("Join room") { let text = inviteText; Task { await model.join(text) } }
+            if let preview = model.preview {
+                Text("Review invitation").font(.headline)
+                Text("Playing on this device").font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: preview.title ?? "Current video").lineLimit(3)
+                Text("The link cannot verify the host, room title, edition or expiry. Check with the sender before joining.")
+                Text("Joining uses your account and replaces any current room on this device. Encrypted play, pause and seek controls can change playback of the same title.")
+                Button("Decline") { model.decline(preview.id) }
+                    .focused($focus, equals: .decline)
+                    #if os(macOS)
+                    .keyboardShortcut(.cancelAction)
+                    #endif
+                Button("Join room") { Task { await model.confirm(preview.id) } }
+                    .disabled(model.isBusy)
+            } else {
+                HStack {
+                    Button("Create room") { Task { await model.create() } }.disabled(model.isBusy)
+                    #if !os(tvOS)
+                    if let invite = model.inviteURL { ShareLink(item: invite) { Label("Share invite", systemImage: "square.and.arrow.up") } }
+                    #endif
+                    Button("Leave") { inviteText = ""; model.cancelAndDisconnect() }
+                }
+                SecureField("Paste full invite link", text: $inviteText)
+                    .focused($focus, equals: .entry)
+                    .disabled(model.isBusy)
+                    .autocorrectionDisabled()
+                    #if !os(macOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                Button("Review invite") {
+                    let text = inviteText
+                    inviteText = ""
+                    model.review(text)
+                }
                 .disabled(model.isBusy || inviteText.isEmpty)
-            Text("The invite includes a private encryption key. Share it only with people you want in this room.")
-                .font(.footnote).foregroundStyle(.secondary)
-            Text("Recipients should paste the complete invite into VortX. Browser landing and automatic app opening are not enabled.")
-                .font(.footnote).foregroundStyle(.secondary)
+                Text("The invite contains a private encryption key. Only share it with people you want in the room.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Text("Paste the complete invite here. Opening the link in a browser will not join the room.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
         .padding()
         .frame(maxWidth: 520)
         .vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
                     fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill)
-        .onReceive(WatchPartyPendingInvite.shared.$invite) { invite in
-            // Display only. The viewer must press Join; deep links never create membership implicitly.
-            if let invite { inviteText = invite.url.absoluteString }
+        .onAppear {
+            model.reviewPending()
+            if model.preview != nil { focus = .decline }
         }
+        .onValueChange(of: pending.revision) { _ in
+            inviteText = ""
+            model.reviewPending()
+        }
+        .onValueChange(of: model.preview?.id) { id in
+            focus = id != nil ? .decline : model.isBusy ? nil : .entry
+        }
+        .onDisappear {
+            inviteText = ""
+            if let preview = model.preview { model.decline(preview.id) }
+        }
+    }
+}
+
+extension WatchPartyPanelModel {
+    /// A changed PIN, child setting, pending profile picker or withdrawn feature flag
+    /// also vetoes a guest admission. Never retain the PIN in the panel.
+    static func inviteAdmission() -> @MainActor () -> Bool {
+        @MainActor func current() -> PreparedEpisodePickPolicy.ProfileLock? {
+            let profiles = ProfileStore.shared
+            guard RemoteConfig.snapshot.isFeatureOn("watchParty", default: false),
+                  !profiles.needsPicker, let profile = profiles.active, profiles.activeID == profile.id,
+                  !profile.isKids, !ProfileStore.activeIsKids() else { return nil }
+            return .init(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)
+        }
+        let captured = current()
+        return { captured != nil && current() == captured }
+    }
+}
+
+extension WatchPartyPendingInvite {
+    @discardableResult
+    func receive(_ url: URL) -> Bool {
+        let allowed = WatchPartyPanelModel.inviteAdmission()
+        return receive(url, for: allowed() ? VortXSyncManager.shared.captureWatchPartyAuth() : nil)
     }
 }
