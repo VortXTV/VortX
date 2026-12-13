@@ -650,7 +650,7 @@ object StreamRanking {
             qualityLabel = qualityLabel(source),
             size = sizeText(source),
             seeders = if (source.isTorrent) displaySeeders(source) else null,
-            languageCodes = audioLanguageCodes(qualityText(source)),
+            languageCodes = audioLanguageCodes(source),
             viewerLanguages = prefs.audioLanguages,
         )
 
@@ -658,8 +658,8 @@ object StreamRanking {
     /// tags after the year or resolution, so a title word ("The English Patient") is not a language, and
     /// without the subtitle tags (VOSTFR, legendado, korsub). [languageCodesAdvertised] stays as it is for
     /// the language index. Mirrors Apple `audioLanguageCodes`.
-    private fun audioLanguageCodes(text: String): List<String> {
-        val tags = technicalTags(text)
+    private fun audioLanguageCodes(source: StreamSource): List<String> {
+        val tags = streamTechnicalTags(source)
         return langTokens.keys.filter { claimsAudioLanguage(tags, it) }.sorted()
     }
 
@@ -915,7 +915,7 @@ object StreamRanking {
         if (prefs.hideUnknownResolution && knownResolution(text) == null) return false // (#117)
         // Best-effort audio-language filter (#117): drop ONLY when the parse POSITIVELY identifies a single
         // foreign-audio release (languageScore's conservative negative case).
-        if (prefs.preferredAudioOnly && languageScore(text, prefs) < 0) return false
+        if (prefs.preferredAudioOnly && languageScore(s, text, prefs) < 0) return false
         if (prefs.maxFileSizeGB > 0) {
             val gb = if (sizeGB(text) > 0) sizeGB(text) else sizeMB(text) / 1024
             if (gb > 0 && gb > prefs.maxFileSizeGB) return false // unknown-size sources pass
@@ -1015,15 +1015,16 @@ object StreamRanking {
     /// Priority is the viewer's SELECTED audio language; a release carrying that language, or any
     /// multi-language release, is never demoted. If NONE of the preferred codes are detectable by
     /// [langTokens], keep the release (score 0) rather than over-hide (#136). Mirrors Apple `languageScore`.
-    fun languageScore(text: String, prefs: SourcePrefsSnapshot = installedReading): Int {
+    fun languageScore(source: StreamSource, text: String, prefs: SourcePrefsSnapshot = installedReading): Int {
         val preferred = prefs.audioLanguages.toSet()
         if (preferred.isEmpty()) return 0
         if (preferred.any { claimsLanguage(text, it) }) return 0 // carries the viewer's language: rank normally
         if (isMultiLanguage(text)) return 0 // multi-language: never demote
         // We can only judge "clearly foreign" against a viewer language we can actually detect (#136).
         if (preferred.none { langTokens[it] != null }) return 0
-        // Single, clearly-foreign release: match the foreign token only in the technical-tags portion.
-        val tags = technicalTags(text)
+        // Single, clearly-foreign release: match the foreign token only in the technical-tags portion, which
+        // also skips the title after an add-on name that carries only the quality (see streamTechnicalTags).
+        val tags = streamTechnicalTags(source)
         val foreign = langTokens.keys.filter { !preferred.contains(it) }
         return if (foreign.any { claimsAudioLanguage(tags, it) }) -5000 else 0
     }
@@ -1176,7 +1177,7 @@ object StreamRanking {
         // Preferred-language demotion: a release that clearly advertises a foreign audio language (and no
         // preferred one) sinks 5,000 points, enough to fall below a same-cache same-type peer one resolution
         // tier down. Untagged releases (most English originals) are never penalised.
-        score += languageScore(text, prefs)
+        score += languageScore(source, text, prefs)
         // Smart Source Selection (Lane A): the Prefer boost and, in "rank" mode, the Avoid demotion.
         score += chipScoreOffset(text, prefs)
         // Cached dominates within its tier (+8000 clears the max quality spread).
@@ -1281,15 +1282,20 @@ object StreamRanking {
     private fun qualityText(source: StreamSource): String {
         val key = source.id
         textCache[key]?.let { return it }
-        var text = listOfNotNull(source.title, source.description, source.quality, source.filename)
+        val text = cleanedText(listOf(source.title, source.description, source.quality, source.filename))
+        if (textCache.size > 32_768) textCache.clear()
+        textCache[key] = text
+        return text
+    }
+
+    /// The given stream fields joined and lowercased, cleaned the way [qualityText] reads a whole stream.
+    private fun cleanedText(fields: List<String?>): String {
+        var text = fields.filterNotNull()
             .joinToString(" ")
             .lowercase()
             .replace("\uFE0F", "") // strip the emoji variation selector so "bolt+VS16" matches a bare bolt
         text = stripTemplateBlobs(text)
-        text = re("""\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])""").replace(text, "")
-        if (textCache.size > 32_768) textCache.clear()
-        textCache[key] = text
-        return text
+        return re("""\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])""").replace(text, "")
     }
 
     /// Remove add-on template blobs (any `{ … }` run) before classification. Bounded passes so a
@@ -1310,9 +1316,29 @@ object StreamRanking {
     /// The technical-tags substring (from the first year or resolution marker onward), where cache/audio
     /// language tags live. Mirrors Apple `technicalTags`.
     private fun technicalTags(text: String): String {
-        val marker = firstMatch(text, """(?:19|20)\d{2}|2160p?|1080p?|720p?|480p?""") ?: return text
-        val idx = text.indexOf(marker)
-        return if (idx >= 0) text.substring(idx) else text
+        val start = technicalTagsStart(text) ?: return text
+        return text.substring(start)
+    }
+
+    /// Where the first year or resolution marker starts in [text], or null when it has none.
+    private fun technicalTagsStart(text: String): Int? {
+        val marker = firstMatch(text, """(?:19|20)\d{2}|2160p?|1080p?|720p?|480p?""") ?: return null
+        return text.indexOf(marker).takeIf { it >= 0 }
+    }
+
+    /// The technical tags of a whole source: the one reading the audio language demotion, the "Only my audio
+    /// language" filter and the row's language codes share. An add-on name often carries only the quality
+    /// ("Lantern\n1080p") ahead of the release name, so when the rest (description, quality and file name)
+    /// has its own year or resolution, the title words between the two are skipped too and
+    /// "The.French.Harbor.2026" claims no French. Tags in the name after its quality still count. Otherwise
+    /// it reads the whole text as [technicalTags] does. Matches Apple and the web, read by the shared vectors.
+    private fun streamTechnicalTags(source: StreamSource): String {
+        val name = cleanedText(listOf(source.title))
+        val rest = cleanedText(listOf(source.description, source.quality, source.filename))
+        val nameStart = technicalTagsStart(name)
+        val restStart = technicalTagsStart(rest)
+        if (nameStart == null || restStart == null) return technicalTags(qualityText(source))
+        return name.substring(nameStart) + " " + rest.substring(restStart)
     }
 
     /// Explicit numeric resolution token, boundary-checked, winning over marketing tokens. Mirrors Apple
