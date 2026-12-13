@@ -47,6 +47,7 @@ import {
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
 import { AUTO_SKIP_CHOICES, parseAutoSkipDelay } from "../lib/autoSkip";
+import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
@@ -257,7 +258,8 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
 }
 
 /** The Playback fields the screen shows beyond the first four arguments. */
-type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "trailerLanguage" | "autoSkipDelaySeconds">;
+type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "trailerLanguage" | "autoSkipDelaySeconds"
+  | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
 
 function playbackSection(
   directLinksOnly: boolean,
@@ -287,6 +289,7 @@ function playbackSection(
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
     row("Skip step", skip, "How far the player skip controls jump") +
     autoSkipRow(player.autoSkipDelaySeconds) +
+    stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
     trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player);
@@ -328,6 +331,20 @@ function autoSkipRow(delay: number | undefined): string {
   );
   return row("Auto-skip intro, recap & credits", choices,
     "Waits for this much playback in a known segment, then skips it. Pausing and buffering do not count down. Off keeps the Skip button.");
+}
+
+/** The apps' "Still watching prompt" switch, and while it is on, how many episodes in a row before it asks. */
+function stillWatchingRows(on: boolean, afterEpisodes: number): string {
+  const prompt = row("Still watching prompt", toggle("toggle-still-watching", on, false, "Still watching prompt"),
+    "Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.");
+  if (!on) return prompt;
+  const counts = segmented(
+    STILL_WATCHING_EPISODE_CHOICES.map((n) => ({ value: String(n), label: String(n), on: afterEpisodes === n })),
+    "set-still-watching-after",
+    "episodes",
+  );
+  return prompt + row("Ask after this many episodes", counts,
+    "Counts episodes that started by themselves, one after another. Any press, click or key starts the count again.");
 }
 
 /** The apps' Trailer language row. Automatic (empty) follows the audio language, then the browser's language. */
@@ -683,6 +700,10 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredQuality: Number(d.q) || 0 });
     case "set-skip":
       return commit({ skipStep: Number(d.skip) || 10 });
+    case "toggle-still-watching":
+      return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
+    case "set-still-watching-after":
+      return commit({ stillWatchingAfterEpisodes: parseStillWatchingEpisodes(Number(d.episodes)) });
     case "set-auto-skip":
       return commit({ autoSkipDelaySeconds: parseAutoSkipDelay(Number(d.delay)) });
     case "set-preset": {

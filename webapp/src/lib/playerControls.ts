@@ -14,6 +14,7 @@ import {
   skipButtonView,
 } from "./autoSkip";
 import { skipLabel } from "./skip";
+import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
 import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, nextTimeLabelMode, timeLabel } from "./playerTimeLabel";
@@ -135,6 +136,8 @@ export interface PlayerController {
   /** Replace the intro/outro skip segments after mount (they are fetched off the click -> play gesture path
    *  so autoplay-with-sound isn't broken, then fed in here once resolved). */
   setSkipSegments(segments: SkipSegment[]): void;
+  /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
+  atEpisodeEnd(next: () => void): void;
   /** Remove listeners + timers. */
   dispose(): void;
 }
@@ -201,6 +204,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       </div>
 
       <button class="pl-unmute" id="pl-unmute" hidden aria-label="Tap for sound">${icon("volume-x") || "🔇"}<span>Tap for sound</span></button>
+
+      <div class="pl-still" id="pl-still" role="dialog" aria-modal="true" aria-labelledby="pl-still-title" aria-describedby="pl-still-text" hidden>
+        <div class="pl-still-card">
+          <h2 class="pl-still-title" id="pl-still-title">Still watching?</h2>
+          <p class="pl-still-text" id="pl-still-text"></p>
+          <div class="pl-still-actions">
+            <button class="pl-still-stop" id="pl-still-stop" aria-label="Stop watching">Stop</button>
+            <button class="pl-still-go" id="pl-still-go" aria-label="Continue watching">${icon("play")}<span>Continue</span></button>
+          </div>
+        </div>
+      </div>
 
       <div class="pl-corner">
         <button class="pl-skipseg" id="pl-skipseg" hidden aria-keyshortcuts="S" title="Skip segment (S)"></button>
@@ -508,6 +522,57 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   video.addEventListener("seeking", () => {
     autoSkip = invalidatePendingAutoSkip(autoSkip, video.currentTime);
   });
+
+  // ---- still watching? ----
+  // The guard (stillWatching.ts) decides; this block only draws its dialog and feeds it presses and the idle poll.
+  const stillDialog = $("pl-still");
+  const stillGo = $<HTMLButtonElement>("pl-still-go");
+  const stillWatching = createStillWatchingGuard({
+    settings: () => ({ enabled: getSettings().stillWatchingPrompt, afterEpisodes: getSettings().stillWatchingAfterEpisodes }),
+    now: () => Date.now(),
+    isPlaying: playbackActive,
+    pause: () => video.pause(),
+    resume: () => void video.play().catch(() => undefined),
+    show: (reason) => {
+      const text = $("pl-still-text");
+      if (text) setText(text, STILL_WATCHING_COPY[reason]);
+      if (stillDialog) stillDialog.hidden = false;
+      stillGo?.focus();
+    },
+    hide: () => {
+      if (stillDialog) stillDialog.hidden = true;
+    },
+    leave: () => host.querySelector<HTMLElement>(".pl-back")?.click(),
+  });
+  const noteStillHere = () => stillWatching.noteInteraction();
+  host.addEventListener("pointerdown", noteStillHere);
+  document.addEventListener("keydown", noteStillHere);
+  // One chained timeout, the same timer idiom as the rest of the controls; dispose stops the chain.
+  let stillPoll = 0;
+  const pollStillWatching = () => {
+    stillWatching.tick();
+    stillPoll = window.setTimeout(pollStillWatching, STILL_WATCHING_POLL_MS);
+  };
+  stillPoll = window.setTimeout(pollStillWatching, STILL_WATCHING_POLL_MS);
+  $("pl-still-go")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stillWatching.continueWatching();
+  });
+  $("pl-still-stop")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stillWatching.stop();
+  });
+  // The dialog keeps focus on its two buttons: arrows and Tab move between Stop and Continue (keyboards and TV
+  // remotes alike), and a click on the scrim neither moves focus nor reaches the picture's tap to pause.
+  stillDialog?.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Tab") return;
+    e.preventDefault();
+    (document.activeElement === stillGo ? $("pl-still-stop") : stillGo)?.focus();
+  });
+  stillDialog?.addEventListener("pointerdown", (e) => {
+    if (e.target === stillDialog) e.preventDefault();
+  });
+  stillDialog?.addEventListener("click", (e) => e.stopPropagation());
 
   // ---- tap-to-unmute pill (D6 autoplay) ----
   const unmuteBtn = $("pl-unmute");
@@ -1080,6 +1145,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     notice(message: string) {
       showNotice(message);
     },
+    atEpisodeEnd(next: () => void) {
+      stillWatching.atEpisodeEnd(next);
+    },
     setSkipSegments(segments: SkipSegment[]) {
       skipSegments = segments;
       renderSkip(); // re-evaluate against the current time so a Skip button can appear right away
@@ -1090,6 +1158,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);
       window.clearTimeout(clockTimer);
+      window.clearTimeout(stillPoll);
+      host.removeEventListener("pointerdown", noteStillHere);
+      document.removeEventListener("keydown", noteStillHere);
       endHold();
       offSettings();
       if (hideActiveControls === hideNow) hideActiveControls = null;

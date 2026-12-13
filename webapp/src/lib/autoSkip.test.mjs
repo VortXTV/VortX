@@ -31,6 +31,7 @@ globalThis.localStorage = {
 const auto = await import("./autoSkip.ts");
 const settings = await import("./settings.ts");
 const { escapeHtml } = await import("./dom.ts");
+const { STILL_WATCHING_EPISODE_CHOICES } = await import("./stillWatching.ts");
 const { validatePlaybackPatch, hostSettingField } = await import("./nativeHostEdits.ts");
 const { mergeWebappSettingsIntoProfile, mergeWebappSettingsPatchIntoProfile, settingsPatchFromDoc } = await import("./syncSettings.ts");
 
@@ -186,8 +187,8 @@ test("Playback shows the auto-skip choices with the saved one selected, and a pr
   ].join("\n").replace(/^export /gm, ""), { mode: "strip" });
   const copy = { SETTING_TIME_LABEL: "Time", SETTING_TIME_LABEL_DESCRIPTION: "", MODE_TOTAL: "Total", MODE_REMAINING: "Left",
     MODE_ENDS_AT: "Ends", SETTING_CLOCK: "Clock", SETTING_CLOCK_DESCRIPTION: "", SETTING_HOLD_SPEED: "Hold", SETTING_HOLD_SPEED_DESCRIPTION: "" };
-  const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES",
-    source + ";return playbackSection;")(escapeHtml, copy, [2], () => ({ text: "2x" }), auto.AUTO_SKIP_CHOICES);
+  const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", "STILL_WATCHING_EPISODE_CHOICES",
+    source + ";return playbackSection;")(escapeHtml, copy, [2], () => ({ text: "2x" }), auto.AUTO_SKIP_CHOICES, STILL_WATCHING_EPISODE_CHOICES);
   const markup = playbackSection(false, 10, 0, true, { ...settings.getSettings(), autoSkipDelaySeconds: 15 });
   assert.match(markup, /<span>Auto-skip intro, recap &amp; credits<\/span>/);
   for (const [value, label] of [[0, "Off"], [5, "5s"], [10, "10s"], [15, "15s"], [30, "30s"]]) {

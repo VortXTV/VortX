@@ -32,6 +32,7 @@ const vectors = JSON.parse(
 const { getSettings, canonicalizeSettings } = await import("./settings.ts");
 const label = await import("./playerTimeLabel.ts");
 const { AUTO_SKIP_CHOICES } = await import("./autoSkip.ts");
+const { STILL_WATCHING_EPISODE_CHOICES } = await import("./stillWatching.ts");
 const { escapeHtml } = await import("./dom.ts");
 const { validatePlaybackPatch, hostSettingField } = await import("./nativeHostEdits.ts");
 const { mergeWebappSettingsIntoProfile, mergeWebappSettingsPatchIntoProfile, settingsPatchFromDoc } = await import("./syncSettings.ts");
@@ -110,7 +111,7 @@ function viewPart(start, end) {
   return source.slice(offset, limit);
 }
 const viewSource = (parts) => stripTypeScriptTypes(parts.join("\n").replace(/^export /gm, ""), { mode: "strip" });
-const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", viewSource([
+const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", "STILL_WATCHING_EPISODE_CHOICES", viewSource([
   viewPart("const LANGS", "const SKIP_STEPS"),
   viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
   viewPart("function group(", "function row("),
@@ -118,7 +119,7 @@ const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CH
   viewPart("function playbackSection(", "function notificationsSection("),
   viewPart("function segmented(", "function toggle("),
   viewPart("function toggle(", "/** A -/+ stepper"),
-]) + ";return playbackSection;")(escapeHtml, label.TIME_LABEL_COPY, label.HOLD_SPEED_CHOICES, label.holdPill, AUTO_SKIP_CHOICES);
+]) + ";return playbackSection;")(escapeHtml, label.TIME_LABEL_COPY, label.HOLD_SPEED_CHOICES, label.holdPill, AUTO_SKIP_CHOICES, STILL_WATCHING_EPISODE_CHOICES);
 
 const rowOf = (markup, name) => {
   const at = markup.indexOf(`<span>${escapeHtml(name)}</span>`);

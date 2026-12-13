@@ -550,8 +550,16 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
     if (!admitted()) return;
     recordProgress(item, video.duration, video.duration, admitted);
     // Auto-play the next episode of a series (the app's binge behavior), if the Detail surface supplied one.
-    sessionOptions.onNextEpisode?.();
+    advanceAfterEnded();
   });
+}
+
+/** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. */
+function advanceAfterEnded(): void {
+  const next = sessionOptions.onNextEpisode;
+  if (!next) return;
+  if (controller) controller.atEpisodeEnd(next);
+  else next();
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
