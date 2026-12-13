@@ -221,10 +221,10 @@ fun PlayerScreen(
     currentSource: StreamSource? = null,
     /// Resolve a replacement without tearing down the healthy engine. Resolution is side-effect-free; the
     /// returned commit seam runs only after this host accepts the exact session/request authority.
-    onSwitchSource: (suspend (source: StreamSource) -> Result<PlayerSourceSwitchResolution>)? = null,
+    onSwitchSource: (suspend (source: StreamSource, playAdmission: (() -> Boolean)?) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Resolve the chosen episode's best source without tearing down the healthy engine, exactly like
     /// [onSwitchSource]. Null keeps the episode picker inert (no resolver wired).
-    onSwitchEpisode: (suspend (episodeId: String) -> Result<PlayerSourceSwitchResolution>)? = null,
+    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
@@ -313,6 +313,7 @@ fun PlayerScreen(
     val preparePlayerExit = remember { AtomicReference<(() -> Unit)?>(null) }
     fun exitPlayer() {
         if (playerExitRequested) return
+        sourceSwitchCoordinator.invalidateIfCurrent(outerPlaybackSessionId)
         downloadBoundaryFence.invalidate()
         cancelAddonSubtitlePreparation()
         // Preserve/flush an owned receiver synchronously, before invalidating its original history gate.
@@ -1221,10 +1222,13 @@ fun PlayerScreen(
         val pending = pendingSourceSwitch ?: return@LaunchedEffect
         cancelAddonSubtitlePreparation()
         val resolver = currentOnSwitchSource
+        val playAdmission: (() -> Boolean)? = if (pending.automatic) null else {
+            { sourceSwitchCoordinator.isCurrent(pending.authority) && pending.providerGesture?.invoke() == true }
+        }
         resolveAndApplyPlayerSourceSwitch(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
-            resolver = { source -> resolver?.invoke(source) ?: Result.failure(IllegalStateException()) },
+            resolver = { source -> resolver?.invoke(source, playAdmission) ?: Result.failure(IllegalStateException()) },
             currentState = { sourceSwitchState },
             latestPositionMs = { latestState.positionMs },
             publishState = { replacement, acknowledgePublished ->
@@ -1247,7 +1251,8 @@ fun PlayerScreen(
         cancelAddonSubtitlePreparation()
         sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
         sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, request.episode, authority, request.automatic)
+            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, request.episode, authority, request.automatic,
+                providerGesture = request.providerGesture)
             currentOnEpisodeHandoffQueued(request.sequence)
         }
     }
@@ -1255,10 +1260,13 @@ fun PlayerScreen(
     LaunchedEffect(pendingEpisodeSwitch?.authority) {
         val pending = pendingEpisodeSwitch ?: return@LaunchedEffect
         val resolver = currentOnSwitchEpisode
+        val playAdmission: (() -> Boolean)? = if (pending.automatic || pending.retry) null else {
+            { sourceSwitchCoordinator.isCurrent(pending.authority) && pending.providerGesture?.invoke() == true }
+        }
         resolveAndApplyPlayerEpisodeSwitch(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
-            resolver = { episode -> resolver?.invoke(episode.id) ?: Result.failure(IllegalStateException()) },
+            resolver = { episode -> resolver?.invoke(episode.id, playAdmission) ?: Result.failure(IllegalStateException()) },
             currentState = { sourceSwitchState },
             publishState = { accepted, acknowledgePublished ->
                 val previous = sourceSwitchState
@@ -3330,7 +3338,7 @@ fun PlayerScreen(
                         cancelAddonSubtitlePreparation()
                         sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
                         sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-                            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority)
+                            sourceSwitchState = beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)
                         }
                     }
                 }

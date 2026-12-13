@@ -335,6 +335,10 @@ internal class NativeNzbTransport(
         private val liveOperations: MutableSet<AutoCloseable> = ConcurrentHashMap.newKeySet()
         /** Every cancel still on its way to the engine: done once the engine took it or the third try failed. */
         private val cancelsInFlight: MutableSet<CompletableDeferred<Unit>> = ConcurrentHashMap.newKeySet()
+        // A ConcurrentHashMap key may disappear between size and iterator.next() in toList's singleton
+        // shortcut. ArrayList uses the concurrent collection's toArray snapshot instead.
+        internal fun <T> operationSnapshot(active: Set<T>): List<T> = ArrayList(active)
+
         /** Three tries of five seconds each, and a little more. */
         private const val CANCEL_SETTLE_MS = 16_000L
 
@@ -343,7 +347,7 @@ internal class NativeNzbTransport(
          * being prepared alike, so nothing the previous owner started keeps running.
          */
         fun retireAllOperations() {
-            for (operation in liveOperations.toList()) runCatching { operation.close() }
+            for (operation in operationSnapshot(liveOperations)) runCatching { operation.close() }
         }
 
         /**
@@ -351,7 +355,7 @@ internal class NativeNzbTransport(
          * this before it asks the engine to forget.
          */
         suspend fun settleOperationCancels() {
-            withTimeoutOrNull(CANCEL_SETTLE_MS) { for (taken in cancelsInFlight.toList()) taken.await() }
+            withTimeoutOrNull(CANCEL_SETTLE_MS) { for (taken in operationSnapshot(cancelsInFlight)) taken.await() }
         }
 
         /**

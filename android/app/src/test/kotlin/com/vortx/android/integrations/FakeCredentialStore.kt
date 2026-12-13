@@ -32,6 +32,10 @@ internal class FakeCredentialStore(
     }
 
     @Synchronized
+    override fun replaceConfirmed(expected: Map<String, String?>, updates: Map<String, String?>): Boolean =
+        persistentAvailable && expected.all { (key, value) -> durableValues[key] == value } && set(updates)
+
+    @Synchronized
     override fun set(key: String, value: String?): Boolean = set(mapOf(key to value))
 
     @Synchronized

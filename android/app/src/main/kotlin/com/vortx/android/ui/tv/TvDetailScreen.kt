@@ -167,6 +167,7 @@ fun TvDetailScreen(
     autoWatch: Boolean = false,
     onAutoWatchConsumed: () -> Boolean = { true },
     autoWatchAdmission: () -> Boolean = { true },
+    autoWatchUserPlay: (() -> Boolean)? = null,
     onAutoWatchCancelled: () -> Boolean = { true },
     onQueueInteraction: () -> Boolean = onAutoWatchCancelled,
     queueCount: Int = 0,
@@ -270,7 +271,7 @@ fun TvDetailScreen(
     LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission) }
+        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
     }
 
     val colors = VortXTheme.colors

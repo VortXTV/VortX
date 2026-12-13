@@ -215,6 +215,7 @@ fun DetailScreen(
     autoWatch: Boolean = false,
     onAutoWatchConsumed: () -> Boolean = { true },
     autoWatchAdmission: () -> Boolean = { true },
+    autoWatchUserPlay: (() -> Boolean)? = null,
     onAutoWatchCancelled: () -> Boolean = { true },
     queueCount: Int = 0,
     queueAvailable: Boolean = false,
@@ -615,7 +616,7 @@ fun DetailScreen(
     LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission) }
+        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
     }
 
     // Tablet (and any wide window): season posters and a grid of episode cards, the approved detail design.

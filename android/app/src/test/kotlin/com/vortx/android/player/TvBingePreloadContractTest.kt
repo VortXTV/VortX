@@ -83,7 +83,7 @@ class TvBingePreloadContractTest {
         assertFalse(app.contains("LaunchedEffect(advancingEpisode, retryPlayback)"))
         val advance = app.substringAfter("onSwitchEpisode =").substringBefore("episodeHandoffRequest =")
         assertTrue(advance.contains("launchedPlayerPrincipal == currentPlayerPrincipal"))
-        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId)"))
+        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission)"))
         assertFalse(advance.contains("exitPlayer()"))
     }
 
@@ -93,7 +93,7 @@ class TvBingePreloadContractTest {
             val app = source(path)
             val manual = app.substringAfter("onSwitchSource =").substringBefore("onSwitchEpisode =")
             assertTrue(manual.contains("finally"))
-            assertTrue(manual.contains("vm.resolveSourceSwitch(source)"))
+            assertTrue(manual.contains("vm.resolveSourceSwitch(source, playAdmission)"))
             assertTrue(manual.contains("cancelPreload()") || manual.contains("preloadTaskOwner.cancel()"))
         }
     }

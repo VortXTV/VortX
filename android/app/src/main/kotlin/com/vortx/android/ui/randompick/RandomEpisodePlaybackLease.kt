@@ -6,13 +6,21 @@ import com.vortx.android.model.MetaDetail
 import java.time.Instant
 
 /** Explicit Random Play authority survives source loading, but not any owner/target change. */
-internal data class RandomEpisodePlaybackLease<O : Any>(
+internal class RandomEpisodePlaybackLease<O : Any>(
     val owner: O,
     val detailId: String,
     val detailType: MediaType,
     val episode: Episode,
     val request: Any,
+    private var providerPlay: (() -> Boolean)? = null,
 ) {
+    // The source deadline and normal selection compete for the same deliberate Play.
+    @Synchronized
+    fun takeProviderPlay(forRequest: Any): (() -> Boolean)? {
+        if (request !== forRequest) return null
+        return providerPlay.also { providerPlay = null }
+    }
+
     fun accepts(
         currentOwner: O?,
         currentRequest: Any?,

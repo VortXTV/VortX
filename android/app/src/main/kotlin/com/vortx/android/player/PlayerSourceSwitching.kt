@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.engine.withBingeTransport
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.model.Episode
@@ -82,16 +83,21 @@ internal data class PendingPlayerSourceSwitch(
     val automatic: Boolean = false,
 ) {
     val sourceHandle: String = playerSourceHandle(source)
+    val providerGesture = if (automatic) null else captureProviderGesture()
 }
 
 internal data class PendingPlayerEpisodeSwitch(
     val authority: PlayerSourceSwitchAuthority,
     val episode: Episode,
     val automatic: Boolean = false,
+    val retry: Boolean = false,
+    val providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
 )
 
 /** A shell's Up Next request enters the same pending/accepted host state as an episode-menu pick. */
-data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false)
+data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false) {
+    internal val providerGesture = if (automatic) null else captureProviderGesture()
+}
 
 /**
  * Invalidated with the producing ViewModel. This prevents a resolution returned by an obsolete ViewModel
@@ -153,7 +159,8 @@ class PlayerSourceSwitchResolution internal constructor(
                 // Keep an uninstalled resource pending, but block duplicate/reentrant commit callbacks.
                 accepting = true
                 try {
-                    if (!commitGate.isValid() || !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent()) {
+                    if (!commitGate.isValid() || !playable.providerIsCurrent() ||
+                        !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent()) {
                         discard()
                         return@synchronized false
                     }
@@ -411,9 +418,11 @@ internal fun beginPlayerEpisodeSwitch(
     episode: Episode,
     authority: PlayerSourceSwitchAuthority,
     automatic: Boolean = false,
+    retry: Boolean = false,
+    providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
 ): PlayerSourceSwitchState = state.copy(
     pendingSwitch = null,
-    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic),
+    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture),
     errorMessage = null,
 )
 

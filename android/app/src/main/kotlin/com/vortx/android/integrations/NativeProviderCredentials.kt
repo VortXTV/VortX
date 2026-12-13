@@ -23,6 +23,12 @@ internal class NativeProviderCredentials(val scope: String, sealed: String? = nu
         local.getJSONObject("auxiliary").opt("traktCreated")?.let { require(it is String && validExpiry(it)) }
     }
 
+    /** Stable installation and credential event, including same-value edits. Never derive an id from the value. */
+    fun submissionNamespace(key: String): String {
+        val event = fields().optJSONObject(key) ?: local.getJSONObject("baseline").getJSONObject(key)
+        return "${local.getString("actor")}:${event.getString("actor")}:${event.getLong("clock")}"
+    }
+
     fun encoded(): String = local.toString()
     fun document(): JSONObject = JSONObject(local.getJSONObject("document").toString())
     fun value(key: String): String? = (fields().optJSONObject(key) ?: local.getJSONObject("baseline").optJSONObject(key))?.opt("value") as? String

@@ -34,7 +34,7 @@ class RandomPickControlsContractTest {
             assertTrue(source.contains("viewModel.playback.value !== playback"))
             assertTrue(source.contains("ready.playable.playbackLease?.close()"))
             assertTrue(source.contains("if (!onAutoWatchConsumed()) return@LaunchedEffect"))
-            assertTrue(source.contains("viewModel.playBestWhen(autoWatchAdmission)"))
+            assertTrue(source.contains("viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay)"))
         }
     }
 
