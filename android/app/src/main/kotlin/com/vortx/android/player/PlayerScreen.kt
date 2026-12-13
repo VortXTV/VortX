@@ -42,7 +42,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -101,6 +103,7 @@ import com.vortx.android.integrations.ScrobbleService
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.audio.AudioRouteMonitor
@@ -221,10 +224,10 @@ fun PlayerScreen(
     currentSource: StreamSource? = null,
     /// Resolve a replacement without tearing down the healthy engine. Resolution is side-effect-free; the
     /// returned commit seam runs only after this host accepts the exact session/request authority.
-    onSwitchSource: (suspend (source: StreamSource, playAdmission: (() -> Boolean)?) -> Result<PlayerSourceSwitchResolution>)? = null,
+    onSwitchSource: (suspend (source: StreamSource, playAdmission: (() -> Boolean)?, automatic: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Resolve the chosen episode's best source without tearing down the healthy engine, exactly like
     /// [onSwitchSource]. Null keeps the episode picker inert (no resolver wired).
-    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?) -> Result<PlayerSourceSwitchResolution>)? = null,
+    onSwitchEpisode: (suspend (episodeId: String, playAdmission: (() -> Boolean)?, automatic: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
     /// Fired when an episode switch is ACCEPTED, so the host can advance its own history identity (a new
     /// engine playback session for the new episode) even when the replacement Playable is value-equal.
     onEpisodeSwitched: (Playable, acceptedRevision: Long, automatic: Boolean) -> Unit = { _, _, _ -> },
@@ -232,6 +235,8 @@ fun PlayerScreen(
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
     onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
+    automaticSwitches: (List<StreamSource>) -> List<StreamSource> = { emptyList() },
+    onEpisodeSources: (String) -> Unit = {},
     /// Fired periodically while playback rolls with the live (positionMs, durationMs), so the host can drive
     /// its next-episode PRELOAD policy (warm the next episode's source before the current one ends). Default
     /// no-op keeps the screen usable in isolation; the phone shell wires it to [NextEpisodePreloadPolicy].
@@ -271,6 +276,8 @@ fun PlayerScreen(
     val currentOnQueueNaturalEnd by rememberUpdatedState(onQueueNaturalEnd)
     val currentOnSourceFailed by rememberUpdatedState(onSourceFailed)
     val currentOnSwitchSource by rememberUpdatedState(onSwitchSource)
+    val currentAutomaticSwitches by rememberUpdatedState(automaticSwitches)
+    val currentOnEpisodeSources by rememberUpdatedState(onEpisodeSources)
     val currentOnSwitchEpisode by rememberUpdatedState(onSwitchEpisode)
     val currentOnEpisodeSwitched by rememberUpdatedState(onEpisodeSwitched)
     val currentOnEpisodeHandoffQueued by rememberUpdatedState(onEpisodeHandoffQueued)
@@ -278,7 +285,6 @@ fun PlayerScreen(
     val currentOnWarmNext by rememberUpdatedState(onWarmNext)
     val sourceSwitchCoordinator = remember { PlayerSourceSwitchCoordinator() }
     val outerPlaybackSessionId = remember(playable) { sourceSwitchCoordinator.replaceOuterSession() }
-    var playbackAudioIntent by remember(outerPlaybackSessionId) { mutableStateOf<PlaybackAudioIntent?>(null) }
     // EOF/error received from the outgoing engine while a source replacement resolves must remain
     // quarantined even if that resolver later fails and exposes the old revision again.
     val sourceTerminalFence = remember(outerPlaybackSessionId) { PlayerTerminalFence() }
@@ -336,7 +342,7 @@ fun PlayerScreen(
     // flows). A viewer's Sources/Quality pick stays INSIDE this player: keep the old engine alive while the
     // replacement resolves, then accept it atomically. [sessionKey] re-keys every source-owned effect even
     // when two rows resolve to one URL; a failed resolve leaves both the engine and key unchanged.
-    var sourceSwitchState by remember(outerPlaybackSessionId) {
+    val switchHost = remember(outerPlaybackSessionId) {
         mutableStateOf(
             PlayerSourceSwitchState(
                 outerSessionId = outerPlaybackSessionId,
@@ -345,6 +351,7 @@ fun PlayerScreen(
             ),
         )
     }
+    var sourceSwitchState by switchHost
     val currentPlayable = sourceSwitchState.playable
     val playbackSessionKey = sourceSwitchState.sessionKey
     // Source/episode replacements are still the same viewing session. Keep the viewer's explicit
@@ -423,6 +430,7 @@ fun PlayerScreen(
     // screen offers a continuation only through the admitted download itself and keeps the streaming
     // preload and bad-source-retry paths dormant. Other local files exit at natural end.
     val isLocalSession = isLocalFilePlayback(currentPlayable)
+    val admission = rememberPlayerAdmission(playbackSessionKey, currentPlayable, isLocalSession)
 
     // Chrome-owned view state (not engine state): the aspect/zoom mode passed to the surface, and the
     // current playback speed reflected in the speed control. The aspect mode is seeded from the persisted
@@ -1217,6 +1225,7 @@ fun PlayerScreen(
     }
     // Keying the resolver job by the exact authority cancels it when the outer playback session or request
     // changes. The token check below is the authoritative defense if a resolver ignores cancellation.
+    val awaitingQuality by admission.pending
     val pendingSourceSwitch = sourceSwitchState.pendingSwitch
     LaunchedEffect(pendingSourceSwitch?.authority) {
         val pending = pendingSourceSwitch ?: return@LaunchedEffect
@@ -1228,9 +1237,15 @@ fun PlayerScreen(
         resolveAndApplyPlayerSourceSwitch(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
-            resolver = { source -> resolver?.invoke(source, playAdmission) ?: Result.failure(IllegalStateException()) },
+            resolver = { source ->
+                if (pending.automatic && source !in currentAutomaticSwitches(listOf(source))) {
+                    Result.failure(IllegalStateException("Choose another source to continue."))
+                } else {
+                    resolver?.invoke(source, playAdmission, pending.automatic) ?: Result.failure(IllegalStateException())
+                }
+            },
             currentState = { sourceSwitchState },
-            latestPositionMs = { latestState.positionMs },
+            latestPositionMs = { admission.position.positionMs },
             publishState = { replacement, acknowledgePublished ->
                 // Keep the old frame alive while resolving, then cut its audio at the linearized
                 // accepted replacement boundary. An already-paused viewer remains paused.
@@ -1266,7 +1281,10 @@ fun PlayerScreen(
         resolveAndApplyPlayerEpisodeSwitch(
             coordinator = sourceSwitchCoordinator,
             pending = pending,
-            resolver = { episode -> resolver?.invoke(episode.id, playAdmission) ?: Result.failure(IllegalStateException()) },
+            resolver = { episode ->
+                resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry)
+                    ?: Result.failure(IllegalStateException())
+            },
             currentState = { sourceSwitchState },
             publishState = { accepted, acknowledgePublished ->
                 val previous = sourceSwitchState
@@ -1285,6 +1303,11 @@ fun PlayerScreen(
                 }
                 sourceSwitchState = accepted
                 acknowledgePublished()
+                if ((pending.automatic || pending.retry) && !playerExitRequested &&
+                    previous.pendingEpisodeSwitch == pending && accepted.pendingEpisodeSwitch == null &&
+                    accepted.failedEpisode == pending.episode && sourceSwitchCoordinator.isCurrent(pending.authority)) {
+                    currentOnEpisodeSources(pending.episode.id)
+                }
                 acceptedEpisodeReplacement(previous, accepted)?.let { replacement ->
                     BingeHandoffTrace.recorder.bind(replacement.playable.url,
                         if (engine.opensFinalTransport(replacement.playable)) BingeHandoffTransport.FINAL else BingeHandoffTransport.ADDON)
@@ -1365,7 +1388,7 @@ fun PlayerScreen(
     // choice must play -- while the never-poison writeback gates below stay in force regardless.
     var runtimeMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
     var qualityMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
-    var knownAudioMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
+    val knownAudioMismatch by admission.audioFailure
     LaunchedEffect(playerState.durationMs, playbackSessionKey) {
         if (runtimeMismatch || currentPlayable.userForcedSource) return@LaunchedEffect
         val fileMs = latestState.durationMs
@@ -1448,7 +1471,7 @@ fun PlayerScreen(
     val progressTimeline = remember(castOwner) {
         PlayerProgressTimeline(castOwner,
             admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } },
-            valid = { pos, dur -> !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
+            valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 canReportPlayerProgress(currentPlayable, pos, dur) },
             emit = { currentOnProgress(it) })
     }
@@ -1704,7 +1727,7 @@ fun PlayerScreen(
         ) return@LaunchedEffect
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
         sourceFailureDispatched = true
-        dispatch(latestState.positionMs.coerceAtLeast(0L))
+        dispatch(admission.position.positionMs)
     }
 
     // The auto-hide countdown: runs only while the controls are up and playback is actually rolling.
@@ -2373,18 +2396,14 @@ fun PlayerScreen(
             hasSelectableSubtitle = subtitleTracks.isNotEmpty(),
         )
         if (defaults.isEmpty) return@LaunchedEffect
-        val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub)
-        // Fidelity refinement: among same-language audio tracks, honour the channel layout the active
-        // output route can render, the tie-break Apple's picker cannot make (TrackSelector.swift documents
-        // MPVTrack carries no channel counts). Fail-soft: unknown channels leave the language pick as-is.
-        val intentTracks = playbackAudioIntent?.matchingTracks(audioTracks).orEmpty()
-        val audioId = com.vortx.android.player.audio.AudioTrackFidelity.refine(
-            intentTracks.ifEmpty { audioTracks },
-            intentTracks.firstOrNull()?.id ?: pick.audioId,
-            if (intentTracks.isNotEmpty()) emptyList() else trackPreferences.rejectTerms,
-            com.vortx.android.player.audio.AudioRoute.current(context),
-        )
-        if (defaults.selectAudio) audioId?.let { engine.selectAudioTrack(it) }
+        // Inherited audio waits for its own matching inventory, independent of the subtitle default.
+        if (defaults.selectAudio && admission.intent == null && admission.preferredTracks(audioTracks).isEmpty()) {
+            val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub)
+            com.vortx.android.player.audio.AudioTrackFidelity.refine(
+                audioTracks, pick.audioId, trackPreferences.rejectTerms,
+                com.vortx.android.player.audio.AudioRoute.current(context),
+            )?.let { engine.selectAudioTrack(it) }
+        }
         if (defaults.selectSubtitle) {
             // Decided once, as this load's subtitle inventory arrives and before the forward cache fills. The
             // series memory wins over the global policy; libmpv holds the chosen track selected and switches
@@ -2404,44 +2423,18 @@ fun PlayerScreen(
         trackSelectionPhases = trackSelectionPhases.apply(defaults)
     }
 
-    // Unknown inventory is not rejection evidence. Allow independently arriving tracks to settle,
-    // then reject only a labelled file with no requested/English audio, never a manual source/audio.
-    LaunchedEffect(playbackSessionKey, engine, playerState.audioTracks, trackSelectionPhases.audio) {
-        if (currentPlayable.isTrailer || currentPlayable.isLive || currentPlayable.userForcedSource || isLocalSession ||
-            playbackAudioIntent != null || trackSelectionPhases.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION) {
-            knownAudioMismatch = false
-            return@LaunchedEffect
-        }
-        delay(2_000L)
-        knownAudioMismatch = knownWrongAutomaticAudio(latestState.audioTracks, trackPreferences, matchAudioSub)
-    }
-    val audioAlternates = remember(outerPlaybackSessionId, currentPlayable.playbackContext?.identityKey ?: currentPlayable.mediaRef) { AutomaticAudioAlternates() }
-    LaunchedEffect(playbackSessionKey, knownAudioMismatch, sourceSwitchState.pendingSwitch, sourceOptions, playerExitRequested) {
-        if (!knownAudioMismatch || qualityMismatch || sourceSwitchState.isSwitching || playerExitRequested) return@LaunchedEffect
-        playbackIntent.setSourceTerminal(true)
-        if (currentOnSwitchSource == null) return@LaunchedEffect
-        val options = if (currentPlayable.isBingeEpisode()) sourceOptions.filter(sourceSwitchState::admitsAutomaticSource) else sourceOptions
-        val alternate = audioAlternates.next(sourceSwitchState.currentSource, options) ?: return@LaunchedEffect
-        cancelAddonSubtitlePreparation()
-        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
-        }
-    }
-
-    // Decoded-size admission of an automatic binge pick (Apple RC4), hosted outside this method (JVM size limit).
-    // Recheck the replacement, but never retry a second time or write progress for rejected video.
-    BingeQualityAdmissionEffect(playbackSessionKey, outerPlaybackSessionId, currentPlayable, engine,
-        playerState.startupEvidence, playerExitRequested || isLocalSession,
-        onAccepted = onBingeDimensions,
-        onRejected = { qualityMismatch = true; playbackIntent.setSourceTerminal(true) }) { floor ->
-        val alternate = BingeQualityAdmission.alternate(sourceSwitchState.currentSource, sourceOptions, floor,
-            currentIsPeerToPeer = currentPlayable.isTorrent)
-        if (alternate == null || currentOnSwitchSource == null || sourceSwitchState.isSwitching) return@BingeQualityAdmissionEffect false
-        cancelAddonSubtitlePreparation()
-        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
-            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
-        } != null
-    }
+    MountedAudioEffect(admission, engine, playerState, trackPreferences, matchAudioSub, effectiveError) { trackSelectionPhases.audio }
+    AutomaticSourceEffects(
+        switchHost, sourceSwitchCoordinator, engine, playerState, playbackIntent,
+        sourceOptions, automaticSwitches, currentOnSwitchSource != null,
+        admission, qualityMismatch, playerExitRequested || isLocalSession,
+        cancelPreparation = ::cancelAddonSubtitlePreparation,
+        onAccepted = { video, width, height ->
+            admission.pendingPicture = false
+            onBingeDimensions(video, width, height)
+        },
+        onRejected = { qualityMismatch = true },
+    )
 
     LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles, playerState.audioTracks, playerState.subtitleTracks) {
         if (addonSubtitles.isEmpty() || !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty())) {
@@ -2694,7 +2687,7 @@ fun PlayerScreen(
     var downloadedCompletionAttempted by remember(playbackSessionKey, engine) { mutableStateOf(false) }
     LaunchedEffect(
         playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
-        downloadedEndRevision, engine.takeIf { isLocalSession },
+        downloadedEndRevision, engine.takeIf { isLocalSession }, awaitingQuality,
         isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch),
         isLocalSession && sleepAtEpisodeEnd,
         isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
@@ -2702,7 +2695,7 @@ fun PlayerScreen(
         if (isLocalSession && !playerState.hasEnded) downloadedCompletionAttempted = false
         val s = latestState
         if (
-            !playerState.hasEnded || s.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
+            !playerState.hasEnded || awaitingQuality || s.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
                 sourceTerminalFence.suppress(
                     revision = sourceSwitchState.revision,
                     replacementPending = sourceSwitchState.isSwitching,
@@ -2779,7 +2772,7 @@ fun PlayerScreen(
         while (true) {
             delay(PROGRESS_REPORT_MS)
             val s = engine.state.value
-            if (!s.isPaused && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
+            if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
                 progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                 // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
@@ -2822,7 +2815,7 @@ fun PlayerScreen(
     }
 
     PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState,
-        runtimeMismatch || knownAudioMismatch || qualityMismatch)
+        awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)
 
     // TV re-reveal path: when the chrome hides, its focusable buttons leave composition and D-pad input
     // would dead-end. Parking focus on the root box lets the next key press land in [onKeyEvent] below,
@@ -3300,21 +3293,19 @@ fun PlayerScreen(
             },
             onSeek = { showControls(); userSeekLocalTo(it) },
             onSeekBy = seekByFromChrome,
-            onSelectAudio = {
+            onSelectAudio = selectAudio@{ id ->
+                val track = engine.state.value.audioTracks.firstOrNull { it.id == id } ?: return@selectAudio
                 showControls()
-                knownAudioMismatch = false
                 if (sourceSwitchState.pendingSwitch?.automatic == true) {
                     sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)
                     sourceSwitchState = sourceSwitchState.copy(pendingSwitch = null, errorMessage = null)
                 }
                 cancelAutomaticPoolSelection()
                 trackSelectionPhases = trackSelectionPhases.holdAudio()
-                engine.selectAudioTrack(it)
-                latestState.audioTracks.firstOrNull { track -> track.id == it }?.let { track ->
-                    val intent = PlaybackAudioIntent.fromTrack(track)
-                    playbackAudioIntent = intent
-                    currentOnAudioIntentChanged(intent)
-                }
+                val intent = PlaybackAudioIntent.fromTrack(track)
+                admission.holdAudio(intent)
+                engine.selectAudioTrack(id)
+                currentOnAudioIntentChanged(intent)
             },
             onSelectSubtitle = ::selectPrimarySubtitle,
             onSetSpeed = ::setPlayerSpeed,
@@ -3323,7 +3314,11 @@ fun PlayerScreen(
                 cancelAddonSubtitlePreparation()
                 currentOnError()
             },
-            errorDetail = if (qualityMismatch) BingeQualityAdmission.BELOW_FLOOR_MESSAGE else null,
+            errorDetail = when {
+                qualityMismatch -> BingeQualityAdmission.BELOW_FLOOR_MESSAGE
+                knownAudioMismatch -> "Could not confirm the requested audio. Choose another source."
+                else -> null
+            },
             sourceOptions = if (currentOnSwitchSource != null) sourceOptions else emptyList(),
             qualityOptions = if (currentOnSwitchSource != null) qualityOptions else emptyList(),
             episodeOptions = if (currentOnSwitchEpisode != null) episodeOptions else emptyList(),
@@ -4053,5 +4048,147 @@ private fun PlaybackScrobbleEffect(
                 ScrobbleService.stop(ref, progress)
             }
         }
+    }
+}
+
+@Composable
+private fun rememberPlayerAdmission(key: PlayerPlaybackSessionKey, playable: Playable, localSession: Boolean): PlayerMountAdmission {
+    val sessionAudio = remember(key.outerSessionId) { mutableStateOf<PlaybackAudioIntent?>(null) }
+    return remember(key) { PlayerMountAdmission(playable, localSession, sessionAudio) }
+}
+
+/** Per mounted revision, shared by live, cast, exit and end-of-file consumers. */
+private class PlayerMountAdmission(
+    playable: Playable,
+    localSession: Boolean,
+    private val sessionAudio: MutableState<PlaybackAudioIntent?>,
+) {
+    val position = AdmittedPlayerPosition(playable)
+    val preferred = playable.preferredPlaybackAudio(sessionAudio.value, localSession)
+    fun preferredTracks(tracks: List<PlayerTrack>) = preferred?.matchingTracks(tracks).orEmpty()
+    val automatic = preferred == null && !localSession && !playable.isTrailer && !playable.isLive && !playable.userForcedSource
+    var intent by mutableStateOf(playable.requiredPlaybackAudio(localSession))
+        private set
+    var pendingPicture by mutableStateOf(!localSession && playable.needsDecodedAdmission())
+    var audio by mutableStateOf(if (intent == null) MountedAudioVerdict.ACCEPTED else MountedAudioVerdict.PENDING)
+    val pending = derivedStateOf { pendingPicture || audio != MountedAudioVerdict.ACCEPTED }
+    val audioFailure = derivedStateOf { audio == MountedAudioVerdict.WRONG || audio == MountedAudioVerdict.UNVERIFIED }
+
+    fun holdAudio(selected: PlaybackAudioIntent) {
+        sessionAudio.value = selected
+        intent = selected
+        audio = MountedAudioVerdict.ACCEPTED
+    }
+}
+
+/** Keep a late matching track selectable after the original inventory. Never substitute the profile fallback. */
+@Composable
+private fun MountedAudioEffect(
+    admission: PlayerMountAdmission,
+    engine: PlayerEngine,
+    playerState: PlayerState,
+    preferences: TrackPreferences,
+    matchAudioSub: Boolean,
+    terminal: Boolean,
+    phase: () -> DefaultTrackPhase,
+) {
+    SideEffect {
+        admission.position.observe(playerState, admission.pending.value, terminal,
+            admission.intent.takeUnless { phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION })
+    }
+    val context = LocalContext.current
+    val tracks = playerState.audioTracks
+    val started = playerState.hasEnded || playerState.startupEvidence != PlaybackStartupEvidence.AWAITING &&
+        (playerState.startupEvidence != PlaybackStartupEvidence.UNAVAILABLE || playerState.durationMs > 0L)
+    val intent = admission.intent ?: admission.preferred
+    LaunchedEffect(admission, engine, tracks, phase(), intent, started) {
+        if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION ||
+            phase() == DefaultTrackPhase.WAITING_FOR_INVENTORY && tracks.isNotEmpty()) return@LaunchedEffect
+        if (engine.state.value.audioTracks != tracks) return@LaunchedEffect
+        if (intent != null) {
+            val decision = inheritedAudioDecision(intent, tracks)
+            val matching = decision.matches
+            val target = com.vortx.android.player.audio.AudioTrackFidelity.refine(
+                matching, matching.firstOrNull()?.id, emptyList(),
+                com.vortx.android.player.audio.AudioRoute.current(context),
+            )
+            if (target != null && tracks.none { it.id == target && it.selected }) engine.selectAudioTrack(target)
+            if (!admission.automatic) return@LaunchedEffect
+            if (decision.verdict == MountedAudioVerdict.ACCEPTED) {
+                admission.audio = MountedAudioVerdict.ACCEPTED
+                return@LaunchedEffect
+            }
+            admission.audio = MountedAudioVerdict.PENDING
+            if (tracks.isEmpty() && !started) return@LaunchedEffect
+        } else if (!admission.automatic) return@LaunchedEffect
+
+        // Both engines may first publish the container default, then add rows or confirm the selection.
+        delay(2_000L)
+        val current = engine.state.value
+        if (phase() == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION || current.hasError ||
+            current.audioTracks != tracks || admission.intent != intent) return@LaunchedEffect
+        admission.audio = when {
+            intent != null -> inheritedAudioDecision(intent, tracks).verdict
+            knownWrongAutomaticAudio(tracks, preferences, matchAudioSub) -> MountedAudioVerdict.WRONG
+            else -> MountedAudioVerdict.ACCEPTED
+        }
+    }
+}
+
+/** Keep the automatic audio and picture checks off the JVM-sized player body. */
+@Composable
+private fun AutomaticSourceEffects(
+    host: MutableState<PlayerSourceSwitchState>,
+    sourceSwitchCoordinator: PlayerSourceSwitchCoordinator,
+    engine: PlayerEngine,
+    playerState: PlayerState,
+    playbackIntent: PlaybackIntentController,
+    sourceOptions: List<StreamSource>,
+    currentAutomaticSwitches: (List<StreamSource>) -> List<StreamSource>,
+    canSwitch: Boolean,
+    admission: PlayerMountAdmission,
+    qualityMismatch: Boolean,
+    playerExitRequested: Boolean,
+    cancelPreparation: () -> Unit,
+    onAccepted: (Playable, Int, Int) -> Unit,
+    onRejected: () -> Unit,
+) {
+    var sourceSwitchState by host
+    val playbackSessionKey = sourceSwitchState.sessionKey
+    val outerPlaybackSessionId = sourceSwitchState.outerSessionId
+    val currentPlayable = sourceSwitchState.playable
+    val inherited = currentPlayable.inheritedAudioIntent != null
+    val audioAlternates = remember(outerPlaybackSessionId, currentPlayable.playbackContext?.identityKey ?: currentPlayable.mediaRef, inherited) {
+        AutomaticAudioAlternates(maxAlternates = if (inherited) 1 else 2)
+    }
+    LaunchedEffect(playbackSessionKey, admission.audio, sourceSwitchState.pendingSwitch, sourceOptions, playerExitRequested) {
+        val audioVerdict = admission.audio
+        if (audioVerdict != MountedAudioVerdict.WRONG || qualityMismatch || sourceSwitchState.isSwitching || playerExitRequested) return@LaunchedEffect
+        playbackIntent.setSourceTerminal(true)
+        if (!canSwitch) return@LaunchedEffect
+        val options = currentAutomaticSwitches(sourceOptions).filter(sourceSwitchState::admitsAutomaticSource)
+        if (inherited && options.size != 1) return@LaunchedEffect
+        val alternate = audioAlternates.next(sourceSwitchState.currentSource, options) ?: return@LaunchedEffect
+        cancelPreparation()
+        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
+        }
+    }
+
+    // Decoded-size admission of an automatic binge pick (Apple RC4), hosted outside this method (JVM size limit).
+    // Recheck the replacement, but never retry a second time or write progress for rejected video.
+    BingeQualityAdmissionEffect(playbackSessionKey, outerPlaybackSessionId, currentPlayable, engine,
+        playerState.startupEvidence, playerExitRequested,
+        onAccepted = onAccepted,
+        onRejected = { onRejected(); playbackIntent.setSourceTerminal(true) }) { floor ->
+        if (admission.audio == MountedAudioVerdict.UNVERIFIED) return@BingeQualityAdmissionEffect false
+        val admitted = currentAutomaticSwitches(sourceOptions)
+        val alternate = BingeQualityAdmission.alternate(sourceSwitchState.currentSource, admitted, floor,
+            currentIsPeerToPeer = currentPlayable.isTorrent)
+        if (alternate == null || !canSwitch || sourceSwitchState.isSwitching) return@BingeQualityAdmissionEffect false
+        cancelPreparation()
+        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
+        } != null
     }
 }

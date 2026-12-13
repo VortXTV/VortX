@@ -450,6 +450,9 @@ data class LibraryItemInfo(
     val resumeLabel: String? get() = resumeTimecode(resumeSeconds)
 }
 
+/** Opaque process-local object. The repository creates a new one for each owner and installed configuration. */
+class SourceInstallation internal constructor()
+
 /// A single playable source for a title, mirroring the engine's `CoreStream`. The UI shows
 /// [addon] (which add-on returned it), the human [title]/[description] the add-on wrote, and the
 /// [quality] tier the ranking derived. [isTorrent] flips the row icon and adds a TORRENT badge,
@@ -518,6 +521,7 @@ data class StreamSource(
      * vault revision). Never provider-decoded, persisted, inferred from text, or used as play authority.
      */
     @Transient val accountConfirmedCacheRevision: Long? = null,
+    @Transient val sourceInstallation: SourceInstallation? = null,
 ) {
     override fun toString(): String =
         "StreamSource(id=${if (isUsenet) "<usenet>" else id}, addon=$addon, title=$title, url=${redactedTransportUrl(url)}, " +
@@ -742,6 +746,12 @@ data class Playable(
     /// size against it once at the first frame ([com.vortx.android.player.BingeQualityAdmission]). Manual
     /// picks, in-player source switches, movies and trailers carry null, so they are never judged.
     val bingeQualityFloor: Int? = null,
+    /** Real decoded lines from the preceding accepted mount. Width classes cannot lower this bound. */
+    val bingeMeasuredHeight: Int? = null,
+    /** Cross-load preference for automatic continuations only. Never persist engine track ids. */
+    @Transient val inheritedAudioIntent: com.vortx.android.player.PlaybackAudioIntent? = null,
+    /** Preserved by a host copy, unique to one resolved player. Never persisted or logged. */
+    @Transient val mountIdentity: Any? = null,
     /// The final media URL a prepared next episode's probe captured for exactly [url] (Apple
     /// `PreparedTransport`). Only libmpv opens it, only for a headerless link, and falls back once to [url] if
     /// it fails before the first frame. [url] stays the identity for progress, scrobble, sticky source, history
