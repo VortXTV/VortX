@@ -299,8 +299,9 @@ export interface TimingSurfaces {
   click(action: string, value: string, byPointer: boolean): boolean;
   /** Escape: close the ear bar, or leave a Timing view for the menu's main list. False when neither is open. */
   escape(): boolean;
-  /** Past either end of the line picker's list by keyboard: add lines on that side and move focus to the next
-   *  one. A scroll near either end (pointer and touch) adds lines the same way, without moving focus. */
+  /** Past either end of the line picker's list by keyboard. Past the last line: add later lines and move focus to
+   *  the next one. Past the first: the search box, whose own Up adds earlier lines. A scroll near either end
+   *  (pointer and touch) adds lines on that side without moving focus. */
   extendLines(direction: 1 | -1): boolean;
   earOpen(): boolean;
   moveEarFocus(direction: 1 | -1): boolean;
@@ -499,15 +500,49 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   };
   menu.addEventListener("input", onMenuInput);
 
-  /** Down or Enter in the box goes to the marked line, so a keyboard or remote goes from the words to the line. */
+  /** The viewer's own line as listed now (the match nearest it under a search), else the first listed line. */
+  const viewerLine = (session: LineSession): HTMLElement | null => {
+    const best = searchedLines(session).focus;
+    return (best === null ? null : menuButton(TIMING_LINE_ACTION, String(best))) ??
+      menu.querySelector<HTMLElement>(`[data-action="${TIMING_LINE_ACTION}"]`);
+  };
+
+  /** A TV app (tvnav marks the page): there OK on a text box raises the TV's own keyboard, so it stays the TV's. */
+  const onTv = () => document.documentElement?.classList.contains("tv") === true;
+
+  /** The keys of the box and the lines, so a keyboard or remote is never far from the search:
+   *  - Left on any line goes to the box (one press, wherever the line is).
+   *  - Down in the box goes to the viewer's line; so does Enter after a search, except on a TV.
+   *  - Up in the box adds earlier lines and moves on to the line before the first; never under a search. */
   const onMenuKeydown = (event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if ((event.key !== "ArrowDown" && event.key !== "Enter") || !isSearchBox(event.target)) return;
-    const goal =
-      menu.querySelector<HTMLElement>('[aria-current="true"]') ?? menu.querySelector<HTMLElement>(`[data-action="${TIMING_LINE_ACTION}"]`);
-    if (!goal) return;
+    const session = listedLines();
+    if (!session) return;
+    const target = event.target;
+    if (event.key === "ArrowLeft" && target instanceof HTMLElement && target.dataset.action === TIMING_LINE_ACTION) {
+      const box = searchBox();
+      if (!box) return;
+      event.preventDefault();
+      box.focus();
+      return;
+    }
+    if (!isSearchBox(target)) return;
+    const searching = lineSearches(session.query);
+    if (event.key === "ArrowDown" || (event.key === "Enter" && searching && !onTv())) {
+      const goal = viewerLine(session);
+      if (!goal) return;
+      event.preventDefault();
+      goal.focus();
+      return;
+    }
+    if (event.key !== "ArrowUp" || searching) return;
+    const grown = growLines(session, -1);
+    if (!grown) return;
     event.preventDefault();
-    goal.focus();
+    line = grown;
+    const next = session.start - 1;
+    focusRequest = () => menuButton(TIMING_LINE_ACTION, String(next));
+    options.renderMenu();
   };
   menu.addEventListener("keydown", onMenuKeydown);
 
@@ -804,15 +839,18 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     extendLines(direction: 1 | -1): boolean {
       const session = listedLines();
       if (!session) return false;
-      // No lines come in under a search; up past the first line (or the file's first) is the search box.
-      const grown = lineSearches(session.query) ? null : growLines(session, direction);
-      if (!grown) {
-        const box = direction < 0 ? searchBox() : null;
+      // Up past the first line is always the search box, one press away however far into the file the list
+      // starts; Up from the box adds the earlier lines (onMenuKeydown).
+      if (direction < 0) {
+        const box = searchBox();
         box?.focus();
         return box !== null;
       }
+      // No lines come in under a search.
+      const grown = lineSearches(session.query) ? null : growLines(session, direction);
+      if (!grown) return false;
       line = grown;
-      const next = direction < 0 ? session.start - 1 : session.end;
+      const next = session.end;
       focusRequest = () => menuButton(TIMING_LINE_ACTION, String(next));
       options.renderMenu();
       return true;

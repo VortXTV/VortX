@@ -393,10 +393,58 @@ test("past either end of the line list the arrows add lines, up to the file's la
   assert.equal(dom.document.activeElement, ui.line(60), "focus moves on to the next line");
   ui.line(42).focus();
   dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
-  assert.equal(shown()[0], 2, "earlier lines are added");
-  assert.equal(dom.document.activeElement, ui.line(41));
+  assert.equal(dom.document.activeElement, ui.search(), "Up from the first line is the search box");
+  assert.equal(shown()[0], 42, "no lines are added on the way to the box");
+  const up = keydown("ArrowUp");
+  ui.search().dispatchEvent(up);
+  assert.equal(up.defaultPrevented, true);
+  assert.equal(shown()[0], 2, "Up from the box adds earlier lines");
+  assert.equal(dom.document.activeElement, ui.line(41), "and moves on to the line before the first");
+  ui.line(2).focus();
+  dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  ui.search().dispatchEvent(keydown("ArrowUp"));
+  assert.equal(shown()[0], 0, "up to the file's first line");
+  assert.equal(dom.document.activeElement, ui.line(1));
+  ui.line(0).focus();
+  dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  const atTop = keydown("ArrowUp");
+  ui.search().dispatchEvent(atTop);
+  assert.equal(atTop.defaultPrevented, false, "past the file's first line Up is the box's own");
+  assert.equal(dom.document.activeElement, ui.search());
   ui.dispose();
 });
+
+test("a keyboard or remote reaches the search box in one press from any line, however far into the file", () => {
+  const cues = Array.from({ length: 700 }, (_, index) => ({ startMs: index * 10_000, endMs: index * 10_000 + 2_000, text: `Line ${index}` }));
+  const ui = mount(cues);
+  ui.video.currentTime = 3600.3;
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  const first = ui.listed()[0];
+  assert.ok(first > 0, "the list does not start at the file's first line");
+  assert.equal(ui.search().getAttribute("value"), "", "no search typed");
+
+  ui.focusOn(ui.line(first));
+  dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(dom.document.activeElement, ui.search(), "one Up from the first listed line");
+  assert.equal(ui.listed()[0], first, "nothing added on the way");
+  const down = keydown("ArrowDown");
+  ui.search().dispatchEvent(down);
+  assert.equal(down.defaultPrevented, true);
+  assert.equal(dom.document.activeElement, ui.line(first), "Down goes back to the line the viewer left");
+
+  const middle = ui.listed()[4];
+  ui.focusOn(ui.line(middle));
+  const left = keydown("ArrowLeft");
+  dom.document.activeElement.dispatchEvent(left);
+  assert.equal(left.defaultPrevented, true, "Left is the picker's own while a line is in focus");
+  assert.equal(dom.document.activeElement, ui.search(), "Left from any line is the search box");
+  ui.search().dispatchEvent(keydown("ArrowDown"));
+  assert.equal(dom.document.activeElement, ui.line(middle));
+  ui.dispose();
+});
+
 
 const SPOKEN = [
   { startMs: 60_000, endMs: 61_000, text: "Where are you going?" },
@@ -498,6 +546,38 @@ test("arrows go between the search box and the lines; a search adds no lines; a 
   assert.equal(ui.menu.hidden, false, "a click in the picker never closes the menu");
   ui.pointerClick(ui.search());
   assert.equal(ui.menu.hidden, false, "nor does a click in the box");
+  ui.dispose();
+});
+
+test("on a TV, Enter on the search box is the TV's, so it can raise its keyboard; elsewhere it goes to the line", () => {
+  const ui = mount(SPOKEN);
+  ui.video.currentTime = 68.3;
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  const empty = keydown("Enter");
+  ui.search().focus();
+  ui.search().dispatchEvent(empty);
+  assert.equal(empty.defaultPrevented, false, "an empty box keeps its Enter");
+  assert.equal(dom.document.activeElement, ui.search());
+
+  dom.document.documentElement.classList.add("tv");
+  try {
+    ui.type("go");
+    const onTv = keydown("Enter");
+    ui.search().dispatchEvent(onTv);
+    assert.equal(onTv.defaultPrevented, false, "a TV's Enter is left to the TV");
+    assert.equal(dom.document.activeElement, ui.search(), "focus stays in the box");
+    ui.search().dispatchEvent(keydown("ArrowDown"));
+    assert.equal(dom.document.activeElement, ui.line(3), "Down still goes from the words to the line");
+  } finally {
+    dom.document.documentElement.classList.remove("tv");
+  }
+  ui.type("go");
+  const typed = keydown("Enter");
+  ui.search().dispatchEvent(typed);
+  assert.equal(typed.defaultPrevented, true);
+  assert.equal(dom.document.activeElement, ui.line(3), "off a TV, Enter after a search goes to the marked line");
   ui.dispose();
 });
 
