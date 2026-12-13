@@ -211,9 +211,33 @@ enum SettingsBackup {
     ///    reach a backup file already written to a user's disk. Those stay compromised and always will.
     static let secretKeyPrefixes: [String] = [Keychain.fallbackKeyPrefix]
 
+    // These per-profile maps belong in a file export. The account profile
+    // contract does not carry badge choices yet, so keep them out of sync.
+    private static let profileBadgeKeys: Set<String> = [
+        "vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen", "vortx.streams.badgeTints"
+    ]
+
+    static func fileDomain(_ values: [String: Any], badgeOwnerPrefix: String?) -> [String: Any] {
+        var result = values.filter { isSyncable($0.key) }
+        guard let prefix = badgeOwnerPrefix, !prefix.isEmpty else { return result }
+        for key in profileBadgeKeys {
+            guard let choices = values[key] as? [String: Any] else { continue }
+            let owned = choices.filter { $0.key.hasPrefix(prefix) }
+            if !owned.isEmpty { result[key] = owned }
+        }
+        return result
+    }
+
+    static func restoredValue(_ value: Any, key: String, previous: Any?, badgeOwnerPrefix: String?) -> Any {
+        guard let prefix = badgeOwnerPrefix, !prefix.isEmpty, profileBadgeKeys.contains(key),
+              let incoming = value as? [String: Any], let current = previous as? [String: Any] else { return value }
+        return current.filter { !$0.key.hasPrefix(prefix) }.merging(incoming) { _, new in new }
+    }
+
     /// An app preference that is ALSO safe to sync/transfer (i.e. not per-device-local, and not a secret).
     static func isSyncable(_ key: String) -> Bool {
         isAppPref(key)
+            && !profileBadgeKeys.contains(key)
             && !deviceLocalKeys.contains(key)
             && !deviceLocalKeyPrefixes.contains { key.hasPrefix($0) }
             && !secretKeyPrefixes.contains { key.hasPrefix($0) }
@@ -276,7 +300,7 @@ enum SettingsBackup {
     }
 
     /// Validate and unwrap a backup file back into a defaults dictionary (app keys only).
-    static func decodeDomain(from data: Data) throws -> [String: Any] {
+    static func decodeDomain(from data: Data, badgeOwnerPrefix: String? = nil) throws -> [String: Any] {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         guard let env = try? dec.decode(Envelope.self, from: data), env.format == formatTag else {
@@ -288,7 +312,17 @@ enum SettingsBackup {
         else {
             throw RestoreError.corruptPayload
         }
-        return pairs.filter { isSyncable($0.key) }   // never apply a peer's per-device keys (cache size, server URL)
+        return fileDomain(pairs, badgeOwnerPrefix: badgeOwnerPrefix)
+    }
+
+    /// The file panel can remain open after the exporting account leaves.
+    /// Keep the original snapshot and metadata, omitting its profile badge maps.
+    static func withoutSourceBadges(_ data: Data) throws -> Data {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let envelope = try decoder.decode(Envelope.self, from: data)
+        return try encode(domain: decodeDomain(from: data), bundleID: envelope.bundleID,
+                          app: envelope.app, now: envelope.createdAt)
     }
 
     // MARK: App I/O
@@ -307,10 +341,10 @@ enum SettingsBackup {
     /// This is a snapshot of ONE DEVICE. That is exactly right for the export-to-a-file feature it was built
     /// for, and exactly wrong as a thing to PUSH at a shared account: see `mergedSyncBlob(onto:)`, which is
     /// what the sync push path must use.
-    static func makeBackup() throws -> Data {
+    static func makeBackup(badgeOwnerPrefix: String? = nil) throws -> Data {
         let bundleID = Bundle.main.bundleIdentifier ?? "unknown"
         let full = UserDefaults.standard.persistentDomain(forName: bundleID) ?? [:]
-        let domain = full.filter { isSyncable($0.key) }   // exclude per-device keys (cache size, server URL)
+        let domain = fileDomain(full, badgeOwnerPrefix: badgeOwnerPrefix)   // exclude per-device keys (cache size, server URL)
         let app = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String) ?? "VortX"
         return try encode(domain: domain, bundleID: bundleID, app: app)
     }
@@ -435,8 +469,8 @@ enum SettingsBackup {
     @discardableResult
     @MainActor
     static func restore(from data: Data, skipping dirtyKeys: Set<String> = [],
-                        excluding excludedKeys: Set<String> = []) throws -> Int {
-        let pairs = try decodeDomain(from: data)
+                        excluding excludedKeys: Set<String> = [], badgeOwnerPrefix: String? = nil) throws -> Int {
+        let pairs = try decodeDomain(from: data, badgeOwnerPrefix: badgeOwnerPrefix)
             .filter { dirtyKeys.isEmpty || !dirtyKeys.contains(migratedKey($0.key)) }
             .filter { !excludedKeys.contains(migratedKey($0.key)) }
         var restoredConsent: Bool?
@@ -458,7 +492,13 @@ enum SettingsBackup {
         )
         let defaults = UserDefaults.standard
         for (key, value) in pairs {
-            defaults.set(value, forKey: migratedKey(key))
+            let destination = migratedKey(key)
+            if profileBadgeKeys.contains(destination) {
+                defaults.set(restoredValue(value, key: destination, previous: defaults.dictionary(forKey: destination),
+                                           badgeOwnerPrefix: badgeOwnerPrefix), forKey: destination)
+            } else {
+                defaults.set(value, forKey: destination)
+            }
         }
         return pairs.count
     }

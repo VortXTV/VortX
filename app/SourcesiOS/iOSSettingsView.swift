@@ -214,6 +214,7 @@ struct iOSSettingsView: View {
     // Backup & Restore: carry local settings across the StremioX -> VortX move (see SettingsBackup).
     @State private var showBackupExporter = false
     @State private var showBackupImporter = false
+    @State private var badgeImportViewer: SourceBadgeViewer?
     @State private var backupDocument: BackupDocument?
     @State private var backupAlert: BackupAlert?
     // Library import/export: carry a profile's saved titles + watch progress to another device or
@@ -332,7 +333,8 @@ struct iOSSettingsView: View {
                     do {
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                        let count = try SettingsBackup.restore(from: try Data(contentsOf: url))
+                        let badgeOwner = badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer)
+                        let count = try SettingsBackup.restore(from: try Data(contentsOf: url), badgeOwnerPrefix: badgeOwner)
                         // The restore only wrote UserDefaults, which no live store observes (UserDefaults KVO
                         // does not fire for our dotted keys), so re-read the init-once caches here. Without it
                         // the restored theme / rails / catalog prefs / playlists stay invisible AND the stale
@@ -340,6 +342,9 @@ struct iOSSettingsView: View {
                         // The imported profile roster owns catalog order. Reload it before the flat
                         // discovery projections so a stale live profile cannot overwrite the restore.
                         ProfileStore.shared.reloadFromDefaults()
+                        if badgeOwner != nil, badgeOwner == badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer) {
+                            profiles.removeDeletedSourceBadgeChoices()
+                        }
                         SettingsBackup.reloadLiveStores()
                         backupAlert = BackupAlert(title: String(localized: "Restore Complete"),
                             message: "\(count) settings restored. Relaunch the app to apply everything.")
@@ -790,7 +795,7 @@ struct iOSSettingsView: View {
                 }
                 Button {
                     do {
-                        backupDocument = BackupDocument(data: try SettingsBackup.makeBackup())
+                        backupDocument = try BackupDocument.settings()
                         showBackupExporter = true
                     } catch {
                         backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
@@ -1353,6 +1358,7 @@ struct iOSSettingsView: View {
             }
             Text("Hides sources whose file name matches the title or episode you opened less than this. Sources without a file name are kept, and a title never loses every source.")
                 .font(.footnote).foregroundStyle(.secondary)
+            SourceBadgeSettings()
             // Compact source rows (#117): display-only, hides the raw release-name line under each source
             // so a row reads as "2160p · Remux · DV · 12.4 GB" from the parsed badges + tags.
             Toggle("Compact source rows", isOn: $compactStreamLabels).tint(Theme.Palette.accent)
@@ -2227,7 +2233,7 @@ struct iOSSettingsView: View {
         Section {
             Button {
                 do {
-                    backupDocument = BackupDocument(data: try SettingsBackup.makeBackup())
+                    backupDocument = try BackupDocument.settings()
                     showBackupExporter = true
                 } catch {
                     backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
@@ -2236,6 +2242,7 @@ struct iOSSettingsView: View {
                 Label("Create Backup", systemImage: "arrow.up.doc")
             }
             Button {
+                badgeImportViewer = profiles.sourceBadgeViewer
                 showBackupImporter = true
             } label: {
                 Label("Restore from Backup", systemImage: "arrow.down.doc")
@@ -2421,6 +2428,7 @@ private enum SettingsSearchSection: CaseIterable {
         case .notifications: return ["new episode alerts", "episode", "notification"]
         case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
+                               "badge style", "plain", "tinted", "badge colours",
                                "compact source rows", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "server log", "restart", "embedded", "node", "lan", "share",
@@ -2498,12 +2506,24 @@ private enum MacSettingsCategory: String, CaseIterable, Identifiable {
 struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
     var data: Data
+    private var badgeOwner: CredentialScopeRegistry.OwnerMark?
     init(data: Data) { self.data = data }
+
+    @MainActor static func settings() throws -> BackupDocument {
+        let owner = CredentialScopeRegistry.shared.ownerMark()
+        let viewer = ProfileStore.shared.sourceBadgeViewer
+        var document = BackupDocument(data: try SettingsBackup.makeBackup(badgeOwnerPrefix: viewer?.prefix))
+        if viewer != nil { document.badgeOwner = owner }
+        return document
+    }
     init(configuration: ReadConfiguration) throws {
         data = configuration.file.regularFileContents ?? Data()
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
+        if let badgeOwner, !CredentialScopeRegistry.shared.isSameOwner(badgeOwner) {
+            return FileWrapper(regularFileWithContents: try SettingsBackup.withoutSourceBadges(data))
+        }
+        return FileWrapper(regularFileWithContents: data)
     }
 }
 

@@ -7533,6 +7533,7 @@ private struct iOSSourceRowFocusContent: View {
         let active = focused
         #endif
         let label = configuration.label
+            .environment(\.sourceBadgeHighlighted, active)
             .vortxGlassTintedSurface(
                 in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
                 fillAlpha: active ? VortXGlass.rowFocusFillAlpha : VortXGlass.cardFillAlpha,
@@ -8264,6 +8265,7 @@ struct iOSSourceList: View {
             }
         }
         .id("cinema-source-list")
+        .modifier(SourceBadgeScope(rows: plan.shown, playback: isSuspended))
     }
 
     /// Tappable add-on header: name + source count + a chevron that folds the section away. Styled as
@@ -8544,6 +8546,7 @@ struct iOSStreamLabel: View {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 26))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
+                .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
             VStack(alignment: .leading, spacing: 6) {
                 iOSSourceRowBadges(addon: addon, stream: stream, facts: facts, pinned: pinned, enabled: enabled,
                                    release: release, compactLabels: compactLabels)
@@ -8558,13 +8561,14 @@ struct iOSStreamLabel: View {
                             .foregroundStyle(Theme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                 }
             }
             Spacer(minLength: 0)
         }
         .padding(Theme.Space.md)
-        .opacity(enabled ? 1 : 0.55)
+        .modifier(SourceBadgeOpacity(enabled: enabled))
     }
 }
 
