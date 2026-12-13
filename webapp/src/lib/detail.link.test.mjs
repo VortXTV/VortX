@@ -189,14 +189,40 @@ test("the link's time belongs to its episode, and the series page keeps offering
 });
 
 test("a source row or a quality pick from the linked episode also starts at the link's time", async () => {
+  const routes = [
+    ['[data-action="toggle-sources"]', '[data-action="play-stream"]'],
+    ['[data-action="toggle-picker"]', '[data-action="picker-tier"]', '[data-action="play-variant"]'],
+  ];
+  for (const presses of routes) {
+    const f = fixture();
+    const host = overlay("#/watch/series/tt9?s=2&e=3&t=90");
+    try {
+      await openDetail(host, [], "series", "tt9"); await flush();
+      for (const selector of presses) await press(host, selector);
+      assert.equal(f.played.length, 1, presses.at(-1));
+      assert.equal(f.played[0].options.startSeconds, 90, presses.at(-1));
+      assert.deepEqual(addressChanges, ["#/watch/series/tt9?s=2&e=3"]);
+    } finally {
+      cleanUp(host);
+    }
+  }
+});
+
+test("rolling on into the linked episode from the one before is not a press of Play, so it starts as usual", async () => {
   const f = fixture();
   const host = overlay("#/watch/series/tt9?s=2&e=3&t=90");
   try {
     await openDetail(host, [], "series", "tt9"); await flush();
-    await press(host, '[data-action="toggle-sources"]');
-    await press(host, '[data-action="play-stream"]');
-    assert.equal(f.played[0].options.startSeconds, 90);
-    assert.deepEqual(addressChanges, ["#/watch/series/tt9?s=2&e=3"]);
+    await press(host, '[data-action="close-episode"]');
+    await press(host, '[data-action="open-episode"][data-video-id="tt9:2:2"]');
+    await press(host, '[data-action="play-best"]');
+    assert.equal(f.played[0].options.startSeconds, undefined);
+    f.played[0].options.onNextEpisode();
+    await flush();
+    assert.equal(f.played[1].url, "https://media.invalid/tt9:2:3");
+    assert.equal(f.played[1].options.startSeconds, undefined, "the next episode starts from its own place, not mid-scene");
+    assert.deepEqual(addressChanges, ["#/watch/series/tt9?s=2&e=3"], "and the link's time is spent");
+    assert.doesNotMatch(playButton(host).textContent, /Play from/);
   } finally {
     cleanUp(host);
   }
@@ -264,18 +290,24 @@ test("a link for another title is ignored", async () => {
   }
 });
 
-test("the viewer's own key press or tap while sources load keeps their place", async () => {
-  for (const event of [keydown("ArrowDown"), new FakeEvent("pointerdown", { bubbles: true })]) {
+test("the viewer's own key press, tap or controller choice while sources load keeps their place", async () => {
+  const acts = {
+    "a key press": () => dom.document.dispatchEvent(keydown("ArrowDown")),
+    "a tap": () => dom.document.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true })),
+    // A game controller's choose clicks the focused control without a key or pointer event.
+    "a controller choice": (share) => handleDetailClick(share),
+  };
+  for (const [name, act] of Object.entries(acts)) {
     const arrive = deferred();
     fixture({ streams: () => arrive.promise });
     const host = overlay("#/watch/movie/tt5?t=90&play=1");
     try {
       await openDetail(host, [], "movie", "tt5"); await flush();
-      dom.document.dispatchEvent(event);
       const share = host.querySelector('[data-action="share"]');
       share.focus();
+      await act(share);
       arrive.resolve(sourcesFor("tt5")); await flush();
-      assert.equal(dom.document.activeElement, share, `${event.type}: focus stays where the viewer put it`);
+      assert.equal(dom.document.activeElement, share, `${name}: focus stays where the viewer put it`);
       assert.match(playButton(host).textContent, /Play from 1:30/, "the time is still offered");
     } finally {
       cleanUp(host);
