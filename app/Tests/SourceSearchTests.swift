@@ -129,20 +129,32 @@ private func checkSelection(_ rows: [SearchFixture.Row], _ failures: inout Failu
     failures.check("session", "unfiltered", session.groups.count, rows.count)
 }
 
-/// Remember filters keeps the last pills per profile on this device, only while the setting is on.
+/// Remember filters keeps the last pills per profile on this device, only while the setting is on. Each profile's
+/// chips are their own saved value, so the account boundary forgets them by prefix (`DevicePlaybackMemory`)
+/// and an entry this build cannot read costs only that profile's chips.
 private func checkMemory(_ failures: inout Failures) {
     let suite = "vortx.source-search-tests.\(UUID().uuidString)"
     guard let defaults = UserDefaults(suiteName: suite) else {
         failures.check("memory", "suite", false, true); return
     }
     defer { defaults.removePersistentDomain(forName: suite) }
-    let alice = UUID(), bob = UUID()
+    let saved: () -> [String: String] = {
+        var found: [String: String] = [:]
+        for (key, value) in defaults.dictionaryRepresentation() where key.hasPrefix(SourceQuickFilterMemory.keyPrefix) {
+            found[key] = value as? String ?? "<not text>"
+        }
+        return found
+    }
+    let alice = UUID(), bob = UUID(), carol = UUID()
     let pills = Selection(confirmedCacheOnly: true, range: .hdr10Plus, codec: .av1, search: .init("kestrel"))
-    failures.check("memory", "keys", [SourceQuickFilterMemory.enabledKey, SourceQuickFilterMemory.savedKey],
-                   ["vortx.streams.rememberQuickFilters", "vortx.streams.savedQuickFilters"])
+    failures.check("memory", "keys", [SourceQuickFilterMemory.enabledKey, SourceQuickFilterMemory.keyPrefix],
+                   ["vortx.streams.rememberQuickFilters", "vortx.streams.savedQuickFilters."])
+    failures.check("memory", "per profile key", SourceQuickFilterMemory.storageKey(alice),
+                   "vortx.streams.savedQuickFilters." + alice.uuidString)
+    failures.check("memory", "no profile key", SourceQuickFilterMemory.storageKey(nil), "vortx.streams.savedQuickFilters.default")
     failures.check("memory", "off by default", SourceQuickFilterMemory.isEnabled(defaults: defaults), false)
     SourceQuickFilterMemory.remember(pills, profile: alice, defaults: defaults)
-    failures.check("memory", "off writes nothing", defaults.object(forKey: SourceQuickFilterMemory.savedKey) == nil, true)
+    failures.check("memory", "off writes nothing", saved().isEmpty, true)
     failures.check("memory", "off restores nothing", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), Selection())
 
     defaults.set(true, forKey: SourceQuickFilterMemory.enabledKey)
@@ -153,25 +165,41 @@ private func checkMemory(_ failures: inout Failures) {
                    Selection(confirmedCacheOnly: true, range: .hdr10Plus, codec: .av1))
     failures.check("memory", "bob", SourceQuickFilterMemory.restored(profile: bob, defaults: defaults), Selection(codec: .h264))
     failures.check("memory", "no profile", SourceQuickFilterMemory.restored(profile: nil, defaults: defaults), Selection(range: .unknown))
-    let stored = defaults.string(forKey: SourceQuickFilterMemory.savedKey) ?? ""
-    failures.check("memory", "search never stored", stored.contains("kestrel"), false)
+    failures.check("memory", "one saved value per profile", Set(saved().keys),
+                   Set([alice, bob].map(SourceQuickFilterMemory.storageKey) + [SourceQuickFilterMemory.storageKey(nil)]))
+    failures.check("memory", "search never stored", saved().values.contains { $0.contains("kestrel") }, false)
 
     SourceQuickFilterMemory.remember(Selection(), profile: bob, defaults: defaults)
     failures.check("memory", "reset forgets", SourceQuickFilterMemory.restored(profile: bob, defaults: defaults), Selection())
+    failures.check("memory", "reset removes the saved value", saved()[SourceQuickFilterMemory.storageKey(bob)] == nil, true)
     failures.check("memory", "reset keeps others", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults).range, .hdr10Plus)
 
     defaults.set(false, forKey: SourceQuickFilterMemory.enabledKey)
     failures.check("memory", "turned off restores nothing", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), Selection())
+    defaults.set("kept", forKey: "vortx.streams.savedQuickFiltersOther")
     SourceQuickFilterMemory.forgetAll(defaults: defaults)
-    failures.check("memory", "forget all", defaults.object(forKey: SourceQuickFilterMemory.savedKey) == nil, true)
+    failures.check("memory", "forget all", saved().isEmpty, true)
+    failures.check("memory", "forget all keeps other keys", defaults.string(forKey: "vortx.streams.savedQuickFiltersOther"), "kept")
 
     defaults.set(true, forKey: SourceQuickFilterMemory.enabledKey)
-    for broken in ["not json", "[]", #"{"\#(alice.uuidString)":{"cache":"yes","range":"Purple","codec":7}}"#] {
-        defaults.set(broken, forKey: SourceQuickFilterMemory.savedKey)
+    for broken in ["not json", "[]", #"{"cache":"yes","range":"Purple","codec":7}"#] {
+        defaults.set(broken, forKey: SourceQuickFilterMemory.storageKey(alice))
         failures.check("memory", "unreadable \(broken)", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), Selection())
     }
-    defaults.set(#"{"\#(alice.uuidString)":{"range":"Purple","codec":"HEVC"}}"#, forKey: SourceQuickFilterMemory.savedKey)
+    defaults.set(#"{"range":"Purple","codec":"HEVC"}"#, forKey: SourceQuickFilterMemory.storageKey(alice))
     failures.check("memory", "unknown value dropped", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), Selection(codec: .hevc))
+
+    // One profile's entry in a shape this build cannot read, such as one a later build wrote, never costs another
+    // profile its chips, neither now nor after the next profile's chips are saved.
+    defaults.set(#"{"cache":"confirmed","range":["DV"]}"#, forKey: SourceQuickFilterMemory.storageKey(alice))
+    SourceQuickFilterMemory.remember(Selection(range: .dv), profile: bob, defaults: defaults)
+    SourceQuickFilterMemory.remember(Selection(codec: .av1), profile: carol, defaults: defaults)
+    failures.check("memory", "malformed entry restores nothing", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), Selection())
+    failures.check("memory", "valid entry beside a malformed one", SourceQuickFilterMemory.restored(profile: bob, defaults: defaults), Selection(range: .dv))
+    failures.check("memory", "new entry beside a malformed one", SourceQuickFilterMemory.restored(profile: carol, defaults: defaults), Selection(codec: .av1))
+    SourceQuickFilterMemory.remember(Selection(confirmedCacheOnly: true), profile: alice, defaults: defaults)
+    failures.check("memory", "a new choice replaces the malformed entry",
+                   SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), Selection(confirmedCacheOnly: true))
 }
 
 @main enum SourceSearchTests {
