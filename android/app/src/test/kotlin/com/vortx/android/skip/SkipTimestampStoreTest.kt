@@ -1,0 +1,68 @@
+package com.vortx.android.skip
+
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class SkipTimestampStoreTest {
+    @get:Rule val directory = TemporaryFolder()
+
+    @Test fun compatibleSpansRetainEvidenceAcrossReopenAndLegacyRowsKeepTheirShape() = runBlocking {
+        val file = directory.newFile()
+        val direct = "skipdb:v2:tt1234567:1:2:3600"
+        val legacy = "vortx:tt1234567:1:2:3600"
+        val now = System.currentTimeMillis()
+        file.writeText("""{
+            "$direct":{"fetchedAt":$now,"introEstimateMs":12500,"spans":[
+                {"kind":"recap","startMs":-2000,"endMs":16000,"confidence":0.42},
+                {"kind":"credits","startMs":3000000,"endMs":null,"confidence":0}
+            ]},
+            "$legacy":{"fetchedAt":$now,"spans":[{"kind":"intro","startMs":0,"endMs":19000}]}
+        }""")
+        val first = SkipTimestampStore(file)
+        val entry = requireNotNull(first.entry(direct))
+        first.store(entry, direct)
+        val persisted = JSONObject(file.readText())
+        val spans = persisted.getJSONObject(direct).getJSONArray("spans")
+        assertEquals(0.42, spans.getJSONObject(0).getDouble("confidence"), 0.0)
+        assertEquals(0.0, spans.getJSONObject(1).getDouble("confidence"), 0.0)
+        assertEquals(false, persisted.getJSONObject(legacy).getJSONArray("spans").getJSONObject(0).has("confidence"))
+        val reopened = SkipTimestampStore(file)
+        assertEquals(entry, reopened.entry(direct))
+        assertEquals(12500, reopened.introEstimate(direct))
+        assertEquals(listOf(StoredSpan("intro", 0, 19000)), reopened.entry(legacy)?.spans)
+    }
+
+    @Test fun malformedDirectCacheEvidenceCannotBecomeHighConfidenceOrANegativeEntry() = runBlocking {
+        val file = directory.newFile()
+        val direct = "skipdb:v2:tt1234567:1:2:3600"
+        val custom = "customskip:v2:mirrorhash:tt1234567:1:2:3600"
+        val missing = "skipdb:v2:tt1234567:1:3:3600"
+        val now = System.currentTimeMillis()
+        val bad = """{"kind":"intro","startMs":0,"endMs":19000,"confidence":"0.2"},
+            {"kind":"intro","startMs":0,"endMs":19000,"confidence":null},
+            {"kind":"intro","startMs":0,"endMs":19000,"confidence":-1},
+            {"kind":"intro","startMs":0,"endMs":19000,"confidence":true},
+            {"kind":"intro","startMs":0,"endMs":19000,"confidence":1.2},
+            {"kind":"intro","startMs":"bad","endMs":19000,"confidence":0.5},
+            {"kind":"intro","startMs":null,"endMs":19000,"confidence":0.5},
+            {"kind":"intro","startMs":0,"endMs":2147483648,"confidence":0.5},
+            {"kind":"intro","startMs":0,"endMs":1.5,"confidence":0.5},
+            {"kind":"unknown","startMs":0,"endMs":19000,"confidence":0.5},
+            {"kind":"intro","startMs":0,"confidence":0.5},
+            {"kind":"intro","startMs":0,"endMs":19000}"""
+        file.writeText("""{
+            "$direct":{"fetchedAt":$now,"spans":[$bad]},
+            "$custom":{"fetchedAt":$now,"spans":[$bad,{"kind":"credits","startMs":3000000,"endMs":null,"confidence":0.8}]},
+            "$missing":{"fetchedAt":$now,"spans":[]}
+        }""")
+        val reopened = SkipTimestampStore(file)
+        assertNull(reopened.entry(direct))
+        assertEquals(listOf("credits"), reopened.entry(custom)?.spans?.map { it.kind })
+        assertEquals(emptyList<StoredSpan>(), reopened.entry(missing)?.spans)
+    }
+}
