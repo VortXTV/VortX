@@ -13,6 +13,7 @@ import {
   releaseLabel,
   rowFacts,
   rowViewerLanguage,
+  sortedSourceRows,
   spokenRowFacts,
   tiers,
   variantOptions,
@@ -22,6 +23,16 @@ import {
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
 import { paginateSourceRows, sourceRows } from "../lib/sourcePaging";
+import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
+import {
+  allHiddenNote,
+  hiddenSourcesLine,
+  pickQuickFacet,
+  quickMenuOf,
+  sourceSortOf,
+  sourceTools,
+  type QuickMenu,
+} from "./sourceListControls";
 import { defaultSeason, episodesForSeason, isSeries, seasonsOf, sortedVideos } from "../lib/series";
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
@@ -31,7 +42,7 @@ import { isDesktop, nativePlaybackOwned } from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
 import { cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
-import { getSettings } from "../lib/settings";
+import { getSettings, updateSettings } from "../lib/settings";
 import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 
@@ -53,6 +64,11 @@ interface DetailState {
   showAllSources: boolean;
   sourceFilter: string | null; // addon transport base, or null for "All"
   sourcePage: number;
+  // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
+  // hide are listed too. All three are for this title or episode only and never saved.
+  quickFilters: SourceQuickFilters;
+  quickMenu: QuickMenu | null;
+  showFiltered: boolean;
   pickerOpen: boolean;
   pickerTier: string | null;
   selectedSeason: number | null;
@@ -87,6 +103,9 @@ export async function openDetail(host: HTMLElement, installed: Addon[], type: st
     showAllSources: false,
     sourceFilter: null,
     sourcePage: 0,
+    quickFilters: NO_QUICK_FILTERS,
+    quickMenu: null,
+    showFiltered: false,
     pickerOpen: false,
     pickerTier: null,
     selectedSeason: null,
@@ -172,7 +191,42 @@ function filteredGroups(): StreamGroup[] {
  *  everywhere consistently. */
 function rankedFiltered(snapshot: ReleaseSnapshot = releases()): RankedGroup[] {
   const settings = getSettings();
-  return rankedGroups(filteredGroups(), settings.useAddonOrder, settings.sourceOrder, snapshot);
+  return rankedGroups(filteredGroups(), settings.useAddonOrder, settings.sourceOrder, snapshot, settings.preferKeywords);
+}
+
+/** Every playable source, ranked the same way, before the Streams filters. */
+function rankedUnfiltered(snapshot: ReleaseSnapshot): RankedGroup[] {
+  if (!state) return [];
+  const settings = getSettings();
+  return rankedGroups(state.groups, settings.useAddonOrder, settings.sourceOrder, snapshot, settings.preferKeywords);
+}
+
+const streamCount = (groups: readonly RankedGroup[]): number => groups.reduce((n, g) => n + g.streams.length, 0);
+
+/** How many playable sources the Streams filters hide for this title. */
+function hiddenByFilters(snapshot: ReleaseSnapshot): number {
+  return state ? streamCount(rankedUnfiltered(snapshot)) - streamCount(rankedFiltered(snapshot)) : 0;
+}
+
+/** The groups the source list offers before its own filters: the filtered ones, or every playable source while
+ *  the viewer has asked to see the ones their filters hide. */
+function listedGroups(snapshot: ReleaseSnapshot): RankedGroup[] {
+  return state?.showFiltered ? rankedUnfiltered(snapshot) : rankedFiltered(snapshot);
+}
+
+/** What the source list shows: the listed groups after the range and codec filters. A row's add-on and index
+ *  point into this projection, so a click resolves against the same one the viewer saw. The order (Best, Size,
+ *  Seeders) only rearranges rows and never changes an index. */
+function displayedGroups(snapshot: ReleaseSnapshot): readonly RankedGroup[] {
+  const listed = listedGroups(snapshot);
+  return state ? new SourceQuickFilterIndex(listed).matchingGroups(state.quickFilters) : listed;
+}
+
+/** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
+function resetListSession(s: DetailState): void {
+  s.quickFilters = NO_QUICK_FILTERS;
+  s.quickMenu = null;
+  s.showFiltered = false;
 }
 
 /** What this browser remembers about the active profile's usenet links (dead ones rank last). */
@@ -277,6 +331,47 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       return true;
     case "filter":
       state.sourceFilter = hit.node.dataset.base || null;
+      state.sourcePage = 0;
+      render();
+      return true;
+    case "source-sort": {
+      // Saved on this browser, as the apps do, so the next title opens in the same order.
+      const sort = sourceSortOf(hit.node.dataset.sort);
+      if (sort) {
+        updateSettings({ defaultSourceSort: sort });
+        state.sourcePage = 0;
+        render();
+      }
+      return true;
+    }
+    case "quick-menu": {
+      const menu = quickMenuOf(hit.node.dataset.menu);
+      if (menu) {
+        state.quickMenu = state.quickMenu === menu ? null : menu;
+        render();
+      }
+      return true;
+    }
+    case "quick-pick": {
+      const menu = quickMenuOf(hit.node.dataset.menu);
+      const next = menu ? pickQuickFacet(state.quickFilters, menu, hit.node.dataset.facet) : null;
+      if (next) {
+        state.quickFilters = next;
+        state.quickMenu = null;
+        state.sourcePage = 0;
+        render();
+      }
+      return true;
+    }
+    case "quick-reset":
+      state.quickFilters = NO_QUICK_FILTERS;
+      state.quickMenu = null;
+      state.sourcePage = 0;
+      render();
+      return true;
+    case "show-filtered":
+      state.showFiltered = !state.showFiltered;
+      if (state.showFiltered) state.showAllSources = true; // Show anyway opens the list it reveals
       state.sourcePage = 0;
       render();
       return true;
@@ -449,8 +544,9 @@ function episodeMetaRow(episode: Video, meta: MetaItem): string {
  *  the extra chips (Save / Share / Trailer), all one wrapping, equal-height row. */
 function heroActions(groups: RankedGroup[], extraActions: string): string {
   if (!state) return "";
-  const streamCount = groups.reduce((n, g) => n + g.streams.length, 0);
-  const top = best(groups, getSettings().sourceOrder, shownReleases());
+  const shownCount = streamCount(groups);
+  const settings = getSettings();
+  const top = best(groups, settings.sourceOrder, shownReleases(), settings.preferKeywords);
 
   if (!top && !state.streamsLoading) {
     return `<div class="hero-actions">
@@ -473,7 +569,7 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
     <button class="btn-primary" data-action="play-best">${icon("play")}<span>${watchText}</span></button>
     <button class="chip" data-action="toggle-picker" aria-expanded="${state.pickerOpen}">${icon("quality")}<span>Quality</span></button>
     <button class="chip${state.showAllSources ? " selected" : ""}" data-action="toggle-sources">${icon("sources")}<span>${
-      state.showAllSources ? "Hide sources" : `Sources · ${streamCount}`
+      state.showAllSources ? "Hide sources" : `Sources · ${shownCount}`
     }</span></button>
     <button class="chip" data-action="refresh-sources" ${state.streamsLoading ? "disabled" : ""}>Refresh sources</button>
     ${extraActions}</div>`;
@@ -482,8 +578,11 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
-  const top = best(groups, getSettings().sourceOrder, shownReleases());
+  const settings = getSettings();
+  const top = best(groups, settings.sourceOrder, shownReleases(), settings.preferKeywords);
   if (!top && !state.streamsLoading) {
+    const hidden = hiddenByFilters(shownReleases());
+    if (hidden > 0) return allHiddenNote(hidden, state.showFiltered);
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
     const explain = onlyTorrents
       ? `The only sources found are torrents, which the web app can't play on its own (no streaming
@@ -500,9 +599,8 @@ function streamStatusNote(groups: RankedGroup[]): string {
 /** The elevated panel holding the quality picker + the all-sources list, shown only when toggled open. */
 function streamPanel(groups: RankedGroup[]): string {
   if (!state || !(state.pickerOpen || state.showAllSources)) return "";
-  const streamCount = groups.reduce((n, g) => n + g.streams.length, 0);
   return `<div class="surface-card stream-panel">${qualityPicker(groups)}${
-    state.showAllSources ? sourceList(groups, streamCount) : ""
+    state.showAllSources ? sourceList(shownReleases()) : ""
   }</div>`;
 }
 
@@ -527,13 +625,21 @@ function qualityPicker(groups: RankedGroup[]): string {
   return `<div class="quality-panel"><span class="quality-eyebrow">Pick a quality</span><div class="quality-tiers">${chips}</div></div>`;
 }
 
-function sourceList(groups: RankedGroup[], total: number): string {
+/** The all-sources list: add-on chips, the order and list filters, the hidden count, then one page of rows in
+ *  the chosen order, across add-ons. */
+function sourceList(snapshot: ReleaseSnapshot): string {
   if (!state) return "";
+  const settings = getSettings();
+  const listed = listedGroups(snapshot);
+  const index = new SourceQuickFilterIndex(listed);
+  const shown = index.matchingGroups(state.quickFilters);
+  // An add-on the list filters leave empty drops out of the chips, unless it is the one chosen.
+  const chips = shown.filter((g) => g.streams.length > 0 || g.base === state!.sourceFilter);
   const filterBar =
-    groups.length > 1
+    listed.length > 1
       ? `<div class="source-filter">
-          <button class="chip${state.sourceFilter === null ? " selected" : ""}" data-action="filter" data-base="">All (${total})</button>
-          ${groups
+          <button class="chip${state.sourceFilter === null ? " selected" : ""}" data-action="filter" data-base="">All (${streamCount(shown)})</button>
+          ${chips
             .map(
               (g) =>
                 `<button class="chip${state!.sourceFilter === g.base ? " selected" : ""}" data-action="filter" data-base="${escapeHtml(
@@ -543,26 +649,38 @@ function sourceList(groups: RankedGroup[], total: number): string {
             .join("")}
         </div>`
       : "";
-  const visible = groups.filter((g) => state!.sourceFilter === null || g.base === state!.sourceFilter);
-  const page = paginateSourceRows(sourceRows(visible), state.sourcePage);
-  const rows = page.rows.map(({ group, stream, index }) => streamRow(group, stream, index)).join("");
+  const sort = sourceSortOf(settings.defaultSourceSort) ?? "best";
+  const tools = sourceTools({ sort, filters: state.quickFilters, menu: state.quickMenu, index });
+  const hidden = hiddenSourcesLine(hiddenByFilters(snapshot), state.showFiltered);
+  const visible = shown.filter((g) => state!.sourceFilter === null || g.base === state!.sourceFilter);
+  const page = paginateSourceRows(sortedSourceRows(sourceRows(visible), sort), state.sourcePage);
+  // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
+  const kept = state.showFiltered ? new Set(filteredGroups().flatMap((g) => g.streams)) : null;
+  const rows = page.rows
+    .map(({ group, stream, index: at }) => streamRow(group, stream, at, kept !== null && !kept.has(stream), settings.compactLabels))
+    .join("");
+  const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
+  const empty = !page.rows.length && narrowed
+    ? `<p class="muted small source-empty">No sources match these list filters. Choose All or Reset list filters.</p>`
+    : "";
   const pageNav = page.pageCount > 1
     ? `<nav class="source-filter source-pagination" aria-label="Source pages">
         <button class="chip" data-action="source-page" data-page="${page.page - 1}" ${page.page === 0 ? "disabled" : ""}>Previous</button>
         <span class="muted small" role="status">Sources ${page.first}–${page.last} of ${page.total}</span>
         <button class="chip" data-action="source-page" data-page="${page.page + 1}" ${page.page === page.pageCount - 1 ? "disabled" : ""}>Next</button>
       </nav>` : "";
-  return `${filterBar}<div class="streams">${rows}</div>${pageNav}`;
+  return `${filterBar}${tools}${hidden}<div class="streams">${rows}</div>${empty}${pageNav}`;
 }
 
 /** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */
-function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, release: string | null): string {
+function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean): string {
   const parts = [
     facts.quality ?? "",
     addon,
     isTorrent(stream) ? "Torrent" : "",
     facts.showsCached ? "Cached" : "",
     release ?? "",
+    hiddenByFilter ? "Hidden by your filters" : "",
     spokenRowFacts(facts),
     stream.name || stream.title || "",
     stream.description ?? "",
@@ -570,9 +688,11 @@ function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, r
   return parts.map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
 }
 
-/** One source row: quality, add-on, TORRENT and cached pills, the remembered usenet release, then range and
- *  audio (or a plain junk word), a quiet facts line, and the add-on's own name and description unchanged. */
-function streamRow(group: RankedGroup, stream: Stream, index: number): string {
+/** One source row: quality, add-on, TORRENT and cached pills, the remembered usenet release, Filtered when the
+ *  Streams settings would hide it, then range and audio (or a plain junk word), a quiet facts line, and the
+ *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
+ *  facts line already say something; its spoken label stays complete. */
+function streamRow(group: RankedGroup, stream: Stream, index: number, hiddenByFilter = false, compact = false): string {
   const facts = rowFacts(stream, rowViewerLanguage(getSettings().audioLang ?? ""));
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
@@ -583,17 +703,19 @@ function streamRow(group: RankedGroup, stream: Stream, index: number): string {
   const release = releaseText
     ? `<span class="qtag qtag-${releaseText === "Unavailable" ? "dead" : "played"}">${escapeHtml(releaseText)}</span>`
     : "";
+  const filtered = hiddenByFilter ? `<span class="qtag qtag-filtered">Filtered</span>` : "";
   const pills = facts.pills.map((pill) => `<span class="qtag">${escapeHtml(pill)}</span>`).join("");
   const factsLine = facts.factsLine ? `<span class="stream-facts">${escapeHtml(facts.factsLine)}</span>` : "";
+  const brief = compact && (!!facts.quality || !!facts.factsLine);
   const label = stream.name || stream.title;
-  const name = label ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
-  const desc = stream.description ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
-  const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText));
+  const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
+  const desc = stream.description && !brief ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
+  const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter));
   return `
-    <button class="stream" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" aria-label="${spoken}">
+    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" aria-label="${spoken}">
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text">
-        <span class="stream-meta">${quality}${badge}${torrentBadge}${cached}${release}${pills}</span>
+        <span class="stream-meta">${quality}${badge}${torrentBadge}${cached}${release}${filtered}${pills}</span>
         ${factsLine}${name}${desc}
       </span>
     </button>`;
@@ -881,7 +1003,7 @@ async function playStream(stream: Stream): Promise<void> {
   // Fallback chain: the chosen url first, then the decodable-audio-preferred pool (deduped). So an
   // undecodable-audio pick still starts where the user asked but can auto-advance to a source with sound.
   const ranked = rankedFiltered();
-  const pool = playbackFallbacks(ranked, getSettings().sourceOrder, releases())
+  const pool = playbackFallbacks(ranked, getSettings().sourceOrder, releases(), getSettings().preferKeywords)
     .map((s) => s.url)
     .filter((u): u is string => !!u && /^https?:\/\//i.test(u));
   const fallbacks = [stream.url, ...pool.filter((u) => u !== stream.url)];
@@ -949,18 +1071,19 @@ async function playEpisodeById(videoId: string): Promise<void> {
   state.sourceFilter = null;
   state.pickerOpen = false;
   state.pickerTier = null;
+  resetListSession(state);
   render();
   if (!await loadStreams(state.type, episode.id)) return;
-  const { preferredQuality, sourceOrder } = getSettings();
-  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder, releases());
+  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder, releases(), preferKeywords);
   if (top) await playStream(top);
 }
 
 async function playBest(): Promise<boolean> {
   if (!state) return true;
   // Honor the user's preferred-quality cap (Settings): the best stream at or under it, else the absolute best.
-  const { preferredQuality, sourceOrder } = getSettings();
-  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder, releases());
+  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder, releases(), preferKeywords);
   if (top) await playStream(top);
   return true;
 }
@@ -982,8 +1105,7 @@ async function playStreamRow(node: HTMLElement): Promise<boolean> {
   const base = node.dataset.base;
   const index = Number(node.dataset.index);
   if (Number.isNaN(index)) return true;
-  const groups = rankedFiltered(shownReleases());
-  const group = groups.find((g) => g.base === base);
+  const group = displayedGroups(shownReleases()).find((g) => g.base === base);
   const stream = group?.streams[index];
   if (stream) await playStream(stream);
   return true;
@@ -1025,6 +1147,7 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   state.sourceFilter = null;
   state.pickerOpen = false;
   state.pickerTier = null;
+  resetListSession(state);
   render();
   await loadStreams(state.type, episode.id);
   return true;
@@ -1041,6 +1164,7 @@ async function closeEpisode(): Promise<boolean> {
   state.sourceFilter = null;
   state.pickerOpen = false;
   state.pickerTier = null;
+  resetListSession(state);
   render();
   return true;
 }
