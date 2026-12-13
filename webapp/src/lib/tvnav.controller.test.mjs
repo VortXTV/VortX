@@ -1,0 +1,156 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { createFakeDom } from "./fixtures/fakeDom.mjs";
+
+// A game controller's choose, back and move presses (controllerNavigate). Unlike the TV remote keys these work in
+// the browser build too, so they never depend on the TV layer being on; only Back from Home leaves the app, and
+// only on a TV. Over the player only Back is handled for now. The player, router and DOM helpers are stand-ins
+// that record what was asked of them.
+
+const state = globalThis.__tvnavController = { open: false, surface: false, bar: false, route: "home", calls: [] };
+const mocks = {
+  "./player": `const s = globalThis.__tvnavController;
+    export const isPlayerOpen = () => s.open;
+    export const dismissPlayerSurface = () => { s.calls.push("surface"); const was = s.surface; s.surface = false; return was; };
+    export const close = () => { s.calls.push("close"); s.open = false; };`,
+  "./playerControls": `const s = globalThis.__tvnavController;
+    export const hidePlayerControls = () => { s.calls.push("bar"); const was = s.open && s.bar; s.bar = false; return was; };`,
+  "./router": `const s = globalThis.__tvnavController;
+    export const navigate = (route) => { s.calls.push("navigate:" + route.name); s.route = route.name; };
+    export const parseRoute = () => ({ name: s.route });`,
+  "./dom": "export const el = (id) => globalThis.document.getElementById(id);",
+};
+registerHooks({
+  resolve(specifier, context, next) {
+    if (mocks[specifier] && /\/tvnav\.ts(\?.*)?$/.test(context.parentURL ?? "")) {
+      return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+globalThis.HTMLElement = class extends EventTarget {};
+const dom = createFakeDom({ Base: globalThis.HTMLElement });
+globalThis.document = dom.document;
+dom.document.querySelector = (selector) => dom.document.documentElement.querySelector(selector);
+dom.document.querySelectorAll = (selector) => dom.document.documentElement.querySelectorAll(selector);
+globalThis.getComputedStyle = () => ({ visibility: "visible" });
+globalThis.MutationObserver = class { observe() {} };
+globalThis.requestAnimationFrame = () => 0;
+const exits = [];
+globalThis.window = { addEventListener() {}, close() { exits.push("close"); } };
+Object.defineProperty(globalThis, "navigator", { value: { userAgent: "Mozilla/5.0 (Macintosh) desktop browser" }, configurable: true });
+globalThis.location = { search: "" };
+globalThis.localStorage = { getItem: () => null };
+
+const browser = await import("./tvnav.ts");
+
+/** Home with a row of three posters, a search field and the tab bar. */
+function paint() {
+  dom.document.body.innerHTML = `
+    <header class="brandbar"><a class="brand" href="#/">VortX</a></header>
+    <main id="main">
+      <input id="search" class="search-input" type="search">
+      <a id="p1" class="poster" href="#/detail/1">One</a>
+      <a id="p2" class="poster" href="#/detail/2">Two</a>
+      <a id="p3" class="poster" href="#/detail/3">Three</a>
+    </main>
+    <div id="detail-host"><button id="play" class="btn-primary">Play</button></div>
+    <nav class="tabbar"><a id="tab-home" class="tab active" href="#/">Home</a></nav>`;
+  const at = (id, left, top) => {
+    dom.document.getElementById(id).getBoundingClientRect = () => ({ left, top, right: left + 100, bottom: top + 150, width: 100, height: 150 });
+  };
+  at("search", 0, 0);
+  at("p1", 0, 200);
+  at("p2", 120, 200);
+  at("p3", 240, 200);
+  at("tab-home", 0, 600);
+  at("play", 0, 0);
+  dom.document.activeElement = dom.document.body;
+}
+const reset = (next = {}) => {
+  Object.assign(state, { open: false, surface: false, bar: false, route: "home", calls: [] }, next);
+  exits.length = 0;
+  paint();
+};
+const focused = () => dom.document.activeElement.id;
+
+test("the first press seats focus on the first poster, then the D-pad walks the row", () => {
+  reset();
+  assert.equal(browser.controllerNavigate("moveRight"), true);
+  assert.equal(focused(), "p1", "nothing was focused, so the press seats focus");
+  browser.controllerNavigate("moveRight");
+  assert.equal(focused(), "p2");
+  browser.controllerNavigate("moveRight");
+  browser.controllerNavigate("moveRight");
+  assert.equal(focused(), "p3", "the end of the row stays put");
+  browser.controllerNavigate("moveDown");
+  assert.equal(focused(), "tab-home");
+  browser.controllerNavigate("moveUp");
+  assert.equal(focused(), "p1", "up from the tab lands in the same column");
+  browser.controllerNavigate("moveRight");
+  assert.equal(focused(), "p2");
+});
+
+test("choose activates the focused item, but the first choose only seats focus", () => {
+  reset();
+  const clicks = [];
+  dom.document.body.addEventListener("click", (event) => clicks.push(event.target.id));
+  assert.equal(browser.controllerNavigate("select"), true);
+  assert.deepEqual(clicks, [], "nothing is opened by a press that only found where focus starts");
+  assert.equal(focused(), "p1");
+  browser.controllerNavigate("select");
+  assert.deepEqual(clicks, ["p1"]);
+});
+
+test("in a text field left and right stay with the caret, up and down leave it", () => {
+  reset();
+  dom.document.getElementById("search").focus();
+  assert.equal(browser.controllerNavigate("moveLeft"), false);
+  assert.equal(browser.controllerNavigate("moveRight"), false);
+  assert.equal(focused(), "search");
+  assert.equal(browser.controllerNavigate("moveDown"), true);
+  assert.equal(focused(), "p1");
+});
+
+test("back leaves Detail, then heads Home, and in the browser never closes the app", () => {
+  reset({ route: "detail" });
+  dom.document.getElementById("detail-host").classList.add("active");
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(state.calls, ["navigate:home"]);
+  reset({ route: "settings" });
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(state.calls, ["navigate:home"]);
+  reset();
+  assert.equal(browser.controllerNavigate("back"), false, "Home has nowhere further back in a browser tab");
+  assert.deepEqual(exits, []);
+});
+
+test("over the player only back is used: a menu, then the bar, then the player", () => {
+  reset({ open: true, surface: true, bar: true });
+  for (const action of ["select", "moveUp", "moveDown", "moveLeft", "moveRight"]) {
+    assert.equal(browser.controllerNavigate(action), false, `${action} is left to the player`);
+  }
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.equal(browser.controllerNavigate("back"), true);
+  assert.deepEqual(state.calls, ["surface", "surface", "bar", "surface", "bar", "close"]);
+});
+
+test("actions the focus layer does not own are not claimed", () => {
+  reset();
+  for (const action of ["playPause", "seekForward", "sources", "tracks", "info", "next", "previous", "bogus"]) {
+    assert.equal(browser.controllerNavigate(action), false, action);
+  }
+});
+
+test("on a TV, back from Home leaves for the launcher like the remote", async () => {
+  globalThis.window.webOS = { platformBack: () => exits.push("platformBack") };
+  const tv = await import("./tvnav.ts?tv=1");
+  tv.initTvPlatform();
+  reset();
+  assert.equal(tv.controllerNavigate("back"), true);
+  assert.deepEqual(exits, ["platformBack"]);
+  delete globalThis.window.webOS;
+});
