@@ -1229,10 +1229,10 @@ struct CoreContinueWatchingRow: View {
         let decision = PreparedEpisodePickPolicy.upNextDecision(
             pick: pick, seriesID: item.id,
             finishedVideoID: item.state.videoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
-            stickyMatches: pick?.matchesChoice(
+            choice: PreparedEpisodePickPolicy.KeepSourceChoice(
                 addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
                 resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue
-            ) ?? false,
+            ),
             torrentsDisabled: PlaybackSettings.torrentsDisabled,
             now: Date(),
             activeIsKids: ProfileStore.activeIsKids()

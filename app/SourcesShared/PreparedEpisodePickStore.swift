@@ -60,6 +60,11 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
         stickyAddon == addon && stickyBingeGroup == bingeGroup && stickyAudioLanguage == audioLanguage
             && stickyResolution == resolution && matchesSource(sourceClass: watchedClass)
     }
+
+    func matchesChoice(_ choice: PreparedEpisodePickPolicy.KeepSourceChoice) -> Bool {
+        matchesChoice(addon: choice.addon, bingeGroup: choice.bingeGroup, audioLanguage: choice.audioLanguage,
+                      resolution: choice.resolution, watchedClass: choice.watchedClass)
+    }
 }
 
 enum PreparedEpisodePickPolicy {
@@ -73,8 +78,36 @@ enum PreparedEpisodePickPolicy {
     /// resume path, so it outlives the thirty-minute prepared-value limit, up to this bound.
     static let regenerableMaxAge: TimeInterval = 7 * 24 * 60 * 60
 
+    /// The series' manual source choice as it reads now (`SeriesSourceSticky.currentSnapshot`): the add-on,
+    /// release, language and resolution floor the binge keeps, and the watched class by its raw value.
+    struct KeepSourceChoice: Equatable, Sendable {
+        let addon: String?
+        let bingeGroup: String?
+        let audioLanguage: String?
+        let resolution: Int?
+        let watchedClass: String?
+    }
+
+    /// An Up next press. The pick must have been ranked under exactly `choice` (`matchesChoice`) and under the
+    /// active profile's Kids setting. Both checks run here and neither argument is optional, so a caller can
+    /// leave neither out.
+    static func upNextDecision(
+        pick: PreparedEpisodePick?,
+        seriesID: String,
+        finishedVideoID: String?,
+        choice: KeepSourceChoice,
+        torrentsDisabled: Bool,
+        now: Date,
+        activeIsKids: Bool
+    ) -> Decision {
+        upNextDecision(pick: pick, seriesID: seriesID, finishedVideoID: finishedVideoID,
+                       stickyMatches: pick?.matchesChoice(choice) ?? false, torrentsDisabled: torrentsDisabled,
+                       now: now, activeIsKids: activeIsKids)
+    }
+
     /// `activeIsKids` is the active profile's Kids setting. A pick ranked under another setting passed the
-    /// other content guard, so it is retired; nil skips the check for a caller that does not pass it.
+    /// other content guard, so it is retired; nil skips the check for a caller that does not pass it. Prefer
+    /// the `choice:` form above, which runs the keep-source and Kids checks itself.
     static func upNextDecision(
         pick: PreparedEpisodePick?,
         seriesID: String,
