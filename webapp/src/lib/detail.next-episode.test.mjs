@@ -112,6 +112,7 @@ test("the player's ask finds the next episode's sources once, opens no link and 
   const host = newHost();
   await watchEpisode(host, 1);
   const prepare = f.played[0].options.onPrepareNextEpisode;
+  assert.deepEqual(f.played[0].options.subtitleEpisode, { season: 1, episode: 1 });
   assert.equal(typeof prepare, "function");
   const before = host.innerHTML;
   prepare(); prepare(); await flush();
