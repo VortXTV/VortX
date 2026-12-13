@@ -95,7 +95,7 @@ export interface SourceToolsView {
   sort: SourceSort;
   filters: SourceQuickFilters;
   menu: QuickMenu | null;
-  /** The listed groups before the range and codec filters, for the counts. */
+  /** The listed groups before the range and codec filters, for the counts: only the chosen add-on's when one is. */
   index: SourceQuickFilterIndex<RankedGroup>;
 }
 

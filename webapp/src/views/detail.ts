@@ -650,7 +650,10 @@ function sourceList(snapshot: ReleaseSnapshot): string {
         </div>`
       : "";
   const sort = sourceSortOf(settings.defaultSourceSort) ?? "best";
-  const tools = sourceTools({ sort, filters: state.quickFilters, menu: state.quickMenu, index });
+  // The range and codec choices count what the list would show, so with one add-on chosen they count only its
+  // sources; the add-on chips above keep counting every add-on.
+  const scoped = state.sourceFilter === null ? index : new SourceQuickFilterIndex(listed.filter((g) => g.base === state!.sourceFilter));
+  const tools = sourceTools({ sort, filters: state.quickFilters, menu: state.quickMenu, index: scoped });
   const hidden = hiddenSourcesLine(hiddenByFilters(snapshot), state.showFiltered);
   const visible = shown.filter((g) => state!.sourceFilter === null || g.base === state!.sourceFilter);
   const page = paginateSourceRows(sortedSourceRows(sourceRows(visible), sort), state.sourcePage);
