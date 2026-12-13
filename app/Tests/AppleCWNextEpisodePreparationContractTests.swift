@@ -84,10 +84,21 @@ enum AppleCWNextEpisodePreparationContractTests {
         // Home starts the pick directly, decided at the press.
         expect(!home.contains("LastStreamStore.logResume(\"upNext\", libraryId: item.id, profileID: pid); return nil"),
                "Up next no longer always opens the detail page")
-        let entry = body(of: "private func preparedUpNextEntry(", in: home)
-        expect(entry.contains("PreparedEpisodePickPolicy.upNextDecision(") && entry.contains("activeIsKids:")
-            && entry.contains(".matchesChoice("),
-               "the shared decision runs with the keep-source and Kids checks")
+        // The press decision takes the series' current choice and the active Kids setting whole: the shared
+        // policy runs both checks (PreparedEpisodePickStoreTests), and its Kids argument is not optional.
+        let entry = squeezed(body(of: "private func preparedUpNextEntry(", in: home))
+        expect(entry.contains("let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)"),
+               "Home reads the series' live source choice, not a frozen ranking context")
+        expect(entry.contains("PreparedEpisodePickPolicy.upNextDecision( pick: pick, seriesID: item.id,"),
+               "Home runs the shared Up next decision for this series")
+        expect(entry.contains("choice: PreparedEpisodePickPolicy.KeepSourceChoice( addon: sticky.addon, "
+                + "bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage, resolution: sticky.resolution, "
+                + "watchedClass: sticky.watchedClass?.rawValue ),"),
+               "Home passes the whole keep-source choice: add-on, release, language, resolution floor and class")
+        expect(entry.contains("activeIsKids: ProfileStore.activeIsKids()"),
+               "Home passes the active profile's Kids setting")
+        expect(!entry.contains("stickyMatches:") && !entry.contains("activeIsKids: nil"),
+               "Home never decides the keep-source match itself or skips the Kids check")
         let start = body(of: "private func startPreparedUpNext(", in: home)
         expect(start.contains("openDetails(item)"), "a pick that no longer fits at the press opens the detail page")
         expect(start.contains("let lock = currentProfileLock()")
@@ -129,6 +140,11 @@ enum AppleCWNextEpisodePreparationContractTests {
             index = source.index(after: index)
         }
         return ""
+    }
+
+    /// The source with every run of whitespace made one space, so a pinned call reads the same however it wraps.
+    private static func squeezed(_ source: String) -> String {
+        source.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
     private static func occurrences(of needle: String, in source: String) -> Int {

@@ -190,6 +190,53 @@ struct PreparedEpisodePickStoreTests {
             "a pick with no recorded supplier proves nothing about the watched source"
         )
 
+        // The press decision: the keep-source check and the Kids check both run inside the shared policy, from
+        // the series' current choice and the active profile's Kids setting, so no caller can leave either out.
+        let watched = PreparedEpisodePickPolicy.KeepSourceChoice(
+            addon: "Addon", bingeGroup: "group-a", audioLanguage: "en", resolution: 1080, watchedClass: "instant"
+        )
+        func press(
+            _ value: PreparedEpisodePick?,
+            choice: PreparedEpisodePickPolicy.KeepSourceChoice = watched,
+            activeIsKids: Bool = false
+        ) -> PreparedEpisodePickPolicy.Decision {
+            PreparedEpisodePickPolicy.upNextDecision(
+                pick: value, seriesID: "tt0001", finishedVideoID: "tt0001:2:10", choice: choice,
+                torrentsDisabled: false, now: preparedAt.addingTimeInterval(60), activeIsKids: activeIsKids
+            )
+        }
+        expect(press(anchored) == .startDirectly, "a pick ranked under the current choice and Kids setting starts")
+        expect(press(nil) == .fallback("noPick"), "a press with no pick opens the detail page")
+        expect(press(anchored, activeIsKids: true) == .fallback("kids"),
+               "a press on a Kids profile never starts a pick ranked without the Kids guard")
+        var kidsAnchored = anchored
+        kidsAnchored.preparedForKids = true
+        expect(press(kidsAnchored, activeIsKids: true) == .startDirectly
+                   && press(kidsAnchored) == .fallback("kids"),
+               "a press checks the Kids setting both ways")
+        expect(
+            press(anchored, choice: .init(addon: "Other", bingeGroup: "group-a", audioLanguage: "en",
+                                          resolution: 1080, watchedClass: "instant")) == .fallback("stickyChanged")
+                && press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-b", audioLanguage: "en",
+                                                 resolution: 1080, watchedClass: "instant")) == .fallback("stickyChanged")
+                && press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-a", audioLanguage: "de",
+                                                 resolution: 1080, watchedClass: "instant")) == .fallback("stickyChanged"),
+            "a press after the add-on, release or language changed opens the detail page"
+        )
+        expect(
+            press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en",
+                                          resolution: 2160, watchedClass: "instant")) == .fallback("stickyChanged"),
+            "a press never starts a pick ranked under a lower resolution floor"
+        )
+        expect(
+            press(anchored, choice: .init(addon: "Addon", bingeGroup: "group-a", audioLanguage: "en",
+                                          resolution: 1080, watchedClass: "peerToPeer")) == .fallback("stickyChanged")
+                && press(instantTorrent) == .fallback("stickyChanged"),
+            "a press keeps the watched class: an instant series never starts a torrent pick"
+        )
+        expect(press(pick()) == .fallback("stickyChanged"),
+               "a press never starts a pick that cannot prove its supplier")
+
         // Only a link that outlives the player is kept for Up next.
         expect(
             PreparedEpisodePickPolicy.isPersistable(
