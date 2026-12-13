@@ -468,29 +468,6 @@ enum StreamRanking {
             keepInstantSource: keepInstantSource) : groups
         let groups = applyUserFilters(eligible, debridCachedHashes: debridCachedHashes)
         let pairs = playablePairs(groups)
-        let ordered: [CoreStream]
-        if SourcePreferences.reading.useAddonOrder {
-            // Mirror best()'s add-on-order branch EXACTLY: an applicable pin is the user's explicit
-            // "play THIS", so front the pinned stream ahead of add-on/list order. The URL de-dup below
-            // drops the pinned stream's second appearance, so candidates.first == best()'s winner.
-            if pin != nil, let hit = firstPinned(groups, pin: pin) {
-                ordered = [hit] + knownDeadLast(pairs.map { $0.stream })
-            } else {
-                ordered = knownDeadLast(pairs.map { $0.stream })
-            }
-        } else {
-            ordered = pairs.enumerated()
-                .map { (offset: $0.offset,
-                        stream: $0.element.stream,
-                        score: score($0.element.stream, debridCachedHashes: debridCachedHashes)
-                            + callerBonuses($0.element.stream, addon: $0.element.addon,
-                                            hint: hint, binge: binge, sticky: sticky,
-                                            stickyAuthoritative: stickyAuthoritative)
-                            + pinBonus($0.element.stream, addon: $0.element.addon, groupID: $0.element.groupID, pin: pin)
-                            + healthPenalty(addon: $0.element.addon, isUnhealthy: providerPenalty)) }
-                .sorted { $0.score != $1.score ? $0.score > $1.score : $0.offset < $1.offset }   // stable within ties
-                .map { $0.stream }
-        }
         // Only binge/preload and batch callers opt in. Source-list presentation and fresh auto-picks
         // retain their normal ordering. This partition orders only candidates that passed admission.
         // Batch downloads keep their existing fallback list.
@@ -534,8 +511,27 @@ enum StreamRanking {
                     instant: $0.instant, otherInstant: $1.instant
                 )
             }.map { $0.stream }
+        } else if SourcePreferences.reading.useAddonOrder {
+            // Mirror best()'s add-on-order branch EXACTLY: an applicable pin is the user's explicit
+            // "play THIS", so front the pinned stream ahead of add-on/list order. The URL de-dup below
+            // drops the pinned stream's second appearance, so candidates.first == best()'s winner.
+            if pin != nil, let hit = firstPinned(groups, pin: pin) {
+                releaseOrdered = [hit] + knownDeadLast(pairs.map { $0.stream })
+            } else {
+                releaseOrdered = knownDeadLast(pairs.map { $0.stream })
+            }
         } else {
-            releaseOrdered = ordered
+            releaseOrdered = pairs.enumerated()
+                .map { (offset: $0.offset,
+                        stream: $0.element.stream,
+                        score: score($0.element.stream, debridCachedHashes: debridCachedHashes)
+                            + callerBonuses($0.element.stream, addon: $0.element.addon,
+                                            hint: hint, binge: binge, sticky: sticky,
+                                            stickyAuthoritative: stickyAuthoritative)
+                            + pinBonus($0.element.stream, addon: $0.element.addon, groupID: $0.element.groupID, pin: pin)
+                            + healthPenalty(addon: $0.element.addon, isUnhealthy: providerPenalty)) }
+                .sorted { $0.score != $1.score ? $0.score > $1.score : $0.offset < $1.offset }   // stable within ties
+                .map { $0.stream }
         }
         var seenURLs = Set<String>()
         return releaseOrdered.filter { s in
