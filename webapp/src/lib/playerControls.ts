@@ -123,7 +123,14 @@ export interface PlayerControlsCtx {
   autoSkipMemory?: { get(): AutoSkipState; set(state: AutoSkipState): void };
   onSelectSubtitle: (track: TextTrack | null) => void;
   audioMenu?: () => { tracks: { label: string; active: boolean; choose: () => void }[]; reason: string };
-  subtitleMenu?: () => { tracks: TextTrack[]; reason: string };
+  subtitleMenu?: () => {
+    tracks: TextTrack[];
+    reason: string;
+    matches?: ReadonlyMap<TextTrack, {
+      origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined;
+    }>;
+  };
+  onRemoveSubtitle?: (track: TextTrack) => boolean;
   /** The subtitle timing for the Timing group: the machine, its status line and the app file it times. */
   timing?: () => TimingSnapshot | null;
   /** Ask for a timing change from the Timing group or a tool; false when nothing changed. */
@@ -191,11 +198,12 @@ function fmt(sec: number): string {
   return (h ? `${h}:` : "") + `${mm}:${String(s).padStart(2, "0")}`;
 }
 
-function menuItems(rows: Array<{ label: string; value: string; active: boolean }>, action: string, disabled = false): string {
+function menuItems(rows: Array<{ label: string; value: string; active: boolean; detail?: string }>, action: string, disabled = false): string {
   return rows
     .map(
       (r) =>
-        `<button class="pl-menu-item${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}>${escapeHtml(r.label)}</button>`,
+        `<button class="pl-menu-item${r.detail ? " pl-menu-two" : ""}${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}>${escapeHtml(r.label)}` +
+        (r.detail ? `<span class="pl-menu-detail">${escapeHtml(r.detail)}</span>` : "") + "</button>",
     )
     .join("");
 }
@@ -859,11 +867,36 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     const selection = ctx.subtitleMenu?.();
     const tracks = selection?.tracks ?? Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
+    // A slower file can insert ahead of the focused row. Follow the track, never the old slot.
+    if (focused && (focused.action === "player-subtitle" || focused.action === "player-subtitle-remove")) {
+      const next = tracks.indexOf(subtitleChoices[Number(focused.value)]);
+      focused.value = String(next);
+      if (next < 0) focused.action = "player-subtitle";
+    }
     subtitleChoices = tracks;
     const anyShowing = tracks.some((t) => t.mode === "showing");
-    const rows = [{ label: "Off", value: "-1", active: !anyShowing }].concat(
-      tracks.map((t, i) => ({ label: t.label || (t.language || `Track ${i + 1}`).toUpperCase(), value: String(i), active: t.mode === "showing" })),
-    );
+    const rows = menuItems([{ label: "Off", value: "-1", active: !anyShowing }], "player-subtitle") +
+      tracks.map((track, i) => {
+        const match = selection?.matches?.get(track);
+        const name = track.label || (track.language || `Track ${i + 1}`).toUpperCase();
+        const label = track.label && tracks.some(t => t !== track && t.label === track.label) ? `${name} (${i + 1})` : name;
+        const detail: string[] = [];
+        if (match) {
+          const language = (match.language ?? track.language)?.toUpperCase();
+          detail.push(match.origin, language && language !== "UND" ? language : "Language unknown");
+          if (match.forced) detail.push("Forced");
+          if (match.endSeconds !== undefined) {
+            detail.push("Original end " + fmt(match.endSeconds));
+            if (!ctx.live && Number.isFinite(video.duration) && video.duration > 0) {
+              detail.push((match.endSeconds > video.duration ? "past video end " : "video end ") + fmt(video.duration));
+            }
+          } else detail.push("Browser timing");
+        }
+        const remove = match?.local && ctx.onRemoveSubtitle
+          ? `<button type="button" class="pl-menu-item" role="menuitem" data-action="player-subtitle-remove" data-value="${i}" aria-label="Remove ${escapeHtml(label)} from this playback">Remove from this playback</button>`
+          : "";
+        return menuItems([{ label, value: String(i), active: track.mode === "showing", detail: detail.join(" · ") }], "player-subtitle") + remove;
+      }).join("");
     const active = timingSnapshot()?.active;
     repairTarget = !repairRetired && active?.track && (repair || hasRtl(active.cues))
       ? repair?.target ?? captureLegacyTarget(active.track) : null;
@@ -882,7 +915,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       ? `<button class="pl-menu-item" role="menuitem" data-action="player-subtitle-file">${escapeHtml(TIMING_COPY.R_ADD_FILE)}</button>`
       : "";
     subsMenu.innerHTML =
-      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${menuItems(rows, "player-subtitle")}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
+      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${rows}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
       legacy + timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
@@ -1039,10 +1072,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         if (!repair) showTimingNotice("This subtitle could not be repaired.");
       }
       buildSubsMenu();
-    } else if (action === "player-subtitle") {
+    } else if (action === "player-subtitle" || action === "player-subtitle-remove") {
+      if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;
       const track = subtitleChoices[Number(value)];
-      if (value === "-1") ctx.onSelectSubtitle(null);
-      else if (track && Array.from(video.textTracks).includes(track)) ctx.onSelectSubtitle(track);
+      const current = ctx.subtitleMenu?.();
+      if (value === "-1" && action === "player-subtitle") ctx.onSelectSubtitle(null);
+      else if (!track || !Array.from(video.textTracks).includes(track) || (current && !current.tracks.includes(track))) {
+        buildSubsMenu();
+        return;
+      } else if (action === "player-subtitle-remove") {
+        if (current?.matches?.get(track)?.local && ctx.onRemoveSubtitle?.(track)) {
+          showTimingNotice("Removed from this playback. Your file is unchanged.");
+        }
+        buildSubsMenu();
+        return;
+      } else ctx.onSelectSubtitle(track);
       closeMenus();
     } else if (action === "player-subtitle-file") {
       closeMenus();

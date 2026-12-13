@@ -92,6 +92,7 @@ class FakeVideo extends EventTarget {
   }
   #attached(element) {
     Object.assign(element.track, { kind: element.kind, language: element.srclang, label: element.label });
+    element.remove = () => { this.children = this.children.filter(child => child !== element); };
     return element;
   }
   trackLabelled(label) { return this.children.find((element) => element.label === label); }
@@ -465,6 +466,111 @@ function ownFile(name, content, { size, gate } = {}) {
 }
 const OWN_CUES = [[2_000, 3_000, "Mine one"], [9_500, 11_000, "Mine two"]];
 const settle = () => new Promise((done) => setTimeout(done, 20));
+
+test("the picker describes each source and removes only the viewer file from this play", async () => {
+  const url = "https://subs.test/picker/fr.srt";
+  serve(url, FILE_CUES);
+  const fallbacks = ["https://media.test/picker-one.mp4", "https://media.test/picker-two.mp4"];
+  await player.play(fallbacks[0], "Picker", { fallbacks,
+    subtitles: Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url, sourceNumber: 2 }]) });
+  const { ctx, video } = state.controls.at(-1);
+  await waitFor(() => video.trackLabelled("FR"), "the available add-on file attaches");
+  const external = video.trackLabelled("FR").track;
+  const embedded = new FakeTextTrack("forced", "fr");
+  video.builtins.push(embedded);
+  const earlier = deferred();
+  const pending = ctx.onSubtitleFile(ownFile("overlap.srt", srt(OWN_CUES), { gate: earlier.promise }));
+  const gate = deferred();
+  ctx.onSubtitleFile(ownFile("late.srt", srt(OWN_CUES), { gate: gate.promise }));
+  ctx.onSelectSubtitle(null);
+  gate.resolve();
+  await waitFor(() => video.trackLabelled("late.srt"), "the file remains selectable after Off");
+  const own = video.trackLabelled("late.srt");
+  const { tracks, matches } = ctx.subtitleMenu();
+  assert.deepEqual(tracks, [embedded, external, own.track]);
+  assert.equal(tracks.some(t => t.mode === "showing"), false, "the newer Off choice wins");
+  assert.equal(matches.get(embedded).origin, "Embedded");
+  assert.equal(matches.get(embedded).forced, true);
+  assert.equal(matches.get(external).origin, "Add-on 2");
+  assert.equal(matches.get(own.track).origin, "Your file");
+  assert.equal(matches.get(own.track).endSeconds, 11);
+  assert.equal(ctx.onRemoveSubtitle(embedded), false);
+  assert.equal(ctx.onRemoveSubtitle(external), false);
+  ctx.onSelectSubtitle(own.track);
+  video.currentTime = 19;
+  assert.equal(ctx.onRemoveSubtitle(own.track), true);
+  assert.equal(ctx.onRemoveSubtitle(own.track), false);
+  earlier.resolve();
+  await pending;
+  assert.equal(video.trackLabelled("overlap.srt"), undefined, "an older read cannot resurrect the removed file");
+  assert.equal(resolveObjectURL(own.src), undefined);
+  assert.equal(video.currentTime, 19);
+  assert.deepEqual(ctx.subtitleMenu().tracks, [embedded, external]);
+  ctx.onTryNextSource();
+  const retry = state.controls.at(-1);
+  await waitFor(() => retry.video.trackLabelled("FR"), "the provider file remains available on retry");
+  assert.equal(retry.video.trackLabelled("late.srt"), undefined);
+  assert.equal(retry.video.trackLabelled("FR").track.mode, "disabled", "Off survives retry");
+  retry.ctx.onSelectSubtitle(retry.video.trackLabelled("FR").track);
+  assert.equal(retry.video.trackLabelled("FR").track.mode, "showing");
+  player.close();
+});
+
+test("an old picker cannot remove the current viewer's file, and removing an inactive file leaves the choice alone", async t => {
+  let current = true;
+  const { registerCwSyncPusher } = await import("./store.ts");
+  registerCwSyncPusher(null, () => () => current);
+  t.after(() => { player.close(); registerCwSyncPusher(null); });
+  const fallbacks = ["https://media.test/local-one.mp4", "https://media.test/local-two.mp4"];
+  await player.play(fallbacks[0], "Viewer", { fallbacks, item: { id: "tt0000142", type: "movie", name: "Viewer" } });
+  const first = state.controls.at(-1);
+  first.ctx.onSubtitleFile(ownFile("first.srt", srt(OWN_CUES)));
+  await waitFor(() => first.video.trackLabelled("first.srt"), "first file");
+  first.ctx.onSubtitleFile(ownFile("second.srt", srt(FILE_CUES)));
+  await waitFor(() => first.video.trackLabelled("second.srt"), "second file");
+  first.ctx.onTryNextSource();
+  const retry = state.controls.at(-1);
+  const [a, b] = retry.video.textTracks;
+  assert.equal(first.ctx.onRemoveSubtitle(first.video.textTracks[0]), false);
+  assert.equal(first.ctx.onRemoveSubtitle(a), false);
+  assert.equal(retry.ctx.onRemoveSubtitle(a), true);
+  assert.equal(b.mode, "showing");
+  const { timing, onTimingAction } = retry.ctx; // Controls captured while this viewer still owns the play.
+  const step = { type: "step", deltaSeconds: 0.5 };
+  assert.equal(timing().active.track, b);
+  const before = [...values];
+  assert.equal(onTimingAction(step), true);
+  hooks.flushSubtitleTiming();
+  const saved = [...values];
+  assert.notDeepEqual(saved, before, "the open controls can save a real hand timing");
+  const snapshot = timing();
+  current = false;
+  assert.deepEqual(retry.ctx.subtitleMenu().tracks, []);
+  assert.equal(retry.ctx.onRemoveSubtitle(b), false);
+  assert.equal(timing(), null);
+  for (const action of [step, { type: "useOriginal" }, { type: "backToAutomatic" }]) {
+    assert.equal(onTimingAction(action), false);
+    assert.deepEqual([...values], saved, "no stale save or forget");
+    assert.equal(hooks.subtitleTimingSnapshot().state, snapshot.state);
+  }
+  assert.equal(b.mode, "showing");
+});
+
+test("an explicit match among identical add-on URLs keeps its listing identity across retry", async () => {
+  const url = "https://subs.test/picker/shared.srt";
+  serve(url, FILE_CUES);
+  const fallbacks = ["https://media.test/shared-one.mp4", "https://media.test/shared-two.mp4"];
+  await player.play(fallbacks[0], "Same", { fallbacks,
+    subtitles: Promise.resolve([1, 2].map(sourceNumber => ({ id: "same", lang: "fr", label: "FR", url, sourceNumber }))) });
+  const first = state.controls.at(-1);
+  await waitFor(() => first.video.children.length === 2, "both files attach");
+  first.ctx.onSelectSubtitle(first.video.children[1].track);
+  first.ctx.onTryNextSource();
+  const retry = state.controls.at(-1);
+  await waitFor(() => retry.video.children.length === 2, "both files return");
+  assert.deepEqual(retry.video.textTracks.map(t => t.mode), ["disabled", "showing"]);
+  player.close();
+});
 
 test("an own file shows at once, takes timing, survives a source fallback, and is gone when the title ends", async () => {
   serve("https://subs.test/i/fr.srt", FILE_CUES);
@@ -861,6 +967,7 @@ test("ZIP choices require a menu selection, keep their own timing and restore th
     await waitFor(() => first.refreshes > 0, "archive response settled");
     const menu = first.ctx.subtitleMenu();
     assert.deepEqual(menu.tracks.map(t => t.label), names);
+    assert.ok(menu.tracks.every(t => menu.matches.get(t).origin === "Add-on · ZIP" && !menu.matches.get(t).local));
     assert.match(menu.reason, /choose/i);
     assert.deepEqual(menu.tracks.map(t => t.mode), ["disabled", "disabled"]);
     first.ctx.onSelectSubtitle(menu.tracks[1]);
