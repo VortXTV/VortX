@@ -26,6 +26,7 @@ internal object NativeNzbInputs {
         return ordered
     }
 
+    // Ingest keeps all configured entries. Dropping one here would erase the reason to deny a cloud create.
     fun servers(values: List<String>): List<String> {
         require(values.size <= MAX_SERVERS) { "Too many NNTP servers" }
         values.forEach { raw ->
@@ -55,21 +56,34 @@ internal object NativeNzbInputs {
         return (0 until array.length()).map { array.opt(it) as? String ?: throw IllegalArgumentException("Invalid Usenet array entry") }
     }
 
-    fun saved(values: List<UsenetProviderServer>): List<String> = servers(values.filter { it.enabled }.map { server ->
-        require(server.isValid) { "Invalid saved NNTP server" }
-        val credentials = server.credentials
-        val user = encode(credentials.username)
-        val password = encode(credentials.password)
-        "${if (credentials.useSSL) "nntps" else "nntp"}://$user:$password@${credentials.host.trim()}:${credentials.port}/${credentials.maxConnections}"
-    })
+    /** Plain anonymous NNTP remains valid. Any user info, including an empty or encoded login, requires TLS. */
+    fun eligibleServers(values: List<String>): List<String> = servers(values).filter { raw ->
+        val endpoint = uri(raw)
+        endpoint.rawUserInfo == null || endpoint.scheme.equals("nntps", ignoreCase = true)
+    }
 
-    /**
-     * The saved providers a release lookup names: each enabled one that is valid, at most [MAX_SERVERS]. Unlike
-     * [saved] (a create, which must not run with a provider missing), one broken entry never hides the rest.
-     */
-    fun lookupServers(values: List<UsenetProviderServer>): List<String> = values.filter { it.enabled }
-        .mapNotNull { server -> runCatching { saved(listOf(server)).single() }.getOrNull() }
-        .take(MAX_SERVERS)
+    fun savedLoginBlock(read: UsenetProviderRead?): UsenetLoginBlock? = when (read) {
+        is UsenetProviderRead.UnavailableOrCorrupt -> UsenetLoginBlock.STORE_UNAVAILABLE
+        is UsenetProviderRead.Available -> UsenetLoginBlock.TLS_REQUIRED.takeIf {
+            read.servers.enabledServers.any { !it.isValid }
+        }
+        is UsenetProviderRead.Missing, null -> null
+    }
+
+    fun saved(values: List<UsenetProviderServer>): List<String> {
+        val enabled = values.filter { it.enabled }
+        require(enabled.size <= MAX_SERVERS && enabled.all { it.isReadable }) { "Invalid saved NNTP server" }
+        return servers(enabled.filter { it.useSSL }.map { server ->
+            val user = encode(server.username)
+            val password = encode(server.password)
+            "nntps://$user:$password@${server.host.trim()}:${server.port}/${server.maxConnections}"
+        })
+    }
+
+    /** A subset can play, but cannot prove that the release is missing everywhere. */
+    fun lookupServers(values: List<UsenetProviderServer>): List<String> =
+        if (values.any { it.enabled && !it.isValid }) emptyList()
+        else runCatching { saved(values) }.getOrDefault(emptyList())
 
     private fun uri(raw: String): URI {
         require(raw.isNotEmpty() && raw.length <= 8192 && raw.none { it.isWhitespace() || it.isISOControl() }) { "Invalid Usenet URL" }

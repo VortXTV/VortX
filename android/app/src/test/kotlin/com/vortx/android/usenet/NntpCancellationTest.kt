@@ -7,9 +7,16 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class NntpCancellationTest {
+    @Test fun plainLoginIsRejectedBeforeAnySocketCanBeOpened() {
+        assertThrows(IllegalArgumentException::class.java) {
+            NntpClient("127.0.0.1", 119, "user", "secret", useSSL = false)
+        }
+    }
+
     @Test
     fun `closing NntpClient interrupts a stalled TLS handshake`() {
         ServerSocket(0).use { server ->

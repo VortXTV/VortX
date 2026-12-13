@@ -14,6 +14,7 @@ import com.vortx.android.usenet.NativeNzbInputs
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.UsenetFallbackCreates
+import com.vortx.android.usenet.UsenetLoginBlock
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.engine.VortxServer
 import kotlinx.coroutines.CancellationException
@@ -327,6 +328,7 @@ internal class DebridCoordinator(
             fileIdx,
             episode,
             owner,
+            allowCreate = NativeNzbInputs.savedLoginBlock(usenetProviderStore?.snapshot(owner)) == null,
         )
             .also {
                 if (!keys.isCurrent(owner)) {
@@ -411,6 +413,7 @@ internal class DebridCoordinator(
                     mirrors = candidate.usenetUrls,
                     addonServers = candidate.orderedUsenetServers,
                     savedServers = NativeNzbInputs.saved((providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()),
+                    savedLoginBlock = NativeNzbInputs.savedLoginBlock(providerRead),
                     confirmedCached = confirmedUsenetURLs,
                     torBoxConfigured = keys.isConfigured(DebridService.TOR_BOX, owner),
                     timeoutMs = usenetRouteTimeoutMs(usenetWait),
@@ -465,10 +468,16 @@ internal class DebridCoordinator(
         // after each has proven a usable progressive prefix do we return a local URL. TorBox cloud remains a
         // final fallback; a bare configured account never becomes a fake cache hit or a blank local URL.
         if (!candidate.hasDirectUrl && !candidate.nzbUrl.isNullOrBlank()) {
-            if (confirmedUsenetURLs != null && candidate.nzbUrl !in confirmedUsenetURLs) return null
             var nativeFailure: Throwable? = null
             val providerStore = usenetProviderStore
             val providerRead = providerStore?.snapshot(owner)
+            val loginBlock = NativeNzbInputs.savedLoginBlock(providerRead) ?: UsenetLoginBlock.TLS_REQUIRED.takeIf {
+                NativeNzbInputs.eligibleServers(candidate.orderedUsenetServers).size != candidate.orderedUsenetServers.size
+            }
+            if (confirmedUsenetURLs != null && candidate.nzbUrl !in confirmedUsenetURLs) {
+                if (loginBlock != null) throw NativeNzbTransport.Unavailable(loginBlock.reason)
+                return null
+            }
             if (providerStore != null && providerRead is UsenetProviderRead.Available) {
                 try {
                     val result = UsenetProviderFallbackPolicy.firstReady(
@@ -529,6 +538,7 @@ internal class DebridCoordinator(
                         val url = resolver.resolveUsenet(
                             candidate.nzbUrl, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx, episode,
                             owner,
+                            allowCreate = loginBlock == null,
                         )
                         if (!keys.isCurrent(owner)) return@withTimeoutOrNull null
                         DebridPlaybackRef(
@@ -544,6 +554,9 @@ internal class DebridCoordinator(
                 }
                 if (torBoxResult != null) return torBoxResult
                 if (torBoxFailure == null) torBoxFailure = DebridResolver.DebridException.NotReady
+            }
+            if (loginBlock != null && (torBoxFailure == null || torBoxFailure === DebridResolver.DebridException.NotCached)) {
+                throw NativeNzbTransport.Unavailable(loginBlock.reason)
             }
             if (nativeFailure != null && torBoxFailure == null && !keys.isConfigured(DebridService.TOR_BOX, owner)) {
                 throw nativeFailure

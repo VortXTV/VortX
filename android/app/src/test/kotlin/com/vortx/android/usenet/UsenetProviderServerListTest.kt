@@ -13,6 +13,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UsenetProviderServerListTest {
+    @Test fun repairablePlainRowsPreserveOrderWithoutHidingTheFirstEligibleLogin() {
+        val blocked = server("old").copy(port = 119, useSSL = false)
+        val off = server("off", enabled = false)
+        val secure = server("secure")
+        val original = UsenetProviderServerList(servers = listOf(blocked, off, secure))
+        val decoded = requireNotNull(UsenetProviderServerList.decode(original.toJson().toString()))
+        assertEquals(original, decoded)
+        assertEquals(listOf("old", "secure"), decoded.enabledServers.map { it.id })
+        assertEquals(secure.credentials, decoded.firstEnabledCredentials)
+        assertFalse(decoded.enabledServers.first().isValid)
+        assertFalse(UsenetProviderServerList.isValid(decoded))
+        assertEquals(null, UsenetProviderServerList.decode(original.copy(servers = listOf(blocked, blocked)).toJson().toString()))
+        for (bad in listOf(blocked.copy(username = ""), blocked.copy(password = ""), blocked.copy(host = "bad/path"),
+            blocked.copy(port = 65536), blocked.copy(maxConnections = 101), blocked.copy(name = ""), blocked.copy(id = ""))) {
+            val invalid = original.copy(servers = listOf(bad.copy(enabled = false), secure))
+            assertEquals(null, UsenetProviderServerList.decode(invalid.toJson().toString()))
+        }
+    }
+
     @Test fun `owner transaction serializes concurrent snapshot and save without lock inversion`() {
         val credentialOwnerLock = Any()
         val documentLock = Any()
@@ -66,10 +85,34 @@ class UsenetProviderServerListTest {
         val second = server("second")
         val saved = UsenetProviderServerList(servers = listOf(first, second))
         val edited = saved.copy(servers = saved.servers.map { server ->
-            if (server.id == first.id) server.copy(name = "Renamed", host = "renamed.example") else server
+            if (server.id == first.id) server.editedForTls("Renamed", server.host, server.port, "", "", server.maxConnections)
+            else server
         })
         assertEquals(listOf("first", "second"), edited.servers.map { it.id })
         assertEquals("secret-first", edited.servers.first().password)
+        assertEquals(second, edited.servers.last())
+        val changed = first.editedForTls("Renamed", "renamed.example", first.port, first.username, "", first.maxConnections)
+        assertFalse(changed.isValid)
+        assertTrue(changed.password.isEmpty())
+        val confirmed = first.editedForTls("Renamed", "renamed.example", first.port, first.username, "replacement", first.maxConnections)
+        assertTrue(confirmed.isValid)
+        assertEquals(first.id, confirmed.id)
+        assertEquals("replacement", confirmed.password)
+    }
+
+    @Test fun legacySaveTargetsTheSameEligibleRowAsLoadBeforeRepairingABlockedOnlyList() {
+        val disabled = server("disabled", enabled = false)
+        val plain = server("old").copy(useSSL = false, port = 119)
+        val active = server("active")
+        val other = server("other")
+        val mixed = UsenetProviderServerList(servers = listOf(disabled, plain, active, other))
+        assertEquals(active.credentials, mixed.firstEnabledCredentials)
+        assertEquals(active, mixed.legacySaveTarget)
+        val blockedOnly = mixed.copy(servers = listOf(disabled, plain))
+        assertEquals(null, blockedOnly.firstEnabledCredentials)
+        assertEquals(plain, blockedOnly.legacySaveTarget)
+        assertEquals(disabled, mixed.copy(servers = listOf(disabled)).legacySaveTarget)
+        assertEquals(null, mixed.copy(servers = emptyList()).legacySaveTarget)
     }
 
     @Test fun `nonempty corrupt or unsupported version never decodes as empty`() {

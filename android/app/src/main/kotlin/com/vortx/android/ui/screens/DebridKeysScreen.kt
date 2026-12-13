@@ -54,7 +54,11 @@ import com.vortx.android.ui.theme.VortXTheme
 internal const val DEBRID_STORAGE_UNAVAILABLE_STATUS = "Secure storage unavailable"
 
 internal fun UsenetProviderRead.editorStatus(): String = when (this) {
-    is UsenetProviderRead.Available -> if (servers.firstEnabledCredentials != null) "Configured (credentials redacted)" else "Not configured"
+    is UsenetProviderRead.Available -> when {
+        servers.enabledServers.any { !it.useSSL } -> "Configured. Edit unencrypted entries in Usenet servers to use TLS."
+        servers.firstEnabledCredentials != null -> "Configured (credentials redacted)"
+        else -> "Not configured"
+    }
     is UsenetProviderRead.Missing -> "Not configured"
     is UsenetProviderRead.UnavailableOrCorrupt -> DEBRID_STORAGE_UNAVAILABLE_STATUS
 }

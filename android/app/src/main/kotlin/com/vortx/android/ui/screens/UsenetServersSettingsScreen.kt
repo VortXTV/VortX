@@ -25,20 +25,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.vortx.android.R
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderServer
 import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.usenet.UsenetReleaseMemory
+import com.vortx.android.usenet.editedForTls
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
 /**
  * Reusable phone settings content for encrypted saved NNTP servers. It deliberately takes a constructed
  * [UsenetProviderStore] and an [onBack] callback: navigation remains owned by the app settings roots.
- * Only the redacted endpoint summary is rendered. Editing with a blank username/password preserves it.
+ * Only the redacted endpoint summary is rendered. Saved logins stay bound to the server being edited.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,6 +62,8 @@ internal fun UsenetServersSettingsScreen(
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var connections by remember { mutableStateOf("4") }
+    val editing = renderedServers.firstOrNull { it.id == editingId }
+    val needsLogin = stringResource(R.string.usenet_tls_reenter)
 
     fun clearEditor() {
         editingId = null; name = ""; host = ""; port = "563"; username = ""; password = ""; connections = "4"
@@ -92,25 +97,22 @@ internal fun UsenetServersSettingsScreen(
         if (!isRenderedCurrent()) return
         editingId = server.id
         name = server.name; host = server.host; port = server.port.toString(); connections = server.maxConnections.toString()
-        // Do not re-render either credential. Blank retains the encrypted value on save.
+        // Never load a saved login into either input field.
         username = ""; password = ""
         message = null
     }
     fun saveEditor() {
         if (!isRenderedCurrent()) return
-        val existing = renderedServers.firstOrNull { it.id == editingId }
-        val candidate = UsenetProviderServer(
-            id = existing?.id ?: java.util.UUID.randomUUID().toString(),
-            name = name.trim(), host = host.trim(), port = port.toIntOrNull() ?: 0,
-            username = username.ifBlank { existing?.username.orEmpty() },
-            password = password.ifBlank { existing?.password.orEmpty() },
-            maxConnections = connections.toIntOrNull() ?: 0,
-            useSSL = true,
-            enabled = existing?.enabled ?: true,
+        val existing = editing
+        if (existing?.id != editingId) return
+        val candidate = existing.editedForTls(
+            name, host, port.toIntOrNull() ?: 0, username, password, connections.toIntOrNull() ?: 0,
         )
         if (!candidate.isValid) {
             message = if (existing == null && (username.isBlank() || password.isBlank())) {
                 "A new server needs a username and password."
+            } else if (candidate.username.isEmpty() || candidate.password.isEmpty()) {
+                needsLogin
             } else {
                 "Enter a name, a valid host, port, and 1–100 connections. TLS is required."
             }
@@ -144,12 +146,13 @@ internal fun UsenetServersSettingsScreen(
             Text("Servers are tried from top to bottom. TLS credentials stay encrypted on this device and are never displayed.")
             message?.let { Text(it) }
             renderedServers.forEachIndexed { index, server ->
+                if (!server.useSSL) Text(stringResource(R.string.usenet_tls_blocked))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f)) {
                         Text(server.redactedSummary)
                         Text("Priority ${index + 1}")
                     }
-                    Switch(checked = server.enabled, onCheckedChange = { enabled ->
+                    Switch(checked = server.enabled, enabled = server.useSSL || server.enabled, onCheckedChange = { enabled ->
                         persist(renderedServers.map { if (it.id == server.id) it.copy(enabled = enabled) else it })
                     })
                     TextButton(onClick = { edit(server) }) { Text("Edit") }
@@ -163,14 +166,29 @@ internal fun UsenetServersSettingsScreen(
                 }
             }
             Text(if (editingId == null) "Add server" else "Edit server")
+            if (editing?.useSSL == false) {
+                Text(stringResource(R.string.usenet_tls_repair))
+                if (editing.port == 119 && port == "119") {
+                    TextButton(onClick = {
+                        if (isRenderedCurrent() && editingId == editing.id) port = "563"
+                    }) { Text(stringResource(R.string.usenet_tls_use_563)) }
+                }
+            }
+            if (editing != null) Text(stringResource(R.string.usenet_tls_edit_hint))
             OutlinedTextField(name, { if (isRenderedCurrent()) name = it }, label = { Text("Name") }, modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             OutlinedTextField(host, { if (isRenderedCurrent()) host = it }, label = { Text("Host") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             OutlinedTextField(port, { if (isRenderedCurrent()) port = it }, label = { Text("Port") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
-            OutlinedTextField(username, { if (isRenderedCurrent()) username = it }, label = { Text(if (editingId == null) "Username" else "Username (blank keeps saved)") }, modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
-            OutlinedTextField(password, { if (isRenderedCurrent()) password = it }, label = { Text(if (editingId == null) "Password" else "Password (blank keeps saved)") }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
+            OutlinedTextField(username, { if (isRenderedCurrent()) username = it }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
+            OutlinedTextField(password, { if (isRenderedCurrent()) password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             OutlinedTextField(connections, { if (isRenderedCurrent()) connections = it }, label = { Text("Connections") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = ::saveEditor, enabled = renderedOwner != null) { Text(if (editingId == null) "Add server" else "Save changes") }
+                Button(onClick = ::saveEditor, enabled = renderedOwner != null) {
+                    Text(when {
+                        editing == null -> "Add server"
+                        !editing.useSSL -> stringResource(R.string.usenet_tls_save)
+                        else -> "Save changes"
+                    })
+                }
                 if (editingId != null) TextButton(onClick = { if (isRenderedCurrent()) clearEditor() }) { Text("Cancel") }
             }
             UsenetReleaseMemory.installed()?.let { memory ->
