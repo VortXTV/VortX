@@ -9,7 +9,12 @@ enum SourceQuickFilterPolicy {
         var confirmedCacheOnly = false
         var range: Range?
         var codec: Codec?
-        var isActive: Bool { confirmedCacheOnly || range != nil || codec != nil }
+        /// The typed source search. It is part of the list filters, so Reset clears it, and it is never
+        /// remembered: a new title always opens with an empty search.
+        var search: SourceSearch.Query = .empty
+        var isActive: Bool { confirmedCacheOnly || range != nil || codec != nil || search.isActive }
+        /// The chips alone, without the search: what Remember filters may keep for the next title.
+        var pills: Selection { Selection(confirmedCacheOnly: confirmedCacheOnly, range: range, codec: codec) }
     }
     struct Row: Identifiable, Equatable, Sendable {
         let id: UUID
@@ -20,6 +25,7 @@ enum SourceQuickFilterPolicy {
         fileprivate let codecs: Set<Codec>
         fileprivate let cacheHash: String?
         fileprivate let cacheURLs: [String]
+        fileprivate let search: SourceSearch.Document
     }
     struct Group: Identifiable, Equatable, Sendable {
         let group: CoreStreamSourceGroup
@@ -57,7 +63,10 @@ enum SourceQuickFilterPolicy {
 
         /// Called once in SourceListModel's existing detached rebuild, never from a View body.
         /// Reuse IDs by full record before filtering/sorting, including across changed ranking order.
-        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, reportedTags: (CoreStream) -> [String]) {
+        /// `searchLabel` is the row's quality label for search ("Other" adds nothing); the reported tags
+        /// are parsed once and serve both the chips and the search words.
+        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, reportedTags: (CoreStream) -> [String],
+             searchLabel: (CoreStream) -> String = { _ in "Other" }) {
             var priorIDs: [RecordKey: [UUID]] = [:]
             for group in previous?.groups ?? [] {
                 for row in group.rows {
@@ -72,7 +81,8 @@ enum SourceQuickFilterPolicy {
                     used[key] = occurrence + 1
                     let previous = priorIDs[key] ?? []
                     let id = occurrence < previous.count ? previous[occurrence] : UUID()
-                    let tags = Set(reportedTags(stream))
+                    let reported = reportedTags(stream)
+                    let tags = Set(reported)
                     var ranges = Set(Range.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
                     var codecs = Set(Codec.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
                     if ranges.isEmpty { ranges.insert(.unknown) }
@@ -80,7 +90,9 @@ enum SourceQuickFilterPolicy {
                     return Row(id: id,
                         addon: group.addon, groupID: group.id, stream: stream, ranges: ranges, codecs: codecs,
                         cacheHash: stream.isUsenet ? nil : stream.infoHash?.lowercased(),
-                        cacheURLs: stream.isUsenet ? stream.usenetURLs : [])
+                        cacheURLs: stream.isUsenet ? stream.usenetURLs : [],
+                        search: SourceSearch.document(addon: group.addon, stream: stream,
+                                                      qualityLabel: searchLabel(stream), tags: reported))
                 }
                 return Group(group: group, rows: rows)
             }
@@ -95,6 +107,7 @@ enum SourceQuickFilterPolicy {
                     return (!selection.confirmedCacheOnly || confirmed)
                         && (selection.range.map(row.ranges.contains) ?? true)
                         && (selection.codec.map(row.codecs.contains) ?? true)
+                        && (!selection.search.isActive || SourceSearch.matches(selection.search, row.search))
                 }
                 guard !rows.isEmpty else { return nil }
                 return Group(group: .init(id: group.group.id, addon: group.group.addon, streams: rows.map(\.stream)), rows: rows)
@@ -107,9 +120,12 @@ enum SourceQuickFilterPolicy {
         private(set) var index = Index.empty
         private(set) var selection = Selection()
         private(set) var groups: [Group] = []
-        mutating func install(_ index: Index, resetSelection: Bool, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
+        /// A reset (new title, profile or account scope) starts from `restoring`: the remembered chips when
+        /// Remember filters is on, otherwise nothing. A search never survives a reset.
+        mutating func install(_ index: Index, resetSelection: Bool, restoring: Selection = .init(),
+                              cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
             self.index = index
-            if resetSelection { selection = .init() }
+            if resetSelection { selection = restoring.pills }
             refresh(cachedHashes: cachedHashes, cachedUsenetURLs: cachedUsenetURLs)
         }
         mutating func select(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {

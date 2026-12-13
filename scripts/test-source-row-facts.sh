@@ -18,6 +18,7 @@ export SWIFT_MODULE_CACHE_PATH="$dir/mc"
   app/SourcesShared/SourceTitleMatch.swift \
   app/SourcesShared/UsenetStreamValidation.swift \
   app/SourcesShared/SourceSettlementPolicy.swift \
+  app/SourcesShared/SourceSearch.swift \
   app/SourcesShared/SourceQuickFilterPolicy.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/Tests/SourceRowFactsTests.swift \

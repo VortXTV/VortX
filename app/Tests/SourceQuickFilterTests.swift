@@ -125,6 +125,30 @@ enum SourceQuickFilterTests {
         session.refresh(cachedHashes: ["abc"], cachedUsenetURLs: [])
         expect(session.displayed(scopeIsCurrent: true, cacheIsCurrent: true).isEmpty,
                "late cache event after source retirement cannot resurrect rows")
+        // Search is one more list filter over the same rows: exact records, ids and order, no reparse.
+        let searched = index.project(.init(search: .init("HDR10")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(searched.count == 1 && searched[0].rows.map(\.id) == [all[0].rows[3].id, all[0].rows[4].id]
+                   && searched[0].group.streams == [second, usenet],
+               "search keeps the exact retained records, their row identities and their order")
+        let byAddon = index.project(.init(search: .init("two")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(byAddon.map(\.id) == ["two"] && byAddon[0].rows[0].id == all[1].rows[0].id, "add-on name is searchable")
+        let combined = index.project(.init(range: .dv, search: .init("SAME")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(combined.map(\.id) == ["one", "two"] && combined.allSatisfy { $0.group.streams == [first] },
+               "search intersects the chips")
+        expect(index.project(.init(search: .init("same")), cachedHashes: [], cachedUsenetURLs: [])[0].group.streams == [first, second],
+               "search preserves ranked order")
+        expect(index.project(.init(search: .init("  -  ")), cachedHashes: [], cachedUsenetURLs: []).map(\.group) == original,
+               "punctuation alone is no search")
+        expect(index.project(.init(search: .init("hevc av1")), cachedHashes: [], cachedUsenetURLs: []).isEmpty,
+               "every term must match one row")
+        expect(tagCalls == 7, "searching never reparses reported tags")
+        var searchSession = SourceQuickFilterPolicy.Session()
+        searchSession.install(index, resetSelection: true, cachedHashes: [], cachedUsenetURLs: [])
+        searchSession.select(.init(codec: .hevc, search: .init("same")), cachedHashes: [], cachedUsenetURLs: [])
+        searchSession.install(reversed, resetSelection: false, cachedHashes: [], cachedUsenetURLs: [])
+        expect(searchSession.selection.search == .init("same"), "a same-title rebuild keeps the typed search")
+        searchSession.install(index, resetSelection: true, restoring: searchSession.selection, cachedHashes: [], cachedUsenetURLs: [])
+        expect(searchSession.selection == .init(codec: .hevc), "a new title restores remembered chips but never the search")
         expect(!TVDetailSourceColumnFocusPolicy.filterBarOwnsUpEscape(groupsCount: 1), "legacy single-group focus unchanged")
         expect(TVDetailSourceColumnFocusPolicy.filterBarOwnsUpEscape(groupsCount: 1, hasQuickFilters: true),
                "quick filters own the single-group top boundary")
