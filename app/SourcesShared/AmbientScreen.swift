@@ -1,7 +1,10 @@
-#if os(tvOS)
 import SwiftUI
+#if os(iOS) || os(tvOS)
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
+#elseif os(macOS)
+import AppKit
+#endif
 
 private struct AmbientShowingKey: EnvironmentKey {
     static let defaultValue = false
@@ -14,6 +17,7 @@ extension EnvironmentValues {
     }
 }
 
+#if os(tvOS)
 /// Watches the remote while the shell is on screen and decides when the ambient screen appears, using the pure
 /// rules in `AmbientIdle`. Owned once by `RootView`, which feeds it what blocks ambient (playback, the profile
 /// picker or a PIN, a covered shell, the app in the background) and every press the window sees.
@@ -404,4 +408,374 @@ private struct AmbientSlideView: View {
         }
     }
 }
+#endif
+
+#if os(iOS) || os(macOS)
+/// A positive signal from the visible Home landing page. No viewing history
+/// or title information is needed for the private clock.
+struct BrowseAmbientViewer: Equatable, Sendable {
+    let profile: UUID
+    let credentials: UInt64
+}
+
+struct BrowseAmbientHomeKey: PreferenceKey {
+    static let defaultValue: BrowseAmbientViewer? = nil
+    static func reduce(value: inout BrowseAmbientViewer?, nextValue: () -> BrowseAmbientViewer?) {
+        value = nextValue() ?? value
+    }
+}
+
+struct BrowseAmbientSettings: View {
+    @AppStorage(AmbientIdle.enabledKey) private var enabled = AmbientIdle.enabledDefault
+    @AppStorage(AmbientIdle.delayKey) private var delay = AmbientIdle.delayDefaultMinutes
+
+    static var supported: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        true
+        #endif
+    }
+
+    var body: some View {
+        if Self.supported {
+            Toggle("Ambient clock on Home", isOn: $enabled)
+            if enabled {
+                Picker("Show after", selection: Binding(get: { AmbientIdle.delayMinutes(stored: delay) },
+                                                        set: { delay = $0 })) {
+                    ForEach(AmbientIdle.delayChoices, id: \.self) { minutes in
+                        Text("\(minutes) minutes").tag(minutes)
+                    }
+                }
+                Text("Shows the time and date on this device after Home is idle. Interact to dismiss. Your usual screen lock and sleep settings still apply.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct BrowseAmbientHost: ViewModifier {
+    let allowed: Bool
+    let homeSelected: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.isEnabled) private var enabled
+    @AppStorage(AmbientIdle.enabledKey) private var optedIn = AmbientIdle.enabledDefault
+    @AppStorage(AmbientIdle.delayKey) private var delay = AmbientIdle.delayDefaultMinutes
+    @State private var home: BrowseAmbientViewer?
+    @StateObject private var clock = BrowseAmbientClock()
+
+    func body(content: Content) -> some View {
+        let available = optedIn && BrowseAmbientSettings.supported && allowed && enabled
+            && scenePhase == .active && !voiceOver
+        let viewer = available ? home : nil
+        let current = viewer != nil && viewer == clock.owner
+        let showing = current && clock.shownSince != nil
+        let holdingWake = current && clock.holdingWake
+        let pausePreview = homeSelected && optedIn && !voiceOver && home != nil && clock.pausedViewer == home
+        content
+            .onPreferenceChange(BrowseAmbientHomeKey.self) { home = $0 }
+            .environment(\.ambientShowing, showing || pausePreview)
+            .onValueChange(of: home) { _ in clock.releasePreview() }
+            .onValueChange(of: voiceOver) { if $0 { clock.releasePreview() } }
+            .disabled(showing || holdingWake)
+            .allowsHitTesting(!showing && !holdingWake)
+            .accessibilityHidden(showing)
+            .overlay {
+                if showing, let since = clock.shownSince {
+                    BrowseAmbientFace(since: since)
+                        .contentShape(Rectangle())
+                        .onTapGesture { clock.wake() }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityLabel("Dismiss ambient clock")
+                        .accessibilityAction { clock.wake() }
+                }
+            }
+            .onContinuousHover { phase in
+                if viewer != nil, case .active = phase { clock.wake() }
+            }
+            .background {
+                if let viewer {
+                    BrowseAmbientProbe(clock: clock)
+                        .frame(width: 0, height: 0)
+                        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("vortx.browseControllerActivity"))) { _ in
+                            clock.wake()
+                        }
+                        .task(id: viewer) {
+                            guard !Task.isCancelled else { return }
+                            clock.owner = viewer
+                            clock.setHeld(false)
+                            clock.wake()
+                            while !Task.isCancelled {
+                                clock.tick()
+                                try? await Task.sleep(for: .seconds(1))
+                            }
+                        }
+                        .onValueChange(of: delay) { _ in clock.wake() }
+                        .onDisappear {
+                            clock.owner = nil
+                            clock.setHeld(false)
+                            clock.wake()
+                        }
+                }
+            }
+    }
+}
+
+@MainActor
+private final class BrowseAmbientClock: ObservableObject {
+    @Published private(set) var shownSince: Date?
+    // Losing focus dismisses the clock but must not restart a hidden trailer.
+    // Release that pause only on the next eligible tick in the key window.
+    @Published private(set) var pausedViewer: BrowseAmbientViewer?
+    @Published private(set) var holdingWake = false
+    var owner: BrowseAmbientViewer?
+    weak var probe: BrowseAmbientProbe.InputView?
+    private var countdown = BrowseAmbientCountdown()
+
+    func releasePreview() {
+        if pausedViewer != nil { pausedViewer = nil }
+    }
+
+    // UIKit and the game controller can report the same physical press in
+    // either order. Keep Home disabled until the matching release.
+    func setHeld(_ held: Bool) {
+        let consume = held && (holdingWake || shownSince != nil)
+        if consume != holdingWake { holdingWake = consume }
+    }
+
+    func wake() {
+        countdown.reset()
+        if shownSince != nil { shownSince = nil }
+    }
+
+    func tick() {
+        let visible = !FullscreenPlaybackGate.shared.playerActive && probe?.available == true
+        let ready = visible && AmbientIdle.isEnabled()
+            && RemoteConfig.snapshot.isFeatureOn(AmbientIdle.remoteFeature, default: AmbientIdle.remoteDefault)
+        let next = countdown.update(now: Date(), ready: ready, delayMinutes: AmbientIdle.delayMinutes())
+        if next != shownSince { shownSince = next }
+        if visible {
+            let pause = next == nil ? nil : owner
+            if pausedViewer != pause { pausedViewer = pause }
+        }
+    }
+}
+
+/// The generic TV gradient, clock and date only. Keep the background full bleed
+/// while the text drifts inside the safe area, even in a narrow split window.
+private struct BrowseAmbientFace: View {
+    let since: Date
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.periodic(from: since, by: 1)) { tick in
+            let seconds = tick.date.timeIntervalSince(since)
+            let offset = AmbientIdle.drift(shownSeconds: seconds, reduceMotion: reduceMotion)
+            let dim = AmbientIdle.dimLevel(shownSeconds: seconds)
+            ZStack {
+                LinearGradient(colors: [Theme.Palette.accent.opacity(0.35), Theme.Palette.canvas, .black],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .background(Color.black)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(tick.date, style: .time).font(Theme.Typography.hero).monospacedDigit()
+                    Text(tick.date.formatted(.dateTime.weekday(.wide).day().month(.wide)))
+                        .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+                }
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .minimumScaleFactor(0.5)
+                .padding(.horizontal, 56).padding(.vertical, 40)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .offset(x: offset.x, y: offset.y)
+                .animation(reduceMotion ? nil : .linear(duration: 1), value: offset)
+                Color.black.opacity(1 - dim)
+                    .animation(.easeInOut(duration: 3), value: dim)
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+#if os(macOS)
+private struct BrowseAmbientProbe: NSViewRepresentable {
+    let clock: BrowseAmbientClock
+
+    func makeNSView(context: Context) -> InputView {
+        let view = InputView()
+        view.clock = clock
+        clock.probe = view
+        return view
+    }
+    func updateNSView(_ view: InputView, context: Context) {}
+    static func dismantleNSView(_ view: InputView, coordinator: ()) { view.retire() }
+
+    final class InputView: NSView {
+        weak var clock: BrowseAmbientClock?
+        private var monitor: Any?
+        private var mouse = BrowseAmbientPress()
+        private var key = BrowseAmbientPress()
+        private var menuTracking = false
+
+        var available: Bool {
+            guard let window, window.isKeyWindow, NSApp.isActive, window.isVisible,
+                  window.occlusionState.contains(.visible), !window.isMiniaturized,
+                  window.attachedSheet == nil, NSApp.modalWindow == nil,
+                  !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
+                  MacPlayerHost.shared.content == nil, MacProfileCoverHost.shared.content == nil else { return false }
+            return !mouse.held && !key.held && !menuTracking && !window.inLiveResize
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            retire()
+            guard let window else { return }
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(windowDidResignKey), name: NSWindow.didResignKeyNotification, object: window)
+            center.addObserver(self, selector: #selector(windowDidResignKey), name: NSWindow.willBeginSheetNotification, object: window)
+            center.addObserver(self, selector: #selector(menuOpened), name: NSMenu.didBeginTrackingNotification, object: nil)
+            center.addObserver(self, selector: #selector(menuClosed), name: NSMenu.didEndTrackingNotification, object: nil)
+            // Observe activity only in this app's focused window. Never inspect key values.
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .scrollWheel,
+                .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp,
+                .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .mouseMoved, .magnify, .swipe, .rotate]) { [weak self] event in
+                guard let self, let window = self.window, event.window === window, window.isKeyWindow else { return event }
+                let waking = self.clock?.shownSince != nil && self.available
+                let consume: Bool
+                switch event.type {
+                case .keyDown, .keyUp:
+                    consume = self.key.change(held: event.type == .keyDown, showing: waking)
+                case .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                     .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                    consume = self.mouse.change(held: true, showing: waking)
+                case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+                    consume = self.mouse.change(held: false, showing: waking)
+                default: consume = waking
+                }
+                self.clock?.wake()
+                return consume ? nil : event
+            }
+        }
+
+        @objc private func windowDidResignKey() {
+            mouse = BrowseAmbientPress()
+            key = BrowseAmbientPress()
+            clock?.wake()
+        }
+        @objc private func menuOpened() { menuTracking = true; clock?.wake() }
+        @objc private func menuClosed() { menuTracking = false; clock?.wake() }
+
+        func retire() {
+            NotificationCenter.default.removeObserver(self)
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            menuTracking = false
+            key = BrowseAmbientPress()
+            mouse = BrowseAmbientPress()
+        }
+    }
+}
+#else
+private struct BrowseAmbientProbe: UIViewRepresentable {
+    let clock: BrowseAmbientClock
+
+    func makeUIView(context: Context) -> InputView {
+        let view = InputView()
+        view.isUserInteractionEnabled = false
+        view.activity.clock = clock
+        clock.probe = view
+        return view
+    }
+    func updateUIView(_ view: InputView, context: Context) {}
+    static func dismantleUIView(_ view: InputView, coordinator: ()) { view.retire() }
+
+    final class InputView: UIView, UIGestureRecognizerDelegate {
+        let activity = Activity(target: nil, action: nil)
+        private lazy var wheel = UIPanGestureRecognizer(target: self, action: #selector(scrolled))
+
+        var available: Bool {
+            #if !CINEMA_UI_SMOKE_RENDERER
+            let cast = GoogleCastManager.shared.state
+            guard !cast.owned, !cast.connecting, !cast.suspended else { return false }
+            #endif
+            guard let window, window.isKeyWindow, window.windowScene?.activationState == .foregroundActive,
+                  let root = window.rootViewController, !covered(root),
+                  !UIAccessibility.isVoiceOverRunning, !activity.held, !editing(window) else { return false }
+            return wheel.state != .began && wheel.state != .changed
+        }
+
+        private func covered(_ controller: UIViewController) -> Bool {
+            if controller.presentedViewController != nil { return true }
+            return controller.children.contains { $0.viewIfLoaded?.window != nil && covered($0) }
+        }
+
+        private func editing(_ view: UIView) -> Bool {
+            if view.isFirstResponder, view is UIKeyInput { return true }
+            return view.subviews.contains(where: editing)
+        }
+
+        override func willMove(toWindow newWindow: UIWindow?) {
+            super.willMove(toWindow: newWindow)
+            retire()
+            guard let newWindow else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(windowDidResignKey),
+                                                   name: UIWindow.didResignKeyNotification, object: newWindow)
+            let presses: [UIPress.PressType] = [.select, .menu, .playPause, .upArrow, .downArrow, .leftArrow, .rightArrow]
+            activity.allowedPressTypes = presses.map { NSNumber(value: $0.rawValue) }
+            wheel.allowedScrollTypesMask = .all
+            wheel.allowedTouchTypes = []
+            for observer in [activity as UIGestureRecognizer, wheel] {
+                observer.cancelsTouchesInView = false
+                observer.delaysTouchesBegan = false
+                observer.delaysTouchesEnded = false
+                observer.delegate = self
+                newWindow.addGestureRecognizer(observer)
+            }
+        }
+
+        @objc private func scrolled() { activity.clock?.wake() }
+        @objc private func windowDidResignKey() {
+            activity.clock?.setHeld(false)
+            activity.clock?.wake()
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+        func retire() {
+            NotificationCenter.default.removeObserver(self)
+            activity.view?.removeGestureRecognizer(activity)
+            wheel.view?.removeGestureRecognizer(wheel)
+        }
+    }
+
+    // Stay possible until release so a stationary finger or press cannot time
+    // out into the clock. This observer never wins or delays another recognizer.
+    final class Activity: UIGestureRecognizer {
+        weak var clock: BrowseAmbientClock?
+        private var contacts: Set<ObjectIdentifier> = []
+        var held: Bool { !contacts.isEmpty }
+
+        override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+        override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+        override func reset() {
+            if held { clock?.setHeld(false) }
+            contacts.removeAll()
+            super.reset()
+        }
+
+        private func change<T: AnyObject & Hashable>(_ inputs: Set<T>, began: Bool) {
+            if began { contacts.formUnion(inputs.map(ObjectIdentifier.init)) }
+            else { contacts.subtract(inputs.map(ObjectIdentifier.init)) }
+            clock?.setHeld(held)
+            clock?.wake()
+            if contacts.isEmpty { state = .failed }
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { change(touches, began: true) }
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { change(touches, began: false) }
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { change(touches, began: false) }
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) { change(presses, began: true) }
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent) { change(presses, began: false) }
+        override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent) { change(presses, began: false) }
+    }
+}
+#endif
 #endif

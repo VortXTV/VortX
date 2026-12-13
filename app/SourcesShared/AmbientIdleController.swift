@@ -142,6 +142,42 @@ enum AmbientIdle {
     }
 }
 
+/// A wake owns its repeats, drag and release. No key values or pointer
+/// locations are needed to distinguish that gesture from the next one.
+struct BrowseAmbientPress {
+    private(set) var held = false
+    private var waking = false
+
+    mutating func change(held: Bool, showing: Bool) -> Bool {
+        if held, !self.held { waking = showing }
+        let consume = waking
+        self.held = held
+        if !held { waking = false }
+        return consume
+    }
+}
+
+/// Home never takes an idle assertion on iPad or Mac. After sleep, a clock jump or
+/// a blocked window, wait a complete uninterrupted interval in the foreground.
+struct BrowseAmbientCountdown {
+    private var start: Date?
+    private var previous: Date?
+    private var delay: Int?
+
+    mutating func reset() { self = Self() }
+
+    mutating func update(now: Date, ready: Bool, delayMinutes: Int) -> Date? {
+        guard ready, now.timeIntervalSinceReferenceDate.isFinite else { reset(); return nil }
+        let minutes = AmbientIdle.delayMinutes(stored: delayMinutes)
+        if let previous, !(0...5).contains(now.timeIntervalSince(previous)) { reset() }
+        if delay != minutes { start = now; delay = minutes }
+        previous = now
+        guard let start, AmbientIdle.phase(enabled: true, remoteAllowed: true, blocked: false,
+                 idleSeconds: now.timeIntervalSince(start), delayMinutes: minutes) == .showing else { return nil }
+        return start.addingTimeInterval(Double(minutes * 60))
+    }
+}
+
 /// One full-screen picture in the ambient rotation.
 struct AmbientSlide: Equatable, Sendable, Identifiable {
     enum Kind: String, Sendable {
