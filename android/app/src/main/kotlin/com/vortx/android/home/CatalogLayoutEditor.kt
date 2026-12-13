@@ -12,14 +12,21 @@ import org.json.JSONObject
 object CatalogLayoutEditor {
     data class Entry(val key: String, val name: String, val type: String, val addonName: String, val hidden: Boolean)
 
-    fun entries(addons: List<InstalledAddon>, layout: CatalogLayout): List<Entry> {
+    fun entries(addons: List<InstalledAddon>, layout: CatalogLayout): List<Entry> = arranged(catalogs(addons), layout)
+
+    /**
+     * Every Home catalog of the enabled [addons], in their order, each listed once. This reads every manifest,
+     * so the editor does it once per load and keeps the result.
+     */
+    fun catalogs(addons: List<InstalledAddon>): List<Entry> {
         val seen = HashSet<String>()
-        val listed = addons.filterNot { it.isDisabled }.flatMap { addon ->
-            homeCatalogs(addon).filter { seen.add(it.key) }
-        }
-        return CatalogLayoutPolicy.arrange(listed, hidden = emptySet(), order = layout.order) { it.key }
-            .map { it.copy(hidden = it.key in layout.hidden) }
+        return addons.filterNot { it.isDisabled }.flatMap { addon -> homeCatalogs(addon).filter { seen.add(it.key) } }
     }
+
+    /** [catalogs] under [layout]: the saved order first, and hidden catalogs kept in place and marked. */
+    fun arranged(catalogs: List<Entry>, layout: CatalogLayout): List<Entry> =
+        CatalogLayoutPolicy.arrange(catalogs, hidden = emptySet(), order = layout.order) { it.key }
+            .map { it.copy(hidden = it.key in layout.hidden) }
 
     /** An edit the viewer can take back from the Undo prompt. */
     sealed interface Change {
@@ -28,7 +35,7 @@ object CatalogLayoutEditor {
     }
 
     /** The catalog whose own row offers the Undo for [change]: the one just hidden. A reorder is undone from the header. */
-    fun undoRowKey(change: Change?): String? = null
+    fun undoRowKey(change: Change?): String? = (change as? Change.Hid)?.entry?.key
 
     /** Hide a shown catalog (undoable) or show a hidden one again (nothing to undo). */
     fun toggle(store: CatalogLayoutStore, entry: Entry): Change? {

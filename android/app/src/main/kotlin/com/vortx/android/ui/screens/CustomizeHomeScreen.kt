@@ -39,8 +39,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -205,14 +207,24 @@ private fun CatalogLayoutSection(editor: CatalogLayoutEditorState) {
             stringResource(R.string.catalog_layout_section_body),
             style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
         )
+        val problem = editor.loadProblem.takeIf { editor.addons == null }
         val status = when {
-            editor.addons == null && editor.loadFailed -> R.string.catalog_layout_load_failed
+            problem == CatalogLayoutEditorState.LoadProblem.SIGN_IN -> R.string.catalog_layout_sign_in
+            problem != null -> R.string.catalog_layout_load_failed
             editor.addons == null -> R.string.catalog_layout_loading
             entries.isEmpty() -> R.string.catalog_layout_empty
             else -> null
         }
         if (status != null) {
-            Text(stringResource(status), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
+            Text(stringResource(status), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            // Signing in happens elsewhere; Customize Home loads again when the viewer comes back.
+            if (problem == CatalogLayoutEditorState.LoadProblem.FAILED) {
+                val retryDescription = stringResource(R.string.catalog_layout_retry_description)
+                TextButton(onClick = editor::retry, modifier = Modifier.semantics { contentDescription = retryDescription }) {
+                    Text(stringResource(R.string.catalog_layout_retry))
+                }
+            }
             return@Column
         }
         Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {

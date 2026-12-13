@@ -6,6 +6,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -13,11 +14,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
+import com.vortx.android.data.AddonAccountSetupRequiredException
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.home.CatalogLayout
 import com.vortx.android.home.CatalogLayoutEditor
 import com.vortx.android.home.CatalogLayoutStore
 import com.vortx.android.model.InstalledAddon
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * The add-on catalog section of Customize Home, shared by phone and TV. Edits go through the active
@@ -29,36 +33,53 @@ class CatalogLayoutEditorState internal constructor(
     private val repository: CatalogRepository,
     layout: State<CatalogLayout>,
 ) {
-    /** Null while the installed add-ons are loading. */
-    var addons: List<InstalledAddon>? by mutableStateOf(null)
-        private set
-    var loadFailed: Boolean by mutableStateOf(false)
-        private set
-    /** Why the catalogs could not be listed, or null while they load or once they have. */
-    val loadProblem: LoadProblem? get() = if (loadFailed) LoadProblem.FAILED else null
-
     enum class LoadProblem { FAILED, SIGN_IN }
 
-    /** Bumped by Try again; the section reloads whenever it changes. */
-    var loadRequest: Int by mutableStateOf(0)
+    /** Null while the add-ons are loading; in the order Home lists their catalogs. */
+    var addons: List<InstalledAddon>? by mutableStateOf(null)
         private set
-
-    fun retry() = Unit
+    /** Why the catalogs could not be listed: null while they load and once they have. */
+    var loadProblem: LoadProblem? by mutableStateOf(null)
+        private set
+    /** Bumped by Try again; the section loads again whenever it changes. */
+    var loadRequest: Int by mutableIntStateOf(0)
+        private set
     /** The last edit the Undo prompt can take back. */
     var lastChange: CatalogLayoutEditor.Change? by mutableStateOf(null)
         private set
 
     private val layout by layout
+    /** Every Home catalog, read from the manifests once per load. */
+    private var catalogs: List<CatalogLayoutEditor.Entry>? by mutableStateOf(null)
+    /** The list last arranged and what it was arranged from, so repeated reads in a frame or an edit never redo it. */
+    private var arranged: Triple<List<CatalogLayoutEditor.Entry>, CatalogLayout, List<CatalogLayoutEditor.Entry>>? = null
 
     val entries: List<CatalogLayoutEditor.Entry>
-        get() = addons?.let { CatalogLayoutEditor.entries(it, layout) }.orEmpty()
+        get() {
+            val catalogs = catalogs ?: return emptyList()
+            val layout = layout
+            arranged?.let { (from, under, list) -> if (from === catalogs && under == layout) return list }
+            return CatalogLayoutEditor.arranged(catalogs, layout).also { arranged = Triple(catalogs, layout, it) }
+        }
 
     val hasSavedOrder: Boolean get() = layout.order.isNotEmpty()
 
     suspend fun load() {
-        repository.installedAddons()
-            .onSuccess { addons = it; loadFailed = false }
-            .onFailure { loadFailed = true }
+        loadProblem = null
+        repository.homeCatalogAddons()
+            .onSuccess { loaded ->
+                // Large catalog add-ons ship big manifests, so read them once and off the main thread.
+                catalogs = withContext(Dispatchers.Default) { CatalogLayoutEditor.catalogs(loaded) }
+                addons = loaded
+            }
+            .onFailure { failure ->
+                loadProblem = if (failure is AddonAccountSetupRequiredException) LoadProblem.SIGN_IN else LoadProblem.FAILED
+            }
+    }
+
+    /** Try again after a failed load. */
+    fun retry() {
+        loadRequest++
     }
 
     fun toggle(entry: CatalogLayoutEditor.Entry) {
@@ -96,7 +117,7 @@ fun rememberCatalogLayoutEditorState(): CatalogLayoutEditorState? {
     val store = remember(app) { CatalogLayoutStore.shared(app) }
     val layout = store.state.collectAsState()
     val state = remember(store) { CatalogLayoutEditorState(store, app.catalogRepository, layout) }
-    LaunchedEffect(state) { state.load() }
+    LaunchedEffect(state, state.loadRequest) { state.load() }
     return state
 }
 
