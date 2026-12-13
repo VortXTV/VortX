@@ -48,6 +48,69 @@ check(tv.includes('case .timeLabel: return "time-label"'), 'TV: VoiceOver has a 
 check(tv.includes('PlayerTimeLabelCore.copy["LABEL_HINT"]'), 'TV: VoiceOver says what selecting the label does');
 check(tv.includes('id: "status.clock"'), 'TV: VoiceOver can read the clock');
 
+// iPhone, iPad and Mac: the label observes the playback clock and cycles on a tap or a click; Ends at follows the
+// rate; the clock sits under the top bar; press and hold plays faster with a pill and a tap of haptics; the
+// iPad pointer can hold; the Mac scroll wheel seeks.
+const phone = read('app/Sources/PlayerScreen.swift');
+check(!phone.includes('endsAtClock'), 'iOS and Mac: the fixed-rate Ends at line is gone');
+const bottom = section(phone, 'private struct PlayerBottomTimeline:', 'private struct PlayerSkipEditorSection:');
+check((bottom.match(/PlayerCyclingTimeLabel\(clock: clock, readout: readout\)/g) || []).length === 2,
+  'iOS and Mac: both timeline layouts show the cycling label');
+const leaf = section(phone, 'private struct PlayerCyclingTimeLabel: View', '\n}\n');
+check(leaf.includes('@ObservedObject var clock: TimePosClock'), 'iOS and Mac: the label observes the playback clock');
+check(leaf.includes('@AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode)'), 'iOS and Mac: the label reads the saved mode');
+check(leaf.includes('PlayerTimeChrome.needsWallClockTick(') && leaf.includes('TimelineView(.periodic(from: .now, by: 1))'),
+  'iOS and Mac: the label redraws every second while it shows Ends at');
+check(/PlayerTimeChrome\.deviceLabel\([^)]*rate: readout\.rate/.test(leaf), 'iOS and Mac: the label follows the playback rate');
+check(/Button \{[^}]*PlayerTimeChrome\.cycleMode\(\)/.test(leaf), 'iOS and Mac: a tap or a click moves to the next mode');
+check(leaf.includes('.accessibilityHint(PlayerTimeChrome.text("LABEL_HINT"))'), 'iOS and Mac: VoiceOver says what the label does');
+const factory = section(phone, 'private var bottomTimeline:', 'private var bottomSkipEditor:');
+check(/PlayerTimeReadout\(duration: duration, rate: speed, segments:/.test(factory), 'iOS and Mac: the timeline gets the playback rate');
+check(phone.includes('@AppStorage(PlayerTimeLabelCore.Keys.showClock)'), 'iOS and Mac: the player reads the clock setting');
+const controlsView = section(phone, '    private var controls: some View {', '    /// Cache selected-media labels');
+check(/if showPlayerClock \{\s*PlayerClockReadout\(\)/.test(controlsView), 'iOS and Mac: the clock sits under the top bar when Show clock is on');
+const clockLeaf = section(phone, 'private struct PlayerClockReadout: View', '\n}\n');
+check(clockLeaf.includes('TimelineView(.everyMinute)') && clockLeaf.includes('PlayerTimeChrome.deviceClock('), 'iOS and Mac: the clock follows the minute');
+check(phone.includes('@AppStorage(PlayerTimeLabelCore.Keys.holdSpeed)'), 'iOS and Mac: the player reads the hold speed');
+const begin = section(phone, '    private func beginHoldSpeed() -> Bool {', '    private func endHoldSpeed() {');
+check(begin.includes('PlayerHoldSpeed.begin(holdSpeedConditions, currentRate: speed, storedSpeed: storedHoldSpeed)'), 'iOS and Mac: the hold starts from the shared rule');
+check(begin.includes('setPlaybackSpeed(hold.holdRate)') && begin.includes('Haptics.tap()'), 'iOS and Mac: the hold speeds up with a tap of haptics');
+const end = section(phone, '    private func endHoldSpeed() {', '\n    }\n');
+check(end.includes('hold.release(currentRate: speed)'), 'iOS and Mac: letting go returns to the speed from before');
+check(/if let hold = holdSpeedPress \{\s*PlayerHoldSpeedPill\(hold: hold\)/.test(phone), 'iOS and Mac: a pill shows the hold speed');
+const pill = section(phone, 'private struct PlayerHoldSpeedPill: View', '\n}\n');
+check(pill.includes('.accessibilityLabel(hold.pill.accessibility)'), 'iOS and Mac: the pill reads as words');
+const surface = section(phone, '@MainActor private struct PlayerVideoInteractionSurface: UIViewRepresentable', '#endif');
+for (const contract of ['UILongPressGestureRecognizer', 'hold.minimumPressDuration = PlayerHoldSpeed.pressSeconds',
+  'hold.allowableMovement = PlayerHoldSpeed.allowedMovement', 'UITouch.TouchType.indirectPointer',
+  'holdCycle = ownership.claimHold()', 'coordinator.hold?.isEnabled = holdEnabled && !locked', 'coordinator.onHold = onHold']) {
+  check(surface.includes(contract), 'iPhone and iPad hold: ' + contract);
+}
+check(/PlayerVideoInteractionSurface\([^)]*holdEnabled: holdSpeedConditions\.allowsHold/s.test(phone), 'iPhone and iPad: the hold listens only where it can start');
+const mac = section(phone, '@MainActor private struct MacPlayerPressSurface: View', '\n}\n');
+check(mac.includes('PlayerPressTracker') && mac.includes('PlayerHoldSpeed.pressSeconds'), 'Mac: a long click holds after the same wait');
+const wheel = section(phone, '@MainActor private struct MacPlayerWheelSeek: NSViewRepresentable', '\n}\n');
+for (const contract of ['.scrollWheel', 'PlayerWheelSeek', 'hasPreciseScrollingDeltas', 'momentumPhase', 'NSScrollView']) {
+  check(wheel.includes(contract), 'Mac scroll to seek: ' + contract);
+}
+check(/MacPlayerWheelSeek\(enabled: wheelSeekEnabled/.test(phone), 'Mac: the player listens for the scroll wheel');
+
+// Settings: the same keys on every Apple settings screen. Apple TV has no press and hold tonight, so it has no
+// hold speed row; iPhone, iPad and Mac have all three.
+const tvSettings = read('app/SourcesTV/SettingsView.swift');
+for (const key of ['timeLabelMode', 'showClock']) {
+  check(tvSettings.includes(`@AppStorage(PlayerTimeLabelCore.Keys.${key})`), `Apple TV Settings: ${key} row`);
+}
+check(!tvSettings.includes('PlayerTimeLabelCore.Keys.holdSpeed'), 'Apple TV Settings: no hold speed row without a hold');
+const phoneSettings = read('app/SourcesiOS/iOSSettingsView.swift');
+for (const key of ['timeLabelMode', 'showClock', 'holdSpeed']) {
+  check(phoneSettings.includes(`@AppStorage(PlayerTimeLabelCore.Keys.${key})`), `iPhone, iPad and Mac Settings: ${key} row`);
+}
+check(phoneSettings.includes('PlayerTimeLabelCore.holdSpeedChoices'), 'iPhone, iPad and Mac Settings: the hold speeds come from the shared list');
+for (const word of ['"time label"', '"clock"', '"hold to speed up"']) {
+  check(phoneSettings.includes(word), `iPhone, iPad and Mac Settings search finds ${word}`);
+}
+
 if (failures.length) {
   for (const failure of failures) console.error('FAIL  ' + failure);
   process.exit(1);

@@ -47,7 +47,8 @@ private struct BottomTimelineProbe: View {
     }
 
     var body: some View {
-        PlayerBottomTimeline(clock: clock, durationText: "20:00", endsAtText: "Ends at 21:00",
+        PlayerBottomTimeline(clock: clock,
+                             readout: PlayerTimeReadout(duration: 1_200, rate: 1, segments: [], touched: {}),
                              thumbnails: thumbnails) { size in
             measurements.size = size
             return PlayerSeekTimelineTrack(
