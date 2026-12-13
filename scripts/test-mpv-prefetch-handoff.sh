@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# libmpv prefetch handoff on literal loopback: two synthetic episodes, the second behind an open delay. Links the
+# selected static vendor libmpv into a C probe that replays the controller's arm, cap and replace sequence.
+#   vortx                   must log "Using prefetched/prefetching URL." and never drop the prefetch
+#   vortx-resume            the same, with loadFile's per-file start= option on the replace
+#   control-demuxer-change  must drop it (proves the probe sees a drop caused by a demuxer option write)
+#   control-wrong-url       must drop it (proves the probe sees a wrong-URL drop)
+# Usage: scripts/test-mpv-prefetch-handoff.sh <support xcframework artifacts dir> <vendor GPL artifacts dir>
+# The support dir holds the remaining MPVKit xcframeworks (Libass, Libssl, MoltenVK, ...), for example the
+# package artifacts the Xcode project resolved. Everything built here is deleted on exit.
+set -euo pipefail
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root"
+support_artifacts="${1:?support xcframework artifacts directory required}"
+vendor_artifacts="${2:?selected vendor GPL xcframework artifacts directory required}"
+command -v ffmpeg >/dev/null || { echo "ffmpeg is required to synthesize the episodes" >&2; exit 2; }
+
+mkdir -p app/build
+work="$(mktemp -d "$repo_root/app/build/mpv-prefetch-handoff.XXXXXX")"
+server_pid=""
+cleanup() {
+  if [[ -n "$server_pid" ]]; then kill "$server_pid" 2>/dev/null || true; fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+framework_paths=()
+frameworks=()
+static_archives=()
+add_slice() {
+  local xcframework="$1" slice name
+  slice="$(ls -d "$xcframework"/macos-arm64* 2>/dev/null | head -1)"
+  [[ -n "$slice" ]] || return 0
+  for framework in "$slice"/*.framework; do
+    [[ -e "$framework" ]] || continue
+    name="${framework##*/}"
+    framework_paths+=(-F "$slice")
+    frameworks+=(-framework "${name%.framework}")
+  done
+  for archive in "$slice"/*.a; do
+    [[ -e "$archive" ]] && static_archives+=("$archive")
+  done
+  return 0
+}
+for target in Libmpv-GPL Libavcodec-GPL Libavdevice-GPL Libavfilter-GPL Libavformat-GPL Libavutil-GPL \
+  Libswresample-GPL Libswscale-GPL Libplacebo; do
+  test -d "$vendor_artifacts/$target.xcframework"
+  add_slice "$vendor_artifacts/$target.xcframework"
+done
+vendor_names=" Libmpv Libavcodec Libavdevice Libavfilter Libavformat Libavutil Libswresample Libswscale Libplacebo "
+while IFS= read -r xcframework; do
+  name="${xcframework##*/}"
+  name="${name%.xcframework}"
+  [[ "$vendor_names" == *" $name "* ]] && continue
+  add_slice "$xcframework"
+done < <(find "$support_artifacts" -maxdepth 3 -name '*.xcframework' | sort)
+shasum -a 256 "$vendor_artifacts/Libmpv-GPL.xcframework/macos-arm64_x86_64/Libmpv.framework/Libmpv" \
+  app/Tests/MPVPrefetchHandoffFixture.c scripts/mpv-prefetch-handoff-fixture.py
+
+xcrun clang -Wall -Wextra -Werror -c app/Tests/MPVPrefetchHandoffFixture.c \
+  -I "$vendor_artifacts/Libmpv-GPL.xcframework/macos-arm64_x86_64/Libmpv.framework/Headers" -o "$work/main.o"
+xcrun swiftc "$work/main.o" "${framework_paths[@]}" "${frameworks[@]}" "${static_archives[@]}" \
+  -framework AppKit -framework AVFoundation -framework CoreAudio -framework AudioToolbox \
+  -framework CoreVideo -framework CoreFoundation -framework CoreMedia -framework Metal \
+  -framework VideoToolbox -framework IOKit -framework OpenGL -framework UniformTypeIdentifiers \
+  -framework QuartzCore -framework Security -framework IOSurface -framework CoreText -framework CoreGraphics \
+  -lbz2 -liconv -lexpat -lresolv -lxml2 -lz -lc++ -o "$work/probe"
+
+for episode in ep1 ep2; do
+  ffmpeg -hide_banner -loglevel error -f lavfi -i "testsrc=size=320x180:rate=24:duration=4" \
+    -f lavfi -i "sine=frequency=440:duration=4" -c:v mpeg4 -q:v 5 -c:a aac -shortest "$work/$episode.mkv"
+done
+
+mkfifo "$work/server-in"
+python3 -I scripts/mpv-prefetch-handoff-fixture.py --root "$work" --open-delay 2.0 \
+  < "$work/server-in" > "$work/server.log" &
+server_pid=$!
+exec 3>"$work/server-in"
+port=""
+for _ in $(seq 1 50); do
+  port="$(sed -n 's/^PORT //p' "$work/server.log" | head -1)"
+  [[ -n "$port" ]] && break
+  python3 -c 'import time; time.sleep(0.1)'
+done
+[[ -n "$port" ]] || { echo "fixture server did not start" >&2; exit 1; }
+base="http://127.0.0.1:$port"
+
+failures=0
+for mode in vortx vortx-resume control-demuxer-change control-wrong-url; do
+  : > "$work/server.log.$mode"
+  before="$(wc -l < "$work/server.log")"
+  status=0
+  "$work/probe" "$base/ep1.mkv" "$base/ep2.mkv" "$mode" > "$work/$mode.log" 2>&1 || status=$?
+  tail -n "+$((before + 1))" "$work/server.log" > "$work/server.log.$mode"
+  grep -E '^(RUNTIME|EVENT|RESULT|LOG)' "$work/$mode.log" || true
+  sed 's/^/SERVER /' "$work/server.log.$mode"
+  if [[ "$status" == 0 ]]; then
+    echo "PASS  $mode"
+  else
+    echo "FAIL  $mode (exit $status)"
+    failures=$((failures + 1))
+  fi
+done
+exec 3>&-
+[[ "$failures" == 0 ]] && echo "MPVPrefetchHandoff: all modes passed" || { echo "MPVPrefetchHandoff: $failures failed"; exit 1; }

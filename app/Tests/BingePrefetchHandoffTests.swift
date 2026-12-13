@@ -117,8 +117,10 @@ private enum BingePrefetchHandoffTests {
         do {
             let fake = FakeMPV()
             var machine = MPVPrefetchHandoff<Int>(capBytes: 64 * mib)
+            expect(machine.canArm(owner: 1), "a fresh load can arm")
             let outcome = machine.arm(owner: 1, url: next, requestIdentityMatches: true, sink: fake)
             expect(outcome == .armed(entryID: 7), "arming returns the appended entry id")
+            expect(!machine.canArm(owner: 1) && !machine.canArm(owner: 2), "nothing arms while armed")
             expect(fake.commands == armSequence, "arming sets the options in order, then appends")
             expect(machine.armed == .init(owner: 1, url: next, entryID: 7), "the armed URL is frozen")
             expect(machine.keepsOpen(owner: 1), "the armed file is kept open")
@@ -331,18 +333,20 @@ private enum BingePrefetchHandoffTests {
         // MARK: Handoff line
 
         do {
-            final class Sink: @unchecked Sendable { var lines: [String] = [] }
+            final class Sink: @unchecked Sendable {
+                var lines: [String] = []
+                var clock: UInt64 = 1_000
+            }
             let sink = Sink()
-            var clock: UInt64 = 1_000
-            let recorder = BingeHandoffRecorder<Int>(nowMs: { clock }, label: { "t\($0)" },
+            let recorder = BingeHandoffRecorder<Int>(nowMs: { sink.clock }, label: { "t\($0)" },
                                                      emit: { sink.lines.append($0) })
             recorder.armAtEOF()
-            clock = 1_100
+            sink.clock = 1_100
             recorder.mark(.loadfile, owner: 5)
             recorder.bind(owner: 5, transport: .final)
             recorder.notePrefetch(.used, owner: 5)
             recorder.notePrefetch(.missed, owner: 6)
-            clock = 1_200
+            sink.clock = 1_200
             recorder.mark(.frame, owner: 5)
             recorder.mark(.audio, owner: 5)
             expect(sink.lines.count == 1 && sink.lines[0].contains("prefetch=used transport=final"),

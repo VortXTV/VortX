@@ -1294,6 +1294,11 @@ struct PreparedEpisodeRetentionPolicyTests {
         )
         _ = completeIfLaunched(&refreshHTTP, refreshTransport, succeeded: true, now: 2_260)
         expect(
+            !refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: true)
+                && refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: false),
+            "a link still owed its near-credits refresh is not settled; a link never refreshed settles after its rewarm"
+        )
+        expect(
             refreshHTTP.evaluate(
                 targetEpisodeID: "show:1:2", position: 2_849, duration: 3_000, now: 2_849, retainedRefreshesTransport: true
             ) == nil,
@@ -1308,9 +1313,18 @@ struct PreparedEpisodeRetentionPolicyTests {
             "inside the last 150 s the retained link is refreshed in place once, as a small near credits read"
         )
         expect(
+            !refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: true),
+            "a refresh in flight is not settled, so the prefetch handoff never freezes the URL it replaces"
+        )
+        expect(
             completeIfLaunched(&refreshHTTP, refreshCredits, succeeded: true, now: 2_852) == .ready
                 && refreshHTTP.readyAt == 2_852,
             "a completed refresh renews the retained value"
+        )
+        expect(
+            refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:2", retainedRefreshesTransport: true)
+                && !refreshHTTP.isTransportSettled(targetEpisodeID: "show:1:3", retainedRefreshesTransport: true),
+            "after the refresh the URL is final for its own target only"
         )
         expect(
             refreshHTTP.evaluate(
