@@ -21,9 +21,9 @@ import org.json.JSONObject
 
 /** Compare the displayed order with a default video profile. No pick, provider or account operations. */
 internal class VortxRankingShadow(
-    val enabled: () -> Boolean = { RemoteConfig.isFeatureOn(FLAG_KEY, false) },
+    val enabled: () -> Boolean = { RemoteConfig.isFeatureOn(FLAG_KEY, false) && DiagnosticsLog.probeEnabled },
     private val bindings: VortxRuntimeBindings = VortxJniBindings,
-    private val report: (String) -> Unit = { DiagnosticsLog.log("sources", it) },
+    private val report: (String) -> Unit = { message -> DiagnosticsLog.probe("sources") { message } },
     private val timeoutMs: Long = 250,
 ) {
     companion object {
@@ -48,7 +48,7 @@ internal class VortxRankingShadow(
     fun compare(scope: CoroutineScope, input: Input, current: () -> Boolean): Job? {
         if (!enabled() || !busy.compareAndSet(false, true)) return null
         return scope.launch {
-            if (!current() || !PlaybackOwnerEpoch.isCurrent(input.owner)) return@launch
+            if (!enabled() || !current() || !PlaybackOwnerEpoch.isCurrent(input.owner)) return@launch
             val start = System.nanoTime()
             val result = withTimeoutOrNull(timeoutMs) {
                 withContext(Dispatchers.Default) {
