@@ -280,9 +280,10 @@ private struct LiveGuideRow: View {
         var lines = [selected.title, timeRange(selected)]
         if case .loaded(let programmes) = schedule {
             let listing = LiveGuidePolicy.nowAndNext(programmes, at: Date())
-            if let current = listing.current { lines.append("Now \(current.title)") }
+            if let current = listing.current { lines.append(String(localized: "Now \(current.title)")) }
             if let next = listing.next {
-                lines.append("Next at \(next.start.formatted(date: .omitted, time: .shortened))  \(next.title)")
+                let time = next.start.formatted(date: .omitted, time: .shortened)
+                lines.append(String(localized: "Next at \(time)  \(next.title)"))
             }
         }
         if let summary = selected.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {

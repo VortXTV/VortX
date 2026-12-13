@@ -118,6 +118,24 @@ check(preview.includes('LiveGuidePolicy.nowAndNext') && !preview.includes('onOpe
 check(controls.includes('Button(action: onPreview)') && controls.includes('Text("Programme details")'),
       'programme details are reachable by menu and accessibility action');
 
+const catalogue = JSON.parse(read('app/Resources/Localizable.xcstrings')).strings;
+function localised(source, label) {
+  const values = Array.from(source.matchAll(/String\(localized: "([^"\n]+)"\)/g),
+    match => match[1].replace(/\\\([^)]*\)/g, '%@'));
+  check(values.includes(label), 'translate the full label for ' + label);
+  check(catalogue[label]?.localizations?.en?.stringUnit?.value === label, 'English source for ' + label);
+}
+for (const direction of ['Previous', 'Next']) {
+  localised(phonePlayer, direction + ' channel, %@, choose source');
+  localised(tvPlayer, direction + ' channel');
+}
+localised(tvPlayer, 'Live TV · Choose source');
+for (const source of [phonePlayer, tvPlayer]) {
+  localised(source, 'The channel list has changed. Open Live TV to choose a channel.');
+}
+localised(preview, 'Now %@');
+localised(preview, 'Next at %@  %@');
+
 if (failures.length) {
   for (const failure of failures) console.error('FAIL ' + failure);
   process.exit(1);
