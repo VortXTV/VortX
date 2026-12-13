@@ -426,7 +426,7 @@ final class DebridKeys: ObservableObject {
         if let expected { keys[service.rawValue] = expected }
         else { keys.removeValue(forKey: service.rawValue) }
         // Another TorBox key is another TorBox account: its waits and their final words no longer apply.
-        if service == .torBox { TorBoxUsenetWaitBoard.shared.clearAll() }
+        if service == .torBox, previous != expected { TorBoxUsenetWaitBoard.shared.clearAll() }
         publishPlaybackAvailability()
         revision &+= 1
         // Rebuild the debrid resolvers so a CHANGED key takes effect: the coordinator's lazy warm only
