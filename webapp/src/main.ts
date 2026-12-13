@@ -11,7 +11,7 @@ import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer } from "./lib/desktop";
 import { icon } from "./lib/icons";
 import { initCardMenu } from "./lib/cardmenu";
-import { disposeFeatured, loadBoard, renderBoardShell } from "./views/board";
+import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
 import {
   discoverTypes,
   loadDiscover,
@@ -392,6 +392,7 @@ async function start(): Promise<void> {
   dismissSplash();
   app.innerHTML = APP_SHELL;
   wireGlobalClicks();
+  initSavedPosters();
   initCardMenu(); // right-click / long-press context menu on poster cards
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on

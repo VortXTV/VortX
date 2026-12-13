@@ -196,6 +196,28 @@ export function activeScope(): string {
   return isOwnerProfile(id) ? "" : id;
 }
 
+/** Read the active key once. Unlike navigation, a failed or stale profile selection
+ *  must never fall back to displaying the owner's library on another profile. */
+export function savedPosterProfile(scope: string): { id: string; owner: boolean; binding?: string } | null {
+  try {
+    if (nativeScope !== scope || !!nativeRoster !== !!scope) return null;
+    const selected = localStorage.getItem(activeKey());
+    const live: Profile[] = nativeRoster ?? JSON.parse(localStorage.getItem(KEY) ?? "null");
+    if (!Array.isArray(live) || !live.length) return null;
+    const roster = nativeRoster ?? cache ?? live;
+    if (live[0]?.id !== roster[0]?.id || live[0]?.badgeAccount !== roster[0]?.badgeAccount) return null;
+    const id = selected ?? roster[0]?.id;
+    if (!id || typeof id !== "string") return null;
+    for (const rows of [roster, live]) {
+      const matches = rows.filter(row => row?.id === id);
+      if (matches.length !== 1 || matches[0].kids || matches[0].restricted || typeof matches[0].name !== "string") return null;
+    }
+    return { id, owner: roster[0].id === id, binding: nativeRoster?.find(row => row.id === id)?.nativeBinding };
+  } catch {
+    return null;
+  }
+}
+
 /** Switch the active profile and apply its look + languages to the live Settings. */
 export function setActiveProfile(id: string): void {
   const p = profiles().find((x) => x.id === id);

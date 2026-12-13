@@ -3,7 +3,8 @@ import { catalogRefs, fetchCatalog, fetchTopPicks, type CatalogRef } from "../li
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { icon } from "../lib/icons";
-import { continueWatching, hiddenRailCount, isRailHidden, libraryItems } from "../lib/store";
+import { continueWatching, hiddenRailCount, isRailHidden, libraryItems, retirePosterSaves, savedPosterItems } from "../lib/store";
+import { canDisplaySavedPosters, onSessionAuthority, sessionOwner } from "../lib/vault";
 
 // The Home board: one poster rail per loadable catalog across the installed add-ons (the same shape as
 // desktop/src/main.ts renderBoard, but fetched directly from the add-on protocol instead of read from
@@ -258,6 +259,39 @@ export function disposeFeatured(): void {
   heroIndex = 0;
 }
 
+// A detail hash encodes type and id separately. Duplicate cards share a key, movie/series
+// collisions do not. Read the current library once per change, never once per poster.
+let savedHrefs = new Set<string>();
+
+export function initSavedPosters(): void {
+  let { revision } = sessionOwner();
+  function refresh(): void {
+    const owner = sessionOwner();
+    if (revision !== owner.revision) {
+      retirePosterSaves();
+      revision = owner.revision;
+    }
+    const items = canDisplaySavedPosters(revision) ? savedPosterItems(owner.session?.account.id) : [];
+    savedHrefs = new Set(items.map(({ type, id }) =>
+      hashFor({ name: "detail", type, id })));
+    for (const card of document.body.querySelectorAll(".poster")) {
+      const badge = card.querySelector(".poster-saved");
+      if (!badge) continue;
+      if (savedHrefs.has(card.getAttribute("href") ?? "")) badge.removeAttribute("hidden");
+      else badge.setAttribute("hidden", "");
+    }
+  }
+  onSessionAuthority(refresh);
+  for (const event of ["vortx:library-changed", "vortx:profile-changed", "vortx:addons-changed"]) {
+    window.addEventListener(event, refresh);
+  }
+  window.addEventListener("storage", ({ key }) => {
+    if (!key || key.startsWith("vortx.web.library.v1") || key.startsWith("vortx.web.activeProfile.v1") ||
+        key === "vortx.web.profiles.v1") refresh();
+  });
+  refresh();
+}
+
 /** A single poster card linking to the detail route (an anchor, so it is keyboard-focusable). When a
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
@@ -275,6 +309,7 @@ export function posterCard(item: MetaItem, progress?: number): string {
   return `
     <a class="poster" role="listitem" href="${escapeHtml(href)}" title="${name}">
       ${inner}${bar}
+      <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
       <span class="poster-name">${name}</span>
     </a>`;
 }

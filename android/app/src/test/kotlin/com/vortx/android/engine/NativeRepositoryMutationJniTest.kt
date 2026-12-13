@@ -12,6 +12,9 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -82,6 +85,37 @@ class NativeRepositoryMutationJniTest {
     }
     private fun watched(session: VortxNativeSession): Set<String> = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "owner"))
         .getJSONObject("watchedVideoIdsByTitle").optJSONArray("series")?.let { values -> (0 until values.length()).map(values::getString).toSet() }.orEmpty()
+
+    @Test fun `saved poster keys follow live typed membership and retire on profile or parental change`() = runBlocking {
+        val store = Store(); val transport = Transport()
+        open(store, transport).use { session ->
+            val repository = NativeCatalogRepository { session }
+            val movie = MetaItem("same", MediaType.MOVIE, "Movie")
+            val series = MetaItem("same", MediaType.SERIES, "Series")
+            val keys = repository.savedPosterUpdates(session, "owner").produceIn(this)
+            try {
+                suspend fun next() = withTimeout(5000) { keys.receive() }
+                assertTrue(next().isEmpty())
+                repository.setCatalogWatched(movie, true).getOrThrow()
+                repository.addToLibrary(series).getOrThrow()
+                assertEquals(setOf("series" to "same"), next())
+                assertTrue(repository.savedPosterUpdates(Any(), "owner").first().isEmpty())
+                assertTrue(repository.savedPosterUpdates(session, "guest").first().isEmpty())
+                repository.removeFromLibrary(series.id).getOrThrow()
+                assertTrue(next().isEmpty())
+                repository.addToLibrary(movie).getOrThrow()
+                assertEquals(setOf("movie" to "same"), next())
+                session.dispatch(listOf(JSONObject("""{"type":"add_profile","id":"guest","name":"Guest"}"""),
+                    JSONObject("""{"type":"switch_profile","id":"guest"}""")))
+                assertTrue(next().isEmpty())
+                repository.addToLibrary(series).getOrThrow()
+                assertEquals(setOf("series" to "same"), repository.savedPosterUpdates(session, "guest").first())
+                session.dispatch(listOf(JSONObject("""{"type":"patch_profile","id":"guest","edits":[{"field":"kids","value":true}]}""")))
+                assertTrue(repository.savedPosterUpdates(session, "guest").first().isEmpty())
+                assertEquals(0, transport.calls)
+            } finally { keys.cancel() }
+        }
+    }
 
     @Test fun `whole series and season use exact isolated inventory and one durable commit`() = runBlocking {
         val store = Store(); val transport = Transport()

@@ -17,25 +17,36 @@ let nativeProjection: NativeSyncProjection | null = null;
 let nativeBlockedScope = "";
 let nativePending: () => NativePending = () => ({ addons: [], progress: {} });
 export function setNativeAccountProjection(view: NativeSyncProjection | null, pending?: () => NativePending): void {
+  const changed = nativeProjection !== view || !!nativeBlockedScope;
   nativeProjection = view;
   nativeBlockedScope = "";
   if (pending) nativePending = pending;
+  if (changed) notifyLibraryChanged();
 }
-export function blockNativeAccountProjection(scope: string): void { nativeBlockedScope = scope; }
+export function blockNativeAccountProjection(scope: string): void {
+  nativeBlockedScope = scope;
+  notifyLibraryChanged();
+}
 function nativeProfile() {
   return nativeProjection?.profiles.find((profile) => profile.id === profileStore.activeProfileId()) ?? null;
 }
 function nativeKey(base: string): string {
   const profile = nativeProfile();
   if (!nativeProjection) return base;
-  return `${base}.${encodeURIComponent(nativeProjection.scope)}.${profile?.id ?? "blocked"}.${encodeURIComponent(profile?.binding ?? "blocked")}`;
+  return nativeProfileKey(base, nativeProjection.scope, profile?.id ?? "blocked", profile?.binding ?? "blocked");
+}
+function nativeProfileKey(base: string, scope: string, profileId: string, binding: string): string {
+  return `${base}.${encodeURIComponent(scope)}.${profileId}.${encodeURIComponent(binding)}`;
 }
 export function nativeLibraryItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
   const profile = nativeProfile();
   return profile && !profile.pending && !profile.locked && !profile.kids
-    ? (nativeProjection!.libraryByProfile[profile.id] ?? []).filter((row) =>
-      row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type)) as MetaItem[] : [];
+    ? nativeLibraryRows(nativeProjection!, profile.id) : [];
+}
+function nativeLibraryRows(view: NativeSyncProjection, profileId: string): MetaItem[] {
+  return (view.libraryByProfile[profileId] ?? []).filter((row) =>
+    row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type)) as MetaItem[];
 }
 export function nativeWatchlistItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
@@ -240,6 +251,19 @@ export function removeAddon(transportUrl: string, isCurrent: () => boolean = () 
 // Slim MetaItems (id/type/name/poster) are enough to render a poster card and link to Detail.
 const LIBRARY_KEY = "vortx.web.library.v1";
 
+// Legacy hydration unions several accounts into the same browser keys. Those rows alone
+// cannot establish ownership. Keep only this session's positive evidence, never persist it.
+const receivedSaves = new Map<string, Set<string>>();
+const browserSaves = new Map<string, string>();
+export function retirePosterSaves(): void {
+  receivedSaves.clear();
+  browserSaves.clear();
+}
+
+function notifyLibraryChanged(): void {
+  if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:library-changed"));
+}
+
 /** Saved titles, most-recently-added first. */
 export function libraryItems(): MetaItem[] {
   const native = nativeLibraryItems();
@@ -295,9 +319,33 @@ function writeLibrary(key: string, current: BrowserLibrary, rows: unknown[]): bo
 
 /** Save remains browser-local; native Watchlist/Library are distinct received channels. */
 export function browserLibraryItems(): MetaItem[] {
-  const key = profileLocalKey(LIBRARY_KEY);
+  return browserLibraryRows(profileLocalKey(LIBRARY_KEY));
+}
+function browserLibraryRows(key: string | null): MetaItem[] {
   const current = key && readLibrary(key);
   return current ? current.rows.map(libraryItem).filter(item => item !== null) : [];
+}
+
+/** Only explicit saves. Native membership projection already resolves deletes and account slots.
+ *  Keep browser saves separate until the renderer has keyed BOTH the type and provider id. */
+export function savedPosterItems(accountId: string | undefined): MetaItem[] {
+  const view = nativeProjection;
+  if (nativeBlockedScope || (view && (!accountId || view.scope !== `account.${accountId.toLowerCase()}`))) return [];
+  const selected = profileStore.savedPosterProfile(view?.scope ?? "");
+  if (!selected) return [];
+  if (!view) {
+    const key = scopedBaseKey(LIBRARY_KEY, selected.owner ? "" : selected.id);
+    const rows = browserLibraryRows(key);
+    const received = accountId ? receivedSaves.get(key) : undefined;
+    return rows.filter(({ type, id }) => browserSaves.get(JSON.stringify([key, id])) === type ||
+      received?.has(JSON.stringify([type, id])));
+  }
+  const matches = view.profiles.filter(row => row.id === selected.id);
+  const profile = matches[0];
+  if (matches.length !== 1 || !profile.binding || profile.binding !== selected.binding ||
+      profile.pending || profile.kids || profile.locked) return [];
+  const key = nativeProfileKey(LIBRARY_KEY, view.scope, profile.id, profile.binding);
+  return [...nativeLibraryRows(view, profile.id), ...browserLibraryRows(key)];
 }
 
 /** Whether a title id is currently saved. */
@@ -315,7 +363,14 @@ function changeBrowserSave(id: string, addIfMissing?: MetaItem): boolean {
     if (!addIfMissing) return false;
     next.unshift(addIfMissing);
   }
-  return profileLocalKey(LIBRARY_KEY) === key && writeLibrary(key, current, next);
+  if (profileLocalKey(LIBRARY_KEY) !== key || !writeLibrary(key, current, next)) return false;
+  if (!nativeProjection) {
+    const identity = JSON.stringify([key, id]);
+    if (addIfMissing && next.length > current.rows.length) browserSaves.set(identity, addIfMissing.type);
+    else browserSaves.delete(identity);
+  }
+  notifyLibraryChanged();
+  return true;
 }
 
 /** Add or remove a title; return its actual membership even if storage rejected the edit. */
@@ -826,19 +881,28 @@ function scopedBaseKey(base: string, scope: string): string {
 
 /** Merge a profile's synced library into its scoped key (union by id, existing wins). */
 export function mergeLibraryForScope(scope: string, items: unknown): boolean {
-  if (!Array.isArray(items) || !items.length) return false;
   const key = scopedBaseKey(LIBRARY_KEY, scope);
-  const current = readLibrary(key);
-  if (!current) return false;
-  const seen = new Set(current.rows.map(row => libraryItem(row)?.id));
+  // The owner section starts each incoming document, before any profile overlays.
+  const previous = scope ? receivedSaves.has(key) : receivedSaves.size > 0;
+  if (!scope) receivedSaves.clear();
+  const received = new Set<string>();
+  const incoming = Array.isArray(items) ? items : [];
+  const current = incoming.length ? readLibrary(key) : null;
+  const seen = new Set(current?.rows.map(row => libraryItem(row)?.id));
   const additions: MetaItem[] = [];
-  for (const row of items) {
+  for (const row of incoming) {
     const item = libraryItem(row);
-    if (!item || seen.has(item.id)) continue;
+    if (!item) continue;
+    received.add(JSON.stringify([item.type, item.id]));
+    if (seen.has(item.id)) continue;
     seen.add(item.id);
     additions.push(item);
   }
-  return additions.length > 0 && writeLibrary(key, current, [...current.rows, ...additions]);
+  const changed = !!current && additions.length > 0 && writeLibrary(key, current, [...current.rows, ...additions]);
+  if (received.size) receivedSaves.set(key, received);
+  else receivedSaves.delete(key);
+  if (previous || received.size) notifyLibraryChanged();
+  return changed;
 }
 
 /** Merge a profile's synced continue-watching into its scoped key (union by resumeId, fresher wins). */

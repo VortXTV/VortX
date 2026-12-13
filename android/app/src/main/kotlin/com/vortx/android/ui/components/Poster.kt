@@ -14,6 +14,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.key
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -31,6 +36,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.data.CatalogRepository
+import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.metadata.LocalizedMetadataStore
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.model.Catalog
@@ -41,6 +50,31 @@ import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlass
+
+internal val LocalSavedPosters = compositionLocalOf<Set<Pair<String, String>>> { emptySet() }
+
+/** One observer per shell. A replacement picker publication starts empty, even on the same profile. */
+@Composable
+internal fun rememberSavedPosters(repo: CatalogRepository, roster: AdmittedPickerRoster?): Set<Pair<String, String>> {
+    if (repo !is NativeCatalogRepository || roster == null || roster.needsSelection ||
+        roster.profiles.singleOrNull { it.id == roster.activeID }?.isKids != false) return emptySet()
+    return key(repo, roster) {
+        val updates = remember { repo.savedPosterUpdates(roster.mount, roster.activeID) }
+        updates.collectAsStateWithLifecycle(initialValue = emptySet()).value
+    }
+}
+
+@Composable
+internal fun BoxScope.SavedPosterBadge(type: String, id: String) {
+    if ((type to id) !in LocalSavedPosters.current) return
+    Icon(
+        imageVector = VortXIcons.bookmarkFill,
+        contentDescription = "Saved in Library",
+        tint = Color.White,
+        modifier = Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = 6.dp)
+            .size(22.dp).background(Color.Black.copy(alpha = 0.8f), CircleShape).padding(3.dp),
+    )
+}
 
 /// [PosterCard]'s `art` slot loads catalog posters through the app-wide Coil image loader.
 /// If the localized or ratings image fails, it can still show the original provider's image.
@@ -83,6 +117,7 @@ fun BoxScope.PosterArt(
             modifier = Modifier.align(Alignment.TopStart).padding(6.dp).padding(end = 28.dp),
         )
     }
+    if (id != null) SavedPosterBadge(type, id)
 }
 
 /** Wide Cinema art with a readable poster inset when the provider supplied only portrait artwork. */
@@ -125,6 +160,7 @@ fun BoxScope.CinemaLandscapeArt(item: MetaItem) {
             modifier = Modifier.align(Alignment.TopStart).padding(6.dp).padding(end = 28.dp),
         )
     }
+    SavedPosterBadge(item.type.id, item.id)
 }
 
 /// Eyebrow kicker + section title, the shared header for every rail (DESIGN-SYSTEM.md §2 typography

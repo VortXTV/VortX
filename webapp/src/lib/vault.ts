@@ -359,6 +359,17 @@ export function sessionOwner(): { session: Session | null; mode: typeof ownerMod
   return { session: owner ? copySession(owner) : null, mode: ownerMode, revision: authorityRevision };
 }
 export function onSessionAuthority(listener: (origin?: AuthAttempt) => void): () => void { ownerListeners.add(listener); return () => ownerListeners.delete(listener); }
+/** Presentation only. A transient inspection failure hides saved markers without publishing
+ *  an authority transition. Operations must use their existing ownership guards. */
+export function canDisplaySavedPosters(revision: number): boolean {
+  if (!authorityStarted || revision !== authorityRevision || ownerMode === "blocked") return false;
+  const read = inspectSession();
+  if (revision !== authorityRevision) return false;
+  if (ownerMode === "guest") return owner === null && read.kind === "empty";
+  if (explicitlyRetired || !owner) return false;
+  return ownerMode === "memory" ? read.kind === "empty" :
+    read.kind === "owned" && pairEqual(read.pair, ownerPair) && matchesSession(read.session!, owner);
+}
 export function captureSessionOwnership(source: Session): () => boolean {
   initializeAuthority();
   const captured = copySession(source), revision = authorityRevision;
