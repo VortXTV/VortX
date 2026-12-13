@@ -125,9 +125,10 @@ class UsenetReleaseMemory(
         private val releases: Map<String, Record>,
         private val engine: Map<String, EngineVerdict?>,
         private val active: () -> Boolean = { true },
+        private val current: () -> Boolean = { true },
         private val clock: () -> Long,
     ) {
-        val isEmpty: Boolean get() = releases.isEmpty() && (!active() || engine.values.all { it == null })
+        val isEmpty: Boolean get() = !current() || (releases.isEmpty() && (!active() || engine.values.all { it == null }))
 
         fun verdict(urls: List<String>): Verdict? =
             if (isEmpty) null else verdict(links, releases, if (active()) engine else emptyMap(), urls.map(::linkKey), clock())
@@ -182,12 +183,14 @@ class UsenetReleaseMemory(
     }
 
     fun snapshot(): Snapshot = synchronized(lock) {
-        val current = visible()
+        val reader = owner()
+        val current = visible(reader)
         captured?.takeIf { it.owner == current.owner } ?: run {
             val proof = engine.session
             val generation = engine.generation
             Snapshot(changes, current.owner, current.links.mapValues { it.value.post }, current.releases, engine.answers,
-                { proof == null || (proof.get()?.readable() == true && engineGeneration == generation) }, now)
+                { proof == null || proof.get()?.readable() == true },
+                { owner() == reader && engineGeneration == generation }, now)
                 .also { captured = it }
         }
     }
@@ -207,8 +210,8 @@ class UsenetReleaseMemory(
     }
 
     /** The memory as the current owner sees it: its own, or an empty one when another owner saved it. Under [lock]. */
-    private fun visible(): State {
-        val current = ownerKey(owner())
+    private fun visible(reader: String = owner()): State {
+        val current = ownerKey(reader)
         return if (state.owner == current) state else State(owner = current)
     }
 
@@ -239,15 +242,17 @@ class UsenetReleaseMemory(
      * A usenet provider was added or changed: what was missing everywhere may be found now. The engine judges its
      * own book against the new providers, so every list asks it again.
      */
-    fun clearDead() {
-        dropEngineAnswers()
+    fun clearDead() = synchronized(lock) {
+        // An inline collector may capture a snapshot at either publication. Retire local rows
+        // before advancing the generation so no retained snapshot combines new scope with old rows.
         mutate { current, _ -> current.copy(releases = current.releases.filterValues { it.verdict != Verdict.DEAD }) }
+        dropEngineAnswers()
     }
 
     /** The viewer's "Forget remembered releases". */
-    fun forgetAll() {
-        dropEngineAnswers()
+    fun forgetAll() = synchronized(lock) {
         mutate { current, _ -> State(owner = current.owner) }
+        changeEngine { Engine(generation = it.generation + 1) }
     }
 
     /**
@@ -258,18 +263,28 @@ class UsenetReleaseMemory(
      * every open list.
      */
     internal fun remember(urls: List<String>, attempts: List<NativeNzbTransport.ReleaseReport?>, opened: Boolean) {
-        if (attempts.all { it == null }) return
+        val last = attempts.lastOrNull() ?: return
+        val hash = validPostHash(last.postHash) ?: return
+        // A stream key alone says nothing about the post. A failed subset may not associate
+        // this link with a different post's verdict, even when the last route reported missing.
+        if (opened) {
+            if (!last.opened) return
+        } else if (attempts.any { it == null || !it.missingOnEveryProvider || it.postHash != hash }) return
         engineAnswersStale(urls)
-        val last = attempts.lastOrNull()
-        val hash = attempts.mapNotNull { it?.postHash }.lastOrNull()
-        if (opened && last != null && last.opened) recordOpened(urls, last.postHash)
-        else if (hash != null) link(urls, hash)
+        if (opened) recordOpened(urls, hash) else link(urls, hash)
     }
 
     internal fun rememberProtected(session: ProtectedNzbRuntime.Session, generation: Long, urls: List<String>,
         attempts: List<NativeNzbTransport.ReleaseReport?>, opened: Boolean) = synchronized(ownerLock) {
         synchronized(lock) {
             if (accepts(session, generation)) remember(urls, attempts, opened)
+        }
+    }
+
+    internal fun rememberCurrent(expectedOwner: String, generation: Long, urls: List<String>,
+        attempts: List<NativeNzbTransport.ReleaseReport?>, opened: Boolean) = synchronized(ownerLock) {
+        synchronized(lock) {
+            if (owner() == expectedOwner && engine.generation == generation) remember(urls, attempts, opened)
         }
     }
 

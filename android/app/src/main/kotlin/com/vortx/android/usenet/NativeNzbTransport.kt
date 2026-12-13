@@ -62,7 +62,7 @@ internal class NativeNzbTransport(
      * is not the engine's. [torBoxNotTried] marks a failure where TorBox is configured but was not asked to
      * download, because the viewer's own providers are saved.
      */
-    class Unavailable(val reason: String? = null, val torBoxNotTried: Boolean = false) :
+    class Unavailable(val reason: String? = null, val torBoxNotTried: Boolean = false, val coveredPost: String? = null) :
         IllegalStateException("Native NZB transport is unavailable")
 
     /** Record why the on-device route failed (an enumerated reason only), then fail it. */
@@ -162,8 +162,9 @@ internal class NativeNzbTransport(
                     }
                     // The engine's error is an enumerated code (never a body, URL or credential).
                     if (response.first !in 200..299) {
-                        val reason = engineReason(engineBody)
-                        throw unavailable("create_${response.first}_$reason", reason)
+                        val failure = engineFailure(response.first, engineBody, advertisesReleaseOutcomes(capability.second))
+                        DiagnosticsLog.log("usenet", "native_create result=failed reason=create_${response.first}_${failure.reason}")
+                        throw failure
                     }
                     val key = try { JSONObject(response.second).opt("key") as? String } catch (_: Exception) { null }
                     // Rust keys are opaque random lowercase hex. Never accept another URL or path from the response.
@@ -197,7 +198,7 @@ internal class NativeNzbTransport(
             // No provider URL, credential JSON, response body, or underlying exception escapes diagnostics:
             // the line names only the failure's class.
             // Always a fresh, causeless Unavailable: a rethrown one can carry a recovered copy as its cause.
-            if (error is Unavailable) throw Unavailable(error.reason)
+            if (error is Unavailable) throw Unavailable(error.reason, coveredPost = error.coveredPost)
             throw unavailable("error_${error.javaClass.simpleName}")
         }
     }
@@ -397,14 +398,30 @@ internal class NativeNzbTransport(
         fun advertisesReleaseOutcomes(raw: String): Boolean =
             runCatching { JSONObject(raw).optJSONObject("outcomes")?.opt("version") == OUTCOMES_VERSION }.getOrDefault(false)
 
+        /** Only an admitted, identified engine response can support a fallback. Even a typed
+         * timeout can happen before a provider is reached. Never infer authority from text. */
+        internal fun engineFailure(status: Int, body: JSONObject?, admitted: Boolean): Unavailable {
+            val reason = engineReason(body)
+            val classified = when (reason) {
+                MISSING_ON_EVERY_PROVIDER, "article_missing", "article_integrity_failed" -> status == 502
+                "unsupported_archive_or_encoding" -> status == 422
+                else -> false
+            }
+            val hash = if (admitted && classified && body != null && !body.has("key"))
+                UsenetReleaseMemory.validPostHash(body.opt("postHash") as? String) else null
+            return Unavailable(reason, coveredPost = hash)
+        }
+
         /** The release fields of one create answer; anything malformed reads as absent. */
         fun releaseReport(status: Int, raw: String): ReleaseReport {
             val body = runCatching { JSONObject(raw) }.getOrNull()
-            val succeeded = status in 200..299
+            val hash = UsenetReleaseMemory.validPostHash(body?.opt("postHash") as? String)
             return ReleaseReport(
-                postHash = UsenetReleaseMemory.validPostHash(body?.opt("postHash") as? String),
-                missingOnEveryProvider = !succeeded && body?.opt("error") == MISSING_ON_EVERY_PROVIDER,
-                opened = succeeded && !(body?.opt("key") as? String).isNullOrEmpty(),
+                postHash = hash,
+                missingOnEveryProvider = hash != null && status == 502 && body?.opt("error") == MISSING_ON_EVERY_PROVIDER &&
+                    !body.has("key"),
+                opened = hash != null && status == 200 && body?.has("error") == false &&
+                    (body.opt("key") as? String)?.matches(Regex("[a-f0-9]{32}")) == true,
             )
         }
 

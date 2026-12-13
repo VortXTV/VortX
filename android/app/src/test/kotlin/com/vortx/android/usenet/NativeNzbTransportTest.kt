@@ -228,6 +228,7 @@ class NativeNzbTransportTest {
                     } catch (error: NativeNzbTransport.Unavailable) {
                         assertEquals(502, status)
                         assertEquals("missing_on_every_provider", error.reason)
+                        assertEquals(if (capabilities == CAPABILITIES) null else hash, error.coveredPost)
                         assertEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of(error.reason))
                     }
                     if (capabilities == CAPABILITIES) {

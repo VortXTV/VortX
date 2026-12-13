@@ -327,17 +327,13 @@ internal class DebridCoordinator(
         if (!keys.isConfigured(DebridService.TOR_BOX, owner)) {
             throw DebridResolver.DebridException.NoKey
         }
-        return resolver.resolveUsenet(
-            nzbUrl,
-            knownHash,
-            fileMustInclude,
-            fileIdx,
-            episode,
-            owner,
-            allowCreate = NativeNzbInputs.savedLoginBlock(usenetProviderStore?.snapshot(owner)) == null,
-        )
+        val read = usenetProviderStore?.snapshot(owner)
+        val current = { keys.isCurrent(owner) && (read == null || usenetProviderStore.isCurrent(owner, read.revision)) }
+        return NativeNzbRouting.cloud(NativeNzbInputs.cloudOnly(read, emptyList()), current) { allowCreate ->
+            resolver.resolveUsenet(nzbUrl, knownHash, fileMustInclude, fileIdx, episode, owner, allowCreate = allowCreate)
+        }
             .also {
-                if (!keys.isCurrent(owner)) {
+                if (!current()) {
                     throw DebridResolver.DebridException.OwnerChanged
                 }
             }
@@ -418,12 +414,21 @@ internal class DebridCoordinator(
             val releaseMemory = UsenetReleaseMemory.installed()
             val memoryGeneration = releaseMemory?.engineGeneration
             val releaseAttempts = UsenetReleaseMemory.Attempts()
+            val addon = candidate.orderedUsenetServers
+            val saved = NativeNzbInputs.saved((providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty())
+            val loginBlock = NativeNzbInputs.savedLoginBlock(providerRead)
+            val fullSet = loginBlock == null && NativeNzbInputs.eligibleServers(addon) == addon &&
+                NativeNzbInputs.eligibleServers(saved) == saved &&
+                candidate.source?.usenetServers.orEmpty().let { it.isEmpty() || it == addon }
             val hearRelease: (NativeNzbTransport.ReleaseReport) -> Unit = { report ->
                 if (protectedRuntime == null || current()) releaseAttempts.heard(report)
             }
             fun remember(opened: Boolean) {
-                if (releaseMemory == null || memoryGeneration == null) return
-                if (protectedRuntime == null) releaseMemory.remember(candidate.usenetUrls, releaseAttempts.reports, opened)
+                if (releaseMemory == null || memoryGeneration == null || !current()) return
+                if (!opened && (!fullSet || releaseAttempts.reports.size != listOf(addon, saved).count { it.isNotEmpty() })) return
+                if (protectedRuntime == null) releaseMemory.rememberCurrent(
+                    UsenetReleaseMemory.ownerOf((owner.scope as? DebridOwnerScope.Account)?.id), memoryGeneration,
+                    candidate.usenetUrls, releaseAttempts.reports, opened)
                 else pinned.get()?.takeIf { current() && it.admitted() }?.let {
                     releaseMemory.rememberProtected(it, memoryGeneration, candidate.usenetUrls, releaseAttempts.reports, opened)
                 }
@@ -431,9 +436,9 @@ internal class DebridCoordinator(
             val routed = try {
                 NativeNzbRouting.resolve(
                     mirrors = candidate.usenetUrls,
-                    addonServers = candidate.orderedUsenetServers,
-                    savedServers = NativeNzbInputs.saved((providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()),
-                    savedLoginBlock = NativeNzbInputs.savedLoginBlock(providerRead),
+                    addonServers = addon,
+                    savedServers = saved,
+                    savedLoginBlock = loginBlock,
                     confirmedCached = confirmedUsenetURLs,
                     torBoxConfigured = keys.isConfigured(DebridService.TOR_BOX, owner),
                     timeoutMs = usenetRouteTimeoutMs(usenetWait),
@@ -477,7 +482,7 @@ internal class DebridCoordinator(
                         }
                     },
                     claimFallbackCreate = { url ->
-                        permitsUsenetFallbackCreate &&
+                        fullSet && permitsUsenetFallbackCreate &&
                             UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
                     },
                     releaseFallbackCreate = { url ->
@@ -510,13 +515,14 @@ internal class DebridCoordinator(
             var nativeFailure: Throwable? = null
             val providerStore = usenetProviderStore
             val providerRead = providerStore?.snapshot(owner)
+            val current = {
+                playbackIsCurrent() && playbackLifetimeIsCurrent() && keys.isCurrent(owner) &&
+                    (providerRead == null || providerStore.isCurrent(owner, providerRead.revision))
+            }
             val loginBlock = NativeNzbInputs.savedLoginBlock(providerRead) ?: UsenetLoginBlock.TLS_REQUIRED.takeIf {
-                NativeNzbInputs.eligibleServers(candidate.orderedUsenetServers).size != candidate.orderedUsenetServers.size
+                NativeNzbInputs.hasPlainLogin(candidate.orderedUsenetServers)
             }
-            if (confirmedUsenetURLs != null && candidate.nzbUrl !in confirmedUsenetURLs) {
-                if (loginBlock != null) throw NativeNzbTransport.Unavailable(loginBlock.reason)
-                return null
-            }
+            val cloudAllowed = confirmedUsenetURLs == null || candidate.nzbUrl in confirmedUsenetURLs
             if (providerStore != null && providerRead is UsenetProviderRead.Available) {
                 try {
                     val result = UsenetProviderFallbackPolicy.firstReady(
@@ -571,15 +577,15 @@ internal class DebridCoordinator(
             // TorBox links are expected to mint quickly. It is intentionally last: every enabled saved NNTP
             // account got the same NZB/file/episode selection first, and failed sessions have been closed.
             var torBoxFailure: Throwable? = null
-            if (keys.isConfigured(DebridService.TOR_BOX, owner)) {
+            if (cloudAllowed && keys.isConfigured(DebridService.TOR_BOX, owner)) {
                 val torBoxResult = try {
                     withTimeoutOrNull(RESOLVE_TIMEOUT_MS) {
-                        val url = resolver.resolveUsenet(
-                            candidate.nzbUrl, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx, episode,
-                            owner,
-                            allowCreate = loginBlock == null,
-                        )
-                        if (!keys.isCurrent(owner)) return@withTimeoutOrNull null
+                        val cloudOnly = NativeNzbInputs.cloudOnly(providerRead, candidate.orderedUsenetServers)
+                        val url = NativeNzbRouting.cloud(cloudOnly, current) { allowCreate ->
+                            resolver.resolveUsenet(candidate.nzbUrl, candidate.usenetKnownHash, candidate.fileMustInclude,
+                                candidate.fileIdx, episode, owner, allowCreate = allowCreate)
+                        }
+                        if (!current()) return@withTimeoutOrNull null
                         DebridPlaybackRef(
                             url = url, service = DebridService.TOR_BOX, owner = owner, infoHash = "",
                             torrentId = null, fileId = null, fileIdx = candidate.fileIdx, episode = episode,

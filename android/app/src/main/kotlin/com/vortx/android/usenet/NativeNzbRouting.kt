@@ -20,6 +20,12 @@ internal object NativeNzbRouting {
 
     class ControlUnavailable : IllegalStateException("Local server unavailable")
 
+    /** Narrow an existing gesture through the existing-job read and the final create reservation.
+     * Background callers never receive a new gesture, even on the cloud-only route. */
+    suspend fun <T> cloud(allowCreate: Boolean, current: () -> Boolean, request: suspend (Boolean) -> T): T =
+        if (allowCreate && providerPlayIsCurrent() && current()) withProviderPlay(current) { request(true) }
+        else request(false)
+
     suspend fun resolve(
         mirrors: List<String>, addonServers: List<String>, savedServers: List<String>,
         confirmedCached: Set<String>?, torBoxConfigured: Boolean,
@@ -31,8 +37,7 @@ internal object NativeNzbRouting {
          */
         torBox: suspend (url: String, allowCreate: Boolean) -> String?,
         /**
-         * True exactly once per TorBox account and NZB: with own providers saved, a failure TorBox can fix
-         * (timeout, incomplete or damaged NZB, unsupported archive) may start that one download.
+         * True once per TorBox account and NZB, after every route reports a covered, recoverable failure.
          */
         claimFallbackCreate: (url: String) -> Boolean = { false },
         /** Gives back a claim the TorBox leg did not spend (its create failed, was refused, or never ran). */
@@ -49,10 +54,8 @@ internal object NativeNzbRouting {
                 require(urls.isNotEmpty()) { "NZB mirrors are missing" }
                 val addon = NativeNzbInputs.eligibleServers(addonServers)
                 val saved = NativeNzbInputs.eligibleServers(savedServers)
-                val loginBlock = savedLoginBlock ?: UsenetLoginBlock.TLS_REQUIRED.takeIf {
-                    addon.size != addonServers.size || saved.size != savedServers.size
-                }
-                val complete = loginBlock == null
+                val complete = savedLoginBlock == null && addon.size == addonServers.size && saved.size == savedServers.size
+                val cloudOnly = complete && addonServers.isEmpty() && savedServers.isEmpty()
                 coroutineScope {
                     val work = async {
                         suspend fun current() {
@@ -60,18 +63,23 @@ internal object NativeNzbRouting {
                             if (!isCurrent()) throw CancellationException("Usenet playback owner changed")
                         }
                         current()
-                        // A cache hint is not proof of an existing job. When a login was blocked, a
-                        // reuse miss must leave the ordered eligible servers available to play.
+                        // A cache hint is not proof of an existing job. A reuse miss must leave
+                        // the viewer's ordered providers available to play.
                         val cached = urls.firstOrNull { confirmedCached?.contains(it) == true }
                         if (cached != null && torBoxConfigured) {
-                            val result = torBox(cached, complete)
+                            val result = cloud(cloudOnly, isCurrent) { torBox(cached, it) }
                             current()
                             DiagnosticsLog.log("usenet", "route=torbox_cached outcome=${if (result != null) "ready" else "none"}")
                             if (result != null) return@async NativeNzbPlayback(result, AutoCloseable {}, isLocal = false)
-                            if (complete) return@async null
+                            if (cloudOnly) return@async null
                         }
                         var failedLocal = false
-                        var localReason = loginBlock?.reason
+                        var localReason = savedLoginBlock?.reason ?: if (complete) null
+                            else if (NativeNzbInputs.hasPlainLogin(addonServers) || NativeNzbInputs.hasPlainLogin(savedServers))
+                                UsenetLoginBlock.TLS_REQUIRED.reason else "provider_unavailable"
+                        var allCovered = complete
+                        var allMissing = true
+                        var post: String? = null
                         for ((origin, servers) in listOf(ProtectedNzbCommands.Route.ADDON to addon,
                             ProtectedNzbCommands.Route.SAVED to saved).filter { it.second.isNotEmpty() }) {
                             current()
@@ -85,12 +93,20 @@ internal object NativeNzbRouting {
                                 failedLocal = true
                                 // A failed subset cannot prove absence everywhere. Keep the repair action or
                                 // a more specific failure (for example, an indexer refusal) in that case.
-                                val reason = (error as? NativeNzbTransport.Unavailable)?.reason
+                                val failure = error as? NativeNzbTransport.Unavailable
+                                val reason = failure?.reason
+                                val hash = failure?.coveredPost
+                                allCovered = allCovered && hash != null && (post == null || post == hash)
+                                post = hash
+                                allMissing = allMissing && reason == NativeNzbTransport.MISSING_ON_EVERY_PROVIDER
                                 val kind = UsenetLocalFailure.of(reason)
-                                if (complete || (kind != UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER &&
-                                    kind != UsenetLocalFailure.OTHER && !UsenetLocalFailure.isIndexerRefusal(localReason))) {
-                                    localReason = reason ?: localReason
+                                if (!UsenetLocalFailure.isIndexerRefusal(localReason)) {
+                                    if (kind == UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER) {
+                                        if (allCovered && allMissing) localReason = reason
+                                    } else if (kind != UsenetLocalFailure.OTHER || localReason == null) localReason = reason
                                 }
+                                if ((!allCovered || !allMissing) && localReason == NativeNzbTransport.MISSING_ON_EVERY_PROVIDER)
+                                    localReason = "provider_unavailable"
                                 DiagnosticsLog.log("usenet", "route=$route servers=${servers.size} outcome=failed reason=${
                                     if (error is NativeNzbTransport.SelectionUnmatched) "selection_unmatched" else "unavailable"}")
                                 continue
@@ -105,11 +121,11 @@ internal object NativeNzbRouting {
                             // With their own providers saved, a play starts no TorBox download beyond the one per
                             // NZB below; an existing or finished TorBox job for this NZB is still used.
                             val url = urls.first()
-                            var allowCreate = complete && saved.isEmpty() && !(protectedLocal && failedLocal)
+                            var allowCreate = cloudOnly
                             var claimed = false
                             // Never for an indexer refusal: TorBox would fetch the same refused link.
-                            if (complete && saved.isNotEmpty() && !allowCreate && failedLocal && UsenetLocalFailure.cloudCanRecover(localReason) &&
-                                (!protectedLocal || (providerPlayIsCurrent() && isCurrent())) && claimFallbackCreate(url)) {
+                            if (allCovered && saved.isNotEmpty() && failedLocal && UsenetLocalFailure.cloudCanRecover(localReason) &&
+                                providerPlayIsCurrent() && isCurrent() && claimFallbackCreate(url)) {
                                 allowCreate = true
                                 claimed = true
                                 DiagnosticsLog.log("usenet", "route=torbox one download allowed after local reason=$localReason")
@@ -117,11 +133,7 @@ internal object NativeNzbRouting {
                             // Only a create TorBox acknowledged spends the claim; anything else gives it back.
                             val result = try {
                                 current()
-                                if (protectedLocal && allowCreate && failedLocal) {
-                                    // Narrow a real gesture across both the existing-job read and any create.
-                                    if (providerPlayIsCurrent()) withProviderPlay(isCurrent) { torBox(url, true) }
-                                    else torBox(url, false)
-                                } else torBox(url, allowCreate)
+                                cloud(allowCreate, isCurrent) { torBox(url, it) }
                             } finally { if (claimed) releaseFallbackCreate(url) }
                             current()
                             DiagnosticsLog.log("usenet", "route=torbox allow_create=$allowCreate local_failed=$failedLocal " +

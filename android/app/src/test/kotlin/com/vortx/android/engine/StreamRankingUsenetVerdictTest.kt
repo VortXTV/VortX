@@ -29,7 +29,7 @@ class StreamRankingUsenetVerdictTest {
         isTorrent = true, infoHash = "abcdef0123456789")
     private val groups = listOf(StreamGroup("Usenet", listOf(dead, fine, other)), StreamGroup("Torrents", listOf(torrent)))
 
-    private fun remembered(): UsenetReleaseMemory.Snapshot {
+    private fun rememberedMemory(): UsenetReleaseMemory {
         var saved: String? = null
         val memory = UsenetReleaseMemory(object : UsenetReleaseMemory.Storage {
             override fun read(): String? = saved
@@ -41,7 +41,61 @@ class StreamRankingUsenetVerdictTest {
         }) { 1_800_000_000_000L }
         memory.recordDead(dead.usenetUrls, null)
         memory.recordPlayed(fine.usenetUrls, null)
-        return memory.snapshot()
+        return memory
+    }
+
+    private fun remembered() = rememberedMemory().snapshot()
+
+    @Test
+    fun anInstalledOrHeldListCannotApplyRetiredLocalOrEngineMarks() {
+        for (edit in listOf("forget", "providers", "owner")) {
+            val memory = rememberedMemory()
+            val now = 1_800_000_000L
+            memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(other.usenetUrls.single(), null,
+                UsenetReleaseMemory.Verdict.DEAD, now, now + 86400)))
+            val held = memory.snapshot()
+            StreamRanking.installReleases(held)
+            try {
+                for (row in listOf(dead, other)) assertEquals("Unavailable", StreamRanking.releaseLabel(row))
+                when (edit) {
+                    "forget" -> memory.forgetAll()
+                    "providers" -> memory.clearDead()
+                    else -> memory.ownerChanged()
+                }
+                for (row in listOf(dead, other)) {
+                    assertNull(StreamRanking.releaseLabel(row))
+                    assertNull(StreamRanking.releaseLabel(row, held))
+                }
+                if (edit == "providers") assertEquals("Played fine", StreamRanking.releaseLabel(fine, memory.snapshot()))
+            } finally { StreamRanking.installReleases(UsenetReleaseMemory.Snapshot.EMPTY) }
+        }
+    }
+
+    @Test
+    fun aSharedSavedOnlyVerdictCannotDemoteAnAddonProviderRow() {
+        val releases = remembered()
+        val addon = dead.copy(id = "addon", usenetServers = listOf("nntps://other.invalid:563/2"))
+        val played = fine.copy(usenetServers = addon.usenetServers)
+        val rows = listOf(StreamGroup("Usenet", listOf(dead, addon, other)))
+        val pin = ResolvedPin(SourcePin(addon = "Usenet", quality = "4K", flavor = "Remux"), SourcePinScope.ENTRY)
+        fun verify(snapshot: UsenetReleaseMemory.Snapshot) {
+            assertEquals("Unavailable", StreamRanking.releaseLabel(dead, snapshot))
+            assertNull(StreamRanking.releaseLabel(addon, snapshot))
+            assertEquals("Played fine", StreamRanking.releaseLabel(played, snapshot))
+            assertEquals(listOf("addon", "other", "dead"),
+                StreamRanking.rankedFlat(rows, prefs, releases = snapshot).map { it.id })
+            assertEquals("addon", StreamRanking.best(rows, prefs, releases = snapshot)?.id)
+            assertEquals("dead", StreamRanking.best(groups, prefs, pin = pin, releases = snapshot)?.id)
+        }
+        verify(releases)
+        StreamRanking.installReleases(releases)
+        try {
+            assertNull(StreamRanking.releaseLabel(addon))
+            assertEquals("Unavailable", StreamRanking.releaseLabel(dead))
+            assertEquals("Played fine", StreamRanking.releaseLabel(played))
+        } finally {
+            StreamRanking.installReleases(UsenetReleaseMemory.Snapshot.EMPTY)
+        }
     }
 
     @Test

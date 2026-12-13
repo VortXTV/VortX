@@ -14,7 +14,7 @@ internal object UsenetProviderFallbackPolicy {
         discard: (T) -> Unit = {},
         attempt: suspend (UsenetProviderServer) -> T,
     ): T {
-        val enabled = servers.filter { it.enabled && it.isValid }
+        val enabled = servers.filter { it.enabled && NativeNzbInputs.savedEndpoint(it) != null }
         if (enabled.isEmpty()) throw NoEnabledProviders()
         var lastError: Throwable? = null
         val attempted = mutableListOf<String>()
