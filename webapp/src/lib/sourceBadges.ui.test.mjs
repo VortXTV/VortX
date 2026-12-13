@@ -358,3 +358,124 @@ for (const event of ["vortx:profile-changed","vortx:addons-changed"]) {
     }
   });
 }
+
+const markField = index => host.querySelector(`select[data-mark="${index}"]`);
+function chooseMark(field, value) {
+  field.value = value;
+  field.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+}
+
+test("personal source badges preview real facts without changing order, warning labels or what plays", async () => {
+  const previous = groups;
+  globalThis.groups = [{ transportUrl:"synthetic", addonName:"Lamp", streams:[
+    { url:"https://media.invalid/a", name:"Film 4K DV HEVC", description:"WEB-DL 18.4 GB" },
+    { url:"https://media.invalid/b", name:"Film 1080p CAM" },
+  ] }];
+  try {
+    updateSettings({ ...BADGE_DEFAULTS, [SEEN]:true });
+    await open(); await toggle();
+    const before = sourceIds(), count = plays;
+    assert.equal(before.length,2);
+    assert.equal(host.querySelector("[data-personal-mark]"), null);
+    closeDetail();
+    renderSettings(host);
+    const star = markField(0);
+    assert.ok(star);
+    assert.equal(host.querySelectorAll("select[data-mark]").length,3);
+    assert.match(star.getAttribute("aria-label"), /star/i);
+    assert.doesNotMatch(star.textContent,/verified|protected|cache|instant|playable|service|direct|CAM/i);
+    const shared = JSON.stringify(getSettings());
+    star.focus();
+    chooseMark(star,"4K");
+    assert.equal(document.activeElement,star);
+    const preview = host.querySelector("[data-mark-preview]");
+    assert.match(preview.textContent,/4K.*My star/);
+    chooseMark(markField(1),"1080p");
+    assert.match(preview.textContent,/1080p.*My heart/);
+    chooseMark(markField(2),"HEVC");
+    assert.match(preview.textContent,/HEVC.*My diamond/);
+    assert.equal(JSON.stringify(getSettings()),shared);
+    assert.doesNotMatch((await import("./store.ts")).exportBackup(),/source-marks|My star|HEVC/);
+    for (const style of ["classic","plain","tinted"]) {
+      updateSettings({ [STYLE]:style, compactLabels:style === "plain" });
+      await open(); await toggle();
+      assert.deepEqual(sourceIds(),before);
+      const [a,b] = host.querySelectorAll(".stream");
+      assert.match(a.textContent,/My star.*My diamond/);
+      assert.doesNotMatch(a.textContent,/My heart/);
+      assert.match(b.textContent,/My heart/);
+      assert.match(b.getAttribute("aria-label"),/cam/i);
+      assert.match(document.getElementById(a.getAttribute("aria-describedby")).textContent,/My star.*My diamond/);
+      if (style !== "classic") assert.ok(b.querySelector('[data-badge="warning.cam"]'));
+      assert.equal(plays,count);
+      if (style === "tinted") {
+        await handleDetailClick(b);
+        assert.equal(lastPlay.url,"https://media.invalid/b");
+        assert.doesNotMatch(JSON.stringify(lastPlay.options.sourcePresentation(lastPlay.url)),/My heart|source-marks/);
+      }
+      closeDetail();
+    }
+    renderSettings(host);
+    for (let i = 0; i < 3; i++) chooseMark(markField(i),"off");
+    assert.equal([...store.keys()].some(key => key.startsWith("vortx.web.source-marks.")),false);
+    assert.equal(host.querySelector("[data-personal-mark]"),null);
+  } finally { globalThis.groups = previous; closeDetail(); updateSettings({ compactLabels:false }); }
+});
+
+test("a mounted preview, stale select and rendered personal descriptions retire on viewer changes", async () => {
+  const key = "vortx.web.activeProfile.v1", owner = activeProfile().id;
+  const swap = id => {
+    store.set(key,id);
+    window.dispatchEvent(Object.assign(new Event("storage"),{key}));
+  };
+  renderSettings(host);
+  const old = markField(0);
+  assert.ok(old);
+  chooseMark(old,"4K");
+  const record = [...store.keys()].find(key => key.startsWith("vortx.web.source-marks."));
+  const saved = store.get(record);
+  swap("removed");
+  assert.equal(host.querySelector("[data-personal-mark]"),null);
+  swap(owner);
+  chooseMark(old,"720p");
+  assert.equal(store.get(record),saved);
+  try {
+    await open(); await toggle();
+    const row = host.querySelector(".stream");
+    assert.ok(row.querySelector("[data-personal-mark]"));
+    swap("removed");
+    assert.equal(host.querySelector("[data-personal-mark]"),null);
+    assert.equal(row.getAttribute("aria-describedby"),null);
+    swap(owner);
+    assert.equal(host.querySelector("[data-personal-mark]"),null);
+  } finally { closeDetail(); store.delete(record); swap(owner); }
+});
+
+test("a storage switch during Settings cannot place another viewer's badges under the previous name", async () => {
+  const { setActiveProfile } = await import("./profiles.ts");
+  const original = activeProfile().id, get = localStorage.getItem;
+  const other = addProfile("Second","B");
+  try {
+    renderSettings(host);
+    chooseMark(markField(0),"4K");
+    setActiveProfile(original);
+    let switched = false;
+    localStorage.getItem = key => {
+      if (!switched && key.startsWith("vortx.source-checks.")) {
+        switched = true;
+        store.set("vortx.web.activeProfile.v1", other.id);
+      }
+      return get(key);
+    };
+    renderSettings(host);
+    assert.ok(switched);
+    assert.doesNotMatch(host.querySelector(".settings-identity").textContent,/Second/);
+    assert.equal(host.querySelector("[data-personal-mark]")?.textContent ?? "","");
+    assert.ok(!markField(0));
+  } finally {
+    localStorage.getItem = get;
+    setActiveProfile(original);
+    deleteProfile(other.id);
+    for (const key of store.keys()) if (key.startsWith("vortx.web.source-marks.")) store.delete(key);
+  }
+});

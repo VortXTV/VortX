@@ -23,8 +23,8 @@ function observe(identity: string | null) {
 }
 
 /** Device-only preferences share one positive profile selection, including the account projection's
- *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for speed. */
-export function viewerLocal(namespace: "caption-style" | "playback-rate") {
+ *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
+export function viewerLocal(namespace: "caption-style" | "playback-rate" | "source-marks") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;
@@ -49,6 +49,7 @@ export function viewerLocal(namespace: "caption-style" | "playback-rate") {
   const generation = profileGeneration;
   const hash = canonicalJSONHashSync([accountId ?? null, profile.id, profile.binding ?? null, profile.slot], namespace + "-v1");
   return {
+    id: profile.id, binding: profile.binding,
     key: "vortx.web." + namespace + "." + hash,
     current() {
       return generation === profileGeneration && !!selection() && generation === profileGeneration;

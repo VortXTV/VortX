@@ -54,7 +54,8 @@ import { sourcePreferences } from "../lib/sourcePreferences";
 import { activeProfile } from "../lib/profiles";
 import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
 import { badgePainter, sourceBadgeRow } from "../lib/sourceBadges";
-import { blockHeldActivation, fitBadges, openBadgeChooser } from "./sourceBadgeControls";
+import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
+import { blockHeldActivation, fitBadges, openBadgeChooser, personalBadges } from "./sourceBadgeControls";
 import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { parseRoute, replaceRoute, type Route } from "../lib/router";
@@ -95,6 +96,7 @@ interface DetailState {
   limitPerAddon: boolean;
   sourceSearch: SourceSearchQuery;
   renderedSources?: SourceListSnapshot;
+  marks?: ReturnType<typeof sourceMarks>;
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
   renderedVariants?: Stream[];
   sourcesCurrent?: () => boolean;
@@ -198,6 +200,7 @@ export async function openDetail(
   const transports = installed.map(addon => addon.transportUrl);
   const admitted = captureProgressAdmission();
   const { id: profileId, nativeBinding, badgeAccount, kids } = activeProfile();
+  openedState.marks = kids ? null : sourceMarks({ id: profileId, nativeBinding });
   const sameOwner = () => {
     if (state !== openedState || host.isConnected === false || !admitted()) return false;
     const profile = activeProfile();
@@ -560,6 +563,15 @@ if (typeof window !== "undefined") {
     if (!key || key === "vortx.session.v1" || key.startsWith("vortx.web.")) checkSources();
   });
 }
+
+// Remove just the personal decoration. A refresh must not replace the focused Play button.
+onMarkChange(() => {
+  if (!state?.marks || state.marks.choices()) return;
+  hostEl?.querySelectorAll("[data-row-marks]").forEach(node => {
+    node.closest(".stream")?.removeAttribute("aria-describedby");
+    node.remove();
+  });
+});
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
@@ -1185,6 +1197,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = snapshot.kept;
   const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
+  const marks = state.marks?.choices() ?? null;
   const owner = state;
   const language = rowViewerLanguage(settings.audioLang ?? "");
   snapshot.preview = undefined;
@@ -1195,7 +1208,8 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
     const position = page.first - 1 + i;
     const heading = split && (i === 0 || position === boundary)
       ? `<h3 class="quality-eyebrow">${position < boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
-    return heading + streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint);
+    return heading + streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
+      marks ? personalBadges(marks, facts.row) : "");
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
   const empty = page.rows.length ? "" : state.sourceSearch.terms.length
@@ -1251,7 +1265,7 @@ function presentation(owner: DetailState, stream: Stream, language: string) {
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
 function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
-  paint: ReturnType<typeof badgePainter> | null = null): string {
+  paint: ReturnType<typeof badgePainter> | null = null, personal = ""): string {
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
@@ -1270,11 +1284,13 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
   const desc = stream.description && !brief ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
   const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, link + release + filtered) : undefined;
   const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter, drawn));
+  const markId = `source-marks-${slot}-${index}`;
+  const marks = personal ? `<span class="sb-style" id="${markId}" data-row-marks>${personal}</span>` : "";
   return `
-    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${spoken}">
+    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${spoken}"${personal ? ` aria-describedby="${markId}"` : ""}>
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text${drawn ? " sb-row" : ""}">
-        <span class="stream-meta">${drawn?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}</span>
+        <span class="stream-meta">${drawn?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${marks}</span>
         ${drawn?.factsLine ?? factsLine}${name}${desc}
       </span>
     </button>`;
