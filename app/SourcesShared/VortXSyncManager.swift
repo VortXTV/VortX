@@ -7005,7 +7005,8 @@ final class VortXSyncManager: ObservableObject {
     /// it. The whole wait, this device's own upload included, is bounded (Android's manual sync uses the same
     /// 20 seconds) because the Settings screen holds its Back button for the whole action; at the limit the
     /// request stays queued and the outcome is `.pending`, never `.failed`. A slow own upload is never
-    /// cancelled: it keeps sending, and the queued request uploads after it.
+    /// cancelled: it keeps sending, and the queued request uploads after it only when it fails or an edit
+    /// arrived since it started.
     func pushThisDeviceForSyncNow(waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
         let capture = credentialAuthority.capture()
         let capturedDataKey = dataKey
@@ -7041,6 +7042,7 @@ final class VortXSyncManager: ObservableObject {
                 break
             }
             let generation = nativePushQueue.generation
+            let coverage = ManualUploadCoverage(generation)
             // Its own task, so the limit (or leaving Settings) stops only this wait, never the upload.
             let upload = Task { @MainActor () async -> ManualUploadResult in
                 var queued = false
@@ -7048,7 +7050,7 @@ final class VortXSyncManager: ObservableObject {
                 // Acknowledge in the same turn the upload ends, before a worker waiting on it runs again,
                 // so that worker finds nothing left to upload.
                 if accepted, self.isCurrent(capture), self.dataKey == capturedDataKey {
-                    self.nativePushQueue.acknowledge(generation, accepted: true)
+                    self.nativePushQueue.acknowledge(coverage.generation, accepted: true)
                     if !self.nativePushQueue.hasPendingPush { self.nativeDurablePushPending = false }
                 }
                 return ManualUploadResult(accepted: accepted, queued: queued)
@@ -7056,8 +7058,15 @@ final class VortXSyncManager: ObservableObject {
             let answered = await Self.value(of: upload, upTo: deadline - clock.now)
             guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
             guard let answered else {
-                // Still sending at the limit: queue this request so its worker uploads after the slow one.
-                if !requestQueued { nativeMutationDidCommit(credentialCapture: capture) }
+                // Still sending at the limit: queue this request, durably, so its worker uploads after the slow one
+                // if that one fails or the app closes first.
+                if !requestQueued {
+                    let editedSinceCapture = nativePushQueue.generation != generation
+                    nativeMutationDidCommit(credentialCapture: capture)
+                    // With no edit since the upload captured its generation, that request carries no edit of its
+                    // own: a slow upload that lands covers it too, so its worker does not send the same data again.
+                    if !editedSinceCapture { coverage.generation = nativePushQueue.generation }
+                }
                 outcome = .pending
                 break
             }
@@ -7081,6 +7090,8 @@ final class VortXSyncManager: ObservableObject {
 
     /// What Sync now's own upload answered: accepted, or refused because another upload took the slot first.
     private struct ManualUploadResult: Sendable { let accepted: Bool; let queued: Bool }
+    /// The generation Sync now's own upload acknowledges when it lands: the one it captured, or the edit-free request queued behind it at the limit.
+    @MainActor private final class ManualUploadCoverage { var generation: UInt64; init(_ generation: UInt64) { self.generation = generation } }
 
     /// The task's value when it finishes within `limit`. Nil when the limit runs out first or the caller is
     /// cancelled. Either way only the wait ends: the task keeps running, so a slow upload is never cut off.

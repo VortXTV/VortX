@@ -21,7 +21,7 @@ const manualMarkers = [
   'nonisolated private static func value<Value: Sendable>(of task: Task<Value, Never>, upTo ',
 ];
 // One-line declarations Sync now's own bounded upload uses.
-const manualDeclarations = ['private struct ManualUploadResult:'].map(marker => {
+const manualDeclarations = ['private struct ManualUploadResult:', '@MainActor private final class ManualUploadCoverage {'].map(marker => {
   const declaration = manager.split('\n').find(line => line.startsWith(`    ${marker}`));
   assert(declaration, marker);
   return declaration;
