@@ -143,7 +143,7 @@ test("invalid priority movements cannot write settings or rerender", () => {
 
 // Subtitle files (design S5, task W0): add-on languages become menu labels and file text becomes cues.
 function subtitleListing() {
-  const source = sourcePart("./addon.ts", "export function keepSubtitleTracks(", "/** Fetch subtitle options");
+  const source = sourcePart("./addon.ts", "const subtitleOrigins =", "/** Fetch subtitle options");
   const js = stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;";
   return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", js)(timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS);
 }

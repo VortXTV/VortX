@@ -51,7 +51,7 @@ export function catalogLayout(refs: CatalogRef[]) {
     return [...initial].sort((a, b) => (positions.get(keys[a]) ?? Infinity) - (positions.get(keys[b]) ?? Infinity));
   };
   const indices = arrange();
-  const names = Object.fromEntries(indices.map(i => [i, saved.names[keys[i]]]));
+  const names: Record<number, string | undefined> = Object.fromEntries(indices.map(i => [i, saved.names[keys[i]]]));
   function bind(current: () => boolean, title: (ref: CatalogRef) => string): void {
     const edit = document.getElementById("edit-catalogs"), reset = document.getElementById("catalog-reset");
     const status = document.getElementById("catalog-status");
