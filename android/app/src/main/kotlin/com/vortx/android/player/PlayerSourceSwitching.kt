@@ -359,12 +359,21 @@ internal fun playerSourcesRankedByAudioHint(
     audioLanguageHint: String?,
 ): List<StreamSource> {
     val wanted = TrackSelector.canonical(audioLanguageHint).takeIf(String::isNotEmpty) ?: return sources
-    return sources.withIndex()
-        .sortedWith(
-            compareByDescending<IndexedValue<StreamSource>> { playerSourceAudioHintPriority(it.value, wanted) }
-                .thenBy(IndexedValue<StreamSource>::index),
-        )
-        .map(IndexedValue<StreamSource>::value)
+    if (sources.size < 2) return sources
+    // Parse each occurrence once. Appending in input order preserves ranking within each priority.
+    val matches = ArrayList<StreamSource>(sources.size)
+    val uncertain = ArrayList<StreamSource>()
+    val other = ArrayList<StreamSource>()
+    for (source in sources) {
+        when (playerSourceAudioHintPriority(source, wanted)) {
+            2 -> matches.add(source)
+            1 -> uncertain.add(source)
+            else -> other.add(source)
+        }
+    }
+    matches.addAll(uncertain)
+    matches.addAll(other)
+    return matches
 }
 
 private fun playerSourceAudioHintPriority(source: StreamSource, wanted: String): Int {
