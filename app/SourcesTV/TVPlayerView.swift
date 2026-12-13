@@ -3875,7 +3875,7 @@ struct TVPlayerView: View {
                               label: String(localized: "Audio preset · this session"), isHeader: true)]
         for preset in PlayerSessionAudioPreset.allCases {
             let unavailable = engine?.sessionAudioPresetUnavailableReason(for: preset)
-                ?? (engine == nil ? PlayerSessionAudioPresetState.avPlayerUnavailable : nil)
+                ?? (engine == nil ? PlayerSessionAudioPresetState.unavailableNote(on: isAetherEngineActive ? .aetherEngine : (isAVPlayerActive ? .avPlayer : .vortxPlayer)) : nil)
             rows.append(OptionRow(
                 accessibilityID: "audio.preset.\(preset.rawValue)",
                 label: Self.l10n(preset.label),
@@ -3924,7 +3924,7 @@ struct TVPlayerView: View {
         case .audioSettings:
             // AVPlayer exposes no equivalent preset DSP or manual sync/output route.
             if isAVPlayerActive {
-                return [OptionRow(label: String(localized: "Audio sync isn't available on the Dolby Vision player"), isHeader: true)] + audioPresetRows
+                return [OptionRow(label: String(localized: "Audio sync isn't available on AVPlayer"), isHeader: true)] + audioPresetRows
             }
             let now = String(format: "%+.1fs", audioDelay)
             var rows = [OptionRow(label: String(localized: "Sync"), isHeader: true),
