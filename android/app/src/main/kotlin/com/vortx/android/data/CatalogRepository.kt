@@ -300,6 +300,12 @@ interface CatalogRepository {
     /// `ctx.profile.addons`.
     suspend fun installedAddons(): Result<List<InstalledAddon>>
 
+    /**
+     * The add-ons whose catalogs Home lists, in the order Home lists them: this profile's own add-on ranking
+     * when it has one, else the account order. Customize Home lists and groups catalogs by this order.
+     */
+    suspend fun homeCatalogAddons(): Result<List<InstalledAddon>> = installedAddons()
+
     /** Authenticated native storage must be open before account add-ons can be managed. */
     fun addonAccountReadiness(): Flow<AddonAccountReadiness> = flowOf(AddonAccountReadiness.Ready)
 

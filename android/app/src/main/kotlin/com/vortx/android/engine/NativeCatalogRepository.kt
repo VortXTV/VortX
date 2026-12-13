@@ -184,7 +184,7 @@ internal class NativeCatalogRepository(
         val type: String get() = catalog.getString("type")
         val id: String get() = catalog.getString("id")
         val title: String get() = catalog.optString("name", id)
-        val key: String get() = "${addon.transportUrl}|$type|$id"
+        val key: String get() = com.vortx.android.home.CatalogLayoutKey.of(addon.transportUrl, type, id)
         val extras: List<JSONObject> get() = catalog.optJSONArray("extra").objects()
         fun accepts(name: String) = extras.any { it.getString("name") == name }
         fun request(extra: List<Pair<String, String>> = emptyList()) = VortxResourceRequest(VortxResourceRequest.Resource.CATALOG, type, id, extra)
@@ -449,14 +449,16 @@ internal class NativeCatalogRepository(
     /** Shared installed-snapshot projection; also lets focused tests feed synthetic raw descriptors. */
     private fun registry(read: VortxNativeRead, descriptors: List<JSONObject>): List<VortxResourceAddon> {
         val disabled = NativeAddonPreferences.disabled(read)
-        val order = NativeAddonPreferences.order(read)
-        val ordered = if (order == null) descriptors else descriptors.sortedBy {
-            order.indexOf(AddonOrder.normalize(it.getString("transportUrl"))).let { index -> if (index < 0) Int.MAX_VALUE else index }
-        }
+        val ordered = inHomeAddonOrder(read, descriptors) { it.getString("transportUrl") }
         return ordered.filterNot { AddonOrder.normalize(it.getString("transportUrl")) in disabled }.map {
             // Transport is the stable membership identity; duplicate manifest IDs are valid configurations.
             VortxResourceAddon.fromTransportUrl(it.getString("transportUrl"), it.getJSONObject("manifest").toString())
         }
+    }
+    /** The order Home lists add-on catalogs in: this profile's own ranking when it has one, else the account order. */
+    private fun <T> inHomeAddonOrder(read: VortxNativeRead, items: List<T>, transportUrl: (T) -> String): List<T> {
+        val order = NativeAddonPreferences.order(read) ?: return items
+        return items.sortedBy { order.indexOf(AddonOrder.normalize(transportUrl(it))).let { index -> if (index < 0) Int.MAX_VALUE else index } }
     }
     private fun catalogSpecs(addon: VortxResourceAddon, allowMissingCatalogs: Boolean = false): List<CatalogSpec> {
         val manifest = JSONObject(requireNotNull(addon.manifestJson))
@@ -1453,14 +1455,21 @@ internal class NativeCatalogRepository(
         })
     }
 
-    private fun installedAddonRows(read: VortxNativeRead): List<InstalledAddon> {
+    private fun installedAddonRows(read: VortxNativeRead, descriptors: List<JSONObject> = addonDescriptors(read)): List<InstalledAddon> {
         val disabled = NativeAddonPreferences.disabled(read)
-        val ctx = JSONObject().put("profile", JSONObject().put("addons", JSONArray(addonDescriptors(read))))
+        val ctx = JSONObject().put("profile", JSONObject().put("addons", JSONArray(descriptors)))
         return EngineState.parseInstalledAddons(ctx.toString()).map { it.copy(isDisabled = AddonOrder.normalize(it.transportUrl) in disabled) }
     }
+    /** Installed rows in the order Home lists their catalogs; focused tests feed synthetic descriptors. */
+    internal fun homeCatalogAddonRows(read: VortxNativeRead, descriptors: List<JSONObject>): List<InstalledAddon> =
+        inHomeAddonOrder(read, installedAddonRows(read, descriptors)) { it.transportUrl }
     override suspend fun installedAddons() = attempt {
         val session = addonSession()
         session.withCurrentRead { installedAddonRows(it) }
+    }
+    override suspend fun homeCatalogAddons() = attempt {
+        val session = addonSession()
+        session.withCurrentRead { homeCatalogAddonRows(it, addonDescriptors(session, it)) }
     }
     override fun addonAccountReadiness(): Flow<AddonAccountReadiness> = sessionChanges.map {
         try {

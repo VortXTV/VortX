@@ -38,6 +38,48 @@ enum CatalogRowMutationContract {
     }
 }
 
+/// The one Home catalog identity every platform shares (test-fixtures/catalog-key.json): the add-on's
+/// transport URL, the catalog type and the catalog id joined by `separator`, kept exactly as the add-on
+/// wrote them. CoreBridge.catalogKey builds the same string; Android builds it in CatalogLayoutKey.of.
+enum CatalogLayoutKey {
+    static let separator = "|"
+
+    static func make(base: String, type: String, id: String) -> String {
+        "\(base)\(separator)\(type)\(separator)\(id)"
+    }
+
+    /// The index in `bases` of the add-on that owns `key`: the longest transport URL the key starts with
+    /// and the separator follows. Splitting on the first separator is wrong, because configured add-on
+    /// URLs can hold the separator themselves.
+    static func ownerIndex(of key: String, bases: [String]) -> Int? {
+        var best: (index: Int, length: Int)?
+        for (index, base) in bases.enumerated() where !base.isEmpty && key.hasPrefix(base + separator) {
+            if best == nil || base.count > (best?.length ?? 0) { best = (index, base.count) }
+        }
+        return best?.index
+    }
+}
+
+/// Pure layout rules shared by the Home board, the catalog editor and the Android port.
+enum CatalogLayoutContract {
+    /// Hidden keys drop out; saved keys lead in saved order (the first copy wins); the rest keep `keys` order.
+    static func arranged(_ keys: [String], hidden: Set<String>, order: CatalogOrderSnapshot) -> [String] {
+        keys.filter { !hidden.contains($0) }.enumerated().sorted { lhs, rhs in
+            let left = order.rank(lhs.element), right = order.rank(rhs.element)
+            return left != right ? left < right : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    /// Each add-on's catalogs together in add-on order; catalogs of an add-on that is gone keep their order last.
+    static func groupedByAddon(_ keys: [String], bases: [String]) -> [String] {
+        keys.enumerated().sorted { lhs, rhs in
+            let left = CatalogLayoutKey.ownerIndex(of: lhs.element, bases: bases) ?? Int.max
+            let right = CatalogLayoutKey.ownerIndex(of: rhs.element, bases: bases) ?? Int.max
+            return left != right ? left < right : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+}
+
 #if !PORTRAIT_ADAPTIVE_LAYOUT_CONTRACT_ONLY
 
 /// Per-device catalog customization (#0.3.8 add-on manager): which catalog rows show on Home and in
@@ -270,6 +312,11 @@ enum CatalogPrefsStore {
         ProfileDiscoveryPreferencesStore.setCatalogOrder(keys)
         ProfileStore.shared.captureDiscovery()
     }
+    /// Make another profile's Home layout this profile's, with one profile capture.
+    @MainActor static func copyLayout(from source: ProfileDiscoveryPreferences?) {
+        ProfileDiscoveryPreferencesStore.copyCatalogLayout(from: source)
+        ProfileStore.shared.captureDiscovery()
+    }
 }
 
 @MainActor
@@ -380,7 +427,8 @@ final class CatalogPreferences: ObservableObject {
         if discoverFilters != savedFilters { discoverFilters = savedFilters }
         // Mutation channels for Home catalog presentation are intentionally closed here:
         // 1. Local move, drag, and group-by-add-on all route through `reorder`.
-        // 2. Cloud sync and backup restore write UserDefaults directly, then route through this reload.
+        // 2. Cloud sync, backup restore and a layout copied from another profile write UserDefaults
+        //    directly, then route through this reload.
         // 3. Local visibility changes route through `setHidden` and only need a row rebuild.
         // A restored order can promote an unloaded raw engine index, so it must widen before rebuilding.
         if orderChanged {
@@ -424,6 +472,16 @@ struct CatalogManagerView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     #endif
     @ObservedObject private var prefs = CatalogPreferences.shared
+    @ObservedObject private var profileStore = ProfileStore.shared
+    @State private var confirmingReset = false
+    @State private var choosingLayoutSource = false
+
+    /// The profiles whose Home layout this one can copy. A Kids profile copies from nobody, so a layout set
+    /// up elsewhere never brings catalogs onto a Kids Home in one step.
+    private var otherProfiles: [UserProfile] {
+        guard profileStore.active?.isKids != true else { return [] }
+        return profileStore.profiles.filter { $0.id != profileStore.activeID }
+    }
 
     /// iPhone portrait is compact horizontally and regular vertically. The vertical check keeps the
     /// established landscape row unchanged while narrow portrait receives the wrapped action surface.
@@ -454,11 +512,27 @@ struct CatalogManagerView: View {
     }
 
     var body: some View {
-        #if os(tvOS)
-        scrollBody   // focus-driven; reorder via the buttons (no drag gesture on tvOS)
-        #else
-        listBody     // iPhone / iPad / Mac: drag-to-reorder + the buttons
-        #endif
+        Group {
+            #if os(tvOS)
+            scrollBody   // focus-driven; reorder via the buttons (no drag gesture on tvOS)
+            #else
+            listBody     // iPhone / iPad / Mac: drag-to-reorder + the buttons
+            #endif
+        }
+        .confirmationDialog("Reset to add-on order?", isPresented: $confirmingReset, titleVisibility: .visible) {
+            Button("Reset", role: .destructive) { prefs.reorder([]) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Home will list catalogs in your add-on order again. Hidden catalogs stay hidden.")
+        }
+        .confirmationDialog("Copy a Home layout", isPresented: $choosingLayoutSource, titleVisibility: .visible) {
+            ForEach(otherProfiles) { profile in
+                Button("Copy from \(profile.name)") { copyLayout(from: profile) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The hidden catalogs and their order on this profile are replaced with the ones from the profile you choose.")
+        }
     }
 
     /// Header shared by both layouts: title, blurb, and the group-by-add-on shortcut.
@@ -487,8 +561,37 @@ struct CatalogManagerView: View {
                 .buttonStyle(ChipButtonStyle(selected: false))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityLabel("Group by add-on order")
+                layoutChip("Reset to add-on order", systemImage: "arrow.counterclockwise",
+                           hint: "Home lists catalogs in your add-on order again. Hidden catalogs stay hidden.") {
+                    confirmingReset = true
+                }
+                .disabled(prefs.order.isEmpty)
+                if !otherProfiles.isEmpty {
+                    layoutChip("Copy layout from another profile", systemImage: "doc.on.doc",
+                               hint: "Uses another profile's hidden catalogs and order on this profile.") {
+                        choosingLayoutSource = true
+                    }
+                }
             }
         }
+    }
+
+    /// A header action with a wrapping title, styled like the group chip above it.
+    private func layoutChip(_ title: LocalizedStringKey, systemImage: String, hint: LocalizedStringKey,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+                Image(systemName: systemImage)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .buttonStyle(ChipButtonStyle(selected: false))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel(Text(title))
+        .accessibilityHint(Text(hint))
     }
 
     private var scrollBody: some View {
@@ -670,23 +773,21 @@ struct CatalogManagerView: View {
         prefs.reorder(next)
     }
 
+    /// Take another profile's hidden catalogs and order as this profile's Home layout. Only the two existing
+    /// synced fields change, so every device and the pinned engine already understand the result. The reload
+    /// republishes both and widens the board when the copied order promotes a catalog not loaded yet.
+    private func copyLayout(from profile: UserProfile) {
+        CatalogPrefsStore.copyLayout(from: profile.discovery)
+        prefs.reloadFromDefaults()
+    }
+
     /// Reorder every catalog grouped by its add-on, in the add-on (priority) order, so each add-on's
     /// catalogs sit together. Catalogs of an add-on not currently installed keep their relative order at
     /// the end. (Owner request: rearrange catalogs based on add-on order.)
+    /// Ownership matches the whole transport URL, so a configured add-on whose URL holds the key separator
+    /// still groups with its own catalogs.
     private func groupByAddonOrder() {
-        var addonIndex: [String: Int] = [:]
-        for (i, addon) in core.addons.enumerated() { addonIndex[addon.transportUrl] = i }
-        let sorted = ordered.enumerated().sorted { a, b in
-            let ia = addonIndex[Self.base(of: a.element.key)] ?? Int.max
-            let ib = addonIndex[Self.base(of: b.element.key)] ?? Int.max
-            return ia != ib ? ia < ib : a.offset < b.offset
-        }.map(\.element.key)
-        prefs.reorder(sorted)
-    }
-
-    /// The add-on transport URL embedded in a catalog key (`base|type|id`).
-    private static func base(of key: String) -> String {
-        key.components(separatedBy: "|").first ?? key
+        prefs.reorder(CatalogLayoutContract.groupedByAddon(ordered.map(\.key), bases: core.addons.map(\.transportUrl)))
     }
 }
 
