@@ -165,7 +165,7 @@ test("copy is shared word for word and has no em or en dashes", () => {
     assert.equal(mdblist.mdblistItemCountText(vector.count), vector.expected);
   }
   const all = Object.keys(fixture.copy).map((name) => mdblist.mdblistFailureMessage(name) ?? "").concat(mdblist.MDBLIST_KIDS_MESSAGE, mdblist.MDBLIST_NO_LISTS_MESSAGE);
-  assert.ok(all.every((text) => !/[–—]/.test(text)));
+  assert.ok(all.every((text) => !/[\u2013\u2014]/.test(text)));
 });
 
 test("a resolved list becomes poster items with tt ids only", () => {
