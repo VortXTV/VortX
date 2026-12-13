@@ -5932,8 +5932,9 @@ struct TVPlayerView: View {
                 case .retain:
                     break
                 case let .selectEmbedded(id):
-                    coordinator.player?.setSubtitleTrack(id)
+                    // The timing is reset to the track's own before it is selected, as for a viewer's pick.
                     noteEmbeddedSubtitleTiming(id)
+                    coordinator.player?.setSubtitleTrack(id)
                     DiagnosticsLog.log("subs", "re-applied explicit embedded pick across engine switch")
                     pendingSubtitleReapply = nil
                 case .applyImmediately:
@@ -5946,9 +5947,10 @@ struct TVPlayerView: View {
             // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
             // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
             // track selected and only switches visibility, so a later On never reselects a demuxer stream.
+            // A shown track's timing is reset before it is selected, so its first cue never carries an older delay.
             let decision = subtitleLoadDecision(preferences)
-            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
             if decision.visible { noteEmbeddedSubtitleTiming(decision.track) }
+            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
             let s = decision.visible ? decision.track : -1
             let lang = s < 0 ? "off" : (subtitleTracks.first { $0.id == s }.map { langName($0.lang) } ?? "\(s)")
             VXProbe.event("subs", "subs selected \(lang) (auto)")
@@ -6045,12 +6047,13 @@ struct TVPlayerView: View {
 
     /// Re-apply a captured subtitle choice on the NEW engine after a switch. Track id spaces differ per engine,
     /// so an embedded pick matches by lang/title (Off if it can't be found, never a different auto pick), and
-    /// an external / pooled pick is re-added by URL / pool id (both engines auto-select the added track).
+    /// an external / pooled pick is re-added by URL / pool id (both engines auto-select the added track). Off and
+    /// an embedded pick reach the timing coordinator before the player selects, as a viewer's pick does.
     private func reapplySubtitleChoice(_ choice: SubtitleChoice) {
         switch choice {
         case .off:
-            coordinator.player?.setSubtitleTrack(-1)
             noteEmbeddedSubtitleTiming(-1)
+            coordinator.player?.setSubtitleTrack(-1)
         case let .embedded(lang, title):
             let l = lang.lowercased(), t = title.lowercased()
             let match = subtitleTracks.first {
@@ -6061,8 +6064,8 @@ struct TVPlayerView: View {
                 $0.isSelectable && $0.lang.lowercased() == l
             }
             let id = match?.id ?? -1
-            coordinator.player?.setSubtitleTrack(id)
             noteEmbeddedSubtitleTiming(id)
+            coordinator.player?.setSubtitleTrack(id)
         case let .external(urlStr, _, _):
             // Re-enter the installed-source guarded-byte route, so the timing coordinator mounts it again.
             if let source = addonSubs.first(where: { $0.url == urlStr }) {
