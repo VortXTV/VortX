@@ -88,10 +88,16 @@ enum PreparedTransportPolicy {
     ) -> URL? {
         guard enabled, let transport,
               transport.episodeID == episodeID,
-              transport.sourceURL == sourceURL else { return nil }
-        let age = now.timeIntervalSince(transport.resolvedAt)
-        guard age >= 0, age < maxAge else { return nil }
+              transport.sourceURL == sourceURL,
+              isFresh(resolvedAt: transport.resolvedAt, now: now) else { return nil }
         return transport.url
+    }
+
+    /// A captured URL younger than `maxAge`, on a clock that did not move backwards. The same rule holds for a
+    /// capture adopted at the advance and for one frozen by a prefetch arm (`BingePrefetchArmRecord`).
+    static func isFresh(resolvedAt: Date, now: Date) -> Bool {
+        let age = now.timeIntervalSince(resolvedAt)
+        return age >= 0 && age < maxAge
     }
 
     /// A retained value whose link can yield a transport: a remote, headerless HTTP link (not a raw torrent).

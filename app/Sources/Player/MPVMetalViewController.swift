@@ -2427,7 +2427,7 @@ final class MPVMetalViewController: PlatformViewController {
         let matches = PlayerMediaRequestIdentity.identity(for: headers) == applied
         guard let sink = bingePrefetchCommands else { return false }
         let outcome = bingePrefetch.arm(owner: owner, url: url.absoluteString, requestIdentityMatches: matches,
-                                        sink: sink)
+                                        diskCacheArmed: diskCacheOnDiskArmed, sink: sink)
         let target = "host=\(url.host?.lowercased() ?? "-") url=\(VXProbeRedaction.token("url", url.absoluteString))"
         switch outcome {
         case .armed(let entryID):
@@ -2446,7 +2446,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// A non-advance end of the arm (still watching, credits, sleep, exit, error). `owner` nil disarms any load.
     func disarmBingePrefetch(owner: PlayerLoadToken?, reason: String) {
         guard let sink = bingePrefetchCommands, bingePrefetch.disarm(owner: owner, sink: sink) else { return }
-        DiagnosticsLog.log("binge", "prefetch disarmed reason=\(reason) bounded=\(bingePrefetch.capLowered ? "Y" : "N")")
+        DiagnosticsLog.log("binge", "prefetch disarmed reason=\(reason) bounded=\(bingePrefetch.prefetchedURL != nil ? "Y" : "N")")
     }
 
     /// Called after every accepted replace, right after the loadfile command.
@@ -2466,19 +2466,23 @@ final class MPVMetalViewController: PlatformViewController {
         native.update { $0.prefetchVerdict = nil }
     }
 
-    /// End of file for the kept-open armed load. mpv sends no END_FILE for it, so this is its only end. If the
-    /// end cannot be accepted here, the arm is dropped so mpv's own END_FILE takes over instead of the file
-    /// staying parked at its end.
-    private func synthesizeKeptOpenEOF(owner: PlayerLoadToken, seekEvidence: MPVSeekSettlementEvidence?) {
-        guard MPVEOFDedupe<PlayerLoadToken>.synthesizes(eofReached: true, keptOpenOwner: bingePrefetch.armed?.owner,
-                                                        owner: owner),
-              activeLoadToken == owner, mpv != nil else { return }
-        guard acceptsCurrentTerminalSeekEvent(seekEvidence, owner: owner), claimEndOfFile(owner) else {
-            disarmBingePrefetch(owner: owner, reason: "eof-unaccepted")
-            return
+    /// An eof-reached change (`flag` is mpv's raw value). For the kept-open armed load this is its only end:
+    /// mpv sends no END_FILE for it. If the end cannot be accepted here, the arm is dropped so mpv's own
+    /// END_FILE takes over instead of the file staying parked at its end.
+    private func synthesizeKeptOpenEOF(owner: PlayerLoadToken, flag: Int32?, seekEvidence: MPVSeekSettlementEvidence?) {
+        let end = bingeEOFDedupe.keptOpenEnd(flag: flag, keptOpenOwner: bingePrefetch.armed?.owner, owner: owner,
+                                             activeOwner: mpv == nil ? nil : activeLoadToken) {
+            acceptsCurrentTerminalSeekEvent(seekEvidence, owner: owner)
         }
-        DiagnosticsLog.log("binge", "prefetch kept-open end token=\(owner.diagnosticLabel)")
-        handleEndFileEOF(loadToken: owner, seekEvidence: seekEvidence)
+        switch end {
+        case .ignore:
+            return
+        case .disarm:
+            disarmBingePrefetch(owner: owner, reason: "eof-unaccepted")
+        case .end:
+            DiagnosticsLog.log("binge", "prefetch kept-open end token=\(owner.diagnosticLabel)")
+            handleEndFileEOF(loadToken: owner, seekEvidence: seekEvidence)
+        }
     }
 
     private func claimEndOfFile(_ owner: PlayerLoadToken) -> Bool {
@@ -2503,34 +2507,28 @@ final class MPVMetalViewController: PlatformViewController {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - bingePrefetchCacheSampledAt >= 1 else { return }
         bingePrefetchCacheSampledAt = now
-        let demuxerEOF = MPVDemuxerCacheSnapshot.read(from: mpv).flag("eof") == true
-        guard bingePrefetch.observeCache(owner: owner, demuxerEOF: demuxerEOF) == .lower else { return }
+        guard bingePrefetch.observeCache(owner: owner, demuxerEOF: MPVDemuxerCacheSnapshot.read(from: mpv).flag("eof")) == .lower
+        else { return }
         reapplyDemuxerMaxBytes()
         DiagnosticsLog.log("binge", "prefetch started token=\(owner.diagnosticLabel) cap=\(bingePrefetch.capBytes)")
     }
 
-    /// A seek before the cached range while the cap is held: the playing demuxer must read again, so its own cap
-    /// comes back. The next cache sample at its end lowers it again.
+    /// A seek while the cap is held: the handoff decides whether it left the cached range. If it did, the
+    /// playing demuxer reads again while the started prefetch keeps reading, so the two share the cap (half
+    /// each, never under the prefetch cap). The next cache sample at its end lowers it again while armed.
     private func seekLeavesPrefetchCache(target: Double) {
-        guard bingePrefetch.capLowered, let mpv, target.isFinite else { return }
-        let start = MPVDemuxerCacheSnapshot.read(from: mpv).double("seekable-start")
-        guard target < (start ?? .infinity), bingePrefetch.observeSeekOutOfCache() == .restore else { return }
+        guard bingePrefetch.capLowered, let mpv else { return }
+        guard bingePrefetch.observeSeek(target: target, cachedStart: MPVDemuxerCacheSnapshot.read(from: mpv).double("seekable-start")) != nil
+        else { return }
         reapplyDemuxerMaxBytes()
-        DiagnosticsLog.log("binge", "prefetch cap restored for a seek out of cache")
+        DiagnosticsLog.log("binge", "prefetch cap shared for a seek out of cache")
     }
 
     /// Every runtime `demuxer-max-bytes` write. While a started prefetch can be reading, the value never exceeds
-    /// the prefetch cap (memory shed, pause clamp and their restores included).
+    /// its bound (memory shed, pause clamp and their restores included).
     private func writeDemuxerMaxBytes(_ requested: String) {
         requestedDemuxerMaxBytes = requested
-        let value: String
-        if let bytes = MPVByteSize.parse(requested) {
-            let clamped = bingePrefetch.clamp(requestedBytes: bytes)
-            value = clamped == bytes ? requested : String(clamped)
-        } else {
-            value = bingePrefetch.capLowered ? String(bingePrefetch.capBytes) : requested
-        }
-        setString(Self.demuxerMaxBytesOption, value)
+        setString(Self.demuxerMaxBytesOption, bingePrefetch.demuxerMaxBytesValue(requested: requested))
     }
 
     private func reapplyDemuxerMaxBytes() {
@@ -7508,13 +7506,13 @@ final class MPVMetalViewController: PlatformViewController {
                             #endif
                         case "eof-reached":
                             // Only an armed (kept-open) file turns this into its end of file; every other file
-                            // still ends through END_FILE.
+                            // still ends through END_FILE. The pure dedupe reads the raw flag.
                             guard property.format == MPV_FORMAT_FLAG,
-                                  UnsafePointer<Int32>(OpaquePointer(property.data))?.pointee == 1,
                                   let owner = self.callbackLoadToken(requiresLoadedFile: true) else { break }
+                            let flag = UnsafePointer<Int32>(OpaquePointer(property.data))?.pointee
                             let evidence = self.seekSettlement.evidence(owner: owner, seeking: nil, eofReached: nil)
                             DispatchQueue.main.async { [weak self] in
-                                self?.synthesizeKeptOpenEOF(owner: owner, seekEvidence: evidence)
+                                self?.synthesizeKeptOpenEOF(owner: owner, flag: flag, seekEvidence: evidence)
                             }
                         case MPVProperty.trackList, "vortx-owned-subtitle-state":
                             self.emit(propertyName, nil)

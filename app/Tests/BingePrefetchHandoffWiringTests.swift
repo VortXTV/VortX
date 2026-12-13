@@ -100,8 +100,9 @@ private enum BingePrefetchHandoffWiringTests {
         let endFile = region(controller, from: "case MPV_EVENT_END_FILE:", to: "case MPV_EVENT_SHUTDOWN:")
         expect(precedes(endFile, "MPV_END_FILE_REASON_EOF", "claimEndOfFile(loadToken)"),
                "a real END_FILE eof is deduped per load")
-        expect(controller.contains("func synthesizeKeptOpenEOF(") && controller.contains("claimEndOfFile(owner)"),
-               "eof-reached on the kept-open file runs through the same dedupe")
+        expect(controller.contains("func synthesizeKeptOpenEOF(") && controller.contains("private var bingeEOFDedupe = MPVEOFDedupe<PlayerLoadToken>()")
+                   && controller.contains("bingeEOFDedupe.claim(owner)"),
+               "eof-reached on the kept-open file runs through the same dedupe as the real END_FILE")
         let synth = region(controller, from: "func synthesizeKeptOpenEOF(", to: "\n    }\n")
         expect(synth.contains("bingeEOFDedupe.keptOpenEnd(flag: flag, keptOpenOwner: bingePrefetch.armed?.owner")
                    && synth.contains("activeOwner: mpv == nil ? nil : activeLoadToken")
