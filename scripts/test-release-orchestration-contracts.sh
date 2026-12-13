@@ -402,7 +402,7 @@ for wf in "$ANDROID_CI_WF" "$RELEASE_WF" "$VALIDATION_WF" "$CODEQL_WF"; do
     sdk_setup="$(awk '/uses: android-actions\/setup-android@/{active=1}
         active && /^[[:space:]]*-[[:space:]]/{exit} active{print}' "$wf")"
     require_grep "$(basename "$wf") installs supported explicit Android SDK packages" \
-        '^[[:space:]]+packages: "platform-tools platforms;android-37\.0 build-tools;36\.0\.0 cmake;4\.1\.2"$' \
+        '^[[:space:]]+packages: "platform-tools platforms;android-37\.2 build-tools;37\.0\.0 cmake;4\.1\.2"$' \
         <(printf '%s\n' "$sdk_setup")
 done
 
