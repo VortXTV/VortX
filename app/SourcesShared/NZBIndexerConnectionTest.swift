@@ -41,7 +41,7 @@ enum NZBIndexerConnectionTest {
         case unexpectedAnswer(status: Int)
         case blocked(status: Int)
         case unreachable, timedOut, insecure, redirected
-        case invalidAddress, missingKey
+        case invalidAddress, missingKey, savedKeyOtherSite, profileChanged
 
         /// Stable name shared with Android, the fixture and the diagnostics line.
         var key: String {
@@ -68,6 +68,8 @@ enum NZBIndexerConnectionTest {
             case .redirected: return "redirected"
             case .invalidAddress: return "invalidAddress"
             case .missingKey: return "missingKey"
+            case .savedKeyOtherSite: return "savedKeyOtherSite"
+            case .profileChanged: return "profileChanged"
             }
         }
         var code: Int? {
@@ -96,6 +98,41 @@ enum NZBIndexerConnectionTest {
         /// nil when nothing was sent (the address or key was refused first).
         let elapsedMilliseconds: Int?
         let requests: [Step]
+    }
+
+    // MARK: - Choosing the key
+
+    /// What a press of Test does before any request: the key it sends, or the line that settles it first.
+    enum Start: Sendable, Equatable {
+        case send(apiKey: String)
+        case settle(Outcome)
+    }
+
+    /// The same rule as Android, pinned by the fixture's keyChoices. In order: a changed account or profile stops the
+    /// test; an address the policy refuses is reported; a typed key is sent, trimmed; a blank key tests the saved
+    /// key, but only while the address is still on the saved indexer's site (same scheme, host and port), the same
+    /// rule that stops the test following a redirect off that site. `savedKey` is called only when its answer is
+    /// about to be sent, so a key never leaves for a site it was not saved for.
+    static func start(profileCurrent: Bool, endpoint: String, typedKey: String, savedEndpoint: String?,
+                      savedKey: () -> String?) -> Start {
+        guard profileCurrent else { return .settle(.profileChanged) }
+        guard case .success(let address) = NZBIndexerEndpointPolicy.validate(endpoint) else { return .settle(.invalidAddress) }
+        let typed = typedKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !typed.isEmpty { return .send(apiKey: typed) }
+        guard let savedEndpoint else { return .settle(.missingKey) }
+        guard case .success(let saved) = NZBIndexerEndpointPolicy.validate(savedEndpoint), site(saved) == site(address) else {
+            return .settle(.savedKeyOtherSite)
+        }
+        guard let key = savedKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
+            return .settle(.missingKey)
+        }
+        return .send(apiKey: key)
+    }
+
+    /// Scheme, host and port, with the default port filled in, for addresses that passed the endpoint policy.
+    private static func site(_ url: URL) -> String {
+        let scheme = url.scheme?.lowercased() ?? ""
+        return "\(scheme)://\(url.host?.lowercased() ?? ""):\(url.port ?? (scheme == "https" ? 443 : 80))"
     }
 
     // MARK: - Running
@@ -268,6 +305,10 @@ enum NZBIndexerConnectionTest {
             return "This address sends VortX somewhere else. Enter the indexer's API address instead; it usually ends in /api."
         case .invalidAddress: return "Enter a valid HTTPS address for the indexer first."
         case .missingKey: return "Enter the indexer's API key first."
+        case .savedKeyOtherSite:
+            return "This address is on a different site from the saved one, so VortX won't send the saved API key there."
+                + " Enter the API key for this address."
+        case .profileChanged: return "The active account or profile changed. Reopen this page."
         }
     }
 

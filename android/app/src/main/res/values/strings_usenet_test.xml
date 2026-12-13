@@ -27,6 +27,8 @@
     <string name="usenet_test_redirected">This address sends VortX somewhere else. Enter the indexer\'s API address instead; it usually ends in /api.</string>
     <string name="usenet_test_invalid_address">Enter a valid HTTPS address for the indexer first.</string>
     <string name="usenet_test_missing_key">Enter the indexer\'s API key first.</string>
+    <string name="usenet_test_saved_key_other_site">This address is on a different site from the saved one, so VortX won\'t send the saved API key there. Enter the API key for this address.</string>
+    <string name="usenet_test_profile_changed">The active account or profile changed. Reopen this page.</string>
 
     <string name="usenet_test_capabilities_both">Movie and TV searches are supported.</string>
     <string name="usenet_test_capabilities_movie_only">Movie searches are supported, but TV searches aren\'t listed.</string>

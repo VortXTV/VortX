@@ -104,19 +104,30 @@ private struct NZBIndexerEditor: View {
     private var currentDraft: TestedDraft { TestedDraft(endpoint: endpoint, typedKey: apiKey.hashValue) }
     private func startTest() {
         guard !testing else { return }
-        guard NZBIndexerStore.isCurrent(scope) else { error = "The active account or profile changed. Reopen this page."; return }
-        let typed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        // A blank key on a saved indexer tests the saved key: read for the request only, never shown or kept.
-        let key = typed.isEmpty ? (NZBIndexerStore.apiKey(for: config.id, scope: scope) ?? "") : typed
         let address = endpoint
         let draft = currentDraft
-        testing = true; testReport = nil; error = nil
-        testTask = Task { @MainActor in
-            defer { testing = false }
-            guard let report = try? await NZBIndexerConnectionTest.run(endpoint: address, apiKey: key) else { return }
-            testReport = report; testedDraft = draft
-            Self.announce(NZBIndexerConnectionTest.spokenSummary(report))
+        // The shared rule picks the key (as on Android). A saved key is read for the request only, never shown or
+        // kept, and only for the saved indexer's own site and the account and profile this page was opened under.
+        let start = NZBIndexerConnectionTest.start(
+            profileCurrent: NZBIndexerStore.isCurrent(scope), endpoint: address, typedKey: apiKey,
+            savedEndpoint: NZBIndexerStore.load(scope: scope).indexers.first { $0.id == config.id }?.endpoint,
+            savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope) })
+        error = nil
+        switch start {
+        case .settle(let outcome):
+            show(NZBIndexerConnectionTest.Report(outcome: outcome, elapsedMilliseconds: nil, requests: []), for: draft)
+        case .send(let key):
+            testing = true; testReport = nil
+            testTask = Task { @MainActor in
+                defer { testing = false }
+                guard let report = try? await NZBIndexerConnectionTest.run(endpoint: address, apiKey: key) else { return }
+                show(report, for: draft)
+            }
         }
+    }
+    private func show(_ report: NZBIndexerConnectionTest.Report, for draft: TestedDraft) {
+        testReport = report; testedDraft = draft
+        Self.announce(NZBIndexerConnectionTest.spokenSummary(report))
     }
     /// VoiceOver reads the result as soon as it arrives, wherever focus is.
     private static func announce(_ text: String) {

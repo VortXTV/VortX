@@ -50,6 +50,8 @@ internal object NzbIndexerTestCopy {
         NzbIndexerTestOutcome.Redirected -> R.string.usenet_test_redirected
         NzbIndexerTestOutcome.InvalidAddress -> R.string.usenet_test_invalid_address
         NzbIndexerTestOutcome.MissingKey -> R.string.usenet_test_missing_key
+        NzbIndexerTestOutcome.SavedKeyOtherSite -> R.string.usenet_test_saved_key_other_site
+        NzbIndexerTestOutcome.ProfileChanged -> R.string.usenet_test_profile_changed
     }
 
     /** The refusal code or HTTP status the line names, if any. */

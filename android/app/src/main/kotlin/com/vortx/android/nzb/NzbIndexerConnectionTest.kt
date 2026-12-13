@@ -156,7 +156,49 @@ internal class NzbIndexerConnectionTest(
     internal companion object {
         const val TIMEOUT_MS = 20_000L
         const val MAX_KEY_BYTES = 4_096
+
+        /**
+         * The same rule as Apple, pinned by the fixture's keyChoices. In order: a changed account or profile stops
+         * the test; an address the policy refuses is reported; a typed key is sent, trimmed; a blank key tests the
+         * saved key, but only while the address is still on the saved indexer's site (same scheme, host and port),
+         * the same rule that stops the test following a redirect off that site. [savedKey] is called only when its
+         * answer is about to be sent, so a key never leaves for a site it was not saved for.
+         */
+        fun start(
+            profileCurrent: Boolean,
+            endpoint: String,
+            typedKey: String,
+            savedEndpoint: String?,
+            savedKey: () -> String?,
+        ): NzbTestStart {
+            if (!profileCurrent) return NzbTestStart.Settle(NzbIndexerTestOutcome.ProfileChanged)
+            val address = NzbIndexerEndpointPolicy.validate(endpoint).getOrNull()
+                ?: return NzbTestStart.Settle(NzbIndexerTestOutcome.InvalidAddress)
+            val typed = typedKey.trim()
+            if (typed.isNotEmpty()) return NzbTestStart.Send(typed)
+            savedEndpoint ?: return NzbTestStart.Settle(NzbIndexerTestOutcome.MissingKey)
+            val saved = NzbIndexerEndpointPolicy.validate(savedEndpoint).getOrNull()
+            if (saved == null || site(saved) != site(address)) return NzbTestStart.Settle(NzbIndexerTestOutcome.SavedKeyOtherSite)
+            val key = savedKey()?.trim().orEmpty()
+            return if (key.isEmpty()) NzbTestStart.Settle(NzbIndexerTestOutcome.MissingKey) else NzbTestStart.Send(key)
+        }
+
+        /** Scheme, host and port, with the default port filled in, for addresses that passed the endpoint policy. */
+        private fun site(uri: URI): String {
+            val scheme = uri.scheme.lowercase()
+            val port = if (uri.port == -1) (if (scheme == "https") 443 else 80) else uri.port
+            return "$scheme://${uri.host.lowercase()}:$port"
+        }
     }
+}
+
+/** What a press of Test does before any request: the key it sends, or the line that settles it first. */
+internal sealed interface NzbTestStart {
+    data class Send(val apiKey: String) : NzbTestStart {
+        /** Never print the key, even by accident in a log line. */
+        override fun toString(): String = "Send(apiKey=<${apiKey.length} characters>)"
+    }
+    data class Settle(val outcome: NzbIndexerTestOutcome) : NzbTestStart
 }
 
 internal enum class NzbTestStep(val wire: String) { CAPS("caps"), SEARCH("search") }
@@ -232,6 +274,8 @@ internal sealed interface NzbIndexerTestOutcome {
     data object Redirected : NzbIndexerTestOutcome { override val key get() = "redirected" }
     data object InvalidAddress : NzbIndexerTestOutcome { override val key get() = "invalidAddress" }
     data object MissingKey : NzbIndexerTestOutcome { override val key get() = "missingKey" }
+    data object SavedKeyOtherSite : NzbIndexerTestOutcome { override val key get() = "savedKeyOtherSite" }
+    data object ProfileChanged : NzbIndexerTestOutcome { override val key get() = "profileChanged" }
 }
 
 /** [elapsedMs] is null when nothing was sent (the address or key was refused first). */
