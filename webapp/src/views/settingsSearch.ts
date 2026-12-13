@@ -22,6 +22,7 @@ const aliases: Record<string, string> = {
   "badge-style": "source badges colours colors tints",
   "source-marks": "custom badges symbols star heart diamond preview rules",
   "set-skip": "seek jump seconds",
+  "playback-sample": "diagnostic sample local clip troubleshoot H.264",
   "set-time-label": "remaining duration ends at",
   "set-hold-speed": "playback speed",
   "toggle-still-watching": "idle binge",
