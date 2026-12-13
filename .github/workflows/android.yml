@@ -196,12 +196,10 @@ jobs:
           workspaces: |
             vortx-core -> target-andx
 
-      # Pinned EXACTLY: "^3" is a moving target (a new 3.x release would swap the build tool under
-      # this runtime-proven lane with no diff here). =3.5.4 is what "^3" resolves to at pin time,
-      # i.e. the version the proven runs actually installed. cargo-ndk 4.x exists (4.1.2 today);
-      # that major bump is a deliberate future change with its own verifying run, not a pin.
+      # Keep the exact version in sync with android-release.yml. The Gradle JNI task
+      # passes --platform to cargo-ndk and reserves -p for Cargo package selection.
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version "=3.5.4" --locked
+        run: cargo install cargo-ndk --version "=4.1.2" --locked
 
       # Host JNI is distinct from Android APK libraries: do not load an Android .so in the JVM.
       # Only the authenticated normal private pin is built; no private sources/binaries are uploaded.

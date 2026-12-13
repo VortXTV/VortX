@@ -180,7 +180,7 @@ jobs:
             vortx-core -> target-andx
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version "=3.5.4" --locked
+        run: cargo install cargo-ndk --version "=4.1.2" --locked
 
       # Same protected job, same authenticated private pin, no extra credentials. Host JNI is
       # disposable and separate from target-andx/jniLibs; it must never enter an APK or handoff.

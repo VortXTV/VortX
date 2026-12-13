@@ -437,8 +437,8 @@ jobs:
       # generation here observes the same generator the release lane uses.
       - name: Install pinned XcodeGen
         env:
-          XCODEGEN_VERSION: "2.46.0"
-          XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+          XCODEGEN_VERSION: "2.49.1"
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
           set -euo pipefail
           workdir="$RUNNER_TEMP/xcodegen"

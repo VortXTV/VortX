@@ -718,9 +718,9 @@ jobs:
 
       - name: Install XcodeGen (pinned release artifact, sha256-verified)
         env:
-          XCODEGEN_VERSION: "2.46.0"
-          # sha256 of yonaskolb/XcodeGen 2.46.0's xcodegen.zip (computed from the release asset).
-          XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+          XCODEGEN_VERSION: "2.49.1"
+          # sha256 of yonaskolb/XcodeGen 2.49.1's xcodegen.zip (computed from the release asset).
+          XCODEGEN_SHA256: "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
         run: |
           set -euo pipefail
           # `brew install xcodegen` installs whatever the formula's HEAD resolves to -- a MOVING
