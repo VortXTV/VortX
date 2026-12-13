@@ -21,15 +21,19 @@ enum PlayerSessionAudioPreset: String, CaseIterable, Sendable {
         }
     }
 
-    /// No channel mixing, volume/mute write, or manual audio-delay adjustment.
-    var filter: String? {
+    /// The lavfi graph, byte for byte the one in scripts/tests/fixtures/audio-recipes-v1.json, which also pins
+    /// the Android mpv seam's copy. No channel mixing, volume/mute write, or manual audio-delay adjustment.
+    var graph: String? {
         switch self {
         case .normal: nil
-        case .dialogue:
-            "lavfi=[equalizer=f=1800:t=q:w=1:g=3,alimiter=limit=0.95:level=0]"
-        case .night:
-            "lavfi=[acompressor=threshold=0.125:ratio=4:attack=20:release=250:makeup=1]"
+        case .dialogue: "equalizer=f=1800:t=q:w=1:g=3,alimiter=limit=0.95:level=0"
+        case .night: "acompressor=threshold=0.125:ratio=4:attack=20:release=250:makeup=1"
         }
+    }
+
+    /// mpv's af entry for the preset, built from the one graph literal above so there is no second copy.
+    var filter: String? {
+        graph.map { "lavfi=[\($0)]" }
     }
 }
 
