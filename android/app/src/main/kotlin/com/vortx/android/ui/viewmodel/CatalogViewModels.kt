@@ -1,6 +1,8 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.foryou.SmartWatched
 import com.vortx.android.foryou.englishForYouTitle
+import com.vortx.android.foryou.smartWatched
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -86,6 +88,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -279,7 +282,8 @@ class HomeViewModel internal constructor(
     // For You: rows from the profile's interests and smart collections pinned to Home (Apple parity).
     private var forYouCatalogs: List<Catalog> = emptyList()
     private var forYouOwned: Set<String> = emptySet()
-    private var forYouWatched: Set<String> = emptySet()
+    private var forYouHistory: Pair<ContinueWatchingOwner, SmartWatched>? = null
+    private var forYouHistoryJob: Job? = null
     private val forYouRows = forYouStore?.let {
         com.vortx.android.foryou.ForYouRowsModel(scope = scope, onRows = { rows ->
             forYouCatalogs = com.vortx.android.foryou.forYouCatalogs(rows, forYouTitle)
@@ -528,17 +532,14 @@ class HomeViewModel internal constructor(
             val library = libraryResult.getOrNull()?.items.orEmpty()
             val continueWatching = rows.firstOrNull { it.id == "continue" }?.items.orEmpty()
             val watchlist = watchlistStore?.items?.value.orEmpty()
-            if (libraryResult.isSuccess) {
-                forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
-                forYouWatched = library.filter { it.watched }.mapTo(hashSetOf()) { it.id }
-                refreshForYou()
-            }
             fun requestIsCurrent(): Boolean =
                 generation == personalizedGeneration &&
                     owner == currentReleaseOwner() &&
                     historyOwner == repo.continueWatchingOwner()
 
             if (!requestIsCurrent()) return@launch
+            if (libraryResult.isSuccess) forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
+            refreshForYou()
             val topPicksWork = async {
                 topPicks.refresh(continueWatching, library) {
                     topPicksItems = emptyList()
@@ -626,9 +627,28 @@ class HomeViewModel internal constructor(
     private fun refreshForYou() {
         val store = forYouStore ?: return
         val state = store.state.value
-        val enabled = state.ready && state.profileId?.equals(activeProfileId(), ignoreCase = true) == true &&
-            ProfileStore.sharedOrNull()?.active?.isKids != true
-        forYouRows?.refresh(state.profileId, state.interests, state.collections, forYouOwned, forYouWatched, enabled)
+        val profile = state.profileId
+        fun admitted() = state.ready && profile?.equals(activeProfileId(), ignoreCase = true) == true &&
+            ProfileStore.sharedOrNull()?.let { it.active?.isKids != true && !it.needsPicker } != false
+        val enabled = admitted()
+        val owner = renderedOwner?.takeIf { candidate ->
+            enabled && profile != null && state.origin?.owner != null &&
+                state.collections.any { it.home && it.rules.hideWatched } &&
+                continueWatchingOwnerIsKnown(candidate, profile) && repo.continueWatchingOwner() == candidate
+        }
+        forYouHistoryJob?.cancel()
+        if (forYouHistory?.first != owner) forYouHistory = null
+        val mounted = renderedOwner?.let { state.origin?.owner == null || it.profileId == profile } == true
+        forYouRows?.refresh(profile, state.interests, state.collections, forYouOwned, forYouHistory?.second, enabled && mounted)
+        if (owner != null) forYouHistoryJob = scope.launch {
+            val history = repo.playbackHistorySnapshot(owner).getOrNull()
+            coroutineContext.ensureActive()
+            if (renderedOwner == owner && store.state.value == state && admitted()) {
+                val watched = if (repo.continueWatchingOwner() == owner) smartWatched(owner, history) else null
+                forYouHistory = watched?.let { owner to it }
+                forYouRows?.updateWatched(watched)
+            }
+        }
         _forYouUi.value = com.vortx.android.foryou.forYouOpeningUi(state, enabled,
             railPreferences?.state?.value?.hidden?.contains(HomeRail.FOR_YOU) == true)
     }
@@ -784,6 +804,12 @@ class HomeViewModel internal constructor(
 
     /** Clear every owner-derived client rail before the replacement owner can render. */
     private fun clearOwnerPersonalizedRows() {
+        forYouHistoryJob?.cancel()
+        forYouHistory = null
+        forYouOwned = emptySet()
+        // The replacement base rows have not been installed yet. Do not publish the old board.
+        forYouCatalogs = emptyList()
+        forYouRows?.clear(notify = false)
         personalizedJob?.cancel()
         personalizedGeneration += 1
         becauseYouWatched.clear()
