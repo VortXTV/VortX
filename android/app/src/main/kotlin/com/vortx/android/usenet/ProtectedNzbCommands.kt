@@ -33,7 +33,7 @@ internal class ProtectedNzbCommands(
 
     class Launch(
         val runtime: String, val port: Int, private val savedEligibility: Boolean,
-        private val savedBackup: Boolean, val selectedGapBytes: Boolean,
+        private val savedBackup: Boolean, val selectedGapBytes: Boolean, val preparationBudgetMs: Boolean,
     ) {
         fun permits(policy: NativeNzbInputs.RestrictedSaved): Boolean = savedEligibility &&
             (UsenetAutomaticUse.BACKUP !in policy.usage || savedBackup)
@@ -109,7 +109,8 @@ internal class ProtectedNzbCommands(
         Launch(runtime, bound.toInt(),
             attempt { caps.integer("savedProviderEligibility") } == 1L,
             attempt { caps.integer("savedProviderBackup") } == 1L,
-            attempt { caps.integer("selectedGapBytes") } == 1L)
+            attempt { caps.integer("selectedGapBytes") } == 1L,
+            attempt { caps.integer("preparationBudgetMs") } == 1L)
     }
 
     suspend fun attach(after: Owner, isCurrent: () -> Boolean): Owner? =
@@ -222,13 +223,14 @@ internal class ProtectedNzbCommands(
         freeBytes: () -> Long? = { null },
         disk: (() -> Pair<Long?, Long?>)? = null,
         restricted: NativeNzbInputs.RestrictedSaved? = null,
+        budget: NativeNzbRouting.LocalBudget = NativeNzbRouting.LocalBudget(),
         isCurrent: () -> Boolean = { true },
     ): Reply? {
         if (body.size > MAX_BODY || !owner.slots.tryAcquire()) return null
         val operation = Operation(owner)
         var delivered = false
         fun admitted() = active === owner && attempt(isCurrent) == true && current(owner) &&
-            (!operation.sent || nowMs() - operation.started in 0L until DEADLINE_MS)
+            budget.remainingMs() > 0 && (!operation.sent || nowMs() - operation.started in 0L until DEADLINE_MS)
         val input = body.copyOf()
         try {
             val reply = attempt {
@@ -243,18 +245,30 @@ internal class ProtectedNzbCommands(
                                 .set("byOrdinal", OHJson.array(restricted.usage.map { OHJson.quote(it.wire) }))
                             create.set("savedProviderEligibility", policy.encoded())
                         }
-                        val payload = create.field("operationId", operation.id).encoded()
+                        create.field("operationId", operation.id)
                         var response = gate.withLock {
-                            require(admitted() && payload.size <= MAX_BODY)
+                            require(admitted())
                             val control = command("submit", owner).field("route", route.wire)
                             val (requested, free) = disk?.invoke() ?: (requestedBytes to freeBytes())
                             requested?.let { control.number("requestedBytes", it) }
                             free?.let { control.number("freeBytes", it) }
-                            require(admitted())
                             operation.started = nowMs()
-                            currentCoroutineContext().ensureActive()
-                            operation.sent = true
-                            val initial = exchange(control, payload)
+                            require(admitted())
+                            // Charge gate contention, owner checks and disk admission to the same route.
+                            if (owner.launch.preparationBudgetMs) {
+                                val left = budget.remainingMs()
+                                require(left > 0)
+                                create.number("preparationBudgetMs", minOf(left, 30_000L))
+                            }
+                            val payload = create.encoded()
+                            val initial = try {
+                                require(payload.size <= MAX_BODY && budget.remainingMs() > 0)
+                                currentCoroutineContext().ensureActive()
+                                operation.sent = true
+                                exchange(control, payload)
+                            } finally {
+                                if (!operation.sent) payload.fill(0)
+                            }
                             // Only these exact initial rejections prove no operation was admitted.
                             // Cancelling a never-admitted UUID consumes a native tombstone.
                             if (initial.keys == setOf("kind", "code") && initial.text("kind") == "error" &&

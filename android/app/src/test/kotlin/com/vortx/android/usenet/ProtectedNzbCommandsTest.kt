@@ -183,6 +183,7 @@ class ProtectedNzbCommandsTest {
 
     private fun Trial.coordinator(
         modes: List<String>, control: ProtectedNzbRuntime?, native: Boolean = true, disabled: Set<Int> = emptySet(),
+        nowNanos: () -> Long = System::nanoTime,
     ): DebridCoordinator {
         val keys = DebridKeys(object : DebridKeyValueStore {
             override fun snapshot(vararg keys: String) = DebridStorageSnapshot(DebridStorageAvailability.AVAILABLE,
@@ -204,8 +205,105 @@ class ProtectedNzbCommandsTest {
                 account == owner && revision == expectedRevision
         }
         return DebridCoordinator(DebridResolver(keys), keys, usenetProviderStore = store,
-            protectedRuntime = control, nativeUsenetEnabled = native,
+            protectedRuntime = control, nativeUsenetEnabled = native, usenetNowNanos = nowNanos,
             nzbTransport = NativeNzbTransport({ fail("No public control probes"); null }))
+    }
+
+    @Test fun startupAndBothSelectorsShareOneAllowanceButSavedStartsItsOwn() = runBlocking {
+        val trial = Trial()
+        val now = java.util.concurrent.atomic.AtomicLong(0)
+        val f = Fake()
+        f.launch = {
+            now.set(6_000_000_001L)
+            it.replace("\"raw\":true", "\"raw\":true,\"preparationBudgetMs\":1")
+        }
+        var sends = 0
+        f.command = {
+            assertEquals("submit", it)
+            when (++sends) {
+                1 -> {
+                    now.set(31_234_000_001L)
+                    """{"kind":"reply","status":422,"body":{"error":"selection_unmatched"}}"""
+                }
+                2 -> """{"kind":"reply","status":504,"body":{"error":"provider_timeout"}}"""
+                else -> opened
+            }
+        }
+        val control = trial.runtime { f.adapter() }
+        try {
+            val coordinator = trial.coordinator(listOf("legacy"), control, nowNanos = now::get)
+            val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, fileIdx = 4,
+                fileMustInclude = "episode", usenetServers = listOf("nntps://addon.invalid:563/4"))
+            val ready = requireNotNull(coordinator.resolvePlaybackRef(source))
+            assertEquals(3, sends)
+            val controls = f.controls.filter { it.text("op") == "submit" }
+            assertEquals(listOf("addon", "addon", "saved"), controls.map { it.text("route") })
+            assertTrue(controls.none { "preparationBudgetMs" in it.keys })
+            val requests = f.payloads.takeLast(3).map { OHJson.Obj(it) }
+            assertEquals(listOf(28_999L, 3_765L, 30_000L), requests.map { OHJson.integer(it.raw("preparationBudgetMs")) })
+            assertEquals(listOf(true, false, true), requests.map { "fileIdx" in it.keys })
+            assertEquals(3, requests.map { it.text("operationId") }.distinct().size)
+            ready.progressiveSession?.close()
+            Unit
+        } finally { control.stop(); control.settle(); trial.scope.cancel() }
+    }
+
+    @Test fun preparationBudgetIsExactOptionalAndSampledAfterDiskAdmission() = runBlocking {
+        for (version in listOf(null, "false", "true", "null", "0", "2", "1.0", "1e0", "\"1\"", "{}", "[]", "1")) {
+            val f = Fake()
+            if (version != null) f.launch = { it.replace("\"raw\":true", "\"raw\":true,\"preparationBudgetMs\":$version") }
+            val adapter = f.adapter()
+            val owner = requireNotNull(adapter.open())
+            var clock = 0L
+            val budget = NativeNzbRouting.LocalBudget(100) { clock }
+            val supplied = OHJson.Obj(body).set("preparationBudgetMs", OHJson.literal("1")).encoded()
+            assertNull(adapter.submit(owner, Route.SAVED, supplied, budget = budget))
+            val reply = requireNotNull(adapter.submit(owner, Route.SAVED, body, budget = budget,
+                disk = { clock = 98_000_001L; 0L to 0L }))
+            val sent = OHJson.Obj(f.payloads.last())
+            if (version == "1") assertEquals(1L, OHJson.integer(sent.raw("preparationBudgetMs")))
+            else assertFalse("preparationBudgetMs" in sent.keys)
+            assertTrue(requireNotNull(reply.lease).remove())
+            assertNull(adapter.submit(owner, Route.SAVED, body, budget = budget,
+                disk = { clock = 99_000_001L; 0L to 0L }))
+            assertEquals(listOf("start", "attach", "submit", "remove"), f.ops)
+            assertEquals(8, owner.slots.availablePermits())
+            assertTrue(adapter.stop(owner))
+        }
+    }
+
+    @Test fun expiryDuringStartupOrPollingNeverSendsAnotherCreateOrPublishesALateLease() = runBlocking {
+        for (phase in listOf("startup", "retry", "pending", "poll")) {
+            val trial = Trial()
+            val now = java.util.concurrent.atomic.AtomicLong(0)
+            val f = Fake()
+            f.launch = {
+                if (phase == "startup") now.set(35_000_000_000L)
+                it.replace("\"raw\":true", "\"raw\":true,\"preparationBudgetMs\":1")
+            }
+            f.command = { op ->
+                when {
+                    phase == "retry" -> {
+                        now.set(35_000_000_000L)
+                        """{"kind":"reply","status":422,"body":{"error":"selection_unmatched"}}"""
+                    }
+                    op == "submit" -> """{"kind":"pending","ticket":"$second"}"""
+                    else -> { now.set(35_000_000_000L); opened }
+                }
+            }
+            val control = trial.runtime { f.adapter { if (phase == "pending") now.set(35_000_000_000L) } }
+            try {
+                val coordinator = trial.coordinator(listOf("legacy"), control, nowNanos = now::get)
+                val error = runCatching { coordinator.resolvePlaybackRef(DebridCoordinator.DebridCandidate(
+                    nzbUrls = trial.urls, fileIdx = 4, fileMustInclude = "episode")) }.exceptionOrNull()
+                assertTrue(error is NativeNzbTransport.Unavailable)
+                assertNull((error as NativeNzbTransport.Unavailable).coveredPost)
+                assertEquals(if (phase == "startup") 0 else 1, f.ops.count { it == "submit" })
+                assertEquals(if (phase == "poll") 1 else 0, f.ops.count { it == "poll" })
+                assertEquals(if (phase == "pending" || phase == "poll") 1 else 0, f.ops.count { it == "abandon" })
+                assertEquals(if (phase == "startup") 0 else 1, f.ops.count { it == "cancel" })
+            } finally { control.stop(); control.settle(); trial.scope.cancel() }
+        }
     }
 
     @Test fun unsupportedRoutesNeverReceiveRestrictedSavedCredentials() = runBlocking {
