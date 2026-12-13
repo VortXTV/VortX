@@ -42,6 +42,8 @@ private struct RowFactsFixture: Decodable {
         let id: String
         let addon: String
         let platforms: [String]
+        /// The case's own viewer languages, in the viewer's order; the conventions' list when absent.
+        let viewerAudioLanguages: [String]?
         let stream: CoreStream
         let expect: Expect
     }
@@ -208,8 +210,11 @@ private func checkReuse(_ failures: inout Failures) {
         failures.check("fixture", "schemaVersion", fixture.schemaVersion, 1)
         let cases = fixture.cases.filter { $0.platforms.contains("apple") }
         SourcePreferences.readingOverride.withValue(plainPreferences()) {
-            TrackPreferences.$audioLanguagesOverride.withValue(fixture.conventions.viewerAudioLanguages) {
-                for item in cases { checkCase(item, &failures) }
+            for item in cases {
+                TrackPreferences.$audioLanguagesOverride.withValue(
+                    item.viewerAudioLanguages ?? fixture.conventions.viewerAudioLanguages) {
+                    checkCase(item, &failures)
+                }
             }
             checkReuse(&failures)
         }
