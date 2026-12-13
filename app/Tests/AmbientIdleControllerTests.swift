@@ -38,8 +38,50 @@ enum AmbientIdleControllerTests {
         checkPresses(list(fixture["presses"]))
         checkFeeds(list(fixture["feeds"]))
         checkRecommendations()
+        checkBrowseCountdown()
         print("ambient screen rules: \(passes) checks passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func checkBrowseCountdown() {
+        var button = BrowseAmbientPress()
+        check("the initial waking action is consumed", button.change(held: true, showing: true))
+        check("repeats or drags cannot activate Home", button.change(held: true, showing: false))
+        check("release belongs to the same wake", button.change(held: false, showing: false))
+        check("the next fresh press passes", !button.change(held: true, showing: false))
+        check("ordinary repeat and release pass", !button.change(held: true, showing: false)
+              && !button.change(held: false, showing: false))
+        check("a new wake can be cancelled", button.change(held: true, showing: true))
+        button = BrowseAmbientPress()
+        check("cancellation cannot eat a fresh press", !button.change(held: true, showing: false))
+        var clock = BrowseAmbientCountdown()
+        let anchor = Date(timeIntervalSinceReferenceDate: 50_000)
+        func tick(_ second: Int, ready: Bool = true, delay: Int = 2) -> Date? {
+            clock.update(now: anchor.addingTimeInterval(Double(second)), ready: ready, delayMinutes: delay)
+        }
+        for second in 0..<120 { _ = tick(second) }
+        check("no early Home takeover", tick(119) == nil)
+        check("Home displays at the configured delay", tick(120) == anchor.addingTimeInterval(120))
+        check("the displayed clock keeps one origin", tick(121) == tick(122))
+        clock.reset()
+        check("input wakes without starting playback", tick(123) == nil)
+        for second in 124...242 { _ = tick(second) }
+        check("input earns a full fresh delay", tick(243) != nil)
+        check("covered, editing or held input closes immediately", tick(244, ready: false) == nil)
+        for second in 245...500 { _ = tick(second, ready: false) }
+        check("no idle accrues behind a blocker", tick(501) == nil)
+        for second in 502...620 { _ = tick(second) }
+        check("eligible Home re-arms", tick(621) != nil)
+        check("a suspended window cannot catch up into Ambient", tick(800) == nil)
+        for second in 801...920 { _ = tick(second) }
+        check("a backwards clock restarts the wait", tick(300) == nil)
+        for second in 301...420 { _ = tick(second) }
+        check("changing delay restarts the wait", tick(421, delay: 5) == nil)
+        for second in 422...720 { _ = tick(second, delay: 5) }
+        check("five minutes after changing the delay", tick(721, delay: 5) != nil)
+        for second in 722..<4320 { _ = tick(second, delay: 5) }
+        check("still visible just before handback", tick(4320, delay: 5) != nil)
+        check("handback after one hour", tick(4321, delay: 5) == nil && tick(4322, delay: 5) == nil)
     }
 
     static func checkSettings(_ fixture: JSON) {

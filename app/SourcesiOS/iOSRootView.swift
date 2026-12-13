@@ -259,6 +259,17 @@ struct iOSRootView: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: updates.available?.build)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: dismissedUpdateVersion)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: connectivity.isOffline)
+        .modifier(BrowseAmbientHost(allowed: browseAmbientAllowed, homeSelected: tab == .home && !homeBrowse))
+    }
+
+    private var browseAmbientAllowed: Bool {
+        guard launchReady, shellVisible, tab == .home, !homeBrowse, !homeHasDestination,
+              !playbackGate.playerActive, quickViewPresenter.presentation == nil,
+              !showSeedingNag, updates.prompt == nil else { return false }
+        #if os(macOS)
+        guard !macSearchPresented, !macSearchFocused, updateCheckFeedback == nil else { return false }
+        #endif
+        return true
     }
 
     private var shellWithConnectivityRouting: some View {
@@ -1952,6 +1963,24 @@ struct iOSHomeView: View {
 
     var body: some View {
         homeForYouObservers
+            .preference(key: BrowseAmbientHomeKey.self, value: ambientViewer)
+    }
+
+    // Only the actual Home landing page can start the clock. Pushed pages, forms,
+    // pending Play requests and overlays do not inherit idle time from Home.
+    private var ambientViewer: BrowseAmbientViewer? {
+        guard BrowseAmbientSettings.supported, AmbientIdle.isEnabled(),
+              isActive, path.isEmpty, homeSurpriseRoute == nil, !showSignIn, !showCustomizeHome,
+              interestsPresentation == nil, unavailableContinueWatching == nil,
+              player == nil, continueWatchingRequestID == nil, !playbackGate.playerActive,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let profile = profiles.active, profile.id == profiles.activeID,
+              !profile.isKids, account.isSignedIn || vortxSync.isSignedIn else { return nil }
+        if vortxSync.isSignedIn {
+            guard vortxSync.account != nil, vortxSync.accountRestoreState == .ready,
+                  !vortxSync.accountReconnectRequired else { return nil }
+        }
+        return BrowseAmbientViewer(profile: profile.id, credentials: account.credentialBoundaryGeneration)
     }
 
     /// For You and smart collections follow the profile's synced choices; the interests picker is

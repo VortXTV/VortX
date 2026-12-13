@@ -80,6 +80,34 @@ if ("RandomPickUIAccess.capture(" not in screen or "onPress(.select, slide, acce
         or "access.isCurrent(" not in press or "access.isCurrent(" not in completion
         or "RandomPickUIAccess.capture(" in completion):
     failed.append("a resume must keep the displayed slide's owner through press and dismissal")
+# The iPad/Mac clock is intentionally a different host from the TV feed. It must
+# never borrow TV's resume action, network artwork, personal titles or sleep hold.
+browse = screen.partition("struct BrowseAmbientHost: ViewModifier")[2]
+phone = Path("app/SourcesiOS/iOSRootView.swift").read_text()
+phone = (phone.partition(".modifier(BrowseAmbientHost")[2].partition("private var shellWithConnectivityRouting")[0]
+         + phone.partition("homeForYouObservers\n            .preference(key: ")[2].partition("private var homeForYouObservers")[0])
+prefs = Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
+phone_hero = Path("app/SourcesiOS/FeaturedHeroView.swift").read_text()
+for label, text, required in (
+        ("Home", phone, ("(allowed: browseAmbientAllowed,", "tab == .home", "!homeBrowse",
+                        "launchReady", "shellVisible", "!playbackGate.playerActive", "quickViewPresenter.presentation == nil",
+                        "!macSearchPresented", "!macSearchFocused", "BrowseAmbientHomeKey.self", "path.isEmpty",
+                        "!showSignIn", "!showCustomizeHome", "interestsPresentation == nil", "player == nil",
+                        "continueWatchingRequestID == nil", "homeSurpriseRoute == nil", "!profiles.needsPicker",
+                        "profiles.pickerPresentation().pinChallenge == nil", "!profile.isKids", "account.isSignedIn || vortxSync.isSignedIn", ".accountRestoreState == .ready")),
+        ("host", browse, ("BrowseAmbientCountdown()", "scenePhase == .active", "accessibilityVoiceOverEnabled",
+                          "AmbientIdle.remoteFeature", "isKeyWindow", "presentedViewController", "attachedSheet",
+                          "!cast.owned", "!cast.connecting", "!cast.suspended", "isFirstResponder", "mouse.change(held:", "key.change(held:", "touchesBegan", "touchesCancelled", "pressesBegan",
+                          "addLocalMonitorForEvents", "removeMonitor", "windowDidResignKey", "onContinuousHover",
+                          "homeSelected && optedIn && !voiceOver && home != nil", "clock.pausedViewer == home",
+                          ".disabled(showing || holdingWake)", "clock?.setHeld(held)", "BrowseAmbientHomeKey.self", "AmbientIdle.dimLevel", "AmbientIdle.drift")),
+        ("settings", prefs, ("BrowseAmbientSettings()",)),
+        ("hero", phone_hero, ("@Environment(\\.ambientShowing)", "!ambientShowing", "heroTrailerRequestIsCurrent"))):
+    for marker in required:
+        if marker not in text: failed.append(f"{label} idle guard missing {marker}")
+for forbidden in ("isIdleTimerDisabled", "addGlobalMonitor", "URLSession", "LandscapeBackdropCache",
+                  "DiagnosticsLog", "event.characters", "event.keyCode", "ResumeIntent", "HomeContinueWatchingSelection", "calendar.refresh(", "VXProbe"):
+    if forbidden in browse: failed.append(f"the local Home clock must not use {forbidden}")
 for message in failed: print(f"FAIL: {message}")
 print("device-local: " + ", ".join(s["key"] for s in settings.values()) if not failed else "device-local: failed")
 sys.exit(1 if failed else 0)
