@@ -30,6 +30,7 @@ import com.vortx.android.data.PreviewAuthRepository
 import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.deeplink.VortXDeepLinkEvent
+import com.vortx.android.deeplink.admit
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.MediaType
@@ -126,6 +127,8 @@ fun TvApp(
     ) {
         var handledDeepLinkSequence by remember { mutableStateOf(Long.MIN_VALUE) }
         val latestDeepLinkEvent by rememberUpdatedState(deepLinkEvent)
+        // A link waits here for a Kids profile's own Continue Watching; the wait outlives the effect restarting.
+        val linkGate = remember { com.vortx.android.deeplink.VortXLinkGate() }
         // Ordinary browse navigation is metadata and survives the pre-profile Tools return.
         var shellDestination by rememberSaveable { mutableStateOf(TvDestination.HOME) }
         val pickerAccountModel = rememberPickerAccountModel(syncManager)
@@ -250,6 +253,8 @@ fun TvApp(
         var pendingLocalResume by remember { mutableStateOf<DownloadedContinueWatchingRequest?>(null) }
         // An Up next card whose next episode this device prepared: its Detail starts that exact source.
         var pendingUpNextStart by remember { mutableStateOf<PreparedUpNextRequest?>(null) }
+        // The title page visit a VortX link opened: it takes the link's time and puts focus on Watch.
+        var linkRoute by remember { mutableStateOf<com.vortx.android.deeplink.VortXLinkRoute?>(null) }
         var pendingQueuePlay by remember { mutableStateOf<PlaybackQueueToken?>(null) }
         var pendingQueueAccepted by remember { mutableStateOf(false) }
         var pendingQueueAutomatic by remember { mutableStateOf(false) }
@@ -311,6 +316,7 @@ fun TvApp(
             if (fileRecoveryPausedNow() || item.continueWatchingAdmission?.isCurrent() == false) return
             retireLibraryPlayRoute()
             pendingUpNextStart = null
+            linkRoute = null
             item.continueWatchingUnavailableMessage?.let { message ->
                 unavailableContinueWatching = "${item.name}\n\n$message"
                 return
@@ -374,9 +380,20 @@ fun TvApp(
 
         LaunchedEffect(deepLinkEvent, pickerRoster) {
             val event = deepLinkEvent ?: return@LaunchedEffect
-            if (event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow()) return@LaunchedEffect
-            if (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
-                    pickerRoster.needsSelection)) return@LaunchedEffect
+            // The picker and any PIN come first, under the account roster that is current now.
+            fun linkMustWait() = event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow() ||
+                (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
+                    pickerRoster.needsSelection))
+            if (linkMustWait()) return@LaunchedEffect
+            // Then the Kids rule: a Kids profile opens only titles in its own Continue Watching.
+            val admission = linkGate.admit(event, profileStore, repo)
+            if (linkMustWait()) return@LaunchedEffect
+            if (admission == com.vortx.android.deeplink.VortXDeepLinks.Admission.DROP) {
+                handledDeepLinkSequence = event.sequence
+                onDeepLinkHandled(event)
+                return@LaunchedEffect
+            }
+            // The page opens on the link's episode with Watch focused; nothing starts until the viewer presses it.
             val target = event.target
             retireLibraryPlayRoute()
             importedCollectionsEntry = null
@@ -386,6 +403,7 @@ fun TvApp(
             autoAdvanceStreak[0] = 0
             detailGeneration += 1
             detail = target.toMetaItem()
+            linkRoute = com.vortx.android.deeplink.VortXLinkRoute(target, detailGeneration)
             handledDeepLinkSequence = event.sequence
             onDeepLinkHandled(event)
         }
@@ -921,6 +939,12 @@ fun TvApp(
                             appContext = appContext,
                         ),
                     )
+                    // The page a VortX link opened takes the link's time, once. Watch stays the viewer's press.
+                    val pageLink = linkRoute?.takeIf { it.isFor(current.type, current.id, routeGeneration) }
+                    LaunchedEffect(detailVm, pageLink) {
+                        val link = pageLink ?: return@LaunchedEffect
+                        detailVm.offerLinkStart(link.link)
+                    }
                     val upNextStart = pendingUpNextStart?.takeIf {
                         it.detailGeneration == routeGeneration && it.type == current.type && it.id == current.id
                     }
@@ -1093,6 +1117,8 @@ fun TvApp(
                             detailGeneration += 1
                             detail = it
                         },
+                        // A page a VortX link opened lands on Watch once it is ready, unless the viewer has moved.
+                        focusWatchWhenReady = pageLink != null,
                     )
                 }
             } else {

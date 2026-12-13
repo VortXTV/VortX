@@ -86,6 +86,7 @@ import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.deeplink.VortXDeepLink
 import com.vortx.android.deeplink.VortXDeepLinkEvent
+import com.vortx.android.deeplink.admit
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.WatchedDownloadReclaimRequest
 import com.vortx.android.engine.StreamRanking
@@ -401,6 +402,8 @@ fun VortXApp(
             }
         }
         var pendingDirectResumeTarget by remember { mutableStateOf<DirectResumeTarget?>(null) }
+        // The title page visit a VortX link opened, so that page takes the link's time. Any other route forgets it.
+        var linkRoute by remember { mutableStateOf<com.vortx.android.deeplink.VortXLinkRoute?>(null) }
         // A picker Play is not a Continue Watching resume. Its complete, session-only witness remains
         // live after consumption so the resolver's immutable admission callback can still reject it.
         var pendingRandomTitlePlayRequest by remember { mutableStateOf<RandomTitlePlayRequest?>(null) }
@@ -420,6 +423,7 @@ fun VortXApp(
             // Every ordinary Detail route revokes any previous one-shot direct-resume request. Direct
             // Continue Watching callers install their exact target immediately after opening it.
             pendingDirectResumeTarget = null
+            linkRoute = null
             pendingRandomTitlePlayRequest = null
             pendingQueueToken = null
             pendingQueueAccepted = false
@@ -546,6 +550,8 @@ fun VortXApp(
         var discoverReselect by remember { mutableStateOf(0) }
         var handledDeepLinkSequence by remember { mutableStateOf(Long.MIN_VALUE) }
         val latestDeepLinkEvent by rememberUpdatedState(deepLinkEvent)
+        // A link waits here for a Kids profile's own Continue Watching; the wait outlives the effect restarting.
+        val linkGate = remember { com.vortx.android.deeplink.VortXLinkGate() }
         val onItem: (MetaItem) -> Unit = {
             detailGeneration += 1
             openDetail(it)
@@ -679,9 +685,20 @@ fun VortXApp(
 
         LaunchedEffect(deepLinkEvent, pickerRoster, fileRecoveryPausedNow) {
             val event = deepLinkEvent ?: return@LaunchedEffect
-            if (event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow()) return@LaunchedEffect
-            if (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
-                    pickerRoster.needsSelection)) return@LaunchedEffect
+            // The picker and any PIN come first, under the account roster that is current now.
+            fun linkMustWait() = event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow() ||
+                (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
+                    pickerRoster.needsSelection))
+            if (linkMustWait()) return@LaunchedEffect
+            // Then the Kids rule: a Kids profile opens only titles in its own Continue Watching.
+            val admission = linkGate.admit(event, profileStore, repo)
+            if (linkMustWait()) return@LaunchedEffect
+            if (admission == com.vortx.android.deeplink.VortXDeepLinks.Admission.DROP) {
+                handledDeepLinkSequence = event.sequence
+                onDeepLinkHandled(event)
+                return@LaunchedEffect
+            }
+            // The page opens on the link's episode with Play ready; nothing starts until the viewer presses Play.
             if (!openDetail(event.target.toMetaItem())) return@LaunchedEffect
             handledDeepLinkSequence = event.sequence
             playing = null
@@ -724,6 +741,7 @@ fun VortXApp(
             showTabBar = false
             showPlayLink = false
             detailGeneration += 1
+            linkRoute = com.vortx.android.deeplink.VortXLinkRoute(event.target, detailGeneration)
             onDeepLinkHandled(event)
         }
         LaunchedEffect(activeProfile, fileRecoveryPausedNow) {
@@ -1968,6 +1986,12 @@ fun VortXApp(
                         appContext = appContext,
                     ),
                 )
+                // The page a VortX link opened takes the link's time, once. Play stays the viewer's tap.
+                val pageLink = linkRoute?.takeIf { it.isFor(current.type, current.id, detailGeneration) }
+                LaunchedEffect(detailVm, pageLink) {
+                    val link = pageLink ?: return@LaunchedEffect
+                    detailVm.offerLinkStart(link.link)
+                }
                 LaunchedEffect(detailVm, pendingDirectResumeTarget) {
                     val target = pendingDirectResumeTarget
                     if (target?.type == current.type && target.id == current.id &&
