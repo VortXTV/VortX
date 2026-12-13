@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="badge_style">Badge style</string>
+    <string name="badge_classic">Classic</string>
+    <string name="badge_plain">Plain</string>
+    <string name="badge_tinted">Tinted</string>
+    <string name="badge_style_help">How the details on each source look. Classic is today\'s look.</string>
+    <string name="badge_colours">Badge colours</string>
+    <string name="badge_chooser">Choose your source badges</string>
+    <string name="badge_chooser_help">Source details can now show as badges. Pick a look. You can change it any time in Settings.</string>
+    <string name="badge_keep">Keep today\'s look</string>
+    <string name="badge_automatic">Automatic</string>
+    <string name="badge_reset">Reset all to match my VortX colour</string>
+    <string name="badge_colour_help">Text colour is picked for you so every badge stays easy to read. Cached and the low quality warning keep their own look.</string>
+    <string name="badge_status_note">This colour is close to the warning or Cached colours, so those badges may be harder to tell apart.</string>
+    <string name="badge_accent_note">This colour is close to your VortX colour, which Cached uses, so the two may be harder to tell apart.</string>
+    <string name="badge_done">Done</string>
+    <string name="badge_custom">Custom colour</string>
+    <string name="badge_hue">Hue</string>
+    <string name="badge_saturation">Saturation</string>
+    <string name="badge_lightness">Lightness</string>
+    <string name="badge_apply">Apply colour</string>
+    <string name="badge_quality">Quality</string>
+    <string name="badge_range">Range</string>
+    <string name="badge_audio">Audio</string>
+    <string name="badge_source_type">Source type</string>
+    <string name="badge_codec">Codec</string>
+    <string name="badge_direct">Direct</string>
+    <string name="badge_size">Size</string>
+    <string name="badge_seeders">Seeders</string>
+    <string name="badge_languages">Languages</string>
+    <string name="badge_appearance_detail">Accent colour, badge style, OLED black, app language and text size.</string>
+    <string name="badge_backup_changed">Your profile changed. Please start the backup again.</string>
+</resources>

@@ -838,6 +838,7 @@ class ProfileStore private constructor(context: Context) {
         }
         try {
             com.vortx.android.sources.SourceQuickFilterMemory.forget(prefs, profile.id)
+            com.vortx.android.ui.badges.forgetSourceBadges(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }
         com.vortx.android.player.subtitles.SubtitleTimingMemory.purgeProfile(prefs, profile.id)

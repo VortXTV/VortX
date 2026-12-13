@@ -1,5 +1,7 @@
 package com.vortx.android.ui.screens
 
+import com.vortx.android.ui.badges.SourceBadgeChooser
+import com.vortx.android.ui.badges.SourceBadgeList
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -739,29 +741,31 @@ fun DetailScreen(
                 if (sourcesOpen) {
                     item {
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
-                            SourcesSection(
-                                state = streamsState,
-                                releases = releaseMemory,
-                                quickFilterScope = viewModel to selectedEpisodeId,
-                                currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
-                                resolving = resolving,
-                                failure = (playback as? Playback.Failed)?.message,
-                                downloadNotice = downloadNotice,
-                                sort = sourceSort,
-                                onSortChange = viewModel::setSourceSort,
-                                audioLanguageHint = sourceAudioLanguageHint,
-                                onAudioLanguageHintChange = { language -> if (onAutoWatchCancelled()) viewModel.setSourceAudioLanguageHint(language) },
-                                onRefresh = { if (onAutoWatchCancelled()) viewModel.refreshSources() },
-                                pin = pinUi,
-                                entryNoun = viewModel.pinEntryNoun,
-                                onPin = viewModel::pinSource,
-                                onUnpin = viewModel::unpinSource,
-                                onPlay = { source -> beginManualPlayback { viewModel.play(source) } },
-                                onPlayWithEngine = { source, engine ->
-                                    beginPlaybackWithEngine(engine) { viewModel.play(source) }
-                                },
-                                onDownload = viewModel::download,
-                            )
+                            SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready) {
+                                SourcesSection(
+                                    state = streamsState,
+                                    releases = releaseMemory,
+                                    quickFilterScope = viewModel to selectedEpisodeId,
+                                    currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
+                                    resolving = resolving,
+                                    failure = (playback as? Playback.Failed)?.message,
+                                    downloadNotice = downloadNotice,
+                                    sort = sourceSort,
+                                    onSortChange = viewModel::setSourceSort,
+                                    audioLanguageHint = sourceAudioLanguageHint,
+                                    onAudioLanguageHintChange = { language -> if (onAutoWatchCancelled()) viewModel.setSourceAudioLanguageHint(language) },
+                                    onRefresh = { if (onAutoWatchCancelled()) viewModel.refreshSources() },
+                                    pin = pinUi,
+                                    entryNoun = viewModel.pinEntryNoun,
+                                    onPin = viewModel::pinSource,
+                                    onUnpin = viewModel::unpinSource,
+                                    onPlay = { source -> beginManualPlayback { viewModel.play(source) } },
+                                    onPlayWithEngine = { source, engine ->
+                                        beginPlaybackWithEngine(engine) { viewModel.play(source) }
+                                    },
+                                    onDownload = viewModel::download,
+                                )
+                            }
                         }
                     }
                 }
@@ -2521,6 +2525,7 @@ private fun SourcesSection(
                         }
                     }
                 }
+                SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving)
                 // "Show more · N more" when the window hides rows in the currently-expanded, filtered groups.
                 val expandableTotal = filtered.filter { it.sourceInstanceId !in collapsed }.sumOf { it.streams.size }
                 if (shownRows < expandableTotal) {
