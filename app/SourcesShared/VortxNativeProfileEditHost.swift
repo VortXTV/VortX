@@ -15,7 +15,8 @@ enum VortxNativeProfileEditHost {
         let conflict: Conflict?
     }
     typealias Baselines = [String: [String: VortxJSON]]
-    /// Points of Interest intervals, so a device profile shows which sync step holds the main thread.
+    /// Points of Interest interval for the baselines step, so a device profile shows which sync step holds the main
+    /// thread. Every caller is a sync merge, so the step marks itself; its own ID keeps overlapping intervals paired.
     private static let signposter = OSSignposter(subsystem: "com.stremiox.app", category: .pointsOfInterest)
 
     static func events(_ carrier: VortxJSON?) throws -> [VortxJSON] {
@@ -45,7 +46,7 @@ enum VortxNativeProfileEditHost {
     }
 
     static func baselines(_ profiles: [UserProfile]) throws -> Baselines {
-        try signposter.withIntervalSignpost("SyncBaselines") {
+        try signposter.withIntervalSignpost("SyncBaselines", id: signposter.makeSignpostID()) {
             try Dictionary(uniqueKeysWithValues: profiles.map { profile in
                 let value = try JSONDecoder().decode(VortxJSON.self, from: JSONEncoder().encode(profile))
                 return (profile.id.uuidString, ["avatar": value["avatar"] ?? .null, "playback": value["playback"] ?? .null])

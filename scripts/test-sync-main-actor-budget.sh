@@ -14,12 +14,12 @@ check_step() {
         exit 1
     }
 }
-check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncOpen")' 1
-check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncParse")' 1
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncOpen"' 1
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncParse"' 1
 # The nativeSync and nativeHostPreferences carriers of the receive, legacy conversion, restore and export merges.
 check_step VortXSyncManager.swift 'VortxSyncSignpost.carrier(' 7
 check_step VortXSyncCrypto.swift 'interval("SyncConvert")' 1
-check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncExactParse")' 3
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncExactParse"' 3
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncSeal"' 1
 # Profile baselines only ever run for a sync merge, so that step marks itself.
 check_step VortxNativeProfileEditHost.swift 'withIntervalSignpost("SyncBaselines", id: signposter.makeSignpostID())' 1

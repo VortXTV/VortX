@@ -1073,7 +1073,7 @@ final class VortXSyncManager: ObservableObject {
             try ownerHistoryRead.originalRead.withActive {}
         } else {
             let checkpoint = try await initialRecovery.authenticatedCheckpoint(probe)
-            let remote = try document["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+            let remote = try VortxSyncSignpost.carrier(document["nativeSync"], as: VortxJSON.self)
             validatedSync = try VortxNativeSession.authenticatedAccountSync(scope: scope, ownerName: owner.name,
                 snapshot: checkpoint, nativeSync: remote, abi: VortxCABI())
         }
@@ -2104,9 +2104,7 @@ final class VortXSyncManager: ObservableObject {
                       try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
                 try cloudAuthority.withActive {}
                 let material = prepared?.material
-                let remoteNative = try document["nativeSync"].map {
-                    try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0))
-                }
+                let remoteNative = try VortxSyncSignpost.carrier(document["nativeSync"], as: VortxJSON.self)
                 if let material, hadCheckpoint || remoteNative != nil {
                     stage = "legacy_compatibility"
                     let reconciliation = try VortxNativeSession.validateLegacyCompatibility(scope: scope, ownerName: owners[0].name,
@@ -2166,7 +2164,7 @@ final class VortXSyncManager: ObservableObject {
                                                     ownerHistoryLocalCheckpointPreparation: self.makeOwnerHistoryLocalCheckpointPreparation(capture: capture, scope: scope))
                 do {
                     stage = "account_merge"
-                    let hostRemote = try document["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+                    let hostRemote = try VortxSyncSignpost.carrier(document["nativeHostPreferences"], as: VortxJSON.self)
                     let watchlists = try self.nativeLegacyWatchlists(document)
                     let websiteEvents = try Self.nativeWebsiteEvents(document)
                     let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(document)
@@ -2175,7 +2173,9 @@ final class VortXSyncManager: ObservableObject {
                         _ = try await session.dispatch([String(decoding: JSONEncoder().encode(action), as: UTF8.self)], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: material, hostRemote: hostRemote,
                             legacyWatchlists: watchlists, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, websiteBaseline: VortxNativeProfileEditHost.baselines(roster.profiles),
                             sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
-                            hostRemoteRaw: try OwnerHistoryExactJSON.Object(documentBytes)["nativeHostPreferences"])
+                            hostRemoteRaw: try VortxSyncSignpost.interval("SyncExactParse", { () throws -> OwnerHistoryExactJSON.Object in
+                                try OwnerHistoryExactJSON.Object(documentBytes)
+                            })["nativeHostPreferences"])
                     }
                     try cloudAuthority.withActive {}
                     guard self.isCurrent(capture), !Task.isCancelled, ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
@@ -3924,7 +3924,9 @@ final class VortXSyncManager: ObservableObject {
         let acctId = account?.id ?? ""
         let isV2 = stored.hasPrefix(VortXSyncCrypto.docV2Prefix)
         if !isV2, Self.sawDocV2(acctId) { return nil }             // legacy after v2 seen -> tamper
-        let pt = VortXSyncCrypto.openDocument(dataKey: dataKey, stored: stored, accountId: acctId, version: version)
+        let pt = VortxSyncSignpost.interval("SyncOpen") { () -> Data? in
+            VortXSyncCrypto.openDocument(dataKey: dataKey, stored: stored, accountId: acctId, version: version)
+        }
         if pt != nil, isV2 { Self.markSawDocV2(acctId) }           // this account is now on v2
         return pt
     }
@@ -3932,7 +3934,9 @@ final class VortXSyncManager: ObservableObject {
     private static func decodeDecryptedSyncDocument(_ plaintext: Data) throws -> [String: Any] {
         // Validate original numeric lexemes, duplicate keys and Unicode before Foundation can
         // round/drop them. Those values later become authenticated per-profile overlay witnesses.
-        return try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
+        return try VortxSyncSignpost.interval("SyncParse") { () throws -> [String: Any] in
+            try VortxProfileOverlayWitness.decodeAccountObject(json: plaintext)
+        }
     }
 
     /// Download the full encrypted account file even when profile migration cannot mount.
@@ -4982,7 +4986,9 @@ final class VortXSyncManager: ObservableObject {
               SyncDocumentRevisionPolicy.next(after: baseRevision) == version,
               !hasPendingAccountDocApply(for: capture), let capturedDataKey = dataKey,
               let pt = plaintextData ?? (try? JSONSerialization.data(withJSONObject: obj)),
-              let ct = VortXSyncCrypto.sealDocument(dataKey: capturedDataKey, plaintext: pt, accountId: capturedAccountID, version: version, writeV2: writeV2) else {
+              let ct = VortxSyncSignpost.interval("SyncSeal", { () -> String? in
+                  VortXSyncCrypto.sealDocument(dataKey: capturedDataKey, plaintext: pt, accountId: capturedAccountID, version: version, writeV2: writeV2)
+              }) else {
             DiagnosticsLog.log("sync", "upload result=blocked stage=local_preflight")
             return .error
         }
@@ -5726,8 +5732,8 @@ final class VortXSyncManager: ObservableObject {
             }
             guard isCurrent(capture), sourceIsCurrent() else { return nil }
             try cloudAuthority.withActive {}
-            let remote = try doc["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
-            let hostRemote = try doc["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+            let remote = try VortxSyncSignpost.carrier(doc["nativeSync"], as: VortxJSON.self)
+            let hostRemote = try VortxSyncSignpost.carrier(doc["nativeHostPreferences"], as: VortxJSON.self)
             exportedDirtySettings = dirtySettings
             var globalEdits = try nativeGlobalEdits()
             exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
@@ -5738,7 +5744,9 @@ final class VortXSyncManager: ObservableObject {
             exportStage = "legacy_watchlists"
             let legacyWatchlists = try self.nativeLegacyWatchlists(doc)
             exportStage = "host_carrier_read"
-            let hostRemoteRaw = try OwnerHistoryExactJSON.Object(originalPlaintext)["nativeHostPreferences"]
+            let hostRemoteRaw = try VortxSyncSignpost.interval("SyncExactParse", { () throws -> OwnerHistoryExactJSON.Object in
+                try OwnerHistoryExactJSON.Object(originalPlaintext)
+            })["nativeHostPreferences"]
             exportStage = "native_merge"
             var receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
                                                                                legacyMaterial: prepared?.material, hostEdits: globalEdits, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, legacyWatchlists: legacyWatchlists,
@@ -5945,12 +5953,14 @@ final class VortXSyncManager: ObservableObject {
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: profileID) else { throw VortxNativeError.superseded }
         try cloudAuthority.withActive {}
         if standDownIfSuperseded, nativeDocumentCommitGeneration != commitGeneration { throw VortxNativeError.superseded }
-        let remote = try doc["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
-        let hostRemote = try doc["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+        let remote = try VortxSyncSignpost.carrier(doc["nativeSync"], as: VortxJSON.self)
+        let hostRemote = try VortxSyncSignpost.carrier(doc["nativeHostPreferences"], as: VortxJSON.self)
         let receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
             legacyMaterial: prepared?.material, websiteEvents: Self.nativeWebsiteEvents(doc), websiteAddonEvents: Self.nativeWebsiteAddonEvents(doc),
             legacyWatchlists: nativeLegacyWatchlists(doc), sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
-            hostRemoteRaw: try OwnerHistoryExactJSON.Object(originalPlaintext)["nativeHostPreferences"], publicationSource: cloudAuthority)
+            hostRemoteRaw: try VortxSyncSignpost.interval("SyncExactParse", { () throws -> OwnerHistoryExactJSON.Object in
+                try OwnerHistoryExactJSON.Object(originalPlaintext)
+            })["nativeHostPreferences"], publicationSource: cloudAuthority)
         try cloudAuthority.withActive {}
         let merged = receipt.presentation
         guard isCurrent(capture), ProfileStore.shared.activeID == profileID else { throw VortxNativeError.superseded }
