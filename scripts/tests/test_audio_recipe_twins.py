@@ -8,7 +8,8 @@ checks only; no compiler, player, device or network.
 - The checks are shown to catch drift: a one character change in any copy is reported.
 - The note on a preset row names the player the source is playing on, with the names the Player Engine menus
   use, and never calls a player "the Dolby Vision player".
-- The Swift and Kotlin tests read the table, and the Apple runner hands it to the Swift test.
+- The Swift and Kotlin tests read the table, the Apple runner hands it to the Swift test, and the Apple runner
+  runs this check.
 - No em or en dashes in any of these files.
 """
 from pathlib import Path
@@ -359,6 +360,9 @@ class TestsReadTheTable(unittest.TestCase):
         self.assertRegex(runner, r'"\$preset_receipt/checks" "\$preset_recipes"')
         for target in ("arm64-apple-tvos18.0", "arm64-apple-ios16.0", "arm64-apple-macos14.0", "VORTX_NO_EMBEDDED_SERVER"):
             self.assertIn(target, runner)
+        # CI reaches this runner through scripts/test-apple-playback-recovery.sh, so running this check there puts
+        # the Android seam, its harness, the Kotlin numbers and both menus' names under every Apple contracts run.
+        self.assertIn('python3 -B "$preset_root/scripts/tests/test_audio_recipe_twins.py"', runner)
 
     def test_kotlin_test(self):
         test = read(KOTLIN_TEST)
