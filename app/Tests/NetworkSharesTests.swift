@@ -16,8 +16,89 @@ enum NetworkSharesTests {
         scoping()
         webDAV()
         webFolders()
+        siblingSubtitles()
+        subtitleWiring()
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll network share checks passed")
+    }
+
+    static func siblingSubtitles() {
+        let root = URL(string: "https://nas.invalid/films/")!
+        func entry(_ path: String, _ name: String? = nil, size: Int64? = nil) -> NetworkShareEntry {
+            let url = URL(string: path, relativeTo: root)!.absoluteURL
+            return .init(name: name ?? url.lastPathComponent, url: url, isFolder: false, size: size)
+        }
+        let movie = entry("Film.S01E01.mp4", "WebDAV title.mkv")
+        let files = [
+            movie, entry("Film.S01E01.srt"), entry("Film.S01E01.en.forced.ass"), entry("Film.S01E01.pt-BR.vtt"),
+            entry("Film.S01E01.FR.SSA"), entry("Film.S01E01.cut.en.srt"), entry("Film.S01E01.cut.srt"),
+            entry("Film.S01E01.hdr.srt"), entry("Film.S01E01.new.srt"), entry("Film.S01E01.alt.vtt"), entry("Film.S01E010.srt"),
+            entry("Film.S01E02.en.srt", "Film.S01E01.en.srt"), entry("Film.S01E01.srt.zip"),
+            entry("Film.S01E01.es.srt", size: Int64(NetworkSharePolicy.maxSubtitleBytes + 1)),
+            entry("Film.S01E01.it.srt", size: 0), entry("Film.S01E01.srt?session=x"),
+            entry("Film.S01E01.srt#tag"), entry("Film.S01E01%2F.srt"), entry("other/Film.S01E01.srt"),
+            entry("https://other.invalid/films/Film.S01E01.srt"), entry("https://bad@nas.invalid/films/Film.S01E01.srt")
+        ]
+        let videos = NetworkSharePolicy.visible(files)
+        check("sidecars use exact file paths, never display names, and stay out of the grid",
+              videos.count == 1 && Set(videos[0].subtitles.map { $0.url.lastPathComponent }) ==
+                ["Film.S01E01.srt", "Film.S01E01.en.forced.ass", "Film.S01E01.pt-BR.vtt", "Film.S01E01.FR.SSA"])
+        check("labels never contain a path or a video name", videos.first?.subtitles.allSatisfy { !$0.label.contains("Film") } == true)
+        for path in ["https://nas.invalid:444/films/Film.S01E01.srt", "http://nas.invalid/films/Film.S01E01.srt",
+                     "https://nas.invalid/films%2FFilm.S01E01.srt", "/films/%252e%252e/Film.S01E01.srt",
+                     "/films/%5c/Film.S01E01.srt", "https://nas.invalid/films/Film.S01E01.srt?x=1"] {
+            check("subtitle destination must be one direct sibling",
+                  !NetworkSharePolicy.permitsSubtitle(entry(path).url, beside: movie.url, root: root))
+        }
+        check("two editions with a shared stem are ambiguous", NetworkSharePolicy.visible(
+            [movie, entry("Film.S01E01.mkv"), entry("Film.S01E01.en.srt")]).allSatisfy { $0.subtitles.isEmpty })
+        let capped = ["en", "de", "fr", "cs", "es", "hu", "ja", "it", "pl", "zh", "hi", "bn", "nl", "eng", "por", "ko", "ru"]
+            .map { entry("Film.S01E01.\($0).srt") }
+        check("only a bounded number of siblings is offered", NetworkSharePolicy.visible([movie] + capped)
+            .first?.subtitles.count == 16)
+        check("the same sidecar cannot ambiguously match a second video", NetworkSharePolicy.visible(
+            [movie, entry("Film.S01E01.en.mkv"), entry("Film.S01E01.en.srt")]).allSatisfy { $0.subtitles.isEmpty })
+        let smb = URL(string: "smb://nas/Films/")!
+        let smbRows = NetworkSharePolicy.smbEntries([("A B.mkv", 8), ("A B.de.srt", 8), ("A B.fr.srt", 7)], directory: smb)
+        check("SMB captions come from sibling regular files", NetworkSharePolicy.visible(smbRows)
+            .first(where: { $0.isVideo })?.subtitles.map(\.url) == [smb.appendingPathComponent("A B.de.srt")])
+    }
+
+    static func subtitleWiring() {
+        // The standalone fixture cannot start SwiftUI. Keep it tied to each production launch route.
+        func source(_ path: String) -> String {
+            (try? String(contentsOfFile: "app/" + path + ".swift", encoding: .utf8)) ?? ""
+        }
+        for (screen, launch, value, host) in [
+            ("SourcesiOS/iOSNetworkSharesView", "SourcesiOS/iOSRootView", "item", "Sources/PlayerScreen"),
+            ("SourcesTV/TVNetworkSharesView", "SourcesTV/RootTabView", "req", "SourcesTV/TVPlayerView")
+        ] {
+            check("the selected share reaches \(host)", source(screen).contains("playbackTarget(share, for: entry, viewer: viewer)")
+                && source(screen).contains("shareCaptions: target.captions")
+                && source(launch).contains("shareCaptions: \(value).shareCaptions"))
+            let player = source(host)
+            check("only the current player offers a local share caption in \(host)",
+                  player.contains("selectShareCaption(choice)") && player.contains("shareCaptions.permits(curURL ?? url")
+                  && player.contains("NetworkShareCaptionSelection(captions: shareCaptions")
+                  && player.contains("mountTimedLocalSubtitle(source, subtitleKey: key")
+                  && player.contains("sourcePermit: source.permitsUse, completion: mounted"))
+        }
+        let mpv = source("Sources/Player/MPVMetalViewController")
+        let prepared = mpv.components(separatedBy: "func mountPreparedLocalSubtitle(").last?
+            .components(separatedBy: "func reselectMountedSubtitle(").first ?? ""
+        let queue = prepared.components(separatedBy: "queue.async").last ?? ""
+        check("a queued MPV mount rechecks the original grant before sub-add",
+              queue.contains("guard sourcePermit?() != false, self.mountLocalExternalSubtitle(")
+              && queue.contains("releaseUninstalledAutomaticSubtitleFile(bytes: bytes)"))
+        check("only the live grant and exact engine generation can register its track",
+              queue.contains("self.externalSubtitleRequestGeneration == mountGeneration, sourcePermit?() != false")
+              && queue.contains("return mountGeneration"))
+        let store = source("SourcesShared/NetworkShareStore")
+        check("caption credentials require an authoritative read", store.contains("Keychain.confirmedString("))
+        let selection = source("Sources/Player/NetworkShareCaptionSelection")
+        check("share bytes are converted locally without automatic timing", selection.contains("ViewerSubtitleFile.load(bytes,")
+              && selection.contains("kind: .file") && selection.contains("eligible: false, mount: apply")
+              && selection.contains("captions.isActive && access.isCurrent()"))
     }
 
     static func addresses() {

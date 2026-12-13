@@ -1,4 +1,48 @@
 import Foundation
+import os
+
+/// A directory listing cannot donate captions to a different viewer. Keep
+/// the existing device-local video route available even without native sign-in.
+struct NetworkShareViewer: Equatable, Sendable {
+    let target: PlaybackMutationTarget
+    let profile: PreparedEpisodePickPolicy.ProfileLock?
+    let picker: Bool
+
+    @MainActor static func current() -> Self {
+        let profiles = ProfileStore.shared
+        let lock = profiles.active.map {
+            PreparedEpisodePickPolicy.ProfileLock(profileID: $0.id, pin: $0.pin, isKids: $0.isKids)
+        }
+        return Self(target: .capture(core: .shared), profile: lock, picker: profiles.needsPicker)
+    }
+
+    @MainActor var permitsCaptions: Bool {
+        !picker && profile?.isKids == false && profile?.profileID == ProfileStore.shared.activeID
+            && self == Self.current() && target.stillOwnsCurrentContext(core: .shared)
+    }
+}
+
+/// Launch-local sibling choices only. The share login is obtained from its
+/// original Keychain slot at the tap, never stored in a subtitle or its URL.
+struct NetworkShareCaptions: Sendable {
+    fileprivate let shareID: UUID
+    fileprivate let viewer: NetworkShareViewer
+    fileprivate let video: URL
+    fileprivate let active: OSAllocatedUnfairLock<Bool>
+    let choices: [NetworkShareSubtitle]
+
+    var isActive: Bool { active.withLock { $0 } }
+
+    @MainActor func permits(_ current: URL, target: PlaybackMutationTarget) -> Bool {
+        guard isActive, viewer.target == target, viewer.permitsCaptions,
+              var parts = URLComponents(url: current, resolvingAgainstBaseURL: false) else { return false }
+        if parts.scheme == "smb" {
+            parts.user = nil
+            parts.password = nil
+        }
+        return parts.url?.absoluteString == video.absoluteString
+    }
+}
 
 /// The network shares saved on this device (WebDAV, web folders and SMB). The non-secret list (name, kind, address, username) lives in
 /// UserDefaults under `vortx.networkShares.list`; each password lives only in the Keychain under
@@ -10,6 +54,7 @@ final class NetworkShareStore: ObservableObject {
     static let listKey = "vortx.networkShares.list"
 
     @Published private(set) var shares: [NetworkShare] = []
+    private var captionGrants: [UUID: OSAllocatedUnfairLock<Bool>] = [:]
 
     private init() {
         guard let data = UserDefaults.standard.data(forKey: Self.listKey),
@@ -47,6 +92,7 @@ final class NetworkShareStore: ObservableObject {
     }
 
     func remove(_ share: NetworkShare) {
+        captionGrants.removeValue(forKey: share.id)?.withLock { $0 = false }
         Keychain.set(nil, for: Self.passwordAccount(share.id))
         shares.removeAll { $0.id == share.id }
         save()
@@ -54,31 +100,72 @@ final class NetworkShareStore: ObservableObject {
 
     /// The visible contents of `folder` (the share root when nil).
     func list(_ share: NetworkShare, folder: URL? = nil) async throws -> [NetworkShareEntry] {
-        guard let root = share.rootURL else { throw NetworkShareError.invalidAddress }
-        if share.kind == .smb { return try await NetworkShareSMBClient.list(folder ?? root, root: root, login: login(for: share)) }
-        return try await NetworkShareClient.list(folder ?? root, kind: share.kind, root: root, login: login(for: share))
+        guard shares.contains(share), let root = share.rootURL,
+              NetworkSharePolicy.isInside(folder ?? root, root: root) else { throw NetworkShareError.invalidAddress }
+        let login = try login(for: share)
+        if share.kind == .smb { return try await NetworkShareSMBClient.list(folder ?? root, root: root, login: login) }
+        return try await NetworkShareClient.list(folder ?? root, kind: share.kind, root: root, login: login)
     }
 
-    /// What the player opens for a file from this share: the final address after the server's own redirects
-    /// (followed only within the share), and the login only when that address is inside it.
-    func playbackTarget(_ share: NetworkShare, for url: URL) async throws -> (url: URL, headers: [String: String]?) {
-        guard let root = share.rootURL else { throw NetworkShareError.invalidAddress }
-        let login = login(for: share)
+    func playbackTarget(_ share: NetworkShare, for entry: NetworkShareEntry, viewer: NetworkShareViewer)
+        async throws -> (url: URL, headers: [String: String]?, captions: NetworkShareCaptions?) {
+        guard !Task.isCancelled, shares.contains(share), viewer == .current(), entry.isVideo,
+              let root = share.rootURL else { throw NetworkShareError.invalidAddress }
+        let login = try login(for: share)
+        let final: URL
+        var headers: [String: String]?
         if share.kind == .smb {
-            // FFmpeg's SMB protocol takes the login only from the address; there are no redirects to follow.
-            guard let smb = NetworkSharePolicy.smbPlaybackURL(url, root: root, username: login.username, password: login.password) else {
+            // FFmpeg's SMB protocol takes the login only from the video address.
+            guard let smb = NetworkSharePolicy.smbPlaybackURL(entry.url, root: root, username: login.username,
+                                                              password: login.password) else {
                 throw NetworkShareError.redirectedAway
             }
-            return (smb, nil)
+            final = smb
+        } else {
+            final = try await NetworkShareClient.resolveForPlayback(entry.url, root: root, login: login)
+            let fields = NetworkSharePolicy.headers(for: final, root: root, username: login.username, password: login.password)
+            if !fields.isEmpty { headers = fields }
         }
-        let final = try await NetworkShareClient.resolveForPlayback(url, root: root, login: login)
-        let headers = NetworkSharePolicy.headers(for: final, root: root, username: login.username, password: login.password)
-        return (final, headers.isEmpty ? nil : headers)
+        guard !Task.isCancelled, shares.contains(share), viewer == .current() else { throw NetworkShareError.unauthorized }
+        // A video moved elsewhere in the share can still play, but does not
+        // inherit the old directory's captions.
+        guard viewer.permitsCaptions, !entry.subtitles.isEmpty,
+              share.kind == .smb || final.absoluteString == entry.url.absoluteString else { return (final, headers, nil) }
+        let choices = entry.subtitles.filter { NetworkSharePolicy.permitsSubtitle($0.url, beside: entry.url, root: root) }
+        guard !choices.isEmpty else { return (final, headers, nil) }
+        let grant = captionGrants[share.id] ?? OSAllocatedUnfairLock(initialState: true)
+        captionGrants[share.id] = grant
+        return (final, headers, .init(shareID: share.id, viewer: viewer, video: entry.url, active: grant, choices: choices))
     }
 
-    private func login(for share: NetworkShare) -> NetworkShareClient.Login {
+    func readSubtitle(_ choice: NetworkShareSubtitle, captions: NetworkShareCaptions,
+                      permitted: @escaping @Sendable () -> Bool) async throws -> Data {
+        guard !Task.isCancelled, captions.isActive, permitted(), captions.viewer.permitsCaptions,
+              captions.choices.contains(choice), let share = shares.first(where: { $0.id == captions.shareID }),
+              let root = share.rootURL, NetworkSharePolicy.permitsSubtitle(choice.url, beside: captions.video, root: root)
+        else { throw NetworkShareError.unauthorized }
+        let login = try login(for: share)
+        let current: @Sendable () -> Bool = { captions.isActive && permitted() }
+        let data: Data
+        if share.kind == .smb {
+            data = try await NetworkShareSMBClient.readSubtitle(choice.url, beside: captions.video, root: root,
+                                                               login: login, permitted: current)
+        } else {
+            data = try await NetworkShareClient.readSubtitle(choice.url, beside: captions.video, root: root,
+                                                            login: login, permitted: current)
+        }
+        guard !Task.isCancelled, current(), captions.viewer.permitsCaptions, shares.contains(share) else {
+            throw NetworkShareError.unauthorized
+        }
+        return data
+    }
+
+    private func login(for share: NetworkShare) throws -> NetworkShareClient.Login {
         guard !share.username.isEmpty else { return .init(username: "", password: "") }
-        return .init(username: share.username, password: Keychain.string(Self.passwordAccount(share.id)) ?? "")
+        guard case .value(let password) = Keychain.confirmedString(Self.passwordAccount(share.id)) else {
+            throw NetworkShareError.unauthorized
+        }
+        return .init(username: share.username, password: password)
     }
 
     private func save() {

@@ -13,6 +13,8 @@ trap 'rm -rf "$dir"' EXIT
   printf '%s\n' 'enum VortxNativeHostPreferences {'
   sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
   printf '%s\n' '}'
+  # Supply only the unrelated curation types named by ForYouViewStubs.swift.
+  printf '%s\n' 'struct ForYouInterests {}' 'struct SmartCollection {}' 'struct CurationNativeEdit {}' 'struct VortxNativeHostFieldEdit {}'
 } > "$dir/support.swift"
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift

@@ -12,10 +12,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote
 
 TREE = {
-    "/dav/": ["Films/", "Arrival (2016).mkv", "poster.jpg"],
+    "/dav/": ["Films/", "Arrival (2016).mkv", "Arrival (2016).en.srt", "poster.jpg"],
     "/dav/Films/": ["Dune Part Two.mkv"],
-    "/web/": ["Shows/", "The Matrix (1999).mp4", "notes.txt"],
-    "/web/Shows/": ["S01E01.mkv"],
+    "/web/": ["Shows/", "The Matrix (1999).mp4", "The Matrix (1999).en.srt", "notes.txt"],
+    "/web/Shows/": ["S01E01.mkv", "S01E01.srt"],
 }
 AUTH = "Basic " + base64.b64encode(b"me:pw").decode()
 # Video files for the playback probe. /dav/ refuses HEAD (405) so the client falls back to a ranged GET.
@@ -100,6 +100,26 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_GET(self):
+        if self.path_only().startswith("/web/The Matrix (1999).") and self.path_only().endswith(".srt"):
+            if not self.authorized():
+                return
+            lang = self.path_only().split(".")[-2]
+            if lang == "fr":
+                return self.redirect("/web/The%20Matrix%20(1999).en.srt")
+            if lang == "it":
+                return self.redirect("/dav/Arrival%20(2016).mkv")
+            body = b"1\n00:00:01,000 --> 00:00:02,000\nHi\n"
+            if lang in ("es", "de"):
+                body = b"x" * (2 * 1024 * 1024 + 1)
+            self.send_response(206 if lang == "pt" else 200)
+            if lang != "de":
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if self.serve_file(head=False):
             return
         path = self.path_only()
