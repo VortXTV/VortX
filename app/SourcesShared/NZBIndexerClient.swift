@@ -25,6 +25,24 @@ enum NZBIndexerClient {
 
     enum Failure: Error, Equatable { case invalidRequest, transport, tooLarge, malformed, api(code: Int) }
 
+    /// What an indexer's caps document says it can search. A kind it does not list reads as unavailable.
+    struct Capabilities: Sendable, Equatable {
+        let movieSearch: Bool
+        let tvSearch: Bool
+        /// Stable name shared with the Android test and the fixture.
+        var key: String {
+            switch (movieSearch, tvSearch) {
+            case (true, true): return "both"
+            case (true, false): return "movieOnly"
+            case (false, true): return "tvOnly"
+            case (false, false): return "neither"
+            }
+        }
+    }
+
+    /// Query names every request built here owns; an endpoint's own copy of one is dropped, never sent twice.
+    private static let ownedQueryNames: Set<String> = ["t", "o", "apikey", "q", "season", "ep", "imdbid", "limit", "offset"]
+
     static func requestURL(endpoint: URL, apiKey: String, search: Search, fallback: Bool = false) -> URL? {
         guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(endpoint), !apiKey.isEmpty,
               !search.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -34,7 +52,7 @@ enum NZBIndexerClient {
                   (0...10_000).contains(season), (1...100_000).contains(episode) else { return nil }
         }
         var c = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
-        var q = (c?.queryItems ?? []).filter { !["t", "o", "apikey", "q", "season", "ep", "imdbid", "limit", "offset"].contains($0.name.lowercased()) }
+        var q = (c?.queryItems ?? []).filter { !ownedQueryNames.contains($0.name.lowercased()) }
         q.append(URLQueryItem(name: "limit", value: String(maxResults)))
         q.append(URLQueryItem(name: "o", value: "xml"))
         q.append(URLQueryItem(name: "apikey", value: apiKey))
@@ -57,6 +75,30 @@ enum NZBIndexerClient {
             }
             q.append(URLQueryItem(name: "q", value: search.title))
         }
+        c?.queryItems = q
+        return c?.url
+    }
+
+    /// The connection test's caps request (`t=caps`). The key is sent because some indexers want it even here.
+    static func capsURL(endpoint: URL, apiKey: String) -> URL? {
+        testURL(endpoint: endpoint, apiKey: apiKey, items: [URLQueryItem(name: "t", value: "caps")])
+    }
+
+    /// The connection test's key check: the latest single release, with no query text. Caps alone cannot prove
+    /// the key, because most indexers answer caps without one.
+    static func testSearchURL(endpoint: URL, apiKey: String) -> URL? {
+        testURL(endpoint: endpoint, apiKey: apiKey,
+                items: [URLQueryItem(name: "t", value: "search"), URLQueryItem(name: "limit", value: "1")])
+    }
+
+    private static func testURL(endpoint: URL, apiKey: String, items: [URLQueryItem]) -> URL? {
+        guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(endpoint),
+              !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, apiKey.utf8.count <= 4096 else { return nil }
+        var c = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
+        var q = (c?.queryItems ?? []).filter { !ownedQueryNames.contains($0.name.lowercased()) }
+        q.append(contentsOf: items)
+        q.append(URLQueryItem(name: "o", value: "xml"))
+        q.append(URLQueryItem(name: "apikey", value: apiKey))
         c?.queryItems = q
         return c?.url
     }
@@ -134,23 +176,102 @@ enum NZBIndexerClient {
     /// `indexerHost` lets an item's plain-http NZB link on the indexer's own host be upgraded to https (the
     /// link carries the API key, so it is never fetched in clear). `unlinked` counts items with no usable link.
     static func parseCounting(data: Data, indexerHost: String?) throws -> (releases: [Release], unlinked: Int) {
-        guard data.count <= maxResponseBytes else { throw Failure.tooLarge }
-        // Internal entities can expand far beyond the received byte cap. RSS/Newznab does not need
-        // document type declarations; reject them before XML parsing. UTF-16/32 documents (which hide the
-        // declaration from this text check) always carry NUL bytes and are refused outright; the parser
-        // also aborts on any declaration it meets. Older Newznab servers answer in ISO-8859-1, which the
-        // XML parser reads from its declaration.
-        guard !data.contains(0),
-              let xml = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-              !xml.localizedCaseInsensitiveContains("<!DOCTYPE"),
-              !xml.localizedCaseInsensitiveContains("<!ENTITY") else { throw Failure.malformed }
+        try screen(data)
         let parser = NewznabXMLParser(indexerHost: indexerHost); guard parser.parse(data) else { throw Failure.malformed }
         if let code = parser.errorCode { throw Failure.api(code: code) }
         return (Array(parser.releases.prefix(maxResults)), parser.unlinked)
     }
+
+    /// A caps document, or the indexer's numeric refusal (`Failure.api`). The refusal's description text is
+    /// never read: only fixed codes reach the user, as with the engine's refusal codes.
+    static func parseCaps(data: Data) throws -> Capabilities {
+        try screen(data)
+        let parser = NewznabCapsParser(); guard parser.parse(data) else { throw Failure.malformed }
+        if let code = parser.errorCode { throw Failure.api(code: code) }
+        return Capabilities(movieSearch: parser.movieSearch, tvSearch: parser.tvSearch)
+    }
+
+    /// Internal entities can expand far beyond the received byte cap. RSS/Newznab does not need document type
+    /// declarations; reject them before XML parsing. UTF-16/32 documents (which hide the declaration from this
+    /// text check) always carry NUL bytes and are refused outright; the parsers also abort on any declaration
+    /// they meet. Older Newznab servers answer in ISO-8859-1, which the XML parser reads from its declaration.
+    private static func screen(_ data: Data) throws {
+        guard data.count <= maxResponseBytes else { throw Failure.tooLarge }
+        guard !data.contains(0),
+              let xml = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+              !xml.localizedCaseInsensitiveContains("<!DOCTYPE"),
+              !xml.localizedCaseInsensitiveContains("<!ENTITY") else { throw Failure.malformed }
+    }
 }
 
-private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate {
+/// One connection test's network session: requests stay on the saved address's origin (a redirect anywhere
+/// else is reported, never followed), answers are bounded, and every transport failure has a typed reason.
+final class NZBIndexerTestSession: Sendable {
+    private let session: URLSession
+    private let delegate: SameOriginRedirectDelegate
+
+    init(origin: URL) {
+        delegate = SameOriginRedirectDelegate(origin: origin)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = NZBIndexerConnectionTest.timeout
+        configuration.timeoutIntervalForResource = NZBIndexerConnectionTest.timeout
+        session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+    }
+
+    func close() { session.invalidateAndCancel() }
+
+    /// Throws only when the test itself was cancelled; every network outcome is a reply. The time left is a hard
+    /// limit: a trickle of bytes keeps URLSession's idle timer alive (and URLSession may hold small reads back
+    /// until the answer ends), so only a timer of its own can end the fetch when the budget does.
+    func fetch(_ url: URL, timeout: TimeInterval) async throws -> NZBIndexerConnectionTest.Reply {
+        try await withThrowingTaskGroup(of: NZBIndexerConnectionTest.Reply.self) { group in
+            group.addTask { try await self.read(url, timeout: timeout) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(max(0, timeout)))
+                return .failed(.timedOut)
+            }
+            // Whichever finishes first answers; the other is cancelled and its result set aside.
+            defer { group.cancelAll() }
+            return try await group.next() ?? .failed(.timedOut)
+        }
+    }
+
+    private func read(_ url: URL, timeout: TimeInterval) async throws -> NZBIndexerConnectionTest.Reply {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = max(1, timeout)
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { return .failed(.unreachable) }
+            if delegate.rejectedRedirect || (300..<400).contains(http.statusCode) { return .failed(.redirected) }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < NZBIndexerClient.maxResponseBytes else { return .failed(.tooLarge) }
+                data.append(byte)
+            }
+            return .http(status: http.statusCode, body: data)
+        } catch let error as URLError {
+            if Task.isCancelled { throw CancellationError() }
+            return .failed(Self.failure(error))
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            return .failed(.unreachable)
+        }
+    }
+
+    static func failure(_ error: URLError) -> NZBIndexerConnectionTest.TransportFailure {
+        switch error.code {
+        case .timedOut: return .timedOut
+        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+             .clientCertificateRequired, .appTransportSecurityRequiresSecureConnection: return .insecure
+        case .httpTooManyRedirects, .redirectToNonExistentLocation: return .redirected
+        case .dataLengthExceedsMaximum: return .tooLarge
+        default: return .unreachable
+        }
+    }
+}
+
+private final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     let scheme: String?; let host: String?; let port: Int?
     private let rejected = OSAllocatedUnfairLock(initialState: false)
     var rejectedRedirect: Bool { rejected.withLock { $0 } }
@@ -234,5 +355,38 @@ private final class NewznabXMLParser: NSObject, XMLParserDelegate {
         guard let url else { unlinked += 1; return }
         guard releases.count < NZBIndexerClient.maxResults else { return }
         releases.append(.init(title: title, enclosureURL: url, size: itemSize))
+    }
+}
+
+/// Reads only what the connection test needs from a caps document: its root, any refusal code, and whether
+/// movie and TV searches are available. Like the release parser, it stops at the first declaration.
+private final class NewznabCapsParser: NSObject, XMLParserDelegate {
+    private(set) var errorCode: Int?
+    private(set) var movieSearch = false
+    private(set) var tvSearch = false
+    private var sawRoot = false
+    private var validRoot = false
+    private var missingCode = false
+    private var sawDeclaration = false
+    func parse(_ data: Data) -> Bool {
+        let parser = XMLParser(data: data); parser.delegate = self; parser.shouldResolveExternalEntities = false
+        return parser.parse() && validRoot && !missingCode && !sawDeclaration
+    }
+    private func refuseDeclaration(_ parser: XMLParser) { sawDeclaration = true; parser.abortParsing() }
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) { refuseDeclaration(parser) }
+    func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) { refuseDeclaration(parser) }
+    func parser(_ parser: XMLParser, foundElementDeclarationWithName elementName: String, model: String) { refuseDeclaration(parser) }
+    func parser(_ parser: XMLParser, foundAttributeDeclarationWithName attributeName: String, forElement elementName: String,
+                type: String?, defaultValue: String?) { refuseDeclaration(parser) }
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String : String] = [:]) {
+        let n = name.lowercased()
+        if !sawRoot {
+            sawRoot = true; validRoot = n == "caps" || n == "error"
+            // A refusal without a numeric code carries nothing the test may show; it is no Newznab answer.
+            if n == "error" { errorCode = Int(attributes["code"] ?? ""); missingCode = errorCode == nil }
+        }
+        let available = attributes["available"]?.lowercased() == "yes"
+        if n == "movie-search" { movieSearch = available }
+        if n == "tv-search" { tvSearch = available }
     }
 }
