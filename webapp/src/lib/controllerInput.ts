@@ -2,12 +2,10 @@
 // gamepad.ts is polled once a frame, but only while the Game controller setting is on and a pad is connected:
 // with the setting off (the default) nothing here reads input or runs a frame.
 //
-// Choose, back and move go to the focus layer (tvnav.controllerNavigate), which also works off TV. The player's
-// own controller actions (seek, sources, subtitles and audio, chapters) are not handled yet; over the player only
-// Back is used.
+// The focus layer owns browsing and Back. A mounted web player handles its own presses.
 
-import { createGamepadPoller, type GamepadPoller, type GlyphFamily } from "./gamepad";
-import { isPlayerOpen } from "./player";
+import { createGamepadPoller, type ControllerInputEvent, type GamepadPoller, type GlyphFamily } from "./gamepad";
+import { handlePlayerGamepad, isPlayerOpen, playerGamepadTarget } from "./player";
 import { getSettings, onSettingsChange } from "./settings";
 import { controllerNavigate } from "./tvnav";
 
@@ -16,12 +14,44 @@ const FOCUS_CLASS = "controller-focus";
 
 let poller: GamepadPoller | null = null;
 let frame = 0;
+let blurred = false;
+let pending: ControllerInputEvent | undefined;
+const covered = Symbol("covered");
+// undefined is browsing, null is a blocked or native player where only Back works.
+function target() {
+  if (!isPlayerOpen()) return undefined;
+  if (document.activeElement?.closest("dialog[open], .profile-picker")) return covered;
+  return playerGamepadTarget();
+}
+let surface: ReturnType<typeof target>;
 
-const enabled = (): boolean => getSettings().controllerEnabled === true;
+const enabled = (): boolean => !blurred && !document.hidden && getSettings().controllerEnabled === true;
+
+function reset(): void {
+  poller?.reset();
+  pending = undefined;
+  surface = undefined;
+}
+
+function deliver(): void {
+  const event = pending;
+  pending = undefined;
+  if (!event || !enabled() || surface === covered || target() !== surface) return;
+  const handled = surface === undefined || event.action === "back"
+    ? controllerNavigate(event.action)
+    : surface && handlePlayerGamepad(event);
+  if (handled) document.documentElement.classList.add(FOCUS_CLASS);
+}
 
 function step(): void {
   frame = 0;
-  if (poller?.poll() && enabled()) schedule();
+  if (!enabled()) return reset();
+  const next = target();
+  if (next !== surface) poller?.reset();
+  surface = next;
+  if (!poller?.poll()) return reset();
+  deliver();
+  schedule();
 }
 
 function schedule(): void {
@@ -36,17 +66,25 @@ export function connectedControllerFamily(): GlyphFamily | null {
 /** Start listening for game controllers. Idempotent; a no-op where the Gamepad API is missing. */
 export function initControllerInput(): void {
   if (poller || typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return;
+  blurred = document.hasFocus?.() === false;
   poller = createGamepadPoller({
-    getGamepads: () => navigator.getGamepads(),
+    getGamepads: () => {
+      try { return navigator.getGamepads(); } catch { return []; } // Browser policy may deny access.
+    },
     now: () => performance.now(),
-    context: () => (isPlayerOpen() ? "player" : "browse"),
+    context: () => (surface !== undefined ? "player" : "browse"),
     isEnabled: enabled,
     onAction: (event) => {
-      if (controllerNavigate(event.action)) document.documentElement.classList.add(FOCUS_CLASS);
+      // Back wins over a simultaneous confirmation. No second button may act through a closing menu.
+      if (!pending || event.action === "back") pending = event;
     },
   });
   window.addEventListener("gamepadconnected", schedule);
-  onSettingsChange(() => schedule());
+  window.addEventListener("gamepaddisconnected", reset);
+  window.addEventListener("blur", () => { blurred = true; reset(); });
+  window.addEventListener("focus", () => { blurred = false; schedule(); });
+  document.addEventListener("visibilitychange", () => { reset(); schedule(); });
+  onSettingsChange(() => enabled() ? schedule() : reset());
   document.addEventListener("pointerdown", () => document.documentElement.classList.remove(FOCUS_CLASS), true);
   schedule();
 }

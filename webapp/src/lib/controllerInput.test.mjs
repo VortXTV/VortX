@@ -14,7 +14,10 @@ const state = globalThis.__controllerInput = { enabled: false, open: false, hand
 const mocks = {
   "./tvnav": `const s = globalThis.__controllerInput;
     export const controllerNavigate = (action) => { s.calls.push(action); return s.handled.includes(action); };`,
-  "./player": "export const isPlayerOpen = () => globalThis.__controllerInput.open;",
+  "./player": `const s = globalThis.__controllerInput;
+    export const isPlayerOpen = () => s.open;
+    export const playerGamepadTarget = () => s.surface;
+    export const handlePlayerGamepad = (event) => { s.events.push(event); return event.action !== "sources"; };`,
   "./settings": `const s = globalThis.__controllerInput;
     export const getSettings = () => ({ controllerEnabled: s.enabled });
     export const onSettingsChange = (fn) => { s.listeners.push(fn); return () => {}; };`,
@@ -95,13 +98,83 @@ test("a pointer press hides the focus ring again", () => {
 test("over the player the context is the player's, and an unused press leaves the ring hidden", () => {
   state.calls.length = 0;
   state.open = true;
+  state.surface = {};
+  state.events = [];
+  runFrames();
   tap(pads[0], 3, true);
   runFrames();
-  assert.deepEqual(state.calls, ["sources"]);
+  assert.deepEqual(state.events.map(e => e.action), ["sources"]);
+  assert.deepEqual(state.calls, [], "nothing goes to the page underneath");
   assert.equal(ring(), false);
   tap(pads[0], 3, false);
   state.open = false;
   runFrames();
+});
+
+test("playback receives the seek repeat, but a replacement or a change of visibility needs a fresh press", () => {
+  state.open = true;
+  state.surface = {};
+  state.events = [];
+  runFrames();
+  const p = pads[0];
+  tap(p, 7, true);
+  runFrames();
+  clock += 1000;
+  runFrames();
+  assert.equal(state.events.length, 2);
+  assert.equal(state.events[1].action, "seekForward");
+  assert.ok(state.events[1].repeat && state.events[1].multiplier > 1);
+  state.surface = {};
+  runFrames(70);
+  assert.equal(state.events.length, 2);
+  fire("gamepaddisconnected");
+  fire("gamepadconnected");
+  runFrames(70);
+  assert.equal(state.events.length, 2, "a pad can reconnect at the same index between frames");
+  tap(p, 7, false); runFrames();
+  for (const mode of ["blur", "hidden", "disabled"]) {
+    if (mode === "blur") fire("blur");
+    if (mode === "hidden") { document.hidden = true; document.dispatchEvent(new FakeEvent("visibilitychange")); }
+    if (mode === "disabled") { state.enabled = false; state.listeners.forEach(fn => fn()); }
+    tap(p, 7, true); runFrames();
+    assert.equal(frames.length, 0);
+    if (mode === "blur") fire("focus");
+    if (mode === "hidden") { document.hidden = false; document.dispatchEvent(new FakeEvent("visibilitychange")); }
+    if (mode === "disabled") { state.enabled = true; state.listeners.forEach(fn => fn()); }
+    runFrames(70);
+    assert.equal(state.events.length, 2, mode);
+    tap(p, 7, false); runFrames();
+  }
+  tap(p, 9, true); runFrames();
+  assert.equal(state.events.at(-1).action, "playPause");
+  tap(p, 9, false); runFrames();
+});
+
+test("Back retains priority over a simultaneous shortcut and blocked players never leak presses into browsing", () => {
+  state.events = [];
+  state.calls.length = 0;
+  const p = pads[0];
+  tap(p, 0, true); tap(p, 1, true); tap(p, 9, true);
+  runFrames();
+  assert.deepEqual(state.calls, ["back"]);
+  assert.deepEqual(state.events, []);
+  tap(p, 0, false); tap(p, 1, false); tap(p, 9, false);
+  const dialog = document.createElement("dialog");
+  dialog.setAttribute("open", "");
+  document.body.appendChild(dialog);
+  dialog.focus(); runFrames();
+  tap(p, 1, true); tap(p, 7, true); runFrames(60);
+  dialog.remove(); document.body.focus(); runFrames(60);
+  assert.deepEqual(state.events, []);
+  assert.deepEqual(state.calls, ["back"], "the open dialog owns Back");
+  tap(p, 1, false); tap(p, 7, false);
+  state.surface = null; runFrames();
+  tap(p, 0, true); runFrames();
+  assert.deepEqual(state.calls, ["back"]);
+  assert.deepEqual(state.events, []);
+  state.open = false; runFrames(3);
+  assert.deepEqual(state.calls, ["back"]);
+  tap(p, 0, false); runFrames();
 });
 
 test("reading stops when the pad goes away or the setting is turned off", () => {

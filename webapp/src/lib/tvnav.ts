@@ -321,8 +321,8 @@ const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", mov
 
 /** A game controller's choose, back and move presses (controllerInput.ts). Unlike the remote keys above this
  *  works in the browser build too, so it never waits for the TV layer; only Back from Home leaves the app, and
- *  only on a TV. Over the player only Back is used for now: the player's own controller actions come with the
- *  player wiring. A press that finds focus off the surface the viewer sees (nothing focused yet, a repainted page, or
+ *  only on a TV. Over the player this layer only handles Back. A press that finds focus off the surface the
+ *  viewer sees (nothing focused yet, a repainted page, or
  *  a poster left behind when its title page opened over it) only seats focus, so it never presses something hidden.
  *  Returns whether the press was used. */
 export function controllerNavigate(action: string): boolean {

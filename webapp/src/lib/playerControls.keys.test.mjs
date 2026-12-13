@@ -400,6 +400,124 @@ test("the wheel seeks by the skip step, Shift and the wheel changes the volume, 
   live.dispose();
 });
 
+const padPress = (ui, action, multiplier = 1, repeat = false) => ui.controller.gamepad({ action, repeat, multiplier });
+
+test("gamepad actions affect the actual video, respect the seek step and stop with the session", () => {
+  let admitted = true, shown = 0, tried = 0;
+  const ui = mount({ context: {
+    skipStep: 15, canSeek: () => admitted, onTryNextSource: () => tried++,
+    onShowSources: () => { shown++; return true; },
+  } });
+  try {
+    assert.equal(ui.controller.gamepadTarget(), ui.stage);
+    assert.equal(padPress(ui, "playPause"), true);
+    assert.equal(ui.video.paused, true);
+    assert.equal(padPress(ui, "playPause", 1, true), false);
+    assert.equal(ui.video.paused, true);
+    padPress(ui, "playPause");
+    assert.equal(ui.video.paused, false);
+    padPress(ui, "seekForward", 4, true);
+    assert.equal(ui.video.currentTime, 660);
+    padPress(ui, "seekBack", 80, true);
+    assert.equal(ui.video.currentTime, 0);
+    padPress(ui, "seekForward", 300, true);
+    assert.equal(ui.video.currentTime, 3000);
+    assert.equal(padPress(ui, "sources"), true);
+    admitted = false;
+    for (const command of ["playPause", "sources", "seekBack", "tracks", "info", "select"]) {
+      assert.equal(padPress(ui, command), false, command);
+    }
+    assert.equal(ui.video.currentTime, 3000);
+    assert.equal(shown, 1);
+    assert.equal(tried, 0);
+    admitted = true;
+  } finally { ui.dispose(); }
+  assert.equal(ui.controller.gamepadTarget(), null);
+  assert.equal(padPress(ui, "playPause"), false);
+});
+
+test("gamepad shoulders prefer chapters, use the real next episode and refuse live or unreadable tracks", () => {
+  let advanced = 0;
+  const context = { hasNextEpisode: true, onNextEpisode: () => advanced++ };
+  const ui = mount({ context });
+  try {
+    const chapters = { kind: "chapters", mode: "hidden", cues: [{ startTime: 0 }, { startTime: 340 }, { startTime: 720 }] };
+    ui.video.textTracks = [chapters];
+    padPress(ui, "previous");
+    assert.equal(ui.video.currentTime, 340);
+    padPress(ui, "next");
+    assert.equal(ui.video.currentTime, 720);
+    assert.equal(advanced, 0);
+    padPress(ui, "next");
+    assert.equal(advanced, 1);
+    ui.video.textTracks = [{ kind: "chapters", mode: "hidden", get cues() { throw Error("not readable"); } }];
+    assert.equal(padPress(ui, "next"), false);
+    ui.video.textTracks = [];
+    assert.equal(padPress(ui, "previous"), false, "no previous episode action exists");
+    assert.equal(padPress(ui, "next"), true);
+    assert.equal(advanced, 2);
+  } finally { ui.dispose(); }
+  const live = mount({ context: { ...context, live: true } });
+  try {
+    for (const command of ["next", "previous", "seekForward", "seekBack"]) assert.equal(padPress(live, command), false);
+    assert.equal(live.video.currentTime, 600);
+    assert.equal(advanced, 2);
+  } finally { live.dispose(); }
+});
+
+test("gamepad focus stays in the active player surface and never chooses a hidden button", () => {
+  const ui = mount();
+  try {
+    const play = ui.host.querySelector("#pl-play");
+    play.focus();
+    fire(3000);
+    assert.equal(ui.hidden(), true);
+    assert.equal(padPress(ui, "select"), true);
+    assert.equal(ui.video.paused, false);
+    assert.equal(document.activeElement, play);
+    padPress(ui, "select");
+    assert.equal(ui.video.paused, true);
+    const prompt = ui.host.querySelector("#pl-still");
+    prompt.hidden = false;
+    assert.equal(ui.controller.gamepadTarget(), prompt);
+    for (const command of ["playPause", "seekForward", "tracks", "info", "sources"]) assert.equal(padPress(ui, command), false);
+    padPress(ui, "select");
+    assert.equal(document.activeElement.id, "pl-still-stop");
+    padPress(ui, "moveRight");
+    assert.equal(document.activeElement.id, "pl-still-go");
+    assert.equal(ui.video.paused, true);
+  } finally { ui.dispose(); }
+});
+
+test("gamepad track and info buttons open the real subtitle and audio menus, which own subsequent presses", () => {
+  const track = { label: "English", kind: "captions", mode: "disabled", language: "en" };
+  let selected, audio;
+  const ui = mount({ context: {
+    subtitleMenu: () => ({ tracks: [track], reason: "" }),
+    onSelectSubtitle: item => { selected = item; },
+    audioMenu: () => ({ reason: "", tracks: [{ label: "Audio", active: false, choose: () => { audio = true; } }] }),
+  } });
+  try {
+    ui.video.textTracks = [track];
+    assert.equal(padPress(ui, "tracks"), true);
+    const menu = ui.host.querySelector("#pl-menu-subs");
+    assert.equal(ui.controller.gamepadTarget(), menu);
+    assert.equal(document.activeElement.dataset.value, "-1");
+    for (const command of ["info", "playPause", "seekForward", "next", "sources"]) assert.equal(padPress(ui, command), false);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused, false);
+    padPress(ui, "moveDown");
+    padPress(ui, "select");
+    assert.equal(selected, track);
+    if (!menu.hidden) ui.controller.dismissSurface();
+    assert.equal(padPress(ui, "info"), true);
+    assert.equal(ui.controller.gamepadTarget(), ui.host.querySelector("#pl-menu-settings"));
+    ui.host.querySelector('[data-action="player-audio"]').focus();
+    padPress(ui, "select");
+    assert.equal(audio, true);
+  } finally { ui.dispose(); }
+});
+
 test("track menus explain the applied rule and choose the displayed track even when rows are filtered", () => {
   const manual = { label: "Selected", kind: "captions", language: "hi", mode: "showing" };
   const other = { label: "Hidden", kind: "subtitles", language: "de", mode: "disabled" };

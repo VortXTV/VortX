@@ -3,6 +3,7 @@ import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
 import { chapterAt, createKeySeek } from "./playerSeek";
+import { resolveShoulder, type ControllerInputEvent } from "./gamepad";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
@@ -107,6 +108,7 @@ export interface PlayerControlsCtx {
   title: string;
   skipStep: number;
   canSeek?: () => boolean;
+  onShowSources?: () => boolean;
   speedMemory?: SpeedMemory;
   live?: boolean;
   sourcePresentation?: () => SourceRowFacts | null;
@@ -143,6 +145,8 @@ export interface PlayerControlsCtx {
 }
 
 export interface PlayerController {
+  gamepadTarget(): HTMLElement | null;
+  gamepad(event: ControllerInputEvent): boolean;
   stepSpeed(direction: 1 | -1): boolean;
   seekKey(event: KeyboardEvent, delta: number): boolean;
   /** Wire the Quality + Audio-track menus from an hls.js instance (call once it exists; null for direct). */
@@ -1574,6 +1578,79 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   video.addEventListener("playing", onPlaying);
   video.addEventListener("canplay", onPlaying);
 
+  // Identity only, polled once a frame. Check the viewer and source at the actual press below.
+  const gamepadTarget = () => {
+    if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
+        previewTime !== null || scrubPointer !== null || holdFrom || heldRate !== null) return null;
+    if (stillDialog && !stillDialog.hidden) return stillDialog;
+    if (timing.earOpen()) return earBar;
+    return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;
+  };
+  const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement>("button")).filter(btn =>
+    !btn.disabled && !btn.hasAttribute("disabled") && !btn.closest("[hidden]") &&
+    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
+    (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
+
+  const gamepad = ({ action, multiplier, repeat }: ControllerInputEvent): boolean => {
+    const root = gamepadTarget();
+    if (!root || !(ctx.canSeek?.() ?? true) || document.activeElement?.matches("input,textarea,[contenteditable]")) return false;
+    const move = action === "moveUp" || action === "moveLeft" ? -1 : action === "moveDown" || action === "moveRight" ? 1 : 0;
+    const seek = action === "seekForward" || action === "seekBack";
+    if (repeat && !move && !seek) return false;
+    if (root !== stage && !move && action !== "select") return false;
+    const hidden = root === stage && stage.classList.contains("pl-hidden");
+    noteStillHere();
+    show();
+    if (move || action === "select") {
+      const items = gamepadButtons(root);
+      if (!items.length) return false;
+      const index = hidden ? -1 : items.findIndex(btn => btn === document.activeElement);
+      if (index < 0) (items.find(btn => btn.id === "pl-play") ?? items[0])?.focus();
+      else if (!move) items[index]?.click();
+      else if (items[index + move]) items[index + move]?.focus();
+      else if (root === subsMenu) timing.extendLines(move);
+      return true;
+    }
+    if (action === "playPause") { togglePlay(); return true; }
+    if (action === "sources") return ctx.onShowSources?.() ?? false;
+    if (action === "tracks" || action === "info") {
+      const subs = action === "tracks";
+      $(subs ? "pl-subs-btn" : "pl-settings-btn")!.click();
+      gamepadButtons(subs ? subsMenu : settingsMenu)[0]?.focus();
+      return true;
+    }
+    if (!onDemand() || !canSeek() || !Number.isFinite(video.currentTime)) return false;
+    if (seek) {
+      const delta = ctx.skipStep * multiplier;
+      if (!Number.isFinite(delta) || delta <= 0) return false;
+      video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + (action === "seekForward" ? delta : -delta)));
+      return true;
+    }
+    if (action !== "previous" && action !== "next") return false;
+    // Only the first loaded chapter track. Never enable or fetch one, or interpret inaccessible cues as Next.
+    const chapters: number[] = [];
+    try {
+      for (const track of Array.from(video.textTracks)) {
+        if (track.kind !== "chapters" || track.mode === "disabled") continue;
+        const cues = track.cues;
+        if (!cues || cues.length > 10000) return false;
+        for (const cue of Array.from(cues)) {
+          if (!Number.isFinite(cue.startTime) || cue.startTime < 0 || cue.startTime >= video.duration) return false;
+          chapters.push(cue.startTime);
+        }
+        break;
+      }
+    } catch { return false; }
+    const target = resolveShoulder({
+      direction: action, position: video.currentTime, chapters, live: false,
+      hasPreviousEpisode: false, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
+    });
+    if (target.kind === "none") return false;
+    if (target.kind === "chapter") video.currentTime = target.seconds;
+    else ctx.onNextEpisode?.();
+    return true;
+  };
+
   // initial paint
   syncSpeed();
   renderPlay();
@@ -1585,6 +1662,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   if (stage.isConnected && !host.contains(document.activeElement)) stage.focus({ preventScroll: true });
 
   return {
+    gamepadTarget,
+    gamepad,
     stepSpeed,
     seekKey: keys.press,
     setHls(next: Hls | null) {
