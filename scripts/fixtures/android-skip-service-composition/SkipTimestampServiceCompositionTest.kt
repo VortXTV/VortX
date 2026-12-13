@@ -116,6 +116,77 @@ class SkipTimestampServiceCompositionTest {
 
     private val mirrorHash = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
 
+    @Test fun exactCommunityHintNeverFetchesOrSubstitutesAnotherCutOrMirror() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        CustomSkipProvider.base = "https://mirror.example"
+        SkipHttp.reply(community, 200, """{"segments":{},"intro_length_estimate_ms":12450}""")
+        SkipHttp.reply(custom, 200, """{"segments":{},"intro_length_estimate_ms":28000}""")
+        SkipTimestampService.candidates("tt1234567", 0, 2, 3600.073)
+        assertEquals(1, count(community))
+        assertEquals(1, count(custom))
+        val requests = SkipHttp.requests.toList()
+        cache.reads.clear()
+        suspend fun hint(season: Int? = 0, episode: Int? = 2, duration: Long = 3600999L) =
+            SkipTimestampService.cachedIntroEstimate("tt1234567", season, episode, duration)
+        assertEquals(12450, hint())
+        assertEquals(listOf("skipdb:v2:tt1234567:0:2:3600"), cache.reads)
+        SkipConfig.provider = "theintrodb"
+        assertEquals(null, hint())
+        SkipConfig.provider = "unknown"
+        assertEquals(null, hint())
+        assertEquals(1, cache.reads.size)
+        SkipConfig.provider = "both"
+        assertEquals(12450, hint())
+        for (duration in listOf(0L, -1L, 3601000L, Int.MAX_VALUE + 1L)) assertEquals(null, hint(duration = duration))
+        for (pair in listOf(null to 2, 0 to null, 1 to 2, 0 to 3, null to null)) {
+            assertEquals(null, hint(pair.first, pair.second))
+        }
+        cache.invalidate("skipdb:v2:tt1234567:0:2:3600")
+        assertEquals(null, hint())
+        assertTrue(cache.reads.all { it.startsWith("skipdb:v2:") })
+        assertEquals(requests, SkipHttp.requests)
+    }
+
+    @Test fun provingSeasonZeroOnlyCorrectsTheExistingCommunityRequest() = runBlocking {
+        for (provider in listOf("both", "skipdb", "theintrodb")) {
+            suspend fun requests(proven: Boolean): List<String> {
+                reset()
+                otherProviders()
+                SkipConfig.provider = provider
+                SkipTimestampService.candidates("tt1234567", null, 2, 3600.073, confirmedSpecial = proven)
+                assertEquals(0, count(intro))
+                assertEquals(1, count(custom))
+                assertEquals(1, count(vortx))
+                assertEquals(if (provider == "theintrodb") 0 else 1, count(community))
+                assertEquals(if (proven && provider != "theintrodb") 12345 else null,
+                    SkipTimestampService.cachedIntroEstimate("tt1234567", 0, 2, 3600073))
+                return SkipHttp.requests.map { it.url }.sorted()
+            }
+            val before = requests(false)
+            val after = requests(true)
+            assertEquals(before.size, after.size)
+            assertEquals(before.filterNot { it.startsWith(community) }, after.filterNot { it.startsWith(community) })
+            if (provider != "theintrodb") {
+                assertTrue(after.contains(community + "imdb_id=tt1234567&season=0&episode=2&duration=3600"))
+            }
+        }
+    }
+
+    @Test fun aMovieHintIsNeverUsedAsAnEpisodeOrAfterProviderRetirement() = runBlocking {
+        SkipConfig.provider = "both"
+        val movie = "skipdb:v2:tt1234567:none:none:90"
+        cache.seed(movie, SkipTimestampStore.Entry(System.currentTimeMillis(), emptyList(), 12345))
+        suspend fun hint(season: Int? = null, episode: Int? = null) =
+            SkipTimestampService.cachedIntroEstimate("tt1234567", season, episode, 90100)
+        assertEquals(12345, hint())
+        assertEquals(null, hint(null, 1))
+        assertEquals(null, hint(0, null))
+        assertEquals(null, hint(0, 1))
+        cache.onEstimate = { SkipConfig.provider = "theintrodb" }
+        assertEquals(null, hint())
+        assertTrue(SkipHttp.requests.isEmpty())
+    }
+
     @Test fun `different cuts are dropped and adjusted times and evidence survive a warm read`() = runBlocking {
         SkipConfig.provider = "skipdb"
         CustomSkipProvider.base = "https://mirror.example"

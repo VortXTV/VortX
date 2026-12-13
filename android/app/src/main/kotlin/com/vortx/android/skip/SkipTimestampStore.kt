@@ -38,7 +38,7 @@ class SkipTimestampStore(private val file: File) {
     suspend fun entry(key: String): Entry? = mutex.withLock {
         loadIfNeeded()
         val e = entries?.get(key) ?: return@withLock null
-        if (System.currentTimeMillis() - e.fetchedAt >= ttl(e)) return@withLock null
+        if (!fresh(e, System.currentTimeMillis())) return@withLock null
         e
     }
 
@@ -60,6 +60,9 @@ class SkipTimestampStore(private val file: File) {
     /// in milliseconds (Apple's are seconds).
     private fun ttl(entry: Entry): Long = if (entry.spans.isEmpty()) MISS_TTL_MS else HIT_TTL_MS
 
+    // Check the timestamp before subtracting. A clock rollback or a damaged row cannot prove freshness.
+    private fun fresh(entry: Entry, now: Long) = entry.fetchedAt in 1L..now && now - entry.fetchedAt < ttl(entry)
+
     private suspend fun loadIfNeeded() {
         if (entries != null) return
         val decoded = withContext(Dispatchers.IO) {
@@ -78,7 +81,7 @@ class SkipTimestampStore(private val file: File) {
         // Prune rows already past their TTL on this first load, so the map (and every whole-map re-encode
         // in persist()) stops carrying expired entries forever. Mirrors Apple `loadIfNeeded`.
         val now = System.currentTimeMillis()
-        entries = (decoded ?: HashMap()).filterTo(HashMap()) { now - it.value.fetchedAt < ttl(it.value) }
+        entries = (decoded ?: HashMap()).filterTo(HashMap()) { fresh(it.value, now) }
     }
 
     private suspend fun persist() {

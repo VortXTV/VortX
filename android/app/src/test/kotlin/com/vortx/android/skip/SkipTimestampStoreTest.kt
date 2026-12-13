@@ -22,6 +22,8 @@ class SkipTimestampStoreTest {
             SkipTimestampStore.Entry(now - 14 * day, hit, 11000) to null,
             SkipTimestampStore.Entry(now, emptyList(), 12000) to 12000,
             SkipTimestampStore.Entry(now - day, emptyList(), 13000) to null,
+            SkipTimestampStore.Entry(now + day, hit, 14000) to null,
+            SkipTimestampStore.Entry(Long.MIN_VALUE, emptyList(), 15000) to null,
         )
         for ((index, pair) in entries.withIndex()) {
             val key = "skipdb:v2:tt1234567:1:2:${3600 + index}"
