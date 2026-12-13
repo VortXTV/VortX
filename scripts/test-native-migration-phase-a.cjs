@@ -112,6 +112,61 @@ function extractSettingsBackupEncoder() {
     const encode = one(/^    static func encode\(domain: \[String: Any\][\s\S]*?^    \}/gm, 'encode');
     return `import Foundation\nenum SettingsBackup {\n${schema}\n${format}\n${envelope}\n${encode}\n}\n`;
 }
+// The cold XCTest suite calls pure admission and carrier methods. Pull those exact
+// declarations from the captured owners without importing the engine's C loader.
+// Strings supply only namespace scaffolding. Each tuple is a whole declaration
+// or a contiguous interval between two unique source anchors.
+const coldUnits = [
+    ['VortxNativeRuntime', 'enum VortxNativeError:'],
+    ['VortxResourceBridge', 'indirect enum VortxJSON:'],
+    ['VortxNativeHostFieldMutation', 'enum VortxNativeHostFieldEvidence {'],
+    ['VortxNativeSession', 'struct VortxAccountScope: Codable, Hashable, Sendable {'],
+    'enum VortXSyncCrypto {',
+    ['VortXSyncCrypto', '    static let docV2Prefix = ', '\n'],
+    '}',
+    'struct XperienceExportBudget {',
+    ['XperienceNativePersistence', '    static func sealedByteCount('],
+    '}',
+    ['VortxNativeOwnerHistoryJournal', 'struct VortxNativeOwnerHistoryJournal: Sendable {', '    /// All complete raw archives'],
+    ['VortxNativeOwnerHistoryJournal', '    let scope: String\n', '    /// Decodes only the journal envelope'],
+    ['VortxNativeOwnerHistoryJournal', '    func encoded() throws -> Data {'],
+    '}',
+    ['OwnerHistoryAccountExport', 'struct OwnerHistoryAccountExport: Sendable {', '    /// The existing sync merger owns'],
+    ['OwnerHistoryAccountExport', '    static func sourceCarrier(', '\n/// Concrete whole-account validator'],
+    ['OwnerHistorySessionCoordinator', 'final class OwnerHistorySessionCoordinator {', '    typealias Prepared = '],
+    ['OwnerHistorySessionCoordinator', '    struct Target: Sendable {'],
+    ['OwnerHistorySessionCoordinator', '    static func coldSnapshot('],
+    ['OwnerHistorySessionCoordinator', '    static func missingColdOwnerLibrary('],
+    ['OwnerHistorySessionCoordinator', '    static func initialReadOwnerUID('],
+    ['OwnerHistorySessionCoordinator', '    private static func equal('],
+    '}',
+    ['OwnerHistorySessionCoordinator', 'extension OwnerHistorySessionCoordinator {']
+];
+function extractColdAdmission() {
+    const declarations = [];
+    const parts = coldUnits.map(unit => {
+        if (typeof unit === 'string') return unit;
+        const [name, signature, until] = unit;
+        const owner = 'app/SourcesShared/' + name + '.swift';
+        const source = captured.get(owner).toString('utf8');
+        let bytes;
+        if (until) {
+            const start = source.indexOf(signature), end = source.indexOf(until, start + signature.length);
+            if (start < 0 || end < 0 || source.lastIndexOf(signature) !== start
+                || (until !== '\n' && source.lastIndexOf(until) !== end)) {
+                throw new Error('Missing or ambiguous cold admission boundary: ' + signature);
+            }
+            bytes = source.slice(start, end);
+        } else bytes = extractDeclaration(source, signature);
+        declarations.push({ owner, signature, until, ownerSHA256: digest(captured.get(owner)), sha256: digest(Buffer.from(bytes)) });
+        return bytes;
+    });
+    write('owner-cold-extraction.json', JSON.stringify({
+        declarations, declarationTransformations: [],
+        boundary: 'Production admission helpers, journal encoding, carrier and budget only. No native ABI, live session, storage or authentication proof.'
+    }, null, 2) + '\n');
+    return 'import Foundation\n\n' + parts.join('\n\n') + '\n';
+}
 function extractProfile() {
     const bytes = captured.get('app/SourcesShared/Profiles.swift').toString('utf8');
     const marker = /^\/\/\/ The profile roster and the active selection\./m.exec(bytes);
@@ -308,6 +363,11 @@ async function main() {
     } else if (ownerJSON) {
         sources = ['app/SourcesShared/OwnerHistoryExactJSON.swift',
             'app/Tests/OwnerHistorySnapshotConservationTests.swift', 'app/Tests/OwnerHistorySnapshotConservationMain.swift'];
+    } else if (ownerCold) {
+        capture('test/xperience-harness-inputs.cjs');
+        for (const unit of coldUnits) if (Array.isArray(unit)) capture('app/SourcesShared/' + unit[0] + '.swift');
+        sources = ['app/SourcesShared/OwnerHistoryExactJSON.swift', 'app/SourcesShared/XperienceExportObservation.swift',
+            'app/Tests/OwnerHistoryColdCoordinatorTests.swift', 'app/Tests/OwnerHistoryColdCoordinatorMain.swift'];
     } else if (fifo) {
         // Ownership-only lane: retain exact declaration provenance without importing the
         // unrelated C ABI/runtime/resource implementation or requiring a packaged SDK.
@@ -366,8 +426,6 @@ async function main() {
             sources.push('app/SourcesShared/VortxNativeCoreFacade.swift', 'app/SourcesShared/VortxNativePreviouslyWatched.swift',
                 'app/SourcesShared/VortxNativeProviderCredentials.swift');
             if (ownerRaw) sources.push('app/Tests/OwnerHistoryRawAccountPreparationTests.swift');
-            else if (ownerCold) sources.push('app/Tests/OwnerHistoryColdCoordinatorTests.swift',
-                'app/Tests/OwnerHistoryColdCoordinatorMain.swift');
             else sources.push('app/Tests/VortxNativeSessionTests.swift');
         }
     }
@@ -432,7 +490,9 @@ async function main() {
         inputs.push(write('generated/SettingsBackup.swift', extractSettingsBackupEncoder()));
     } else if (traktNext) {
         inputs.push(...extractTraktNextInputs());
-    } else if (stage === 'watched' || stage === 'session' || ownerSource || ownerRaw || ownerCold) {
+    } else if (ownerCold) {
+        inputs.push(write('generated/OwnerHistoryColdAdmission.swift', extractColdAdmission()));
+    } else if (stage === 'watched' || stage === 'session' || ownerSource || ownerRaw) {
         inputs.push(write('generated/UserProfile.swift', extractProfile()), write('generated/Discovery.swift', extractDiscovery()));
         const carriers = xperienceInputs.ownerHistoryCarriers(captured.get('app/SourcesShared/VortXSyncManager.swift').toString('utf8'));
         inputs.push(write('generated/OwnerHistoryFixtureCarriers.swift', carriers.source));
