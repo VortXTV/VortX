@@ -3205,7 +3205,7 @@ fun PlayerScreen(
             scaleMode = scaleMode,
             chapters = chapters,
             skipBands = skipSegments.map { seg ->
-                com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind))
+                com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind), seg.kind.raw)
             },
             subtitleTiming = subtitleTimingUi,
             onTimingRow = { row ->
