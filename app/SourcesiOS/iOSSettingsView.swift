@@ -2056,16 +2056,23 @@ struct iOSSettingsView: View {
 
             // ThemeAccentPicker / ThemeBackgroundPicker are tvOS-only (declared in SourcesTV); on
             // iOS we bind native Pickers to the SAME ThemeManager state (accentID, oled).
+            PushLink {
+                LocalThemeSettings()
+            } label: {
+                LabeledContent("Theme file", value: theme.imported == nil ? String(localized: "Choose…") : String(localized: "In use"))
+            }
             Picker("Accent", selection: $theme.accentID) {
                 ForEach(ThemeManager.accents) { accent in
                     Text(accent.label).tag(accent.id)
                 }
             }
+            .disabled(theme.imported != nil)
             // Chips instead of the system segmented control, whose grey selection ignores the accent.
             LabeledContent("Background") {
                 VortXSegmented(options: [.init(value: false, title: "Warm"), .init(value: true, title: "OLED Black")],
                                selection: $theme.oled)
             }
+            .disabled(theme.imported != nil)
 
             Picker("Dolby Vision / HDR", selection: $hdrToneMapMode) {
                 Text("Auto").tag("auto")
@@ -2075,11 +2082,12 @@ struct iOSSettingsView: View {
 
             Toggle("Match Frame Rate", isOn: $matchFrameRate)
 
-            Stepper(value: $theme.textScale,
+            Stepper(value: theme.imported == nil ? $theme.textScale : .constant(theme.effectiveTextScale),
                     in: ThemeManager.textScaleRange,
                     step: ThemeManager.textScaleStep) {
-                Text("App text size  ·  \(Int((theme.textScale * 100).rounded()))%")
+                Text("App text size  ·  \(Int((theme.effectiveTextScale * 100).rounded()))%")
             }
+            .disabled(theme.imported != nil)
 
             LabeledContent("Performance") {
                 VortXSegmented(options: [.init(value: "auto", title: "Auto"), .init(value: "full", title: "Full"),
@@ -2499,6 +2507,7 @@ private enum SettingsSearchSection: CaseIterable {
         case .appearance: return ["editorial home rows", "collections on home", "collections on discover",
                                   "refresh collections", "streaming services", "discover & region",
                                   "combine discover", "budget & box office", "spoiler", "blur", "poster style",
+                                  "theme file", "import theme",
                                   "hide poster labels", "accent", "background", "oled", "dolby vision", "hdr",
                                   "match frame rate", "frame rate", "judder", "24p", "refresh rate",
                                   "text size", "performance",

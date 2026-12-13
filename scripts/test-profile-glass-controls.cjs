@@ -33,9 +33,9 @@ if ((accents.match(/AccentOption\(id:/g) || []).length !== 9) throw new Error('N
 const shellAdopted = root.includes('struct CinemaCompactNavigationShell<');
 if(!shellAdopted) throw Error('Shipping shared shell missing');
 const shell = block(root, 'struct CinemaCompactNavigationShell<');
-const members = ['private var option:', 'var accent:', 'var accentBright:', 'var onAccent:',
-  'private var accentLuminance:', 'var canvas:', 'var surface1:', 'var surface2:', 'var surface3:',
-  'var hairline:', 'var glassVeil:', 'private func tintedDark('].map(marker => block(manager, marker)).join('\n');
+// Exercise the production palette and its ink calculation without reading defaults.
+const appearance = manager.slice(manager.indexOf('    struct LocalAppearance {'), manager.indexOf('    @Published var accentID:'));
+const members = manager.slice(manager.indexOf('    private var option:'), manager.lastIndexOf('}'));
 const generated = `import SwiftUI\nimport AppKit\n
 private func themeRGB(_ r: Double, _ g: Double, _ b: Double) -> Color { Color(.sRGB, red:r, green:g, blue:b, opacity:1) }
 ${block(manager, 'struct AccentOption:')}
@@ -45,6 +45,7 @@ ${block(manager, 'struct AccentOption:')}
   @Published var accentID = "vortx"
   @Published var oled = true
   let textScale = 1.0
+  ${appearance}
   ${accents}
   ${members}
 }

@@ -59,6 +59,7 @@ writeFileSync(`${dir}/ProductionPanelPresentation.swift`, `import SwiftUI
 final class ThemeManager: ObservableObject, @unchecked Sendable {
   static let shared = ThemeManager()
   let textScale = 1.0
+  var effectiveTextScale: Double { textScale }
   let accent = Color(.sRGB, red: 0.851, green: 0.467, blue: 0.024)
   let accentBright = Color(.sRGB, red: 0.961, green: 0.620, blue: 0.043)
   var playerGlassAccent: Color { accent }

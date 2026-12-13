@@ -84,6 +84,13 @@ func testValuesEqual() {
 // MARK: - 2. SettingsDirtyKeys: the differ (only USER-facing syncable keys are tracked)
 
 func testDifferTracksOnlySyncableChanges() {
+    let imported = "vortx.localTheme.v1.account.profile"
+    expect(!SettingsBackup.isSyncable(imported), "imported palettes stay out of backups and sync")
+    let importedChanges = SettingsDirtyKeys.changedSyncableKeys(from: [:], to: [imported: "local"], isSyncable: SettingsBackup.isSyncable)
+    expect(importedChanges.isEmpty, "applying an imported theme cannot queue a profile setting for sync")
+    let fromFile = SettingsBackup.fileDomain([imported: "not portable", "stremiox.theme.accent": "ocean"], badgeOwnerPrefix: "account.")
+    expect(fromFile[imported] == nil && fromFile["stremiox.theme.accent"] as? String == "ocean",
+           "backups keep the built-in theme setting alone")
     // A toggle flip on a syncable key is caught; an equal key is not; a device-local key is NEVER tracked even
     // when it changed (the differ must not mark a per-device key dirty, or a pull would stop applying peers').
     let old: [String: Any] = [kToggle: false, kSibling: "poster.vortx.tv", kDeviceLocal: 1000]
