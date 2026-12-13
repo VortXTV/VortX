@@ -1287,10 +1287,10 @@ final class ProfileStore: ObservableObject {
 
     /// The editor captures its profile ID when its rows load. A queued drag/remote action after a
     /// profile switch is rejected before either the profile or account can be changed.
-    @MainActor func setAddonOrder(_ urls: [String], for profileID: UUID) {
+    @MainActor func setAddonOrder(_ urls: [String], for profileID: UUID, expectedGeneration: UUID? = nil) {
         guard var profile = active, profile.id == profileID else { return }
         if !activeSharesMainAddons {
-            CoreBridge.shared.reorderAddonsForActiveProfile(urls, profileID: profileID)
+            CoreBridge.shared.reorderAddonsForActiveProfile(urls, profileID: profileID, expectedGeneration: expectedGeneration)
             return
         }
         var preferences = addonPreferences(for: profile)
