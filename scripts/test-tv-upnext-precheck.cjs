@@ -3,7 +3,13 @@
 if (process.platform !== 'darwin') throw Error('This source unit requires macOS and Xcode');
 require('node:os').setPriority(0, 15);
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const {fork} = require('node:child_process');
+const {fork, execFileSync} = require('node:child_process');
+// The Xcode this job selected: scripts/select-release-xcode.sh exports DEVELOPER_DIR. In CI a missing
+// selection stops here instead of compiling with the image default; a local run uses the active Xcode.
+const developer = fs.realpathSync(process.env.DEVELOPER_DIR || (() => {
+  if (process.env.GITHUB_ACTIONS === 'true') throw Error('DEVELOPER_DIR is unset: select the release Xcode first');
+  return execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim();
+})());
 const actual = fs.realpathSync(path.resolve(__dirname, '..'));
 const fixturePath = actual + '/app/Tests/Fixtures/TVUpNextPrecheckBaseline.swift.txt';
 const mode = process.argv[2];
@@ -119,9 +125,9 @@ function ledgers(output) {
 }
 (async () => {
   try {
-    const compiler = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc';
+    const compiler = developer + '/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc';
     result.compile = await run('compile', [compiler, '-target', 'arm64-apple-macosx14.0', '-sdk',
-      '/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk',
+      developer + '/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk',
       '-swift-version', '6', '-strict-concurrency=complete', '-warnings-as-errors', '-O', '-whole-module-optimization',
       '-j', '1', '-num-threads', '1', '-parse-as-library', '-module-cache-path', stage + '/cache',
       stage + '/Fixture.swift', '-o', stage + '/fixture'], 180000);
