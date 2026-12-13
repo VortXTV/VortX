@@ -12,12 +12,13 @@ enum InfuseReturnCoordinator {
     private static let retryDelays: [UInt64] = [1, 2, 4, 8, 15, 30]
     private static var retryTask: Task<Void, Never>?
 
-    /// The Infuse link for `stream`, starting at `startSeconds` (the saved resume point when nil) and
-    /// carrying the callbacks that report back. Without a title or an active profile there is nothing to
-    /// save into, so the plain link is returned.
-    static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?) async -> URL? {
+    /// The Infuse link for `stream`, starting at `startSeconds` (the saved resume point when nil), with the
+    /// viewer's chosen `subtitle` and the callbacks that report back. Without a title or an active profile
+    /// there is nothing to save into, so the link carries no callbacks.
+    static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?,
+                          subtitle: ExternalSubtitle? = nil) async -> URL? {
         guard let meta, let profile = ProfileStore.shared.activeID else {
-            return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds)
+            return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
         }
         // The handoff keeps the resolved address, so it belongs to the owner that started this launch.
         // That owner is captured before the wait below; if it left meanwhile (a sign-out, or another
@@ -33,13 +34,14 @@ enum InfuseReturnCoordinator {
         guard CredentialScopeRegistry.shared.isSameOwner(owner),
               let success = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: true),
               let failure = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: false) else {
-            return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start)
+            return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start, subtitle: subtitle)
         }
         let handoff = InfuseReturnPolicy.makeHandoff(token: token, stream: stream, meta: meta, profileID: profile.uuidString,
                                                      durationSeconds: durationSeconds ?? residentRuntimeSeconds(for: meta), now: Date())
         save(InfuseReturnPolicy.pruned(load() + [handoff], now: Date()))
         DiagnosticsLog.log("infuse", "handoff start=\(InfuseReturnPolicy.startPosition(start) ?? 0) runtime_known=\(handoff.durationSeconds != nil)")
-        return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start, success: success, failure: failure)
+        return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start, subtitle: subtitle,
+                                      success: success, failure: failure)
     }
 
     /// The open detail page's runtime for `meta`: a movie's measured duration when it has played here,

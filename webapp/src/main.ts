@@ -5,7 +5,7 @@ import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
 import { actionOf, el } from "./lib/dom";
 import { clearProgress, removeFromLibrary, hideRail, clearHiddenRails, hiddenRailCount, setAccountWatchlist, nativeWatchlistItems } from "./lib/store";
-import { navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
+import { adoptWatchPath, navigate, onRouteChange, parseRoute, type Route } from "./lib/router";
 import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer } from "./lib/desktop";
 import { icon } from "./lib/icons";
@@ -385,6 +385,7 @@ async function start(): Promise<void> {
   const app = el("app");
   if (!app) return;
   normalizeApproveEntry(); // rescue the legacy /approve?c=..&k=.. path form into the hash route (#153)
+  adoptWatchPath(location, history); // a shared vortx.tv/watch/... link opens its title page
   applySettings(); // theme + text size live before first paint (overrides the default :root tokens)
   dismissSplash();
   app.innerHTML = APP_SHELL;

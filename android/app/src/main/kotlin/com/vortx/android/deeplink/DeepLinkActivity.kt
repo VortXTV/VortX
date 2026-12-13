@@ -7,7 +7,7 @@ import androidx.activity.ComponentActivity
 import com.vortx.android.MainActivity
 import com.vortx.android.ui.tv.TvActivity
 
-/** Routes an accepted lowercase custom-scheme URL to the correct form-factor launcher. */
+/** Routes an accepted VortX link to the correct form-factor launcher; the shared parser decides what is accepted. */
 class DeepLinkActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

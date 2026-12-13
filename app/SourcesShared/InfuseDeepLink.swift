@@ -8,9 +8,11 @@ import Foundation
 enum InfuseDeepLink {
     private static let fallbackExtension = "mkv"
 
-    /// `startSeconds` becomes Infuse's `position`; `success`/`failure` become `x-success`/`x-error`, the
-    /// callbacks that bring the viewer and their stopping point back to VortX.
+    /// `startSeconds` becomes Infuse's `position`; `subtitle` becomes `sub`, the subtitle Infuse loads with the
+    /// video; `success`/`failure` become `x-success`/`x-error`, the callbacks that bring the viewer and their
+    /// stopping point back to VortX.
     static func playURL(stream: URL, metadata: PlaybackMeta?, startSeconds: Double? = nil,
+                        subtitle: ExternalSubtitle? = nil,
                         success: URL? = nil, failure: URL? = nil) -> URL? {
         var components = URLComponents()
         components.scheme = "infuse"
@@ -23,6 +25,7 @@ enum InfuseDeepLink {
         if let start = InfuseReturnPolicy.startPosition(startSeconds) {
             items.append(URLQueryItem(name: "position", value: String(start)))
         }
+        if let subtitle { items.append(URLQueryItem(name: "sub", value: subtitle.url.absoluteString)) }
         if let success { items.append(URLQueryItem(name: "x-success", value: success.absoluteString)) }
         if let failure { items.append(URLQueryItem(name: "x-error", value: failure.absoluteString)) }
         components.queryItems = items
@@ -83,5 +86,25 @@ enum InfuseDeepLink {
               candidate.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) })
         else { return fallbackExtension }
         return candidate
+    }
+}
+
+/// The subtitle the viewer chose, handed to another player with the video. Only a web address that other app can
+/// fetch for itself is kept: a file inside VortX, a `data:` subtitle and anything VortX serves on this device's own
+/// loopback are out of its reach, so they are never handed over. Only players whose own documentation names a
+/// subtitle parameter receive it (Infuse's `sub`).
+struct ExternalSubtitle: Equatable, Sendable {
+    let url: URL
+
+    init?(url: URL) {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
+              !host.isEmpty, !Self.isLoopback(host) else { return nil }
+        self.url = url
+    }
+
+    private static func isLoopback(_ host: String) -> Bool {
+        host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "0.0.0.0"
+            || host.hasPrefix("127.")
     }
 }

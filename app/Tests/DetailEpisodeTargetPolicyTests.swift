@@ -33,6 +33,19 @@ private enum DetailEpisodeTargetPolicyTests {
                "up next on the last visible episode stays there")
         expect(target("fg:6:2", 900, watched: ["fg:6:2"]) == .init(videoID: "fg:6:2", isResume: true),
                "a re-watch in progress of a finished episode still resumes")
+        // A VortX link names its episode exactly: it opens on that episode even when it is already watched.
+        func linked(_ initial: String?, _ position: Double? = nil, newer: String? = nil,
+                    watched: Set<String> = []) -> Policy.Target? {
+            Policy.preferred(orderedIDs: episodes, initialVideoID: initial, initialResumeSeconds: position,
+                             newerPlaybackID: newer, localWatched: [], watched: watched, initialIsExact: true)
+        }
+        expect(linked("fg:6:2", watched: ["fg:6:2"]) == .init(videoID: "fg:6:2", isResume: false),
+               "a linked episode that is already watched is not moved on to the next one")
+        expect(linked("fg:6:2", 90) == .init(videoID: "fg:6:2", isResume: true),
+               "a linked episode with a time starts there")
+        expect(linked("fg:6:2", newer: "fg:6:3") == .init(videoID: "fg:6:3", isResume: true),
+               "playback started after the link opened still wins")
+        expect(linked("not-present") == nil, "a linked episode the title lacks leaves the page's own choice")
         expect(target("not-present") == nil && target(nil) == nil,
                "missing inventory identity leaves ordinary detail selection untouched")
         expect(target("fg:6:2", .nan)?.isResume == false,
@@ -65,6 +78,8 @@ private enum DetailEpisodeTargetPolicyTests {
                    && source.contains("profileID: profiles.activeID")
                    && source.contains("openedAt: resumeHintOpenedAt"),
                    "production detail uses current-profile, visit-scoped playback receipt: \(path)")
+            expect(source.contains("initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil"),
+                   "only a link's own episode skips up next, never a Continue Watching row: \(path)")
             expect(source.contains("newerPlaybackVideoID ?? validInitialVideoID"),
                    "season selector follows the same preferred identity as hero: \(path)")
             expect(source.contains("if newerPlaybackVideoID != nil || validInitialVideoID != nil { return nil }"),
