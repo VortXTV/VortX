@@ -1,6 +1,10 @@
 package com.vortx.android.mediaserver
 
 import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.engine.ArchiveReplayPolicy
+import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.engine.OHJson
+import com.vortx.android.profile.ProfileStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,7 +20,8 @@ import java.util.UUID
 
 /** Shelves are actions created from the signed-in server's reply. No server path, item key,
  *  playback token or external metadata identifier is passed to navigation or saved state. */
-internal class ServerShelf(val label: String, val television: Boolean = false, val page: suspend (Int) -> ServerPage)
+internal class ServerShelf(val label: String, val television: Boolean = false, val archive: ServerShelf? = null,
+                           val page: suspend (Int) -> ServerPage)
 internal class ServerPage(
     val rows: List<ServerRow>,
     val next: Int?,
@@ -28,6 +33,7 @@ internal class ServerRow(
     val summary: String? = null,
     val shelves: List<ServerShelf> = emptyList(),
     val endsAt: Instant? = null,
+    val replay: RecordingReplay? = null,
 )
 
 internal class ServerLibrary(
@@ -36,18 +42,24 @@ internal class ServerLibrary(
     private val admitted: () -> Boolean,
     private val refused: (Int) -> Unit,
     private val http: MediaServerHttp = MediaServerHttp(),
+    private val replayPolicy: (() -> ArchiveReplayPolicy?)? = null,
+    private val elapsedMs: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val now: () -> Instant = { Instant.now() },
 ) {
     companion object {
         const val PAGE_SIZE = 24
         private val guid = Regex("[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
-        fun open(id: UUID, viewer: PlaybackOwnerToken, boundary: Long): ServerLibrary? {
+        fun open(id: UUID, viewer: PlaybackOwnerToken, boundary: Long, native: NativeCatalogRepository? = null): ServerLibrary? {
+            val profiles = ProfileStore.sharedOrNull() ?: return null
+            val access = profiles.preparedPlaybackAccess ?: return null
+            val roster = profiles.pickerRoster.value ?: return null
             val snapshot = MediaServerRepository.catalogSnapshot()
             val generation = snapshot.generation
             val server = snapshot.configs.singleOrNull { it.id == id } ?: return null
             fun current(): Boolean {
-                if (!viewer.isActive || MediaServerRepository.viewer() !== viewer ||
+                if (!viewer.isActive || profiles.preparedPlaybackAccess !== access ||
+                    profiles.pickerRoster.value?.mount !== roster.mount || MediaServerRepository.viewer() !== viewer ||
                     MediaServerRepository.configurationBoundary.value != boundary) return false
                 val live = MediaServerRepository.catalogSnapshot()
                 return live.generation == generation && live.configs.singleOrNull { it.id == id } === server
@@ -56,6 +68,8 @@ internal class ServerLibrary(
             val client = if (server.kind == MediaServerKind.PLEX) MediaServerRepository.plexClientId else ""
             return ServerLibrary(server, client, ::current, {
                 MediaServerRepository.refused(id, generation, viewer, it)
+            }, replayPolicy = native?.let { repo ->
+                { repo.captureArchiveReplay(roster.account.id, roster.activeID) }
             })
         }
     }
@@ -73,14 +87,14 @@ internal class ServerLibrary(
             add(shelf("Movies") { offset -> items(offset, "Movie") })
             add(shelf("Series") { offset -> items(offset, "Series") })
             if (config.kind == MediaServerKind.JELLYFIN) {
-                add(tvShelf("TV guide", ::channels))
-                add(tvShelf("Recordings", ::recordings))
+                add(tvShelf("TV guide", read = ::channels))
+                add(tvShelf("Recordings") { recordings(it) })
             }
         }
     }
 
-    private fun shelf(label: String, television: Boolean = false, read: suspend (Int) -> ServerPage) =
-        ServerShelf(label, television) { offset ->
+    private fun shelf(label: String, television: Boolean = false, archive: ServerShelf? = null, read: suspend (Int) -> ServerPage) =
+        ServerShelf(label, television, archive) { offset ->
             withContext(Dispatchers.IO) {
                 require(offset in 0..(Int.MAX_VALUE - PAGE_SIZE))
                 check(current() && validServerField(config.apiKey))
@@ -91,11 +105,13 @@ internal class ServerLibrary(
             }
         }
 
-    private suspend fun get(path: String, headers: Map<String, String>, television: Boolean = false): JSONObject {
+    private suspend fun get(path: String, headers: Map<String, String>, television: Boolean = false,
+                            owner: (() -> Boolean)? = null): JSONObject {
         val base = checkNotNull(MediaServerResolve.normalizedBase(config.baseUrl))
-        val response = http.request("GET", base + path, headers, libraryCurrent = ::current)
+        val active = owner ?: ::current
+        val response = http.request("GET", base + path, headers, libraryCurrent = active, replay = owner != null)
         currentCoroutineContext().ensureActive()
-        check(current())
+        check(active())
         // A feature-specific refusal does not revoke the connection's ordinary library access.
         if (television && response.status == 403) throw MediaServerProviderException.Denied
         if (response.status == 401 || response.status == 403) {
@@ -104,6 +120,7 @@ internal class ServerLibrary(
             requireServerAccess(response.status)
         }
         check(response.status == 200)
+        if (television) OHJson.Obj(response.body.toByteArray(Charsets.UTF_8))
         return runCatching { JSONObject(response.body) }.getOrNull() ?: error("Invalid library page")
     }
 
@@ -125,7 +142,8 @@ internal class ServerLibrary(
     private fun id(value: Any?): String? = (value as? String)?.takeIf(guid::matches)
         ?.replace("-", "")?.lowercase()?.takeUnless { it.all { c -> c == '0' } }
 
-    private suspend fun tvGet(path: String) = get(path, config.accessHeaders(), television = true)
+    private suspend fun tvGet(path: String, owner: (() -> Boolean)? = null) =
+        get(path, config.accessHeaders() + ("Cache-Control" to "no-cache"), television = true, owner = owner)
 
     private fun permitsDevice(policy: JSONObject): Boolean {
         if (!policy.has("EnableAllDevices")) return !policy.has("EnabledDevices")
@@ -144,21 +162,27 @@ internal class ServerLibrary(
 
     // Verify the actual token owner and configured TV service for every explicit page, including
     // a channel held across a permission change. Nothing is fetched when opening Movies or Series.
-    private fun tvShelf(label: String, read: suspend (Int) -> ServerPage): ServerShelf =
-        shelf(label, television = true) { offset ->
+    private suspend fun tvRefusal(user: String, owner: (() -> Boolean)? = null): String? {
+        val me = tvGet("/Users/Me", owner)
+        val policy = me.optJSONObject("Policy")
+        if (id(me.opt("Id")) != user || policy == null || policy.opt("IsDisabled") != false ||
+            policy.opt("EnableLiveTvAccess") != true || !permitsDevice(policy) ||
+            owner != null && policy.opt("EnableMediaPlayback") != true) return "Live TV access is unavailable for this account."
+        val info = tvGet("/LiveTv/Info", owner)
+        val enabled = info.optJSONArray("EnabledUsers")
+        if (info.opt("IsEnabled") != true || enabled == null ||
+            (0 until enabled.length()).none { id(enabled.opt(it)) == user }) {
+            return "This server has no Live TV service available to you."
+        }
+        return null
+    }
+
+    private fun tvShelf(label: String, archive: ServerShelf? = null, read: suspend (Int) -> ServerPage): ServerShelf =
+        shelf(label, television = true, archive = archive) { offset ->
             val denied = ServerPage(emptyList(), null, "Live TV access is unavailable for this account.")
             val user = id(config.userId) ?: return@shelf denied
             try {
-                val me = tvGet("/Users/Me")
-                val policy = me.optJSONObject("Policy")
-                if (id(me.opt("Id")) != user || policy == null || policy.opt("IsDisabled") != false ||
-                    policy.opt("EnableLiveTvAccess") != true || !permitsDevice(policy)) return@shelf denied
-                val info = tvGet("/LiveTv/Info")
-                val enabled = info.optJSONArray("EnabledUsers")
-                if (info.opt("IsEnabled") != true || enabled == null ||
-                    (0 until enabled.length()).none { id(enabled.opt(it)) == user }) {
-                    return@shelf ServerPage(emptyList(), null, "This server has no Live TV service available to you.")
-                }
+                tvRefusal(user)?.let { return@shelf ServerPage(emptyList(), null, it) }
                 read(offset)
             } catch (_: MediaServerProviderException.Denied) {
                 denied
@@ -178,8 +202,12 @@ internal class ServerLibrary(
         val items = data.getJSONArray("Items")
         val next = nextOffset(items, offset, data, "StartIndex", "TotalRecordCount")
         val seen = mutableSetOf<String>()
+        val duplicates = if (path == "Recordings") (0 until items.length()).mapNotNull {
+            id(items.optJSONObject(it)?.opt("Id"))
+        }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys else emptySet()
         val rows = entries(items) { item ->
             val key = id(item.opt("Id")) ?: return@entries null
+            if (key in duplicates) return@entries null
             val title = text(item, "Name") ?: return@entries null
             if (title.startsWith('/') || '\\' in title || title.contains("X-Emby-Token", ignoreCase = true) ||
                 title.contains("Authorization:", ignoreCase = true)) return@entries null
@@ -193,7 +221,8 @@ internal class ServerLibrary(
         val from = Instant.ofEpochSecond(now().epochSecond)
         return tvPage("Channels", offset, "No TV channels on this page.", "&AddCurrentProgram=false") { item, key, title ->
             if (item.opt("Type") != "TvChannel") return@tvPage null
-            val schedule = tvShelf("Programmes") { page -> programmes(page, key, from) }
+            val archive = tvShelf("Recorded programmes") { page -> recordings(page, key) }
+            val schedule = tvShelf("Programmes", archive) { page -> programmes(page, key, from) }
             ServerRow(title, "Programme guide", shelves = listOf(schedule))
         }
     }
@@ -216,8 +245,18 @@ internal class ServerLibrary(
         (item.opt(key) as? String)?.takeIf { it.length in 20..40 && it[4] == '-' }
             ?.let { runCatching { Instant.parse(it) }.getOrNull() }
 
-    private suspend fun recordings(offset: Int) =
-        tvPage("Recordings", offset, "No recordings on this page.") { item, _, title ->
+    private suspend fun recordings(offset: Int, channel: String? = null): ServerPage {
+        val user = checkNotNull(id(config.userId))
+        val filters = "&Fields=Etag" + if (channel == null) "" else "&ChannelId=$channel"
+        // A listing needs no playback rights. Bind a fresh native owner only if a completed row qualifies.
+        val policy by lazy {
+            try { replayPolicy?.invoke() }
+            catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+            catch (_: LinkageError) { null }
+        }
+        return tvPage("Recordings", offset, "No recordings on this page.", filters) { item, _, title ->
+            if (channel != null && id(item.opt("ChannelId")) != channel) return@tvPage null
             // Active captures can appear as Recording, while saved files retain their library type.
             when (item.opt("Type")) {
                 "Recording", "Video", "Movie", "Episode" -> Unit
@@ -230,8 +269,40 @@ internal class ServerLibrary(
                 "Cancelled" -> "Recording cancelled"
                 else -> "Recording · Status unavailable"
             }
-            ServerRow(title, state)
+            val event = RecordedEvent.from(item, user)
+            val replay = if (event == null || event.endMs > now().toEpochMilli() ||
+                !config.baseUrl.startsWith("https://", ignoreCase = true)) null else policy?.let { authority ->
+                RecordingReplay(config, http, event, title, authority, ::current, elapsedMs, { status ->
+                    if (status == 401) refused(status)
+                }) { owner ->
+                    check(tvRefusal(user, owner) == null)
+                    val listing = tvGet("/LiveTv/Recordings?UserId=$user&StartIndex=$offset&Limit=$PAGE_SIZE" +
+                        "&EnableImages=false&EnableUserData=false$filters", owner)
+                    val items = listing.getJSONArray("Items")
+                    nextOffset(items, offset, listing, "StartIndex", "TotalRecordCount")
+                    val repeated = (0 until items.length()).mapNotNull { items.optJSONObject(it) }
+                        .single { id(it.opt("Id")) == event.id }
+                    val confirmed = checkNotNull(RecordedEvent.from(repeated, user))
+                    check(confirmed == event)
+                    val file = tvGet("/Items?UserId=$user&Ids=${event.id}&EnableUserData=false&EnableImages=false" +
+                        "&Limit=2&EnableTotalRecordCount=true&Fields=MediaSources,Etag,PlayAccess", owner)
+                    confirmed to checkNotNull(confirmed.originalSize(file, user))
+                }
+            }
+            val detail = if (event == null) state else {
+                val zone = ZoneId.systemDefault()
+                val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withZone(zone)
+                val station = (item.opt("ChannelName") as? String).serverText(config.apiKey)
+                    ?.takeUnless { it.contains("Authorization:", true) || it.contains("X-Emby-Token", true) }
+                val interval = listOf(event.startMs, event.endMs).joinToString(" to ") {
+                    val point = Instant.ofEpochMilli(it)
+                    "${format.format(point)} ${zone.rules.getOffset(point)}"
+                }
+                listOfNotNull(state, station, interval).joinToString(" · ")
+            }
+            ServerRow(title, detail, replay = replay)
         }
+    }
 
     private suspend fun plex(path: String, offset: Int): JSONObject {
         check(validServerField(plexClientId))

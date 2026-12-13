@@ -140,7 +140,9 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     record = record,
                     refusal = refused[record.id],
                     onBrowse = if (adding != null || record.needsReauth || record.id in refused) null else ({
-                        val library = ServerLibrary.open(record.id, current, boundary)
+                        val native = (appContext as? com.vortx.android.VortXApplication)?.catalogRepository as?
+                            com.vortx.android.engine.NativeCatalogRepository
+                        val library = ServerLibrary.open(record.id, current, boundary, native)
                         if (library == null) mutationError = "This library changed. Reopen Media servers."
                         else {
                             mutationError = null

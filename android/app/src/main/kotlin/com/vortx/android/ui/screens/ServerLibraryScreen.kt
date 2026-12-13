@@ -22,6 +22,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -31,12 +32,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vortx.android.mediaserver.ServerLibrary
 import com.vortx.android.mediaserver.ServerPage
 import com.vortx.android.mediaserver.ServerRow
 import com.vortx.android.mediaserver.ServerShelf
+import com.vortx.android.model.Playable
+import com.vortx.android.player.PlayerScreen
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
@@ -55,6 +59,8 @@ private data class LibraryLocation(
     val offsets: List<Int> = listOf(0),
 )
 
+private class ReplayRequest(val row: ServerRow)
+
 /** Keep only one page visible. Going back re-reads the original page with the current grant. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,12 +70,45 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
     var refresh by remember(here) { mutableStateOf(0) }
     var page by remember(here, refresh) { mutableStateOf<ServerPage?>(null) }
     var failed by remember(here, refresh) { mutableStateOf(false) }
+    var requested by remember(here, refresh) { mutableStateOf<ReplayRequest?>(null) }
+    var playback by remember(here, refresh) { mutableStateOf<Playable?>(null) }
+    var replayFailed by remember(here, refresh) { mutableStateOf(false) }
+    val revision = refresh
     val shelf = here.shelves[here.selected]
     fun back() {
+        if (requested != null) {
+            requested = null
+            playback?.playbackLease?.close()
+            playback = null
+            return
+        }
         val parent = here.parent
         if (parent == null || !library.current()) onBack() else location = parent
     }
     BackHandler { back() }
+    DisposableEffect(here, revision) {
+        onDispose {
+            requested = null
+            playback?.playbackLease?.close()
+        }
+    }
+    LaunchedEffect(here, revision, requested) {
+        val request = requested ?: return@LaunchedEffect
+        val row = request.row
+        val action = row.replay ?: return@LaunchedEffect
+        val original = page ?: return@LaunchedEffect
+        fun mounted() = requested === request && location === here && refresh == revision && original === page &&
+            original.rows.any { it === row }
+        val selected = action.open(::mounted)
+        if (!mounted() || !library.current()) {
+            selected?.playbackLease?.close()
+        } else if (selected != null) {
+            playback = selected
+        } else {
+            requested = null
+            replayFailed = true
+        }
+    }
     LaunchedEffect(here, refresh) {
         try {
             val result = shelf.page(here.offsets.last())
@@ -89,6 +128,14 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
             val now = Instant.now()
             visibleRows = visibleRows.filter { it.endsAt == null || it.endsAt > now }
         }
+    }
+    val playing = playback
+    if (playing != null) {
+        PlayerScreen(playable = playing, onBack = { if (playback === playing) back() }, onError = {
+            if (playback === playing) { replayFailed = true; back() }
+        },
+            isTvPlayer = LocalContext.current.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK))
+        return
     }
     val colors = VortXTheme.colors
     val gap = VortXTheme.spacing.sm
@@ -125,8 +172,19 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
                 }
             }
             if (shelf.television) {
-                Text("Listings only. Use your server to watch or manage recordings.",
+                Text("Replay is checked on request for completed recordings. Manage recordings on your server.",
                     style = VortXTheme.type.label.copy(color = colors.textSecondary))
+            }
+            shelf.archive?.let { archive ->
+                Chip(archive.label, selected = false, onClick = {
+                    if (here === location && library.current()) {
+                        location = LibraryLocation(here.title, listOf(archive), parent = here)
+                    }
+                })
+            }
+            if (replayFailed) {
+                Text("Replay unavailable. Check your access and refresh the recording. No live channel was opened.",
+                    style = VortXTheme.type.label)
             }
             if (here.offsets.size > 1 || result?.next != null) {
                 Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.CenterVertically) {
@@ -143,6 +201,7 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
                 }
             }
             when {
+                requested != null -> Text("Checking this recording… Press Back to cancel.", style = VortXTheme.type.body)
                 failed -> Text("Couldn’t read this page. Check the server and refresh.", style = VortXTheme.type.body)
                 result == null -> CircularProgressIndicator(color = colors.accent)
                 visibleRows.isEmpty() -> Text(result.emptyMessage, style = VortXTheme.type.body)
@@ -150,8 +209,11 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(gap)) {
                         items(visibleRows) { row ->
                             LibraryCard(row) {
-                                if (library.current() && here === location && result === page) {
-                                    location = LibraryLocation(row.title, row.shelves, parent = here)
+                                if (requested == null && library.current() && here === location && result === page) {
+                                    if (row.replay != null) {
+                                        replayFailed = false
+                                        requested = ReplayRequest(row)
+                                    } else location = LibraryLocation(row.title, row.shelves, parent = here)
                                 }
                             }
                         }
@@ -169,6 +231,7 @@ private fun LibraryCard(row: ServerRow, open: () -> Unit) {
     val colors = VortXTheme.colors
     val folder = row.shelves.isNotEmpty()
     val interaction = when {
+        row.replay != null -> Modifier.clickable(onClickLabel = "Replay recording", onClick = open)
         folder -> Modifier.clickable(onClickLabel = "Open", onClick = open)
         row.summary != null -> Modifier.clickable(onClickLabel = if (expanded) "Show less" else "Show more") { expanded = !expanded }
         else -> Modifier.focusable()
@@ -177,6 +240,7 @@ private fun LibraryCard(row: ServerRow, open: () -> Unit) {
         .then(if (focused) Modifier.border(2.dp, colors.accent, VortXShapes.card) else Modifier).then(interaction)) {
         Column(modifier = Modifier.padding(VortXTheme.spacing.md), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(row.title, style = VortXTheme.type.cardTitle)
+            if (row.replay != null) Text("Replay recording", style = VortXTheme.type.label.copy(color = colors.accentBright))
             Text(if (folder) "${row.detail} · Open" else row.detail,
                 style = VortXTheme.type.label.copy(color = if (folder) colors.accentBright else colors.textSecondary))
             row.summary?.let {
