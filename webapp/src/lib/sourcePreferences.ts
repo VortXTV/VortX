@@ -1,29 +1,57 @@
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { sourcePreferenceProfile } from "./store";
-import { captureSessionOwnership, sessionOwner } from "./vault";
+import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
 // These options never enter shared settings, profile looks or backups.
 const defaults = { hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false };
 export type SourcePreferences = typeof defaults;
 
 let generation = 0;
-if (typeof window !== "undefined") window.addEventListener("vortx:profile-changed", () => generation++);
+let observedSlot: string | undefined;
+if (typeof window !== "undefined") {
+  window.addEventListener("vortx:profile-changed", () => generation++);
+  window.addEventListener("storage", ({ key }) => {
+    if (key === null || key === "vortx.web.profiles.v1" || key?.startsWith("vortx.web.activeProfile.v1")) generation++;
+  });
+}
 
-function read() {
+function readCurrent(editor: boolean, owns?: () => boolean) {
   try {
     const { session, mode, revision } = sessionOwner();
-    if (mode === "blocked") return null;
+    if (mode === "blocked" || (!session && mode !== "guest")) return null;
+    const epoch = generation;
     const profile = sourcePreferenceProfile(session?.account.id);
-    if (!profile) return null;
+    // A storage event can lag a sign-in in another tab. Check the actual descriptor
+    // and tab key before reading the record, including when the cached viewer is a guest.
+    if (!profile || !canDisplaySavedPosters(revision)) return null;
     const digest = canonicalJSONHashSync([session?.account.id ?? null, profile.id, profile.binding ?? null], "source-checks-v1");
     const key = `vortx.source-checks.${digest}`;
     const raw = localStorage.getItem(key);
     const saved = raw === null ? {} : JSON.parse(raw);
-    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return null;
+    if (!saved || typeof saved !== "object" || Array.isArray(saved) || (owns && !owns())) return null;
+    // Confirm the same selection before returning a saved record or accepting an
+    // edit, including a first write. A missing read-only record gives only defaults.
+    if (editor || raw !== null) {
+      const live = sourcePreferenceProfile(session?.account.id);
+      if (!live || live.id !== profile.id || live.owner !== profile.owner || live.binding !== profile.binding) return null;
+    }
+    if (!canDisplaySavedPosters(revision) || epoch !== generation) return null;
+    const slot = `${revision}:${profile.owner}:${digest}`;
+    if (slot !== observedSlot) {
+      observedSlot = slot;
+      generation++;
+    }
     const values = { hideUnknownSize: saved.hideUnknownSize === true, hideUnknownAudio: saved.hideUnknownAudio === true,
       guardAutoQuality: saved.guardAutoQuality === true };
     return { key, raw, values, revision, generation, id: profile.id };
   } catch { return null; }
+}
+
+function read(editor = false, owns?: () => boolean) {
+  const snapshot = readCurrent(editor, owns);
+  // A failed observation retires controls already on screen, even if storage recovers.
+  if (!snapshot) generation++;
+  return snapshot;
 }
 
 export function sourcePreferences(): SourcePreferences {
@@ -32,17 +60,25 @@ export function sourcePreferences(): SourcePreferences {
 
 /** A rendered switch cannot edit another viewer's settings, even after switching away and back. */
 export function sourcePreferenceEditor() {
-  const initial = read();
+  const initial = read(true);
   if (!initial) return null;
-  const { session } = sessionOwner();
-  const current = session && captureSessionOwnership(session);
+  const { session, mode } = sessionOwner();
+  const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(initial.revision);
+  let retired = false;
+  const current = (write = false) => {
+    if (retired || generation !== initial.generation) return null;
+    const now = read(true, write ? owns : undefined);
+    if (now && now.key === initial.key && now.revision === initial.revision &&
+        now.generation === initial.generation && now.raw === initial.raw) return now;
+    retired = true;
+    return null;
+  };
   return {
     id: initial.id,
-    values: initial.values,
+    get values() { return current()?.values ?? defaults; },
     toggle(field: keyof SourcePreferences): void {
-      const now = read();
-      if (!now || now.key !== initial.key || now.revision !== initial.revision || now.generation !== initial.generation ||
-          now.raw !== initial.raw || (current && !current())) return;
+      const now = current(true);
+      if (!now) return;
       try {
         localStorage.setItem(now.key, JSON.stringify({ ...now.values, [field]: !now.values[field] }));
       } catch { /* The next render reads back only persisted choices. */ }
