@@ -261,10 +261,12 @@ internal class ProtectedNzbRuntime(
                     if (!allowed()) throw NativeNzbRouting.ControlUnavailable()
                     val raw = response.body.toString(Charsets.UTF_8)
                     val result = JSONObject(raw)
-                    if (readable()) report(NativeNzbTransport.releaseReport(response.status, raw))
+                    val covered = readable() && (route != ProtectedNzbCommands.Route.SAVED ||
+                        runCatching(authority.saved).getOrNull() == servers) && allowed()
+                    if (covered) report(NativeNzbTransport.releaseReport(response.status, raw))
                     if (response.status == 422 && result.opt("error") == "selection_unmatched")
                         throw NativeNzbTransport.SelectionUnmatched()
-                    if (response.status != 200) throw NativeNzbTransport.Unavailable(NativeNzbTransport.engineReason(result))
+                    if (response.status != 200) throw NativeNzbTransport.engineFailure(response.status, result, covered)
                     if (health) missingParts = NativeNzbTransport.selectedMissingParts(raw)
                     checkNotNull(response.lease)
                     NativeNzbPlayback("$origin/nzb/stream?key=${result.getString("key")}", operation,

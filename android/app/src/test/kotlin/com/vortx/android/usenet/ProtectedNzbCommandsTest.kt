@@ -394,6 +394,27 @@ class ProtectedNzbCommandsTest {
         } finally { trial.scope.cancel() }
     }
 
+    @Test fun onlyTheExactAuthorisedSavedListCanSupplyAProtectedFailureReceipt() = runBlocking {
+        val trial = Trial()
+        val fake = Fake()
+        val runtime = trial.runtime { fake.adapter() }
+        val hash = "a".repeat(64)
+        try {
+            val session = requireNotNull(runtime.await())
+            fake.command = { """{"kind":"reply","status":502,"body":{"error":"missing_on_every_provider","postHash":"$hash"}}""" }
+            for (servers in listOf(trial.servers + trial.servers, listOf("nntps://other.invalid:563/4"), trial.servers)) {
+                val heard = mutableListOf<NativeNzbTransport.ReleaseReport>()
+                val failure = runCatching {
+                    session.create(Route.SAVED, trial.urls, servers, NativeNzbTransport.Selection(),
+                        { true }, { heard += it }, { true }, 5_000)
+                }.exceptionOrNull() as NativeNzbTransport.Unavailable
+                val exact = servers == trial.servers
+                assertEquals(if (exact) hash else null, failure.coveredPost)
+                assertEquals(exact, heard.singleOrNull()?.missingOnEveryProvider == true)
+            }
+        } finally { runtime.stop(); runtime.settle(); trial.scope.cancel() }
+    }
+
     @Test fun disablingTheGateBeforeAReplySuppressesBothMediaAndReleaseEvidence() = runBlocking {
         val trial = Trial()
         val f = Fake()
@@ -459,7 +480,8 @@ class ProtectedNzbCommandsTest {
                 withProviderPlay({ true }) {
                     NativeNzbRouting.resolve(trial.urls, emptyList(), trial.servers, null, true,
                         protectedLocal = true, isCurrent = { trial.enabled },
-                        local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
+                        local = { _, _ -> throw NativeNzbTransport.engineFailure(502,
+                            JSONObject().put("error", "missing_on_every_provider").put("postHash", "a".repeat(64)), true) },
                         claimFallbackCreate = { claims++; true }, releaseFallbackCreate = { releases++ },
                         torBox = { _, allowed ->
                             assertTrue(allowed)

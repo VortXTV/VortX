@@ -74,7 +74,10 @@ object StreamRanking {
 
     /// What this device remembers about a usenet row, null for any other row or a release it never tried.
     fun releaseVerdict(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): UsenetReleaseMemory.Verdict? =
-        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)
+        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)?.takeUnless {
+            // A saved-only lookup may have answered a different row sharing this link.
+            it == UsenetReleaseMemory.Verdict.DEAD && s.usenetServers.isNotEmpty()
+        }
 
     /// The row labels for what this device remembers about a usenet release.
     const val RELEASE_DEAD_LABEL = "Unavailable"

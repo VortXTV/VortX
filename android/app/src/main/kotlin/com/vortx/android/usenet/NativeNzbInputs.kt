@@ -1,5 +1,6 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.engine.PublicAddressPolicy
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
@@ -56,16 +57,42 @@ internal object NativeNzbInputs {
         return (0 until array.length()).map { array.opt(it) as? String ?: throw IllegalArgumentException("Invalid Usenet array entry") }
     }
 
-    /** Plain anonymous NNTP remains valid. Any user info, including an empty or encoded login, requires TLS. */
-    fun eligibleServers(values: List<String>): List<String> = servers(values).filter { raw ->
-        val endpoint = uri(raw)
-        endpoint.rawUserInfo == null || endpoint.scheme.equals("nntps", ignoreCase = true)
+    /** A literal refusal is final. Hostnames still have to pass the transport's dial checks. */
+    fun permittedHost(raw: String): Boolean {
+        val host = raw.trim().removeSurrounding("[", "]").lowercase(Locale.ROOT).trimEnd('.')
+        if (host.isBlank() || host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return false
+        return runCatching { PublicAddressPolicy.requireLiteralPublicOrHostname(host) }.isSuccess
+    }
+
+    private fun plainLogin(endpoint: URI) =
+        endpoint.rawUserInfo != null && !endpoint.scheme.equals("nntps", ignoreCase = true)
+
+    fun hasPlainLogin(values: List<String>) = values.any { runCatching { plainLogin(uri(it)) }.getOrDefault(false) }
+
+    /** Keep authorised backups in the original order, including duplicates. Transport still requires all. */
+    fun eligibleServers(values: List<String>): List<String> {
+        require(values.size <= MAX_SERVERS) { "Too many NNTP servers" }
+        return values.filter { raw ->
+            runCatching {
+                val endpoint = uri(servers(listOf(raw)).single())
+                !plainLogin(endpoint) && permittedHost(endpoint.host)
+            }.getOrDefault(false)
+        }
+    }
+
+    /** The legacy Kotlin resolver never tries add-on NNTP and supplies no provider coverage receipt. */
+    fun cloudOnly(read: UsenetProviderRead?, addon: List<String>): Boolean = addon.isEmpty() && when (read) {
+        is UsenetProviderRead.Available -> read.servers.enabledServers.isEmpty()
+        is UsenetProviderRead.UnavailableOrCorrupt -> false
+        is UsenetProviderRead.Missing, null -> true
     }
 
     fun savedLoginBlock(read: UsenetProviderRead?): UsenetLoginBlock? = when (read) {
         is UsenetProviderRead.UnavailableOrCorrupt -> UsenetLoginBlock.STORE_UNAVAILABLE
-        is UsenetProviderRead.Available -> UsenetLoginBlock.TLS_REQUIRED.takeIf {
-            read.servers.enabledServers.any { !it.isValid }
+        is UsenetProviderRead.Available -> when {
+            read.servers.enabledServers.any { !it.useSSL } -> UsenetLoginBlock.TLS_REQUIRED
+            read.servers.enabledServers.any { savedEndpoint(it) == null } -> UsenetLoginBlock.STORE_UNAVAILABLE
+            else -> null
         }
         is UsenetProviderRead.Missing, null -> null
     }
@@ -73,17 +100,23 @@ internal object NativeNzbInputs {
     fun saved(values: List<UsenetProviderServer>): List<String> {
         val enabled = values.filter { it.enabled }
         require(enabled.size <= MAX_SERVERS && enabled.all { it.isReadable }) { "Invalid saved NNTP server" }
-        return servers(enabled.filter { it.useSSL }.map { server ->
+        return enabled.mapNotNull(::savedEndpoint)
+    }
+
+    /** A readable saved login may still exceed the wire limits. Reject only that attempt. */
+    fun savedEndpoint(server: UsenetProviderServer): String? {
+        if (!server.isValid || !permittedHost(server.host) || server.username.length > 1024 ||
+            server.password.length > 1024) return null
+        return runCatching {
             val user = encode(server.username)
             val password = encode(server.password)
-            "nntps://$user:$password@${server.host.trim()}:${server.port}/${server.maxConnections}"
-        })
+            servers(listOf("nntps://$user:$password@${server.host.trim()}:${server.port}/${server.maxConnections}")).single()
+        }.getOrNull()
     }
 
     /** A subset can play, but cannot prove that the release is missing everywhere. */
     fun lookupServers(values: List<UsenetProviderServer>): List<String> =
-        if (values.any { it.enabled && !it.isValid }) emptyList()
-        else runCatching { saved(values) }.getOrDefault(emptyList())
+        runCatching { saved(values) }.getOrNull()?.takeIf { it.size == values.count { row -> row.enabled } }.orEmpty()
 
     private fun uri(raw: String): URI {
         require(raw.isNotEmpty() && raw.length <= 8192 && raw.none { it.isWhitespace() || it.isISOControl() }) { "Invalid Usenet URL" }

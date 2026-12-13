@@ -282,6 +282,38 @@ class TorBoxUsenetWaitTest {
         }
     }
 
+    @Test fun omittedAddonOnLegacyAndUnavailableNativeAreReuseOnlyEvenOnExplicitPlay() = runBlocking {
+        for (native in listOf(false, true)) for (cached in listOf(false, true)) {
+            fixture.reset()
+            val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash,
+                usenetServers = listOf("nntps://news.invalid:563/4"))
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native)
+            suspend fun explicit() = withProviderPlay({ true }) {
+                coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = if (cached) setOf(fixture.nzb) else null,
+                    permitsUsenetFallbackCreate = true)
+            }
+            fixture.readyAt = 1
+            assertNull(runCatching { explicit() }.getOrNull())
+            assertEquals(0, fixture.creates.get())
+            fixture.listed = true
+            assertEquals("https://cdn.fixture.invalid/video.mkv", explicit()?.url)
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
+    @Test fun cloudOnlyExplicitPlayStillStartsExactlyOneJob() = runBlocking {
+        for (native in listOf(false, true)) {
+            fixture.reset()
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native)
+            val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash)
+            fixture.readyAt = 1
+            val play = withProviderPlay({ true }) { coordinator.resolvePlaybackRef(candidate,
+                confirmedUsenetURLs = setOf(fixture.nzb), permitsUsenetFallbackCreate = true) }
+            assertEquals("https://cdn.fixture.invalid/video.mkv", play?.url)
+            assertEquals(1, fixture.creates.get())
+        }
+    }
+
     @Test fun automaticCloudPicksOnlyReuseAnExistingJobEvenWithACacheHint() = runBlocking {
         val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys)
         val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash)
@@ -632,18 +664,21 @@ class TorBoxUsenetWaitTest {
     fun routingGivesTheClaimBackWhenTheTorBoxLegFails() = runBlocking {
         val released = CopyOnWriteArrayList<String>()
         val result = runCatching {
-            NativeNzbRouting.resolve(
-                mirrors = listOf("https://indexer.invalid/get/1"), addonServers = emptyList(),
-                savedServers = listOf("nntps://news.invalid:563/4"), confirmedCached = null, torBoxConfigured = true,
-                isCurrent = { true },
-                local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
-                torBox = { _, allowCreate ->
-                    assertTrue(allowCreate)
-                    throw DebridResolver.DebridException.Provider("TorBox rejected the Usenet create request")
-                },
-                claimFallbackCreate = { true },
-                releaseFallbackCreate = { url -> released += url },
-            )
+            withProviderPlay({ true }) {
+                NativeNzbRouting.resolve(
+                    mirrors = listOf("https://indexer.invalid/get/1"), addonServers = emptyList(),
+                    savedServers = listOf("nntps://news.invalid:563/4"), confirmedCached = null, torBoxConfigured = true,
+                    isCurrent = { true },
+                    local = { _, _ -> throw NativeNzbTransport.engineFailure(502,
+                        JSONObject().put("error", "missing_on_every_provider").put("postHash", fixture.hash.repeat(2)), true) },
+                    torBox = { _, allowCreate ->
+                        assertTrue(allowCreate)
+                        throw DebridResolver.DebridException.Provider("TorBox rejected the Usenet create request")
+                    },
+                    claimFallbackCreate = { true },
+                    releaseFallbackCreate = { url -> released += url },
+                )
+            }
         }
         assertTrue(result.isFailure)
         assertEquals(listOf("https://indexer.invalid/get/1"), released)
