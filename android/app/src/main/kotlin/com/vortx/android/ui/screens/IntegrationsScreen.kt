@@ -47,6 +47,7 @@ import com.vortx.android.integrations.TraktAuthException
 import com.vortx.android.model.MirrorSettings
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
+import com.vortx.android.ui.components.TraktListsAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
@@ -210,6 +211,8 @@ fun IntegrationsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                     )
                 },
             )
+
+            if (traktState is ConnectUi.Connected) TraktListsAction()
 
             ProviderCard(
                 name = "SIMKL",
