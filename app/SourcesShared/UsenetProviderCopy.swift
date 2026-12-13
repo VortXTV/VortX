@@ -16,7 +16,7 @@ enum UsenetProviderCopy {
     /// The note for VortX Lite, where saved servers are never used for playback.
     static let liteNote = "VortX Lite plays usenet through TorBox only. It cannot stream from your own usenet servers, so servers saved here are not used for playback on this device. Add a TorBox key under Debrid services to play NZB sources."
 
-    private static let deviceDescription = "Add your own usenet provider servers to play NZB sources on this device, streamed straight from your providers. Enabled servers are tried in list order, and each one can supply the articles the others lack."
+    private static let deviceDescription = "Add your own usenet provider servers to play NZB sources on this device, streamed straight from your providers."
     private static let loginStorage = "Your logins stay on this device in the keychain and are never included in backups or synced."
     private static let debridSeparation = "This is separate from debrid; you can use either or both."
 

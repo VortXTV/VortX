@@ -79,6 +79,11 @@ private enum UsenetNodeRoutingContractTests {
         check("resolver posts the selected local NZB contract and never generic embedded", resolver.contains("StremioServer.usenetEndpoint")
               && resolver.contains("UsenetNodeClient.createStream") && nodeClient.contains("\"nzbUrls\": nzbURLs")
               && !resolver.contains("let base = StremioServer.embedded"))
+        check("the saved server editor offers an explicit backup role and preserves it on add and edit",
+              resolver.contains(".tag(UsenetProviderServer.AutomaticUse.backup)")
+                && resolver.contains("usage = server.usage") && resolver.contains("edited.usage = usage")
+                && resolver.contains("added.usage = usage") && resolver.contains("usage = .unmetered")
+                && resolver.contains("every primary confirms") && resolver.contains("Backups are paused"))
         check("add-on server order is tried before a sequential saved-provider fallback",
               resolver.contains("UsenetRoutingPolicy.localAttempts") && resolver.contains("UsenetRoutingPolicy.firstSuccessful(attempts"))
         check("local Node work is leased to its credential authority", coordinator.contains("runProvider(capture: usenetCapture, revision: usenetRevision)")

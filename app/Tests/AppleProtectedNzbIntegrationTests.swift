@@ -59,6 +59,7 @@ enum MobileProbe {
         var routes: [String] = [], operations: [String] = [], cancels: [String] = []
         var replies: [Int] = []
         var capability: String?
+        var backupCapability: String?
         var gap: String?
         var structural = #"{"missingParts":3}"#
         var eligibility: [String]?
@@ -97,10 +98,14 @@ enum MobileProbe {
                 state.withLock { precondition(!$0.active); $0.launches += 1; $0.active = true }
                 input["serverHome"] = "fixture"
                 let started = abi.answer(json(input), body)
-                guard let version = snapshot.capability else { return started }
+                var fields = ""
+                if let version = snapshot.capability {
+                    fields += #""selectedGapBytes":\#(version),"savedProviderEligibility":\#(version),"#
+                }
+                if let version = snapshot.backupCapability { fields += #""savedProviderBackup":\#(version),"# }
+                guard !fields.isEmpty else { return started }
                 let ack = String(decoding: started!, as: UTF8.self)
-                return Data(ack.replacingOccurrences(of: #""capabilities":{"#,
-                    with: #""capabilities":{"selectedGapBytes":\#(version),"savedProviderEligibility":\#(version),"#).utf8)
+                return Data(ack.replacingOccurrences(of: #""capabilities":{"#, with: #""capabilities":{"# + fields).utf8)
             }
             if op == "stop" {
                 let lost = state.withLock { s in
@@ -148,6 +153,13 @@ enum MobileProbe {
                     precondition(route == "saved" && policy.count == 2 && policy["version"] as? Int == 1)
                 }
                 let ordinals = policy?["byOrdinal"] as? [String]
+                if ordinals?.contains("backup") == true {
+                    precondition(snapshot.capability == "1" && snapshot.backupCapability == "1")
+                    let urls = payload["servers"] as! [String]
+                    precondition(urls.compactMap { URL(string: $0)?.host } ==
+                        ["backup-one.invalid", "blocked.invalid", "first.invalid", "metered.invalid", "backup-two.invalid", "second.invalid"],
+                        "provider order must stay aligned with the eligibility ordinals")
+                }
                 let health = payload["segmentHealth"] as? Bool == true
                 let count = (payload["servers"] as? [String])?.count ?? 0
                 let status = state.withLock { s in
@@ -290,6 +302,83 @@ enum EmbeddedNzbIntegration {
         }
         RemoteConfig.segment.withLock { $0 = false }
         print("PASS saved account restrictions, protected capability versions and selected gap evidence")
+    }
+
+    static func backupChecks(saved: UsenetProviderServer, addon: FixtureStream) async throws {
+        func row(_ host: String, _ usage: UsenetProviderServer.AutomaticUse) -> UsenetProviderServer {
+            var account = saved
+            account.id = UUID().uuidString
+            account.host = host + ".invalid"
+            account.usage = usage
+            return account
+        }
+        guard let role = UsenetProviderServer.AutomaticUse(rawValue: "backup") else { fatalError("missing backup role") }
+        var disabled = row("disabled", role)
+        disabled.enabled = false
+        let first = row("first", .unmetered), backup = row("backup-one", role)
+        let accounts = [backup, row("blocked", .blocked), first, disabled, row("metered", .metered),
+                        row("backup-two", role), row("second", .unmetered)]
+        let capture = CredentialScopeRegistry.shared.capture()
+        precondition(UsenetProviderStore.save(.init(servers: accounts), ownerCapture: capture))
+        guard case .value(let bytes) = Keychain.confirmedString("fixture"),
+              let stored = UsenetProviderServerList.decode(Data(bytes.utf8)) else { fatalError("backup save") }
+        precondition(stored.version == 3 && stored.servers == accounts)
+        let mixed = CoordinatorFixture(savedServers: stored.enabledServers)
+        let local = FixtureStream(usenetURLs: addon.usenetURLs, usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let other: [String?] = [nil, "null", "true", "false", "0", "2", "1.0", "1e0", #""1""#, "{}", "[]"]
+        var versions: [(String?, String?)] = [("1", "1"), (nil, nil)]
+        for value in other { versions.append(("1", value)); versions.append((value, "1")) }
+        for (eligibility, backupCapability) in versions {
+            MobileProbe.state.withLock {
+                $0.capability = eligibility
+                $0.backupCapability = backupCapability
+                $0.gap = nil
+            }
+            VortxNativeServer.startIfNeeded()
+            try await waitFor { VortxNativeServer.publishedPort == 4123 }
+            let before = MobileProbe.snapshot.routes.count
+            let opened = await mixed.resolvedPlaybackRef(for: local, permitsUsenetFallbackCreate: true)
+            let state = MobileProbe.snapshot
+            if eligibility == "1" && backupCapability == "1" {
+                precondition(opened?.usenetRoute == .savedNNTP && state.routes.count == before + 1 &&
+                             state.eligibility == ["backup", "blocked", "unmetered", "metered", "backup", "unmetered"])
+                opened?.nativeUsenetLease?.close()
+                let paused = CoordinatorFixture(savedServers: [backup, row("paused", .metered), disabled])
+                let denied = await paused.resolvedPlaybackRef(for: local)
+                precondition(denied == nil && MobileProbe.snapshot.routes.count == state.routes.count)
+                guard let session = VortxNativeServer.protectedSession, let admission = session.capture(when: { true })
+                    else { fatalError("protected session") }
+                let binding = try await session.binding(for: admission)
+                let body = try JSONSerialization.data(withJSONObject: ["servers": [backup.nntpServerURL, first.nntpServerURL],
+                                                                        "nzbUrls": addon.usenetURLs])
+                let invalid: [(ProtectedNzbControl.Route, [String])] = [
+                    (.addon, ["backup", "unmetered"]), (.saved, ["backup", "blocked"]),
+                    (.saved, ["backup", "unmetered", "backup"]), (.saved, ["Backup", "unmetered"])
+                ]
+                for (route, roles) in invalid {
+                    do {
+                        _ = try await binding.create(route: route, body: body, requested: nil, free: nil, savedEligibility: roles)
+                        preconditionFailure("invalid eligibility reached protected create")
+                    } catch ProtectedNzbControl.Failure.invalid {}
+                }
+                precondition(MobileProbe.snapshot.routes.count == state.routes.count)
+            } else {
+                precondition(opened == nil && state.routes.count == before, "incompatible route received a backup")
+            }
+            let independent = await mixed.resolvedPlaybackRef(for: addon)
+            precondition(independent?.usenetRoute == .addonNNTP && MobileProbe.snapshot.eligibility == nil &&
+                         MobileProbe.snapshot.accountCount == 1)
+            independent?.nativeUsenetLease?.close()
+            let ordinary = await CoordinatorFixture(savedServers: [first, disabled]).resolvedPlaybackRef(for: local)
+            precondition(ordinary?.usenetRoute == .savedNNTP && MobileProbe.snapshot.eligibility == nil &&
+                         MobileProbe.snapshot.accountCount == 1)
+            ordinary?.nativeUsenetLease?.close()
+            await UsenetNodeClient.OperationLease.settleCancels()
+            VortxNativeServer.stopOnBackground()
+            try await waitFor { !MobileProbe.snapshot.active }
+        }
+        precondition(UsenetProviderStore.clear(ownerCapture: capture))
+        print("PASS saved backups require both exact capabilities, a primary and a protected saved route")
     }
 
     static func main() async throws {
@@ -582,6 +671,7 @@ enum EmbeddedNzbIntegration {
         VortxNativeServer.stopOnBackground()
         try await waitFor { !MobileProbe.snapshot.active }
         try await usageChecks(saved: saved, addon: stream)
+        try await backupChecks(saved: saved, addon: stream)
         MobileProbe.state.withLock { $0.linked = false }
         VortxNativeServer.startIfNeeded()
         try await waitFor { VortxNativeServer.statusDescription.contains("unavailable") }

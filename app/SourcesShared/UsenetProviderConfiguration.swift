@@ -64,11 +64,11 @@ struct UsenetProviderCredentials: Codable, Sendable, Equatable {
 /// never changes afterwards, so enable/disable, reorder, edit (including "leave the password blank to keep
 /// the saved one") and undoable delete all address exactly one server even after renames or host edits.
 ///
-/// ARRAY ORDER IS PRIORITY: the first enabled server in `UsenetProviderServerList.servers` is the primary,
-/// later ones are lower-priority fallbacks handed to the Node engine in the same order.
+/// Array order sets priority within a role. The protected engine reads each enabled account's
+/// role by its original ordinal, even when a backup sits above a primary in the editor.
 struct UsenetProviderServer: Codable, Sendable, Equatable, Identifiable {
     enum AutomaticUse: String, Codable, Sendable {
-        case unmetered, metered, blocked
+        case unmetered, metered, blocked, backup
     }
     static let legacyServerID = "legacy-usenet-provider"
     var id: String
@@ -228,9 +228,14 @@ struct UsenetProviderServerList: Codable, Sendable, Equatable {
                 // never acquire the unrestricted default used by legacy data.
                 guard rows.allSatisfy({ $0["automaticUse"] != nil }),
                       Self.format(for: list.servers) == Self.restrictedVersion else { return nil }
-            } else if list.version != Self.currentVersion { return nil }
+            } else if list.version != Self.currentVersion || list.servers.contains(where: { $0.usage == .backup }) {
+                // Backup has no legacy representation. V3 requires every role and pre-backup
+                // readers reject the unfamiliar enum case instead of treating it as a primary.
+                return nil
+            }
             return Self(servers: list.servers.map { $0.withUsageField(explicit: false) })
         }
+        guard object["automaticUse"] == nil, object["servers"] == nil else { return nil }
         if let legacy = try? JSONDecoder().decode(UsenetProviderCredentials.self, from: data), legacy.isValid {
             let server = UsenetProviderServer(legacy: legacy)
             guard server.isValid else { return nil }

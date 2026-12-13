@@ -46,6 +46,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
     private let call: Call?
     private var runtime: String?
     private var supportsEligibility = false
+    private var supportsBackup = false
     private var supportsGapBytes = false
     private var owner: Owner?
     private enum Phase { case fresh, active, retired, stopOnly, closed }
@@ -213,6 +214,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
             else { throw Failure.invalid }
             let caps = try Self.checkCapabilities(result.required("capabilities"))
             supportsEligibility = caps["savedProviderEligibility"] == Data("1".utf8)
+            supportsBackup = caps["savedProviderBackup"] == Data("1".utf8)
             supportsGapBytes = caps["selectedGapBytes"] == Data("1".utf8)
             // Never stop an unverified identifier from a rejected launch.
             runtime = identifier
@@ -343,7 +345,8 @@ final class ProtectedNzbControl: @unchecked Sendable {
             if let savedEligibility {
                 guard supportsEligibility, route == .saved, (1...16).contains(savedEligibility.count),
                       savedEligibility.contains("unmetered"), savedEligibility.contains(where: { $0 != "unmetered" }),
-                      savedEligibility.allSatisfy({ ["unmetered", "metered", "blocked"].contains($0) }),
+                      savedEligibility.allSatisfy({ ["unmetered", "metered", "blocked"].contains($0)
+                          || ($0 == "backup" && supportsBackup) }),
                       try OwnerHistoryExactJSON.array(object.required("servers")).count == savedEligibility.count
                 else { throw Failure.invalid }
                 object.set("savedProviderEligibility", try JSONSerialization.data(withJSONObject: [
