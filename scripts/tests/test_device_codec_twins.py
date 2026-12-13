@@ -21,6 +21,8 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+# The helpers sit beside this file, where no ignore rule covers a __pycache__ folder, so none is written.
+sys.dont_write_bytecode = True
 
 import device_codec_oracle as o  # noqa: E402
 import device_codec_rules as r  # noqa: E402
