@@ -898,11 +898,20 @@ enum StreamRanking {
 
     /// Automatic episode continuity only. Unknown and multi-audio claims stay viable; a positive
     /// single foreign-audio claim cannot outrank them through an add-on, release, or saved pin.
+    /// A release counts as foreign only when both readings agree: the whole text's tags, and the reading the
+    /// source list ranks, filters and labels with (streamTechnicalTags). So binge never drops a release the
+    /// list showed as fine, and the second reading can only remove a rejection, never add one.
     static func continuityLanguageMismatch(_ stream: CoreStream, desired: String?) -> Bool {
         guard let desired else { return false }
         let code = AudioLanguagePolicy.canonical(desired)
         guard langTokens[code] != nil else { return false }
-        var tags = technicalTags(qualityText(stream))
+        return continuityLanguageMismatch(tags: technicalTags(qualityText(stream)), code: code)
+            && continuityLanguageMismatch(tags: streamTechnicalTags(stream), code: code)
+    }
+
+    /// Whether `tags` positively claim exactly one audio language other than `code`.
+    private static func continuityLanguageMismatch(tags text: String, code: String) -> Bool {
+        var tags = text
         // A subtitle label does not advertise an audio track (e.g. French audio + English subs).
         let codes = "english|eng|en|french|fra|fre|fr|japanese|jpn|ja|spanish|spa|es|german|ger|deu|de"
         if let subtitles = regex("(?:(?:" + codes + ")\\s+(?:subtitles?|subs?|cc)\\b|\\b(?:subtitles?|subs?)\\s*[:=]\\s*(?:" + codes + ")\\b)") {
