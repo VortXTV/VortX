@@ -3,8 +3,10 @@
 
 Serves the two synthetic episodes in --root with byte ranges on 127.0.0.1 only. Every request for the second
 episode waits --open-delay seconds before answering, so a cold open is visibly slow and a reused prefetch is not.
-/ep3.mkv serves the second episode without the delay, for the modes that end without a handoff. Prints "PORT <n>"
-first, then one "REQUEST" line per request, a probe's /mark-<what> marker included.
+/ep3.mkv serves the second episode without the delay, for the modes that end without a handoff. /gone.mkv is a
+truncated source: it advertises the whole of long.mkv but sends only its first half, then refuses every range at or
+past that cut (503), like a link that stops serving mid-episode. Prints "PORT <n>" first, then one "REQUEST" line per
+request, a probe's /mark-<what> marker included.
 """
 import argparse
 import os
@@ -13,7 +15,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-EPISODES = {"/ep1.mkv": "ep1.mkv", "/ep2.mkv": "ep2.mkv", "/ep3.mkv": "ep2.mkv"}
+EPISODES = {"/ep1.mkv": "ep1.mkv", "/ep2.mkv": "ep2.mkv", "/ep3.mkv": "ep2.mkv", "/gone.mkv": "long.mkv"}
+TRUNCATED = "/gone.mkv"
 
 
 def handler(root, delayed_path, delay, started):
@@ -40,6 +43,12 @@ def handler(root, delayed_path, delay, started):
                 start_text, _, end_text = requested[6:].partition("-")
                 first = int(start_text) if start_text else 0
                 last = min(int(end_text), last) if end_text else last
+            cut = len(body) // 2
+            if path == TRUNCATED and first >= cut:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if first > last:
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{len(body)}")
@@ -55,6 +64,12 @@ def handler(root, delayed_path, delay, started):
                 self.send_header("Content-Range", f"bytes {first}-{last}/{len(body)}")
             self.end_headers()
             try:
+                if path == TRUNCATED:
+                    # The advertised length stays whole; the bytes stop at the cut and the connection closes.
+                    self.wfile.write(chunk[:cut - first])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 self.wfile.write(chunk)
             except (BrokenPipeError, ConnectionResetError):
                 return
