@@ -1,4 +1,5 @@
 import type { Stream } from "./types";
+import type { SourcePreferences } from "./sourcePreferences";
 import type { StreamGroup } from "./addon";
 import type { Settings, SourceSort, SourceType } from "./settings";
 import { torrentsAvailable } from "./desktop";
@@ -1111,10 +1112,88 @@ function csvWords(raw: string): string[] {
     .filter(Boolean);
 }
 
+const negated = (text: string, index: number): boolean =>
+  /(?:^|[^a-z0-9])(?:no|not|without|non)[ ._-]*$/.test(text.slice(Math.max(0, index - 24), index));
+const LOW_QUALITY_TAG = /(?<![a-z0-9])(?:hd[ ._-]?cam(?:[ ._-]?rip)?|cam[ ._-]?rip|hd[ ._-]?ts|tele[ ._-]?(?:sync|cine)|screener|workprint|sdtv|(?:240|360|480|540|576)[pi]|[0-9]{3,5}\s*[x×]\s*(?:240|360|480|540|576)[pi]?)(?![a-z0-9])/g;
+const SHORT_QUALITY_TAG = /(?<![a-z0-9])(?:sd|cam|ts|tc|scr|wp)(?![a-z0-9])/g;
+const RELEASE_START = /(?<![a-z0-9])(?:(?:19|20)\d\d|(?:2160|1440|1080|720|576|540|480|360|240)[pi]|4k|uhd)(?![a-z0-9])/;
+
+/** Automatic choices only. Short markers inside a title, a .ts container, a size and SDR are not release tags. */
+export function automaticQualityAllowed(stream: Stream): boolean {
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string") continue;
+    const text = withoutRowNoise(field.toLowerCase().replace(/\.ts(?=\.[a-z0-9])/g, " ts")).trim();
+    for (const tag of text.matchAll(LOW_QUALITY_TAG)) if (!negated(text, tag.index)) return false;
+    const start = text.search(RELEASE_START);
+    for (const tag of text.matchAll(SHORT_QUALITY_TAG)) {
+      if (negated(text, tag.index)) continue;
+      const rest = text.slice(tag.index + tag[0].length);
+      const technical = start >= 0 ? tag.index >= start : !rest;
+      if (technical || /^[ ._-]+(?:2160|1440|1080|720)p\b/.test(rest)) return false;
+    }
+  }
+  return true;
+}
+
+/** Keep missing details distinct from a zero-byte file, a transfer rate or a language match. */
+function statedSizeGB(stream: Stream): number | null {
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string") continue;
+    const text = withoutRowNoise(field.toLowerCase());
+    // Grouped thousands may use a narrow or non-breaking space. An incomplete
+    // grouping is uncertain, never a smaller size made from its trailing digits.
+    const match = text.match(/(?<![a-z0-9,+-])(?<!\d[._'’])((?:\d{1,3}(?:\p{Zs}\d{3}){1,2}|\d+)(?:\.\d+)?)\s*([mg])i?b(?![a-z0-9]|\s*\/)/u);
+    if (!match || /\d\p{Zs}+$/u.test(text.slice(0, match.index))) continue;
+    const size = Number(match[1].replace(/\p{Zs}/gu, "")) / (match[2] === "m" ? 1024 : 1);
+    if (size > 0 && size <= SIZE_SORT_CEILING_GB) return size;
+  }
+  return null;
+}
+
+// Read fields independently. A quality in the add-on name does not turn a movie
+// title into a language label. A flag or subtitle label alone proves no audio.
+const audioLabels = LANGUAGE_TOKENS.flatMap(([code, tokens]) => tokens
+  .filter(token => !SUBTITLE_CONTEXT_TOKENS.has(token) && !flagCount(token) && token !== "dublado")
+  .map(token => ({ code, pattern: boundedPattern(escapeRegExp(token)) })));
+
+const SUBTITLE_LABEL = boundedPattern("(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado|中字|字幕|简体|繁體");
+const AUDIO_LABEL = boundedPattern("audio|dubbed");
+
+function statedAudio(stream: Stream): Set<string> {
+  const languages = new Set<string>();
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string") continue;
+    const clean = withoutRowNoise(field.toLowerCase());
+    const hasSubtitleList = SUBTITLE_LABEL.test(clean);
+    for (const label of clean.split(/[·|•\n]+|(?=\b(?:audio|subs?|subtitles?)\s*:)/)) {
+      const text = label.trim();
+      const start = text.search(RELEASE_START);
+      const audio = text.search(AUDIO_LABEL);
+      const tags = start < 0 ? text : text.slice(audio >= 0 ? Math.min(start, audio) : start);
+      if (!tags || SUBTITLE_LABEL.test(tags) || (hasSubtitleList && !AUDIO_LABEL.test(tags))) continue;
+      const explicit = start >= 0 || AUDIO_LABEL.test(tags);
+      for (const { code, pattern } of audioLabels) {
+        const match = pattern.exec(tags);
+        if (match && (explicit || match[0] === tags) && !negated(tags, match.index)) languages.add(code);
+      }
+    }
+  }
+  return languages;
+}
+
+export interface UnknownEffects {
+  before: number;
+  after: number;
+  quality: number;
+  size: number;
+  audio: number;
+}
+
 /** Apply the user's Streams settings (filters) to the raw add-on responses, before ranking/grouping.
  *  Returns groups with the same shape but pruned `streams`. Filters that only make sense for torrents
  *  (dead-torrent, direct-links-only) still run so the surfaced/greyed torrent list honours them too. */
-export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGroup[] {
+export function applyStreamFilters(groups: StreamGroup[], s: Settings,
+  local?: SourcePreferences, effects?: UnknownEffects): StreamGroup[] {
   // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words. Any one
   // Hide word hides a source and any one Require word keeps it, as the Apple and Android apps read the same
   // synced words (the Require field is "Only words" there).
@@ -1124,6 +1203,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
   const hidePattern = patterns ? userPattern(s.hideWords) : null;
   const needPattern = patterns ? userPattern(s.requireWords) : null;
   const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
+  const supportedLanguage = !!viewerLang && LANGUAGE_TOKENS.some(([code]) => code === viewerLang);
   const filterOne = (stream: Stream): boolean => {
     const t = qualityText(stream);
     if (s.directLinksOnly && isTorrent(stream)) return false;
@@ -1138,20 +1218,36 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
       if (r !== null && r > s.maxQuality) return false;
     }
     if (s.maxFileSizeGB) {
-      const gb = sizeGB(t);
+      const gb = local?.hideUnknownSize ? statedSizeGB(stream) ?? 0 : sizeGB(t);
       if (gb > 0 && gb > s.maxFileSizeGB) return false;
     }
     if (s.minResolution) {
       const r = resolutionOf(stream);
       if (r !== null && r < s.minResolution) return false; // a floor on stated quality; unstated is kept
     }
-    if (s.hideUnknownResolution && resolutionOf(stream) === null) return false;
-    if (s.preferredAudioOnly && singleForeignAudio(stream, t, viewerLang)) return false;
+    const languages = local?.hideUnknownAudio ? statedAudio(stream) : null;
+    if (supportedLanguage && (languages
+      ? languages.size === 1 && !languages.has(viewerLang)
+      : singleForeignAudio(stream, t, viewerLang))) return false;
     if (hide.length && hide.some((w) => t.includes(w))) return false;
     if (need.length && !need.some((w) => t.includes(w))) return false;
     if (hidePattern?.test(t)) return false;
     if (needPattern && !needPattern.test(t)) return false;
-    return true;
+
+    // Measure each enabled check against the same playable set. A row missing
+    // two fields counts against both, but leaves the result only once.
+    const quality = s.hideUnknownResolution && resolutionOf(stream) === null;
+    const size = local?.hideUnknownSize && statedSizeGB(stream) === null;
+    const audio = languages?.size === 0;
+    const keep = !quality && !size && !audio;
+    if (effects && isPlayable(stream)) {
+      effects.before++;
+      if (quality) effects.quality++;
+      if (size) effects.size++;
+      if (audio) effects.audio++;
+      if (keep) effects.after++;
+    }
+    return keep;
   };
   return groups.map((g) => ({ ...g, streams: g.streams.filter(filterOne) }));
 }

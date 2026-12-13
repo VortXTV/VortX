@@ -10,6 +10,9 @@ const aliases: Record<string, string> = {
   "Streams": "stream filters",
   "source-move": "source order priority reorder ranking orden de fuentes ordre des sources",
   "toggle-addon-order": "addon add-on order",
+  "toggle-auto-quality": "automatic playback quality autoplay SD cam",
+  "toggle-unknown-size": "missing unknown file size",
+  "toggle-unknown-audio": "missing unknown audio language",
   "toggle-keyword-patterns": "regex regular expressions",
   "set-sub-color": "font colour text",
   "set-sub-edge": "outline box shadow",
@@ -43,7 +46,7 @@ const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"
 
 function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
   if (!key) return "";
-  if (key === "forget-usenet-releases") return "This profile on this browser";
+  if (["forget-usenet-releases", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"].includes(key)) return "This profile on this browser";
   if (profile.has(key)) return "This profile";
   if (signedIn && (key === "set-preset" || key === "account-sync")) return "Account and this browser";
   if (signedIn && (shared.has(key) || (accountProfiles && accountOverrides.has(key)))) return "Account";

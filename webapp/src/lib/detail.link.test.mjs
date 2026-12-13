@@ -24,6 +24,7 @@ const mocks = {
     export const cwResumeId=()=>null; export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
+  "../lib/sourcePreferences": "export const sourcePreferences=()=>globalThis.linkFixture.checks??{};",
   "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en"};
     export const getSettings=()=>({...base}); export const updateSettings=()=>{};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
@@ -391,4 +392,21 @@ test("a link opens through the same title page path as any other open, for the a
   assert.equal(opens.length, 1, "one way onto the title page");
   const detailCase = main.slice(main.indexOf('case "detail": {'));
   assert.match(detailCase.slice(0, 300), /await openDetail\(host, addons, route\.type, route\.id\);/);
+});
+
+test("a guarded link lands on the manual chooser and retains its time until a viewer picks a source", async () => {
+  const f = fixture({ streams: async id => [{ ...sourcesFor(id)[0], streams: [{ url: "https://media.invalid/sd", name: "480p" }] }] });
+  f.checks = { guardAutoQuality: true };
+  const host = overlay("#/watch/movie/tt5?t=95&play=1", { tv: true });
+  try {
+    await openDetail(host, [], "movie", "tt5"); await flush();
+    assert.equal(playButton(host), null);
+    assert.equal(focusedIn(host), host.querySelector('[data-action="toggle-sources"]'));
+    await press(host, '[data-action="toggle-sources"]');
+    assert.deepEqual(addressChanges, []);
+    assert.equal(f.played.length, 0);
+    await press(host, '[data-action="play-stream"]');
+    assert.equal(f.played[0].options.startSeconds, 95);
+    assert.equal(addressChanges.length, 1);
+  } finally { cleanUp(host); }
 });

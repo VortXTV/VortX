@@ -23,6 +23,7 @@ const mocks = {
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
+  "../lib/sourcePreferences": "export const sourcePreferences=()=>globalThis.detailLocal??{};",
   "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0};
     export const getSettings=()=>({...base,...(globalThis.detailSettings??{})});
     export const updateSettings=(patch)=>{globalThis.detailSettings={...(globalThis.detailSettings??{}),...patch};};`,
@@ -600,4 +601,122 @@ test("the next episode cannot reuse the mirror just watched after it drops its f
   assert.equal(f.played.length, 1);
   assert.ok(host.querySelector('[data-action="play-stream"]'));
   closeDetail();
+});
+
+test("automatic quality check applies to Watch, preparation and Next, preserving manual rows", async t => {
+  globalThis.detailLocal = { guardAutoQuality: true };
+  globalThis.detailSettings = { preferredQuality: 720 };
+  t.after(() => { closeDetail(); delete globalThis.detailLocal; delete globalThis.detailSettings; });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(id => [addon("a", row(id, "480p"), ...(id.endsWith(":1") ? [row(id, "1080p")] : []))]);
+  const host = newHost();
+  await watchEpisode(host, 1);
+  assert.equal(f.played[0].url, row("tt7:1:1", "1080p").url);
+  assert.match(host.textContent, /1 of 2 pass the automatic quality check/);
+  firstFrame(f, 0, 720, 480);
+  f.played[0].options.onPrepareNextEpisode(); await flush();
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.played.length, 1);
+  assert.match(host.textContent, /No source passes the automatic quality check/);
+  t.mock.timers.tick(100);
+  assert.match(statusRegion().textContent, /SD and cinema/);
+  assert.equal(host.querySelector('[data-action="play-best"]'), null);
+  await action("play-best");
+  assert.equal(f.played.length, 1);
+  await handleDetailClick(host.querySelector('[data-action="play-stream"]'));
+  assert.equal(f.played[1].url, row("tt7:1:2", "480p").url);
+});
+
+test("automatic guard excludes a tagged mirror even when it shares the exact media file", async t => {
+  globalThis.detailLocal = { guardAutoQuality: true };
+  t.after(() => { closeDetail(); delete globalThis.detailLocal; });
+  const file = (id, label) => ({ ...proved(id, label), infoHash: "a".repeat(40), fileIdx: 2 });
+  const good = file("one", "1080p English cached"), mirror = file("two", "1080p English cached"),
+    cam = file("bad", "1080p English cached HDcam");
+  const f = fixture(() => [addon("a", good, cam, mirror)]);
+  await watchEpisode(newHost(), 1);
+  assert.deepEqual(f.played[0].options.fallbacks, [good.url, mirror.url]);
+  assert.equal(f.played[0].options.continuity.automatic(), true);
+  globalThis.detailLocal.hideUnknownSize = true;
+  assert.equal(f.played[0].options.continuity.automatic(), false, "newly excluded rows cannot re-enter during recovery");
+});
+
+test("a manual quality choice can start an SD source even when no automatic source remains", async t => {
+  globalThis.detailLocal = { guardAutoQuality: true };
+  t.after(() => { closeDetail(); delete globalThis.detailLocal; });
+  const f = fixture(id => [addon("a", row(id, "480p"))]);
+  const host = newHost();
+  await watchEpisode(host, 1);
+  assert.equal(f.played.length, 0);
+  assert.match(host.textContent, /No source passes the automatic quality check/);
+  await action("toggle-picker");
+  await handleDetailClick(host.querySelector('[data-action="picker-tier"]'));
+  await handleDetailClick(host.querySelector('[data-action="play-variant"]'));
+  assert.equal(f.played[0].url, row("tt7:1:1", "480p").url);
+});
+
+test("stated fields preview counts only playable rows after other saved filters, with overlap", async t => {
+  globalThis.detailLocal = { hideUnknownSize: true, hideUnknownAudio: true };
+  globalThis.detailSettings = { hideWords: "discard", hideUnknownResolution: true };
+  t.after(() => { closeDetail(); delete globalThis.detailLocal; delete globalThis.detailSettings; });
+  const f = fixture(id => [addon("a", { externalUrl: "https://example.invalid" }, row(id, "discard"),
+    row(id, "1080p 2 GB"), row(id, "2160p", { description: "" }), row(id, "Unknown", { description: "" }))]);
+  const host = newHost();
+  await watchEpisode(host, 1);
+  assert.equal(f.played[0].url, row("tt7:1:1", "1080p 2 GB").url);
+  assert.match(host.textContent, /1 of 3 pass the stated details filters/);
+  assert.match(host.textContent, /quality 1.*file size 2.*audio language 2.*overlap/i);
+  await action("toggle-sources");
+  assert.equal(host.querySelectorAll('[data-action="play-stream"]').length, 1);
+  await action("show-filtered");
+  assert.equal(host.querySelectorAll('[data-action="play-stream"]').length, 4);
+  await action("play-best");
+  assert.equal(f.played[1].url, f.played[0].url, "revealing rows cannot bypass saved filters for Watch");
+});
+
+test("fully hidden rows still explain missing details and can be revealed manually", async t => {
+  globalThis.detailLocal = { hideUnknownSize: true };
+  t.after(() => { closeDetail(); delete globalThis.detailLocal; });
+  const f = fixture(id => [addon("a", row(id, "1080p"))]);
+  const host = newHost();
+  await watchEpisode(host, 1);
+  assert.equal(f.played.length, 0);
+  assert.match(host.textContent, /0 of 1 pass the stated details filters/);
+  await handleDetailClick(host.querySelector('[data-action="show-filtered"]'));
+  await handleDetailClick(host.querySelector('[data-action="play-stream"]'));
+  assert.equal(f.played.length, 1);
+});
+
+test("default-off guard leaves SD playable and the Watch label follows the actual preferred quality", async t => {
+  globalThis.detailSettings = { preferredQuality: 720 };
+  t.after(() => { closeDetail(); delete globalThis.detailSettings; });
+  const f = fixture(id => [addon("a", row(id, "480p"), row(id, "1080p"))]);
+  const host = newHost();
+  await watchEpisode(host, 1);
+  assert.equal(f.played[0].url, row("tt7:1:1", "480p").url);
+  assert.match(host.querySelector('[data-action="play-best"]').textContent, /480p/);
+  assert.doesNotMatch(host.textContent, /automatic quality check/);
+});
+
+test("a quality button cannot play another row after a newly enabled filter reindexes its tier", async t => {
+  globalThis.detailLocal = {};
+  t.after(() => { closeDetail(); delete globalThis.detailLocal; });
+  const before = row("original", "1080p Remux"), after = row("replacement", "1080p WEB 4 GB");
+  const f = fixture(() => [addon("a", before, after)]);
+  const host = newHost();
+  await openDetail(host, [], "series", series.id);
+  await action("open-episode", { videoId: "tt7:1:1" }); await flush();
+  await action("toggle-picker");
+  await handleDetailClick(host.querySelector('[data-action="picker-tier"]'));
+  const chosen = host.querySelector('[data-action="play-variant"]');
+  assert.match(chosen.textContent, /Remux/i);
+  globalThis.detailLocal.hideUnknownSize = true;
+  await handleDetailClick(chosen);
+  assert.equal(f.played.length, 0);
+  const fresh = host.querySelector('[data-action="play-variant"]');
+  assert.match(fresh.textContent, /WEB/);
+  await handleDetailClick(chosen);
+  assert.equal(f.played.length, 0, "a retired control cannot act on another draw");
+  await handleDetailClick(fresh);
+  assert.equal(f.played[0].url, after.url);
 });

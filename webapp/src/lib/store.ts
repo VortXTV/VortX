@@ -87,6 +87,18 @@ export function profileLocalKey(base: string): string | null {
   return scopedKey(base);
 }
 
+/** Bind the local checks to one positively selected viewer, without navigation's owner fallback. */
+export function sourcePreferenceProfile(accountId?: string) {
+  const view = nativeProjection;
+  if (nativeBlockedScope || (view && (!accountId || view.scope !== `account.${accountId.toLowerCase()}`))) return null;
+  const selected = profileStore.savedPosterProfile(view?.scope ?? "");
+  if (!selected || !view) return selected;
+  const matches = view.profiles.filter(row => row.id === selected.id);
+  const profile = matches[0];
+  return matches.length === 1 && profile.binding && profile.binding === selected.binding &&
+    !profile.pending && !profile.kids && !profile.locked ? selected : null;
+}
+
 // The installed-add-on store. The web client has no account engine (that is the native app's job), so
 // it keeps the list of installed add-on transport URLs in localStorage and resolves their manifests
 // on boot. Cinemeta is always present so Home and Detail work out of the box; the user adds stream
