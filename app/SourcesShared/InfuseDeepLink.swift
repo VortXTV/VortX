@@ -8,6 +8,12 @@ import Foundation
 enum InfuseDeepLink {
     private static let fallbackExtension = "mkv"
 
+    /// Infuse accepts a fetchable subtitle URL. The player's mounted files, add-on receipts and
+    /// community tracks grant local playback only. Embedded tracks stay inside the original media.
+    static func captionNotice(selected: Bool) -> String? {
+        selected ? "VortX keeps subtitle files private. Choose a track from the video in Infuse." : nil
+    }
+
     /// `startSeconds` becomes Infuse's `position`; `subtitle` becomes `sub`, the subtitle Infuse loads with the
     /// video; `success`/`failure` become `x-success`/`x-error`, the callbacks that bring the viewer and their
     /// stopping point back to VortX.

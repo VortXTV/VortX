@@ -59,6 +59,9 @@ enum InfuseReturnPolicyTests {
               && ExternalSubtitle(url: URL(string: "http://[::1]/sub.vtt")!) == nil
               && ExternalSubtitle(url: URL(string: "data:text/vtt,WEBVTT")!) == nil)
         check("a plain web subtitle is accepted", ExternalSubtitle(url: URL(string: "http://192.168.1.5/en.srt")!) != nil)
+        check("a selected local track gets an honest Infuse explanation without a URL",
+              InfuseDeepLink.captionNotice(selected: true)?.contains("Infuse") == true &&
+              InfuseDeepLink.captionNotice(selected: false) == nil)
         check("garbage starts are dropped", InfuseReturnPolicy.startPosition(.nan) == nil
               && InfuseReturnPolicy.startPosition(-5) == nil && InfuseReturnPolicy.startPosition(1e12) == nil)
         check("handoff keeps the profile in canonical case", handoff.profileID == "8e6a3c1d-0000-4000-8000-000000000001")
@@ -100,6 +103,20 @@ enum InfuseReturnPolicyTests {
               && InfuseReturnPolicy.parse(URL(string: "vortx://infuse-return/../../etc")!, scheme: "vortx") == nil
               && InfuseReturnPolicy.parse(URL(string: "vortx://infuse-return/\(token.uppercased())")!, scheme: "vortx") == nil)
         check("the scheme match ignores case", InfuseReturnPolicy.parse(returned("10"), scheme: "VortX") != nil)
+
+        // A delayed platform rejection can only retire the exact, still unanswered registration.
+        let sibling = InfuseReturnPolicy.makeHandoff(token: String(repeating: "e", count: 32), stream: stream,
+            meta: episode, profileID: handoff.profileID, durationSeconds: 3_000, now: now)
+        var answered = handoff
+        answered.returnedPositionSeconds = 42
+        check("same URL and profile with another callback survive a launch rejection",
+              InfuseReturnPolicy.removingFailed(handoff, from: [sibling, handoff]) == [sibling])
+        check("a stale rejection cannot erase progress or rewrite another pending queue",
+              InfuseReturnPolicy.removingFailed(handoff, from: [answered, sibling]) == nil &&
+              InfuseReturnPolicy.removingFailed(handoff, from: [sibling]) == nil &&
+              InfuseReturnPolicy.removingFailed(handoff, from: [handoff]) == [])
+        check("a failed launch without callback registration has no cleanup authority",
+              InfuseReturnPolicy.removingFailed(nil, from: [sibling]) == nil)
 
         // The pending list.
         func aged(_ seconds: TimeInterval) -> InfuseHandoff {

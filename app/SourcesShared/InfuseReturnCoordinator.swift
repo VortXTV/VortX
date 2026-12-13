@@ -12,36 +12,58 @@ enum InfuseReturnCoordinator {
     private static let retryDelays: [UInt64] = [1, 2, 4, 8, 15, 30]
     private static var retryTask: Task<Void, Never>?
 
+    /// Capture at the synchronous open action. Even a launch with no metadata or pending callback
+    /// must not borrow the viewer who happens to be mounted when the queued task first runs.
+    static func captureViewer() -> @MainActor @Sendable () -> Bool {
+        let owner = CredentialScopeRegistry.shared.ownerMark()
+        let profile = ProfileStore.shared.activeID
+        guard let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return { false } }
+        return {
+            CredentialScopeRegistry.shared.isSameOwner(owner) && ProfileStore.shared.activeID == profile
+                && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+        }
+    }
+
     /// The Infuse link for `stream`, starting at `startSeconds` (the saved resume point when nil), with the
     /// viewer's chosen `subtitle` and the callbacks that report back. Without a title or an active profile
     /// there is nothing to save into, so the link carries no callbacks.
     static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?,
-                          subtitle: ExternalSubtitle? = nil) async -> URL? {
+                          subtitle: ExternalSubtitle? = nil) async -> InfuseLaunch? {
         guard let meta, let profile = ProfileStore.shared.activeID else {
             return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
+                .map { InfuseLaunch(url: $0, registration: nil) }
         }
         // The handoff keeps the resolved address, so it belongs to the owner that started this launch.
         // That owner is captured before the wait below; if it left meanwhile (a sign-out, or another
         // account took the device, even one that handed it back), nothing is kept. The same owner bound
         // again meanwhile still keeps it.
         let owner = CredentialScopeRegistry.shared.ownerMark()
+        guard let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return nil }
         var start = startSeconds
         if start == nil {
             start = await CoreBridge.shared.nativeResumeSeconds(for: meta, target: .capture(core: CoreBridge.shared))
         }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let scheme = TopShelfSnapshot.urlScheme
-        guard CredentialScopeRegistry.shared.isSameOwner(owner),
-              let success = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: true),
+        guard CredentialScopeRegistry.shared.isSameOwner(owner), ProfileStore.shared.activeID == profile,
+              LegacyWatchOwnership.applicationEpochIsCurrent(epoch), !Task.isCancelled else { return nil }
+        guard let success = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: true),
               let failure = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: false) else {
             return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start, subtitle: subtitle)
+                .map { InfuseLaunch(url: $0, registration: nil) }
         }
+        guard let url = InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start, subtitle: subtitle,
+                                              success: success, failure: failure) else { return nil }
         let handoff = InfuseReturnPolicy.makeHandoff(token: token, stream: stream, meta: meta, profileID: profile.uuidString,
                                                      durationSeconds: durationSeconds ?? residentRuntimeSeconds(for: meta), now: Date())
         save(InfuseReturnPolicy.pruned(load() + [handoff], now: Date()))
         DiagnosticsLog.log("infuse", "handoff start=\(InfuseReturnPolicy.startPosition(start) ?? 0) runtime_known=\(handoff.durationSeconds != nil)")
-        return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start, subtitle: subtitle,
-                                      success: success, failure: failure)
+        return InfuseLaunch(url: url, registration: handoff)
+    }
+
+    static func abandon(_ launch: InfuseLaunch) {
+        guard let remaining = InfuseReturnPolicy.removingFailed(launch.registration, from: load()) else { return }
+        save(remaining)
     }
 
     /// The open detail page's runtime for `meta`: a movie's measured duration when it has played here,

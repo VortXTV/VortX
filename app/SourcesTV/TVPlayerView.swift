@@ -4887,16 +4887,36 @@ struct TVPlayerView: View {
         // bare CDN URL whose headers live on mpv); an external player gets neither and cannot
         // replay it, so it would just fail. Hide handoff in that case.
         let handoffEligible = !isTorrentPlayback && (curHeaders?.isEmpty ?? true)
-        if handoffEligible, let url = curURL {
+        if handoffEligible, downloadedPlayback == nil, let url = curURL, url.user == nil, url.password == nil,
+           SourcePlayerChoicePolicy.canHandOffExternally(url: url, isTorrent: false,
+               isUsenet: curDebridRef?.nativeUsenetLease != nil, requestHeaders: curHeaders) {
             let players = ExternalPlayers.menu()
             if !players.isEmpty {
                 rows.append(OptionRow(label: "Play in", isHeader: true))
+                if let notice = InfuseDeepLink.captionNotice(selected: captureSubtitleChoice() != .off) {
+                    rows.append(OptionRow(label: notice, isHeader: true, isStatus: true))
+                }
+                let viewer = playbackMutationTarget, load = coordinator.player?.activeLoadToken
+                let source = sourceSwitchGeneration, episode = episodeSwitchGeneration
+                let current: @MainActor @Sendable () -> Bool = {
+                    !leftPlayback && load != nil && coordinator.player?.activeLoadToken == load &&
+                        curURL == url && sourceSwitchGeneration == source && episodeSwitchGeneration == episode &&
+                        playbackMutationTarget == viewer && viewer.stillOwnsCurrentContext(core: core)
+                }
                 for player in players {
                     rows.append(OptionRow(label: player.name, detail: "›") {
-                        saveProgress(at: currentTime)
-                        coordinator.player?.pause()
+                        guard current() else { return }
                         ExternalPlayers.open(url, in: player, metadata: curMeta, startSeconds: currentTime,
-                                             durationSeconds: duration > 0 ? duration : skipSubmissionFallbackRuntimeSeconds)
+                                             durationSeconds: duration > 0 ? duration : skipSubmissionFallbackRuntimeSeconds,
+                                             isCurrent: current) { launched in
+                            guard current() else { return }
+                            guard launched else {
+                                showEngineNote("Could not open the other player. Playback stays in VortX.")
+                                return
+                            }
+                            saveProgress(at: currentTime)
+                            viewerPause()
+                        }
                         withAnimation { showOptions = false }
                     })
                 }
