@@ -1,6 +1,9 @@
 package com.vortx.android.ratings
 
 import android.content.Context
+import com.vortx.android.imports.MdbListHttpResponse
+import com.vortx.android.imports.MdbListTransport
+import com.vortx.android.imports.MdbListUserLists
 import com.vortx.android.metadata.MetadataProviderKeys
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -94,6 +97,47 @@ object MdbListClient {
             null
         } finally {
             connection?.disconnect()
+        }
+    }
+
+    /**
+     * The production transport for the viewer's own lists ([com.vortx.android.imports.MdbListUserLists]). Only
+     * `https://api.mdblist.com` is ever asked, redirects are refused so the key in the query can never follow one
+     * to another host, nothing is cached, and the body is read up to a hard cap. A transport failure throws an
+     * [IOException], which the caller reports as a network failure. The key is never logged.
+     */
+    internal val userListsTransport: MdbListTransport = MdbListTransport { url -> getForUserLists(url) }
+
+    private suspend fun getForUserLists(url: String): MdbListHttpResponse = withContext(Dispatchers.IO) {
+        if (!MdbListUserLists.isMdbListApi(url)) throw IOException("refused a non MDBList address")
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            useCaches = false
+            instanceFollowRedirects = false
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                val buffer = CharArray(8 * 1024)
+                val out = StringBuilder()
+                while (out.length <= MdbListUserLists.MAX_RESPONSE_CHARS) {
+                    val read = reader.read(buffer)
+                    if (read < 0) break
+                    out.append(buffer, 0, read)
+                }
+                out.toString()
+            }.orEmpty()
+            val headers = connection.headerFields
+                .filterKeys { it != null }
+                .mapNotNull { (name, values) -> values.firstOrNull()?.let { name to it } }
+                .toMap()
+            MdbListHttpResponse(status, headers, body)
+        } finally {
+            connection.disconnect()
         }
     }
 }

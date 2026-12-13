@@ -2,6 +2,8 @@ package com.vortx.android.home
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vortx.android.imports.MdbListMyListsModel
+import com.vortx.android.imports.MdbListUserLists
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -35,16 +37,27 @@ internal data class ImportedListCatalog(
     val requiresConnection: Boolean = false,
 )
 
-/** Process-live registry for public imported lists written under Apple's exact settings key. */
+/**
+ * Process-live registry for public imported lists written under Apple's exact settings key, plus the live rows
+ * read from the viewer's own MDBList lists ([MdbListMyListsModel]). Live rows are memory only: never persisted,
+ * never in a backup, and never painted on a Kids profile.
+ */
 internal class ImportedCatalogs private constructor(context: Context) {
     private val prefs = context.applicationContext
         .getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
     private val _catalogs = MutableStateFlow(read())
-    val catalogs: StateFlow<List<ImportedListCatalog>> = _catalogs.asStateFlow()
+    private val _live = MutableStateFlow<List<ImportedListCatalog>>(emptyList())
+    private val _visible = MutableStateFlow(_catalogs.value)
+    val catalogs: StateFlow<List<ImportedListCatalog>> = _visible.asStateFlow()
 
     // Keep a strong reference for the process lifetime. Android otherwise weakly retains preference listeners.
     private val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == KEY) _catalogs.value = read()
+        if (key == KEY) {
+            _catalogs.value = read()
+            publish()
+        } else if (key == ProfileStore.ACTIVE_KIDS_KEY) {
+            publish()
+        }
     }
 
     init {
@@ -54,8 +67,28 @@ internal class ImportedCatalogs private constructor(context: Context) {
         if (raw != null && raw.trim() != ImportedCatalogCodec.encode(durable)) persist(durable)
     }
 
+    /** Replace the live MDBList rows. Only [MdbListMyListsModel] calls this. */
+    @Synchronized
+    fun publishMdbListLive(rows: List<ImportedListCatalog>) {
+        _live.value = rows.filter { isMdbListLive(it.id) }
+            .mapNotNull(ImportedCatalogCodec::validate)
+            .map { it.copy(requiresConnection = false) }
+        publish()
+    }
+
+    /** Stored rows first, then live MDBList rows unless a pasted row already shows the same list. */
+    @Synchronized
+    private fun publish() {
+        val stored = _catalogs.value
+        val kids = prefs.getBoolean(ProfileStore.ACTIVE_KIDS_KEY, false)
+        val sources = stored.mapTo(hashSetOf(), ImportedListCatalog::sourceUrl)
+        val live = if (kids) emptyList() else _live.value.filterNot { it.sourceUrl in sources }
+        _visible.value = stored + live
+    }
+
     @Synchronized
     fun register(catalog: ImportedListCatalog): Boolean {
+        if (isMdbListLive(catalog.id)) return false
         val validated = ImportedCatalogCodec.validate(catalog) ?: return false
         if (validated.requiresConnection || validated.items.isEmpty()) return false
         val next = _catalogs.value
@@ -68,7 +101,14 @@ internal class ImportedCatalogs private constructor(context: Context) {
     }
 
     @Synchronized
-    fun remove(id: String) = persist(_catalogs.value.filterNot { it.id == id })
+    fun remove(id: String) {
+        if (isMdbListLive(id)) {
+            // A live MDBList row goes by hiding its list; the list on MDBList is never touched.
+            id.removePrefix(MdbListUserLists.ROW_ID_PREFIX).toIntOrNull()?.let { MdbListMyListsModel.sharedOrNull()?.setShown(it, false) }
+            return
+        }
+        persist(_catalogs.value.filterNot { it.id == id })
+    }
 
     @Synchronized
     fun reorder(ids: List<String>) {
@@ -82,10 +122,13 @@ internal class ImportedCatalogs private constructor(context: Context) {
         (prefs.all[KEY] as? String)?.let(ImportedCatalogCodec::decode).orEmpty()
 
     private fun persist(catalogs: List<ImportedListCatalog>) {
-        val durable = catalogs.mapNotNull(ImportedCatalogCodec::validate)
+        // Live MDBList rows are never stored, even if a caller hands back the whole painted order.
+        val durable = catalogs.filterNot { isMdbListLive(it.id) }
+            .mapNotNull(ImportedCatalogCodec::validate)
             .filterNot(ImportedListCatalog::requiresConnection)
             .take(MAX_CATALOGS)
         _catalogs.value = durable
+        publish()
         prefs.edit().putString(KEY, ImportedCatalogCodec.encode(durable)).apply()
     }
 
@@ -93,9 +136,17 @@ internal class ImportedCatalogs private constructor(context: Context) {
         const val KEY = "vortx.catalog.importedLists"
         const val MAX_CATALOGS = 50
 
+        fun isMdbListLive(id: String): Boolean = id.startsWith(MdbListUserLists.ROW_ID_PREFIX)
+
         @Volatile private var instance: ImportedCatalogs? = null
-        fun shared(context: Context): ImportedCatalogs = instance ?: synchronized(this) {
-            instance ?: ImportedCatalogs(context.applicationContext).also { instance = it }
+        fun shared(context: Context): ImportedCatalogs {
+            instance?.let { return it }
+            val created = synchronized(this) {
+                instance ?: ImportedCatalogs(context.applicationContext).also { instance = it }
+            }
+            // Paint the viewer's chosen MDBList lists (no request at all until one is chosen). Idempotent.
+            MdbListMyListsModel.shared(context).start(com.vortx.android.metadata.MetadataProviderKeys.credentialRevision)
+            return created
         }
     }
 }

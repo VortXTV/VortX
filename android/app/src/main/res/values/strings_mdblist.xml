@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- My MDBList lists, phone and TV: the viewer's own MDBList lists as Home rows, read with the MDBList key
+         saved for ratings. The failure, quota and title count copy is shared with Apple and the web through
+         test-fixtures/mdblist-user-lists.json and lives in MdbListUserLists. -->
+    <string name="mdblist_lists_card_title">My MDBList lists</string>
+    <string name="mdblist_lists_card_body">Show your own MDBList lists as rows on Home, using the API key you saved for ratings. No sign in, and your lists stay on MDBList.</string>
+    <string name="mdblist_lists_title">My MDBList lists</string>
+    <string name="mdblist_lists_intro">Show your own MDBList lists as rows on Home. VortX reads them with the API key you saved for ratings and never changes them.</string>
+    <string name="mdblist_lists_loading">Loading your lists</string>
+    <string name="mdblist_lists_refresh">Refresh lists</string>
+    <string name="mdblist_lists_private">Private</string>
+    <string name="mdblist_lists_shown">Shown on Home. Hiding it only removes the row; your list on MDBList stays as it is.</string>
+    <string name="mdblist_lists_not_shown">Not shown</string>
+    <string name="mdblist_lists_loading_titles">Loading titles</string>
+    <string name="mdblist_lists_full">You already show %1$d lists. Hide one to show this one.</string>
+    <string name="mdblist_lists_state_shown">Shown on Home</string>
+    <string name="mdblist_lists_state_not_shown">Not shown</string>
+    <string name="mdblist_lists_footer">Rows stay on this device and refresh about every half hour. Up to %1$d lists show at once, with the first %2$d titles of each.</string>
+</resources>
