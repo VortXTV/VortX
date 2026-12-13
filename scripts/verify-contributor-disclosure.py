@@ -208,7 +208,7 @@ def macho(blob, platform, executable=False):
     magic, cpu, _, kind, count, length, _, _ = struct.unpack_from("<8I", blob)
     check((magic, cpu, kind) == (0xfeedfacf, 0x100000c, 2 if executable else 1), "mach-format")
     check(1 <= count <= 8192 and 32 + length <= len(blob))
-    cursor, table, version, sections, trie = 32, None, None, 0, None
+    cursor, table, version, sections, trie = 32, None, None, [], None
     unwind_end = 0
     for _ in range(count):
         command, size = struct.unpack_from("<II", blob, cursor)
@@ -220,24 +220,24 @@ def macho(blob, platform, executable=False):
         elif command == 0x19:  # LC_SEGMENT_64
             check(size >= 72)
             nsects, = struct.unpack_from("<I", blob, cursor + 64)
-            check(size == 72 + nsects * 80)
+            check(size == 72 + nsects * 80 and len(sections) + nsects <= 255)
             names = [blob[cursor + 8:cursor + 24]]
             for i in range(nsects):
                 at = cursor + 72 + i * 80
                 label, group = blob[at:at+16], blob[at+16:at+32]
                 names.extend([label, group])
+                address, length_bytes, start, alignment = struct.unpack_from("<QQII", blob, at + 32)
                 flags, = struct.unpack_from("<I", blob, at + 64)
+                sections.append((label, group, address, length_bytes, start, flags))
                 # Darwin's relocatable linker marks compact unwind records S_ATTR_DEBUG.
                 # Accept only the exact section and bounded array of arm64 records.
                 if flags & 0x02000000 or label == b"__compact_unwind":
-                    length_bytes, start, alignment = struct.unpack_from("<QII", blob, at + 40)
                     check(not executable and not unwind_end and flags == 0x02000000 and
                           label == b"__compact_unwind" and group == b"__LD".ljust(16, b"\0") and
                           alignment == 3 and start % 8 == 0 and length_bytes and length_bytes % 32 == 0 and
                           32 + length <= start and start + length_bytes <= len(blob), "debug-section")
                     unwind_end = start + length_bytes
             check(all(not DEBUG.search(n.lower()) for n in names), "debug-section")
-            sections += nsects
         elif command in (0x80000033, 0x80000022, 0x22):
             check(size == (16 if command == 0x80000033 else 48))
             start, size_bytes = struct.unpack_from("<II", blob, cursor + size - 8)
@@ -261,17 +261,33 @@ def macho(blob, platform, executable=False):
         known_names.add(name)
         check(not flags & 0xe0, "debug-stab")
         if not flags & 1:
-            # ld -r anonymizes some local section labels to l001, l002, ...
-            check(not executable and flags == 0x0e and 0 < section <= sections and descriptor == 0 and
-                  (not name or re.fullmatch(rb"(?:[Ll](?:tmp|BB|BE)[0-9_]+|l(?!000)[0-9]{3})", name)),
-                  "named-local")
+            check(not executable and 0 < section <= len(sections), "named-local")
+            label, group, address, extent, data_start, attributes = sections[section - 1]
+            check(address <= value < address + extent <= 1 << 64, "named-local")
+            # Darwin's anonymized labels encode their one-based position in the nlist.
+            ordinal = f"{index + 1:03}".encode()
+            if name == b"l" + ordinal:
+                check((flags, descriptor) in {(0x0e, 0), (0x0e, 0x20), (0x1e, 0), (0x1e, 0xa0)} and
+                      attributes & 0xff != 2 and label.rstrip(b"\0") not in (b"__cstring", b"__compact_unwind") and
+                      ((attributes in (1, 0x12) and data_start == 0) or
+                       (cursor <= data_start and data_start + extent <= symbols)),
+                      "named-local")
+            elif name == b"LC" + ordinal:
+                check((flags, descriptor) == (0x1e, 0) and attributes == 2 and
+                      group == b"__TEXT".ljust(16, b"\0") and label == b"__cstring".ljust(16, b"\0") and
+                      cursor <= data_start and data_start + extent <= symbols and
+                      blob[data_start + extent - 1] == 0 and
+                      (value == address or blob[data_start + value - address - 1] == 0), "named-local")
+            else:
+                check(flags == 0x0e and descriptor == 0 and
+                      (not name or re.fullmatch(rb"[Ll](?:tmp|BB|BE)[0-9_]+", name)), "named-local")
             continue
         verify_symbol(name)
         check(not flags & 0x10, "private-external")
         if flags & 0x0e == 0:
             check(section == 0 and value == 0 and not name.startswith(b"_vortx_"), "undefined")
             continue
-        check(flags & 0x0e == 0x0e and 0 < section <= sections and name not in exposed, "external")
+        check(flags & 0x0e == 0x0e and 0 < section <= len(sections) and name not in exposed, "external")
         exposed.add(name)
     check(trie is None or trie <= exposed, "export-trie")
     # Unreferenced private strings in a partially stripped nlist are still distributed.
