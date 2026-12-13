@@ -690,3 +690,106 @@ test("with automatic subtitle timing off the Timing group says so and offers to 
     updateSettings({ subtitleAutoTiming: true });
   }
 });
+
+test("backup subtitles, a manual language outside the filter and Off survive source replacement", async () => {
+  const { updateSettings } = await import("./settings.ts");
+  const files = ["en", "it", "de", "es"].map(lang => ({ lang, url: "https://subs.test/backup/" + lang }));
+  for (const file of files) serve(file.url, FILE_CUES);
+  const fallbacks = ["a", "b", "c"].map(name => "https://media.test/backup/" + name);
+  updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "es", subtitlesMode: "always", subOnlyPreferred: false });
+  try {
+    await player.play(fallbacks[0], "Choice", { fallbacks, subtitles: Promise.resolve(files) });
+    const first = state.controls.at(-1);
+    await waitFor(() => first.video.children.length === 4, "all four subtitles attach");
+    assert.equal(first.video.trackLabelled("ES").track.mode, "showing");
+    assert.match(first.ctx.subtitleMenu().reason, /backup/i);
+    first.ctx.onSelectSubtitle(first.video.trackLabelled("DE").track);
+    updateSettings({ subOnlyPreferred: true });
+    assert.deepEqual(first.ctx.subtitleMenu().tracks.map(t => t.language), ["de", "es"]);
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    await waitFor(() => second.video.children.length === 2, "keep the selected file beside the backup");
+    assert.equal(second.video.trackLabelled("DE").track.mode, "showing");
+    assert.match(second.ctx.subtitleMenu().reason, /your choice/i);
+    const lateDefault = Object.assign(new FakeTextTrack("captions", "fr"), { mode: "showing" });
+    second.video.builtins.push(lateDefault);
+    second.video.trackLabelled("DE").track.mode = "disabled";
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(second.video.trackLabelled("DE").track.mode, "showing", "a late browser default cannot replace the restored file");
+    assert.equal(lateDefault.mode, "disabled");
+    assert.match(second.ctx.subtitleMenu().reason, /your choice/i);
+    second.ctx.onSelectSubtitle(null);
+    second.ctx.onTryNextSource();
+    const third = state.controls.at(-1);
+    await waitFor(() => third.video.children.length === 1, "only the backup remains after Off");
+    assert.equal(third.video.children[0].track.mode, "disabled");
+    assert.match(third.ctx.subtitleMenu().reason, /off/i);
+  } finally {
+    player.close();
+    updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "", subOnlyPreferred: false });
+  }
+});
+
+test("forced and unknown browser captions stay accessible, and a manual caption follows the same play by language and label", async () => {
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "es", subOnlyPreferred: true, subtitlesMode: "forced" });
+  const caption = (language, label) => Object.assign(new FakeTextTrack("captions", language), { label });
+  const fallbacks = ["a", "b"].map(name => "https://media.test/forced/" + name);
+  try {
+    await player.play(fallbacks[0], "Forced", { fallbacks });
+    const first = state.controls.at(-1);
+    first.video.builtins.push(caption("es", "ES"), caption("it", "IT forced"), caption("", "Unknown"), caption("fr", "FR"));
+    first.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(first.video.builtins[1].mode, "showing");
+    assert.match(first.ctx.subtitleMenu().reason, /forced/i);
+    assert.equal(first.ctx.subtitleMenu().tracks.length, 4);
+    first.ctx.onSelectSubtitle(first.video.builtins[0]);
+    first.ctx.onTryNextSource();
+    const second = state.controls.at(-1);
+    second.video.builtins.push(caption("es", "Commentary"), caption("fr", "FR forced"), caption("es", "ES"));
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(second.video.builtins.map(t => t.mode), ["disabled", "disabled", "showing"]);
+    second.ctx.onSelectSubtitle(null);
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    assert.ok(second.video.builtins.every(t => t.mode === "disabled"));
+  } finally {
+    player.close();
+    updateSettings({ subtitlesMode: "always", subtitleFallbackLang: "", subOnlyPreferred: false });
+  }
+});
+
+test("no language match leaves browser defaults alone, including an existing forced track", async () => {
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitlesMode: "always", subtitleLang: "", subtitleFallbackLang: "fr" });
+  try {
+    await player.play("https://media.test/defaults", "Defaults");
+    const { video, ctx } = state.controls.at(-1);
+    const full = new FakeTextTrack("subtitles", "fr");
+    const forced = Object.assign(new FakeTextTrack("captions", "it"), { label: "IT forced", mode: "showing" });
+    video.builtins.push(full, forced);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled", "showing"]);
+    assert.match(ctx.subtitleMenu().reason, /browser|forced/i);
+    forced.mode = "disabled";
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled", "disabled"]);
+  } finally { player.close(); updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "" }); }
+});
+
+test("a file read that outlives its viewer cannot attach, announce or carry to a fallback", async () => {
+  let current = true;
+  const gate = deferred(), count = state.notices.length;
+  const fallbacks = ["https://media.test/file/one", "https://media.test/file/two"];
+  try {
+    await player.play(fallbacks[0], "Ownership", { fallbacks, continuity: { current: () => current, minimumHeight: null } });
+    const { ctx, video } = state.controls.at(-1);
+    const file = ownFile("Late.srt", srt(OWN_CUES), { gate: gate.promise });
+    ctx.onSubtitleFile(file);
+    assert.equal(file.reads, 1);
+    current = false;
+    gate.resolve();
+    await settle();
+    assert.equal(video.children.length, 0);
+    assert.equal(state.notices.length, count);
+  } finally { player.close(); }
+});

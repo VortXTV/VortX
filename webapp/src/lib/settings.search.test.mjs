@@ -81,7 +81,11 @@ test("search, navigation and reset keep uncommitted text and secrets in the same
   draft.value = "private pending edit";
   key.value = "secret-input-never-index";
   const before = new Map(values);
+  apply("backup audio");
+  get("[data-settings-go]").click();
+  assert.equal(document.activeElement, row('[data-select="audio-fallback"]'));
   apply("backup");
+  assert.ok(visible().includes("Audio & Subtitles"));
   get("[data-settings-go]").click();
   assert.equal(document.activeElement.closest(".settings-section").querySelector(".settings-eyebrow").textContent, "Backup & Restore");
   assert.equal(document.activeElement.dataset.action, undefined, "jump never selects an import or export action");

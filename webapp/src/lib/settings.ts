@@ -99,8 +99,9 @@ export interface Settings extends BadgeSettings {
   subBrightness: SubtitleBrightness;
   // Audio & Subtitles. Device-local: never in the account sync lists (the native apps sync their own key).
   subtitleAutoTiming: boolean; // "Automatic subtitle timing"; the web player cannot check timing itself yet
-  // The apps' "Only show subtitles in my languages" (stremiox.tracks.subOnlyPreferred): the player lists only the
-  // add-on subtitle files in the subtitle language. Device-local, off until turned on.
+  // Backup languages and the subtitle list filter live on this device, outside account playback settings.
+  audioFallbackLang: string;
+  subtitleFallbackLang: string;
   subOnlyPreferred: boolean;
   // Player controls (playerTimeLabel.ts). Device-local: never in the account sync lists, because the account's
   // playback parser rejects keys it does not know. The apps keep the same values under vortx.player.*.
@@ -208,6 +209,8 @@ const DEFAULTS: Settings = {
   subtitleEdge: "outline",
   subBrightness: "100",
   subtitleAutoTiming: AUTO_TIMING_DEFAULT,
+  audioFallbackLang: "",
+  subtitleFallbackLang: "",
   subOnlyPreferred: false,
   timeLabelMode: DEFAULT_TIME_LABEL_MODE,
   showClock: DEFAULT_SHOW_CLOCK,
@@ -306,6 +309,8 @@ export function canonicalizeSettings(s: Settings): Settings {
     stillWatchingAfterEpisodes: parseStillWatchingEpisodes(s.stillWatchingAfterEpisodes),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
+    audioFallbackLang: typeof s.audioFallbackLang === "string" && /^[a-z]{2}$/.test(s.audioFallbackLang) ? s.audioFallbackLang : "",
+    subtitleFallbackLang: typeof s.subtitleFallbackLang === "string" && /^[a-z]{2}$/.test(s.subtitleFallbackLang) ? s.subtitleFallbackLang : "",
     subOnlyPreferred: canonBool(s.subOnlyPreferred, DEFAULTS.subOnlyPreferred),
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
     showClock: parseShowClock(s.showClock),

@@ -114,12 +114,14 @@ export function wireSettingsSearch(
     first?.removeAttribute("aria-label");
     first?.removeAttribute("tabindex");
     first = undefined;
+    // A title such as “Backup & Restore” should outrank a row such as “Backup audio language”.
+    const titleMatch = terms.length ? sections.find(item => matches(normalize(item.title))) : undefined;
     for (const { section, title, heading, rows } of sections) {
       const row = rows.find(item => matches(item.words)) ?? rows.find(item => matches(heading + " " + item.words));
       section.hidden = !row && !matches(heading);
       if (section.hidden) continue;
       count++;
-      if (!first && terms.length) {
+      if (!first && terms.length && (!titleMatch || titleMatch.section === section)) {
         first = row && !matches(heading) ? row.node : section;
         first.setAttribute("tabindex", "-1");
         first.setAttribute("role", "group");
