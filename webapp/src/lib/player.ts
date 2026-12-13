@@ -450,7 +450,9 @@ async function mountAndLoad(
     sourceAppSubtitles = [...sourceAppSubtitles, sub];
     // Cues load after the track is attached (and only once it is not disabled): time them as they arrive.
     element.addEventListener("load", () => {
-      if (isCurrentSource()) rewriteAppSubtitles();
+      if (!isCurrentSource()) return;
+      rewriteAppSubtitles();
+      if (sub.track.mode === "showing") controller?.refreshSubtitles();
     });
     if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key) return;
     restoredAttached = true;
@@ -1550,7 +1552,9 @@ function liveSubtitleTiming(): SubtitleTimingSession | null {
 /** The app file the timing machine has mounted, as attached to the current source, or null. */
 function mountedAppSubtitle(session: SubtitleTimingSession): AppSubtitle | null {
   const key = session.machine.subtitle?.key;
-  return key === undefined ? null : sourceAppSubtitles.find((sub) => sub.key === key) ?? null;
+  if (key === undefined) return null;
+  return sourceAppSubtitles.find(sub => sub.key === key && sub.track.mode === "showing") ??
+    sourceAppSubtitles.find(sub => sub.key === key) ?? null;
 }
 
 /** Follow what the current source shows. An app file the machine has not mounted is mounted (restoring its
