@@ -1333,45 +1333,47 @@ struct iOSDetailView: View {
     }
 
     /// Present the meta's FULL trailer IN-APP (A6 - the explicit Trailer button, NOT the ambient hero /clip).
-    /// OWNER FINAL ARCHITECTURE (HARD): the FULL trailer plays ON DEMAND through the app's own server route
-    /// (server.js `/yt/:id`, InnerTube ANDROID client -> a direct stream URL) NATIVELY in libmpv/AVPlayer - the
-    /// SAME path our YouTube/Twitch URL playback already uses. There is NO trailer.vortx.tv full-trailer route
-    /// and NO R2 full-trailer storage; the `/clip` mp4 is ONLY the 10s ambient hero snippet.
-    ///
-    /// Fallback order (A6 / D4 / D11):
-    ///   1) /yt resolver -> native player (primary, every platform with an embedded server, tvOS-full included):
-    ///      built from the language-preferred YouTube id (D11) when a genuine localized hit exists, else the
-    ///      meta's own / Cinemeta-TMDB-fallback default id; a real DIRECT (non-YouTube) trailer stream is also a
-    ///      full trailer and plays natively with no server;
-    ///   2) iOS/Mac ONLY: the keyless WKWebView IFrame embed (`TrailerEmbedCover`) if the resolver path is
-    ///      unavailable (Lite build / no server) but a YouTube id exists;
-    ///   3) the ambient /clip mp4 (SHORT snippet) as a last resort so the button still plays something;
-    ///   4) a transient "preparing" notice - never the full source-error screen.
-    private func playTrailer() {
+    /// A manual tap checks the direct trailer first. The alternate action keeps the
+    /// language-aware video resolver available without retrying a failed direct file.
+    private func playTrailer(alternate: Bool = false) {
+        guard let m = meta, hasTrailer, presentation == nil else { return }
         cancelPendingQuickWatch()
-        guard let m = meta else { return }
         let title = "\(m.name) Trailer"
-        let req = TrailerRequest.from(meta: m)
-        // D11: resolve the language-preferred id first (async, fail-soft). preferredYouTubeID may already be
-        // populated by resolvePreferredTrailerIfNeeded; if not, resolve inline so a manual tap still honors the
-        // picker. The whole selection is fail-soft: any nil falls through to the default id / direct / clip.
+        let request = TrailerRequest.from(meta: m, explicit: true)
+        let generation = quickWatchRouteGeneration
+        let owner = PlaybackMutationTarget.capture(core: core)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && generation == quickWatchRouteGeneration && presentation == nil
+                && owner.stillOwnsCurrentContext(core: core) && meta?.hasSamePresentation(as: m) == true
+        }
         Task { @MainActor in
+            guard isCurrent() else { return }
+            if let direct = request?.directURL, !alternate {
+                let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
+                guard isCurrent() else { return }
+                if allowed {
+                    presentation = .trailerPlayer(url: direct, title: title, audioSidecar: nil)
+                    return
+                }
+                guard request?.youTubeID != nil || TrailerRequest.videoID(resolvedTrailerID) != nil else {
+                    showTrailerNotice()
+                    return
+                }
+            }
             let preferred = await resolvedOrFreshPreferredTrailerID(m)
-            let defaultYT = (req?.youTubeID ?? resolvedTrailerID).flatMap { $0.isEmpty ? nil : $0 }
+            guard isCurrent() else { return }
+            let defaultYT = request?.youTubeID ?? TrailerRequest.videoID(resolvedTrailerID)
             let lang = TMDBClient.trailerLanguageBaseCode
-            // 0) DEVICE-DIRECT FIRST (yt-direct): resolve the YouTube stream on the user's own IP (InnerTube
-            //    from the app; a residential IP gets adaptive 1080p+, whose separate audio rides mpv's
-            //    --audio-file sidecar). A direct (non-YouTube) trailer stream still wins below (it needs no
-            //    resolver at all); any miss falls through to the /yt worker exactly as before.
-            if req?.directURL == nil, let yt = preferred ?? defaultYT,
+            if let yt = preferred ?? defaultYT,
                let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
+                guard isCurrent() else { return }
                 NSLog("[yt-direct] detail trailer button: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
                 presentation = .trailerPlayer(url: resolved.videoURL, title: title, audioSidecar: resolved.audioURL)
                 return
             }
-            // 1) NATIVE /yt (or a direct stream) is the PRIMARY full-trailer path on every server-capable build.
-            if let native = req?.nativeFullTrailerURL(preferredYouTubeID: preferred ?? defaultYT, languageCode: lang)
-                ?? TrailerRequest(title: m.name, youTubeID: preferred ?? defaultYT, directURL: nil)
+            guard isCurrent() else { return }
+            // 1) NATIVE /yt is the primary full-trailer fallback.
+            if let native = TrailerRequest(title: m.name, youTubeID: preferred ?? defaultYT, directURL: nil)
                     .nativeFullTrailerURL(languageCode: lang) {
                 NSLog("[yt-direct] detail trailer button: fallback-worker")
                 presentation = .trailerPlayer(url: native, title: title, audioSidecar: nil)
@@ -1382,12 +1384,6 @@ struct iOSDetailView: View {
                 presentation = .trailerEmbed(youTubeID: yt, title: title)
                 return
             }
-            // 3) No full trailer resolved: the short /clip mp4 so the button still plays something.
-            if let clip = req?.playableURL {
-                presentation = .trailerPlayer(url: clip, title: title, audioSidecar: nil)
-                return
-            }
-            // 4) Nothing at all: a small transient notice, never the source-error screen.
             showTrailerNotice()
         }
     }
@@ -1396,19 +1392,20 @@ struct iOSDetailView: View {
     /// `resolvePreferredTrailerIfNeeded` populated it, else resolve inline (a genuine preferred-language hit
     /// only, else nil so the default id plays). Fail-soft throughout: no TMDB key / no localized trailer -> nil.
     private func resolvedOrFreshPreferredTrailerID(_ m: CoreMetaItem) async -> String? {
-        if let id = resolvedPreferredTrailerID, !id.isEmpty { return id }
+        if let id = TrailerRequest.videoID(resolvedPreferredTrailerID) { return id }
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         guard !languages.isEmpty else { return nil }
         let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-        guard pick.matchedPreferred, let yt = pick.key, !yt.isEmpty else { return nil }
+        guard pick.matchedPreferred, let yt = TrailerRequest.videoID(pick.key) else { return nil }
         return yt
     }
 
     /// Any trailer source resolves: the engine meta's own trailer OR the Cinemeta/TMDB fallback id
     /// (resolvedTrailerID), so a title whose engine meta carries no trailer still gets one.
     private var hasTrailer: Bool {
-        guard let m = meta else { return false }
-        return TrailerRequest.from(meta: m) != nil || resolvedTrailerID?.isEmpty == false
+        guard let m = meta, !LiveTypes.contains(type), !LiveTypes.contains(m.type),
+              m.behaviorHints?.hasScheduledVideos != true else { return false }
+        return TrailerRequest.from(meta: m, explicit: true) != nil || TrailerRequest.videoID(resolvedTrailerID) != nil
     }
 
     /// iPad and Mac lay the detail page out wide: Trailer beside Play as a full-height hero action, season
@@ -1424,6 +1421,14 @@ struct iOSDetailView: View {
         #endif
     }
 
+    /// A direct file can fail after the player opens. Keep the other option within the same button.
+    @ViewBuilder private var alternateTrailerAction: some View {
+        if let m = meta, let request = TrailerRequest.from(meta: m, explicit: true),
+           request.directURL != nil, request.youTubeID != nil || TrailerRequest.videoID(resolvedTrailerID) != nil {
+            Button("Play alternate trailer") { playTrailer(alternate: true) }
+        }
+    }
+
     /// The chip-row Trailer (phone). Stands down where the hero Trailer sits beside Play, so it never
     /// shows twice.
     @ViewBuilder private var trailerButton: some View {
@@ -1432,6 +1437,7 @@ struct iOSDetailView: View {
                 Label("Trailer", systemImage: "movieclapper")
             }
             .buttonStyle(ChipButtonStyle())
+            .contextMenu { alternateTrailerAction }
         }
     }
 
@@ -1454,6 +1460,7 @@ struct iOSDetailView: View {
                         .vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous))
                 }
                 .vortxCardButton(radius: Theme.Radius.hero)
+                .contextMenu { alternateTrailerAction }
                 .accessibilityHint("Plays the trailer")
                 .transition(.opacity)
             }
@@ -1742,21 +1749,15 @@ struct iOSDetailView: View {
                 .accessibilityLabel("Back")
             #endif
             Spacer()
-            Menu {
-                if let m = meta {
-                    if m.id.hasPrefix("tt"), let url = URL(string: "https://www.imdb.com/title/\(m.id)/") {
-                        ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
-                    } else {
-                        ShareLink(item: m.name) { Label("Share", systemImage: "square.and.arrow.up") }
-                    }
+            if let url = titleShareURL {
+                Menu {
+                    ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
+                } label: {
+                    CircleIconDisc(systemName: "ellipsis", diameter: Theme.Control.circleChrome, tint: Theme.Palette.textPrimary)
                 }
-            } label: {
-                // Reuse the disc look for the menu label (Menu can't take a ButtonStyle directly), so
-                // the overflow disc stays in lockstep with the back chevron's CircleIconButton.
-                CircleIconDisc(systemName: "ellipsis", diameter: Theme.Control.circleChrome, tint: Theme.Palette.textPrimary)
+                .menuStyle(.borderlessButton)
+                .accessibilityLabel("More")
             }
-            .menuStyle(.borderlessButton)
-            .accessibilityLabel("More")
         }
         .padding(.horizontal, Theme.Space.md)
         .padding(.top, Theme.Space.md)
@@ -2787,17 +2788,16 @@ struct iOSDetailView: View {
         return min(max(item.state.timeOffset / item.state.duration, 0), 1)
     }
 
-    /// Share chip: shares the title's IMDb page (or its name when there is no imdb id) via the native
-    /// share sheet. Shown in the movie action row and the series hero.
+    /// Share only the title identified by the resident page, never the incoming route or provider text.
+    private var titleShareURL: URL? {
+        guard let m = meta, !LiveTypes.contains(type), m.behaviorHints?.hasScheduledVideos != true else { return nil }
+        return VortXLink.titleShareURL(type: m.type, id: m.id)
+    }
+
     @ViewBuilder private var shareChip: some View {
-        if let m = meta {
-            if m.id.hasPrefix("tt"), let url = URL(string: "https://www.imdb.com/title/\(m.id)/") {
-                ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
-                    .buttonStyle(ChipButtonStyle())
-            } else {
-                ShareLink(item: m.name) { Label("Share", systemImage: "square.and.arrow.up") }
-                    .buttonStyle(ChipButtonStyle())
-            }
+        if let url = titleShareURL {
+            ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
+                .buttonStyle(ChipButtonStyle())
         }
     }
 

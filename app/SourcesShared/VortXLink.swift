@@ -218,6 +218,17 @@ struct VortXLink: Equatable, Hashable, Sendable {
 
     // MARK: Writing
 
+    /// Sharing is narrower than opening a link. Only public catalogue identifiers may
+    /// leave the device. Never carry a route's query, episode, playback position or intent.
+    static func titleShareURL(type: String, id: String) -> URL? {
+        guard id.utf8.count <= 16,
+              id.range(of: #"^(tt[0-9]{6,10}|(?:tmdb|kitsu):[1-9][0-9]{0,9})\z"#, options: .regularExpression) != nil
+        else { return nil }
+        let title = VortXLink(type: type, id: id)
+        guard let raw = title.webURLString, let url = URL(string: raw), parse(url) == title else { return nil }
+        return url
+    }
+
     /// The app form, or nil when the parser would refuse this link. VortX Lite passes its own scheme.
     func appURLString(scheme: String = VortXLink.defaultScheme) -> String? {
         guard let fields = canonicalFields() else { return nil }

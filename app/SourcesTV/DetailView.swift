@@ -108,6 +108,9 @@ struct DetailView: View {
     }
     /// A completed resolution for this exact title, trailer and player generation. A nil direct URL
     /// uses the fallback. The layer waits for the attempt before mounting a clip.
+    @State private var trailerActionID = UUID()
+    @State private var trailerActionTask: Task<Void, Never>?
+    @State private var trailerUnavailable = false
     @State private var heroDirectTrailer: (target: HeroTrailerTarget, url: URL?)?
     /// Dynamic dominant-color backdrop: the page art's average color (PosterImageLoader.averageColor),
     /// washed into the page background below the hero so the detail page carries the title's palette
@@ -350,7 +353,9 @@ struct DetailView: View {
             }
             refreshLanguageChips()
         }
+        .alert("Trailer unavailable", isPresented: $trailerUnavailable) { Button("OK") {} }
         .onDisappear {
+            retireTrailerAction()
             ratingsGeneration = nil
             ratingsTask?.cancel(); ratingsTask = nil
             langChipsDebounce?.cancel()
@@ -999,10 +1004,14 @@ struct DetailView: View {
     }
 
     @MainActor private func playExtra(_ video: TMDBClient.TitleVideo) {
-        randomPlayIntent?.revoke() // Manual trailer action owns playback now.
-        let label = "\(core.metaDetails?.meta?.name ?? id) · \(video.name)"
-        Task { @MainActor in
-            if let resolved = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) {
+        guard let m = fencedMeta, TrailerRequest.videoID(video.key) != nil,
+              let action = beginTrailerAction(m) else { return }
+        let label = "\(m.name) · \(video.name)"
+        trailerActionTask = Task { @MainActor in
+            guard ownsTrailerAction(action) else { return }
+            let result = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080)
+            guard ownsTrailerAction(action) else { return }
+            if let resolved = result {
                 presenter.request = PlaybackRequest(url: resolved.videoURL, title: label, isTrailer: true,
                                                     trailerYouTubeID: video.key, audioSidecarURL: resolved.audioURL)
                 return
@@ -1494,7 +1503,8 @@ struct DetailView: View {
                                                autoPlayOnAppear: autoPlayOnAppear, randomPlayIntent: randomPlayIntent,
                                                playbackQueueToken: playbackQueueToken,
                                                randomPlayMetadata: fencedMeta, suppressPreferenceAutoPlay: randomPlayIntent != nil,
-                                               secondaryAction: hasFullTrailer(m) ? AnyView(trailerChip(m)) : nil,
+                                               secondaryAction: hasFullTrailer(m, explicit: true) ? AnyView(trailerChip(m)) : nil,
+                                               titleShareURL: titleShareURL,
                                                onDetailMove: { direction, region in
                                                    handleDetailMove(direction, from: region, using: proxy)
                                                },
@@ -1789,9 +1799,10 @@ struct DetailView: View {
                             // while metadata resolves, so it remains a neighbour rather than owning focus.
                             LibraryChip()
                                 .focused($detailFocusTarget, equals: .secondary)
-                            if hasFullTrailer(m) {
+                            if hasFullTrailer(m, explicit: true) {
                                 trailerChip(m)
                             }
+                            if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                             WatchlistChip()
                             ratingChip
                             // "I'm watching this" on Trakt, for a cinema or someone else's TV. A series checks
@@ -1874,54 +1885,24 @@ struct DetailView: View {
         heroDirectTrailer = (target, resolved?.videoURL)
     }
 
-    /// A direct (non-YouTube) trailer stream the meta carried, if any. Always preferred (needs no resolver).
-    private func directTrailerURL(_ m: CoreMetaItem) -> URL? {
-        (m.trailerStreams ?? [])
-            .compactMap { $0.ytId == nil ? $0.url : nil }
-            .compactMap { URL(string: $0) }
-            .first
+    private var titleShareURL: URL? {
+        guard let m = fencedMeta, !LiveTypes.contains(type), m.behaviorHints?.hasScheduledVideos != true else { return nil }
+        return VortXLink.titleShareURL(type: m.type, id: m.id)
     }
 
-    /// Whether a FULL trailer exists at all (drives the chip's visibility): a direct stream OR a YouTube id.
-    /// A YouTube id is resolvable on EVERY build now: the full builds via the in-process `/yt`, the Lite build
-    /// via the public `trailer.vortx.tv/yt` remote resolver (needs no local server), so the chip no longer
-    /// auto-hides on Lite for YouTube-only titles (Lite now has a working primary full-trailer path).
-    private func hasFullTrailer(_ m: CoreMetaItem) -> Bool {
-        directTrailerURL(m) != nil || (m.trailerYouTubeID?.isEmpty == false)
+    private func hasFullTrailer(_ m: CoreMetaItem, explicit: Bool = false) -> Bool {
+        !LiveTypes.contains(type) && !LiveTypes.contains(m.type) && m.behaviorHints?.hasScheduledVideos != true
+            && TrailerRequest.from(meta: m, explicit: explicit) != nil
     }
 
-    /// H13 / A6 / FINAL-TRAILER-DECISION: resolve the URL the Trailer BUTTON plays, the FULL trailer, NOT the
-    /// 10s ambient `/clip` (which is the hero billboard loop only). Mirrors the iOS/Featured paths. Order:
-    ///   1. A direct (non-YouTube) trailer stream the meta carried (`directURL`), plays as-is.
-    ///   2. A YouTube trailer -> the `/yt/{id}` InnerTube resolver (server.js on the full builds, the public
-    ///      `trailer.vortx.tv/yt` remote resolver on Lite, `StremioServer.trailerResolverBase` picks). The id
-    ///      is the D11 language-preferred id when TMDB has one (`preferredTrailerPick`, non-English prefs only),
-    ///      else the meta's default id; a `lang` hint (`TMDBClient.trailerLanguageBaseCode`, which honors the
-    ///      explicit `stremiox.trailerLanguage` picker) carries the client pick so the resolver's own fallback
-    ///      chain (user-lang -> en -> original) matches. There is NO R2 full-trailer route.
-    /// Async because the D11 localized-id pick is a TMDB round trip; fail-soft throughout (any miss falls to
-    /// the meta's default id / direct stream). nil only when neither a direct stream nor a YouTube id exists.
-    private func resolveFullTrailerURL(_ m: CoreMetaItem) async -> URL? {
-        // A direct (non-YouTube) trailer stream is always preferred and needs no resolver.
-        if let direct = directTrailerURL(m) { return direct }
-        guard let yt = await preferredTrailerYouTubeID(m) else { return nil }
-        var c = URLComponents(string: "\(StremioServer.trailerResolverBase)/yt/\(yt)")
-        let lang = TMDBClient.trailerLanguageBaseCode   // honors the stremiox.trailerLanguage picker (D11)
-        if !lang.isEmpty { c?.queryItems = [URLQueryItem(name: "lang", value: lang)] }
-        return c?.url
-    }
-
-    /// The YouTube id the trailer paths should play (split out of `resolveFullTrailerURL` so the
-    /// device-direct resolver can try the SAME D11 language-preferred id before falling back to the
-    /// worker URL): a genuinely localized id (non-English prefs only) when TMDB has one, else the
-    /// meta's default id. nil when the meta carries no YouTube trailer at all.
+    /// Resolve the preferred language once for both device and worker playback.
     private func preferredTrailerYouTubeID(_ m: CoreMetaItem) async -> String? {
         // D11: prefer a genuinely localized YouTube id (non-English prefs only), else the meta's default id.
-        var yt = m.trailerYouTubeID.flatMap { $0.isEmpty ? nil : $0 }
+        var yt = TrailerRequest.from(meta: m)?.youTubeID
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         if !languages.isEmpty {
             let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-            if pick.matchedPreferred, let localized = pick.key, !localized.isEmpty { yt = localized }
+            if pick.matchedPreferred, let localized = TrailerRequest.videoID(pick.key) { yt = localized }
         }
         return yt.flatMap { $0.isEmpty ? nil : $0 }
     }
@@ -1931,9 +1912,9 @@ struct DetailView: View {
     /// on Lite the YouTube path resolves through the remote `trailer.vortx.tv/yt`, so the chip is no longer
     /// hidden there. The URL (incl. the D11 localized-id pick) is resolved on tap.
     @ViewBuilder private func trailerChip(_ m: CoreMetaItem) -> some View {
-        if hasFullTrailer(m) {
+        if hasFullTrailer(m, explicit: true) {
             Button {
-                Task { @MainActor in await playFullTrailerInApp(m) }
+                startTrailerAction(m, external: false)
             } label: {
                 Label("Trailer", systemImage: "movieclapper")
             }
@@ -1943,9 +1924,9 @@ struct DetailView: View {
             // account language/captions) or whose in-app path is failing. Only offered when the meta
             // actually carries a YouTube id (a direct-only trailer has nothing to open over there).
             .contextMenu {
-                if m.trailerYouTubeID?.isEmpty == false {
+                if TrailerRequest.from(meta: m)?.youTubeID != nil {
                     Button {
-                        Task { @MainActor in await openTrailerInYouTubeApp(m) }
+                        startTrailerAction(m, external: true)
                     } label: {
                         Label("Open in YouTube", systemImage: "arrow.up.forward.app")
                     }
@@ -1968,52 +1949,75 @@ struct DetailView: View {
         await playFullTrailerInApp(m)
     }
 
-    /// #95 PRIMARY path (chip tap): play the FULL trailer in-app, exactly the pre-#95 chip behavior,
-    /// but every request now carries `trailerYouTubeID` so a dead load can be rescued by the YouTube
-    /// app inside TVPlayerView instead of dead-ending on "Trailer unavailable".
-    @MainActor private func playFullTrailerInApp(_ m: CoreMetaItem) async {
-        randomPlayIntent?.revoke() // Manual trailer action owns playback now.
-        // #95: the YouTube id the player hands to the YouTube app if the in-app load dies. The D11
-        // language-preferred pick when the YouTube path resolves one; the meta's default id when a
-        // direct (non-YouTube) stream short-circuits the resolve below.
-        var rescueID = m.trailerYouTubeID.flatMap { $0.isEmpty ? nil : $0 }
-        // DEVICE-DIRECT FIRST: resolve the YouTube stream on the user's own IP (InnerTube from
-        // the app; a residential IP gets the full streamingData, incl. adaptive 1080p+). A direct
-        // (non-YouTube) trailer stream still short-circuits everything (no resolver needed).
-        if directTrailerURL(m) == nil, let yt = await preferredTrailerYouTubeID(m) {
-            rescueID = yt
-            if let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-                NSLog("[yt-direct] tvOS trailer button: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-                // FIX I applies here too: isTrailer keeps a dead link off the engine's content streams.
-                presenter.request = PlaybackRequest(url: resolved.videoURL, title: "\(m.name) Trailer",
-                                                    isTrailer: true, trailerYouTubeID: yt,
-                                                    audioSidecarURL: resolved.audioURL)
-                return
-            }
-        }
-        guard let url = await resolveFullTrailerURL(m) else { return }
-        NSLog("[yt-direct] tvOS trailer button: fallback-worker")
-        // FIX I: tag this as a trailer so a dead /yt route shows "Trailer unavailable" instead
-        // of failing over to the engine's content streams (which would play the actual/random movie).
-        presenter.request = PlaybackRequest(url: url, title: "\(m.name) Trailer", isTrailer: true,
-                                            trailerYouTubeID: rescueID)
+    /// #95 Capture at the tap, before any task can be scheduled. A later tap, dismissal,
+    /// viewer change or intervening player presentation retires all pending work.
+    private struct TrailerAction {
+        let id: UUID
+        let presentation: UUID
+        let owner: PlaybackMutationTarget
+        let meta: CoreMetaItem
     }
 
-    /// #95 SECONDARY action (chip long-press): open the trailer in the YouTube app with the SAME D11
-    /// language-preferred id the in-app path plays, so the user's trailer-language preference carries
-    /// over. `UIApplication.open` itself reports failure when no YouTube app is installed (no
-    /// canOpenURL, no plist allowlist); on that failure this falls back to the normal in-app playback
-    /// (whose own dead-end still ends at the "Trailer unavailable" note), so the action never
-    /// silently does nothing.
-    @MainActor private func openTrailerInYouTubeApp(_ m: CoreMetaItem) async {
-        randomPlayIntent?.revoke() // Manual trailer action owns playback now.
-        guard let yt = await preferredTrailerYouTubeID(m) else { return }
+    private func retireTrailerAction() {
+        trailerActionID = UUID()
+        trailerActionTask?.cancel()
+        trailerActionTask = nil
+    }
+
+    private func beginTrailerAction(_ m: CoreMetaItem) -> TrailerAction? {
+        guard presenter.request == nil, fencedMeta?.hasSamePresentation(as: m) == true else { return nil }
+        let owner = PlaybackMutationTarget.capture(core: core)
+        guard owner.stillOwnsCurrentContext(core: core) else { return nil }
+        retireTrailerAction()
+        randomPlayIntent?.revoke()
+        return TrailerAction(id: trailerActionID, presentation: presenter.requestGeneration, owner: owner, meta: m)
+    }
+
+    private func ownsTrailerAction(_ action: TrailerAction) -> Bool {
+        !Task.isCancelled && action.id == trailerActionID && presenter.request == nil
+            && action.presentation == presenter.requestGeneration && action.owner.stillOwnsCurrentContext(core: core)
+            && fencedMeta?.hasSamePresentation(as: action.meta) == true
+    }
+
+    private func startTrailerAction(_ m: CoreMetaItem, external: Bool) {
+        guard let action = beginTrailerAction(m) else { return }
+        trailerActionTask = Task { @MainActor in
+            guard ownsTrailerAction(action) else { return }
+            if external { await openTrailerInYouTubeApp(action) }
+            else { await playFullTrailerInApp(m, action: action) }
+        }
+    }
+
+    @MainActor private func playFullTrailerInApp(_ m: CoreMetaItem, action tap: TrailerAction? = nil) async {
+        // A shelf claim starts its own action and may only use the original trailer sources.
+        guard !Task.isCancelled, let action = tap ?? beginTrailerAction(m), ownsTrailerAction(action),
+              let request = TrailerRequest.from(meta: m, explicit: tap != nil) else { return }
+        let title = "\(m.name) Trailer"
+        if let direct = request.directURL {
+            let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
+            guard ownsTrailerAction(action) else { return }
+            if allowed {
+                presenter.request = PlaybackRequest(url: direct, title: title, isTrailer: true,
+                                                    trailerYouTubeID: request.youTubeID)
+                return
+            }
+            guard request.youTubeID != nil else { trailerUnavailable = true; return }
+        }
+        guard let yt = await preferredTrailerYouTubeID(m), ownsTrailerAction(action) else { return }
+        let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080)
+        guard ownsTrailerAction(action), let url = resolved?.videoURL
+                ?? TrailerRequest(title: title, youTubeID: yt, directURL: nil)
+                    .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) else { return }
+        presenter.request = PlaybackRequest(url: url, title: title, isTrailer: true,
+                                            trailerYouTubeID: yt, audioSidecarURL: resolved?.audioURL)
+    }
+
+    @MainActor private func openTrailerInYouTubeApp(_ action: TrailerAction) async {
+        guard let yt = await preferredTrailerYouTubeID(action.meta), ownsTrailerAction(action) else { return }
         YouTubeAppOpener.openTrailer(youTubeID: yt) { opened in
-            if opened {
-                DiagnosticsLog.log("trailer", "tvOS trailer served by the YouTube app (chip long-press) id=\(yt)")
-            } else {
-                DiagnosticsLog.log("trailer", "YouTube app unavailable (chip long-press); falling back to in-app playback id=\(yt)")
-                Task { @MainActor in await playFullTrailerInApp(m) }
+            guard !opened, ownsTrailerAction(action) else { return }
+            trailerActionTask = Task { @MainActor in
+                await playFullTrailerInApp(action.meta, action: action)
             }
         }
     }
@@ -3344,6 +3348,7 @@ struct CoreStreamList: View {
     /// third row above the source controls. `AnyView` keeps this view's generic surface unchanged for the
     /// live and episodic call sites, which have no secondary page-owned action.
     var secondaryAction: AnyView? = nil
+    var titleShareURL: URL? = nil
     /// Parent detail focus graph callback. The source list owns its action/lower row transitions; it invokes
     /// this only when the primary row must hand focus to the visible metadata/top target.
     var onDetailMove: ((MoveCommandDirection, DetailFocusRegion) -> Void)? = nil
@@ -3883,6 +3888,7 @@ struct CoreStreamList: View {
                     if actionRows.showsTrailer, let secondaryAction {
                         secondaryAction
                     }
+                    if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                     if actionRows.showsDownload, let best {
                         downloadChip(ready: watchReady) {
                             let owner = sourcesOwner
@@ -5453,5 +5459,23 @@ struct CastMemberCard: View {
         .frame(width: 140, height: 140)
         .clipShape(Circle())
         .overlay(Circle().strokeBorder(Theme.Palette.textPrimary.opacity(focused ? 0.3 : 0.08), lineWidth: focused ? 3 : 1))
+    }
+}
+
+/// Display only the same public title link shared by the phone and Mac.
+private struct TVTitleShareChip: View {
+    let url: URL
+    @State private var sharing = false
+
+    var body: some View {
+        Button { sharing = true } label: {
+            Label("Share", systemImage: "square.and.arrow.up")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .sheet(isPresented: $sharing) {
+            StreamLinkQRView(title: String(localized: "Share title"), link: url.absoluteString,
+                onClose: { sharing = false }, closeHighlighted: false,
+                instruction: String(localized: "Scan with your phone to open this title"), exposesNativeClose: true)
+        }
     }
 }
