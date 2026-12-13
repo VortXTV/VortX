@@ -10948,7 +10948,7 @@ struct TVPlayerView: View {
                         HStack(spacing: Theme.Space.sm) {
                             Image(systemName: "forward.fill").foregroundStyle(Theme.Palette.accent)
                             if let remaining = autoSkipRemaining(for: segment) {
-                                Text("\(segment.label) in \(max(1, Int(remaining.rounded(.up))))s")
+                                Text(segment.countdownLabel(remaining: remaining))
                                     .fontWeight(.semibold).monospacedDigit()
                             } else {
                                 Text(segment.label).fontWeight(.semibold)
@@ -10967,8 +10967,8 @@ struct TVPlayerView: View {
                         }
                     }
                     .vortxSelfFocusButton()
-                    .accessibilityLabel("Skip \(segment.kind.rawValue) now")
-                    .accessibilityHint("Skips this segment immediately")
+                    .accessibilityLabel(segment.skipNowLabel)
+                    .accessibilityHint(SkipSegment.skipHint)
 
                     if autoSkipRemaining(for: segment) != nil {
                         Button {
@@ -10991,8 +10991,8 @@ struct TVPlayerView: View {
                                 }
                         }
                         .vortxSelfFocusButton()
-                        .accessibilityLabel("Cancel automatic skip for \(segment.kind.rawValue)")
-                        .accessibilityHint("Hides this prompt and will not auto-skip this segment again")
+                        .accessibilityLabel(segment.cancelLabel)
+                        .accessibilityHint(SkipSegment.cancelHint)
                     }
                 }
                 .padding(Theme.Space.screenEdge * 1.5)
@@ -11022,7 +11022,7 @@ struct TVPlayerView: View {
                             Text("Skipping credits in \(max(1, Int(remaining.rounded(.up))))s")
                                 .font(.callout).foregroundStyle(Theme.Palette.textSecondary)
                         } else if let r = upNextRemaining {
-                            Text("Playing in \(r)s").font(.callout).foregroundStyle(Theme.Palette.textSecondary)
+                            Text("Playing in \(String(r))s").font(.callout).foregroundStyle(Theme.Palette.textSecondary)
                         }
                     }
                     upNextButton("Play Now", systemImage: "play.fill", highlighted: !upNextWantsCredits)
@@ -11040,14 +11040,14 @@ struct TVPlayerView: View {
         .animation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.15), value: upNextWantsCredits)
     }
 
-    private func upNextButton(_ title: String, systemImage: String?, highlighted: Bool) -> some View {
+    private func upNextButton(_ title: LocalizedStringKey, systemImage: String?, highlighted: Bool) -> some View {
         playbackPromptButton(title, systemImage: systemImage, highlighted: highlighted,
                              horizontalPadding: 24, verticalPadding: 13)
     }
 
     /// Shared rendering for the remote-driven playback prompts. Keep their intentional layout
     /// differences at the callers; colour, typography, glass and focus treatment have one owner.
-    private func playbackPromptButton(_ title: String, systemImage: String?, highlighted: Bool,
+    private func playbackPromptButton(_ title: LocalizedStringKey, systemImage: String?, highlighted: Bool,
                                       horizontalPadding: CGFloat, verticalPadding: CGFloat) -> some View {
         HStack(spacing: 8) {
             if let img = systemImage { Image(systemName: img) }
@@ -14565,7 +14565,7 @@ struct TVPlayerView: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func stillWatchingButton(_ title: String, systemImage: String?, highlighted: Bool) -> some View {
+    private func stillWatchingButton(_ title: LocalizedStringKey, systemImage: String?, highlighted: Bool) -> some View {
         playbackPromptButton(title, systemImage: systemImage, highlighted: highlighted,
                              horizontalPadding: 28, verticalPadding: 14)
     }
@@ -14579,9 +14579,11 @@ struct TVPlayerView: View {
         guard !showWatchParty else { return [] }
         if stillWatching {
             return [
-                .init(id: "still-watching.continue", label: "Continue watching", hint: "Resumes playback",
+                .init(id: "still-watching.continue", label: String(localized: "Continue watching"),
+                      hint: String(localized: "Resumes playback"),
                       traits: stillWatchingWantsStop ? .button : [.button, .selected]),
-                .init(id: "still-watching.stop", label: "Stop watching", hint: "Closes the player",
+                .init(id: "still-watching.stop", label: String(localized: "Stop watching"),
+                      hint: String(localized: "Closes the player"),
                       traits: stillWatchingWantsStop ? [.button, .selected] : .button)
             ]
         }
@@ -14622,15 +14624,14 @@ struct TVPlayerView: View {
 
         if controlsHidden, let segment = skipPillSegment {
             var items: [RemoteCatcher.AccessibilityItem] = [
-                .init(id: "skip.primary", label: "\(segment.label) now",
-                      hint: "Skips this segment immediately",
+                .init(id: "skip.primary", label: segment.skipNowLabel,
+                      hint: SkipSegment.skipHint,
                       traits: skipPillFocusedCancel ? .button : [.button, .selected])
             ]
             if autoSkipRemaining(for: segment) != nil {
                 items.append(.init(
-                    id: "skip.cancel",
-                    label: "Cancel automatic skip for \(segment.kind.rawValue)",
-                    hint: "Hides this prompt and will not auto-skip this segment again",
+                    id: "skip.cancel", label: segment.cancelLabel,
+                    hint: SkipSegment.cancelHint,
                     traits: skipPillFocusedCancel ? [.button, .selected] : .button
                 ))
             }
@@ -14639,9 +14640,9 @@ struct TVPlayerView: View {
 
         if controlsHidden, upNextRemaining != nil || isCreditsUpNext {
             return [
-                .init(id: "up-next.play", label: "Play next episode now",
+                .init(id: "up-next.play", label: String(localized: "Play next episode now"),
                       traits: upNextWantsCredits ? .button : [.button, .selected]),
-                .init(id: "up-next.credits", label: "Watch credits",
+                .init(id: "up-next.credits", label: String(localized: "Watch Credits"),
                       traits: upNextWantsCredits ? [.button, .selected] : .button)
             ]
         }

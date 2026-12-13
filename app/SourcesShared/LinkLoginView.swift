@@ -119,7 +119,9 @@ struct LinkLoginView: View {
         Button {
             start()
         } label: {
-            Text(signingIn ? "Signing in…" : busy ? "Creating code…" : "Refresh code").frame(width: Self.controlWidth)
+            Text(signingIn ? String(localized: "Signing in…") :
+                 busy ? String(localized: "Creating code…") : String(localized: "Refresh code"))
+                .frame(width: Self.controlWidth)
         }
         .buttonStyle(PrimaryActionStyle())
         .disabled(busy || signingIn)
@@ -136,7 +138,7 @@ struct LinkLoginView: View {
         code = nil
         qrImage = nil
         errorMessage = nil
-        status = "Creating a sign-in code…"
+        status = String(localized: "Creating a sign-in code…")
 
         pollTask = Task { @MainActor in
             // The account operation owns its own mutation fence. This separate presentation fence
@@ -150,7 +152,7 @@ struct LinkLoginView: View {
                 guard presentationIsCurrent() else { return false }
                 guard admission() else {
                     status = ""
-                    errorMessage = "This sign-in was interrupted. Refresh the code to try again."
+                    errorMessage = String(localized: "This sign-in was interrupted. Refresh the code to try again.")
                     return false
                 }
                 return true
@@ -165,7 +167,7 @@ struct LinkLoginView: View {
                 code = created
                 qrImage = image
                 busy = false
-                status = "Waiting for sign-in…"
+                status = String(localized: "Waiting for sign-in…")
 
                 let deadline = Date().addingTimeInterval(Self.timeout)
                 // A single network blip must not kill the flow, but a persistent failure (server
@@ -175,7 +177,7 @@ struct LinkLoginView: View {
                 while presentationIsCurrent() {
                     if Date() >= deadline {
                         status = ""
-                        errorMessage = "This code expired. Refresh it to try again."
+                        errorMessage = String(localized: "This code expired. Refresh it to try again.")
                         return
                     }
                     do {
@@ -184,7 +186,7 @@ struct LinkLoginView: View {
                         switch result {
                         case .authKey(let token):
                             signingIn = true
-                            status = "Signing in…"
+                            status = String(localized: "Signing in…")
                             errorMessage = nil
                             // `read` only proves the link service handed back a key, NOT that the
                             // main account API still honours it. A rejected/expired token is gated
@@ -209,12 +211,12 @@ struct LinkLoginView: View {
                             case .signedIn: errorMessage = nil
                             case .failed(let message): errorMessage = message
                             case .superseded:
-                                errorMessage = "This sign-in was interrupted. Refresh the code to try again."
+                                errorMessage = String(localized: "This sign-in was interrupted. Refresh the code to try again.")
                             }
                             return
                         case .pending:
                             consecutiveFailures = 0
-                            if status.isEmpty { status = "Waiting for sign-in…" }
+                            if status.isEmpty { status = String(localized: "Waiting for sign-in…") }
                             errorMessage = nil
                         }
                     } catch is CancellationError {

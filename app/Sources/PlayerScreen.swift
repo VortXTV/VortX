@@ -9294,7 +9294,7 @@ struct PlayerScreen: View {
                     Text("Skipping credits in \(max(1, Int(remaining.rounded(.up))))s")
                         .font(.caption).foregroundStyle(.white.opacity(0.7))
                 } else if let r = upNextRemaining {
-                    Text("Playing in \(r)s").font(.caption).foregroundStyle(.white.opacity(0.7))
+                    Text("Playing in \(String(r))s").font(.caption).foregroundStyle(.white.opacity(0.7))
                 }
             }
             Spacer(minLength: 8)
@@ -11733,7 +11733,7 @@ struct PlayerScreen: View {
                         HStack(spacing: 8) {
                             Image(systemName: "forward.fill").foregroundStyle(Theme.Palette.accent)
                             if let remaining = autoSkipRemaining(for: segment) {
-                                Text("\(segment.label) in \(max(1, Int(remaining.rounded(.up))))s")
+                                Text(segment.countdownLabel(remaining: remaining))
                                     .fontWeight(.semibold).monospacedDigit()
                             } else {
                                 Text(segment.label).fontWeight(.semibold)
@@ -11751,8 +11751,8 @@ struct PlayerScreen: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Skip \(segment.kind.rawValue) now")
-                    .accessibilityHint("Skips this segment immediately")
+                    .accessibilityLabel(segment.skipNowLabel)
+                    .accessibilityHint(SkipSegment.skipHint)
 
                     if autoSkipRemaining(for: segment) != nil {
                         Button {
@@ -11769,8 +11769,8 @@ struct PlayerScreen: View {
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Cancel automatic skip for \(segment.kind.rawValue)")
-                        .accessibilityHint("Hides this prompt and will not auto-skip this segment again")
+                        .accessibilityLabel(segment.cancelLabel)
+                        .accessibilityHint(SkipSegment.cancelHint)
                     }
                 }
                 .padding(.trailing, 28)

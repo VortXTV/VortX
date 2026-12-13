@@ -186,7 +186,7 @@ struct ProfilePickerView: View {
                                     .padding(.bottom, 12)
                                     .accessibilityHidden(true)
                             }
-                            Text(isEditing ? "Edit profiles" : "Who's watching?")
+                            Text(isEditing ? String(localized: "Edit profiles") : String(localized: "Who's watching?"))
                                 .modifier(ProfilePickerText(size: layout.headingTextSize, style: .title2, design: .rounded))
                                 .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
@@ -1062,8 +1062,8 @@ private struct ProfileAvatarTile: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(ProfilePickerButtonStyle(outline: false))
-        .accessibilityLabel(isEditing ? "Edit \(profile.name)" : profile.name)
-        .accessibilityValue(profile.hasPin ? "PIN required" : (isCurrent ? "Current profile" : ""))
+        .accessibilityLabel(isEditing ? String(localized: "Edit \(profile.name)") : profile.name)
+        .accessibilityValue(profile.hasPin ? String(localized: "PIN required") : (isCurrent ? String(localized: "Current profile") : ""))
         .accessibilityIdentifier("profile-tile-\(profile.id.uuidString)")
     }
 }
@@ -1120,14 +1120,14 @@ private struct ProfilePickerActionTile: View {
                 Image(systemName: symbol).font(.system(size: side * 0.40, weight: .light))
                     .frame(width: side, height: side)
                     .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: side * 0.23, style: .continuous))
-                Text(title).modifier(ProfilePickerText(size: nameTextSize, style: .headline))
+                Text(LocalizedStringKey(title)).modifier(ProfilePickerText(size: nameTextSize, style: .headline))
             }
             .foregroundStyle(.white)
             .frame(width: side, alignment: .top)
             .contentShape(Rectangle())
         }
         .buttonStyle(ProfilePickerButtonStyle())
-        .accessibilityLabel(title == "Add" ? "Add profile" : title)
+        .accessibilityLabel(LocalizedStringKey(title == "Add" ? "Add Profile" : title))
     }
 }
 
@@ -1322,7 +1322,7 @@ struct ProfileEditorView: View {
                 // wider than the phone and it clipped on BOTH edges ("ile", "ED Black"). LazyVStack is
                 // greedy on width and pins the column to the viewport. (Systemic fix S1.)
                 LazyVStack(alignment: .leading, spacing: usesWideEditorLayout ? Theme.Space.xl : Theme.Space.md) {
-                    Text(isNew ? "New Profile" : "Edit \(original.name)")
+                    Text(isNew ? String(localized: "New Profile") : String(localized: "Edit \(original.name)"))
                         .font(Theme.Typography.screenTitle)
                         .foregroundStyle(Theme.Palette.textPrimary)
 
