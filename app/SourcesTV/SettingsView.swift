@@ -1317,6 +1317,7 @@ struct SettingsView: View {
             Text("Max quality caps the resolution shown; Minimum quality hides sources below the floor. Sources with no stated resolution are kept unless the Stated quality chip is on.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
+            SourceBadgeSettings()
             // Compact source rows (#117): display-only (SAME vortx.streams.compactLabels key iOS/Mac binds).
             choiceRow(String(localized: "Compact source rows"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { compactStreamLabels ? "1" : "0" }, set: { compactStreamLabels = ($0 == "1") }))

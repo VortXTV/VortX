@@ -14,7 +14,24 @@ struct iOSSourceRowBadges: View {
     let release: String?
     let compactLabels: Bool
 
+    @Environment(\.sourceBadgePalette) private var palette
+
     var body: some View {
+        if let palette {
+            #if os(macOS)
+            let device = "mac"
+            #else
+            let device = compactLabels ? "iPhoneCompactLabels" : "iPhone"
+            #endif
+            SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: stream.isTorrent,
+                cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
+                device: device, release: release, languageCodes: facts.languageCodes), palette: palette, pinned: pinned)
+        } else {
+            classic
+        }
+    }
+
+    private var classic: some View {
         VStack(alignment: .leading, spacing: 6) {
             // Whole badges wrap on phones, so the add-on/cache facts are visible without a nested
             // horizontal gesture. Wide windows naturally retain one row; raw authored text stays below.

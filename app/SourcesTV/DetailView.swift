@@ -3937,6 +3937,7 @@ struct CoreStreamList: View {
                     // row. Up inside the list stays native so it moves one row up (#206). There is no page-level
                     // duplicate handler to swallow top -> shell.
                     .focusSection()
+                    .modifier(SourceBadgeScope(rows: shownRows.count, playback: presenter.request != nil))
                 }
             } else {
                 // Error/no-source status is a lower region. Its single handler covers Re-find as well as the
@@ -5098,6 +5099,7 @@ struct CoreStreamList: View {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 30))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
+                .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
             VStack(alignment: .leading, spacing: 8) {
                 TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
                                      lastPlayed: lastPlayed, release: release, compact: compactLabels)
@@ -5110,22 +5112,25 @@ struct CoreStreamList: View {
                         .font(Theme.Typography.cardTitle)
                         .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                 } else {
                     if let name = stream.name, !name.isEmpty {
                         Text(name).font(Theme.Typography.cardTitle)
                             .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
+                            .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                     if let desc = stream.description, !desc.isEmpty {
                         Text(desc).font(.system(size: 18)).foregroundStyle(Theme.Palette.textSecondary)
                             .fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+                            .modifier(SourceBadgeOpacity(enabled: enabled, detail: true))
                     }
                 }
             }
             Spacer(minLength: 0)
         }
         .padding(Theme.Space.md)
-        .opacity(enabled ? 1 : 0.55)
+        .modifier(SourceBadgeOpacity(enabled: enabled))
         .overlay(
             // #134: a persistent accent ring on the last-played row so the chosen source stands out while
             // scanning the list even when unfocused. Matches the row shape (Theme.Radius.card, same as
