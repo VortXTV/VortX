@@ -45,6 +45,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
+import com.vortx.android.nzb.NzbIndexerActivity
 import com.vortx.android.nzb.NzbIndexerConfig
 import com.vortx.android.nzb.NzbIndexerEndpointPolicy
 import com.vortx.android.nzb.NzbIndexerStore
@@ -52,12 +53,17 @@ import com.vortx.android.nzb.NzbIndexerTestReport
 import com.vortx.android.nzb.NzbSearchMode
 import com.vortx.android.nzb.NzbSearchPlan
 import com.vortx.android.nzb.NzbSearchSupport
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * Reusable phone/TV-ready Newznab editor. Hosts own navigation and construct the owner-scoped [store].
@@ -86,6 +92,27 @@ internal fun NzbIndexerSettingsScreen(
     val snapshot = remember(revision, readScope) { readScope?.let(store::read) ?: NzbIndexerStore.Read.Stale }
     val document = (snapshot as? NzbIndexerStore.Read.Ready)?.document
     val readRevision = document?.revision
+    var activity by remember(readScope, readRevision) { mutableStateOf(emptyMap<String, NzbIndexerActivity.Snapshot>()) }
+    LaunchedEffect(store, readScope, document) {
+        if (readScope == null || document == null || document.indexers.isEmpty()) return@LaunchedEffect
+        val epoch = PlaybackOwnerEpoch.capture() ?: return@LaunchedEffect
+        fun viewerCurrent() = PlaybackOwnerEpoch.isCurrent(epoch) && ProfileStore.sharedOrNull()?.let { profiles ->
+            !profiles.needsPicker && profiles.active?.id == readScope.profileId && !profiles.activeIsKids
+        } == true
+        while (viewerCurrent()) {
+            val counts = document.indexers.mapNotNull { row ->
+                NzbIndexerActivity.session.snapshot(readScope, document.revision, row.id)?.let { row.id to it }
+            }.toMap()
+            if (counts.isNotEmpty()) {
+                val saved = withContext(Dispatchers.IO) { store.read(readScope) }
+                if ((saved as? NzbIndexerStore.Read.Ready)?.document != document) break
+            }
+            if (!viewerCurrent()) break
+            activity = counts
+            delay(1_000)
+        }
+        activity = emptyMap()
+    }
     fun staleAction() { message = "Account, profile or indexer settings changed. Reopen this page." }
 
     Scaffold(
@@ -113,6 +140,10 @@ internal fun NzbIndexerSettingsScreen(
                     Column(Modifier.padding(VortXTheme.spacing.md), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                         Text(config.name, style = VortXTheme.type.cardTitle)
                         Text(NzbIndexerEndpointPolicy.hostOnly(config.endpoint) ?: "Invalid endpoint")
+                        activity[config.id]?.let { counts ->
+                            Text(stringResource(R.string.nzb_search_totals, counts.completed, counts.results, counts.refused))
+                            if (counts.paused) Text(stringResource(R.string.nzb_search_paused))
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(checked = config.enabled, onCheckedChange = { enabled ->
                                 val saved = readScope?.let { scope ->

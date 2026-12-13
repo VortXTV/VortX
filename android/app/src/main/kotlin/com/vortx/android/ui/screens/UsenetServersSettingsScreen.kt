@@ -1,5 +1,6 @@
 package com.vortx.android.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,32 +23,46 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.R
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.usenet.NativeNzbInputs
 import com.vortx.android.usenet.RepairOptIn
 import com.vortx.android.usenet.UsenetAutomaticUse
+import com.vortx.android.usenet.UsenetLoginResult
+import com.vortx.android.usenet.UsenetProviderLoginCheck
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderServer
 import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.usenet.editedForTls
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 private val UsenetAutomaticUse.label: Int get() = when (this) {
     UsenetAutomaticUse.UNMETERED -> R.string.usenet_usage_unmetered
@@ -84,6 +99,41 @@ internal fun UsenetServersSettingsScreen(
     var automaticUse by remember { mutableStateOf(UsenetAutomaticUse.UNMETERED) }
     val editing = renderedServers.firstOrNull { it.id == editingId }
     val needsLogin = stringResource(R.string.usenet_tls_reenter)
+    val loginCheck = remember(store) { UsenetProviderLoginCheck(store) }
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val foreground = lifecycle.currentStateFlow
+    val screenOpen = remember(lifecycle) { AtomicBoolean(true) }
+    var viewerEpoch by remember { mutableStateOf(PlaybackOwnerEpoch.capture()) }
+    val shownEpoch = viewerEpoch
+    val shownViewer = ProfileStore.sharedOrNull()?.takeUnless { it.needsPicker }?.active?.takeUnless { it.isKids }?.id
+    var checking by remember { mutableStateOf<String?>(null) }
+    var loginJob by remember { mutableStateOf<Job?>(null) }
+    var result by remember { mutableStateOf<Pair<String, UsenetLoginResult>?>(null) }
+
+    fun cancelLogin() {
+        loginJob?.cancel()
+        loginJob = null
+        checking = null
+        result = null
+    }
+    fun leave() {
+        screenOpen.set(false)
+        cancelLogin()
+        onBack()
+    }
+    BackHandler(onBack = ::leave)
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_DESTROY) cancelLogin()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            screenOpen.set(false)
+            lifecycle.removeObserver(observer)
+            cancelLogin()
+        }
+    }
 
     fun clearEditor() {
         editingId = null; name = ""; host = ""; port = "563"; username = ""; password = ""; connections = "4"
@@ -91,7 +141,10 @@ internal fun UsenetServersSettingsScreen(
     }
 
     fun refresh(clearMessage: Boolean = true) {
+        val epoch = PlaybackOwnerEpoch.capture()
         val current = store.snapshot()
+        if (viewerEpoch !== epoch || read != current) cancelLogin()
+        viewerEpoch = epoch
         if (read != current) {
             clearEditor()
             if (read.owner != current.owner) message = null
@@ -104,9 +157,32 @@ internal fun UsenetServersSettingsScreen(
     // Polling can replace the read before Compose replaces a queued button or keyboard callback.
     fun isRenderedCurrent(): Boolean = renderedOwner != null && read === renderedRead
 
+    fun testLogin(server: UsenetProviderServer) {
+        val saved = renderedRead as? UsenetProviderRead.Available ?: return
+        val epoch = shownEpoch ?: return
+        val profiles = ProfileStore.sharedOrNull() ?: return
+        val viewer = shownViewer ?: return
+        fun current() = screenOpen.get() && foreground.value.isAtLeast(Lifecycle.State.RESUMED) &&
+            PlaybackOwnerEpoch.isCurrent(epoch) && profiles === ProfileStore.sharedOrNull() &&
+            !profiles.needsPicker && profiles.active?.id == viewer && !profiles.activeIsKids
+        if (!isRenderedCurrent() || !current() || checking != null || !server.useSSL) return
+        checking = server.id
+        result = null
+        loginJob = scope.launch {
+            try {
+                val outcome = loginCheck.run(saved, server, ::current) ?: return@launch
+                if (isActive && current() && isRenderedCurrent() && store.isCurrent(saved.owner, saved.revision))
+                    result = server.id to outcome
+            } finally {
+                if (isActive) checking = null
+            }
+        }
+    }
+
     fun persist(next: List<UsenetProviderServer>) {
         val owner = renderedOwner ?: return
         if (!isRenderedCurrent()) return
+        cancelLogin()
         if (store.saveServers(next, renderedRead.revision, owner)) {
             clearEditor(); refresh()
         } else {
@@ -116,6 +192,7 @@ internal fun UsenetServersSettingsScreen(
     }
     fun edit(server: UsenetProviderServer) {
         if (!isRenderedCurrent()) return
+        cancelLogin()
         editingId = server.id
         automaticUse = server.automaticUse
         name = server.name; host = server.host; port = server.port.toString(); connections = server.maxConnections.toString()
@@ -157,7 +234,7 @@ internal fun UsenetServersSettingsScreen(
         topBar = {
             TopAppBar(
                 title = { Text("Usenet servers") },
-                navigationIcon = { TextButton(onClick = onBack) { Text("Back") } },
+                navigationIcon = { TextButton(onClick = ::leave) { Text("Back") } },
             )
         },
     ) { padding ->
@@ -193,6 +270,7 @@ internal fun UsenetServersSettingsScreen(
                 Text(stringResource(R.string.usenet_usage_backup_primary), color = MaterialTheme.colorScheme.error)
             }
             message?.let { Text(it) }
+            if (shownViewer != null && renderedServers.any { it.useSSL }) Text(stringResource(R.string.usenet_login_hint))
             renderedServers.forEachIndexed { index, server ->
                 if (!server.useSSL) Text(stringResource(R.string.usenet_tls_blocked))
                 if (server.automaticUse != UsenetAutomaticUse.UNMETERED) {
@@ -214,6 +292,22 @@ internal fun UsenetServersSettingsScreen(
                         persist(renderedServers.toMutableList().also { list -> val moved = list.removeAt(index); list.add(index + 1, moved) })
                     }) { Text("Down") }
                     TextButton(onClick = { persist(renderedServers.filterNot { it.id == server.id }) }) { Text("Delete") }
+                }
+                if (shownViewer != null && server.useSSL) {
+                    val running = checking == server.id
+                    TextButton(enabled = running || checking == null && shownEpoch != null,
+                        onClick = {
+                            if (running) {
+                                if (checking == server.id && isRenderedCurrent()) cancelLogin()
+                            } else testLogin(server)
+                        }) {
+                        Text(stringResource(if (running) R.string.usenet_login_cancel else R.string.usenet_login_test, server.name))
+                    }
+                    result?.takeIf { it.first == server.id }?.let { (_, outcome) ->
+                        Text(stringResource(outcome.message), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                        if ((outcome == UsenetLoginResult.SIGNED_IN || outcome == UsenetLoginResult.USER_ACCEPTED) &&
+                            !NativeNzbInputs.permittedHost(server.host)) Text(stringResource(R.string.usenet_login_local))
+                    }
                 }
             }
             Text(if (editingId == null) "Add server" else "Edit server")
@@ -266,6 +360,18 @@ internal fun UsenetServersSettingsScreen(
             }
         }
     }
+}
+
+private val UsenetLoginResult.message: Int get() = when (this) {
+    UsenetLoginResult.SIGNED_IN -> R.string.usenet_login_success
+    UsenetLoginResult.USER_ACCEPTED -> R.string.usenet_login_user_only
+    UsenetLoginResult.REFUSED -> R.string.usenet_login_refused
+    UsenetLoginResult.TLS_REQUIRED -> R.string.usenet_tls_blocked
+    UsenetLoginResult.INVALID -> R.string.usenet_login_invalid
+    UsenetLoginResult.TLS_FAILED -> R.string.usenet_login_tls
+    UsenetLoginResult.TIMEOUT -> R.string.usenet_login_timeout
+    UsenetLoginResult.UNAVAILABLE -> R.string.usenet_login_unavailable
+    UsenetLoginResult.UNEXPECTED -> R.string.usenet_login_unexpected
 }
 
 /** What this device remembers about usenet releases, and the one way to forget it. */

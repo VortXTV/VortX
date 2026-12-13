@@ -4,13 +4,19 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.nzb.NzbIndexerClient
+import com.vortx.android.nzb.NzbIndexerActivity
 import com.vortx.android.nzb.NzbIndexerConfig
 import com.vortx.android.nzb.NzbIndexerStore
 import com.vortx.android.nzb.NzbRelease
 import com.vortx.android.nzb.NzbSearch
+import com.vortx.android.nzb.NzbSearchMode
+import com.vortx.android.nzb.NzbSearchReport
+import com.vortx.android.nzb.hasSupportedId
 import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitAll
@@ -31,10 +37,11 @@ internal class NzbSourceAggregator(
     private val readScope: (NzbIndexerStore.Scope) -> NzbIndexerStore.Read,
     private val keyFor: (String, NzbIndexerStore.Scope, Long) -> String?,
     private val scopeCurrent: (NzbIndexerStore.Scope) -> Boolean,
-    private val searchReleases: suspend (NzbIndexerConfig, String, NzbSearch, () -> Boolean) -> Result<List<NzbRelease>>,
+    private val searchReleases: suspend (NzbIndexerConfig, String, NzbSearch, () -> Boolean) -> NzbSearchReport,
+    private val activity: NzbIndexerActivity = NzbIndexerActivity(),
 ) {
     constructor(store: NzbIndexerStore, client: NzbIndexerClient = NzbIndexerClient()) :
-        this(store::captureScope, store::read, store::keyFor, store::isCurrent, client::search)
+        this(store::captureScope, store::read, store::keyFor, store::isCurrent, client::searchReport, NzbIndexerActivity.session)
 
     /** Capture one configured participant before resource suspension. Empty/disabled/unavailable
      * configuration must not delay ordinary source selection; a null scope must never retarget. */
@@ -47,21 +54,31 @@ internal class NzbSourceAggregator(
     suspend fun aggregate(search: NzbSearch): NzbSourceAggregation = aggregate(search, captureScope())
 
     suspend fun aggregate(search: NzbSearch, capturedScope: NzbIndexerStore.Scope?): NzbSourceAggregation = coroutineScope {
+        val epoch = PlaybackOwnerEpoch.capture() ?: return@coroutineScope NzbSourceAggregation.empty()
         val scope = capturedScope ?: return@coroutineScope NzbSourceAggregation.empty()
         val document = (readScope(scope) as? NzbIndexerStore.Read.Ready)?.document
             ?: return@coroutineScope NzbSourceAggregation.empty()
         val revision = document.revision
-        val admission = NzbSearchAdmission(scope, revision)
+        val admission = NzbSearchAdmission(scope, revision, epoch)
         val indexed = document.indexers.filter { it.enabled }.map { config ->
             async {
                 try {
+                    if (config.searchPlan?.mode == NzbSearchMode.ID && !config.hasSupportedId(search)) return@async null
+                    fun paused() = activity.snapshot(scope, revision, config.id)?.paused == true
+                    if (paused()) return@async null
                     val key = keyFor(config.id, scope, revision) ?: return@async null
                     fun current(): Boolean {
                         val saved = (readScope(scope) as? NzbIndexerStore.Read.Ready)?.document
-                        return saved?.revision == revision && config in saved.indexers && scopeCurrent(scope)
+                        return saved?.revision == revision && config in saved.indexers && scopeCurrent(scope) &&
+                            PlaybackOwnerEpoch.isCurrent(epoch)
                     }
                     if (!current()) return@async null
-                    val releases = searchReleases(config, key, search, ::current).getOrNull() ?: return@async null
+                    val report = searchReleases(config, key, search) { current() && !paused() }
+                    coroutineContext.ensureActive()
+                    if (!current()) return@async null
+                    coroutineContext.ensureActive()
+                    activity.record(scope, revision, config.id, report)
+                    val releases = report.result.getOrNull() ?: return@async null
                     config to releases
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -164,9 +181,10 @@ internal fun mergeNzbGroups(normalGroups: List<StreamGroup>, indexerGroups: List
     normalGroups + indexerGroups
 
 /** Captured source requests may publish only while their owner/profile/config and coroutine remain current. */
-internal data class NzbSearchAdmission(val scope: NzbIndexerStore.Scope, val configRevision: Long) {
+internal data class NzbSearchAdmission(val scope: NzbIndexerStore.Scope, val configRevision: Long,
+    private val epoch: PlaybackOwnerToken? = PlaybackOwnerEpoch.capture()) {
     fun accepts(scopeCurrent: Boolean, currentRevision: Long?, coroutineActive: Boolean): Boolean =
-        scopeCurrent && currentRevision == configRevision && coroutineActive
+        scopeCurrent && currentRevision == configRevision && coroutineActive && epoch != null && PlaybackOwnerEpoch.isCurrent(epoch)
 }
 
 /** The terminal snapshot is what CatalogRepository.streams().last() returns to NEXT prewarm. */
