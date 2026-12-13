@@ -114,9 +114,13 @@ enum NZBIndexerClient {
         return c?.url
     }
 
+    // ID-only mode can legitimately skip a title without sending a request.
+    typealias SearchResponse = (releases: [Release], unlinked: Int, usedFallback: Bool, didSearch: Bool)
+
     /// One search with its diagnostics line: the indexer host (never the URL, which carries the API key),
     /// how many releases came back, how many items had no usable NZB link, and any failure.
     static func search(config: NZBIndexerConfig, apiKey: String, search: Search,
+                       scope: NZBIndexerStore.Scope?, revision: Int,
                        isCurrent: @MainActor @Sendable () -> Bool) async throws -> [Release] {
         let host = URL(string: config.endpoint)?.host?.lowercased() ?? "invalid"
         let kind = search.isSeries ? "tv" : "movie"
@@ -126,8 +130,17 @@ enum NZBIndexerClient {
             let outcome = try await performSearch(config: config, apiKey: apiKey, search: search, isCurrent: isCurrent)
             DiagnosticsLog.log("usenet", "indexer host=\(host) search=\(kind) result=ok releases=\(outcome.releases.count) "
                 + "unlinked=\(outcome.unlinked) fallback=\(outcome.usedFallback) elapsed=\(elapsed())ms")
+            if let scope, outcome.didSearch {
+                await NZBIndexerActivity.session.record(scope: scope, revision: revision, id: config.id,
+                                                        results: outcome.releases.count, isCurrent: isCurrent)
+            }
             return outcome.releases
         } catch {
+            if let scope, !(error is CancellationError), (error as? URLError)?.code != .cancelled,
+               (error as? Failure) != .invalidRequest {
+                await NZBIndexerActivity.session.record(scope: scope, revision: revision, id: config.id,
+                                                        results: nil, isCurrent: isCurrent)
+            }
             let reason: String
             switch error as? Failure {
             case .api(let code): reason = "api_\(code)"
@@ -141,7 +154,7 @@ enum NZBIndexerClient {
 
     private static func performSearch(config: NZBIndexerConfig, apiKey: String, search: Search,
                                       isCurrent: @MainActor @Sendable () -> Bool) async throws
-        -> (releases: [Release], unlinked: Int, usedFallback: Bool) {
+        -> SearchResponse {
         guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(config.endpoint) else { throw Failure.invalidRequest }
         let deadline = Date().addingTimeInterval(timeout)
         let delegate = SameOriginRedirectDelegate(origin: endpoint)
@@ -160,7 +173,7 @@ enum NZBIndexerClient {
     static func searchResponses(config: NZBIndexerConfig, apiKey: String, search: Search,
                                 isCurrent: @MainActor @Sendable () -> Bool = { true },
                                 send: @Sendable (URL) async throws -> Data) async throws
-        -> (releases: [Release], unlinked: Int, usedFallback: Bool) {
+        -> SearchResponse {
         guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(config.endpoint) else { throw Failure.invalidRequest }
         let mode = config.searchPlan?.mode ?? .auto
         let support = config.searchPlan?.support ?? NZBSearchSupport()
@@ -186,7 +199,7 @@ enum NZBIndexerClient {
                 // Newznab reports that this function is unavailable. Only these modes permit text.
             }
         }
-        if mode == .id || (mode == .auto && !releases.isEmpty) { return (releases, unlinked, false) }
+        if mode == .id || (mode == .auto && !releases.isEmpty) { return (releases, unlinked, false, primary != nil) }
         guard let titleURL = requestURL(endpoint: endpoint, apiKey: apiKey, search: search, fallback: true) else {
             throw Failure.invalidRequest
         }
@@ -204,7 +217,7 @@ enum NZBIndexerClient {
             try Task.checkCancellation()
             if releases.isEmpty || error is CancellationError { throw error }
         }
-        return (releases, unlinked, mode == .auto)
+        return (releases, unlinked, mode == .auto, true)
     }
 
     private static func fetch(session: URLSession, request: URLRequest, delegate: SameOriginRedirectDelegate, deadline: Date) async throws -> Data {

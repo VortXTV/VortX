@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 // Only platform storage/identity seams are stubbed. Store, validation and parser are real.
 enum CredentialMutationResult: Equatable { case success, failure }
 enum CredentialDurableReadResult { case value(String), missing, failure }
@@ -15,11 +16,19 @@ enum CredentialDurableReadResult { case value(String), missing, failure }
         values[account] = value; return .success
     }
 }
-struct CredentialScope: Equatable, Sendable { var storageNamespace = "test" }
+enum CredentialScope: Equatable, Sendable {
+    case signedOutDevice, account(UUID)
+    var storageNamespace: String {
+        switch self {
+        case .signedOutDevice: "test"
+        case .account(let id): id.uuidString
+        }
+    }
+}
 @MainActor final class CredentialScopeRegistry {
     static let shared = CredentialScopeRegistry()
     var generation: UInt64 = 0
-    var owner = CredentialScope()
+    var owner = CredentialScope.signedOutDevice
     struct Capture: Equatable, Sendable {
         let scope: CredentialScope
         let generation: UInt64
@@ -28,8 +37,29 @@ struct CredentialScope: Equatable, Sendable { var storageNamespace = "test" }
     func capture() -> Capture { .init(scope: owner, generation: generation) }
     func isCurrent(_ capture: Capture) -> Bool { capture.generation == generation && capture.scope == owner }
 }
-@MainActor final class ProfileStore { static let shared = ProfileStore(); var activeID: UUID? = nil }
-enum UserProfile { static let ownerID = UUID() }
+@MainActor final class ProfileStore: ObservableObject {
+    static let shared = ProfileStore()
+    @Published var activeID: UUID?
+    @Published var profiles = [UserProfile(id: UserProfile.ownerID)]
+    @Published var needsPicker = false
+    @Published var pin: UUID?
+    var active: UserProfile? { profiles.first { $0.id == activeID } }
+    struct PickerPresentation { let pinChallenge: UUID? }
+    func pickerPresentation() -> PickerPresentation { PickerPresentation(pinChallenge: pin) }
+}
+struct UserProfile {
+    static let ownerID = UUID()
+    let id: UUID
+    var isKids = false
+}
+@MainActor final class VortXSyncManager: ObservableObject {
+    static let shared = VortXSyncManager()
+    struct Account { let id: String }
+    enum RestoreState { case idle, restoring, failed }
+    @Published var account: Account?
+    @Published var isSignedIn = false
+    @Published var accountRestoreState = RestoreState.idle
+}
 
 /// The client logs one line per search or test; the checks read them back to prove no key or URL is logged.
 enum DiagnosticsLog {

@@ -6,11 +6,16 @@ import UIKit
 /// Shared iOS/tvOS/macOS editor.  Endpoint metadata and the API key both remain Keychain-only;
 /// this screen intentionally has no AppStorage fields and never renders a saved key.
 struct NZBIndexerSettingsView: View {
+    @ObservedObject private var activity = NZBIndexerActivity.session
+    // A retained settings screen must drop totals even when no new search completes.
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var account = VortXSyncManager.shared
     @State private var scope = NZBIndexerStore.captureScope()
     @State private var document = NZBIndexerStore.load()
     @State private var storeError: String?
     @State private var editing: NZBIndexerConfig?
     var body: some View {
+        let activityByID = activity.snapshot(scope: scope, revision: document.revision)
         List {
             Section {
                 Text("Search enabled Newznab indexers directly when opening a movie or episode. Their NZB results join the normal source list and next-episode search; playback uses your configured Usenet route.")
@@ -20,7 +25,19 @@ struct NZBIndexerSettingsView: View {
             Section("Indexers") {
                 ForEach(document.indexers) { indexer in
                     Button { editing = indexer } label: {
-                        HStack { VStack(alignment: .leading) { Text(indexer.name); Text(NZBIndexerEndpointPolicy.hostOnly(indexer.endpoint) ?? "Invalid endpoint").font(.caption).foregroundStyle(.secondary) }; Spacer(); Text(indexer.enabled ? "On" : "Off").foregroundStyle(.secondary) }
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(indexer.name)
+                                Text(NZBIndexerEndpointPolicy.hostOnly(indexer.endpoint) ?? "Invalid endpoint")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if let counts = activityByID[indexer.id] {
+                                    Text("This session · Completed \(counts.completed) · Results \(counts.results) · Failed \(counts.failures)")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Text(indexer.enabled ? "On" : "Off").foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .onDelete { offsets in

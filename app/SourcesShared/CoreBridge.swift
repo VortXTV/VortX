@@ -8188,6 +8188,7 @@ extension CoreBridge {
         let scope = NZBIndexerStore.captureScope()
         let document = NZBIndexerStore.load(scope: scope)
         guard !document.enabled.isEmpty, let meta = details.meta else { return }
+        let activityScope = NZBIndexerActivity.permits(scope) ? scope : nil
         let streamID = details.selected?.streamPath?.id
         let key = NZBIndexerResultKey(owner: scope.identity, profileID: scope.profileID,
             revision: document.revision, titleID: meta.id, streamID: streamID)
@@ -8238,7 +8239,7 @@ extension CoreBridge {
                     group.addTask {
                         guard !Task.isCancelled,
                               let releases = try? await NZBIndexerClient.search(config: config,
-                                  apiKey: apiKey, search: query, isCurrent: {
+                                  apiKey: apiKey, search: query, scope: activityScope, revision: document.revision, isCurrent: {
                                       ownsIndexer() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
                                   }) else { return nil }
                         let streams = releases.compactMap { Self.nzbIndexerStream($0, indexerName: config.name) }
