@@ -1,5 +1,9 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.ui.badges.SourceBadgeChooser
+import com.vortx.android.ui.badges.SourceBadgeList
+import com.vortx.android.ui.badges.LocalBadgeArt
+import com.vortx.android.ui.badges.SourceBadge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -116,6 +120,7 @@ fun TvSourceList(
     onDownload: (StreamSource) -> Unit,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
+    playbackPending: Boolean = false,
 ) {
     when (val s = streamsState) {
         is UiState.Loading -> Text(
@@ -126,27 +131,29 @@ fun TvSourceList(
             text = s.message,
             style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger),
         )
-        is UiState.Success -> TvSourceListContent(
-            groups = s.data,
-            releases = releases,
-            quickFilterScope = quickFilterScope,
-            currentCacheRevision = currentCacheRevision,
-            best = best,
-            resolving = resolving,
-            failure = failure,
-            downloadNotice = downloadNotice,
-            sort = sort,
-            onSortChange = onSortChange,
-            audioLanguageHint = audioLanguageHint,
-            onAudioLanguageHintChange = onAudioLanguageHintChange,
-            pin = pin,
-            entryNoun = entryNoun,
-            onPlay = onPlay,
-            onPlayWithEngine = onPlayWithEngine,
-            onDownload = onDownload,
-            onPin = onPin,
-            onUnpin = onUnpin,
-        )
+        is UiState.Success -> SourceBadgeList(tv = true, playbackPending = playbackPending) {
+            TvSourceListContent(
+                groups = s.data,
+                releases = releases,
+                quickFilterScope = quickFilterScope,
+                currentCacheRevision = currentCacheRevision,
+                best = best,
+                resolving = resolving,
+                failure = failure,
+                downloadNotice = downloadNotice,
+                sort = sort,
+                onSortChange = onSortChange,
+                audioLanguageHint = audioLanguageHint,
+                onAudioLanguageHintChange = onAudioLanguageHintChange,
+                pin = pin,
+                entryNoun = entryNoun,
+                onPlay = onPlay,
+                onPlayWithEngine = onPlayWithEngine,
+                onDownload = onDownload,
+                onPin = onPin,
+                onUnpin = onUnpin,
+            )
+        }
     }
 }
 
@@ -235,6 +242,7 @@ private fun TvSourceListContent(
     // A late section jump adds at most one 40-row window to the normal global render budget.
     val items = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { tvSortedStreamsInGroup(it, sort) }
     val shownRows = items.count { it is TvSourceItem.Row }
+    SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving)
     val expandableTotal = facetGroups.mapIndexed { index, group ->
         if (tvSourceGroupKey(group, index) in collapsed) 0 else group.streams.size
     }.sum()
@@ -548,7 +556,11 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
                 )
             }
             TvSourceBadge(text = "BEST", tint = colors.accentBright, onTint = colors.onAccent)
-            if (cached) TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+            if (cached) {
+                val art = LocalBadgeArt.current
+                if (art == null) TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+                else SourceBadge(art, "cached", "showsCached on Android TV")
+            }
         }
     }
 }
@@ -744,6 +756,7 @@ private fun TvSourceDepthRow(
     onFocused: () -> Unit,
 ) {
     val colors = VortXTheme.colors
+    val art = LocalBadgeArt.current
     // One reading per row, recomputed only when the source or the installed preference reading changes.
     val reading = StreamRanking.reading()
     val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
@@ -806,7 +819,19 @@ private fun TvSourceDepthRow(
                     size,
                     seeders?.let { StreamRanking.seedersText(it) },
                 ).joinToString("  ·  ")
-                if (facts.quality != null || metaLine.isNotBlank()) {
+                if (art != null) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
+                        Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterVertically))
+                        size?.let { SourceBadge(art, "fact", it, spokenByRow = true) }
+                        seeders?.let { SourceBadge(art, "fact", StreamRanking.seedersText(it), spokenByRow = true) }
+                    }
+                } else if (facts.quality != null || metaLine.isNotBlank()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(top = 2.dp),
@@ -849,20 +874,29 @@ private fun TvSourceDepthRow(
                         }
                         // Cream on the accent tint, no edge, like the phone's cached badge: at least 6.2:1 for
                         // every accent at rest and focused (light ink on the bright Crimson fill was 2.6:1).
-                        if (cached) {
+                        if (cached && art != null) {
+                            SourceBadge(art, "cached", "showsCached on Android TV", if (focused) colors.surface3 else colors.surface1, spokenByRow = true)
+                        } else if (cached) {
                             TvSourceBadge(text = "Instant", tint = colors.accent.copy(alpha = 0.22f), onTint = colors.textPrimary)
                         }
                         if (pinned) {
                             TvSourceBadge(text = "Pinned", tint = colors.accent, onTint = colors.onAccent)
                         }
-                        facts.pills.forEach { pill ->
+                        if (art != null) {
+                            facts.pills.forEach { pill ->
+                                SourceBadge(art, "pill", pill, spokenByRow = true) {
+                                    TvSourceBadge(pill, if (focused) colors.canvas else colors.surface3, colors.textSecondary)
+                                }
+                            }
+                            facts.tvTail.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
+                        } else facts.pills.forEach { pill ->
                             TvSourceBadge(
                                 text = pill,
                                 tint = if (focused) colors.canvas else colors.surface3,
                                 onTint = colors.textSecondary,
                             )
                         }
-                        if (facts.tvTail.isNotEmpty()) {
+                        if (art == null && facts.tvTail.isNotEmpty()) {
                             Text(
                                 text = facts.tvTailLine,
                                 style = VortXTheme.type.label.copy(color = colors.textSecondary),

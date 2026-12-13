@@ -339,6 +339,7 @@ fun TvSettingsScreen(
         BackHandler { route = TvSettingsRoute.ROOT }
         AppearanceScreen(
             prefs = remember(appContext) { AppearancePrefs(appContext) },
+            isTv = true,
             onCustomizeHome = { route = TvSettingsRoute.CUSTOMIZE_HOME },
             onBack = { route = TvSettingsRoute.ROOT },
             modifier = modifier,
@@ -513,7 +514,7 @@ fun TvSettingsScreen(
             }
 
             if (show(
-                    "appearance", "theme", "accent", "oled", "text size", "app language",
+                    "appearance", "theme", "accent", "oled", "text size", "app language", "badge style", "badge colours",
                     "home", "discover", "collections", "spoiler", "poster", "continue watching",
                     "streaming", "services",
                 )
@@ -521,7 +522,7 @@ fun TvSettingsScreen(
                 TvSettingsSection("Appearance") {
                     TvSettingsNavigationRow(
                         label = "Theme & text size",
-                        detail = "Accent color, OLED black, app language, and text size.",
+                        detail = stringResource(R.string.badge_appearance_detail),
                         onClick = { route = TvSettingsRoute.APPEARANCE },
                     )
                     TvSettingsNavigationRow(
