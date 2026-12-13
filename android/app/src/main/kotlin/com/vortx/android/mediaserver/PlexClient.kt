@@ -1,6 +1,5 @@
 package com.vortx.android.mediaserver
 
-import com.vortx.android.integrations.IntegrationsHttp
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -31,7 +30,7 @@ object PlexClient {
 
     /// Step 1: request the short code accepted by plex.tv/link, not the long browser-auth code.
     suspend fun requestPin(clientId: String): PlexPin {
-        val resp = IntegrationsHttp.request(
+        val resp = MediaServerHttp().request(
             method = "POST",
             urlString = "$PINS_URL?strong=false",
             headers = headers(clientId),
@@ -51,7 +50,7 @@ object PlexClient {
         val deadline = nowSeconds() + expiresInSec
         while (nowSeconds() < deadline) {
             delay(maxOf(intervalSec, 1) * 1000L)
-            val resp = IntegrationsHttp.request(
+            val resp = MediaServerHttp().request(
                 method = "GET",
                 urlString = "$PINS_URL/${pin.id}",
                 headers = headers(clientId),
@@ -67,7 +66,7 @@ object PlexClient {
     /// Step 3: discover the account's Plex Media Servers, each with its own access token + reachability-probed
     /// connections (local -> remote -> relay). Mirrors the Apple `plexDiscoverServers`.
     suspend fun discoverServers(accountToken: String, clientId: String): List<PlexServerCandidate> {
-        val resp = IntegrationsHttp.request(
+        val resp = MediaServerHttp().request(
             method = "GET",
             urlString = "$RESOURCES_URL?includeHttps=1&includeRelay=1",
             headers = headers(clientId) + ("X-Plex-Token" to accountToken),
@@ -81,7 +80,7 @@ object PlexClient {
             val provides = r.optString("provides").split(",").map { it.trim() }
             if (!provides.contains("server")) continue
             val machineId = r.optString("clientIdentifier").takeIf { it.isNotEmpty() } ?: continue
-            val token = r.optString("accessToken").takeIf { it.isNotEmpty() } ?: continue
+            val token = (r.opt("accessToken") as? String)?.takeIf(::validServerField) ?: continue
             val conns = r.optJSONArray("connections")
             val ordered = orderedConnections(conns)
             if (ordered.isEmpty()) continue
@@ -103,7 +102,7 @@ object PlexClient {
         data class Conn(val uri: String, val rank: Int)
         val list = (0 until conns.length()).mapNotNull { idx ->
             val c = conns.optJSONObject(idx) ?: return@mapNotNull null
-            val uri = c.optString("uri").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val uri = MediaServerResolve.normalizedBase(c.opt("uri") as? String) ?: return@mapNotNull null
             val rank = when {
                 c.optBoolean("local", false) -> 0
                 c.optBoolean("relay", false) -> 2
@@ -119,7 +118,7 @@ object PlexClient {
     private suspend fun probeReachable(uris: List<String>, token: String): List<String> = coroutineScope {
         uris.map { uri ->
             async {
-                val resp = IntegrationsHttp.request(
+                val resp = MediaServerHttp().request(
                     method = "GET",
                     urlString = "$uri/identity",
                     headers = mapOf("X-Plex-Token" to token, "Accept" to "application/json"),
@@ -196,15 +195,16 @@ class PlexProvider(config: MediaServerConfig, private val clientId: String) : Me
         val media = m.media.firstOrNull() ?: return null
         val part = media.parts.firstOrNull() ?: return null
         val key = part.key ?: return null
+        if (!key.startsWith("/") || key.startsWith("//") || '#' in key || '?' in key) return null
         val url = "$base$key?X-Plex-Token=${enc(token)}"
         val container = part.container ?: media.container
         val resolution = plexHeight(media.videoResolution)
         val coarseType = if (m.type == "episode") "episode" else "movie"
-        val fileName = part.file?.substringAfterLast('/')?.takeIf { it.isNotEmpty() }
+        val fileName = serverFileLabel(part.file)?.takeUnless { it.contains(token) }
         return MediaServerHit(
             kind = kind,
             itemId = m.ratingKey ?: key,
-            name = m.title ?: "Plex",
+            name = m.title?.takeUnless { it.contains(token) } ?: "Plex",
             type = coarseType,
             container = container,
             resolution = resolution,
@@ -235,7 +235,7 @@ class PlexProvider(config: MediaServerConfig, private val clientId: String) : Me
         val ordered = if (wb != null) listOf(wb) + urls.filter { it != wb } else urls
         for (base in ordered) {
             val params = (query + ("X-Plex-Token" to token)).joinToString("&") { "${enc(it.first)}=${enc(it.second)}" }
-            val resp = IntegrationsHttp.request(
+            val resp = MediaServerHttp().request(
                 method = "GET",
                 urlString = "$base$path?$params",
                 headers = mapOf(
@@ -244,7 +244,7 @@ class PlexProvider(config: MediaServerConfig, private val clientId: String) : Me
                     "X-Plex-Client-Identifier" to clientId,
                 ),
             )
-            if (resp.status == 401 || resp.status == 403) throw MediaServerProviderException.AuthFailed
+            requireServerAccess(resp.status)
             if (!resp.isSuccess) continue
             workingBase = base
             return runCatching { parseMetadata(resp.body) }.getOrDefault(emptyList())

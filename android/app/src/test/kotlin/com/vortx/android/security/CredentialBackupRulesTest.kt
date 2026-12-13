@@ -1,5 +1,6 @@
 package com.vortx.android.security
 
+import com.vortx.android.mediaserver.MediaServerRepository
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.usenet.UsenetReleaseMemory
 import java.io.File
@@ -101,6 +102,8 @@ class CredentialBackupRulesTest {
             "vortx_trakt_tokens_plain.xml",
             "vortx_simkl_tokens.xml",
             "vortx_simkl_tokens_plain.xml",
+            MediaServerRepository.META_PREFS + ".xml",
+            MediaServerRepository.ACCOUNTS_PREFS + ".xml",
             "vortx_mediaserver_tokens.xml",
             "vortx_mediaserver_tokens_plain.xml",
             "vortx_iptv_creds.xml",

@@ -260,6 +260,7 @@ class HomeViewModel internal constructor(
     private var simklWatchlist: List<MetaItem> = emptyList()
     private var becauseYouWatchedRail: Catalog? = null
     private var mediaServerRails: List<Catalog> = emptyList()
+    private var mediaServerOwner: com.vortx.android.player.PlaybackOwnerToken? = null
     // Editorial rails are GLOBAL (not profile-specific), like Apple's CuratedCollectionsModel, so they are
     // never cleared on an owner change; the model's own StateFlow keeps this field current.
     private var editorialRails: List<Catalog> = emptyList()
@@ -340,6 +341,8 @@ class HomeViewModel internal constructor(
                     .drop(1)
                     .collectLatest {
                         clearSelectedContinueWatching()
+                        mediaServerCatalogs.clear()
+                        mediaServerRails = emptyList()
                         publishHome()
                         refreshPersonalizedRails()
                     }
@@ -555,6 +558,7 @@ class HomeViewModel internal constructor(
             }
             val traktWork = async { traktRails.refresh() }
             val simklWork = async { simklRails.refresh() }
+            val viewer = com.vortx.android.player.PlaybackOwnerEpoch.capture()
             val mediaServerWork = async { mediaServerCatalogs.refresh() }
             val releaseWork = async {
                 val addonsResult = addonsWork.await()
@@ -588,12 +592,15 @@ class HomeViewModel internal constructor(
             }
             val upcomingChanged = upcoming?.let(::applyReleaseCalendar) == true
             if (because.changed) becauseYouWatchedRail = because.rail
-            if (media.changed) mediaServerRails = media.rails
+            val serverRows = if (viewer?.isActive == true) media.rails else emptyList()
+            val serverChanged = serverRows != mediaServerRails || mediaServerOwner !== viewer
+            mediaServerOwner = viewer
+            mediaServerRails = serverRows
             val externalChanged = traktWatchlist != trakt.items || simklWatchlist != simkl.items
             traktWatchlist = trakt.items
             simklWatchlist = simkl.items
             if (
-                refreshed.changed || because.changed || media.changed || upcomingChanged ||
+                refreshed.changed || because.changed || serverChanged || upcomingChanged ||
                 trakt.changed || simkl.changed || externalChanged
             ) {
                 publishHome()
@@ -836,7 +843,10 @@ class HomeViewModel internal constructor(
             }) else row
         } else selectedRows
         val externalRows = withExternalWatchlistRails(traktContinueWatchingRows, traktWatchlist, simklWatchlist)
-        val serverRows = withMediaServerRails(externalRows, mediaServerRails)
+        val serverRows = withMediaServerRails(
+            externalRows,
+            if (mediaServerOwner?.isActive == true) mediaServerCatalogs.visibleRails(mediaServerRails) else emptyList(),
+        )
         val importedRows = withImportedCatalogRails(serverRows, importedRails)
         val calendarRows = withReleaseCalendarRails(importedRows, upcomingEpisodes, upcomingMovies)
         // Editorial rails are spliced last; HomeRailPreferences.arrange re-groups everything by HomeRail and

@@ -42,6 +42,8 @@ object PlayerEngineRouter {
     ///   3. AUTO: everything else (including torrents / loopback streams) stays on [Engine.MPV], the
     ///      primary. Torrents in particular MUST stay on mpv.
     fun choose(playable: Playable, override: Override = Override.AUTO): Engine {
+        // Only the local Media3 reader understands this sealed server handle.
+        if (playable.playbackLease is com.vortx.android.mediaserver.MediaServerPlayback) return Engine.EXOPLAYER
         when (override) {
             Override.MPV -> return Engine.MPV
             Override.EXOPLAYER -> return Engine.EXOPLAYER

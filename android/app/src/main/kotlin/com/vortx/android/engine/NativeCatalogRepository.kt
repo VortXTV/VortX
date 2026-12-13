@@ -1,5 +1,8 @@
 package com.vortx.android.engine
 
+import com.vortx.android.mediaserver.MediaServerSelection
+import com.vortx.android.mediaserver.MediaServerRepository
+
 import com.vortx.android.model.SourceInstallation
 
 import com.vortx.android.downloads.playableDownloadResumeMs
@@ -210,7 +213,7 @@ internal class NativeCatalogRepository(
                                         val admit: (() -> Boolean) -> Boolean)
     private val durableWatchReceipts = java.util.IdentityHashMap<DurableWatchedPlaybackReceipt, DurableWatchProof>()
     private class SourceBinding(val owner: VortxNativeOwner, @Volatile var context: PlaybackContext,
-        val pooled: NativeSourceIndexBinding? = null)
+        val pooled: NativeSourceIndexBinding? = null, val server: MediaServerSelection? = null)
     private sealed interface StreamEvent {
         data class Providers(val update: NativeProviderUpdate, val ticket: java.util.UUID,
             val accepted: CompletableDeferred<Unit>) : StreamEvent
@@ -1179,7 +1182,28 @@ internal class NativeCatalogRepository(
         }
     }
 
-    private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null): Flow<StreamLoadUpdate> = flow {
+    /** Keep server discovery on the foreground detail path. An opaque row gets exactly the
+     * same native title, owner, episode and retirement checks as an add-on source. */
+    internal fun mediaServerStreams(detail: MetaDetail, episodeId: String?,
+        lookup: suspend (String, Int?, Int?, String, Int?) -> List<MediaServerSelection> = MediaServerRepository::selections,
+    ): Flow<StreamLoadUpdate> = flow {
+        check(!detail.hasEpisodeChoices)
+        val context = sourceContext(detail.type, detail.id, episodeId, null, prepared = false)
+        val episode = detail.videos.singleOrNull { it.id == episodeId }
+        val eligible = !parental(context.read) && when (detail.type) {
+            MediaType.MOVIE -> episodeId == null || episodeId == detail.id
+            MediaType.SERIES -> episode != null && episode.season > 0 && episode.episode > 0
+            else -> false
+        }
+        val selections = if (eligible && context.isCurrent())
+            lookup(detail.id, episode?.season, episode?.episode, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull())
+        else emptyList()
+        check(context.isCurrent()) { "Media server owner changed" }
+        sourceUpdates(context, servers = selections).collect { emit(it) }
+    }.flowOn(Dispatchers.IO)
+
+    private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
+                              servers: List<MediaServerSelection> = emptyList()): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
@@ -1252,7 +1276,8 @@ internal class NativeCatalogRepository(
             val selectedEpisode = detail?.videos?.find { it.id == episodeId }
             val indexerGroups = if (nzbSourceAggregator?.isAdmitted(direct, coroutine.isActive) == true) direct.groups else emptyList()
             val pooled = context.poolResult?.takeIf { it.isCurrent(context.poolTarget) }
-            val combined = mergeNzbGroups(rawGroups, indexerGroups) + (pooled?.groups() ?: emptyList())
+            val serverRows = servers.filter { it.current() }.map { StreamGroup(it.row.addon, listOf(it.row)) }
+            val combined = mergeNzbGroups(rawGroups, indexerGroups) + (pooled?.groups() ?: emptyList()) + serverRows
             val groups = if (parental(read)) combined.map { group -> group.copy(streams = group.streams.filter {
                 StreamRanking.passesUserFilters(it, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(isKids = true))
             }) } else combined
@@ -1286,7 +1311,11 @@ internal class NativeCatalogRepository(
                         // A later partial must not revoke the source token already being resolved.
                         val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
                             requireNotNull(pooled?.binding(source)) { "Unadmitted pooled source" } else null
-                        val tokenKey = if (poolBinding != null) listOf("repository-pool", source.id)
+                        val server = if (source.isMediaServer) {
+                            checkNotNull(servers.singleOrNull { it.row === source }) { "Unadmitted server source" }
+                        } else null
+                        val tokenKey = if (server != null) listOf("repository-server", server)
+                        else if (poolBinding != null) listOf("repository-pool", source.id)
                         else listOf(installation, source.addon, source.id, source.fileIdx, source.fileMustInclude,
                             source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash)
                         val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
@@ -1294,7 +1323,7 @@ internal class NativeCatalogRepository(
                             PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
                             selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
                             PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
-                        val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding) }
+                        val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding, server) }
                         if (poolBinding != null) context.poolTokens += token
                         check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
                         // Metadata may arrive after this stream. Enrich the stable binding, never replace its
@@ -1990,7 +2019,12 @@ internal class NativeCatalogRepository(
         session.owned(read.owner) { requireCurrent() }
         val sourceCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } }
         val playable = try {
-            com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
+            val server = binding?.server
+            check((server != null) == source.isMediaServer) { "Server source binding mismatch" }
+            if (server != null) {
+                val lifetime = NativePlaybackLifetime(sessionProvider, session, read.owner)
+                server.resolve(source, lifetime::retained)
+            } else com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
                 playbackResolver.resolve(source, episode, isCurrent = sourceCurrent,
                     // A handed-off lease outlives its resolve Job and subsequent source loads.
                     playbackIsCurrent = NativePlaybackLifetime(sessionProvider, session, read.owner),

@@ -485,9 +485,12 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // A fresh stream starts with no chapters; the ID3 frames for the new file repopulate the store.
         chapterStore.clear()
 
+        // A server handle is not a URL. Never give its reader or credentials to adaptive
+        // probing, manifests, sidecars, prepared redirects or another player.
+        val server = playable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
         // Record this stream so the adaptive tuner can (when opted in, on an unmetered link) measure its
         // host in the background for the NEXT play. Fail-soft and gated inside noteStream.
-        noteAdaptiveStreamIfTrusted(playable) { url, headers ->
+        if (server == null) noteAdaptiveStreamIfTrusted(playable) { url, headers ->
             AdaptiveTuning.noteStream(appContext, url, headers)
         }
 
@@ -510,6 +513,20 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 .setLabel(subtitle.name)
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
                 .build() to requestHeaderPlan.subtitleHeaders(index)
+        }
+
+        if (server != null) {
+            val reader = Media3ReferenceDataSourceFactory(DataSource.Factory {
+                com.vortx.android.mediaserver.MediaServerDataSource(server)
+            }, reference)
+            val source = ProgressiveMediaSource.Factory(reader, Media3ReferenceExtractorsFactory(reference))
+                .createMediaSource(MediaItem.Builder().setUri(playable.url).setTag(metadataLoad).build())
+            player.setMediaSource(mergeMediaSources(source,
+                createExternalSubtitleSources(subtitleConfigs, playable.communityJsTransport)))
+            player.playWhenReady = playWhenReady
+            (remountPositionMs ?: admittedResumePosition(playable.startPositionMs))?.let(player::seekTo)
+            player.prepare()
+            return
         }
 
         // yt-direct ADAPTIVE trailer: the InnerTube answer is a video-only leg + a separate audio-only leg

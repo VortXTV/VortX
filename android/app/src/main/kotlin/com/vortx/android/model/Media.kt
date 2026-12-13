@@ -483,9 +483,8 @@ data class StreamSource(
     val isTorrent: Boolean = false,
     /// True for a DIRECT-PLAY copy resolved from the user's own media server (Plex / Jellyfin / Emby). The
     /// ranker gives these their own top tier (direct-play from your own box is instant + the original file),
-    /// the Android analogue of the Apple `CoreStream.vortxProvider` provenance marker. The [id] handle is the
-    /// self-authenticating direct stream URL, so the engine's resolve() plays it straight through. Default
-    /// false keeps every add-on-sourced stream unchanged.
+    /// the Android analogue of the Apple `CoreStream.vortxProvider` provenance marker. The opaque [id]
+    /// carries no transport credentials and cannot authorise playback.
     val isMediaServer: Boolean = false,
     /// The engine's `StreamSource` (`#[serde(untagged)]` + flattened) fields, decoded optionally so a
     /// stream missing any of them (every torrent/direct/YouTube source) still parses. Mirror of Apple

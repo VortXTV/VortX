@@ -31,6 +31,8 @@
     <exclude domain="sharedpref" path="vortx_trakt_tokens_plain.xml" />
     <exclude domain="sharedpref" path="vortx_simkl_tokens.xml" />
     <exclude domain="sharedpref" path="vortx_simkl_tokens_plain.xml" />
+    <exclude domain="sharedpref" path="vortx_mediaserver_meta.xml" />
+    <exclude domain="sharedpref" path="vortx_mediaserver_accounts.xml" />
     <exclude domain="sharedpref" path="vortx_mediaserver_tokens.xml" />
     <exclude domain="sharedpref" path="vortx_mediaserver_tokens_plain.xml" />
     <exclude domain="sharedpref" path="vortx_iptv_creds.xml" />

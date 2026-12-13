@@ -11,7 +11,7 @@ package com.vortx.android.mediaserver
 object EmbyClient {
 
     suspend fun authByPassword(base: String, username: String, password: String, deviceId: String): MediaServerAuthResult =
-        JellyfinClient.authenticateByName(
+        JellyfinClient.shared.authenticateByName(
             base = base,
             username = username,
             password = password,
