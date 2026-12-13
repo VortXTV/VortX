@@ -857,10 +857,12 @@ export interface SourceRowFacts {
   showsCached: boolean;
 }
 
-/** The viewer's audio language first, then the rest in sorted order. */
-function viewerLanguageFirst(codes: string[], viewerLang: string): string[] {
-  const viewer = viewerLang.trim().toLowerCase();
-  return [...codes.filter((code) => code === viewer), ...codes.filter((code) => code !== viewer)];
+/** The viewer's audio languages first, in the viewer's own order, then the rest in sorted order. */
+function viewerLanguageFirst(codes: string[], viewerLangs: string | readonly string[]): string[] {
+  const given = typeof viewerLangs === "string" ? [viewerLangs] : viewerLangs;
+  const viewer = [...new Set(given.map((code) => code.trim().toLowerCase()))];
+  const lead = viewer.filter((code) => codes.includes(code));
+  return [...lead, ...codes.filter((code) => !lead.includes(code))];
 }
 
 /** The language a row lists first: the audio language setting, or the browser's own language when that
@@ -875,9 +877,9 @@ function languageSubtag(tag: string): string {
   return tag.trim().toLowerCase().split(/[-_]/)[0] ?? "";
 }
 
-/** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none)
- *  leads the advertised language codes. */
-export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
+/** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none), or
+ *  a list of the viewer's languages in their order, leads the advertised language codes. */
+export function rowFacts(s: Stream, viewerLang: string | readonly string[] = ""): SourceRowFacts {
   const t = rowText(s);
   const tags = flavorTagsIn(s, t);
   const label = qualityLabel(s);

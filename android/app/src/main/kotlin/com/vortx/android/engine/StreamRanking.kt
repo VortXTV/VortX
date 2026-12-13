@@ -642,8 +642,8 @@ object StreamRanking {
     }
 
     /// The pills and the facts line one source row shows, read from a single [flavorTags] call. Seeders
-    /// come from the display-only [displaySeeders] reading and show for torrents only; the viewer's first
-    /// audio language leads the advertised language codes. Display only: ranking never reads it.
+    /// come from the display-only [displaySeeders] reading and show for torrents only; the viewer's audio
+    /// languages lead the advertised language codes, in the viewer's order. Display only: ranking never reads it.
     fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
         SourceRowFacts.from(
             tags = flavorTags(source),
@@ -651,7 +651,7 @@ object StreamRanking {
             size = sizeText(source),
             seeders = if (source.isTorrent) displaySeeders(source) else null,
             languageCodes = audioLanguageCodes(qualityText(source)),
-            viewerLanguage = prefs.audioLanguages.firstOrNull(),
+            viewerLanguages = prefs.audioLanguages,
         )
 
     /// The audio language codes a row shows, read the way [languageScore] reads audio: only in the technical

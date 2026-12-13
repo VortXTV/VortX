@@ -1712,12 +1712,16 @@ enum StreamRanking {
         return langTokens.keys.filter { claimsAudioLanguage(tags, $0) }.sorted()
     }
 
-    /// The viewer's own audio languages first, then the rest, each part sorted. The viewer's preference is
-    /// read only for a row that names languages.
+    /// The viewer's own audio languages first, in the viewer's order, then the rest sorted. The viewer's
+    /// preference is read only for a row that names languages.
     private static func viewerFirst(_ codes: [String]) -> [String] {
         guard !codes.isEmpty else { return [] }
-        let viewer = Set(canonicalAudioLanguagePreference())
-        return codes.filter(viewer.contains).sorted() + codes.filter { !viewer.contains($0) }.sorted()
+        var seen = Set<String>()
+        let lead = TrackPreferences.current.audioLanguages.compactMap { language -> String? in
+            let code = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return codes.contains(code) && seen.insert(code).inserted ? code : nil
+        }
+        return lead + codes.filter { !seen.contains($0) }.sorted()
     }
 
     /// Seeder count for the facts line only. It reads `seederCount` first (the colon and emoji forms), then
