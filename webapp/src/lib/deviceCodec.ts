@@ -46,6 +46,21 @@ export function hasControl(text: string): boolean {
   return false;
 }
 
+// The Unicode space separators, the line and paragraph separators and the byte order mark. Every twin uses this one
+// set, because each platform's own trim differs (only JavaScript drops U+FEFF). Controls are refused before this.
+const BLANK_CODE_POINTS = new Set([
+  0x20, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
+  0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+]);
+
+/** True when every character is a space of some kind, so a name would show as nothing. */
+export function isBlank(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    if (!BLANK_CODE_POINTS.has(text.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
 /** Every character is printable ASCII from `low` (0x21 excludes the space) to 0x7e. */
 export function isPrintableAscii(text: string, low = 0x21): boolean {
   for (let i = 0; i < text.length; i += 1) {

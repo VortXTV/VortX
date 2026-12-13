@@ -22,6 +22,7 @@ import {
   hkdfSha256,
   importRawPrivateKey,
   inRange,
+  isBlank,
   isBoundedText,
   isPlainObject,
   isPrintableAscii,
@@ -113,7 +114,7 @@ export interface SendToTvOpened {
 // ---- payload rules ----
 
 const isName = (value: unknown): value is string =>
-  isBoundedText(value, 1, SEND_TO_TV.maxNameBytes) && value.trim() !== "";
+  isBoundedText(value, 1, SEND_TO_TV.maxNameBytes) && !isBlank(value);
 
 function isBareHost(value: unknown): boolean {
   if (typeof value !== "string" || value.length < 1 || value.length > SEND_TO_TV.maxHostBytes || !isPrintableAscii(value)) {
@@ -154,7 +155,7 @@ function isValidItem(item: CanonicalValue): boolean {
     case "subtitleFile": {
       const data = typeof item.data === "string" ? unb64url(item.data) : null;
       const name = item.fileName;
-      return isBoundedText(name, 1, limits.maxFileNameBytes) && name.trim() !== "" && !name.includes("/")
+      return isBoundedText(name, 1, limits.maxFileNameBytes) && !isBlank(name) && !name.includes("/")
         && !name.includes("\\") && name !== "." && name !== ".."
         && (item.language === undefined || (typeof item.language === "string" && /^[A-Za-z0-9-]{2,35}$/.test(item.language)))
         && data !== null && data.length >= 1 && data.length <= limits.maxSubtitleBytes;
