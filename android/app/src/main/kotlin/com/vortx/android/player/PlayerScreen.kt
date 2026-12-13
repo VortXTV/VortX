@@ -3063,7 +3063,12 @@ fun PlayerScreen(
         !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
-    fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive()
+    val serverFile = currentPlayable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
+    val serverRead = if (serverFile != null && controlSheet.value == ControlSheet.INFO && evidenceActive())
+        (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) else null
+    fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive() &&
+        (serverFile == null || (serverRead != null && serverMountMatches(serverFile, sourceSwitchState.playable.playbackLease,
+            sourceSwitchState.playable.url) && (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) == serverRead))
 
     val adjustment = rememberPlayerAdjustment(engine, playbackSessionKey, controlSheet, routeChangedAtMs,
         playerState, ::evidenceActive) { sheet, shown ->
@@ -3086,7 +3091,7 @@ fun PlayerScreen(
         val claims = remember(sheet, source) {
             if (sheet == ControlSheet.INFO && source != null) playbackSourceFacts(source) else null
         }
-        key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds,
+        key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds, serverRead,
             playerState.startupEvidence, playerState.metadata, playerState.audioTracks, playerState.subtitleTracks) {
             var observed by remember { mutableStateOf(SoundPanelFacts()) }
             var rows by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
@@ -3102,7 +3107,7 @@ fun PlayerScreen(
                                 read = { id -> if (selected != null) engine.readAudioOutput(changedAt, id) else null },
                             )
                             if (sheet == ControlSheet.INFO && current()) {
-                                rows = samplePlaybackInfo(
+                                val details = samplePlaybackInfo(
                                     active = ::playbackInfoActive, state = playerState, current = { engine.state.value },
                                     claims = claims, sound = observed,
                                     display = {
@@ -3112,6 +3117,16 @@ fun PlayerScreen(
                                     },
                                     stats = engine::playbackStats,
                                 )
+                                rows = when {
+                                    serverFile == null -> details
+                                    details.isEmpty() || !current() || engine !is ExoPlayerEngine -> emptyList()
+                                    else -> {
+                                        val compatibility = engine.serverFileInfo(serverFile, playerState, observed,
+                                            diagnosticsView.display)
+                                        if (compatibility.isNotEmpty() && current() && playbackInfoActive())
+                                            compatibility + details else emptyList()
+                                    }
+                                }
                             }
                             delay(1000L)
                         }

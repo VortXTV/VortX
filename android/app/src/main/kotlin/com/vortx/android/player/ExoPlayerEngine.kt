@@ -400,6 +400,87 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         )
     }
 
+    private data class ServerRead(val load: Any?, val tracks: Tracks, val overlay: Any?) {
+        override fun toString() = "ServerRead(<private>)"
+    }
+
+    /** A sidecar can remount the same reader or replace a same-language track without changing its title. */
+    internal fun serverReadKey(lease: com.vortx.android.mediaserver.MediaServerPlayback): Any? =
+        if (holdsServerFile(lease)) ServerRead(embeddedReferenceLoad, player.currentTracks, ownedSubtitle) else null
+
+    /** Media3 only. The active item must still be the exact reader installed for this load. */
+    private fun holdsServerFile(lease: com.vortx.android.mediaserver.MediaServerPlayback): Boolean {
+        if (subtitleReleased || originalPlaybackOwner?.isActive != true || metadataInputs.isReleased ||
+            Looper.myLooper() !== player.applicationLooper || player.isPlayingAd) return false
+        val item = player.currentMediaItem?.localConfiguration ?: return false
+        val loaded = lastPlayable ?: return false
+        return item.tag != null && item.tag === embeddedReferenceLoad && item.uri.toString() == lease.handle &&
+            serverMountMatches(lease, loaded.playbackLease, loaded.url)
+    }
+
+    /** Only the selected selectors of this load count, never the first stream of a particular language. */
+    internal fun serverFileInfo(
+        lease: com.vortx.android.mediaserver.MediaServerPlayback, state: PlayerState, output: SoundPanelFacts,
+        display: android.view.Display?,
+    ): List<Pair<String, String>> {
+        if (!holdsServerFile(lease)) return emptyList()
+        val load = embeddedReferenceLoad
+        val tracks = player.currentTracks
+        if (tracks.groups.size > 4096 || tracks.groups.any { it.length > 1000 }) return emptyList()
+        val (audio, text) = mapTracks(tracks)
+        if (audio != state.audioTracks || text != state.subtitleTracks || activeMetadata() != state.metadata) return emptyList()
+        val attached = normalizedExternalSubtitles(lastPlayable ?: return emptyList())
+        val decodedVideo = activeInputFormats().first
+        var video: ServerSupport? = null
+        var voice: ServerTrack? = null
+        var caption: ServerTrack? = null
+        tracks.groups.forEachIndexed { groupIndex, group ->
+            for (index in 0 until group.length) {
+                if (!group.isTrackSelected(index)) continue
+                val support = when (group.getTrackSupport(index)) {
+                    C.FORMAT_HANDLED -> ServerSupport.HANDLED
+                    C.FORMAT_EXCEEDS_CAPABILITIES -> ServerSupport.EXCEEDS
+                    C.FORMAT_UNSUPPORTED_DRM -> ServerSupport.PROTECTED
+                    C.FORMAT_UNSUPPORTED_TYPE, C.FORMAT_UNSUPPORTED_SUBTYPE -> ServerSupport.UNSUPPORTED
+                    else -> ServerSupport.UNKNOWN
+                }
+                val selector = encodeTrackId(groupIndex, index)
+                when (group.type) {
+                    C.TRACK_TYPE_VIDEO -> {
+                        val selected = group.getTrackFormat(index)
+                        val matches = decodedVideo == selected || decodedVideo != null &&
+                            !selected.id.isNullOrBlank() && selected.id == decodedVideo.id &&
+                            selected.sampleMimeType == decodedVideo.sampleMimeType && selected.width == decodedVideo.width &&
+                            selected.height == decodedVideo.height
+                        video = if (video != null || support == ServerSupport.HANDLED && !matches)
+                            ServerSupport.UNKNOWN else support
+                    }
+                    C.TRACK_TYPE_AUDIO -> {
+                        if (voice != null) return emptyList()
+                        voice = ServerTrack(selector, support)
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        if (caption != null) return emptyList()
+                        val format = group.getTrackFormat(index)
+                        val sidecar = when {
+                            attached.isEmpty() -> false
+                            format.id == null -> null
+                            attached.count { sidecarIdentities.existingId(it.url) == format.id } == 1 -> true
+                            else -> null
+                        }
+                        caption = ServerTrack(selector, support, serverCaptionType(format.sampleMimeType), sidecar)
+                    }
+                }
+            }
+        }
+        val overlay = ownedSubtitle
+        if (overlay != null && !ownsSubtitle(overlay)) return emptyList()
+        val rows = serverPlaybackAssessment(state, ServerFormats(video ?: ServerSupport.UNKNOWN, voice, caption,
+            overlay != null), output, serverDisplaySupport(display, state.metadata.dynamicRange), lease.editionHandle != null)
+        return if (holdsServerFile(lease) && load === embeddedReferenceLoad && player.currentTracks == tracks &&
+            overlay === ownedSubtitle && (overlay == null || ownsSubtitle(overlay))) rows else emptyList()
+    }
+
     private fun activeInputFormats(): Pair<Format?, Format?> {
         if (metadataInputs.isReleased) return null to null
         val timeline = player.currentTimeline
