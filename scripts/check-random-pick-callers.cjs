@@ -155,7 +155,7 @@ function contracts(files) {
     'retireTrailerAction() randomPlayIntent?.revoke() return TrailerAction(id: trailerActionID, presentation: presenter.requestGeneration, owner: owner, meta: m)'),
     'manual trailer must revoke pending content Play before returning its admitted action');
   need(trailerBody('retireTrailerAction').startsWith('trailerActionID = UUID() trailerActionTask?.cancel() trailerActionTask = nil') &&
-    trailerSource.includes('.onDisappear {\n            retireTrailerAction()'), 'TV trailer dismissal retires the outstanding action');
+    trailerSource.includes('.onDisappear {\n            heroAccess = nil\n            retireTrailerAction()'), 'TV trailer dismissal retires the outstanding action');
   need(trailerBody('ownsTrailerAction').startsWith('!Task.isCancelled && action.id == trailerActionID && presenter.request == nil ' +
     '&& action.presentation == presenter.requestGeneration && action.owner.stillOwnsCurrentContext(core: core) ' +
     '&& fencedMeta?.hasSamePresentation(as: action.meta) == true }'), 'TV trailer must still own the viewer, title and presentation');
@@ -243,6 +243,8 @@ const mutations = [
   ['app/SourcesTV/DetailView.swift', 'randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.', '', 'manual source loses to old auto resolver'],
   ['app/SourcesTV/DetailView.swift', 'randomPlayIntent?.revoke()\n        return TrailerAction', '// randomPlayIntent?.revoke()\n        return TrailerAction', 'trailer does not revoke pending Play'],
   ['app/SourcesTV/DetailView.swift', 'trailerActionTask?.cancel()', '', 'replaced trailer still running'],
+  ['app/SourcesTV/DetailView.swift', 'heroAccess = nil\n            retireTrailerAction()', 'heroAccess = nil', 'dismissed trailer still running'],
+  ['app/SourcesTV/DetailView.swift', 'heroAccess = nil\n            retireTrailerAction()', 'retireTrailerAction()', 'dismissed detail retains hero access'],
   ['app/SourcesTV/DetailView.swift', 'action.presentation == presenter.requestGeneration', 'true', 'trailer outlives another presentation'],
   ['app/SourcesTV/DetailView.swift', 'let action = beginTrailerAction(m) else { return }', 'let action = staleAction else { return }', 'extra skips trailer claim'],
   ['app/SourcesTV/DetailView.swift', 'startTrailerAction(m, external: false)', '', 'primary trailer bypasses shared handler'],

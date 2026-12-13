@@ -1430,14 +1430,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
-        guard admitNativeLoad(url) else {
-            discardPreparedRemuxForNextLoad()
-            return PlayerLoadToken()
-        }
         // Optional donation is retired on intent, including a refused or same-token remount.
         retireSubtitleContributionLoad()
         // A same-logical-token remount still retires preparation made against the previous mount.
         retireSubtitleAlignment(cause: .successor)
+        guard admitNativeLoad(url) else {
+            discardPreparedRemuxForNextLoad()
+            return PlayerLoadToken()
+        }
         let carriedSeekTarget = pendingRequestedSourcePositionSeconds
         invalidateSeekRequests()
         eventOwnedRecoveryTask?.cancel()
