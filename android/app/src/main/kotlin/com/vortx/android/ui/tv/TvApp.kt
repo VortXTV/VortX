@@ -160,8 +160,15 @@ fun TvApp(
         val pickerEntry = profilePickerEntry(nativePickerHost,
             sessionUiState == VortXSyncManager.SessionUiState.SignedOut, pickerRoster)
         var manualPicker by remember(pickerRoster?.mount) { mutableStateOf(false) }
-        val showPicker = pickerEntry == ProfilePickerEntry.CHOOSE || (manualPicker && pickerRoster != null)
-        val pickerUnavailable = pickerEntry == ProfilePickerEntry.UNAVAILABLE
+        val marker = rememberTvPinPrompt(LocalContext.current.applicationContext, pickerRoster?.takeIf {
+            nativePickerHost && !it.launchConfirmed
+        }) ?: return@VortXTheme
+        val privatePicker = TvPinPrompt.requiresChoice(marker, pickerRoster)
+        val showPicker = pickerEntry == ProfilePickerEntry.CHOOSE || privatePicker || (manualPicker && pickerRoster != null)
+        val protectSignedOut = if (nativePickerHost && sessionUiState == VortXSyncManager.SessionUiState.SignedOut) {
+            rememberSignedOutTvPrivacy(LocalContext.current.applicationContext) ?: return@VortXTheme
+        } else false
+        val pickerUnavailable = pickerEntry == ProfilePickerEntry.UNAVAILABLE || protectSignedOut
         val pickerFileRecoveryPaused = fileRecoveryPausedNow()
         val pickerAccountOpen by (pickerAccountModel?.pickerPresentationOpen?.collectAsStateWithLifecycle()
             ?: remember { mutableStateOf(false) })
@@ -221,7 +228,8 @@ fun TvApp(
                     } else if (pickerUnavailable || pickerRoster == null) {
                         PickerProfilesUnavailable(isTv = true, accountControl = control, toolsEntry = toolsEntry)
                     } else TvWhosWatching(pickerRoster, onDone = { manualPicker = false },
-                        onSelected = { profileSelection = it }, accountControl = control)
+                        onSelected = { profileSelection = it }, accountControl = control,
+                        allowShortcut = !manualPicker, marker = marker)
                 }
             }
             return@VortXTheme

@@ -117,6 +117,71 @@ class NativeRepositoryMutationJniTest {
         }
     }
 
+    @Test fun `TV series preview preserves a dismissed pause and existing watches with one exact undo`() = runBlocking {
+        val store = Store()
+        val transport = Transport()
+        open(store, transport).use { session ->
+            install(session)
+            val repository = NativeCatalogRepository { session }
+            transport.payload = { metadata("series").apply {
+                val videos = getJSONObject("meta").getJSONArray("videos")
+                repeat(videos.length()) { videos.getJSONObject(it).put("released", "2021-02-03T00:00:00Z") }
+            } }
+            session.dispatch(listOf(
+                JSONObject("""{"type":"mark_watched","metaId":"series","videoId":"opaque-one"}"""),
+                JSONObject("""{"type":"report_progress","metaId":"series","videoId":"opaque-two","name":"Series","positionMs":15000,"durationMs":120000}"""),
+                JSONObject("""{"type":"remove_from_continue_watching","metaId":"series"}"""),
+            ))
+            val detail = repository.meta(MediaType.SERIES, "series").getOrThrow()
+            val before = store.commits
+            val plan = repository.inspectTvSeries(detail, session, "owner") { true }.getOrThrow()
+            assertEquals(listOf("opaque-three"), plan.ids)
+            assertTrue(repository.inspectTvSeries(detail, Any(), "owner") { true }.isFailure)
+            assertTrue(repository.inspectTvSeries(detail, session, "other") { true }.isFailure)
+            assertTrue(repository.applyTvSeries(plan) { false }.isFailure)
+            val stale = repository.continueWatchingOwner().copy(revision = -1)
+            val card = MetaItem("series", MediaType.SERIES, "Series")
+            assertTrue(repository.markLibraryCard(card, true, stale) { true }.isFailure)
+            assertTrue(repository.removeLibraryCard(card.id, stale, card.type) { true }.isFailure)
+            var validations = 0
+            assertTrue(repository.applyTvSeries(plan) { ++validations < 3 }.isFailure)
+            assertEquals(3, validations)
+            assertEquals(before, store.commits)
+            val (_, undo) = repository.applyTvSeries(plan) { true }.getOrThrow()
+            assertEquals(before + 1, store.commits)
+            assertEquals(setOf("opaque-one", "opaque-three"), watched(session))
+            assertTrue(repository.applyTvSeries(plan) { true }.isFailure)
+            repository.applyTvSeries(undo) { true }.getOrThrow()
+            assertEquals(before + 2, store.commits)
+            assertEquals(setOf("opaque-one"), watched(session))
+            assertTrue(repository.applyTvSeries(undo) { true }.isFailure)
+            val proof = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "owner"))
+            assertEquals(15000L, proof.getJSONObject("resumeById").getJSONObject("opaque-two").getLong("offsetMs"))
+        }
+    }
+
+    @Test fun `TV series cannot claim a standalone completed film with the same video key`() = runBlocking {
+        val store = Store()
+        val transport = Transport()
+        open(store, transport).use { session ->
+            install(session)
+            val repository = NativeCatalogRepository { session }
+            transport.payload = { metadata("series").apply {
+                getJSONObject("meta").getJSONArray("videos").getJSONObject(2).put("released", "2021-02-03T00:00:00Z")
+            } }
+            val detail = repository.meta(MediaType.SERIES, "series").getOrThrow()
+            val plan = repository.inspectTvSeries(detail, session, "owner") { true }.getOrThrow()
+            assertEquals(listOf("opaque-three"), plan.ids)
+            repository.setCatalogWatched(MetaItem("opaque-three", MediaType.MOVIE, "Movie"), true).getOrThrow()
+            val playback = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "owner"))
+            assertTrue(playback.getJSONObject("watchedTitles").getInt("opaque-three") > 0)
+            val saved = store.value
+            assertTrue(repository.inspectTvSeries(detail, session, "owner") { true }.isFailure)
+            assertTrue(repository.applyTvSeries(plan) { true }.isFailure)
+            assertEquals(saved, store.value)
+        }
+    }
+
     @Test fun `whole series and season use exact isolated inventory and one durable commit`() = runBlocking {
         val store = Store(); val transport = Transport()
         open(store, transport).use { session ->

@@ -24,6 +24,7 @@ import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
 import com.vortx.android.engine.AutomaticAccess
 import com.vortx.android.engine.FailedReleaseRows
 import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.engine.TvSeriesPlan
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.engine.SourceListModel
@@ -630,6 +631,16 @@ class DetailViewModel(
     @Volatile private var metaRecoveryAttempted = false
     private val detailMutationFence = DetailMutationFence()
     private val detailMutationMutex = Mutex()
+    private val seriesOwner = PlaybackOwnerEpoch.capture()
+    private val seriesViewer = seriesAccess()
+
+    private fun seriesAccess(): Any? {
+        val epoch = seriesOwner ?: return null
+        if (!PlaybackOwnerEpoch.isCurrent(epoch)) return null
+        val store = ProfileStore.sharedOrNull() ?: return null
+        val roster = store.pickerRoster.value ?: return null
+        return roster.comparisonAccess(store.profiles, store.active, store.needsPicker, roster.activeID)
+    }
     private val offlineSeasonBoundaryFence = DownloadedSeasonBoundaryRefreshFence()
     private var offlineSeasonBoundaryRefresh: Job? = null
 
@@ -3684,6 +3695,32 @@ class DetailViewModel(
     // Every mutation swaps [_meta] with the engine's freshly re-pulled [MetaDetail]
     // (see [CatalogRepository]'s watched-state doc comment) so ticks/progress/the library chip update live; a
     // failure is surfaced via [mutationError] instead of clobbering the loaded page with [UiState.Error].
+
+    internal suspend fun inspectTvSeries(shown: MetaDetail): TvSeriesPlan? {
+        val native = repo as? NativeCatalogRepository ?: return null
+        val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return null
+        if (seriesViewer == null || seriesAccess() !== seriesViewer || !isRouteAdmissionCurrent() ||
+            (_meta.value as? UiState.Success)?.data !== shown) return null
+        return native.inspectTvSeries(shown, roster.mount, roster.activeID) {
+            seriesAccess() === seriesViewer
+        }.getOrNull()?.takeIf { seriesAccess() === seriesViewer && isRouteAdmissionCurrent() }
+    }
+
+    internal suspend fun applyTvSeries(shown: MetaDetail, plan: TvSeriesPlan): TvSeriesPlan? {
+        val native = repo as? NativeCatalogRepository ?: return null
+        if (seriesViewer == null || plan.title != shown.id || plan.owner.profileID != sourceSticky.currentProfileId()) return null
+        val lease = detailMutationFence.begin(shown, plan.owner.profileID)
+        return detailMutationMutex.withLock {
+            if (!isCurrentMutationLease(lease) || !isRouteAdmissionCurrent() || seriesAccess() !== seriesViewer ||
+                (_meta.value as? UiState.Success)?.data !== shown) return@withLock null
+            val (fresh, inverse) = native.applyTvSeries(plan) {
+                seriesAccess() === seriesViewer && (_meta.value as? UiState.Success)?.data === shown
+            }.getOrNull() ?: return@withLock null
+            if (seriesAccess() !== seriesViewer || !isCurrentMutationLease(lease) || !isRouteAdmissionCurrent()) return@withLock null
+            applyMutation(Result.success(fresh))
+            inverse
+        }
+    }
 
     /// Mark the whole title (movie, or every episode of a series) watched/unwatched.
     ///
