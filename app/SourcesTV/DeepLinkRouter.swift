@@ -35,7 +35,8 @@ final class DeepLinkRouter: ObservableObject {
                                                 intent: link.intent)
             return
         }
-        // The Top Shelf's own trailer link, and any open link the shared reader refuses but the shelf reader takes.
+        // The Top Shelf's own trailer link. The shelf reader is not asked to open a title: an open link the shared
+        // reader refused, for a field it cannot read, opens nothing here either, as on every other device.
         guard let link = TopShelfSnapshot.parse(url) else {
             DiagnosticsLog.log("deeplink", "ignored (not ours): \(url.scheme ?? "-")://\(url.host ?? "-")")
             return
@@ -44,9 +45,8 @@ final class DeepLinkRouter: ObservableObject {
         // routed here. The log names the action and the type and never the title: a link says what a
         // viewer chose.
         switch link {
-        case let .open(type, id):
-            DiagnosticsLog.log("deeplink", "open detail type=\(type)")
-            detailTarget = DeepLinkDetailTarget(id: id, type: type, action: .open, parkedAt: Date())
+        case let .open(type, _):
+            DiagnosticsLog.log("deeplink", "refused open link type=\(type)")
         case let .trailer(type, id):
             // Parked with the action it asked for. Whether that action is honoured is decided when its title page
             // would be presented, once the profile is settled. A link by itself starts no playback.

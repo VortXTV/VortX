@@ -154,7 +154,7 @@ LINK_ENUM = "enum Link: Equatable"
 LINK_SWITCH = "switch link"
 TRAILER_CASE = "        case trailer(type: String, id: String)\n"
 TRAILER_ARM = "        case let .trailer(type, id):\n"
-OPEN_LOG = 'DiagnosticsLog.log("deeplink", "open detail type=\\(type)")'
+ROUTER_LOG = 'DiagnosticsLog.log("deeplink", "trailer detail type=\\(type)")'
 DEEPLINK_LOG = re.compile(r'DiagnosticsLog\.log\(\s*"deeplink"')
 
 
@@ -249,13 +249,13 @@ def _() -> None:
 
 @check("a deeplink log line that interpolates the id is refused")
 def _() -> None:
-    rejects(log_contract, changed(read(ROUTER), OPEN_LOG, OPEN_LOG.replace('")', ' id=\\(id)")')))
+    rejects(log_contract, changed(read(ROUTER), ROUTER_LOG, ROUTER_LOG.replace('")', ' id=\\(id)")')))
 
 
 @check("a deeplink log line that reaches the id through a member or by concatenation is refused")
 def _() -> None:
-    rejects(log_contract, changed(read(ROUTER), OPEN_LOG, OPEN_LOG.replace('")', ' \\(link.id)")')))
-    rejects(log_contract, changed(read(ROUTER), OPEN_LOG, OPEN_LOG.replace('")', ' " + id)')))
+    rejects(log_contract, changed(read(ROUTER), ROUTER_LOG, ROUTER_LOG.replace('")', ' \\(link.id)")')))
+    rejects(log_contract, changed(read(ROUTER), ROUTER_LOG, ROUTER_LOG.replace('")', ' " + id)')))
 
 
 @check("a router with no deeplink log line is refused, so the log check cannot pass on nothing")
