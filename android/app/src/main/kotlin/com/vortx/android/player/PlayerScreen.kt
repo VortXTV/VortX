@@ -1056,6 +1056,7 @@ fun PlayerScreen(
     var routeChangedAtMs by remember(engine) { mutableStateOf(0L) }
     DisposableEffect(lifecycleOwner, engine) {
         val routeMonitor = AudioRouteMonitor(context, onRouteInvalidated = {
+            engine.invalidateVolumeBoost()
             routeChangedAtMs = SystemClock.elapsedRealtime()
         }) {
             if (engine.audioOutputModeAvailable) {
@@ -3020,6 +3021,16 @@ fun PlayerScreen(
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
     fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive()
 
+    val adjustment = rememberPlayerAdjustment(engine, playbackSessionKey, controlSheet, routeChangedAtMs,
+        playerState, ::evidenceActive) { sheet, shown ->
+        showControls()
+        if (sheet == ControlSheet.SUBTITLE_SETTINGS) {
+            admitCaptionAction { engine.toggleCaptionOverride(shown) }
+        } else if (soundPanelActive()) {
+            engine.toggleVolumeBoost(shown)
+        }
+    }
+
     // Reading output in Info never authorises the audio settings actions. A replacement sheet, load,
     // device or track discards the old sample, including during paused playback.
     val diagnosticsView = androidx.compose.ui.platform.LocalView.current
@@ -3456,6 +3467,7 @@ fun PlayerScreen(
             ),
             subtitleStyle = subtitleStyle,
             captionSettings = captionSettings,
+            adjustment = adjustment,
             pooledSubtitles = pooledSubtitles,
             poolLoadingId = poolLoadingId,
             onSelectPooledSubtitle = ::selectPooledSubtitle,
@@ -3842,6 +3854,52 @@ fun PlayerScreen(
                     },
                     onDismiss = { showSkipEditor = false },
                 )
+            }
+        }
+    }
+}
+
+// Neither adjustment is a saved preference. A retired engine or menu must never edit its successor.
+@Composable
+private fun rememberPlayerAdjustment(
+    engine: PlayerEngine,
+    session: PlayerPlaybackSessionKey,
+    controlSheet: MutableState<ControlSheet>,
+    routeChangedAtMs: Long,
+    playerState: PlayerState,
+    active: () -> Boolean,
+    toggle: (ControlSheet, PlaybackOverride) -> Unit,
+): PlayerAdjustment? {
+    val allowed = active()
+    DisposableEffect(engine, session, allowed) {
+        onDispose { engine.invalidateVolumeBoost() }
+    }
+    val sheet = controlSheet.value
+    if (!allowed || (sheet != ControlSheet.AUDIO_SETTINGS && sheet != ControlSheet.SUBTITLE_SETTINGS)) return null
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestActive by rememberUpdatedState(active)
+    return key(engine, session, sheet, routeChangedAtMs, playerState.subtitleTracks, playerState.audioTracks) {
+        var choice by remember { mutableStateOf<PlaybackOverride?>(null) }
+        fun current() = controlSheet.value == sheet && latestActive() &&
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        fun read() = if (!current()) null else if (sheet == ControlSheet.SUBTITLE_SETTINGS)
+            engine.captionOverride() else engine.volumeBoost()
+        LaunchedEffect(lifecycleOwner) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                try {
+                    while (isActive && current()) {
+                        choice = read()
+                        delay(500L)
+                    }
+                } finally { choice = null }
+            }
+        }
+        choice?.let { shown ->
+            PlayerAdjustment(sheet, shown.enabled) {
+                if (current() && choice == shown) {
+                    toggle(sheet, shown)
+                    choice = read()
+                }
             }
         }
     }

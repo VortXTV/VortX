@@ -9,6 +9,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** A checked in-player choice. Its opaque scope cannot be reused on a new output or title. */
+@ConsistentCopyVisibility
+data class PlaybackOverride internal constructor(val enabled: Boolean, internal val scope: Any)
+
 /// The engine-agnostic seam the Compose chrome drives. Both players (libmpv and ExoPlayer) implement
 /// this, so [PlayerChrome] and [PlayerScreen] talk to ONE interface and never branch on which engine is
 /// live. It mirrors the Apple player's split: the SwiftUI chrome renders [PlayerState] and calls
@@ -270,6 +274,12 @@ interface PlayerEngine {
     /// `SubtitleView` style). Both concrete engines override; the default is a no-op for any future engine
     /// that renders no subtitles. Mirrors Apple `applySubtitleStyle`.
     fun applySubtitleStyle() {}
+
+    fun captionOverride(): PlaybackOverride? = null
+    fun toggleCaptionOverride(shown: PlaybackOverride): Boolean = false
+    fun volumeBoost(): PlaybackOverride? = null
+    fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = false
+    fun invalidateVolumeBoost() {}
 
     /// Re-read the persisted [LoudnessNormalizationSetting] and apply it to the live engine. The
     /// libmpv implementation refreshes its `af` property and re-runs the existing session-audio
