@@ -114,7 +114,14 @@ fun TvHomeScreen(
     interestsPicker?.let { open ->
         com.vortx.android.ui.foryou.ForYouPickerDialog(open.first, open.second, tvForYouChip, TvDimens.edge) { open.first.close(); if (interestsPicker === open) interestsPicker = null }
     }
-    if (catalogLayoutNote && interestsPicker == null) TvCatalogLayoutNote(onDismiss = viewModel::dismissCatalogLayoutNote)
+    // The note's dialog takes focus, so it opens only as Home first shows rows on this visit. A layout that hides
+    // rows while the viewer is already moving through Home waits for the next visit instead of interrupting.
+    var noteOnArrival by remember { mutableStateOf<Boolean?>(null) }
+    val homeShown = state is UiState.Success
+    LaunchedEffect(homeShown, catalogLayoutNote) {
+        noteOnArrival = com.vortx.android.ui.components.CatalogLayoutNoteTiming.tvArrival(noteOnArrival, homeShown, catalogLayoutNote)
+    }
+    if (noteOnArrival == true && catalogLayoutNote && interestsPicker == null) TvCatalogLayoutNote(onDismiss = viewModel::dismissCatalogLayoutNote)
     if (collectionBrowse.target != null) {
         TvCollectionsBrowseScreen(
             state = collectionBrowse,

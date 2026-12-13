@@ -215,8 +215,20 @@ private fun HomeContent(
     // "huge, mostly-empty black bar", the Tab S11 Ultra GROUP 3a finding) no longer applies: with real
     // art plus the height cap in [HeroHeader], the panel reads as intentional at any width. The blank
     // hero the device round hit was this billboard never binding any image at all.
+    val homeListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(catalogLayoutNote) {
+        if (!catalogLayoutNote) return@LaunchedEffect
+        // The note usually turns up after Home is drawn, as more catalogs load. A keyed list keeps the row that
+        // was on top in place, so wait one frame for the list to place the note, then bring it into view for a
+        // viewer still at the top. Further down, it waits at the top of Home.
+        androidx.compose.runtime.withFrameNanos { }
+        if (com.vortx.android.ui.components.CatalogLayoutNoteTiming.revealOnPhone(homeListState.firstVisibleItemIndex)) {
+            homeListState.animateScrollToItem(0)
+        }
+    }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
+        state = homeListState,
         contentPadding = PaddingValues(bottom = VortXTheme.spacing.xl),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xl),
     ) {

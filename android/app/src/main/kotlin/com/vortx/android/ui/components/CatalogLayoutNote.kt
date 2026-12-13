@@ -18,9 +18,20 @@ import com.vortx.android.ui.theme.VortXTheme
 
 /** When the one-time catalog layout note may show, so it never interrupts a viewer already browsing Home. */
 object CatalogLayoutNoteTiming {
-    fun tvArrival(decided: Boolean?, homeShown: Boolean, pending: Boolean): Boolean? = pending
+    /**
+     * TV: the note is a dialog that takes focus, so it opens only as Home first shows rows on a visit. [decided]
+     * is what this visit has already settled (null until Home shows rows); a note that turns up while the viewer
+     * is already moving through Home waits for the next visit.
+     */
+    fun tvArrival(decided: Boolean?, homeShown: Boolean, pending: Boolean): Boolean? =
+        decided ?: if (homeShown) pending else null
 
-    fun revealOnPhone(firstVisibleItemIndex: Int): Boolean = false
+    /**
+     * Phone: a keyed list keeps the row that was on top in place, so a note added later sits just above the
+     * screen. Bring it into view when the viewer is still at the top (the list now starts at most one row in);
+     * further down, it waits at the top of Home.
+     */
+    fun revealOnPhone(firstVisibleItemIndex: Int): Boolean = firstVisibleItemIndex <= 1
 }
 
 /**
