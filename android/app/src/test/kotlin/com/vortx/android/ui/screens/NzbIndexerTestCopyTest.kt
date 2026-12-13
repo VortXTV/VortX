@@ -83,6 +83,31 @@ class NzbIndexerTestCopyTest {
         assertTrue("Android TV can focus the result", result.contains(".focusable()"))
     }
 
+    /**
+     * Material3's AlertDialog gives its body a bounded box and never scrolls it, so on a 960x540 Android TV screen
+     * the result row (added at the very bottom) fell below the dialog's edge where nobody could reach it. Unit tests
+     * here cannot lay out a dialog (no device and no Robolectric), so this pins the structure that keeps the result
+     * in sight: a scrolling body, the result directly under the Test button, an arriving result scrolled into view,
+     * and a visible highlight whenever D-pad focus lands on it.
+     */
+    @Test fun theEditorKeepsTheResultInSightOnASmallTvScreen() {
+        val editor = source("src/main/kotlin/com/vortx/android/ui/screens/NzbIndexerSettingsScreen.kt")
+            .substringAfter("private fun NzbIndexerEditor(")
+        val firstColumn = editor.substringAfter("text = {").substringBefore(") {").trim()
+        assertTrue("the editor's body is a scrolling column: $firstColumn",
+            firstColumn.startsWith("Column(") && firstColumn.contains(".verticalScroll(rememberScrollState())"))
+        val button = editor.indexOf("OutlinedButton(")
+        val result = editor.indexOf("NzbIndexerTestResult(")
+        val note = editor.indexOf("R.string.usenet_test_note")
+        assertTrue("the result sits directly under the Test button, above the note", button in 0 until result && result < note)
+        assertTrue("an arriving result is scrolled into view",
+            editor.contains(".bringIntoViewRequester(resultAnchor)") && editor.contains("resultAnchor.bringIntoView()"))
+        val row = source("src/main/kotlin/com/vortx/android/ui/screens/NzbIndexerTestResult.kt")
+        val focusWatch = row.indexOf(".onFocusChanged")
+        assertTrue("a focused result shows a highlight", focusWatch >= 0 && row.contains(".border("))
+        assertTrue("the highlight watches the result's own focus stop", focusWatch < row.indexOf(".focusable()"))
+    }
+
     private fun resourceName(key: String) = "usenet_test_" + key.replace(Regex("([A-Z])")) { "_" + it.value.lowercase() }
     private fun stringId(name: String): Int = R.string::class.java.getField(name).getInt(null)
     private fun unescape(raw: String) = raw.trim().replace("\\'", "'").replace("\\\"", "\"").replace("&amp;", "&").replace("&lt;", "<")
