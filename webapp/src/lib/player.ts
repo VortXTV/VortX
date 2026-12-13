@@ -31,6 +31,7 @@ import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput } from "./subtitleFile";
 import { STALL_POLL_MS, hopTargetIndex, observeStall, playingFloor, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
+import { browserOnline } from "./usenetReleaseMemory";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -601,7 +602,8 @@ const STALL_HOP_MESSAGE = "That source stopped loading. Switched to another sour
 /** Watch this source for a stall (see sourceStall). Once its load's grace is over and it has sat buffering with
  *  no progress for the stall time, it hands over, once per play, to the first later source of the chain that is
  *  at or above the picture playing and not P2P: that source moves up to be next, so the ones passed over stay
- *  in the chain behind it, and playback picks up at the same place. With no such source it keeps waiting. */
+ *  in the chain behind it, and playback picks up at the same place. With no such source, while the browser is
+ *  offline, or in the source's last seconds, it keeps waiting. */
 function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, url: string, opts: PlayOptions, isCurrentSource: () => boolean): void {
   const facts = opts.sourceFacts;
   if (!facts || sessionStallHopped) return;
@@ -617,9 +619,11 @@ function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, url: string, opt
     const step = observeStall(clock, {
       now: Date.now(),
       currentTime: vid.currentTime,
+      duration: vid.duration,
       paused: vid.paused,
       ended: vid.ended,
       readyState: vid.readyState,
+      online: browserOnline(),
     });
     clock = step.clock;
     if (!step.due) return;
