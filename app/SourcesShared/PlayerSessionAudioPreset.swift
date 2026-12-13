@@ -59,8 +59,10 @@ struct PlayerSessionAudioPresetState: Sendable {
     static let unknownState = "Audio processing state is unavailable. Close and reopen the player."
     static let notReady = "Audio processing isn't ready"
     /// For a preset row when the player is not the VortX Player and the caller cannot say which one it is.
-    /// It names no player rather than risk naming the wrong one.
-    static let otherPlayerNote = "Audio presets work on the VortX Player. This source is playing on another player."
+    /// It names no player rather than risk naming the wrong one. Every note on another player leads with
+    /// "VortX Player only." and stays short: the iPhone, iPad and Mac panel shows it on one line beside the
+    /// preset name and cuts the rest, so the limit comes first and the player name still fits.
+    static let otherPlayerNote = "VortX Player only. Now playing on another player."
     /// The name both player menus use today. It carries the honest lane-free note until they pass their lane
     /// to `unavailableNote(on:)`.
     static let avPlayerUnavailable = otherPlayerNote
@@ -71,7 +73,7 @@ struct PlayerSessionAudioPresetState: Sendable {
     static func unavailableNote(on lane: PlayerSessionAudioLane?) -> String {
         guard let lane else { return otherPlayerNote }
         if lane == .vortxPlayer { return notReady }
-        return "Audio presets work on the VortX Player. This source is playing on \(lane.playerName)."
+        return "VortX Player only. Now playing on \(lane.playerName)."
     }
 
     /// A checkmark means native command acceptance, not measured/audible effect. nil is unknown after
