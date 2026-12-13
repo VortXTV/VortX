@@ -1,6 +1,7 @@
 package com.vortx.android.engine
 
 import com.vortx.android.model.MediaType
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerEpoch
@@ -9,6 +10,7 @@ import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.sources.ResolvedPin
 import com.vortx.android.sources.ProviderHealth
 import com.vortx.android.sources.SeriesSourceSticky
+import com.vortx.android.sources.SourceLimits
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.torbox.TorBoxSearchSource
 import com.vortx.android.usenet.UsenetOutcomeLookups
@@ -21,6 +23,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
@@ -130,6 +133,20 @@ class SourceListModel(
         this.communityJs = communityJs
         job = scope.launch(Dispatchers.Default) {
             rebuild() // immediate first paint
+            // One expiry per active observation. A setting, title or publication change cancels the wait.
+            launch {
+                combine(context, torbox.streams) { ctx, rows -> ctx to rows }.collectLatest { (ctx, rows) ->
+                    val id = ctx.contentId ?: return@collectLatest
+                    if (!ctx.prefs.limits.hasRules("")) return@collectLatest
+                    val snapshot = torbox.snapshotFor(id)
+                    if (snapshot.streams !== rows) return@collectLatest
+                    val observed = rows.minOfOrNull { (it.measurement as? SourceMeasurement.Swarm)?.observedMs ?: Long.MAX_VALUE }
+                        ?.takeIf { it != Long.MAX_VALUE } ?: return@collectLatest
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - observed
+                    kotlinx.coroutines.delay((SourceLimits.SWARM_WINDOW_MS - elapsed).coerceAtLeast(0L))
+                    if (context.value == ctx) torbox.expireWaitingEvidence(id, ctx.requestGeneration, snapshot.epoch)
+                }
+            }
             val baseChanges = combine(
                 rawGroups,
                 mediaServerGroups,

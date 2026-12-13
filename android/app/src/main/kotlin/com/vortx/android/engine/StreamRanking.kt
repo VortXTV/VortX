@@ -1020,7 +1020,7 @@ object StreamRanking {
             val gb = if (sizeGB(text) > 0) sizeGB(text) else sizeMB(text) / 1024
             if (gb > 0 && gb > prefs.maxFileSizeGB) return false // unknown-size sources pass
         }
-        return true
+        return !prefs.limits.active || prefs.limits.admits(s)
     }
 
     /// Explicit-content blocklist for Kids profiles, matched as bounded tokens. Mirrors Apple

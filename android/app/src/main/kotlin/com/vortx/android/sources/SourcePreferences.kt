@@ -5,6 +5,30 @@ import com.vortx.android.engine.SourceTitleMatchThreshold
 import android.content.Context
 import android.content.SharedPreferences
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.profile.LastStreamStore
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.sync.NativeSettingsFence
+
+internal const val SOURCE_LIMIT_PREFIX = "vortx.streams.sourceLimits."
+
+internal fun sourceLimitKey(owner: String?, profile: String?): String? {
+    if (owner.isNullOrBlank() || profile.isNullOrBlank()) return null
+    return SOURCE_LIMIT_PREFIX + SourceQuickFilterMemory.ownerTag("${owner.length}:$owner$profile")
+}
+
+internal data class SourceLimitViewer(val key: String, val token: PlaybackOwnerToken, val profileAccess: Any)
+
+internal fun sourceLimitViewer(): SourceLimitViewer? {
+    val token = PlaybackOwnerEpoch.capture() ?: return null
+    val profiles = ProfileStore.sharedOrNull() ?: return null
+    val access = profiles.preparedPlaybackAccess ?: return null
+    val key = sourceLimitKey(LastStreamStore.confirmedOwner(), profiles.active?.id) ?: return null
+    return SourceLimitViewer(key, token, access).takeIf {
+        profiles.preparedPlaybackAccess === access && PlaybackOwnerEpoch.isCurrent(token)
+    }
+}
 
 /// The source categories the ranking system recognises. [MEDIA_SERVER] is FIRST so [allCases] (the
 /// fresh-install default order) puts your own servers at the top, which is what a person who connects one
@@ -75,6 +99,7 @@ data class SourcePrefsSnapshot(
     val maxFileSizeGB: Double,
     val audioLanguages: List<String>,
     val isKids: Boolean,
+    val limits: SourceLimits = SourceLimits.EMPTY,
 ) {
     /// Whether the Hide / Require fields impose any filter, accounting for regex vs substring mode.
     /// Mirrors Apple `keywordFilterActive`.
@@ -91,7 +116,7 @@ data class SourcePrefsSnapshot(
     val noFiltersActive: Boolean
         get() = !keywordFilterActive && preferTerms.isEmpty() && safetyMode == "off" &&
             !hideDeadTorrents && !instantOnly && !hdrOnly && !excludeAV1 && maxResolution == 0 &&
-            minResolution == 0 && !hideUnknownResolution && !preferredAudioOnly && maxFileSizeGB == 0.0
+            minResolution == 0 && !hideUnknownResolution && !preferredAudioOnly && maxFileSizeGB == 0.0 && !limits.active
 
     /// Dominant-tier score added to a stream so its source type is the primary sort key. Mirrors Apple
     /// `SourcePreferences.tierWeight(for:)` / `Snapshot.tierWeight(for:)`: the type's position in
@@ -125,7 +150,7 @@ data class SourcePrefsSnapshot(
             maxFileSizeGB.toString(),
             audioLanguages.joinToString(","),
             if (isKids) "1" else "0",
-        ).joinToString("|")
+        ).joinToString("|") + if (limits.active) "|limits=${limits.encoded}" else ""
     }
 
     companion object {
@@ -181,6 +206,26 @@ data class SourcePrefsSnapshot(
 class SourcePreferencesStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_FILE, Context.MODE_PRIVATE)
+
+    // Separate from flat cross-device settings. A stale screen can never write into the new viewer.
+    internal fun limits(viewer: SourceLimitViewer? = sourceLimitViewer()): SourceLimits {
+        if (viewer == null || !PlaybackOwnerEpoch.isCurrent(viewer.token)) return SourceLimits.EMPTY
+        val raw = try { prefs.getString(viewer.key, null) } catch (_: ClassCastException) { null }
+        return if (viewer == sourceLimitViewer()) SourceLimits.decode(raw) else SourceLimits.EMPTY
+    }
+
+    internal fun saveLimits(viewer: SourceLimitViewer, previous: SourceLimits, next: SourceLimits): Boolean {
+        if (previous != limits(viewer) || viewer != sourceLimitViewer()) return false
+        try {
+            val edit = prefs.edit()
+            if (next.active) edit.putString(viewer.key, next.encoded) else edit.remove(viewer.key)
+            if (!PlaybackOwnerEpoch.isCurrent(viewer.token) || sourceLimitViewer() != viewer) return false
+            edit.apply()
+        } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
+            return false
+        }
+        return viewer == sourceLimitViewer() && limits(viewer) == next
+    }
 
     // ---- Type order ----
 
@@ -372,6 +417,7 @@ class SourcePreferencesStore(context: Context) {
             maxFileSizeGB = maxFileSizeGB,
             audioLanguages = audioLanguages,
             isKids = isKids,
+            limits = limits(),
         )
     }
 
