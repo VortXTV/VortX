@@ -13962,7 +13962,7 @@ struct TVPlayerView: View {
         // the preview on the full source timeline is therefore truthful and lets a viewer reach an arbitrary
         // point instead of pinning every long scrub to the first few buffered seconds.
         scrubTarget = min(scrubCeiling, max(0, scrubTarget + Double(dir) * scrubStep))
-        scrubThumbnails.show(time: scrubTarget)
+        showScrubPreview(at: scrubTarget)
         flashControls()
         scheduleScrubCommit()
     }
@@ -14146,12 +14146,31 @@ struct TVPlayerView: View {
 
     // MARK: - Local trickplay
 
+    private func showScrubPreview(at time: Double) {
+        scrubThumbnails.showPreview(time: time) {
+            guard HostedPreviewConsent.shared.grant != nil,
+                  !leftPlayback, !isCurrentLiveStream, isSeekable,
+                  !loadFailed, !reconnecting, !switchingEpisode, hasStartedPlaying, !isTrailer,
+                  downloadedPlayback == nil, !(curURL ?? url).isFileURL, curSourceStream?.mediaServerPlaybackURL == nil,
+                  !hasUncommittedIssuedMedia, !persistenceBlockedForExit, pendingAdvance == nil, supersededAdvance == nil,
+                  let metadata = curMeta, let load = coordinator.player?.activeLoadToken,
+                  callbackBelongsToCommittedMedia(load), assetSanityAttempt.isAccepted(owner: load),
+                  audioAllowsEffects(load), let source = TrickplayCaptureSource(player: coordinator.player, loadToken: load),
+                  let duration = automaticHistoryDuration(owner: load),
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+            return HostedScrubClaim(target: playbackMutationTarget, metadata: metadata, source: source, duration: duration,
+                                    playbackSessionID: playbackSessionID, sourceGeneration: sourceSwitchGeneration,
+                                    episodeGeneration: episodeSwitchGeneration)
+        }
+    }
+
     private var trickplayLocalCacheKey: String {
         if let m = curMeta { return "v:\(m.libraryId):\(m.videoId)" }
         return "u:\((curURL ?? url).absoluteString)"
     }
 
     private func invalidateLocalTrickplayCapture() {
+        scrubThumbnails.retireHostedPreview()
         trickplayRuntimeTask?.cancel()
         trickplayRuntimeTask = nil
         trickplayRuntimeGate.cancel()

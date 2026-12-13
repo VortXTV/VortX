@@ -695,6 +695,10 @@ struct SettingsView: View {
                 Label("Seek bar style", systemImage: "slider.horizontal.below.rectangle")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            NavigationLink { HostedPreviewSettings() } label: {
+                Label("Your preview server", systemImage: "photo.on.rectangle")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
             choiceRow(String(localized: "Community scrub previews"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { communityTrickplay ? "1" : "0" }, set: { communityTrickplay = ($0 == "1") }))
             Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
