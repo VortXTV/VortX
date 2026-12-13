@@ -63,6 +63,34 @@ class PlayerControlWordsTest {
         compose.runOnIdle { assertEquals(listOf("cancel", "skip"), calls) }
     }
 
+    @Test fun exactFractionalServerBoundariesNeverLeaveAnInvisibleOrStalePill() {
+        val context = localized(Locale.US)
+        val intro = SkipSegment(SkipSegment.Kind.INTRO, 18.75, 42.25, serverPrompt = true)
+        val recap = SkipSegment(SkipSegment.Kind.RECAP, 42.25, 65.0, serverPrompt = true)
+        val calls = mutableListOf<SkipSegment>()
+        var position by mutableStateOf(18_000L)
+        compose.setContent {
+            CompositionLocalProvider(LocalConfiguration provides context.resources.configuration, LocalContext provides context) {
+                Box {
+                    SkipButton(
+                        listOf(intro, recap), position, Color.Red,
+                        AutoSkipCountdownDecision.Prompt(AutoSkipSegmentKey(intro), 2.0),
+                        AutoSkipCountdownState(), false, onSkip = { calls.add(it) }, onCancel = {},
+                    )
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Skip Intro").assertDoesNotExist()
+        compose.runOnIdle { position = 18_750L }
+        compose.onNodeWithContentDescription("Skip Intro").performClick()
+        compose.runOnIdle { position = 42_249L }
+        compose.onNodeWithContentDescription("Skip Intro").assertExists()
+        compose.runOnIdle { position = 42_250L }
+        compose.onNodeWithContentDescription("Skip Intro").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Skip Recap").performClick()
+        compose.runOnIdle { assertEquals(listOf(intro, recap), calls) }
+    }
+
     @Test fun everyKindHasItsOwnManualAutomaticAndCancelText() {
         val res = localized(Locale.US).resources
         for (kind in SkipSegment.Kind.entries) {

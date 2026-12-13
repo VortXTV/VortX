@@ -204,6 +204,9 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
     private val userId: String = config.userId.trim()
     private val serverId: UUID = config.id
     private val serverName: String = config.displayName
+    // These capabilities and the item validator are opt-in fields on Jellyfin's item DTO.
+    private val fileFields = "ProviderIds,Path,MediaSources,MediaStreams" +
+        if (kind == MediaServerKind.JELLYFIN) ",Etag,PlayAccess,CanDownload" else ""
 
     override suspend fun editionsByImdb(providerId: String, season: Int?, episode: Int?,
         onMiss: suspend () -> List<MediaServerHit>): List<MediaServerHit> {
@@ -212,7 +215,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val matches = queryItems(
             "Recursive" to "true",
             "IncludeItemTypes" to if (series) "Series" else "Movie",
-            "Fields" to if (series) "ProviderIds" else "ProviderIds,Path,MediaSources,MediaStreams",
+            "Fields" to if (series) "ProviderIds" else fileFields,
             "AnyProviderIdEquals" to q.equals,
             "Limit" to "50",
         ).filter { q.matches(it, allowAbsent = false) }
@@ -233,7 +236,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val params = mutableListOf(
             "Recursive" to "true",
             "IncludeItemTypes" to type,
-            "Fields" to if (series) "ProviderIds" else "ProviderIds,Path,MediaSources,MediaStreams",
+            "Fields" to if (series) "ProviderIds" else fileFields,
             "SearchTerm" to term,
             "Limit" to "20",
         )
@@ -252,7 +255,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             "ParentId" to seriesId,
             "Recursive" to "true",
             "IncludeItemTypes" to "Episode",
-            "Fields" to "ProviderIds,Path,MediaSources,MediaStreams",
+            "Fields" to fileFields,
             "Limit" to "1000",
         ).filter { it.type.equals("Episode", true) }
         val scores = items.groupBy { MediaServerResolve.episodeMatchScore(it.parentIndex, it.index, season, episode) }

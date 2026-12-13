@@ -149,6 +149,8 @@ import kotlin.math.roundToInt
 /// relies on touch/back and must not acquire synthetic remote focus when opening an overlay.
 private val LocalPlayerChromeIsTv = staticCompositionLocalOf { false }
 
+internal class ServerSkipAction(val label: Int, val onPick: () -> Unit)
+
 /// The VortX-specific chrome layered over whichever [PlayerEngine] is live. It is fully engine-agnostic:
 /// it renders the [PlayerState] snapshot and calls back through the transport + track lambdas, never
 /// touching the engine directly. The same overlay drives libmpv and ExoPlayer identically, which is the
@@ -314,6 +316,7 @@ internal fun PlayerChrome(
     /// Opens the "contribute a skip time" editor. Non-null only for a submittable title (an IMDb id, not
     /// live), gated by the host with [com.vortx.android.player.extras.SkipEditPolicy]; null hides the row.
     onSubmitSkipTime: (() -> Unit)? = null,
+    serverSkipAction: ServerSkipAction? = null,
     /// TV-ONLY additions (the phone host leaves both at their defaults, so its chrome is byte-for-byte
     /// unchanged). [shareLink] is the raw usable link this stream can be shared as -- a direct/debrid URL, or a
     /// magnet URI rebuilt from a torrent's info-hash -- and, when non-null, adds a "QR for your phone" row to
@@ -1272,6 +1275,10 @@ internal fun PlayerChrome(
                             dismissOnPick = false,
                         ),
                     )
+                    serverSkipAction?.let { action ->
+                        add(SheetOption(context.getString(action.label), selected = false,
+                            dismissOnPick = false, onPick = action.onPick))
+                    }
                     // Contribute a skip time: only for a submittable title (host-gated on an IMDb id + not
                     // live). Opens the editor overlay the host draws above the chrome.
                     onSubmitSkipTime?.let { submit ->
