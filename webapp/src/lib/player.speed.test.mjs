@@ -47,7 +47,7 @@ async function fixture(t, account) {
   const profiles = await import("./profiles.ts" + query);
   const player = await import("./player.ts" + query);
   const store = await import("./store.ts" + query);
-  const { mountControls } = await import("./playerControls.ts" + query);
+  const { mountControls, hidePlayerControls } = await import("./playerControls.ts" + query);
   t.after(() => player.close());
   const find = selector => host.querySelector(selector);
   const video = () => find("video");
@@ -82,7 +82,7 @@ async function fixture(t, account) {
     find("#pl-stage").focus();
   };
   const { captionEditor } = await import("./captionStyle.ts" + query);
-  return { choose, button, play, video, open, profiles, player, find, store, hold, closeMenu, host, mountControls, captionEditor };
+  return { choose, button, play, video, open, profiles, player, find, store, hold, closeMenu, host, mountControls, hidePlayerControls, timers, captionEditor };
 }
 
 test("normal speed starts at 1, custom controls keep focus and enforce 0.05 steps inside 0.5–2", async t => {
@@ -582,3 +582,77 @@ test("H holds the configured speed only for an active picture and never saves th
   assert.equal(live.playbackRate, 1);
   assert.deepEqual(rateKeys(), saved);
 });
+
+test("only current live playback admits a channel press, with menus, focus and retired nodes fenced", async t => {
+  const ui = await fixture(t);
+  const opened = [];
+  const liveChannel = step => ({ label: step < 0 ? "One" : "Two <img>", open: () => opened.push(step) });
+  const item = { type: "tv", id: "news", resumeId: "news", name: "News" };
+  const video = await ui.play("news", 60, { live: true, item, liveChannel });
+  const next = ui.find("#pl-channel-next");
+  const previous = ui.find("#pl-channel-previous");
+  assert.ok(next?.hidden && previous?.hidden);
+  video.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(next.hidden, false);
+  assert.match(next.getAttribute("aria-label"), /Next channel.*Two <img>/);
+  assert.equal(next.querySelector("img"),null);
+  next.focus();
+  ui.open();
+  previous.click();
+  assert.deepEqual(opened,[]);
+  ui.closeMenu();
+  previous.click();
+  assert.deepEqual(opened,[-1]);
+  const vod = await ui.play("vod", 1200, { liveChannel });
+  vod.dispatchEvent(new FakeEvent("playing"));
+  next.click();
+  assert.deepEqual(opened,[-1],"the old channel control cannot move the new player");
+  assert.equal(ui.find("#pl-channel-next"),null);
+  const catchup = await ui.play("show", 1200, { live: true, liveChannel, item:{ ...item, resumeId:"programme" } });
+  catchup.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(ui.find("#pl-channel-next"),null);
+});
+
+for (const key of ["vortx.web.addons.v1", "vortx.web.addon-order.viewer.catalog"]) {
+  test("a hidden channel control is inert and storage changes remove its programme cue on " + key, async t => {
+    const ui = await fixture(t);
+    let allowed = true;
+    const liveChannel = () => allowed ? { label: "One · Now News", open: () => assert.fail("hidden activation") } : undefined;
+    const item = { type: "tv", id: "news", resumeId: "news", name: "News" };
+    const video = await ui.play("news", 60, { live: true, item, liveChannel });
+    video.dispatchEvent(new FakeEvent("playing"));
+    const next = ui.find("#pl-channel-next");
+    const stage = ui.find("#pl-stage");
+    const cue = ui.find("#pl-channel-preview");
+    const focus = () => {
+      next.focus();
+      next.dispatchEvent(new FakeEvent("focus"));
+      next.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+      assert.match(cue.textContent,/Now News/);
+    };
+    focus();
+    const hide = [...ui.timers.values()].find(job => job.ms === 3000);
+    assert.ok(hide);
+    hide.fn();
+    assert.equal(document.activeElement, stage);
+    assert.ok(stage.classList.contains("pl-hidden"));
+    assert.ok(cue.hidden);
+    next.click();
+    assert.ok(!stage.classList.contains("pl-hidden"));
+    focus();
+    assert.ok(ui.hidePlayerControls());
+    assert.equal(document.activeElement, stage);
+    const enter = keydown("Enter");
+    next.dispatchEvent(enter);
+    assert.ok(enter.defaultPrevented);
+    focus();
+    allowed = false;
+    storage(key);
+    assert.ok(cue.hidden && next.hidden);
+    assert.equal(cue.textContent, "");
+    assert.equal(next.title, "");
+    assert.equal(next.getAttribute("aria-label"), null);
+    assert.equal(document.activeElement, stage);
+    next.click();
+  });
+}

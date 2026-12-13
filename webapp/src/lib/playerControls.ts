@@ -1,4 +1,5 @@
 import type Hls from "hls.js";
+import type { LiveChannelLookup } from "./liveGuide";
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
 import type { SourceRowFacts } from "./streamRanking";
@@ -111,6 +112,7 @@ export interface PlayerControlsCtx {
   onShowSources?: () => boolean;
   speedMemory?: SpeedMemory;
   live?: boolean;
+  liveChannel?: LiveChannelLookup;
   sourcePresentation?: () => SourceRowFacts | null;
   momentSource?: MomentSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
@@ -246,6 +248,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-top">
         <button class="pl-icon pl-back" data-action="close-player" aria-label="Back" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>
         <div class="pl-title" id="pl-title"></div>
+        ${ctx.liveChannel ? `
+          <button type="button" class="pl-icon pl-channel" id="pl-channel-previous" hidden>CH−</button>
+          <button type="button" class="pl-icon pl-channel" id="pl-channel-next" hidden>CH+</button>
+          <span id="pl-channel-preview" aria-hidden="true" hidden></span>` : ""}
       </div>
 
       <button class="pl-unmute" id="pl-unmute" hidden aria-label="Tap for sound">${icon("volume-x") || "🔇"}<span>Tap for sound</span></button>
@@ -1067,6 +1073,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing) return;
+    // A key sent to a hidden button may reveal the bar, but must not also navigate.
+    if ((e.key === "Enter" || e.key === " " || e.key === "Select") && stage.classList.contains("pl-hidden") &&
+        channelButtons.some(({ button }) => button === e.target)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      show();
+      return;
+    }
     // Any key the remote layer has not already handled shows the bar and restarts the wait before it hides.
     show();
     // Removal restores focus to Save. A held remote button must not activate that new target.
@@ -1320,7 +1334,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     tapTimer = window.setTimeout(() => {
       // Single tap: toggle chrome visibility.
       if (stage.classList.contains("pl-hidden")) show();
-      else stage.classList.add("pl-hidden");
+      else hideNow();
     }, 300);
   });
   stage.addEventListener("dblclick", (e) => {
@@ -1332,13 +1346,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const show = () => {
     stage.classList.remove("pl-hidden");
     window.clearTimeout(hideTimer);
-    if (!video.paused && !openMenu && previewTime === null) hideTimer = window.setTimeout(() => stage.classList.add("pl-hidden"), HIDE_AFTER_MS);
+    if (!video.paused && !openMenu && previewTime === null) hideTimer = window.setTimeout(hideNow, HIDE_AFTER_MS);
   };
   stage.addEventListener("pointermove", show);
   stage.addEventListener("pointerdown", show);
   stage.addEventListener("focusin", show);
   const hideNow = (): boolean => {
     if (stage.classList.contains("pl-hidden")) return false;
+    if (channelButtons.some(({ button }) => button === document.activeElement)) stage.focus({ preventScroll: true });
+    clearChannelPreview();
     window.clearTimeout(hideTimer);
     stage.classList.add("pl-hidden");
     return true;
@@ -1580,6 +1596,69 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   stage.addEventListener("wheel", onWheel, { passive: false });
 
+  // Show only the neighbours that belong to this live picture. Focus reads existing guide text,
+  // and a press checks the selection again before handing back to the ordinary detail route.
+  let channelPlaying = false;
+  const channelButtons = ctx.liveChannel ? [
+    { button: $("pl-channel-previous")!, step: -1, name: "Previous channel" },
+    { button: $("pl-channel-next")!, step: 1, name: "Next channel" },
+  ] as const : [];
+  const channelPreview = $("pl-channel-preview");
+  const clearChannelPreview = () => {
+    if (!channelPreview) return;
+    channelPreview.hidden = true;
+    channelPreview.textContent = "";
+  };
+  const renderChannels = () => {
+    clearChannelPreview();
+    for (const { button, step, name } of channelButtons) {
+      const target = !disposed && channelPlaying && ctx.live ? ctx.liveChannel?.(step) : undefined;
+      if (!target && !disposed && button === document.activeElement) stage.focus({ preventScroll: true });
+      button.hidden = !target;
+      button.title = target ? name + " details · " + target.label : "";
+      setLabel(button, target ? button.title : null);
+    }
+  };
+  const releaseChannelButtons = channelButtons.map(({ button, step }) => {
+    const preview = () => {
+      renderChannels();
+      if (!channelPreview || button.hidden || !canGesture()) return;
+      channelPreview.textContent = button.title;
+      channelPreview.hidden = false;
+    };
+    button.addEventListener("focus", preview);
+    button.addEventListener("pointerenter", preview);
+    button.addEventListener("blur", clearChannelPreview);
+    button.addEventListener("pointerleave", clearChannelPreview);
+    const activate = () => {
+      if (!channelPlaying || button.hidden || !ctx.live || video.paused || !canGesture() || heldRate !== null || holdFrom) return;
+      if (stage.classList.contains("pl-hidden")) return show();
+      const target = ctx.liveChannel?.(step);
+      if (target) target.open();
+      else renderChannels();
+    };
+    button.addEventListener("click", activate);
+    return () => {
+      button.removeEventListener("focus", preview);
+      button.removeEventListener("pointerenter", preview);
+      button.removeEventListener("blur", clearChannelPreview);
+      button.removeEventListener("pointerleave", clearChannelPreview);
+      button.removeEventListener("click", activate);
+    };
+  });
+  const hideChannels = () => {
+    channelPlaying = false;
+    renderChannels();
+  };
+  const showChannels = () => {
+    channelPlaying = true;
+    renderChannels();
+  };
+  if (ctx.liveChannel) {
+    video.addEventListener("playing", showChannels);
+    for (const event of [...stopEvents, "pause"]) video.addEventListener(event, hideChannels);
+  }
+
   // ---- buffering spinner ----
   const spinner = $("pl-spinner")!;
   const onWaiting = () => (spinner.style.opacity = "1");
@@ -1604,6 +1683,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    renderChannels();
     refreshMoments();
     const wasReady = speedReady;
     syncSpeed();
@@ -1612,6 +1692,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const refreshViewer = (event: StorageEvent) => {
     if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
+    if (event.key?.startsWith("vortx.web.addons.v1") || event.key?.startsWith("vortx.web.addon-order.")) renderChannels();
     if (!viewerStorageChanged(event)) return;
     retireRepair();
     refreshSpeed();
@@ -1800,6 +1881,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      hideChannels();
+      for (const release of releaseChannelButtons) release();
+      video.removeEventListener("playing", showChannels);
+      for (const event of [...stopEvents, "pause"]) video.removeEventListener(event, hideChannels);
       cancelSeek();
       keys.dispose();
       stage.removeEventListener("click", outsideSeek, true);

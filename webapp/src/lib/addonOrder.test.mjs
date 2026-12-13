@@ -1,7 +1,7 @@
 import test, { beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { createFakeDom } from "./fixtures/fakeDom.mjs";
+import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
 
 // Real Add-ons, board, Discover, search, Detail, vault, profile and provider clients. No external requests.
 registerHooks({ resolve(specifier, context, next) {
@@ -834,4 +834,85 @@ test("a series subtitle choice retires on an add-on removal or a return to the s
     assert.equal(play.seriesSubtitleCurrent(),false);
     closeDetail();
   }
+});
+
+test("a playing channel uses its admitted guide order and opens only adjacent detail routes", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const original = globalThis.fetch;
+  const originalHash = location.hash;
+  const timer = window.setTimeout;
+  let commitNumber;
+  window.setTimeout = (fn, ms) => { if (ms === 1500) commitNumber = fn; return 1; };
+  t.after(() => { window.setTimeout = timer; });
+  const detail = document.body.appendChild(document.createElement("section"));
+  t.after(() => { globalThis.fetch = original; location.hash = originalHash; detail.remove(); });
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/meta/tv/next%2Fone")) {
+      requests.push(["guide", "schedule"]);
+      return Response.json({ meta:{ videos:[
+        { title:"Noon bulletin", released:new Date(Date.now() - 60000).toISOString() },
+        { title:"Forecast", released:new Date(Date.now() + 60000).toISOString() },
+      ] } });
+    }
+    if (!String(url).includes("/catalog/")) return original(url, init);
+    return Response.json({ metas: [
+      { type: "movie", id: "ignore", name: "Film" },
+      { type: "tv", id: "first", name: "First" },
+      { type: "tv", id: "centre", name: "Current" },
+      { type: "tv", id: "centre", name: "Duplicate" },
+      { type: "tv", id: "next/one", name: "Next <one>" },
+      ...Array.from({ length: 7 }, (_, i) => ({ type: "movie", id: "ignore-" + i, name: "Film" })),
+    ] });
+  };
+  location.hash = "#/live";
+  renderLive(host, base);
+  await loadLive(base);
+  click('[data-action="live-view"][data-view="guide"]');
+  await tick(); await tick();
+  document.body.dispatchEvent(keydown("1"));
+  assert.ok(commitNumber);
+  location.hash = "#/detail/tv/centre";
+  commitNumber();
+  assert.equal(location.hash, "#/detail/tv/centre", "a pending number cannot change a new route");
+  assert.equal(liveChannelLookup("movie","ignore"), undefined);
+  assert.equal(liveChannelLookup("tv","other"), undefined);
+  const lookup = liveChannelLookup("tv","centre");
+  assert.equal(lookup(-1)?.label, "First");
+  assert.equal(lookup(1)?.label, "Next <one> · Now Noon bulletin · Next Forecast");
+  customMeta = { type:"tv", id:"centre", name:"Current" };
+  globalThis.episodePlays = [];
+  await openDetail(detail,base,"tv","centre",null,lookup);
+  await tick(); await tick();
+  await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+  const channel = episodePlays[0].liveChannel;
+  const before = requests.slice();
+  assert.equal(channel(1).label,"Next <one> · Now Noon bulletin · Next Forecast");
+  assert.deepEqual(requests,before,"looking at a channel makes no requests");
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 16 * 60_000;
+    assert.equal(channel(1).label, "Next <one>", "expired schedule is omitted");
+    channel(1).open();
+  } finally { Date.now = clock; }
+  assert.equal(location.hash,"#/detail/tv/next%2Fone");
+  assert.equal(channel(-1), undefined, "the retired route cannot dispatch again");
+  assert.equal(episodePlays.length, 1, "the viewer still chooses a source");
+  assert.deepEqual(requests,before);
+  const last = liveChannelLookup("tv","next/one");
+  assert.equal(last(1),undefined,"no wrap");
+  assert.equal(last(-1)?.label,"Current");
+  const pending = last(-1);
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  pending.open();
+  assert.equal(location.hash, "#/detail/tv/next%2Fone");
+  assert.equal(last(-1), undefined, "even a profile round trip retires the grant");
+  location.hash = "#/live";
+  renderLive(host, base);
+  await loadLive(base);
+  click('[data-action="live-view"][data-view="channels"]');
+  location.hash = "#/detail/tv/next%2Fone";
+  const fresh = liveChannelLookup("tv","next/one");
+  assert.equal(fresh(-1)?.label,"Current");
+  allow([A, B]);
+  assert.equal(fresh(-1), undefined, "uninstalling a provider immediately retires the line-up");
 });

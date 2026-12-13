@@ -2539,6 +2539,22 @@ video::cue {
 .pl-icon:hover { background: rgba(255,255,255,0.16); }
 .pl-icon:active { transform: scale(0.92); }
 .pl-icon:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
+.pl-channel { flex: none; width: 3rem; font-weight: 600; background: rgba(0,0,0,0.52); }
+.pl-channel[hidden] { display: none; }
+.pl-title:has(+ .pl-channel) { margin-inline-end: auto; }
+#pl-channel-preview {
+  position: absolute;
+  inset-inline-end: 1rem;
+  top: 100%;
+  max-width: calc(100% - 2rem);
+  padding: 0.45rem 0.75rem;
+  border-radius: 0.5rem;
+  background: rgba(0,0,0,0.8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
 .pl-back { width: auto; padding: 0 0.9rem; font-weight: 600; }
 
 /* Seek bar */

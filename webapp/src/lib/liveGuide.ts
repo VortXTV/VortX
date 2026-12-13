@@ -30,6 +30,9 @@ export interface LiveGuideChannel {
   addonBase: string;
 }
 
+/** A lookup presents only a label and a guarded route action. It never prepares a stream. */
+export type LiveChannelLookup = (step: -1 | 1) => { label: string; open(): void } | undefined;
+
 export interface LiveGuideProgramme {
   id: string;
   title: string;
