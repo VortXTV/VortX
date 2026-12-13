@@ -1438,13 +1438,31 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
-            ControlSheet.INFO -> ControlSelectionSheet(
-                title = "Playback Info",
-                options = listOf(SheetOption("Close", false)),
-                accessory = { PlaybackInfoRows(playbackInfo(), emberAccent) },
-                emberAccent = emberAccent,
-                onDismiss = { openSheet = ControlSheet.NONE },
-            )
+            ControlSheet.INFO -> {
+                val rows = playbackInfo()
+                val server = playable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
+                // Navigation only. The regular pickers still require the viewer to choose a row.
+                fun review(label: String, sheet: ControlSheet) = SheetOption(label, false, showChevron = true,
+                    dismissOnPick = false, onPick = {
+                        if (openSheet == ControlSheet.INFO && server?.active() == true &&
+                            playbackInfo().isNotEmpty()) openSheet = sheet
+                    })
+                ControlSelectionSheet(
+                    title = "Playback Info",
+                    options = buildList {
+                        add(SheetOption("Close", false))
+                        if (server != null && rows.isNotEmpty() && !sourceSwitching) {
+                            if (state.audioTracks.isNotEmpty()) add(review("Audio", ControlSheet.AUDIO))
+                            add(review("Subtitles", ControlSheet.SUBTITLE))
+                            if (sourceOptions.any { !playerSourceIsCurrent(it, currentSource) })
+                                add(review(sourcesTitle, ControlSheet.SOURCES))
+                        }
+                    },
+                    accessory = { PlaybackInfoRows(rows, emberAccent) },
+                    emberAccent = emberAccent,
+                    onDismiss = { openSheet = ControlSheet.NONE },
+                )
+            }
             ControlSheet.GAMEPAD_SHORTCUTS -> ControlSelectionSheet(
                 title = stringResource(R.string.pad_hints),
                 options = listOf(

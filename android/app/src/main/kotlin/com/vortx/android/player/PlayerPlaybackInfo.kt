@@ -63,6 +63,16 @@ internal fun displayModeLabel(width: Int, height: Int, hz: Float): String? {
     return String.format(Locale.US, "%d × %d · %.2f Hz", width, height, hz)
 }
 
+/** The same selector can be reused as tracks change. Require every comparable decoder fact to agree. */
+internal fun PlayerState.matchesDecodedAudio(): Boolean {
+    val track = audioTracks.singleOrNull { it.selected } ?: return false
+    val inputLanguage = language(metadata.audioLanguage)
+    val trackLanguage = language(track.lang)
+    return metadata.audioSelected && metadata.audioTrackId == track.id &&
+        (inputLanguage == null || trackLanguage == null || inputLanguage == trackLanguage) &&
+        (track.channels <= 0 || metadata.audioChannels <= 0 || track.channels == metadata.audioChannels)
+}
+
 /** Recheck the same physical mount and tracks around the live reads. Transport ticks alone are harmless. */
 internal fun samplePlaybackInfo(
     active: () -> Boolean,
@@ -82,12 +92,7 @@ internal fun samplePlaybackInfo(
     }
     if (!valid()) return emptyList()
     val data = state.metadata
-    val track = state.audioTracks.singleOrNull { it.selected }
-    val inputLanguage = language(data.audioLanguage)
-    val trackLanguage = language(track?.lang)
-    val audioSelected = data.audioSelected && track != null && data.audioTrackId == track.id &&
-        (inputLanguage == null || trackLanguage == null || inputLanguage == trackLanguage) &&
-        (track.channels <= 0 || data.audioChannels <= 0 || track.channels == data.audioChannels)
+    val audioSelected = state.matchesDecodedAudio()
     val output = if (audioSelected) sound else SoundPanelFacts()
     val mode: String?
     val readings: List<Pair<String, String>>
@@ -119,7 +124,7 @@ internal fun samplePlaybackInfo(
             else -> PlaybackMetadata.codecLabel(data.audioCodec)
         }
         val audio = if (!audioSelected) UNKNOWN else listOfNotNull(
-            inputLanguage, codec,
+            language(data.audioLanguage), codec,
             data.audioChannels.takeIf { it in 1..64 }?.let { if (it == 1) "1 channel" else "$it channels" },
         ).joinToString(" · ").ifEmpty { UNKNOWN }
         add("Audio input" to audio)
