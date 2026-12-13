@@ -383,12 +383,14 @@ test("pressing the switch turns automatic subtitle timing off and on again", () 
   }
 });
 
-// MARK: - Source list settings: seven device-local fields under the Apple and Android key names.
+// MARK: - Source list settings: seven fields under the Apple and Android key names, none written to the account.
 //
 // keywordsAreRegex, preferKeywords, minResolution, hideUnknownResolution, preferredAudioOnly, defaultSourceSort
-// and compactLabels use the apps' names, start off, and stay on this device: the account's playback parser
-// rejects keys it does not know, so none of them is a playback intent field, a host setting or a sync list
-// entry, and read-down never sets one. They ride in the local backup with the rest of the settings blob.
+// and compactLabels use the apps' names and start off. The account's playback parser rejects keys it does not
+// take from the web, so none of them is a playback intent field, a host setting or a sync list entry. Six stay
+// on this device and read-down never sets them. keywordsAreRegex is read down on purpose: it says how the synced
+// Hide and Require words read, so while signed in this browser follows the account's switch (an account profile
+// without it reads as off, as in the apps). They all ride in the local backup with the rest of the settings blob.
 
 const SOURCE_LIST_DEFAULTS = {
   keywordsAreRegex: false, preferKeywords: "", minResolution: 0, hideUnknownResolution: false,
@@ -453,7 +455,9 @@ test("the source list settings never reach the account", () => {
   for (const field of SOURCE_LIST_FIELDS) assert.equal(written.includes(`"${field}"`), false, `${field} is never written up`);
   assert.deepEqual(mergeWebappSettingsPatchIntoProfile({}, set, SOURCE_LIST_FIELDS), { playback: {} });
   const patch = settingsPatchFromDoc(docWithPlayback({ ...SOURCE_LIST_SET, preferKeywords: "from-account" }));
-  for (const field of SOURCE_LIST_FIELDS) assert.equal(field in patch, false, `read-down never sets ${field}`);
+  for (const field of SOURCE_LIST_FIELDS.filter((f) => f !== "keywordsAreRegex")) {
+    assert.equal(field in patch, false, `read-down never sets ${field}`);
+  }
 
   const account = readFileSync(new URL("./account.ts", import.meta.url), "utf8");
   const listed = (start) => account.slice(account.indexOf(start), account.indexOf("];", account.indexOf(start)) + 2);
@@ -463,6 +467,22 @@ test("the source list settings never reach the account", () => {
     assert.ok(block.length > 40, "the sync lists were found");
     for (const field of SOURCE_LIST_FIELDS) assert.equal(block.includes(field), false, `${field} is in no account sync list`);
   }
+});
+
+test("Match words as patterns is read down from the account, so the synced words read the same everywhere", () => {
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ excludeKeywords: "cam|ts", keywordsAreRegex: true })).keywordsAreRegex, true);
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ keywordsAreRegex: true }, { viaOverlay: true })).keywordsAreRegex, true,
+    "from a newer web or dashboard overlay too");
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ keywordsAreRegex: false })).keywordsAreRegex, false);
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ excludeKeywords: "cam, ts" })).keywordsAreRegex, false,
+    "an account profile without the switch reads as off, as the apps read it");
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ keywordsAreRegex: "true" })).keywordsAreRegex, false,
+    "anything but a real true or false reads as off");
+  assert.equal("keywordsAreRegex" in settingsPatchFromDoc({}), false, "no account profile leaves this browser's choice");
+  const account = readFileSync(new URL("./account.ts", import.meta.url), "utf8");
+  const reset = account.slice(account.indexOf("const ACCOUNT_READ_SETTING_DEFAULTS"),
+    account.indexOf("};", account.indexOf("const ACCOUNT_READ_SETTING_DEFAULTS")));
+  assert.match(reset, /keywordsAreRegex: false/, "an account change resets it with the account's other settings");
 });
 
 test("the local backup carries the source list settings and restores them", async () => {
@@ -555,6 +575,11 @@ test("Streams shows the source list settings with plain labels, each off at firs
     assert.ok(sort.includes(`<button class="seg${selected}" data-action="set-source-sort" data-sort="${value}">${name}</button>`), name);
   }
   assert.match(html, /stay on this browser/, "the group says which settings do not travel with the account");
+  assert.match(html, /Match words as patterns follows your account while you are signed in/);
+  assert.doesNotMatch(html, /Patterns, Prefer words/, "patterns are no longer said to stay on this browser");
+  const patterns = streamsRow(html, "Match words as patterns");
+  assert.doesNotMatch(patterns, /disabled/, "signed out, the switch is this browser's own");
+  assert.doesNotMatch(patterns, /Follows your VortX account/);
   assert.doesNotMatch(streamsGroup(html), /[\u2013\u2014]/,
     "no en or em dashes in the Streams copy");
 });
