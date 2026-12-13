@@ -68,6 +68,68 @@ enum PlayerTimeChrome {
     static func epochMs(_ date: Date) -> Int64 {
         Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
     }
+
+    /// A line of the shared player copy (PlayerTimeLabelCore.copy), or the key itself if it is missing.
+    static func text(_ key: String) -> String { Core.copy[key] ?? key }
+
+    /// The name of a label mode, as Settings lists it.
+    static func modeTitle(_ mode: PlayerTimeLabelCore.Mode) -> String {
+        switch mode {
+        case .total: return text("MODE_TOTAL")
+        case .remaining: return text("MODE_REMAINING")
+        case .endsAt: return text("MODE_ENDS_AT")
+        }
+    }
+}
+
+/// One mouse press on the Mac picture. A click is a tap that shows or hides the controls; a press kept still for
+/// `PlayerHoldSpeed.pressSeconds` holds for speed, and letting go of a hold is not also a click. A press the
+/// player turned down (paused, say) still ends as a click, as a long click always did.
+struct PlayerPressTracker: Equatable, Sendable {
+    enum Release: Equatable, Sendable { case tap, holdEnded, nothing }
+
+    private(set) var holding = false
+    private var press = 0
+    private var pressing = false
+    private var moved = false
+
+    /// The press began. Returns its number for the hold timer.
+    mutating func down() -> Int {
+        press &+= 1
+        pressing = true
+        moved = false
+        holding = false
+        return press
+    }
+
+    /// The pointer moved this far from where the press began. Before a hold, too far means no hold and no click.
+    mutating func dragged(distance: Double) {
+        if !holding, distance > PlayerHoldSpeed.allowedMovement { moved = true }
+    }
+
+    /// The wait is over for press `number`: true when that press is still down, still and not holding yet.
+    func holdDue(_ number: Int) -> Bool {
+        number == press && pressing && !moved && !holding
+    }
+
+    /// The player took the hold.
+    mutating func holdStarted() { if pressing { holding = true } }
+
+    mutating func up() -> Release {
+        defer { pressing = false; holding = false }
+        guard pressing else { return .nothing }
+        if holding { return .holdEnded }
+        return moved ? .nothing : .tap
+    }
+
+    /// The press was taken away (the surface went, or the window lost focus). True when a hold must end.
+    mutating func cancel() -> Bool {
+        let wasHolding = holding
+        pressing = false
+        holding = false
+        moved = true
+        return wasHolding
+    }
 }
 
 /// Press and hold the picture to play at the hold speed; letting go returns to the speed from before the hold.
