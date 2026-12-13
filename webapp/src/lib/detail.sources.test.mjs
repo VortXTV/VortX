@@ -126,7 +126,7 @@ test("closing an episode prevents late sources from appearing on the series over
   closeDetail();
 });
 
-test("source rows show quality, add-on, TORRENT, cached, range and audio pills, then the facts line", async () => {
+test("source rows show quality, add-on, TORRENT, link, range and audio pills, then the facts line", async () => {
   // Torrent rows are listed only once the desktop shell's streaming server is known.
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
@@ -155,14 +155,39 @@ test("source rows show quality, add-on, TORRENT, cached, range and audio pills, 
   assert.match(rows[0], /aria-label="4K, Harbor &lt;b&gt;, Torrent, Dolby Vision, HDR10 plus, Dolby Atmos 5\.1, web, HEVC, 18\.4 gigabytes, 212 seeders, English, Spanish, Harborline, Saltwater/);
   // An unknown quality draws no quality pill; a junk word takes the audio pill's place.
   assert.doesNotMatch(rows[1], /qtag-res/);
-  inOrder(rows[1], ['<span class="badge">HARBOR &lt;B&gt;</span>', '<span class="qtag qtag-cached">Cached</span>',
+  inOrder(rows[1], ['<span class="badge">HARBOR &lt;B&gt;</span>', '<span class="qtag">Web link</span>',
     '<span class="qtag">TELESYNC</span>', '<span class="stream-facts">H.264</span>',
     '<div class="stream-name">&lt;img src=x onerror=alert(1)&gt;</div>']);
   assert.doesNotMatch(rows[1], /<img src=x|badge-torrent/);
   // A direct link shows no seeders; the viewer's audio language leads the advertised ones.
-  inOrder(rows[2], ['<span class="qtag qtag-res">1080p</span>', '<span class="qtag qtag-cached">Cached</span>',
+  inOrder(rows[2], ['<span class="qtag qtag-res">1080p</span>', '<span class="qtag">Web link</span>',
     '<span class="qtag">AAC</span>', '<span class="stream-facts">WEB · H.264 · 4.4 GB · EN DE</span>']);
   closeDetail();
+});
+test("source pills and speech distinguish add-on claims and links from verified cache", async () => {
+  for (const style of ["classic", "plain", "tinted"]) {
+    globalThis.detailSettings = { "vortx.streams.badgeStyle": style, accentID: "blue" };
+    try {
+      const names = ["cached", "[RD+] Cached", "not cached ⚡", "{cached}", "cached false", "Uncached", "instantaneous", "[HDR10+]", "Instant Family",
+        "[RD+] pending", "⚡ {not cached}", "[RD+] waiting", "[RD+] cache: miss", "✅ not in cache ⚡",
+        "⚡ [RD U]", "⚡ Downloading", "[RD+] not.cached", "[RD+] not available", "⚡ not yet in cache", "{⚡",
+        "[RD+] 🎟", "[RD+] unavailable", "⚡ {waiting}", "[RD+] {downloading}"];
+      fixture(movie, async () => [{ transportUrl: "h", addonName: "Harbor", streams: names.map((name, i) =>
+        ({ name, title: "1080p", url: "https://media.invalid/" + i })) }]);
+      const host = new Element();
+      await openDetail(host, [], "movie", "tt1"); await flush();
+      await action("toggle-sources");
+      const rows = host.innerHTML.split('<button class="stream"').slice(1).map(r => r.split("</button>")[0]);
+      assert.equal(rows.length, names.length);
+      for (const [i, row] of rows.entries()) {
+        assert.doesNotMatch(row, /qtag-cached|data-badge="cached\.|aria-label="Harbor, Cached,/);
+        const shown = i <= 1 ? "Instant per add-on" : "Web link";
+        const quality = style === "classic" ? "1080p" : "1080p Full HD";
+        assert.ok(row.includes('aria-label="' + quality + ', Harbor, ' + shown + ','), row);
+        assert.ok(row.includes('>' + shown + '</span>'), row);
+      }
+    } finally { closeDetail(); delete globalThis.detailSettings; }
+  }
 });
 test("a usenet link that failed twice before playing is remembered, labelled, listed last and skipped by Watch", async () => {
   const saved = new Map();

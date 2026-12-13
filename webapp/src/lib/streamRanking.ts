@@ -898,11 +898,9 @@ const AUDIO_ISO_CODES: Readonly<Record<string, string>> = {
   tam: "ta", tel: "te", mal: "ml", kan: "kn", mar: "mr", pan: "pa", ben: "bn", urd: "ur", guj: "gu",
 };
 
-/** Only unambiguous, instant rows can be considered for automatic playback. A cache
- *  marker on a raw torrent never turns it into a ready HTTP file. */
-export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+// A link or a positive add-on claim can inform the instant filter. Neither proves an account cache hit.
+function instantTier(stream: Stream, text: string): "direct" | "cached" | null {
   if (!stream.url || !/^https?:\/\//i.test(stream.url) || stream.behaviorHints?.notWebReady) return null;
-  const text = qualityText(stream);
   // Ranking tolerates loose markers. Automatic playback cannot accept a negative
   // or contradictory cache claim, even beside a lightning bolt or service tag.
   if (!isCached(stream, text) || text.includes("❌") ||
@@ -910,6 +908,33 @@ export function continuityFacts(stream: Stream): { language: string; tier: "dire
     /(?:^|[^a-z0-9])(?:cache[\s_-]*(?:miss|pending)|(?:cached?|instant)[:\s=_-]*[\[(]?\s*(?:false|no|0))(?![a-z0-9])/.test(text)) return null;
   const cached = text.includes("⚡") || text.includes("+]") || bounded(text, "cached|instant");
   if (!cached && cacheMarker(text)) return null;
+  return cached ? "cached" : "direct";
+}
+
+// Keep authored fields separate. “The Waiting Game” and [HDR10+] are ordinary title and video text.
+// A negative status wins over an add-on marker, even when the status appears inside a template.
+const INSTANT_CLAIM = new RegExp(String.raw`⚡|\[(?:(?:${DEBRID_CODES}|putio)\+|instant|cached)\]|(?:^|\n)[ \t]*(?:cached|instant)[ \t]*(?:$|\n)`, "u");
+const PENDING_SERVICE = new RegExp(String.raw`\[(?:${DEBRID_CODES}|putio)(?:\s+u|🔄)\]`, "u");
+
+function linkAvailability(stream: Stream): "Web link" | "Instant per add-on" | null {
+  if (!stream.url || stream.ytId || stream.externalUrl) return null;
+  const text = qualityText(stream);
+  if (!instantTier(stream, text) || text.includes("🎟") || PENDING_SERVICE.test(text) ||
+      bounded(text, "not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss")) return null;
+  const claims = [stream.name, stream.title, stream.description, stream.behaviorHints?.filename].join("\n").toLowerCase().replace(/\uFE0F/g, "");
+  const clean = withoutRowNoise(claims);
+  if (/[{}]/.test(clean) ||
+      /(?:^|[⚡\]|:·{\n])[ \t]*(?:downloading|waiting|pending|queued|unavailable)[ \t]*(?=$|[|:·}\n])/u.test(claims)) return null;
+  if (INSTANT_CLAIM.test(clean) || DEBRID_INSTANT_RE.test(clean)) return "Instant per add-on";
+  return stream.infoHash ? null : "Web link";
+}
+
+/** Only unambiguous, instant rows can be considered for automatic playback. A cache
+ *  marker on a raw torrent never turns it into a ready HTTP file. */
+export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+  const text = qualityText(stream);
+  const tier = instantTier(stream, text);
+  if (!tier) return null;
   if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
     !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
   const sizes = new Set(Array.from(text.matchAll(/(?<![a-z0-9])(?:\d{3,5}[x×])?(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])/g), match => match[1]));
@@ -926,7 +951,7 @@ export function continuityFacts(stream: Stream): { language: string; tier: "dire
     const code = AUDIO_ISO_CODES[token];
     if (code && code !== languages[0]) return null;
   }
-  return { language: languages[0], tier: cached ? "cached" : "direct" };
+  return { language: languages[0], tier };
 }
 
 const RANGE_TAGS: ReadonlySet<string> = new Set(["DV", "HDR10+", "HDR10", "HDR"]);
@@ -956,8 +981,9 @@ export interface SourceRowFacts {
   facts: string[];
   /** The facts joined for the row's quiet line, empty when there are none. */
   factsLine: string;
-  /** The add-on marks the source cached, or it is a plain link. */
+  /** Legacy cross-client parsing includes direct links. Display rows require account evidence instead. */
   showsCached: boolean;
+  linkLabel?: "Web link" | "Instant per add-on";
 }
 
 /** The viewer's audio languages first, in the viewer's own order, then the rest in sorted order. */
@@ -1011,7 +1037,9 @@ export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "",
     pills,
     facts,
     factsLine: facts.join(FACTS_SEPARATOR),
-    showsCached: tags.includes("Cached"),
+    showsCached: !display && tags.includes("Cached"),
+    ...(display && s.url && /^https?:\/\//i.test(s.url) && !s.ytId && !s.externalUrl
+      ? { linkLabel: linkAvailability(s) ?? "Web link" } : {}),
   };
 }
 
@@ -1233,7 +1261,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings,
   const filterOne = (stream: Stream): boolean => {
     const t = qualityText(stream);
     if (s.directLinksOnly && isTorrent(stream)) return false;
-    if (s.instantOnly && !isCached(stream, t)) return false;
+    if (s.instantOnly && !linkAvailability(stream)) return false;
     if (s.hideDeadTorrents && isDeadTorrent(stream, t)) return false;
     if (s.hdrOnly && !isHDRish(t)) return false;
     if (s.hideAV1 && isAV1(t)) return false;
