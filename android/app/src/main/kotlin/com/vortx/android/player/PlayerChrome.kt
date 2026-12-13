@@ -279,6 +279,7 @@ internal fun PlayerChrome(
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
     jellyfinProgress: JellyfinProgressChoice? = null,
+    jellyfinText: JellyfinTextChoice? = null,
     sourceSwitching: Boolean = false,
     episodeSwitchPending: Boolean = false,
     sourceSwitchError: String? = null,
@@ -706,7 +707,8 @@ internal fun PlayerChrome(
                     sourceChoices.forEach { choice ->
                         add(
                             SheetOption(
-                                label = choice.label,
+                                label = if (choice.source.hasServerDecoders)
+                                    choice.label + " · " + context.getString(R.string.jf_decoder_hint) else choice.label,
                                 selected = choice.selected,
                                 detail = if (badges) listOfNotNull(choice.source.addon.takeIf(String::isNotBlank),
                                     StreamRanking.releaseLabel(choice.source)).joinToString(" · ") else choice.detail,
@@ -1129,6 +1131,39 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.JELLYFIN_TEXT -> {
+                DisposableEffect(jellyfinText) { onDispose { jellyfinText?.dismiss() } }
+                val tracks = jellyfinText?.preview().orEmpty()
+                val close = { jellyfinText?.dismiss(); openSheet = ControlSheet.NONE }
+                ControlSelectionSheet(
+                    title = stringResource(R.string.jf_text_title),
+                    options = buildList {
+                        add(SheetOption(context.getString(R.string.jf_text_keep), false, onPick = close))
+                        val message = when {
+                            jellyfinText?.loading == true -> R.string.jf_text_loading
+                            tracks.isEmpty() -> R.string.jf_text_unavailable
+                            else -> R.string.jf_text_explanation
+                        }
+                        add(SheetOption(context.getString(message), false, enabled = false, isStatus = true))
+                        if (jellyfinText != null && !jellyfinText.loading) tracks.forEach { track ->
+                            val language = track.language?.let { java.util.Locale.forLanguageTag(it).displayLanguage }
+                                ?.takeIf { it.isNotBlank() } ?: context.getString(R.string.jf_text_language_unknown)
+                            val label = buildList {
+                                add(context.getString(R.string.jf_text_track, language, track.index))
+                                if (track.forced) add(context.getString(R.string.jf_text_forced))
+                                if (track.hearingImpaired) add(context.getString(R.string.jf_text_sdh))
+                            }.joinToString(" · ")
+                            add(SheetOption(label, false, dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.JELLYFIN_TEXT) {
+                                    jellyfinText.choose(progressScope, track) { openSheet = ControlSheet.NONE }
+                                }
+                            }))
+                        }
+                    },
+                    emberAccent = emberAccent,
+                    onDismiss = close,
+                )
+            }
             ControlSheet.JELLYFIN_PROGRESS -> {
                 DisposableEffect(jellyfinProgress) { onDispose { jellyfinProgress?.dismiss() } }
                 val viewer = if (jellyfinProgress?.canCompare() == true) personalViewer(ratings = false) else null
@@ -1151,7 +1186,15 @@ internal fun PlayerChrome(
             }
             ControlSheet.MORE -> {
                 val progressOffer = jellyfinProgress?.takeIf { it.available() }
+                val textOffer = jellyfinText?.takeIf { it.available() }
                 val moreOptions = buildList {
+                    if (textOffer != null) {
+                        add(SheetOption(stringResource(R.string.jf_text_title), false, showChevron = true,
+                            detail = stringResource(R.string.jf_text_check), dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE && textOffer.check(progressScope))
+                                    openMoreSubsheet(ControlSheet.JELLYFIN_TEXT)
+                            }))
+                    }
                     if (progressOffer != null) {
                         add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
                             detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false, onPick = {
@@ -1214,7 +1257,7 @@ internal fun PlayerChrome(
                     }, dismissOnPick = false))
                 }
                 // Never turn a held Queue/Volume press into a progress read as the first frame arrives.
-                androidx.compose.runtime.key(progressOffer) {
+                androidx.compose.runtime.key(progressOffer, textOffer) {
                     ControlSelectionSheet(
                         title = "More player controls",
                         options = moreOptions,
@@ -1701,6 +1744,7 @@ internal enum class ControlSheet {
     CHAPTERS,
     MORE,
     JELLYFIN_PROGRESS,
+    JELLYFIN_TEXT,
     PLAYER_SETTINGS,
     SLEEP,
     SEEK_BAR_STYLE,

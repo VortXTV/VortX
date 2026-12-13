@@ -9,6 +9,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import com.vortx.android.model.Playable
+import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -56,6 +57,7 @@ internal class MediaServerPlayback(
     internal val segmentReader: ServerSegmentReader? = null,
     private val progressTarget: JellyfinProgressTarget? = null,
     private val plexPartId: String? = null,
+    private val textTarget: JellyfinTextTarget? = null,
 ) : AutoCloseable {
     // Only a foreground resolution pairs a history context with this specific mounted file.
     @Volatile private var historyContext: PlaybackContext? = null
@@ -63,6 +65,20 @@ internal class MediaServerPlayback(
         if (progressTarget?.matchesContext(context) == true && historyContext == null) historyContext = context
     }
     internal fun ownsProgress(context: PlaybackContext) = historyContext === context
+
+    internal fun canCheckText(output: JellyfinOutput) = kind == MediaServerKind.JELLYFIN &&
+        editionHandle != null && authorization != null && textTarget?.matches(output) == true && active()
+
+    internal suspend fun jellyfinTextTracks(output: JellyfinOutput, read: JellyfinCaptionRead): List<JellyfinTextTrack> {
+        if (!canCheckText(output) || !read.current()) return emptyList()
+        return textTarget?.tracks(output, read, calls, requireNotNull(authorization), ::active).orEmpty()
+    }
+
+    internal suspend fun jellyfinTextFile(output: JellyfinOutput, read: JellyfinCaptionRead,
+        track: JellyfinTextTrack): ViewerSubtitleFile.Result.Loaded? {
+        if (!canCheckText(output) || !read.current()) return null
+        return textTarget?.file(output, read, calls, requireNotNull(authorization), ::active, track)
+    }
 
     internal fun canCheckProgress(durationMs: Long) = kind == MediaServerKind.JELLYFIN &&
         editionHandle != null && authorization != null && progressTarget?.matchesDuration(durationMs) == true && active()

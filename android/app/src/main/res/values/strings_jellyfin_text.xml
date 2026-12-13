@@ -1,0 +1,13 @@
+<resources>
+    <string name="jf_text_title">Jellyfin text subtitles</string>
+    <string name="jf_text_check">Check this version for text tracks</string>
+    <string name="jf_text_keep">Keep current subtitles</string>
+    <string name="jf_text_loading">Checking this file with Jellyfin…</string>
+    <string name="jf_text_unavailable">No verified text alternative. Keep your current track or try another copy.</string>
+    <string name="jf_text_explanation">Choose a track to have Jellyfin prepare plain text. Styling may change. Video and audio stay unchanged.</string>
+    <string name="jf_text_track">%1$s · Track %2$d</string>
+    <string name="jf_text_language_unknown">Unknown language</string>
+    <string name="jf_text_forced">Forced</string>
+    <string name="jf_text_sdh">Hearing impaired</string>
+    <string name="jf_decoder_hint">AVC + AAC decoders available</string>
+</resources>
