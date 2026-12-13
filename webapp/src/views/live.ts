@@ -6,7 +6,7 @@ import { icon } from "../lib/icons";
 import { activeProfileId, onProfilesChange } from "../lib/profiles";
 import { hashFor, parseRoute } from "../lib/router";
 import {
-  LiveChannelNumbers, LiveLibraryPolicy, LiveNumberEntry, LivePrefs, LiveReminderPolicy,
+  LiveChannelNumbers, LiveLibraryPolicy, LiveNumberEntry, LivePrefs, LiveReminderPolicy, onLiveMemoryPurged,
   cells, channelsFrom, guideWindow, isLiveType, isOn, keyOf, marks, metaUrl, programmes, segments, shiftedWindow,
 } from "../lib/liveGuide";
 import type { LiveGuideChannel, LiveGuideProgramme, LiveGuideWindow, LiveNumberState, LiveStorage } from "../lib/liveGuide";
@@ -47,16 +47,26 @@ function memory(): LivePrefs {
   return prefs;
 }
 
+// Kept for this visit when the browser refuses storage.
+let visitOnly: Map<string, string> | null = null;
+
 function deviceStorage(): LiveStorage {
   try {
     const storage = window.localStorage;
     void storage.length;
     return storage;
   } catch {
-    const values = new Map<string, string>();
+    const values = (visitOnly = new Map<string, string>());
     return { getItem: (k) => values.get(k) ?? null, setItem: (k, v) => void values.set(k, v), removeItem: (k) => void values.delete(k) };
   }
 }
+
+// Sign-out, another account adopting the browser, or a deleted profile: the memory this page read is gone, so it
+// reads it again (and repaints when open) rather than show or save the old lists.
+onLiveMemoryPurged(() => {
+  visitOnly?.clear();
+  prefs?.refresh();
+});
 
 /** Render the Live shell: a heading and either the channels (filled by loadLive) or, with no live add-on, an empty state. */
 export function renderLive(host: HTMLElement, addons: Addon[]): void {
@@ -412,7 +422,9 @@ function paintBanner(): void {
   const now = Date.now();
   const reminder = memory().dueReminders(now)[0];
   const started = !!reminder && reminder.start <= now;
-  const shown = reminder ? `${LiveReminderPolicy.id(reminder)}:${started}` : "";
+  // Watch shows only while the channel is listed: its catalog may still be loading, or its add-on was removed.
+  const listed = !!reminder && LiveLibraryPolicy.channels([reminder.channelKey], channels).length > 0;
+  const shown = reminder ? `${LiveReminderPolicy.id(reminder)}:${started}:${listed}` : "";
   if (shown === bannerShown) return;
   bannerShown = shown;
   if (!reminder) {
@@ -427,9 +439,10 @@ function paintBanner(): void {
         <strong>${started ? "On now" : "Starting soon"}</strong>
         <span class="live-banner-title">${escapeHtml(reminder.title)}</span>
         <span class="muted small">${escapeHtml(`${reminder.channelName} at ${time(reminder.start)}`)}</span>
+        ${listed ? "" : `<span class="muted small">This channel is not available right now</span>`}
       </div>
-      <button class="chip selected" type="button" data-action="live-watch" data-id="${id}">${icon("play")}Watch</button>
-      <button class="chip" type="button" data-action="live-dismiss" data-id="${id}">Dismiss</button>
+      ${listed ? `<button class="chip selected" type="button" data-action="live-watch" data-id="${id}">${icon("play")}Watch</button>` : ""}
+      <button class="chip${listed ? "" : " selected"}" type="button" data-action="live-dismiss" data-id="${id}">Dismiss</button>
     </div>`;
 }
 
@@ -478,13 +491,17 @@ function handleClick(event: MouseEvent): void {
       refocus(node);
       return;
     }
-    case "live-watch":
-    case "live-dismiss": {
+    case "live-watch": {
+      // The channel opens first; only then is the reminder used up. One that is not listed keeps its reminder.
       const reminder = live.reminders.find((r) => LiveReminderPolicy.id(r) === node.dataset.id);
       if (!reminder) return;
-      live.dismissReminder(reminder);
-      const channel = LiveLibraryPolicy.channels([reminder.channelKey], channels)[0];
-      if (node.dataset.action === "live-watch" && channel) openChannel(channel);
+      const channel = live.watchReminder(reminder, (key) => LiveLibraryPolicy.channels([key], channels)[0]);
+      if (channel) openChannel(channel);
+      return;
+    }
+    case "live-dismiss": {
+      const reminder = live.reminders.find((r) => LiveReminderPolicy.id(r) === node.dataset.id);
+      if (reminder) live.dismissReminder(reminder);
       return;
     }
   }

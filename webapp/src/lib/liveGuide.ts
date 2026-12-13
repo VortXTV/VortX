@@ -6,7 +6,9 @@
 // add-on publishes in its meta (`videos`, one per programme, `released` = start).
 //
 // The memory, per profile and on this device only: favourite channels, the last ten channels opened (and so the
-// previous channel), and reminders that show as a banner in the app (never a browser notification).
+// previous channel), and reminders that show as a banner in the app (never a browser notification). The owner
+// profile uses the same key in every account, so sign-out and another account adopting the browser forget it all
+// (account.ts), and a deleted profile's memory goes with it (profiles.ts).
 
 import type { MetaItem, Video } from "./types";
 
@@ -339,6 +341,73 @@ export interface LiveStorage {
 export const LIVE_FAVOURITES_KEY = "vortx.live.favorites";
 export const LIVE_RECENTS_KEY = "vortx.live.recents";
 export const LIVE_REMINDERS_KEY = "vortx.live.reminders";
+/** Every Live TV key on this browser starts with this, for every profile. */
+export const LIVE_KEY_PREFIX = "vortx.live.";
+
+// Bumped each time the memory is forgotten, so a store that read it earlier reads it again before showing or
+// changing anything, and never writes another account's or a deleted profile's lists back.
+let forgottenCount = 0;
+const purgeListeners = new Set<() => void>();
+
+/** Called after Live TV memory was forgotten, so a page showing it can read it again. */
+export function onLiveMemoryPurged(listener: () => void): () => void {
+  purgeListeners.add(listener);
+  return () => purgeListeners.delete(listener);
+}
+
+function forgotten(): void {
+  forgottenCount += 1;
+  for (const listener of [...purgeListeners]) {
+    try {
+      listener();
+    } catch {
+      // A page that went away: the memory is still forgotten.
+    }
+  }
+}
+
+function browserStorage(): Storage | null {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Removes every profile's Live TV memory from this browser: sign-out, and another account adopting it. */
+export function purgeAllLiveMemory(): void {
+  const storage = browserStorage();
+  const owned: string[] = [];
+  try {
+    for (let index = 0; storage && index < storage.length; index++) {
+      const key = storage.key(index);
+      if (key?.startsWith(LIVE_KEY_PREFIX)) owned.push(key);
+    }
+  } catch {
+    // Storage unavailable: nothing could be kept there.
+  }
+  for (const key of owned) {
+    try {
+      storage?.removeItem(key);
+    } catch {
+      // Storage disabled: nothing more can be removed now.
+    }
+  }
+  forgotten();
+}
+
+/** Removes a deleted profile's favourites, recent channels and reminders from this browser. */
+export function forgetLiveProfile(profileId: string): void {
+  const storage = browserStorage();
+  for (const base of [LIVE_FAVOURITES_KEY, LIVE_RECENTS_KEY, LIVE_REMINDERS_KEY]) {
+    try {
+      storage?.removeItem(`${base}.${profileId}`);
+    } catch {
+      // Storage unavailable: nothing was kept there.
+    }
+  }
+  forgotten();
+}
 
 /** The active profile's Live TV memory, kept under keys that end with the profile's id. */
 export class LivePrefs {
@@ -348,6 +417,7 @@ export class LivePrefs {
   profileId: string;
   private readonly storage: LiveStorage;
   private listeners = new Set<() => void>();
+  private readAt = forgottenCount;
 
   constructor(storage: LiveStorage, profileId: string, now = Date.now()) {
     this.storage = storage;
@@ -359,12 +429,17 @@ export class LivePrefs {
     return LiveLibraryPolicy.previous(this.recents);
   }
 
-  /** Switches to another profile's memory. */
+  /** Switches to another profile's memory, and reads it again when it was forgotten since it was read. */
   bind(profileId: string, now = Date.now()): void {
-    if (profileId === this.profileId) return;
+    if (profileId === this.profileId && this.readAt === forgottenCount) return;
     this.profileId = profileId;
     this.load(now);
     this.changed();
+  }
+
+  /** Reads the memory again when it was forgotten since (sign-out, another account, a deleted profile). */
+  refresh(now = Date.now()): void {
+    this.bind(this.profileId, now);
   }
 
   subscribe(listener: () => void): () => void {
@@ -377,6 +452,7 @@ export class LivePrefs {
   }
 
   toggleFavourite(key: string): void {
+    this.current();
     this.favourites = LiveLibraryPolicy.toggled(key, this.favourites);
     this.write(LIVE_FAVOURITES_KEY, this.favourites.length ? JSON.stringify(this.favourites) : null);
     this.changed();
@@ -384,6 +460,7 @@ export class LivePrefs {
 
   /** Files a channel the viewer just opened in the recents. */
   recordOpened(key: string): void {
+    this.current();
     const recents = LiveLibraryPolicy.opened(key, this.recents);
     if (recents.join("\n") === this.recents.join("\n")) return;
     this.recents = recents;
@@ -397,16 +474,35 @@ export class LivePrefs {
   }
 
   toggleReminder(reminder: LiveReminder, now = Date.now()): void {
+    this.current(now);
     this.saveReminders(LiveReminderPolicy.toggled(reminder, this.reminders, now));
   }
 
   dismissReminder(reminder: LiveReminder): void {
+    this.current();
     const id = LiveReminderPolicy.id(reminder);
     this.saveReminders(this.reminders.filter((r) => LiveReminderPolicy.id(r) !== id));
   }
 
   dueReminders(now = Date.now()): LiveReminder[] {
     return LiveReminderPolicy.due(this.reminders, now);
+  }
+
+  /**
+   * Watch on a reminder's banner: the reminder's channel, found by `resolve` among the channels listed right now.
+   * Only a channel that is found uses the reminder up; one that is not (its catalog is still loading, or its add-on
+   * was removed) opens nothing and keeps the reminder.
+   */
+  watchReminder<T>(reminder: LiveReminder, resolve: (key: string) => T | null | undefined): T | null {
+    const channel = resolve(reminder.channelKey);
+    if (channel === null || channel === undefined) return null;
+    this.dismissReminder(reminder);
+    return channel;
+  }
+
+  /** Reads the memory again first when it was forgotten since, so a change never writes the old lists back. */
+  private current(now = Date.now()): void {
+    if (this.readAt !== forgottenCount) this.load(now);
   }
 
   private saveReminders(list: LiveReminder[]): void {
@@ -416,6 +512,7 @@ export class LivePrefs {
   }
 
   private load(now: number): void {
+    this.readAt = forgottenCount;
     this.favourites = this.readList(LIVE_FAVOURITES_KEY);
     this.recents = this.readList(LIVE_RECENTS_KEY);
     const stored = LiveReminderPolicy.decode(this.read(LIVE_REMINDERS_KEY));

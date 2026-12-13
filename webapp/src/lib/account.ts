@@ -59,6 +59,7 @@ import { HOST_MAX_CLOCK, applyHostIntent, createHostIntent, hostSettingField, wa
 import { applyProfileIntent, createProfileIntent, profileIntentAcknowledged, applyAddonEventIntent, addonEventAcknowledged, addonIdentity, type ProfileIntent, type AddonEventIntent } from "./nativeBrowserEvents";
 import { canonicalJSON } from "./nativeProfileEvents";
 import { purgeAllSubtitleTiming } from "./subtitleTimingStore";
+import { purgeAllLiveMemory } from "./liveGuide";
 let appliedNativeProjection: NativeSyncProjection | null = null;
 function nativeSettingsTarget(profile: NativeSyncProjection["profiles"][number]): string { return `${profile.id}|${profile.binding}`; }
 
@@ -72,10 +73,14 @@ const listeners = new Set<Listener>();
 
 /** Vault has already recorded the historical transition before these fallible consumers run. */
 function setSession(next: Session | null): void {
-  // Saved subtitle timing is device-local and keyed by profile, and the owner's key is the same in every
-  // account: sign-out and another account adopting the browser remove it. Not the first hydration at launch.
+  // Saved subtitle timing and the Live TV memory are device-local and keyed by profile, and the owner's key is the
+  // same in every account: sign-out and another account adopting the browser remove them. Not the first hydration
+  // at launch.
   const previousAccount = cached === undefined ? undefined : cached?.account.id.toLowerCase() ?? null;
-  if (previousAccount !== undefined && previousAccount !== (next?.account.id.toLowerCase() ?? null)) purgeAllSubtitleTiming();
+  if (previousAccount !== undefined && previousAccount !== (next?.account.id.toLowerCase() ?? null)) {
+    purgeAllSubtitleTiming();
+    purgeAllLiveMemory();
+  }
   cached = next;
   try { bindSettingsSyncState(next); } catch { /* retained intents remain; authority is not rolled back */ }
   if (next && sessionOwner().mode === "blocked") {
