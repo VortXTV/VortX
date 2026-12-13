@@ -95,14 +95,72 @@ internal class WatchPartyClientSession(
         val completion: CompletableDeferred<Boolean>, var supersededByMetadata: Boolean = false)
     private var publication: Publication? = null
 
+    /** The UI holds only an opaque, single-use reference. The parsed key never enters saved state. */
+    class InviteReview
+
+    /** One editor lifetime, captured before the first paste. No room request until explicit confirmation. */
+    inner class InviteDraft {
+        private val originalOperation = operation
+        private val originalAuth = authAuthority.capture()
+        private val originalOwner = currentOwner()
+        private var pending: WatchPartyInvite? = null
+        private var review: InviteReview? = null
+        private var reviewedAt = 0L
+        private var closed = false
+
+        fun current(): Boolean {
+            main()
+            val time = now()
+            val valid = !closed && scope.isActive && operation == originalOperation &&
+                mutableState.value.phase != UiState.Phase.CONNECTING && mutableState.value.phase != UiState.Phase.CONNECTED &&
+                originalAuth != null && originalOwner != null &&
+                originalOwner.accountId == originalAuth.accountId && originalOwner.profileId == originalAuth.profileId &&
+                originalOwner.ownerEpoch == originalAuth.ownerEpoch && authAuthority.isCurrent(originalAuth) &&
+                currentOwner() == originalOwner && (review == null || time >= reviewedAt && time - reviewedAt < 120_000)
+            if (!valid) close()
+            return valid
+        }
+
+        fun preview(raw: String): InviteReview? {
+            if (!current()) return null
+            pending?.erase()
+            review = null
+            pending = WatchPartyInvite.parse(raw)
+            if (pending == null) return null
+            // Even a freshly minted invite cannot still be valid two minutes after local inspection.
+            // Only the service can tell whether it expired earlier.
+            reviewedAt = now()
+            return InviteReview().also { review = it }
+        }
+
+        fun confirm(ticket: InviteReview): Boolean {
+            if (ticket !== review || !current()) return false
+            val invite = pending ?: return false
+            pending = null
+            close()
+            start(invite, originalAuth, originalOwner)
+            return true
+        }
+
+        fun close() {
+            main()
+            closed = true
+            pending?.erase()
+            pending = null
+            review = null
+        }
+    }
+
     fun create() = start(null)
-    fun join(invite: WatchPartyInvite) = start(invite)
-    private fun start(invite: WatchPartyInvite?) {
+    private fun start(invite: WatchPartyInvite?, reviewedAuth: WatchPartyAuthSnapshot? = null,
+        reviewedOwner: WatchPartyOwnerStamp? = null) {
         main()
         invalidate(UiState.Phase.IDLE)
-        val auth = authAuthority.capture()
-        val owner = currentOwner()
-        if (auth == null || owner == null || owner.accountId != auth.accountId || owner.profileId != auth.profileId || owner.ownerEpoch != auth.ownerEpoch) {
+        // Never recapture a replacement viewer on behalf of the person who accepted an invite.
+        val auth = if (invite == null) authAuthority.capture() else reviewedAuth
+        val owner = if (invite == null) currentOwner() else reviewedOwner
+        if (auth == null || owner == null || owner.accountId != auth.accountId || owner.profileId != auth.profileId ||
+            owner.ownerEpoch != auth.ownerEpoch || (invite != null && (!authAuthority.isCurrent(auth) || currentOwner() != owner))) {
             invite?.erase(); mutableState.value = UiState(UiState.Phase.FAILED); return
         }
         this.auth = auth; this.owner = owner

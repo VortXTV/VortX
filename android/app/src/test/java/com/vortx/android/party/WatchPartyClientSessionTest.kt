@@ -22,8 +22,9 @@ class WatchPartyClientSessionTest {
         val applied = mutableListOf<WatchPartyWire.Control>()
         var duplicatePermitAccepted = false
         var leaderPosition = 12_345L
+        var revision = 1L
         val session = WatchPartyClientSession(
-            authAuthority = auth, currentOwner = { auth.owner() },
+            authAuthority = auth, currentOwner = { auth.owner().copy(sourceRevision = revision) },
             apply = { control, permit, policy ->
                 val first = policy.consume(permit, auth.owner(), test.testScheduler.currentTime + 100)
                 duplicatePermitAccepted = policy.consume(permit, auth.owner(), test.testScheduler.currentTime + 100)
@@ -35,8 +36,13 @@ class WatchPartyClientSessionTest {
             },
         )
         fun pump() = test.runCurrent()
+        fun link() = WatchPartyInvite.make(SessionValues.roomId, SessionValues.invite, SessionValues.key)
+            .let { try { it.link() } finally { it.erase() } }
         fun connect(leader: Boolean): SessionSocket {
-            if (leader) session.create() else session.join(WatchPartyInvite.make(SessionValues.roomId, SessionValues.invite, SessionValues.key))
+            if (leader) session.create() else {
+                val draft = session.InviteDraft()
+                check(draft.confirm(requireNotNull(draft.preview(link()))))
+            }
             pump()
             transport.requests.last().result.complete(if (leader) SessionValues.created() else SessionValues.joined())
             pump()
@@ -58,6 +64,66 @@ class WatchPartyClientSessionTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         val h = Harness(this)
         try { body(h) } finally { h.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun previewAndDeclineAreLocalAndOnlyTheLastReviewedLinkCanJoinOnce() = runCase { h ->
+        val declined = h.session.InviteDraft()
+        val first = requireNotNull(declined.preview(h.link()))
+        declined.close()
+        assertFalse(declined.confirm(first))
+        val draft = h.session.InviteDraft()
+        val old = requireNotNull(draft.preview(h.link()))
+        assertNull(draft.preview(h.link() + "&extra=1"))
+        assertFalse(draft.confirm(old))
+        val earlier = requireNotNull(draft.preview(h.link()))
+        val replacement = "Z".repeat(24)
+        val review = requireNotNull(draft.preview(h.link().replace(SessionValues.roomId, replacement)))
+        assertFalse(draft.confirm(earlier))
+        h.pump()
+        assertEquals(WatchPartyClientSession.UiState.Phase.IDLE, h.session.state.value.phase)
+        assertTrue(h.transport.requests.isEmpty() && h.transport.sockets.isEmpty() && h.applied.isEmpty())
+        assertTrue(draft.confirm(review))
+        assertFalse(draft.confirm(review))
+        h.pump()
+        val request = h.transport.requests.single()
+        assertEquals("/$replacement/join", request.path)
+        assertEquals(1, request.body.length())
+        assertEquals(SessionValues.invite, request.body.getString("inviteCode"))
+    }
+
+    @Test fun reviewCannotMoveToAnotherViewerPlayerOperationOrExpiredWindow() = runCase { h ->
+        val pasted = h.session.InviteDraft()
+        h.auth.rotate("another")
+        assertNull(pasted.preview(h.link()))
+        val viewer = h.session.InviteDraft()
+        val review = requireNotNull(viewer.preview(h.link()))
+        h.auth.rotate("original")
+        h.auth.rotate("another")
+        assertFalse(viewer.confirm(review))
+        val player = h.session.InviteDraft()
+        val title = requireNotNull(player.preview(h.link()))
+        h.revision++
+        assertFalse(player.confirm(title))
+        val old = h.session.InviteDraft()
+        val previous = requireNotNull(old.preview(h.link()))
+        h.session.ownerChanged()
+        assertFalse(old.confirm(previous))
+        val held = h.session.InviteDraft()
+        val late = requireNotNull(held.preview(h.link()))
+        advanceTimeBy(120_000)
+        assertFalse(held.confirm(late))
+        h.pump()
+        assertTrue(h.transport.requests.isEmpty() && h.transport.sockets.isEmpty())
+    }
+
+    @Test fun outstandingPreviewCannotReplaceAStartedParty() = runCase { h ->
+        val draft = h.session.InviteDraft()
+        val review = requireNotNull(draft.preview(h.link()))
+        h.session.create()
+        assertFalse(draft.confirm(review))
+        h.pump()
+        assertEquals("", h.transport.requests.single().path)
+        assertEquals(WatchPartyClientSession.UiState.Phase.CONNECTING, h.session.state.value.phase)
     }
 
     @Test fun guestReceivesAuthenticatedInitialStateAndCannotApplyTwice() = runCase { h ->
