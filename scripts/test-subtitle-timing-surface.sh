@@ -12,8 +12,9 @@
 #    real language rule and the real AddonSubtitle and PooledSubtitle structs copied out of their files), run
 #    under a network-denying sandbox with a private defaults file inside this runner's temporary build folder.
 # 2. The source contract of both player surfaces (app/Tests/SubtitleTimingSurfaceContractTests.swift).
-# 3. A viewer's own subtitle file (design S6, task A9): app/SourcesShared/ViewerSubtitleFile.swift with the
-#    real parser span of SubtitleCueRenderer.swift and the real local source, compiled with
+# 3. A viewer's own subtitle file (design S6, task A9): app/SourcesShared/ViewerSubtitleFile.swift and the drop
+#    copy rule (app/Sources/Player/ViewerSubtitleDropCopy.swift) with the real parser span of
+#    SubtitleCueRenderer.swift and the real local source, compiled with
 #    app/Tests/ViewerSubtitleFileTests.swift and run under the same network-denying sandbox.
 # 4. The twins check (scripts/tests/test_subtitle_timing_twins.py).
 # No app build, simulator, device, engine or network.
@@ -144,6 +145,7 @@ compile app/SourcesShared/AddonPairingProtocol.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
   app/SourcesShared/SubtitleTimingMath.swift \
   app/SourcesShared/ViewerSubtitleFile.swift \
+  app/Sources/Player/ViewerSubtitleDropCopy.swift \
   app/Tests/ViewerSubtitleFileTests.swift -o "$out/viewer-file-tests"
 mkdir -p "$out/tmp"
 TMPDIR="$PWD/$out/tmp" /usr/bin/sandbox-exec -f "$out/deny-network.sb" "$out/viewer-file-tests"

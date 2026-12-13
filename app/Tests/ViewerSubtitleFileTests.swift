@@ -337,6 +337,75 @@ private func storedZip() -> Data {
     try? FileManager.default.removeItem(at: ViewerSubtitleFile.dropFolder)
 }
 
+/// A drop the player cannot open at all (no title loaded yet) never reaches `open`, so the app's own copy is
+/// removed straight away instead of waiting in the temporary folder for the next drop. Only that copy and its own
+/// folder go: a picked file, a file loose in the drop folder and anything elsewhere are left alone.
+@MainActor private func anUnopenedDropLeavesNoCopy() {
+    let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("viewer-subtitle-drop-unopened-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let picked = folder.appendingPathComponent("Picked.srt")
+    try? Sample.data(Sample.srt).write(to: picked)
+
+    guard let kept = ViewerSubtitleFile.keepDropped(picked) else {
+        check(false, "a dropped file is kept")
+        return
+    }
+    check(ViewerSubtitleDropCopy.isCopy(kept), "the kept copy is recognised as the app's own")
+    check(!ViewerSubtitleDropCopy.isCopy(picked), "a picked file is not a drop copy")
+    check(!ViewerSubtitleDropCopy.isCopy(URL(string: "https://example.com/a/b.srt")!), "a web address is not a drop copy")
+    check(!ViewerSubtitleDropCopy.isCopy(kept.deletingLastPathComponent()), "the copy's folder is not itself a copy")
+
+    ViewerSubtitleDropCopy.discard(picked)
+    check(FileManager.default.fileExists(atPath: picked.path), "discarding a picked file leaves it alone")
+    check(FileManager.default.fileExists(atPath: kept.path), "discarding something else leaves the copy alone")
+
+    let loose = ViewerSubtitleFile.dropFolder.appendingPathComponent("Loose.srt")
+    try? Sample.data(Sample.srt).write(to: loose)
+    check(!ViewerSubtitleDropCopy.isCopy(loose), "a file loose in the drop folder is not a copy")
+    ViewerSubtitleDropCopy.discard(loose)
+    check(FileManager.default.fileExists(atPath: loose.path), "a file loose in the drop folder is left alone")
+
+    ViewerSubtitleDropCopy.discard(kept)
+    check(!FileManager.default.fileExists(atPath: kept.path), "the unopened copy is removed")
+    check(!FileManager.default.fileExists(atPath: kept.deletingLastPathComponent().path), "and its own folder with it")
+    check(FileManager.default.fileExists(atPath: ViewerSubtitleFile.dropFolder.path), "the drop folder itself stays")
+    ViewerSubtitleDropCopy.discard(kept)
+    check(!FileManager.default.fileExists(atPath: kept.path), "discarding a copy already gone is harmless")
+
+    // A copy under another drop folder is judged by that folder (the folder the player passes is the app's own).
+    let other = folder.appendingPathComponent("drops", isDirectory: true)
+    let foreign = other.appendingPathComponent("one", isDirectory: true).appendingPathComponent("F.srt")
+    try? FileManager.default.createDirectory(at: foreign.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try? Sample.data(Sample.srt).write(to: foreign)
+    check(!ViewerSubtitleDropCopy.isCopy(foreign), "a copy under another folder is not the app's own")
+    check(ViewerSubtitleDropCopy.isCopy(foreign, in: other), "it is that folder's own")
+    ViewerSubtitleDropCopy.discard(foreign, in: other)
+    check(!FileManager.default.fileExists(atPath: foreign.path), "that folder's copy is removed when asked")
+    try? FileManager.default.removeItem(at: ViewerSubtitleFile.dropFolder)
+}
+
+/// iPhone and iPad: when the player has no title to open a dropped file for, it removes the app's own copy before
+/// giving up, and never reaches `open` with it.
+private func unopenedDropIsDiscarded(_ iOS: String) -> Bool {
+    let open = declaration(iOS, "private func openViewerSubtitleFile(_ url: URL?) {")
+    guard let bail = open.range(of: "let loadLifetime = player.captureSubtitleContributionLoad(for: load) else {"),
+          let close = open.range(of: "\n        }\n", range: bail.upperBound..<open.endIndex),
+          let read = open.range(of: "ViewerSubtitleFile.open(url") else { return false }
+    let refusal = open[bail.upperBound..<close.lowerBound]
+    return refusal.contains("ViewerSubtitleDropCopy.discard(url)") && refusal.contains("return")
+        && close.upperBound <= read.lowerBound
+}
+
+@MainActor private func theUnopenedDropIsDiscardedByThePlayer() {
+    let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let iOS = source(app.appendingPathComponent("Sources/PlayerScreen.swift"))
+    check(unopenedDropIsDiscarded(iOS), "PlayerScreen removes the copy of a drop it cannot open")
+    let mutant = iOS.replacingOccurrences(of: "ViewerSubtitleDropCopy.discard(url)", with: "_ = url")
+    check(mutant != iOS && !unopenedDropIsDiscarded(mutant), "a player that keeps the copy is caught")
+}
+
 private extension Result where Success == ViewerSubtitleFile.Loaded, Failure == ViewerSubtitleFile.Failure {
     var loaded: ViewerSubtitleFile.Loaded? { if case .success(let value) = self { value } else { nil } }
     var failure: ViewerSubtitleFile.Failure? { if case .failure(let value) = self { value } else { nil } }
@@ -413,6 +482,8 @@ enum ViewerSubtitleFileTests {
         print(failures == before ? "PASS  a dropped file is kept within the bound and removed once read"
               : "FAIL  a dropped file is kept within the bound and removed once read (group)")
         group("only a subtitle file is taken from a drop", onlySubtitleFilesAreTakenFromADrop)
+        group("a drop the player cannot open leaves no copy behind", anUnopenedDropLeavesNoCopy)
+        group("the player removes the copy of a drop it cannot open", theUnopenedDropIsDiscardedByThePlayer)
         group("an own file never reaches the community", ownFilesNeverReachTheCommunity)
         print("viewer subtitle file: \(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
