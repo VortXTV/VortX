@@ -577,6 +577,7 @@ struct TVPlayerView: View {
     // every later ASYNC auto-select re-application, so a list that lands after a manual pick never overrides it.
     // Reset wherever autoAddonSubTried resets.
     @State private var userPickedSubtitle = false
+    @State private var seriesSubtitleHold = SeriesSubtitleLoadHold<PlayerLoadToken>()
     // One-shot latch: the tmdb->tt resolve for the add-on/pooled query id has been kicked off this load. Reset
     // wherever autoAddonSubTried resets, so a reload / stall-recovery can retry a failed resolve exactly once.
     @State private var addonSubsResolveTried = false
@@ -4298,6 +4299,7 @@ struct TVPlayerView: View {
             return rows
         case .subtitleSettings:
             var rows: [OptionRow] = subtitleTimingRows()
+            rows += seriesSubtitleRows()
             rows.append(OptionRow(label: String(localized: "Font"), isHeader: true))
             for f in SubtitleStyle.fonts { rows.append(OptionRow(label: Self.l10n(f.label), isSelected: subFont == f.id) { setSubtitleFont(f.id) }) }
             rows.append(OptionRow(label: String(localized: "Size"), isHeader: true))
@@ -9574,6 +9576,7 @@ struct TVPlayerView: View {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
         suppressRapidBufferingRecovery(reason: "user pooled subtitle")
+        seriesSubtitleHold.clear()
         SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .community, forced: false)
         selectPooledSubtitle(sub)
     }
@@ -9590,6 +9593,7 @@ struct TVPlayerView: View {
     /// like the source memory; automatic selections never reach this. Mirror of PlayerScreen.
     private func rememberSeriesSubtitle(off: Bool, track: MPVTrack?, kind: SeriesSubtitleChoice.Kind) {
         guard let series = seriesSubtitleMemoryKey else { return }
+        seriesSubtitleHold.clear()
         if off {
             SeriesSubtitleMemory.recordOff(seriesKey: series)
         } else {
@@ -9602,7 +9606,8 @@ struct TVPlayerView: View {
     private func subtitleLoadDecision(_ preferences: TrackPreferences) -> SubtitleLoadDecision {
         SeriesSubtitleContinuity.decide(
             audio: audioTracks, subtitles: subtitleTracks, preferences: preferences,
-            memory: seriesSubtitleMemoryKey.flatMap { SeriesSubtitleMemory.choice(for: $0) },
+            memory: seriesSubtitleHold.memory(series: seriesSubtitleMemoryKey, load: coordinator.player?.activeLoadToken,
+                current: seriesSubtitleMemoryKey.flatMap { SeriesSubtitleMemory.choice(for: $0) }),
             preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
     }
 
@@ -9909,6 +9914,31 @@ struct TVPlayerView: View {
         }
         let subtitleKey = SubtitleTimingCoordinator.embeddedKey(language: track.lang, title: track.title)
         subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .embedded, url: nil, mount: nil)
+    }
+
+    private func seriesSubtitleRows() -> [OptionRow] {
+        let target = playbackMutationTarget
+        guard let series = seriesSubtitleMemoryKey, let load = coordinator.player?.activeLoadToken,
+              let offer = core.seriesSubtitleOffer(series: series, target: target) else { return [] }
+        var result = [OptionRow(label: "This series across devices", isHeader: true)]
+        for action in offer.choice.actions {
+            let item = offer.choice.row(action)
+            result.append(OptionRow(accessibilityID: "seriesSubtitle.\(action.rawValue)", label: item.label, detail: item.detail) {
+                Task { @MainActor in
+                    let note = await core.performSeriesSubtitleAction(action, offer: offer, holdForCurrentLoad: { original in
+                        seriesSubtitleHold.freeze(original, series: series, load: load)
+                    }) {
+                        playbackMutationTarget == target && coordinator.player?.activeLoadToken == load
+                            && seriesSubtitleMemoryKey == series
+                    }
+                    guard let note, playbackMutationTarget == target, coordinator.player?.activeLoadToken == load,
+                          seriesSubtitleMemoryKey == series else { return }
+                    showEngineNote(note)
+                    if showOptions, panelKind == .subtitleSettings { refreshPanelRowsPreservingAccessibilityFocus() }
+                }
+            })
+        }
+        return result
     }
 
     /// The subtitle Timing page: the machine's status lines, drawn as status rows, and its rows (design 5.10).
@@ -10236,6 +10266,7 @@ struct TVPlayerView: View {
             autoAddonSubTried = true
         } else {
             userPickedSubtitle = true
+            seriesSubtitleHold.clear()
             SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
         }
         let video = curMeta?.videoId

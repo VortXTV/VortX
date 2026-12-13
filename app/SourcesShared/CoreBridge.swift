@@ -8435,3 +8435,122 @@ extension CoreBridge {
             && nativeWatchlistTargetIsCurrent(current)
     }
 }
+
+// MARK: - Explicit per-series subtitle choices in the signed-in profile
+extension CoreBridge {
+    struct SeriesSubtitleOffer {
+        let choice: SeriesSubtitleShare
+        fileprivate let viewer: NativeWatchlistTarget
+        fileprivate let series: String
+        fileprivate let field: String
+        fileprivate let baseline: VortxJSON?
+    }
+
+    @MainActor private func seriesSubtitleViewerIsCurrent(_ viewer: NativeWatchlistTarget) -> Bool {
+        let sync = VortXSyncManager.shared
+        guard case .account(let account) = viewer.owner.credential.scope, sync.isSignedIn,
+              sync.account?.id == account.uuidString.lowercased(),
+              sync.accountRestoreState != .restoring, sync.accountRestoreState != .failed,
+              let profile = ProfileStore.shared.active, profile.id == viewer.owner.profileID,
+              !profile.isKids, !profile.usesOwnAccount,
+              viewer.binding.scope.account == viewer.owner.credential.namespace,
+              nativeWatchlistTargetIsCurrent(viewer) else { return false }
+        // This lock-only check verifies the published profile header and denies queued
+        // profile transitions. It reads no playlists or resource registry.
+        return viewer.facade.capturedPlaylistBindingIsCurrent(expected: viewer.binding)
+    }
+
+    /// Inspect just this one register in the acknowledged local projection. A missing carrier
+    /// is not permission to create a field. Opening Subtitle Settings must never start a pull.
+    @MainActor func seriesSubtitleOffer(series: String, target: PlaybackMutationTarget) -> SeriesSubtitleOffer? {
+        guard let viewer = captureNativeWatchlistTarget(), case .account(let account) = viewer.owner.credential.scope,
+              PlaybackMutationOwnershipPolicy.allowsNative(target, binding: viewer.owner),
+              let field = SeriesSubtitleShare.field(account: account, profile: viewer.owner.profileID, series: series),
+              let snapshot = viewer.facade.profileSnapshot(), snapshot.generation == viewer.binding.accountGeneration,
+              snapshot.state["activeProfileId"] == .string(viewer.binding.profileID),
+              snapshot.host["schemaVersion"] == .integer(1) || snapshot.host["schemaVersion"] == .unsigned(1),
+              snapshot.host["scope"] == .string(viewer.binding.scope.account),
+              snapshot.host["ownerProfileId"] == .string(viewer.binding.scope.ownerProfileID),
+              case .object(let profiles) = snapshot.host["profiles"] else { return nil }
+        var baseline: VortxJSON?
+        if let entry = profiles[viewer.binding.profileID] {
+            guard case .object(let fields) = entry["fields"] else { return nil }
+            baseline = fields[field]
+        }
+        var saved: String?
+        if let baseline {
+            guard case .object(let register) = baseline, register.count == 3,
+                  case .string(let actor) = register["actor"], VortxNativeHostPreferences.validActor(actor)
+            else { return nil }
+            switch register["clock"] {
+            case .integer(let n) where n >= 0 && UInt64(n) <= VortxNativeHostPreferences.maxClock: break
+            case .unsigned(let n) where n <= VortxNativeHostPreferences.maxClock: break
+            default: return nil
+            }
+            switch register["value"] {
+            case .string(let value): saved = value
+            case .null: break
+            default: return nil
+            }
+        }
+        guard seriesSubtitleViewerIsCurrent(viewer),
+              let choice = SeriesSubtitleShare(local: SeriesSubtitleMemory.choice(for: series), saved: saved),
+              !choice.actions.isEmpty else { return nil }
+        return .init(choice: choice, viewer: viewer, series: series, field: field, baseline: baseline)
+    }
+
+    /// Use copies a semantic choice into device memory for the next load. Save and Remove
+    /// change one clocked profile field through the existing authenticated checkpoint and FIFO.
+    @MainActor func performSeriesSubtitleAction(_ action: SeriesSubtitleShare.Action, offer: SeriesSubtitleOffer,
+                                                holdForCurrentLoad: (SeriesSubtitleChoice?) -> Void,
+                                                playerIsCurrent: @MainActor () -> Bool) async -> String? {
+        @MainActor func current() -> Bool {
+            playerIsCurrent() && seriesSubtitleViewerIsCurrent(offer.viewer)
+        }
+        @MainActor func unchanged() -> Bool {
+            guard current(), let fresh = seriesSubtitleOffer(series: offer.series, target: .native(offer.viewer.owner))
+            else { return false }
+            return fresh.field == offer.field && fresh.choice == offer.choice
+                && VortxNativeHostFieldEvidence.json(fresh.baseline, offer.baseline)
+        }
+        let retry = "Check the latest subtitle choice and try again."
+        guard offer.choice.actions.contains(action), unchanged() else { return current() ? retry : nil }
+        if action == .use {
+            guard offer.choice.adopt(series: offer.series, profile: offer.viewer.owner.profileID,
+                                     holdForCurrentLoad: holdForCurrentLoad) else { return retry }
+            return "This device will use the saved choice on the next load."
+        }
+        let value: VortxJSON
+        if action == .remove {
+            value = .null
+        } else {
+            guard let wire = offer.choice.localValue else { return retry }
+            value = .string(wire)
+        }
+        do {
+            let target = try captureNativeXperienceTarget()
+            defer { retireNativeXperienceTarget(target) }
+            guard current() else { return nil }
+            let budget = try await prepareNativeXperienceExportBudget(target: target)
+            try Task.checkCancellation()
+            guard unchanged(), nativeXperienceTargetIsCurrent(target) else { return current() ? retry : nil }
+            let edit = VortxNativeHostFieldEdit(field: offer.field, expectedRegister: offer.baseline, value: value)
+            _ = try await target.owner.facade.setCapturedHostProfileField(edit,
+                expected: target.owner.binding, registry: target.registry,
+                sourceAuthority: target.authority, checkpointValidator: budget,
+                admission: { fields in
+                    if edit.value != .null, fields[edit.field]?["value"] == nil || fields[edit.field]?["value"] == .null {
+                        let count = fields.lazy.filter {
+                            $0.key.hasPrefix(SeriesSubtitleShare.prefix) && $0.value["value"] != .null
+                        }.prefix(200).count
+                        guard count < 200 else { throw VortxNativeError.invalidSnapshot }
+                    }
+                })
+            guard current(), nativeXperienceTargetIsCurrent(target) else { return nil }
+            return action == .remove ? "Removal queued for profile sync. Device choice kept."
+                                     : "Subtitle choice queued for profile sync."
+        } catch {
+            return current() ? retry : nil
+        }
+    }
+}
