@@ -51,6 +51,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlayerSourceSwitchResolution
 import com.vortx.android.player.warm.PreparedTransportPolicy
+import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.trailer.TrailerCoordinator
@@ -887,10 +888,12 @@ class DetailViewModel(
     private val warmNextLock = Any()
     private var warmNextGeneration = 0L
     private val preparedEpisodeSlot = PreparedEpisodeSlot<PreparedEpisodeAuthority>(::isCurrentWarmNextCapture,
-        // Probe a prepared link only for the engine that can open its final URL (libmpv), and only while the
-        // remote switch is on; the Play flavor has no such engine and never probes.
+        // Keep local staging available. Neither the engine nor a remote switch can authorize a media read.
+        warmTorrent = { false },
         transportUserAgent = {
-            com.vortx.android.player.MpvEngineFactory.transportUserAgent.takeIf { finalTransportEnabled() }
+            com.vortx.android.player.MpvEngineFactory.transportUserAgent.takeIf {
+                SourceWarmer.canReadMediaBeforePlay && finalTransportEnabled()
+            }
         })
 
     private fun finalTransportEnabled(): Boolean =
@@ -2983,6 +2986,7 @@ class DetailViewModel(
      * [holdMs] more. The slot keeps the value and its lease: the copy carries no lease and is never played.
      */
     fun preparedNextForPrefetch(episodeId: String, holdMs: Long): Playable? {
+        if (!SourceWarmer.canReadMediaBeforePlay) return null
         if (type != MediaType.SERIES) return null
         val peek = preparedEpisodeSlot.peekSettled(episodeId, holdMs) ?: return null
         if (!admitsPreparedEpisode(peek.episode, bingePreference())) return null
@@ -3004,6 +3008,7 @@ class DetailViewModel(
 
     /** Warms the prepared next episode again in place: never a new preparation, a new resolve or a debrid link. */
     suspend fun rewarmPreparedNextEpisode(episodeId: String): Boolean {
+        if (!SourceWarmer.canReadMediaBeforePlay) return false
         if (type != MediaType.SERIES) return false
         currentCoroutineContext().ensureActive()
         return preparedEpisodeSlot.rewarm(episodeId)
@@ -3064,6 +3069,7 @@ class DetailViewModel(
                         continuity = continuity, binge = binge, pin = pin, sticky = sticky,
                         providerPenalty = { it in unhealthy }, prefs = prefs,
                         keepInstantSource = instantOnly, automaticBinge = true)
+                        ?.takeIf(SourceWarmer::canStageLocally)
                 }, timeoutMs = attemptTimeoutMs,
                     selectionTimeoutMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs),
                     admitResolved = { !instantOnly || !it.isTorrent },

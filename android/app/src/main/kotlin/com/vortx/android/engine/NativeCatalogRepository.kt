@@ -1123,7 +1123,7 @@ internal class NativeCatalogRepository(
                 }
                 val target = context.poolTarget
                 val sourceIndex = sourceIndexSource
-                if (target != null && authorization != null && sourceIndex != null && rawGroups.isNotEmpty()) {
+                if (!context.prepared && target != null && authorization != null && sourceIndex != null && rawGroups.isNotEmpty()) {
                     context.hoardPending = com.vortx.android.singularity.SourceIndexClient.descriptors(rawGroups)
                     if (context.hoardJob?.isActive != true) {
                         val nextWorker = sourceIndex.launch(start = CoroutineStart.LAZY) {
