@@ -113,10 +113,12 @@ class NativeXperiencePreparedAccountJniTest {
         for (kind in listOf("provider", "budget", "missing")) Fixture().use { fixture ->
             val before = fixture.store.captureCheckpoint(scope).plaintext
             fixture.operation().use { operation ->
+                var admissions = 0
                 val rejected = runCatching { fixture.session.dispatchXperience(operation,
                     JSONObject().put("stremiox.autoSkip", true), { _, _, _ -> error("Typed must not use generic") },
                     { raw, host, persist ->
                         assertEquals(6L, OHJson.integer(OHJson.Obj(checkNotNull(NativeOwnerHistoryAccount(raw).raw("nativeSync"))).raw("schemaVersion")))
+                        admissions++
                         when (kind) {
                             "provider" -> error("Controlled original provider witness changed")
                             "budget" -> {
@@ -127,7 +129,13 @@ class NativeXperiencePreparedAccountJniTest {
                             else -> Unit // Missing invocation must not be acknowledged.
                         }
                     }, {}) }
-                assertTrue(rejected.isFailure)
+                assertEquals("Expected typed admission for $kind", 1, admissions)
+                val reason = when (kind) {
+                    "provider" -> "Controlled original provider witness changed"
+                    "budget" -> "Complete account exceeds encrypted budget"
+                    else -> "Xperience admission did not complete persistence"
+                }
+                assertEquals(reason, rejected.exceptionOrNull()?.message)
             }
             assertEquals(0, fixture.writes); assertEquals(before, fixture.store.captureCheckpoint(scope).plaintext)
             assertFalse(fixture.session.requiresRecovery())

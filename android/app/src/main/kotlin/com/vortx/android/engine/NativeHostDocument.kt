@@ -19,7 +19,11 @@ import java.util.Date
  * result, independently of the kernel snapshot, and keeps the original authenticated cloud carrier.
  */
 internal object NativeHostDocument {
-    private enum class AddonRole { ORDINARY, LEGACY_VORTX, SUMMARY_ROWS, SUMMARY, MANIFEST, DISPLAY }
+    private enum class HostRole {
+        ORDINARY, LEGACY_VORTX, SUMMARY_ROWS, SUMMARY, MANIFEST, DISPLAY,
+        PREFERENCES, PROFILES, PROFILE, FIELDS, REGISTER, IMPORT, COLLECTIONS, COLLECTION, FOLDERS, FOLDER,
+    }
+    private val importUUID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
     private class UnreadablePreference(message: String) : IllegalArgumentException(archiveError(message))
 
     fun archive(document: JSONObject): JSONObject = Sanitizer().archive(document)
@@ -66,23 +70,27 @@ internal object NativeHostDocument {
         }
 
         private fun json(value: Any?, path: String, depth: Int, root: Boolean = false,
-                         addonRole: AddonRole = AddonRole.ORDINARY): Any {
+                         hostRole: HostRole = HostRole.ORDINARY): Any {
             budget(depth)
             return when (value) {
                 null, JSONObject.NULL -> JSONObject.NULL
                 is JSONObject -> if (recognizableBackup(value)) backupEnvelope(value, path, depth + 1)
-                    else jsonObject(value, path, depth, root, addonRole = addonRole)
+                    else jsonObject(value, path, depth, root, hostRole = hostRole)
                 is JSONArray -> JSONArray().also { result ->
                     for (index in 0 until value.length()) {
                         val row = value.get(index)
-                        val role = if (addonRole == AddonRole.SUMMARY_ROWS && row is JSONObject &&
-                            !row.has("manifest") && row.opt("name") is String && hasAddonTransport(row)) {
-                            AddonRole.SUMMARY
-                        } else AddonRole.ORDINARY
-                        result.put(json(row, pointer(path, index.toString()), depth + 1, addonRole = role))
+                        val role = when {
+                            row !is JSONObject -> HostRole.ORDINARY
+                            hostRole == HostRole.SUMMARY_ROWS && !row.has("manifest") &&
+                                row.opt("name") is String && hasAddonTransport(row) -> HostRole.SUMMARY
+                            hostRole == HostRole.COLLECTIONS && row.opt("folders") is JSONArray -> HostRole.COLLECTION
+                            hostRole == HostRole.FOLDERS -> HostRole.FOLDER
+                            else -> HostRole.ORDINARY
+                        }
+                        result.put(json(row, pointer(path, index.toString()), depth + 1, hostRole = role))
                     }
                 }
-                is String -> structuredString(value, path, depth, addonRole == AddonRole.DISPLAY)
+                is String -> structuredString(value, path, depth, hostRole == HostRole.DISPLAY)
                 is Boolean -> value
                 is Number -> value.also { requireArchive(it.toDouble().isFinite(), "Nonfinite host document number") }
                 else -> reject("Unsupported host document value")
@@ -90,7 +98,7 @@ internal object NativeHostDocument {
         }
 
         private fun jsonObject(value: JSONObject, path: String, depth: Int, root: Boolean = false,
-                               skip: Set<String> = emptySet(), addonRole: AddonRole = AddonRole.ORDINARY): JSONObject = JSONObject().also { result ->
+                               skip: Set<String> = emptySet(), hostRole: HostRole = HostRole.ORDINARY): JSONObject = JSONObject().also { result ->
             val watched = if (NativeWatchedMigrationStorage.KEYS.any(value::has)) NativeWatchedMigrationStorage.read(value) else null
             if (watched != null) watched.writeTo(result)
             val descriptor = (value.opt("manifest") as? JSONObject)?.takeIf { hasAddonTransport(value) }
@@ -114,23 +122,60 @@ internal object NativeHostDocument {
                 // every other field still pass through recursive credential inspection.
                 val websiteAddonID = key == "eventId" && child is String && Regex("[0-9a-f]{32}").matches(child) &&
                     websiteAddonIdentity(value)
-                val addonChildRole = when {
-                    root && key == "vortx" && child is JSONObject -> AddonRole.LEGACY_VORTX
-                    (root || addonRole == AddonRole.LEGACY_VORTX) && key == "addons" && child is JSONArray -> AddonRole.SUMMARY_ROWS
-                    descriptor && key == "manifest" -> AddonRole.MANIFEST
-                    (descriptor || addonRole == AddonRole.SUMMARY) && key == "name" && child is String -> AddonRole.DISPLAY
-                    addonRole == AddonRole.MANIFEST && key in setOf("name", "description") && child is String -> AddonRole.DISPLAY
-                    else -> AddonRole.ORDINARY
+                // A plain title such as "Imported" can decode to a quote followed by invalid UTF-8.
+                // Only recognise the direct title of an import row. Nested and future values stay strict.
+                val importTitle = key == "title" && child is String &&
+                    (hostRole == HostRole.COLLECTION || hostRole == HostRole.FOLDER) &&
+                    !(value.opt("id") as? String).isNullOrBlank() && Regex("[A-Z][a-z]{2,63}").matches(child)
+                val childRole = when {
+                    root && key == "nativeHostPreferences" && child is JSONObject -> HostRole.PREFERENCES
+                    (root || hostRole == HostRole.PREFERENCES) && key == "profiles" && child is JSONObject &&
+                        preferenceEnvelope(value) -> HostRole.PROFILES
+                    hostRole == HostRole.PROFILES && key.isNotBlank() && child is JSONObject &&
+                        child.length() == 1 && child.opt("fields") is JSONObject -> HostRole.PROFILE
+                    hostRole == HostRole.PROFILE && key == "fields" && child is JSONObject -> HostRole.FIELDS
+                    hostRole == HostRole.FIELDS && key.startsWith("xperience.import.") && child is JSONObject &&
+                        importRegister(key, child) -> HostRole.REGISTER
+                    hostRole == HostRole.REGISTER && key == "value" && child is JSONObject -> HostRole.IMPORT
+                    (root || hostRole == HostRole.IMPORT) && key == "collections" && child is JSONArray &&
+                        importEnvelope(value) -> HostRole.COLLECTIONS
+                    hostRole == HostRole.COLLECTION && key == "folders" && child is JSONArray -> HostRole.FOLDERS
+                    root && key == "vortx" && child is JSONObject -> HostRole.LEGACY_VORTX
+                    (root || hostRole == HostRole.LEGACY_VORTX) && key == "addons" && child is JSONArray -> HostRole.SUMMARY_ROWS
+                    descriptor && key == "manifest" -> HostRole.MANIFEST
+                    (descriptor || hostRole == HostRole.SUMMARY) && key == "name" && child is String -> HostRole.DISPLAY
+                    hostRole == HostRole.MANIFEST && key in setOf("name", "description") && child is String -> HostRole.DISPLAY
+                    else -> HostRole.ORDINARY
                 }
-                result.put(key, if (streamingUID || websiteAddonID || (profileName || watchlistName) && cannotBeEncodedText(child)) child
+                result.put(key, if (streamingUID || websiteAddonID || (profileName || watchlistName || importTitle) && cannotBeEncodedText(child)) child
                 else if (key == "authenticatedOwnAccountSources")
                     validateNativeOwnAccountArchive(child as? JSONObject ?: reject("Malformed authenticated source archive"))
                 else if (key == "nativeOwnAccountCandidates")
                     validateNativeOwnAccountCandidates(child as? JSONObject ?: reject("Malformed pending account candidates"))
                 else if (root && key == "settings" && child != JSONObject.NULL)
-                    settings(child, childPath, depth + 1) else json(child, childPath, depth + 1, addonRole = addonChildRole))
+                    settings(child, childPath, depth + 1) else json(child, childPath, depth + 1, hostRole = childRole))
             }
         }
+
+        // Only the preview root and this exact object chain carry import titles. Re-parsed
+        // strings have no role, even when their diagnostic path names a real profile field.
+        private fun schemaOne(value: JSONObject) = value.opt("schemaVersion").let { it is Number && it.toString() == "1" }
+
+        private fun preferenceEnvelope(value: JSONObject) = value.length() == 5 && schemaOne(value) &&
+            value.opt("scope") is String && value.opt("ownerProfileId") is String && value.opt("globals") is JSONObject
+
+        private fun importRegister(field: String, entry: JSONObject): Boolean {
+            val id = entry.optJSONObject("value")?.opt("importID") as? String ?: return false
+            val actor = entry.opt("actor") as? String ?: return false
+            val clock = entry.opt("clock") as? Number ?: return false
+            return entry.length() == 3 && field == "xperience.import.$id" && importUUID.matches(actor) &&
+                runCatching { clock.toString().toBigDecimal().longValueExact() in 0..NativeHostPreferences.MAX_CLOCK }.getOrDefault(false)
+        }
+
+        private fun importEnvelope(value: JSONObject) = schemaOne(value) &&
+            (value.opt("importID") as? String)?.matches(importUUID) == true &&
+            value.opt("label") is String && value.opt("bindings") is JSONObject &&
+            (value.opt("fingerprint") as? String)?.matches(Regex("[0-9a-f]{64}")) == true
 
         private fun websiteAddonIdentity(value: JSONObject): Boolean {
             val keys = value.keys().asSequence().toSet()
