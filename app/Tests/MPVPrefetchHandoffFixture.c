@@ -8,9 +8,11 @@
 // appended entry removed FIRST, then keep-open and prefetch-playlist off): mpv must end the file once with
 // END_FILE eof and never start the appended entry. "unarmed-end" never arms: the file ends once with END_FILE eof.
 // For those two the probe sends a marker request at the disarm, so the runner can check the server log for any
-// open of the appended URL after it.
+// open of the appended URL after it. "truncated-end", "truncated-skip-end" and "truncated-skip-unarmed" end a
+// truncated source early (issue 223): see truncated() below.
 #include <mpv/client.h>
 #include <arpa/inet.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -173,6 +175,120 @@ static int end_without_handoff(mpv_handle *m, const char *base, const char *appe
     return starts == 1 && ends == 1 && eof_ends == 1 ? 0 : 1;
 }
 
+// The truncated modes play /gone.mkv, a source that stops serving at half its bytes (issue 223's early end).
+// "truncated-end" arms and plays to the cut. "truncated-skip-end" arms and skips past the cut, with a small cache
+// standing in for a long episode whose end lies far outside the cached range: holding the file open with no frame
+// left on screen, mpv seeks to the end by itself and time-pos reads the duration. "truncated-skip-unarmed" makes
+// the same skip unarmed: END_FILE eof, and no seek of mpv's own. Each reports the position the controller's
+// kept-open rule (MPVKeptOpenPositionPolicy) leaves for the premature-end guard: while armed, a time-pos sample of
+// a seek the probe did not issue is dropped before the next playback restart and whenever it reads the last 0.5 s.
+// Every position that rule delivers, the last one included, and the skip target must stay short of the duration by
+// more than the guard's 2 s minimum tail tolerance.
+static int truncated(mpv_handle *m, const char *base, const char *appended, int arm, int skip, double start) {
+    int loaded = 0, armed = 0, disarmed = 0, starts = 0, ends = 0, eof_ends = 0, held = 1;
+    int skipped = 0, own_seek_pending = 0, after_own_seek = 0, mpv_seeks = 0, after_mpv_seek = 0, in_mpv_seek = 0;
+    int64_t entry = -1;
+    double duration = -1, raw_pos = -1, guard_pos = -1, guard_max = -1, skip_pos = -1, mpv_seek_pos = -1;
+    double raw_at_end = -1, guard_at_end = -1, restarted_at = 0, ended_at = 0;
+    while (now() - start < 30) {
+        mpv_event *event = mpv_wait_event(m, 0.1);
+        if (event->event_id == MPV_EVENT_SHUTDOWN) break;
+        if (event->event_id == MPV_EVENT_LOG_MESSAGE) {
+            mpv_event_log_message *log = event->data;
+            if (strstr(log->text, "last frame")) printf("LOG %.3f [%s] %s", now() - start, log->prefix, log->text);
+        } else if (event->event_id == MPV_EVENT_START_FILE) {
+            starts += 1;
+            printf("EVENT %.3f start-file count=%d\n", now() - start, starts);
+        } else if (event->event_id == MPV_EVENT_FILE_LOADED && !loaded) {
+            loaded = 1;
+            printf("EVENT %.3f file-loaded episode=1\n", now() - start);
+            if (arm) {
+                if (set(m, "prefetch-playlist", "yes") < 0 || set(m, "keep-open", "always") < 0
+                    || set(m, "keep-open-pause", "no") < 0) return 100;
+                const char *append[] = {"loadfile", appended, "append", NULL};
+                mpv_node result = {0};
+                if (mpv_command_ret(m, append, &result) < 0) return 101;
+                entry = entry_id(&result);
+                mpv_free_node_contents(&result);
+                if (entry < 0) return 102;
+                armed = 1;
+            }
+        } else if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+            if (!restarted_at) restarted_at = now();
+            in_mpv_seek = 0;
+        } else if (event->event_id == MPV_EVENT_SEEK) {
+            if (own_seek_pending) {
+                own_seek_pending = 0;
+                after_own_seek = 1;
+                after_mpv_seek = 0;
+            } else if (skipped) {
+                mpv_seeks += 1;
+                after_mpv_seek = 1;
+                in_mpv_seek = 1;
+                printf("EVENT %.3f seek not issued by the probe count=%d\n", now() - start, mpv_seeks);
+            }
+        } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            mpv_event_property *property = event->data;
+            if (!strcmp(property->name, "duration") && property->format == MPV_FORMAT_DOUBLE) {
+                duration = *(double *)property->data;
+            } else if (!strcmp(property->name, "time-pos") && property->format == MPV_FORMAT_DOUBLE) {
+                raw_pos = *(double *)property->data;
+                if (after_own_seek && skip_pos < 0) skip_pos = raw_pos;
+                if (after_mpv_seek && mpv_seek_pos < 0) mpv_seek_pos = raw_pos;
+                int dropped = armed && !disarmed && after_mpv_seek && (in_mpv_seek || raw_pos >= duration - 0.5);
+                if (!dropped) guard_pos = raw_pos;
+                if (!dropped && raw_pos > guard_max) guard_max = raw_pos;
+            } else if (!strcmp(property->name, "eof-reached") && property->format == MPV_FORMAT_FLAG
+                       && *(int *)property->data && armed && !disarmed) {
+                raw_at_end = raw_pos;
+                guard_at_end = guard_pos;
+                printf("EVENT %.3f eof-reached kept-open time-pos=%.3f guarded=%.3f\n", now() - start, raw_pos, guard_pos);
+                if (mark(base, "disarm") < 0) return 103;
+                if (remove_entry(m, entry) < 0) return 104;
+                if (set(m, "keep-open", "no") < 0 || set(m, "prefetch-playlist", "no") < 0) return 105;
+                disarmed = 1;
+            }
+        } else if (event->event_id == MPV_EVENT_END_FILE) {
+            mpv_event_end_file *end = event->data;
+            ends += 1;
+            if (end->reason == MPV_END_FILE_REASON_EOF) eof_ends += 1;
+            if (armed && !disarmed) held = 0;
+            if (!arm) {
+                raw_at_end = raw_pos;
+                guard_at_end = guard_pos;
+            }
+            ended_at = now();
+            printf("EVENT %.3f end-file reason=%d count=%d\n", now() - start, (int)end->reason, ends);
+        }
+        if (skip && !skipped && restarted_at > 0 && now() - restarted_at > 1.0) {
+            // The player's skip button: a relative (keyframe) seek, as MPVMetalViewController.seekRelative sends.
+            const char *seek[] = {"seek", "6.0", "relative", NULL};
+            int status = mpv_command(m, seek);
+            printf("SEEK %.3f relative=6.0 status=%d\n", now() - start, status);
+            if (status < 0) return 106;
+            skipped = 1;
+            own_seek_pending = 1;
+        }
+        if (ended_at > 0 && now() - ended_at > 1.5) break;
+    }
+    printf("RESULT armed=%d disarmed=%d held=%d starts=%d ends=%d eofEnds=%d duration=%.3f skip=%.3f mpvSeeks=%d "
+           "mpvSeekPos=%.3f rawAtEnd=%.3f guardedAtEnd=%.3f guardedMax=%.3f\n", armed, disarmed, held, starts, ends,
+           eof_ends, duration, skip_pos, mpv_seeks, mpv_seek_pos, raw_at_end, guard_at_end, guard_max);
+    const double tolerance = 2.0;
+    if (duration <= 0 || starts != 1 || ends != 1 || eof_ends != 1) return 1;
+    if (arm && (!disarmed || !held)) return 107;
+    if (guard_at_end < 0 || guard_at_end >= duration - tolerance) return 108;
+    // mpv may still decode on from an earlier cached keyframe after its own seek, so the last position alone can
+    // look short; no delivered sample, progress included, may read the end.
+    if (guard_max >= duration - tolerance) return 113;
+    if (skip && (skip_pos < 0 || skip_pos >= duration - tolerance)) return 109;
+    // The shape the kept-open rule exists for: mpv's own seek reads the duration. Unarmed it never happens.
+    if (skip && arm && (mpv_seeks < 1 || fabs(mpv_seek_pos - duration) > 0.05)) return 110;
+    if (!arm && mpv_seeks != 0) return 111;
+    if (!skip && raw_at_end >= duration - tolerance) return 112;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 4 || strncmp(argv[1], "http://127.0.0.1:", 17) || strncmp(argv[2], "http://127.0.0.1:", 17)) return 64;
     const char *mode = argv[3];
@@ -182,7 +298,11 @@ int main(int argc, char **argv) {
     int expects_reuse = resume || !strcmp(mode, "vortx");
     int disarm_at_eof = !strcmp(mode, "disarm-at-eof");
     int unarmed_end = !strcmp(mode, "unarmed-end");
-    if (!demuxer_change && !wrong_url && !expects_reuse && !disarm_at_eof && !unarmed_end) return 64;
+    int truncated_end = !strcmp(mode, "truncated-end");
+    int truncated_skip = !strcmp(mode, "truncated-skip-end");
+    int truncated_unarmed = !strcmp(mode, "truncated-skip-unarmed");
+    int truncated_mode = truncated_end || truncated_skip || truncated_unarmed;
+    if (!demuxer_change && !wrong_url && !expects_reuse && !disarm_at_eof && !unarmed_end && !truncated_mode) return 64;
     char other[1024];
     snprintf(other, sizeof(other), "%s?other", argv[2]);
     const char *handoff_url = wrong_url ? other : argv[2];
@@ -199,6 +319,11 @@ int main(int argc, char **argv) {
         if (mpv_set_option_string(m, options[i][0], options[i][1]) < 0) return 66;
     if (mpv_initialize(m) < 0) return 67;
     if (mpv_request_log_messages(m, "v") < 0) return 68;
+    if (truncated_mode) {
+        // The controller's order: time-pos and duration are observed before eof-reached.
+        mpv_observe_property(m, 2, "time-pos", MPV_FORMAT_DOUBLE);
+        mpv_observe_property(m, 3, "duration", MPV_FORMAT_DOUBLE);
+    }
     mpv_observe_property(m, 1, "eof-reached", MPV_FORMAT_FLAG);
     char *version = mpv_get_property_string(m, "mpv-version");
     printf("RUNTIME %s mode=%s\n", version ? version : "unavailable", mode);
@@ -207,6 +332,16 @@ int main(int argc, char **argv) {
     if (per_load_writes(m) < 0 || replace(m, argv[1], 0) < 0 || post_load_writes(m) < 0) return 69;
     if (disarm_at_eof || unarmed_end) {
         int status = end_without_handoff(m, argv[1], argv[2], disarm_at_eof, now());
+        mpv_terminate_destroy(m);
+        return status;
+    }
+    if (truncated_mode) {
+        // A small cache stands in for a long episode: the end of the file lies far outside the cached range.
+        if (truncated_skip || truncated_unarmed) {
+            if (set(m, "demuxer-max-bytes", "32KiB") < 0 || set(m, "demuxer-max-back-bytes", "16KiB") < 0
+                || set(m, "demuxer-readahead-secs", "0.5") < 0) return 99;
+        }
+        int status = truncated(m, argv[1], argv[2], !truncated_unarmed, !truncated_end, now());
         mpv_terminate_destroy(m);
         return status;
     }

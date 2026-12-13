@@ -43,8 +43,9 @@ enum BingePrefetchPlatform: String, Sendable {
 }
 
 enum BingePrefetchConfig {
-    /// RemoteConfig feature key, the same on every platform. Android: RemoteConfigDefaults
-    /// FEATURE_BINGE_PREFETCH_HANDOFF.
+    /// RemoteConfig feature key on Mac, iPhone, iPad and Apple TV. Android reads its own key
+    /// (`bingePrefetchHandoffAndroid`, RemoteConfigDefaults FEATURE_BINGE_PREFETCH_HANDOFF): its libmpv has no
+    /// MPVKeptOpenPositionPolicy yet, so a remote true that turns Apple TV on must not turn it on.
     static let remoteConfigKey = "bingePrefetchHandoff"
     /// An open that completes within this many milliseconds of a same-URL replace after a started prefetch is
     /// labelled `used`. A cold open of the measured streams took 6.7 s.
