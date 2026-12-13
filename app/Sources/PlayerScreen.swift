@@ -2181,6 +2181,8 @@ struct PlayerScreen: View {
     /// Navigation-only receipt for the media this exact player load actually admitted. Persistence remains
     /// owned by the captured playback target; a presenter must not infer the closing episode from lagging CW.
     var onPlaybackIdentityCommitted: (PlaybackMeta) -> Void = { _ in }
+    var liveNavigation: LiveChannelNavigation? = nil
+    var ownsLivePresentation: () -> Bool = { false }
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var ownsDownloadedPresentation: (() -> Bool)? = nil
     var onDownloadedAdvance: ((AppleDownloadedPlayback, @escaping @MainActor () -> Void) -> Void)? = nil
@@ -10910,6 +10912,27 @@ struct PlayerScreen: View {
         #endif
     }
 
+    private func liveChannelButton(previous: Bool) -> PlayerTouchIconButton? {
+        guard let navigation = liveNavigation, navigation.isCurrent, !castOwnsPlayback, watchPartyPanelModel == nil,
+              let station = previous ? navigation.steps.previous : navigation.steps.next else { return nil }
+        let label = previous ? "Previous channel" : "Next channel"
+        return PlayerTouchIconButton(icon: previous ? "backward.end.fill" : "forward.end.fill",
+                                     label: "\(label), \(station.name), choose source") {
+            openLiveChannel(station)
+        }
+    }
+
+    private func openLiveChannel(_ station: LiveGuideChannel) {
+        guard let navigation = liveNavigation, ownsLivePresentation(), acceptsPlayerCommand(),
+              !ProfileStore.shared.needsPicker, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              isLive, !isTrailer, downloadedPlayback == nil, !castOwnsPlayback, watchPartyPanelModel == nil,
+              curMeta?.type == navigation.steps.current.type, curMeta?.videoId == navigation.steps.current.id,
+              curMeta?.libraryId == navigation.steps.current.id else { return }
+        if !navigation.open(station, leave: { leavePlayback() }) {
+            showEngineNotice("The channel list has changed. Open Live TV to choose a channel.")
+        }
+    }
+
     #if os(iOS)
     private var touchHeader: PlayerTouchHeader {
         PlayerTouchHeader(
@@ -11082,9 +11105,9 @@ struct PlayerScreen: View {
 
     private var touchTransport: PlayerTouchTransport {
         PlayerTouchTransport(paused: isPaused, live: isLive, seekStep: seekStep,
-            previous: showsPreviousEpisodeControl
+            previous: isLive ? liveChannelButton(previous: true) : showsPreviousEpisodeControl
                 ? PlayerTouchIconButton(icon: "backward.end.fill", label: "Previous episode") { goToPrevEpisode() } : nil,
-            next: (showsNextEpisodeControl || hasNext)
+            next: isLive ? liveChannelButton(previous: false) : (showsNextEpisodeControl || hasNext)
                 ? PlayerTouchIconButton(icon: "forward.end.fill", label: "Next episode") {
                     if duration > 0 { reportProgress(currentTime) }
                     if showsNextEpisodeControl { goToNextEpisode() } else { onNext() }
@@ -11379,7 +11402,8 @@ struct PlayerScreen: View {
     private var legacyCenterTransport: some View {
         HStack(spacing: 44) {
             // Skip back by the user's seek step (hidden for live - no fixed timeline to seek within).
-            if !isLive {
+            if isLive { liveChannelButton(previous: true) }
+            else {
                 seekButton("gobackward.\(seekStep)", by: -seekStepSeconds)
             }
             Button { Haptics.tap(); viewerToggleFromWatchPartyInput(); scheduleHide() } label: {
@@ -11395,7 +11419,8 @@ struct PlayerScreen: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isPaused ? "Play" : "Pause")
-            if !isLive {
+            if isLive { liveChannelButton(previous: false) }
+            else {
                 seekButton("goforward.\(seekStep)", by: seekStepSeconds)
             }
         }

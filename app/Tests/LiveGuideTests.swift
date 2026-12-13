@@ -36,6 +36,14 @@ enum LiveGuideTests {
         check("on-air is start-inclusive, end-exclusive",
               programmes[0].isOn(at: base) && !programmes[0].isOn(at: base.addingTimeInterval(3600)))
 
+        let preview = LiveGuidePolicy.nowAndNext(programmes, at: base.addingTimeInterval(3600))
+        check("the preview follows the programme boundary even when viewing another time",
+              preview.current == programmes[1] && preview.next == programmes[2])
+        let early = LiveGuidePolicy.nowAndNext(programmes, at: base.addingTimeInterval(-1))
+        let late = LiveGuidePolicy.nowAndNext(programmes, at: programmes[3].end)
+        check("the preview never fills an empty slot with a programme already over",
+              early.current == nil && early.next == programmes[0] && late.current == nil && late.next == nil)
+
         let window = LiveGuidePolicy.window(now: base.addingTimeInterval(17 * 60), hours: 3)
         check("the window starts at the current half hour", window.lowerBound == base && window.upperBound == base.addingTimeInterval(3 * 3600))
         let later = LiveGuidePolicy.shifted(window, halfHours: 3)
@@ -71,6 +79,42 @@ enum LiveGuideTests {
         ])
         check("channels are unique by type and id, first row wins",
               channels.map(\.name) == ["One", "Two", "Other type"] && channels[0].addonBase == "https://a/manifest.json")
+
+        let third = LiveGuideChannel(id: "3", type: "channel", name: "Three", logo: nil, addonBase: "provider")
+        check("a station id reused under another type is not a safe launch or destination",
+              LiveGuidePolicy.channelSteps(in: channels, type: "tv", id: "1") == nil &&
+              LiveGuidePolicy.channelSteps(in: channels, type: "channel", id: "1") == nil &&
+              LiveGuidePolicy.channelSteps(in: channels, type: "tv", id: "2") == nil)
+        let ambiguous = LiveGuidePolicy.channelSteps(in: channels + [third], type: "tv", id: "2")
+        check("an ambiguous adjacent station does not skip ahead to a different station", ambiguous == nil)
+        let oneSided = LiveGuidePolicy.channelSteps(in: [third, channels[1], channels[0], channels[2]],
+                                                     type: "tv", id: "2")
+        check("a safe neighbour remains available when the other side is ambiguous",
+              oneSided?.previous == third && oneSided?.next == nil)
+        let mixed = [channels[0],
+                     LiveGuideChannel(id: "clip", type: "movie", name: "Clip", logo: nil, addonBase: ""),
+                     LiveGuideChannel(id: "match", type: "event", name: "Match", logo: nil, addonBase: ""),
+                     LiveGuideChannel(id: "", type: "tv", name: "Empty", logo: nil, addonBase: ""),
+                     channels[1], third]
+        let steps = LiveGuidePolicy.channelSteps(in: mixed, type: "tv", id: "2")
+        check("the adjacent eligible stations keep the guide order and exact type",
+              steps?.previous == channels[0] && steps?.next == third)
+        check("the first and last stations never wrap",
+              LiveGuidePolicy.channelSteps(in: mixed, type: "tv", id: "1")?.previous == nil &&
+              LiveGuidePolicy.channelSteps(in: mixed, type: "channel", id: "3")?.next == nil)
+        check("a film, event, lone station or retired station cannot change channel",
+              LiveGuidePolicy.channelSteps(in: mixed, type: "movie", id: "clip") == nil &&
+              LiveGuidePolicy.channelSteps(in: mixed, type: "event", id: "match") == nil &&
+              LiveGuidePolicy.channelSteps(in: [channels[0]], type: "tv", id: "1") == nil &&
+              LiveGuidePolicy.channelSteps(in: mixed, type: "tv", id: "gone") == nil)
+        check("an invalidated or reordered line-up must not silently pick a different station",
+              steps?.permits(channels[0], in: [third, channels[1], channels[0]]) == false &&
+              steps?.permits(third, in: Array(mixed.dropLast())) == false &&
+              steps?.permits(channels[0], in: mixed + [channels[2]]) == false &&
+              steps?.permits(channels[0], in: mixed) == true)
+        let replaced = LiveGuideChannel(id: "2", type: "tv", name: "Two", logo: nil, addonBase: "other")
+        check("replacing the current provider invalidates an existing channel action",
+              steps?.permits(channels[0], in: [channels[0], replaced, third]) == false)
 
         if failures > 0 { print("\n\(failures) check(s) failed"); exit(1) }
         print("\nAll TV guide checks passed")

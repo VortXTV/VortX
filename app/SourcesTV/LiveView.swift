@@ -62,7 +62,7 @@ struct LiveView: View {
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .navigationDestination(item: $opened) { channel in DetailView(type: channel.type, id: channel.id) }
+            .navigationDestination(item: $opened) { channel in LiveChannelPage(id: channel.id, type: channel.type) }
         }
         .liveTVProfileBinding()
         // Widen the Home board so live catalogs (ordered after an add-on's movie/series catalogs, hence
@@ -194,7 +194,7 @@ struct ChannelTile: View {
 
     var body: some View {
         NavigationLink {
-            DetailView(type: meta.type, id: meta.id)
+            LiveChannelPage(id: meta.id, type: meta.type)
                 .onAppear { LiveTVPreferences.shared.recordOpened(key) }
         } label: { tileLabel }
             .buttonStyle(CardFocusStyle())

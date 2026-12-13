@@ -81,6 +81,7 @@ struct PlaybackRequest: Identifiable {
     /// TVPlayerView uses it only to acknowledge accepted first-frame/completion ownership.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     var downloadedPlayback: AppleDownloadedPlayback? = nil
+    var liveNavigation: LiveChannelNavigation? = nil
 
     static func downloaded(_ playback: AppleDownloadedPlayback, resume: Double) -> Self {
         .init(url: playback.url, title: playback.record.displayTitle, meta: playback.record.playbackMeta,
@@ -360,6 +361,8 @@ struct RootView: View {
                              // cannot absorb the next title's TimeChanged ticks (matches iOS onClose). onClose is
                              // the single user-exit choke point (leavePlayback routes through it); a request-id
                              // rebuild fires onDisappear, not onClose, so an in-session source switch is untouched.
+                             liveNavigation: req.liveNavigation,
+                             ownsLivePresentation: { presenter.request?.id == req.id },
                              downloadedPlayback: req.downloadedPlayback,
                              onDownloadedAdvance: { candidate in
                                  guard presenter.request?.id == req.id else { return }
