@@ -4,6 +4,9 @@ import Foundation
 /// Watching "Up next" can start that exact source directly instead of opening the detail page and resolving
 /// the episode cold. Same privacy class as `LastStreamStore.Entry`: a device-local, per-profile playback
 /// hint that settings sync never carries (`SettingsBackup.deviceLocalKeyPrefixes`).
+///
+/// It is metadata only: no transport, torrent engine or remux session outlives the player that prepared it,
+/// so keeping a pick never holds memory, and starting one costs exactly one ordinary start.
 struct PreparedEpisodePick: Codable, Equatable, Sendable {
     /// The series' library id.
     var seriesID: String
@@ -35,6 +38,10 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     /// Optional for decoding older device-local picks. A constrained start requires proof.
     var supplyingAddon: String? = nil
     var watchedClass: String? = nil
+    /// Whether the profile was a Kids profile when the pick was ranked. The Kids content guard runs inside the
+    /// ranking (`StreamRanking.passesUserFilters`), so this says which guard the pick already passed. Optional
+    /// for decoding older picks, which read as ranked for an ordinary profile.
+    var preparedForKids: Bool? = nil
 
     /// Whether the pick still fits the watched source. The caller checks the anchor it was ranked under; the
     /// watched add-on and release are an order, not a filter, so a pick from another add-on or release is the
@@ -43,6 +50,15 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
         guard watchedClass == sourceClass, supplyingAddon?.isEmpty == false else { return false }
         if sourceClass == "instant" && torrent { return false }
         return true
+    }
+
+    /// Whether the pick was ranked under exactly this manual source choice: the add-on, release, language and
+    /// resolution floor the binge keeps, and the watched class (`matchesSource`). A pick ranked under any older
+    /// choice is retired, so Up next never starts a torrent after an instant source or a lower resolution.
+    func matchesChoice(addon: String?, bingeGroup: String?, audioLanguage: String?, resolution: Int?,
+                       watchedClass: String?) -> Bool {
+        stickyAddon == addon && stickyBingeGroup == bingeGroup && stickyAudioLanguage == audioLanguage
+            && stickyResolution == resolution && matchesSource(sourceClass: watchedClass)
     }
 }
 
@@ -57,13 +73,16 @@ enum PreparedEpisodePickPolicy {
     /// resume path, so it outlives the thirty-minute prepared-value limit, up to this bound.
     static let regenerableMaxAge: TimeInterval = 7 * 24 * 60 * 60
 
+    /// `activeIsKids` is the active profile's Kids setting. A pick ranked under another setting passed the
+    /// other content guard, so it is retired; nil skips the check for a caller that does not pass it.
     static func upNextDecision(
         pick: PreparedEpisodePick?,
         seriesID: String,
         finishedVideoID: String?,
         stickyMatches: Bool,
         torrentsDisabled: Bool,
-        now: Date
+        now: Date,
+        activeIsKids: Bool? = nil
     ) -> Decision {
         guard let pick else { return .fallback("noPick") }
         guard pick.seriesID == seriesID else { return .fallback("series") }
@@ -73,6 +92,7 @@ enum PreparedEpisodePickPolicy {
               scheme == "http" || scheme == "https" else { return .fallback("badURL") }
         if pick.torrent && torrentsDisabled { return .fallback("torrentDisabled") }
         guard stickyMatches else { return .fallback("stickyChanged") }
+        if let activeIsKids, (pick.preparedForKids ?? false) != activeIsKids { return .fallback("kids") }
         if PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pick.preparedAt, now: now) {
             return .startDirectly
         }
@@ -80,6 +100,43 @@ enum PreparedEpisodePickPolicy {
         let regenerable = pick.debridService != nil && pick.infoHash?.isEmpty == false
         if regenerable, age >= 0, age <= regenerableMaxAge { return .startDirectly }
         return .fallback("stale")
+    }
+
+    /// Whether a prepared value may be kept for Up next once its player exits: a web link (the local engine's
+    /// torrent link included, as Continue Watching keeps it) that outlives the player. A link owned by the
+    /// player's own lease, such as a native usenet node session, closes with the player and is never kept.
+    static func isPersistable(url: URL, processOwnedLink: Bool) -> Bool {
+        guard !processOwnedLink, !url.isFileURL, let scheme = url.scheme?.lowercased() else { return false }
+        return scheme == "http" || scheme == "https"
+    }
+
+    /// The active profile an Up next start was pressed under. In memory only, never logged or persisted: the
+    /// PIN is compared, not read out.
+    struct ProfileLock: Equatable, Sendable {
+        let profileID: UUID
+        let pin: String?
+        let isKids: Bool
+    }
+
+    /// Up next starts one player at a time.
+    ///
+    /// Memory budget, Apple TV: `demuxer-max-bytes` is a hard in-RAM cap that must stay well under about 400 MiB
+    /// for 4K (`VortXCacheShedPolicy`), and field logs put the smallest free headroom during playback near
+    /// 712 MiB on the 3 GB Apple TV 4K. Two concurrent 4K starts can each reach that cap and cross the jetsam
+    /// line, so a direct start is admitted only while no player is up, the pick it starts holds no transport,
+    /// engine or remux of its own, the started player prepares its own next episode only from the forty percent
+    /// gate, and the libmpv prefetch handoff stays off on Apple TV (`BingePrefetchConfig`). A second start (a
+    /// hedged race) needs a measured budget on the 2 GB Apple TV HD first.
+    static let maxConcurrentStarts = 1
+
+    /// Whether an Up next start may still present its player: the profile it was pressed under is still the
+    /// active one with the same PIN and Kids setting, no profile picker or PIN is owed, and no player is up.
+    /// Checked at the press and again after every wait before the player shows.
+    static func admitsUpNextStart(captured: ProfileLock?, current: ProfileLock?, pickerOwed: Bool,
+                                  playerPresented: Bool) -> Bool {
+        guard let captured, let current, captured == current, !pickerOwed else { return false }
+        let playersUp = playerPresented ? 1 : 0
+        return playersUp < maxConcurrentStarts
     }
 }
 
