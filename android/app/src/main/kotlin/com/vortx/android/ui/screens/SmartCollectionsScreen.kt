@@ -35,6 +35,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.PosterRail
 import com.vortx.android.ui.foryou.SmartCollectionEditor
+import com.vortx.android.ui.foryou.SmartResult
 import com.vortx.android.ui.foryou.phoneForYouChip
 import com.vortx.android.ui.foryou.rememberSmartCollectionsState
 import com.vortx.android.ui.theme.VortXIcons
@@ -52,14 +53,14 @@ private data class Editing(val collection: SmartCollection?, val opening: ForYou
 fun SmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> Unit, modifier: Modifier = Modifier) {
     val text = ForYouText(LocalContext.current)
     val state = rememberSmartCollectionsState()
-    var editing by remember { mutableStateOf<Editing?>(null) }
+    var editing by remember(state.viewer) { mutableStateOf<Editing?>(null) }
     editing?.let { open ->
         BackHandler { open.opening.close(); if (editing === open) editing = null }
         SmartCollectionEditor(
-            opening = open.opening, existing = open.collection, watched = state.watched, chip = phoneForYouChip, edge = VortXTheme.spacing.edge,
+            opening = open.opening, existing = open.collection, collections = state, chip = phoneForYouChip, edge = VortXTheme.spacing.edge,
             onFinish = { if (editing === open) editing = null },
-        ) { items, _ ->
-            if (items.isNotEmpty()) PosterRail(catalog = Catalog("smartCollection.preview", "", items), onItem = {})
+        ) { items ->
+            if (items.isNotEmpty()) PosterRail(catalog = Catalog("smartCollection.preview", "", items, readOnly = true), onItem = {})
         }
         return
     }
@@ -75,7 +76,7 @@ fun SmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> Unit, modif
             item {
                 Column(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Text(stringResource(R.string.smart_collections_intro), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
-                    Chip(label = stringResource(R.string.smart_collections_new), selected = false, onClick = { if (state.store.ready) editing = Editing(null, ForYouEditSession(state.store)) },
+                    Chip(label = stringResource(R.string.smart_collections_new), selected = false, onClick = { if (state.store.ready && state.isCurrent()) editing = Editing(null, ForYouEditSession(state.store)) },
                         leadingIcon = Icons.Filled.Add)
                     when {
                         !state.store.ready -> Note(stringResource(R.string.smart_collections_not_ready))
@@ -84,12 +85,13 @@ fun SmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> Unit, modif
                 }
             }
             items(state.store.collections, key = { it.id }) { collection ->
-                val items = state.visible(collection)
+                val row = state.row(collection.rules)
+                val items = row.items
                 Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                     Row(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                         Chip(label = stringResource(R.string.smart_collections_edit), selected = false,
-                            onClick = { editing = Editing(collection, ForYouEditSession(state.store)) }, leadingIcon = Icons.Filled.Tune)
+                            onClick = { if (state.isCurrent()) editing = Editing(collection, ForYouEditSession(state.store)) }, leadingIcon = Icons.Filled.Tune)
                         if (collection.home) Text(stringResource(R.string.smart_collections_on_home).uppercase(),
                             style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accentBright))
                     }
@@ -97,10 +99,16 @@ fun SmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> Unit, modif
                         Column(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                             Text(text.summary(collection.rules).uppercase(), style = VortXTheme.type.eyebrow)
                             Text(collection.name, style = VortXTheme.type.sectionTitle)
-                            Note(stringResource(if (collection.id in state.loading) R.string.smart_collections_finding else R.string.smart_collections_no_match))
+                            Note(stringResource(when (row.status) {
+                                SmartResult.FAILED -> R.string.smart_preview_failed
+                                SmartResult.HISTORY_UNAVAILABLE -> R.string.smart_preview_history
+                                SmartResult.INVALID -> R.string.smart_collections_year_order
+                                SmartResult.READY -> R.string.smart_preview_empty
+                                else -> R.string.smart_collections_finding
+                            }))
                         }
                     } else {
-                        PosterRail(catalog = Catalog("smartCollection.${collection.id}", collection.name, items), onItem = onItem,
+                        PosterRail(catalog = Catalog("smartCollection.${collection.id}", collection.name, items), onItem = { if (state.isCurrent()) onItem(it) },
                             eyebrow = text.summary(collection.rules))
                     }
                 }
