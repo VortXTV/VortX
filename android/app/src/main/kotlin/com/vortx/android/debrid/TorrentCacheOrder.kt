@@ -122,10 +122,11 @@ internal class TorrentRoutePlan(
 
     fun isCurrent() = current()
     fun preferred(hash: String) = preferredTorrentService(configured, confirmed[hash].orEmpty(), order)
+    fun service(hash: String): DebridService? = preferred(hash) ?: configured.firstOrNull()
     fun label(source: StreamSource): String? {
         val hash = source.torrentRouteHash() ?: return null
         if (!current()) return null
-        val service = preferred(hash) ?: configured.firstOrNull()
+        val service = service(hash)
         if (service != null) return "Via " + service.displayName + " account"
         // Match AndroidNativePlaybackResolver. A debrid service can select an episode inside a
         // season pack, whereas a streaming server must have the exact episode file index.

@@ -1381,6 +1381,38 @@ internal class DebridResolver(
     // simply hides its section rather than erroring the whole browse.
     // ------------------------------------------------------------------------------------------------
 
+    /** Explicit list comparison only. Never unlock, create, poll or consult another service. */
+    internal suspend fun compareTorBoxLibrary(
+        owner: DebridOwnerToken, revision: Long, profile: String, episode: Episode?,
+        requested: Set<CloudLibraryFile>, current: () -> Boolean,
+    ): Set<CloudLibraryFile> {
+        val service = DebridService.TOR_BOX
+        val snapshot = credential(service, owner)
+        if (!current() || snapshot.revision != revision) throw DebridException.OwnerChanged
+        return withProviderSource(current, profile) {
+            withContext(Dispatchers.IO + ProviderCredential(service, snapshot)) {
+                CloudLibraryComparison.compare(requested, episode, { torBoxReady(it) }) { id ->
+                    requestForOwner(owner) {
+                        val query = if (id == null) "bypass_cache=true" else "id=$id&bypass_cache=true"
+                        val conn = open("$TORBOX_BASE/mylist?$query")
+                        conn.useCaches = false
+                        conn.requestMethod = "GET"
+                        conn.setRequestProperty("Cache-Control", "no-cache, no-store")
+                        conn.setRequestProperty("Authorization", "Bearer ${snapshot.key}")
+                        sendCancellable(conn) {
+                            try {
+                                if (conn.responseCodeSafe() != 200 ||
+                                    conn.getHeaderField("Age")?.trim()?.let { it != "0" } == true)
+                                    throw DebridException.NotReady
+                                conn.inputStream.use(CloudLibraryComparison::envelope)
+                            } finally { conn.disconnect() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// List what is already in [service]'s cloud (finished torrents / stored files), each carrying enough to
     /// resolve to a direct URL on demand. Empty with no key. Throws on a provider/network error. Runs on IO.
     suspend fun listCloudLibrary(

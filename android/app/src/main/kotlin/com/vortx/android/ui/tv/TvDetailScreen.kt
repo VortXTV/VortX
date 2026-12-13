@@ -760,6 +760,8 @@ private fun TvDetailContent(
                     streamsState = pickerState,
                     onFilterServerCopies = onManualAction,
                     torrentLabel = torrentLabel,
+                    libraryModel = viewModel,
+                    onLibraryCheck = onManualAction,
                     releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,
                     currentCacheRevision = maxOf(cacheDisplayRevision, com.vortx.android.debrid.DebridKeys.credentialRevision.value),

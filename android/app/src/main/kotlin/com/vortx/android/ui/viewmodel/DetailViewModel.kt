@@ -8,6 +8,9 @@ import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.debrid.CloudLibraryComparison
+import com.vortx.android.debrid.LibrarySourceCheck
+import com.vortx.android.debrid.cloudLibraryFile
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridOwnerToken
@@ -3147,6 +3150,43 @@ class DetailViewModel(
                 request.targetId == _selectedEpisodeId.value && profiles != null &&
                 !profiles.needsPicker && profiles.active?.id == profile
         }.takeIf { it.isCurrent() && debridKeys.isCurrent(owner) }
+    }
+
+    /** Capture the actual displayed rows and route. Building a button must not issue a provider request. */
+    internal fun librarySourceCheck(groups: List<StreamGroup>): LibrarySourceCheck? {
+        val displayed = _streams.value as? UiState.Success ?: return null
+        val candidates = groups.asSequence().flatMap { it.streams.asSequence() }.take(CloudLibraryComparison.MAX_ROWS)
+            .filter { !it.nativePlaybackToken.isNullOrBlank() && it.cloudLibraryFile() != null }.toList()
+        if (candidates.isEmpty()) return null
+        val request = sourceRequestFence.currentToken() ?: return null
+        val epoch = PlaybackOwnerEpoch.capture() ?: return null
+        val profiles = ProfileStore.sharedOrNull() ?: return null
+        val viewer = profiles.preparedPlaybackAccess ?: return null
+        if (profiles.activeIsKids || !isRouteAdmissionCurrent()) return null
+        val episode = if (type == MediaType.SERIES) currentModelEpisode()?.debridEpisodeForResolve() ?: return null
+            else null
+        val owner = debridKeys.readDownloadOwner() ?: return null
+        val revision = debridKeys.currentCredentialRevision().takeIf { it >= 0 } ?: return null
+        val route = torrentRoutePlan() ?: return null
+        val rows = candidates.filter { it.cloudLibraryFile()?.let { file -> route.service(file.hash) } == DebridService.TOR_BOX }
+        if (rows.isEmpty()) return null
+        val unseen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<StreamSource, Boolean>())
+        unseen.addAll(rows)
+        for (group in displayed.data) {
+            group.streams.forEach { unseen.remove(it) }
+            if (unseen.isEmpty()) break
+        }
+        if (unseen.isNotEmpty()) return null
+        fun current() = route.isCurrent() && PlaybackOwnerEpoch.isCurrent(epoch) &&
+            isRouteAdmissionCurrent() && debridKeys.isCurrent(owner) &&
+            _streams.value === displayed && sourceRequestFence.currentToken() === request &&
+            profiles.preparedPlaybackAccess === viewer && !profiles.activeIsKids &&
+            _playback.value !is Playback.Resolving && _playback.value !is Playback.Ready &&
+            debridKeys.currentCredentialRevision() == revision
+        if (!current()) return null
+        return LibrarySourceCheck(rows, ::current) { requested, active ->
+            DebridResolver(debridKeys).compareTorBoxLibrary(owner, revision, request.profileId, episode, requested, active)
+        }
     }
 
     private suspend fun <T> withTorrentPreference(source: StreamSource, owner: DebridOwnerToken?,

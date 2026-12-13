@@ -107,6 +107,8 @@ import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
 import com.vortx.android.ui.components.rememberSourcePicker
 import com.vortx.android.ui.components.serverCopyGroups
+import com.vortx.android.ui.components.SourceMenuTarget
+import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.library.WatchlistStore
@@ -859,6 +861,8 @@ fun DetailScreen(
                                     state = pickerState,
                                     onFilterServerCopies = onAutoWatchCancelled,
                                     torrentLabel = torrentLabel,
+                                    libraryModel = viewModel,
+                                    onLibraryCheck = onAutoWatchCancelled,
                                     releases = releaseMemory,
                                     quickFilterScope = viewModel to selectedEpisodeId,
                                     currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
@@ -2351,6 +2355,8 @@ private fun SourcesSection(
     state: UiState<List<StreamGroup>>,
     onFilterServerCopies: () -> Boolean,
     torrentLabel: (StreamSource) -> String?,
+    libraryModel: DetailViewModel,
+    onLibraryCheck: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
@@ -2371,8 +2377,6 @@ private fun SourcesSection(
     onDownload: (StreamSource) -> Unit,
     torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
 ) {
-    // The menu belongs to one configured instance and row, even when providers return equal stream IDs.
-    var pinMenuFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     // DET-2 grouped/collapsible source list state: the per-add-on filter ("All" = null), the remembered
     // collapsed add-on set, the render window (grown by "Show more"), and the two-level Quality menu.
     var sourceFilter by remember { mutableStateOf<String?>(null) }
@@ -2413,7 +2417,12 @@ private fun SourcesSection(
                 }
                 val copies = remember(matches) { serverCopyGroups(matches).filter { it.streams.isNotEmpty() } }
                 val serverCount = copies.sumOf { it.streams.size }
-                val facetGroups = if (serverOnly) copies else matches
+                val listed = if (serverOnly) copies else matches
+                val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+                val facetGroups = library?.filter?.displayed(listed) ?: listed
+                var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
+                    mutableStateOf<SourceMenuTarget<Pair<String, String>>?>(null)
+                }
                 val facetCount = facetGroups.sumOf { it.streams.size }
                 val sourceAnchors = remember(groups.map { it.sourceInstanceId }) {
                     groups.associate { it.sourceInstanceId to BringIntoViewRequester() }
@@ -2606,6 +2615,7 @@ private fun SourcesSection(
                         style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
                     )
                 }
+                library?.let { it.filter.Control(it.check, tv = false, onManual = onLibraryCheck) }
                 failure?.let {
                     Text(text = it, style = VortXTheme.type.body.copy(color = VortXTheme.colors.danger))
                 }
@@ -2670,8 +2680,8 @@ private fun SourcesSection(
                                 resolving = resolving,
                                 pin = pin,
                                 entryNoun = entryNoun,
-                                menuOpen = pinMenuFor == rowMenuIdentity,
-                                onOpenMenu = { pinMenuFor = rowMenuIdentity },
+                                menuOpen = pinMenuFor?.matches(rowMenuIdentity, source) == true,
+                                onOpenMenu = { pinMenuFor = SourceMenuTarget(rowMenuIdentity, source) },
                                 onDismissMenu = { pinMenuFor = null },
                                 onPlay = onPlay,
                                 onPlayWithEngine = onPlayWithEngine,
