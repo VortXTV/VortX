@@ -50,9 +50,11 @@ private actor FixtureIndexer {
             let report = try await NZBIndexerConnectionTest.run(endpoint: endpoint, apiKey: apiKey) { url, _ in
                 await indexer.answer(url)
             }
-            let steps = await indexer.urls.map { url in
-                URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "t" }?.value ?? "?"
-            }
+            let urls = await indexer.urls
+            let steps = urls.map { query($0, "t") ?? "?" }
+            // Every request carries the key, trimmed: a key pasted with spaces around it still works.
+            let sentKey = scenario["sentKey"] as? String ?? defaults["apiKey"] as? String ?? ""
+            check(urls.allSatisfy { query($0, "apikey") == sentKey }, "\(name): sends the key \(sentKey) as typed, trimmed")
             let expectedSteps = (scenario["requests"] as? [String] ?? []).map { $0 == "caps" ? "caps" : "search" }
             check(steps == expectedSteps, "\(name): requests \(expectedSteps) (got \(steps))")
             check(report.requests.map(\.rawValue) == (scenario["requests"] as? [String] ?? []), "\(name): report lists its requests")
@@ -62,6 +64,10 @@ private actor FixtureIndexer {
             check(report.outcome.capabilities?.key == scenario["capabilities"] as? String, "\(name): capabilities")
             check((report.elapsedMilliseconds == nil) == steps.isEmpty, "\(name): time taken only when a request was made")
         }
+    }
+
+    static func query(_ url: URL, _ name: String) -> String? {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == name }?.value
     }
 
     static func reply(_ raw: [String: Any], bodies: [String: Any]) throws -> NZBIndexerConnectionTest.Reply {
@@ -127,7 +133,7 @@ private actor FixtureIndexer {
         let outcomes: [Outcome] = [
             .working(both), .searchRefused(code: 201, both), .refused(.key), .refused(.suspended), .refused(.notAllowed),
             .refused(.apiDisabled), .refused(.requestLimit), .refused(.downloadLimit), .refused(.other(code: 900)),
-            .notNewznab, .serverTrouble(status: 502), .unexpectedAnswer(status: 418), .unreachable, .timedOut, .insecure,
+            .notNewznab, .serverTrouble(status: 502), .unexpectedAnswer(status: 418), .blocked(status: 403), .unreachable, .timedOut, .insecure,
             .redirected, .invalidAddress, .missingKey,
         ]
         for outcome in outcomes {

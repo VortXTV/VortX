@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "The indexer Test button on Apple TV, Lite, iPhone, iPad, Mac, Android phone and Android TV. Each scenario is the answers a Newznab indexer gives to the test's requests, in order: a caps request first, then a one-item search that proves the API key (caps alone does not, since most indexers answer caps without a key). The Swift checks (app/Tests/NZBIndexerConnectionTestChecks.swift) and the Android unit tests (NzbIndexerClientCapsTest.kt) replay every scenario through the real client and classification, and both check the user-facing copy below word for word. Fixture answers only; no real indexer is called.",
+  "about": "The indexer Test button on Apple TV, Lite, iPhone, iPad, Mac, Android phone and Android TV. Each scenario is the answers a Newznab indexer gives to the test's requests, in order: a caps request first, then a one-item search that proves the API key (caps alone does not, since most indexers answer caps without a key). Every request must carry the key named by sentKey (or the default key), trimmed. The Swift checks (app/Tests/NZBIndexerConnectionTestChecks.swift) and the Android unit tests (NzbIndexerClientCapsTest.kt) replay every scenario through the real client and classification, and both check the user-facing copy below word for word. Fixture answers only; no real indexer is called.",
   "defaults": {
     "endpoint": "https://indexer.example/api",
     "apiKey": "fixture-key"
@@ -24,7 +24,8 @@
     "error501": "<error code='501' description='Download limit reached'/>",
     "error900": "<error code='900' description='Unknown error'/>",
     "error910": "<error code='910' description='API disabled'/>",
-    "empty": ""
+    "empty": "",
+    "blank": "  \n "
   },
   "scenarios": [
     { "name": "caps and a one-item search both answer", "replies": [{ "status": 200, "body": "capsBoth" }, { "status": 200, "body": "rssOne" }], "requests": ["caps", "search"], "outcome": "working", "capabilities": "both" },
@@ -40,6 +41,10 @@
     { "name": "caps says the download limit is used up", "replies": [{ "status": 200, "body": "error501" }], "requests": ["caps"], "outcome": "refusedDownloadLimit" },
     { "name": "a key refusal sent with HTTP 403 is still a key refusal", "replies": [{ "status": 403, "body": "error100" }], "requests": ["caps"], "outcome": "refusedKey" },
     { "name": "HTTP 401 with no body is a key refusal", "replies": [{ "status": 401, "body": "empty" }], "requests": ["caps"], "outcome": "refusedKey" },
+    { "name": "HTTP 403 with only blank space is a key refusal", "replies": [{ "status": 403, "body": "blank" }], "requests": ["caps"], "outcome": "refusedKey" },
+    { "name": "HTTP 403 with a web page is a blocked connection, not a key problem", "replies": [{ "status": 403, "body": "html" }], "requests": ["caps"], "outcome": "blocked", "status": 403 },
+    { "name": "caps works but a web page turns the search away with HTTP 401", "replies": [{ "status": 200, "body": "capsBoth" }, { "status": 401, "body": "html" }], "requests": ["caps", "search"], "outcome": "blocked", "status": 401 },
+    { "name": "caps not offered and a web page turns the search away with HTTP 403", "replies": [{ "status": 200, "body": "error202" }, { "status": 403, "body": "html" }], "requests": ["caps", "search"], "outcome": "blocked", "status": 403 },
     { "name": "HTTP 429 is the request limit", "replies": [{ "status": 429, "body": "empty" }], "requests": ["caps"], "outcome": "refusedRequestLimit" },
     { "name": "caps not offered, so the search decides", "replies": [{ "status": 200, "body": "error202" }, { "status": 200, "body": "rssOne" }], "requests": ["caps", "search"], "outcome": "working" },
     { "name": "caps not offered and the search refuses the key", "replies": [{ "status": 200, "body": "error203" }, { "status": 200, "body": "error100" }], "requests": ["caps", "search"], "outcome": "refusedKey" },
@@ -62,7 +67,8 @@
     { "name": "caps works but the search times out", "replies": [{ "status": 200, "body": "capsBoth" }, { "failure": "timedOut" }], "requests": ["caps", "search"], "outcome": "timedOut" },
     { "name": "a cleartext address is refused before any request", "endpoint": "http://indexer.example/api", "replies": [], "requests": [], "outcome": "invalidAddress" },
     { "name": "an address with credentials is refused before any request", "endpoint": "https://user:pass@indexer.example/api", "replies": [], "requests": [], "outcome": "invalidAddress" },
-    { "name": "a blank key is refused before any request", "apiKey": "   ", "replies": [], "requests": [], "outcome": "missingKey" }
+    { "name": "a blank key is refused before any request", "apiKey": "   ", "replies": [], "requests": [], "outcome": "missingKey" },
+    { "name": "a key pasted with spaces around it is sent without them", "apiKey": "  fixture-key \n", "replies": [{ "status": 200, "body": "capsBoth" }, { "status": 200, "body": "rssOne" }], "requests": ["caps", "search"], "outcome": "working", "capabilities": "both", "sentKey": "fixture-key" }
   ],
   "copy": {
     "working": "Connected. Your API key works.",
@@ -77,6 +83,7 @@
     "notNewznab": "Something answered at this address, but it isn't a Newznab API. Check the address; it usually ends in /api.",
     "serverTrouble": "The indexer is having trouble right now (error {status}). Try again later.",
     "unexpectedAnswer": "The indexer gave an unexpected answer (error {status}). Check the address, or try again later.",
+    "blocked": "The indexer's site turned this connection away (error {status}). Check the address and API key. A VPN or network filter can also cause this.",
     "unreachable": "Couldn't reach this indexer. Check the address and your internet connection.",
     "timedOut": "The indexer took too long to answer. Try again in a moment.",
     "insecure": "Couldn't make a secure connection to this indexer. Check the address.",

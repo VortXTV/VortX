@@ -29,7 +29,7 @@ class NzbIndexerTestCopyTest {
             val text = resources[resourceName(key)] ?: error("missing string ${resourceName(key)}")
             val placeholder = when (key) {
                 "searchRefused", "refusedOther" -> "{code}"
-                "serverTrouble", "unexpectedAnswer" -> "{status}"
+                "serverTrouble", "unexpectedAnswer", "blocked" -> "{status}"
                 else -> "{seconds}"
             }
             assertEquals(key, copy.getString(key), text.replace("%1\$d", placeholder).replace("%1\$s", placeholder))
@@ -46,7 +46,7 @@ class NzbIndexerTestCopyTest {
             NzbIndexerTestOutcome.Refused(NzbIndexerRefusal.NotAllowed), NzbIndexerTestOutcome.Refused(NzbIndexerRefusal.ApiDisabled),
             NzbIndexerTestOutcome.Refused(NzbIndexerRefusal.RequestLimit), NzbIndexerTestOutcome.Refused(NzbIndexerRefusal.DownloadLimit),
             NzbIndexerTestOutcome.Refused(NzbIndexerRefusal.Other(900)), NzbIndexerTestOutcome.NotNewznab,
-            NzbIndexerTestOutcome.ServerTrouble(502), NzbIndexerTestOutcome.UnexpectedAnswer(418),
+            NzbIndexerTestOutcome.ServerTrouble(502), NzbIndexerTestOutcome.UnexpectedAnswer(418), NzbIndexerTestOutcome.Blocked(403),
             NzbIndexerTestOutcome.Unreachable, NzbIndexerTestOutcome.TimedOut, NzbIndexerTestOutcome.Insecure,
             NzbIndexerTestOutcome.Redirected, NzbIndexerTestOutcome.InvalidAddress, NzbIndexerTestOutcome.MissingKey,
         )

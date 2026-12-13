@@ -46,6 +46,9 @@ class NzbIndexerClientCapsTest {
             )
             val expectedRequests = scenario.getJSONArray("requests").strings()
             assertEquals("$name: requests", expectedRequests, urls.map { it.param("t") })
+            // Every request carries the key, trimmed: a key pasted with spaces around it still works.
+            val sentKey = scenario.optString("sentKey", defaults.getString("apiKey"))
+            assertTrue("$name: sends the key $sentKey as typed, trimmed", urls.all { it.param("apikey") == sentKey })
             assertEquals("$name: report lists its requests", expectedRequests, report.requests.map { it.wire })
             assertEquals("$name: outcome", scenario.getString("outcome"), report.outcome.key)
             assertEquals("$name: refusal code", scenario.optInteger("code"), report.outcome.code)
