@@ -298,11 +298,11 @@ function onKeydown(e: KeyboardEvent): void {
       if (editing) return; // native submit / on-screen keyboard
       e.preventDefault();
       e.stopPropagation();
-      // A held OK can outlive a redraw. Never let opening the chooser also pick
-      // a style, or let picking a style activate the returned Sources control.
+      // A held OK can outlive a redraw. The chooser, its opener and a source
+      // focused after Next each need a fresh press.
       if (e.repeat) {
         const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
-        if (el("source-badge-chooser") || action === "toggle-sources" || action === "show-filtered") return;
+        if (el("source-badge-chooser") || action === "toggle-sources" || action === "show-filtered" || action === "play-stream") return;
       }
       (document.activeElement as HTMLElement | null)?.click();
       return;
