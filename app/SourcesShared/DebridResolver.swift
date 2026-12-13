@@ -532,13 +532,24 @@ final class TorBoxUsenetJobLedger: @unchecked Sendable {
     struct Job: Sendable { var id: Int?; var waiting: Bool; var ready: Bool }
     private let lock = NSLock()
     private var jobs: [String: Job] = [:]
+    /// Claimed fallback downloads, whether or not TorBox has acknowledged their create yet.
     private var fallbackCreates: Set<String> = []
+    /// Claims an acknowledged create used up. Only these stay claimed for good.
+    private var spentFallbackCreates: Set<String> = []
 
     func job(_ key: String) -> Job? { lock.withLock { jobs[key] } }
     func setJob(_ key: String, _ job: Job?) { lock.withLock { jobs[key] = job } }
     func markNotWaiting(_ key: String) { lock.withLock { jobs[key]?.waiting = false } }
     /// True exactly once per NZB key: the first caller may start one TorBox download for it.
     func claimFallbackCreate(_ key: String) -> Bool { lock.withLock { fallbackCreates.insert(key).inserted } }
+    /// TorBox acknowledged a create for this key, so a claim on it is used up.
+    func spendFallbackCreate(_ key: String) {
+        lock.withLock { if fallbackCreates.contains(key) { spentFallbackCreates.insert(key) } }
+    }
+    /// Gives back a claim no acknowledged create used (the create failed, was refused, or never ran).
+    func releaseFallbackCreate(_ key: String) {
+        lock.withLock { if !spentFallbackCreates.contains(key) { fallbackCreates.remove(key) } }
+    }
 }
 
 /// TorBox USENET resolver. A DROP-IN TWIN of `TorBoxResolver`, pointed at TorBox's `/usenet/*` backend
@@ -578,7 +589,7 @@ actor TorBoxUsenetResolver {
     }
 
     private static func jobKey(nzbURL: String, knownHash: String?) -> String {
-        knownHash?.lowercased() ?? identifier(forNzbURL: nzbURL)
+        TorBoxUsenetWait.key(nzbURL: nzbURL, knownHash: knownHash)
     }
 
     func hasJob(nzbURL: String, knownHash: String?) -> Bool {
@@ -596,6 +607,12 @@ actor TorBoxUsenetResolver {
     /// way TorBox can fix. True only for the first caller, across resolver rebuilds for the same account.
     func claimFallbackCreate(nzbURL: String, knownHash: String?) -> Bool {
         jobs.claimFallbackCreate(Self.jobKey(nzbURL: nzbURL, knownHash: knownHash))
+    }
+
+    /// Gives back a claim from `claimFallbackCreate` unless a create TorBox acknowledged used it. The coordinator
+    /// calls this once the cloud leg ends, so a failed or refused create never uses up the one download.
+    func releaseFallbackCreate(nzbURL: String, knownHash: String?) {
+        jobs.releaseFallbackCreate(Self.jobKey(nzbURL: nzbURL, knownHash: knownHash))
     }
 
     /// md5 of an nzb link, TorBox's usenet cache identifier (the usenet twin of the torrent infohash).
@@ -619,8 +636,11 @@ actor TorBoxUsenetResolver {
     private struct Item: Decodable {
         let id: Int; let hash: String?; let downloadFinished: Bool?; let downloadPresent: Bool?; let downloadState: String?
         let files: [Cached.File]?
+        /// From 0 to 1, and seconds left. Read leniently: an odd value never fails the job read.
+        let progress: TorBoxUsenetWire.LenientNumber?
+        let eta: TorBoxUsenetWire.LenientNumber?
         enum CodingKeys: String, CodingKey {
-            case id, hash, files
+            case id, hash, files, progress, eta
             case downloadFinished = "download_finished", downloadPresent = "download_present"
             case downloadState = "download_state"
         }
@@ -657,42 +677,80 @@ actor TorBoxUsenetResolver {
     /// source provenance and never indexes the provider list.
     /// `knownHash` is the source's authoritative NZB md5 when the emitter had one (TorBox search results
     /// carry it); the md5-of-the-link fallback only matches when TorBox derived its key the same way.
+    /// `wait` is a viewer waiting for an uncached NZB: the resolve then follows the job up to the wait's limit,
+    /// publishing TorBox's progress, instead of the short bounded check. Its token stops the wait (Back) and
+    /// keeps the job, so the next play of the same release continues it.
     func resolve(nzbUrl: String, knownHash: String? = nil, fileMustInclude: String?, fileIdx: Int?, episode: DebridEpisode?,
                  allowCreate: Bool = true,
-                 ownerIsCurrent: @escaping @Sendable () async -> Bool = { true }) async throws -> URL {
+                 ownerIsCurrent: @escaping @Sendable () async -> Bool = { true },
+                 wait: TorBoxUsenetWait? = nil) async throws -> URL {
         try Task.checkCancellation()
+        if wait?.token.isStopped == true { throw CancellationError() }
         // Pure local validation cannot retire another caller's healthy pending cloud job.
         // Keep this outside the catch that clears admission after a real provider/selection failure.
-        let selector = try usenetFileSelector(fileMustInclude)
+        let selector: NSRegularExpression?
+        do { selector = try usenetFileSelector(fileMustInclude) } catch { wait?.onUpdate(.ended); throw error }
         let key = Self.jobKey(nzbURL: nzbUrl, knownHash: knownHash)
         do {
             return try await resolveJob(nzbURL: nzbUrl, key: key, selector: selector,
                                         fileIdx: fileIdx, episode: episode, allowCreate: allowCreate,
-                                        ownerIsCurrent: ownerIsCurrent)
+                                        ownerIsCurrent: ownerIsCurrent, wait: wait)
         } catch {
+            // Back ends the wait as a cancellation and keeps the job waiting for the next play.
+            if wait?.token.isStopped == true { throw CancellationError() }
+            let pending = (error as? DebridError) == .notReady
             // A real status/auth/selection failure must not leave a stale "still preparing" message.
             // Cancellation at the outer deadline retains a last-known pending job for same-ID Retry.
-            if (error as? DebridError) != .notReady, !(error is CancellationError), !Task.isCancelled {
+            if !pending, !(error is CancellationError), !Task.isCancelled {
                 jobs.markNotWaiting(key)
             }
+            // Still preparing has said so already. Otherwise the wait ends with TorBox's own verdict, or with none
+            // (TorBox never asked or unreachable, no matching file, the account changed, the play cancelled).
+            if !pending { wait?.onUpdate(Self.isTorBoxVerdict(error) ? .failed : .ended) }
             throw error
+        }
+    }
+
+    private static let jobFailed = "TorBox Usenet job failed"
+    private static let jobMissing = "TorBox Usenet job missing"
+    private static let createRefused = "TorBox rejected the Usenet create request"
+
+    /// TorBox's own verdict: a refused key, a failed or vanished job, or a refused request (a 4xx other than 429).
+    /// Not a dropped connection, a busy or failing TorBox, an unreadable reply, no matching file, TorBox never
+    /// asked, or the account changing under the wait.
+    private static func isTorBoxVerdict(_ error: Error) -> Bool {
+        switch error as? DebridError {
+        case .invalidKey:
+            return true
+        case .providerError(let detail):
+            if [jobFailed, jobMissing, createRefused].contains(detail) { return true }
+            guard detail.hasPrefix("HTTP "), let status = Int(detail.dropFirst("HTTP ".count)) else { return false }
+            return (400...499).contains(status) && status != 429
+        default:
+            return false
         }
     }
 
     private func resolveJob(nzbURL: String, key: String, selector: NSRegularExpression?, fileIdx: Int?,
                             episode: DebridEpisode?, allowCreate: Bool,
-                            ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> URL {
+                            ownerIsCurrent: @escaping @Sendable () async -> Bool,
+                            wait: TorBoxUsenetWait?) async throws -> URL {
         let started = Date()
         // 1. Adopt an existing job before creating one. Concurrent callers serialize only this step;
         // each caller keeps its own cancellation and file selector while polling the shared provider ID.
         let existing = try await ensureJob(nzbURL: nzbURL, key: key, allowCreate: allowCreate,
                                            ownerIsCurrent: ownerIsCurrent)
-        // 2. Poll the SAME ID, including on Retry after the first playback budget elapsed.
+        // 2. Poll the SAME ID, including on Retry after the first playback budget elapsed. A waiting viewer
+        // follows it with progress up to the wait's limit; everyone else gets the short bounded check.
         let id: Int
         let files: [DebridFile]
         if let existing, existing.ready, !(existing.files ?? []).isEmpty {
             id = existing.id
             files = (existing.files ?? []).map(file(from:))
+            wait?.onUpdate(.progress(TorBoxUsenetProgress.observe(state: existing.downloadState, progress: nil,
+                                                                  eta: nil, ready: true)))
+        } else if let wait {
+            (id, files) = try await waitForJob(key: key, wait: wait, ownerIsCurrent: ownerIsCurrent)
         } else {
             (id, files) = try await pollJob(key: key, ownerIsCurrent: ownerIsCurrent)
         }
@@ -707,6 +765,8 @@ actor TorBoxUsenetResolver {
         let url = try await requestDL(usenetId: id, fileId: pick.id)
         try await validateOwner(ownerIsCurrent)
         DebridProbe.log("usenet-cloud", "ready elapsed=\(DebridProbe.since(started))ms")
+        // The ready callback: the play link exists, so the screen can play now or offer to.
+        wait?.onUpdate(.ready)
         return url
     }
 
@@ -732,8 +792,8 @@ actor TorBoxUsenetResolver {
         if let item = try await fetchItem(hash: key) {
             try await validateOwner(ownerIsCurrent)
             let ready = item.ready && !(item.files ?? []).isEmpty
-            if ["failed", "error", "cancelled"].contains(item.downloadState?.lowercased() ?? "") {
-                throw DebridError.providerError("TorBox Usenet job failed")
+            if TorBoxUsenetProgress.isTerminalFailure(item.downloadState) {
+                throw DebridError.providerError(Self.jobFailed)
             }
             jobs.setJob(key, Job(id: item.id, waiting: !ready, ready: ready))
             DebridProbe.log("usenet-cloud", "adopt existing job ready=\(item.ready)")
@@ -750,8 +810,10 @@ actor TorBoxUsenetResolver {
             throw DebridError.providerError("Invalid Usenet create request")
         }
         let created: Envelope<Created> = try await send(request)
-        guard created.success else { throw DebridError.providerError("TorBox rejected the Usenet create request") }
+        guard created.success else { throw DebridError.providerError(Self.createRefused) }
         jobs.setJob(key, Job(id: created.data?.usenetId, waiting: true, ready: false))
+        // Only an acknowledged create uses up the one fallback download; a failed or refused one gives it back.
+        jobs.spendFallbackCreate(key)
         DebridProbe.log("usenet-cloud", "created job hasID=\(created.data?.usenetId != nil)")
         try await validateOwner(ownerIsCurrent)
         return nil
@@ -903,29 +965,127 @@ actor TorBoxUsenetResolver {
     private func pollJob(key: String, ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> (Int, [DebridFile]) {
         for attempt in 0..<pollAttempts {
             if attempt > 0 { try await Task.sleep(for: pollInterval) }
-            try await validateOwner(ownerIsCurrent)
-            let item: Item?
-            if let id = jobs.job(key)?.id {
-                item = try await fetchItem(id: id)
-            } else {
-                item = try await fetchItem(hash: key)
-            }
-            try await validateOwner(ownerIsCurrent)
-            if let item {
-                let ready = item.ready && !(item.files ?? []).isEmpty
-                jobs.setJob(key, Job(id: item.id, waiting: !ready, ready: ready))
-                if ready { return (item.id, (item.files ?? []).map(file(from:))) }
-                if ["failed", "error", "cancelled"].contains(item.downloadState?.lowercased() ?? "") {
-                    jobs.setJob(key, nil)
-                    throw DebridError.providerError("TorBox Usenet job failed")
-                }
-            } else if jobs.job(key)?.id != nil {
-                // A previously acknowledged ID that has disappeared is no longer resumable.
-                jobs.setJob(key, nil)
-            }
+            if let found = try await lookAtJob(key: key, ownerIsCurrent: ownerIsCurrent),
+               let files = found.files { return (found.item.id, files) }
         }
         DebridProbe.log("usenet-cloud", "pending after bounded poll; job retained for Retry")
         throw DebridError.notReady
+    }
+
+    /// Looks a job that cannot be found up this many times in a row (about half a minute) before the wait gives
+    /// up on it: TorBox lists a new job within seconds, so a longer absence means it was removed.
+    private static let missingLooksBeforeGivingUp = 10
+    /// A busy TorBox (429), a TorBox server error, or a dropped connection: worth another look within the
+    /// schedule's offline grace. A refused key, a failed job, an owner change or a cancellation never is.
+    private static func isBlip(_ error: Error) -> Bool {
+        if error is CancellationError || Task.isCancelled { return false }
+        if let urlError = error as? URLError { return urlError.code != .cancelled }
+        guard case .providerError(let detail) = error as? DebridError, detail.hasPrefix("HTTP "),
+              let status = Int(detail.dropFirst("HTTP ".count)) else { return false }
+        return status == 429 || (500...599).contains(status)
+    }
+
+    /// Follows the job while a viewer waits: TorBox's progress on every look, an immediate stop on Back (the job
+    /// stays in the account and in the ledger), and the job kept when the wait's limit passes. The looks run in a
+    /// child task so Back ends a pause between looks at once rather than after it.
+    private func waitForJob(key: String, wait: TorBoxUsenetWait,
+                            ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> (Int, [DebridFile]) {
+        let looking = Task { try await self.followJob(key: key, wait: wait, ownerIsCurrent: ownerIsCurrent) }
+        let handler = wait.token.onStop { looking.cancel() }
+        defer { wait.token.removeHandler(handler) }
+        do {
+            return try await withTaskCancellationHandler {
+                try await looking.value
+            } onCancel: {
+                looking.cancel()
+            }
+        } catch {
+            if wait.token.isStopped { throw CancellationError() }
+            throw error
+        }
+    }
+
+    private func followJob(key: String, wait: TorBoxUsenetWait,
+                           ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> (Int, [DebridFile]) {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: wait.limit)
+        var looks = 0
+        var missing = 0
+        // When the current run of failed looks began. A spell offline or a busy TorBox is ridden out for the
+        // schedule's grace, however many looks fail in it; the job is never given up for it.
+        var offlineSince: ContinuousClock.Instant?
+        var last: TorBoxUsenetProgress?
+        repeat {
+            if looks > 0 {
+                let remaining = clock.now.duration(to: deadline)
+                guard remaining > .zero else { break }
+                try await Task.sleep(for: Swift.min(wait.schedule.pause(after: looks), remaining))
+            }
+            let found: (item: Item, progress: TorBoxUsenetProgress, files: [DebridFile]?)?
+            do {
+                found = try await lookAtJob(key: key, ownerIsCurrent: ownerIsCurrent)
+                offlineSince = nil
+            } catch let error where Self.isBlip(error) {
+                looks += 1
+                let since = offlineSince ?? clock.now
+                offlineSince = since
+                DebridProbe.log("usenet-cloud", "look \(looks) unanswered reason=\(DebridProbe.usenetFailure(error))")
+                // Still unanswered after the grace: TorBox keeps the job, so this ends as still preparing, never
+                // as a TorBox failure, and the next play continues the same job.
+                if since.duration(to: clock.now) >= wait.schedule.offlineGrace {
+                    DebridProbe.log("usenet-cloud", "unanswered for the offline grace after \(looks) looks; job retained")
+                    wait.onUpdate(.stillPreparing(last))
+                    throw DebridError.notReady
+                }
+                continue
+            }
+            looks += 1
+            guard let found else {
+                missing += 1
+                if missing >= Self.missingLooksBeforeGivingUp {
+                    jobs.setJob(key, nil)
+                    DebridProbe.log("usenet-cloud", "job not found after \(looks) looks")
+                    throw DebridError.providerError(Self.jobMissing)
+                }
+                continue
+            }
+            missing = 0
+            last = found.progress
+            wait.onUpdate(.progress(found.progress))
+            if let files = found.files { return (found.item.id, files) }
+        } while clock.now < deadline
+        DebridProbe.log("usenet-cloud", "pending at the wait limit after \(looks) looks; job retained")
+        wait.onUpdate(.stillPreparing(last))
+        throw DebridError.notReady
+    }
+
+    /// One look at the job, by its acknowledged ID or else by hash. Records it in the ledger, retires a failed or
+    /// vanished job, and returns the files once it is ready to play. Nil when TorBox does not list it.
+    private func lookAtJob(key: String, ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws
+        -> (item: Item, progress: TorBoxUsenetProgress, files: [DebridFile]?)? {
+        try await validateOwner(ownerIsCurrent)
+        let item: Item?
+        if let id = jobs.job(key)?.id {
+            item = try await fetchItem(id: id)
+        } else {
+            item = try await fetchItem(hash: key)
+        }
+        try await validateOwner(ownerIsCurrent)
+        guard let item else {
+            // A previously acknowledged ID that has disappeared is no longer resumable.
+            if jobs.job(key)?.id != nil { jobs.setJob(key, nil) }
+            return nil
+        }
+        let ready = item.ready && !(item.files ?? []).isEmpty
+        jobs.setJob(key, Job(id: item.id, waiting: !ready, ready: ready))
+        let progress = TorBoxUsenetProgress.observe(state: item.downloadState, progress: item.progress?.value,
+                                                    eta: item.eta?.value, ready: ready)
+        if ready { return (item, progress, (item.files ?? []).map(file(from:))) }
+        if progress.stage == .failed {
+            jobs.setJob(key, nil)
+            throw DebridError.providerError(Self.jobFailed)
+        }
+        return (item, progress, nil)
     }
 
     // MARK: HTTP (Bearer auth, same contract as TorBoxResolver.send)
@@ -1689,10 +1849,12 @@ actor DebridCoordinator {
     /// Resolve a usenet stream (nzb link) to a direct HTTPS URL via the TorBox usenet backend. Throws
     /// `.noKey` when no TorBox key is configured, so the bounded resolve below collapses it to `nil`.
     /// `knownHash` = the stream's authoritative NZB md5 when its emitter carried one (nil otherwise).
+    /// `wait` = a viewer waiting for an uncached NZB (an explicit play only); nil keeps the bounded check.
     func resolveUsenet(nzbUrl: String, knownHash: String? = nil, fileMustInclude: String?, fileIdx: Int?, episode: DebridEpisode?,
                        allowCreate: Bool = true,
                        expectedCapture: CredentialScopeRegistry.Capture, expectedRevision: UInt64,
-                       inheritedNativeOwner: UsenetLocalResolver.NativeOwner? = nil) async throws -> URL {
+                       inheritedNativeOwner: UsenetLocalResolver.NativeOwner? = nil,
+                       wait: TorBoxUsenetWait? = nil) async throws -> URL {
         // The log names the owner check that stopped the cloud leg (fixed labels only).
         let nativeOwnerFailure: @Sendable () async -> String? = {
             guard let failed = await inheritedNativeOwner?.failedCheck() else { return nil }
@@ -1731,7 +1893,8 @@ actor DebridCoordinator {
                             return false
                         }
                         return await nativeOwnerFailure() == nil
-                    }
+                    },
+                    wait: wait
                 )
             }
         } catch {
@@ -1793,11 +1956,17 @@ extension DebridCoordinator {
     /// Resolve a user-selected NZB without the cache gate that intentionally keeps unattended candidate
     /// selection fast.  Messages are stable and actionable, and deliberately contain no host, URL, or
     /// credential material. `titleID` is the source list's title, so an indexer refusal can demote that
-    /// indexer's rows for it; `torBoxCachedUsenetURLs` is the source list's TorBox cached marker.
+    /// indexer's rows for it; `torBoxCachedUsenetURLs` is the source list's TorBox cached marker. `wait` lets the
+    /// viewer wait for an uncached NZB on TorBox with live progress (`TorBoxUsenetWaitBoard.begin`); without it
+    /// TorBox gets the short bounded check.
     func resolveExplicitUsenetPlayback(for stream: CoreStream,
                                        episode: DebridEpisode? = nil,
                                        titleID: String? = nil,
-                                       torBoxCachedUsenetURLs: Set<String>? = nil) async -> ExplicitUsenetResolution {
+                                       torBoxCachedUsenetURLs: Set<String>? = nil,
+                                       wait: TorBoxUsenetWait? = nil) async -> ExplicitUsenetResolution {
+        // Every way out ends the wait, so no row keeps showing it: the viewer's own providers played it, TorBox was
+        // never asked, the account changed. The board keeps a final word TorBox already gave.
+        defer { wait?.onUpdate(.ended) }
         guard stream.isUsenet else {
             return .unsupported("This source is not an NZB stream.")
         }
@@ -1828,11 +1997,19 @@ extension DebridCoordinator {
                                               waitForLocalUsenetNode: true,
                                               usenetResolveTimeout: .seconds(35),
                                               nativeOwner: nativeOwner,
-                                              permitsUsenetFallbackCreate: true) {
+                                              permitsUsenetFallbackCreate: true,
+                                              usenetWait: wait) {
             return .ready(ref)
         }
         guard !Task.isCancelled else { return .failed("NZB playback was cancelled.") }
         let nzb = TorBoxUsenetCacheGate.preferredNZB(stream.usenetURLs, confirmed: nil, marked: torBoxCachedUsenetURLs)
+        // Back while waiting: nothing else is tried. Only a job TorBox holds carries on in the account.
+        if wait?.token.isStopped == true {
+            let held: Bool
+            if let nzb { held = await torboxUsenet?.hasJob(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true }
+            else { held = false }
+            return .failed(held ? TorBoxUsenetWait.stoppedMessage : TorBoxUsenetWait.stoppedBeforeJobMessage)
+        }
         // The NZB the own providers last tried, which keys their failure reason.
         let localNZB: String?
         #if VORTX_NO_EMBEDDED_SERVER
@@ -1861,6 +2038,7 @@ extension DebridCoordinator {
             let revision = latestCredentialRevision
             let waiting = await torboxUsenet?.isWaiting(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true
             if waiting, !Task.isCancelled, isCurrent(capture, revision: revision) {
+                if wait != nil { return .failed(TorBoxUsenetWait.stillPreparingMessage) }
                 return .failed("TorBox is still preparing this NZB. Select this source again to check the same download without starting it over.")
             }
         }
@@ -1959,6 +2137,8 @@ extension DebridCoordinator {
     ///   - permitsUsenetFallbackCreate: an explicit tap only. When the viewer's own providers fail in a way
     ///     TorBox can fix, TorBox may start one download for this NZB (once per account, never for an
     ///     indexer refusal). Unattended picks and recovery never start one.
+    ///   - usenetWait: an explicit tap only. A viewer waiting for an uncached NZB on TorBox, which gives the
+    ///     TorBox leg the wait's own limit instead of `usenetResolveTimeout`. Unattended picks never pass one.
     @MainActor func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil,
                              confirmedCachedHashes: Set<String>? = nil,
                              confirmedUsenetURLs: Set<String>? = nil,
@@ -1966,14 +2146,15 @@ extension DebridCoordinator {
                              waitForLocalUsenetNode: Bool = false,
                              usenetResolveTimeout: Duration = DebridCoordinator.resolveTimeout,
                              excludingUsenetRoutes: Set<DebridUsenetRoute> = [],
-                             permitsUsenetFallbackCreate: Bool = false) async -> DebridPlaybackRef? {
+                             permitsUsenetFallbackCreate: Bool = false,
+                             usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
         let nativeOwner = UsenetLocalResolver.captureNativeOwner()
         return await resolvePlaybackRef(for: stream, episode: episode,
             confirmedCachedHashes: confirmedCachedHashes, confirmedUsenetURLs: confirmedUsenetURLs,
             torBoxCachedUsenetURLs: torBoxCachedUsenetURLs,
             waitForLocalUsenetNode: waitForLocalUsenetNode, usenetResolveTimeout: usenetResolveTimeout,
             excludingUsenetRoutes: excludingUsenetRoutes, nativeOwner: nativeOwner,
-            permitsUsenetFallbackCreate: permitsUsenetFallbackCreate)
+            permitsUsenetFallbackCreate: permitsUsenetFallbackCreate, usenetWait: usenetWait)
     }
 
     /// Provider/cache work stays on this actor. Only immutable authority crosses from the entry.
@@ -1985,7 +2166,8 @@ extension DebridCoordinator {
                              usenetResolveTimeout: Duration = DebridCoordinator.resolveTimeout,
                              excludingUsenetRoutes: Set<DebridUsenetRoute> = [],
                              nativeOwner: UsenetLocalResolver.NativeOwner,
-                             permitsUsenetFallbackCreate: Bool = false) async -> DebridPlaybackRef? {
+                             permitsUsenetFallbackCreate: Bool = false,
+                             usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
         let selectionEpisode = episode.map {
             DebridEpisode(
                 season: $0.season, episode: $0.episode,
@@ -2123,17 +2305,28 @@ extension DebridCoordinator {
             #if !VORTX_NO_EMBEDDED_SERVER
             // Own providers failed in a way TorBox can fix (timeout, incomplete or damaged NZB, unsupported
             // archive): an explicit tap may start ONE TorBox download for this NZB, never for an indexer refusal.
+            // Only a create TorBox acknowledges uses it up; the claim is handed back below otherwise.
+            var claimedFallbackCreate = false
             if !allowCloudCreate, permitsUsenetFallbackCreate, !resumingCloudJob,
                let localFailureReason, UsenetLocalFailure.cloudCanRecover(localFailureReason),
                await resolverAtCapture?.claimFallbackCreate(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true {
                 allowCloudCreate = true
+                claimedFallbackCreate = true
                 DebridProbe.log("usenet-cloud", "one download allowed after local reason=\(localFailureReason)")
             }
-            guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else { return nil }
+            guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else {
+                if claimedFallbackCreate {
+                    await resolverAtCapture?.releaseFallbackCreate(nzbURL: nzb, knownHash: stream.usenetKnownHash)
+                }
+                return nil
+            }
             if !allowCloudCreate, !resumingCloudJob { usenetCloudCreateWithheld.insert(nzb) }
             #endif
             let allowCreate = allowCloudCreate
             let fallbackOwner = nativeFallbackOwner
+            // A waiting viewer gets the wait's own limit (TorBox's job keeps the authority on progress), plus room
+            // to mint the link once it is ready. Everyone else keeps the caller's bounded deadline.
+            let cloudDeadline = usenetWait.map { Swift.max(usenetResolveTimeout, $0.limit + .seconds(30)) } ?? usenetResolveTimeout
             let started = Date()
             let result = await withTaskGroup(of: DebridPlaybackRef?.self) { group in
                 group.addTask {
@@ -2142,7 +2335,7 @@ extension DebridCoordinator {
                             nzbUrl: nzb, knownHash: knownHash, fileMustInclude: mustInclude,
                             fileIdx: fileIdx, episode: selectionEpisode, allowCreate: allowCreate,
                             expectedCapture: usenetCapture, expectedRevision: usenetRevision,
-                            inheritedNativeOwner: fallbackOwner
+                            inheritedNativeOwner: fallbackOwner, wait: usenetWait
                         )
                     // Usenet is a plain direct link: no infoHash / torrentId to carry (no reresolve fast
                     // path), so the ref's torrent fields are nil. The `url` alone lets the player open it.
@@ -2155,7 +2348,7 @@ extension DebridCoordinator {
                     }
                 }
                 group.addTask {
-                    do { try await Task.sleep(for: usenetResolveTimeout) } catch { return nil }
+                    do { try await Task.sleep(for: cloudDeadline) } catch { return nil }
                     DebridProbe.log("usenet-cloud", "resolve deadline elapsed=\(DebridProbe.since(started))ms")
                     return nil   // timeout sentinel
                 }
@@ -2163,6 +2356,12 @@ extension DebridCoordinator {
                 group.cancelAll()
                 return first
             }
+            #if !VORTX_NO_EMBEDDED_SERVER
+            // The cloud leg has ended. A claim no acknowledged create used (refused, failed, or never sent) goes back.
+            if claimedFallbackCreate {
+                await resolverAtCapture?.releaseFallbackCreate(nzbURL: nzb, knownHash: stream.usenetKnownHash)
+            }
+            #endif
             guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else { return nil }
             if let fallbackOwner, !(await fallbackOwner.isCurrent()) { return nil }
             return result
