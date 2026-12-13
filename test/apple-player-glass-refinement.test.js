@@ -37,14 +37,26 @@ test("large bottom scrims are one policy with existing accessibility and reduced
 });
 
 test("time-label protection hugs actual text before fixed widths, leaving the timeline uncovered", () => {
+    // Both layouts show the cycling label leaf; it protects the label and its credits line, and the clock under
+    // the top bar keeps the same protection.
     const timeline = section(player, "private struct PlayerBottomTimeline:", "/// Delayed, local erasure");
-    assert.equal((timeline.match(/vortxPlayerTimeLabelProtection/g) || []).length, 4,
-        "touch and desktop branches protect duration and Ends-at labels");
+    const cycling = section(player, "private struct PlayerCyclingTimeLabel: View", "private struct PlayerClockReadout: View");
+    assert.equal((timeline.match(/PlayerCyclingTimeLabel\(clock: clock, readout: readout\)/g) || []).length, 2,
+        "touch and desktop branches show the cycling time label");
+    assert.equal((cycling.match(/vortxPlayerTimeLabelProtection/g) || []).length, 2,
+        "the cycling label and its credits line keep the protection");
+    const clockReadout = section(player, "private struct PlayerClockReadout: View", "private struct PlayerHoldSpeedPill: View");
+    assert(clockReadout.includes(".vortxPlayerTimeLabelProtection()"), "the clock keeps the protection");
     const clockLabel = section(player, "private struct PlayerTimeLabel:", "private struct PlayerClockSlider:");
     assert(clockLabel.includes('.vortxPlayerTimeLabelProtection()\n            .opacity(!showWhenPositive'),
         "LIVE zero-time opacity must hide the text and its protection together");
     const tvTimeline = section(tv, "private var trickplayControls:", "private func trickplayStatusBubble(");
-    assert.equal((tvTimeline.match(/vortxPlayerTimeLabelProtection/g) || []).length, 3);
+    // The elapsed time stays in the row; the cycling label and its credits line live in their own leaf.
+    const tvLabel = section(tv, "private struct TVPlayerTimeLabel: View", "private struct TVPlayerClock: View");
+    assert.equal((tvTimeline.match(/vortxPlayerTimeLabelProtection/g) || []).length, 1);
+    assert.equal((tvLabel.match(/vortxPlayerTimeLabelProtection/g) || []).length, 2,
+        "TV cycling label and its credits line keep the protection");
+    assert(tvTimeline.includes("TVPlayerTimeLabel("), "TV timeline renders the cycling label leaf");
     assert(tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                        .frame(width: sideWidth, alignment: .leading)'),
         "TV elapsed-time capsule must hug text before its fixed layout width");
     assert(!tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                .frame(maxHeight: .infinity'),

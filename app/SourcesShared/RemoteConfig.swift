@@ -286,6 +286,9 @@ struct RemoteConfigData: Decodable {
         }
         let sourceOrderComparison: OptionalSwitch?
         let usenetSegmentHealth: OptionalSwitch?
+        // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
+        // Settings); a remote false stops it on every Apple TV without a build. Android reads the same key.
+        let ambientScreen: Bool?
     }
     struct Player: Decodable {
         struct ReadAhead: Decodable {
@@ -1118,6 +1121,7 @@ actor RemoteConfig {
             put("bingePrefetchHandoff", f.bingePrefetchHandoff)
             put("sourceOrderComparison", f.sourceOrderComparison?.value)
             put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
+            put("ambientScreen", f.ambientScreen)
         }
 
         return ResolvedConfig(

@@ -14,6 +14,8 @@
 // Trailer affordance and falls back to the YouTube iframe embed (if the meta carries a YouTube id) rather
 // than ever showing a broken player.
 
+import { getSettings } from "./settings";
+
 const TRAILER_BACKEND = "https://trailer.vortx.tv";
 
 /** The 2-letter subtag of a BCP-47-ish tag ("en-US" -> "en", "pt_BR" -> "pt"), or "" when empty. */
@@ -21,10 +23,12 @@ function langSubtag(lang: string): string {
   return (lang || "").toLowerCase().split(/[-_]/)[0].slice(0, 2);
 }
 
-/** The user's chosen trailer language: their playback (audio) language preference if set, else the browser
- *  UI language, else English. The web client has no separate "app language" knob, so the chosen audio
- *  language is the closest twin of the native app's trailer-language preference; en is the final fallback. */
-export function userTrailerLang(audioLang: string | undefined): string {
+/** The trailer language: the Trailer language setting when one is chosen (the apps' stremiox.trailerLanguage),
+ *  else the playback (audio) language, else the browser UI language, else English. The web has no separate
+ *  "app language", so with no trailer language chosen the audio language stands in for it. */
+export function userTrailerLang(audioLang: string | undefined, trailerLanguage: string = getSettings().trailerLanguage): string {
+  const picked = langSubtag(trailerLanguage);
+  if (picked) return picked;
   const chosen = langSubtag(audioLang ?? "");
   if (chosen) return chosen;
   const nav =

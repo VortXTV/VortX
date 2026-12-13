@@ -188,6 +188,16 @@ struct iOSSettingsView: View {
     /// guard and the binge-boundary guard in PlayerScreen (and TVPlayerView, same key), so playback never
     /// pauses to ask and auto-advance always proceeds straight through.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
+    /// Time label, Show clock and Hold to speed up: kept on this device under the same keys as Apple TV, Android
+    /// and the web (PlayerTimeLabel.swift).
+    @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+    @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
+    @AppStorage(PlayerTimeLabelCore.Keys.holdSpeed) private var holdSpeed = PlayerTimeLabelCore.defaultHoldSpeed
+    /// Use a game controller: a controller's buttons in the player. Off by default and kept on this device under the
+    /// same key as Android and the web (ControllerActionTable). The description names the buttons of the
+    /// controller in use, read when it shows and whenever a controller connects or disconnects.
+    @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
+    @State private var controllerFamily: ControllerGlyphFamily?
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
     /// Auto-delete watched downloads: when ON, a completed download whose title crosses the watched
     /// threshold is removed to reclaim space. Default OFF. Read by DownloadManager at its watched-state tick.
@@ -214,6 +224,7 @@ struct iOSSettingsView: View {
     // Backup & Restore: carry local settings across the StremioX -> VortX move (see SettingsBackup).
     @State private var showBackupExporter = false
     @State private var showBackupImporter = false
+    @State private var badgeImportViewer: SourceBadgeViewer?
     @State private var backupDocument: BackupDocument?
     @State private var backupAlert: BackupAlert?
     // Library import/export: carry a profile's saved titles + watch progress to another device or
@@ -332,7 +343,8 @@ struct iOSSettingsView: View {
                     do {
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                        let count = try SettingsBackup.restore(from: try Data(contentsOf: url))
+                        let badgeOwner = badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer)
+                        let count = try SettingsBackup.restore(from: try Data(contentsOf: url), badgeOwnerPrefix: badgeOwner)
                         // The restore only wrote UserDefaults, which no live store observes (UserDefaults KVO
                         // does not fire for our dotted keys), so re-read the init-once caches here. Without it
                         // the restored theme / rails / catalog prefs / playlists stay invisible AND the stale
@@ -340,6 +352,9 @@ struct iOSSettingsView: View {
                         // The imported profile roster owns catalog order. Reload it before the flat
                         // discovery projections so a stale live profile cannot overwrite the restore.
                         ProfileStore.shared.reloadFromDefaults()
+                        if badgeOwner != nil, badgeOwner == badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer) {
+                            profiles.removeDeletedSourceBadgeChoices()
+                        }
                         SettingsBackup.reloadLiveStores()
                         backupAlert = BackupAlert(title: String(localized: "Restore Complete"),
                             message: "\(count) settings restored. Relaunch the app to apply everything.")
@@ -790,7 +805,7 @@ struct iOSSettingsView: View {
                 }
                 Button {
                     do {
-                        backupDocument = BackupDocument(data: try SettingsBackup.makeBackup())
+                        backupDocument = try BackupDocument.settings()
                         showBackupExporter = true
                     } catch {
                         backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
@@ -983,6 +998,35 @@ struct iOSSettingsView: View {
                     ForEach([2, 3, 4, 5, 6, 8, 10], id: \.self) { Text("\($0)").tag($0) }
                 }
             }
+            Picker(PlayerTimeChrome.text("SETTING_TIME_LABEL"), selection: Binding(
+                get: { PlayerTimeLabelCore.parseTimeLabelMode(timeLabelModeRaw).rawValue },
+                set: { timeLabelModeRaw = $0 })) {
+                ForEach(PlayerTimeLabelCore.Mode.allCases, id: \.self) { mode in
+                    Text(PlayerTimeChrome.modeTitle(mode)).tag(mode.rawValue)
+                }
+            }
+            Text(PlayerTimeChrome.text("SETTING_TIME_LABEL_DESCRIPTION"))
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle(PlayerTimeChrome.text("SETTING_CLOCK"), isOn: $showPlayerClock)
+                .tint(Theme.Palette.accent)
+            Text(PlayerTimeChrome.text("SETTING_CLOCK_DESCRIPTION"))
+                .font(.caption).foregroundStyle(.secondary)
+            Picker(PlayerTimeChrome.text("SETTING_HOLD_SPEED"), selection: Binding(
+                get: { PlayerTimeLabelCore.parseHoldSpeed(holdSpeed) },
+                set: { holdSpeed = $0 })) {
+                ForEach(PlayerTimeLabelCore.holdSpeedChoices, id: \.self) { speed in
+                    Text(PlayerTimeLabelCore.holdPill(speed).text).tag(speed)
+                }
+            }
+            Text(PlayerTimeChrome.text("SETTING_HOLD_SPEED_DESCRIPTION"))
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle(PlayerControllerCopy.toggleLabel, isOn: $controllerEnabled)
+                .tint(Theme.Palette.accent)
+            Text(PlayerControllerCopy.description(family: controllerFamily, platform: .apple))
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityLabel(PlayerControllerCopy.description(family: controllerFamily, platform: .apple, spoken: true))
+                .onAppear { controllerFamily = PlayerControllerPad.connectedFamily() }
+                .onReceive(PlayerControllerPad.changes) { _ in controllerFamily = PlayerControllerPad.connectedFamily() }
             #if os(iOS)
             Toggle("Landscape in player", isOn: $autoLandscapeInPlayer)
                 .tint(Theme.Palette.accent)
@@ -1353,6 +1397,7 @@ struct iOSSettingsView: View {
             }
             Text("Hides sources whose file name matches the title or episode you opened less than this. Sources without a file name are kept, and a title never loses every source.")
                 .font(.footnote).foregroundStyle(.secondary)
+            SourceBadgeSettings()
             // Compact source rows (#117): display-only, hides the raw release-name line under each source
             // so a row reads as "2160p · Remux · DV · 12.4 GB" from the parsed badges + tags.
             Toggle("Compact source rows", isOn: $compactStreamLabels).tint(Theme.Palette.accent)
@@ -2227,7 +2272,7 @@ struct iOSSettingsView: View {
         Section {
             Button {
                 do {
-                    backupDocument = BackupDocument(data: try SettingsBackup.makeBackup())
+                    backupDocument = try BackupDocument.settings()
                     showBackupExporter = true
                 } catch {
                     backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
@@ -2236,6 +2281,7 @@ struct iOSSettingsView: View {
                 Label("Create Backup", systemImage: "arrow.up.doc")
             }
             Button {
+                badgeImportViewer = profiles.sourceBadgeViewer
                 showBackupImporter = true
             } label: {
                 Label("Restore from Backup", systemImage: "arrow.down.doc")
@@ -2410,7 +2456,8 @@ private enum SettingsSearchSection: CaseIterable {
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
                                 "trickplay", "autoplay trailers", "trailer language", "default volume",
                                 "auto-add watched", "landscape", "background playback", "keep playing", "play in",
-                                "external player", "still watching", "idle"]
+                                "external player", "still watching", "idle", "time label", "time left", "ends at",
+                                "clock", "hold to speed up", "hold speed"] + PlayerControllerCopy.searchTerms
         case .downloads:
             let terms = ["downloads", "auto-delete", "delete watched", "offline", "storage", "reclaim space"]
             #if os(macOS)
@@ -2421,6 +2468,7 @@ private enum SettingsSearchSection: CaseIterable {
         case .notifications: return ["new episode alerts", "episode", "notification"]
         case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
+                               "badge style", "plain", "tinted", "badge colours",
                                "compact source rows", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "server log", "restart", "embedded", "node", "lan", "share",
@@ -2498,12 +2546,24 @@ private enum MacSettingsCategory: String, CaseIterable, Identifiable {
 struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
     var data: Data
+    private var badgeOwner: CredentialScopeRegistry.OwnerMark?
     init(data: Data) { self.data = data }
+
+    @MainActor static func settings() throws -> BackupDocument {
+        let owner = CredentialScopeRegistry.shared.ownerMark()
+        let viewer = ProfileStore.shared.sourceBadgeViewer
+        var document = BackupDocument(data: try SettingsBackup.makeBackup(badgeOwnerPrefix: viewer?.prefix))
+        if viewer != nil { document.badgeOwner = owner }
+        return document
+    }
     init(configuration: ReadConfiguration) throws {
         data = configuration.file.regularFileContents ?? Data()
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
+        if let badgeOwner, !CredentialScopeRegistry.shared.isSameOwner(badgeOwner) {
+            return FileWrapper(regularFileWithContents: try SettingsBackup.withoutSourceBadges(data))
+        }
+        return FileWrapper(regularFileWithContents: data)
     }
 }
 

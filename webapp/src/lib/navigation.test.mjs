@@ -92,3 +92,20 @@ test("a vortx.tv watch path is moved into the hash before the first route render
   const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
   assert.ok(main.indexOf("adoptWatchPath(location, history)") < main.indexOf("onRouteChange("));
 });
+
+test("a title route swapped in place changes the address without a new history entry", async () => {
+  const { replaceRoute } = await import("./router.ts");
+  const saved = globalThis.history;
+  const calls = [];
+  try {
+    globalThis.history = { replaceState: (...args) => calls.push(args) };
+    replaceRoute({ name: "detail", type: "series", id: "tt1", season: 2, episode: 3 });
+    replaceRoute({ name: "detail", type: "movie", id: "a/b" });
+    assert.deepEqual(calls, [[null, "", "#/watch/series/tt1?s=2&e=3"], [null, "", "#/detail/movie/a%2Fb"]]);
+    // A browser that refuses the change keeps the page working.
+    globalThis.history = { replaceState() { throw new Error("denied"); } };
+    assert.doesNotThrow(() => replaceRoute({ name: "home" }));
+  } finally {
+    globalThis.history = saved;
+  }
+});

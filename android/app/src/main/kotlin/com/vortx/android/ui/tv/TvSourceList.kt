@@ -1,5 +1,9 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.ui.badges.SourceBadgeChooser
+import com.vortx.android.ui.badges.SourceBadgeList
+import com.vortx.android.ui.badges.LocalBadgeArt
+import com.vortx.android.ui.badges.SourceBadge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -29,6 +34,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import com.vortx.android.ui.components.sourceAuthoredText
+import com.vortx.android.ui.components.TorBoxWaitRows
+import com.vortx.android.ui.components.rememberTorBoxWaitWords
+import com.vortx.android.ui.components.torBoxWaitIcon
+import com.vortx.android.ui.components.torBoxWaitTint
+import com.vortx.android.debrid.TorBoxUsenetWaitPresentation
+import com.vortx.android.debrid.TorBoxWaitAction
+import com.vortx.android.debrid.TorBoxWaitRow
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
 import com.vortx.android.ui.components.sourceRowSpokenLabel
 import com.vortx.android.ui.components.sourceRowSpokenRelease
 import androidx.compose.runtime.getValue
@@ -116,7 +134,10 @@ fun TvSourceList(
     onDownload: (StreamSource) -> Unit,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
-) {
+    playbackPending: Boolean = false,
+    /** TorBox waits by release key; each shows under its source row. */
+    torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
+) = CompositionLocalProvider(LocalTorBoxWaitRows provides torBoxWaits) {
     when (val s = streamsState) {
         is UiState.Loading -> Text(
             text = "Finding sources…",
@@ -126,27 +147,29 @@ fun TvSourceList(
             text = s.message,
             style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger),
         )
-        is UiState.Success -> TvSourceListContent(
-            groups = s.data,
-            releases = releases,
-            quickFilterScope = quickFilterScope,
-            currentCacheRevision = currentCacheRevision,
-            best = best,
-            resolving = resolving,
-            failure = failure,
-            downloadNotice = downloadNotice,
-            sort = sort,
-            onSortChange = onSortChange,
-            audioLanguageHint = audioLanguageHint,
-            onAudioLanguageHintChange = onAudioLanguageHintChange,
-            pin = pin,
-            entryNoun = entryNoun,
-            onPlay = onPlay,
-            onPlayWithEngine = onPlayWithEngine,
-            onDownload = onDownload,
-            onPin = onPin,
-            onUnpin = onUnpin,
-        )
+        is UiState.Success -> SourceBadgeList(tv = true, playbackPending = playbackPending) {
+            TvSourceListContent(
+                groups = s.data,
+                releases = releases,
+                quickFilterScope = quickFilterScope,
+                currentCacheRevision = currentCacheRevision,
+                best = best,
+                resolving = resolving,
+                failure = failure,
+                downloadNotice = downloadNotice,
+                sort = sort,
+                onSortChange = onSortChange,
+                audioLanguageHint = audioLanguageHint,
+                onAudioLanguageHintChange = onAudioLanguageHintChange,
+                pin = pin,
+                entryNoun = entryNoun,
+                onPlay = onPlay,
+                onPlayWithEngine = onPlayWithEngine,
+                onDownload = onDownload,
+                onPin = onPin,
+                onUnpin = onUnpin,
+            )
+        }
     }
 }
 
@@ -235,6 +258,7 @@ private fun TvSourceListContent(
     // A late section jump adds at most one 40-row window to the normal global render budget.
     val items = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { tvSortedStreamsInGroup(it, sort) }
     val shownRows = items.count { it is TvSourceItem.Row }
+    SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving)
     val expandableTotal = facetGroups.mapIndexed { index, group ->
         if (tvSourceGroupKey(group, index) in collapsed) 0 else group.streams.size
     }.sum()
@@ -408,6 +432,20 @@ private fun TvSourceResultsList(
     modifier: Modifier,
 ) {
     val colors = VortXTheme.colors
+    // A TorBox wait shows under the row the viewer pressed for it, and the remote moves to Stop waiting once a wait.
+    val waits = LocalTorBoxWaitRows.current
+    var waitAnchor by remember { mutableStateOf<TvTorBoxWaitAnchor?>(null) }
+    val waitFocus = remember { TvTorBoxWaitFocus() }
+    LaunchedEffect(waits.rows) { waitFocus.settle(waits.rows) }
+    val listedAnchor = remember(waitAnchor, items, best) {
+        waitAnchor?.takeIf { anchor ->
+            if (anchor.row == TvTorBoxWaitPlacement.BEST_ROW) best?.let(::torBoxRelease) == anchor.release
+            else items.any { it is TvSourceItem.Row && tvSourceRowId(it) == anchor.row }
+        }
+    }
+    val pressed: (String, StreamSource) -> Unit = { row, source ->
+        torBoxRelease(source)?.let { waitAnchor = TvTorBoxWaitAnchor(row, it) }
+    }
     LazyColumn(
         modifier = modifier,
         state = listState,
@@ -426,8 +464,13 @@ private fun TvSourceResultsList(
         // couch analogue of Apple's Watch-Now action above the source column. One press plays the best-ranked
         // source straight away (the same [DetailViewModel.bestSource] the hero Watch button uses).
         best?.let { top ->
-            item(key = "sources-best") {
-                TvBestSourceRow(source = top, enabled = !resolving, onPlay = { onPlay(top) }, onFocused = onFocused)
+            item(key = TvTorBoxWaitPlacement.BEST_ROW) {
+                Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+                    TvBestSourceRow(source = top, enabled = !resolving, onFocused = onFocused,
+                        onPlay = { pressed(TvTorBoxWaitPlacement.BEST_ROW, top); onPlay(top) })
+                    TvSourceRowWait(top, TvTorBoxWaitPlacement.BEST_ROW, listedAnchor, waitFocus, fallback = { true },
+                        onPlay = { onPlay(top) }, onFocused = onFocused)
+                }
             }
         }
 
@@ -458,27 +501,33 @@ private fun TvSourceResultsList(
                     onToggle = { onToggle(entry) },
                 )
                 is TvSourceItem.Row -> {
-                    val menuKey = "${entry.groupKey}|${entry.source.id}"
+                    val menuKey = tvSourceRowId(entry)
                     val pinned = pin.resolved
                         ?.let { SourcePinStore.matches(entry.source, entry.addon, it) } == true
-                    TvSourceDepthRow(
-                        source = entry.source,
-                        release = StreamRanking.releaseLabel(entry.source, releases),
-                        pinned = pinned,
-                        resolving = resolving,
-                        pin = pin,
-                        entryNoun = entryNoun,
-                        compact = compactRows,
-                        menuOpen = pinMenuFor == menuKey,
-                        onOpenMenu = { onPinMenuChange(menuKey) },
-                        onDismissMenu = { onPinMenuChange(null) },
-                        onPlay = onPlay,
-                        onPlayWithEngine = onPlayWithEngine,
-                        onDownload = onDownload,
-                        onPin = onPin,
-                        onUnpin = onUnpin,
-                        onFocused = onFocused,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+                        TvSourceDepthRow(
+                            source = entry.source,
+                            release = StreamRanking.releaseLabel(entry.source, releases),
+                            pinned = pinned,
+                            resolving = resolving,
+                            pin = pin,
+                            entryNoun = entryNoun,
+                            compact = compactRows,
+                            menuOpen = pinMenuFor == menuKey,
+                            onOpenMenu = { onPinMenuChange(menuKey) },
+                            onDismissMenu = { onPinMenuChange(null) },
+                            onPlay = { pressed(menuKey, it); onPlay(it) },
+                            onPlayWithEngine = { source, engine -> pressed(menuKey, source); onPlayWithEngine(source, engine) },
+                            onDownload = onDownload,
+                            onPin = onPin,
+                            onUnpin = onUnpin,
+                            onFocused = onFocused,
+                        )
+                        // Unless the viewer pressed this row, the best row carries its own release's wait.
+                        TvSourceRowWait(entry.source, menuKey, listedAnchor, waitFocus,
+                            fallback = { best == null || !sameTorBoxRelease(best, entry.source) },
+                            onPlay = { onPlay(entry.source) }, onFocused = onFocused)
+                    }
                 }
             }
         }
@@ -491,6 +540,129 @@ private fun TvSourceResultsList(
                     onClick = onShowMore,
                     modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() },
                 )
+            }
+        }
+    }
+}
+
+/// The TorBox waits the rows below show, provided once by [TvSourceList].
+private val LocalTorBoxWaitRows = staticCompositionLocalOf { TorBoxWaitRows.NONE }
+
+private fun torBoxRelease(source: StreamSource): String? =
+    if (source.isUsenet) TorBoxUsenetWaitPresentation.key(source.usenetUrls, source.usenetKnownHash) else null
+
+private fun sameTorBoxRelease(a: StreamSource, b: StreamSource): Boolean = a.isUsenet && b.isUsenet &&
+    torBoxRelease(a) == torBoxRelease(b)
+
+/// A depth row's identity in the list, the same one its long-press menu uses.
+private fun tvSourceRowId(entry: TvSourceItem.Row): String = "${entry.groupKey}|${entry.source.id}"
+
+/// The row the viewer pressed to play a release, so that release's TorBox wait shows under that row.
+internal data class TvTorBoxWaitAnchor(val row: String, val release: String)
+
+/// Where a TorBox wait shows: under the row the viewer pressed for that release while it is listed, else where
+/// [shows]' fallback says (the best row, or a depth row the best row does not already cover). One strip per release.
+internal object TvTorBoxWaitPlacement {
+    const val BEST_ROW = "sources-best"
+
+    fun shows(row: String, release: String, anchor: TvTorBoxWaitAnchor?, fallback: Boolean): Boolean =
+        if (anchor?.release == release) anchor.row == row else fallback
+}
+
+/// Moves the remote to Stop waiting once per wait, however often the list composes that row again.
+internal class TvTorBoxWaitFocus {
+    private val moved = mutableSetOf<String>()
+
+    /** True the first time a waiting strip for [key] asks: move focus to it now. */
+    fun claim(key: String, waiting: Boolean): Boolean = waiting && moved.add(key)
+
+    /** Forget every release no longer waiting, so its next wait moves focus again. */
+    fun settle(rows: Map<String, TorBoxWaitRow>) {
+        moved.retainAll { rows[it]?.isWaiting == true }
+    }
+}
+
+/// One source row's TorBox wait, when its release has one and this is the row that shows it. Play now plays the
+/// row itself.
+@Composable
+private fun TvSourceRowWait(
+    source: StreamSource,
+    rowId: String,
+    anchor: TvTorBoxWaitAnchor?,
+    focus: TvTorBoxWaitFocus,
+    fallback: () -> Boolean,
+    onPlay: () -> Unit,
+    onFocused: () -> Unit,
+) {
+    val waits = LocalTorBoxWaitRows.current
+    val (key, row) = waits.forSource(source) ?: return
+    if (!TvTorBoxWaitPlacement.shows(rowId, key, anchor, fallback())) return
+    TvTorBoxWaitStrip(key, row, focus, onFocused = onFocused) { action ->
+        if (action == TorBoxWaitAction.PLAY_NOW) onPlay() else waits.onAction(key, action)
+    }
+}
+
+/// The wait under a TV source row: what TorBox is doing in plain words, a bar while it downloads, and the buttons
+/// that make sense now. When a wait begins the remote lands on Stop waiting once (the row itself is busy), and the
+/// first button keeps focus as it turns into Play now or Dismiss. TalkBack reads the whole wait on that first button.
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun TvTorBoxWaitStrip(
+    key: String,
+    row: TorBoxWaitRow,
+    focus: TvTorBoxWaitFocus,
+    onFocused: () -> Unit,
+    onAction: (TorBoxWaitAction) -> Unit,
+) {
+    val colors = VortXTheme.colors
+    val words = rememberTorBoxWaitWords()
+    val tint = torBoxWaitTint(row.tone, colors)
+    val first = remember { FocusRequester() }
+    LaunchedEffect(key, row.isWaiting) {
+        if (!focus.claim(key, row.isWaiting)) return@LaunchedEffect
+        withFrameNanos { }
+        runCatching { first.requestFocus() }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surface1, VortXShapes.control)
+            .border(1.dp, tint.copy(alpha = 0.5f), VortXShapes.control)
+            .padding(VortXTheme.spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+        ) {
+            Icon(torBoxWaitIcon(row.tone), contentDescription = null, tint = tint, modifier = Modifier.size(24.dp))
+            Column {
+                Text(text = row.headline, style = VortXTheme.type.label.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold))
+                row.detail?.let { Text(text = it, style = VortXTheme.type.label.copy(color = colors.textSecondary)) }
+            }
+        }
+        row.fraction?.let { fraction ->
+            LinearProgressIndicator(
+                progress = { fraction },
+                color = tint,
+                trackColor = colors.hairline,
+                modifier = Modifier.fillMaxWidth().clearAndSetSemantics {},
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+            row.actions.forEachIndexed { index, action ->
+                key(index) {
+                    val hint = words("hint.${action.id}")
+                    TvFilterChip(
+                        label = words("action.${action.id}"),
+                        selected = action == TorBoxWaitAction.PLAY_NOW,
+                        onClick = { onAction(action) },
+                        stateDescription = if (index == 0) row.spoken else null,
+                        modifier = (if (index == 0) Modifier.focusRequester(first) else Modifier)
+                            .onFocusChanged { if (it.isFocused) onFocused() }
+                            .semantics { onClick(label = hint) { onAction(action); true } },
+                    )
+                }
             }
         }
     }
@@ -548,7 +720,11 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
                 )
             }
             TvSourceBadge(text = "BEST", tint = colors.accentBright, onTint = colors.onAccent)
-            if (cached) TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+            if (cached) {
+                val art = LocalBadgeArt.current
+                if (art == null) TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+                else SourceBadge(art, "cached", "showsCached on Android TV")
+            }
         }
     }
 }
@@ -744,6 +920,7 @@ private fun TvSourceDepthRow(
     onFocused: () -> Unit,
 ) {
     val colors = VortXTheme.colors
+    val art = LocalBadgeArt.current
     // One reading per row, recomputed only when the source or the installed preference reading changes.
     val reading = StreamRanking.reading()
     val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
@@ -806,7 +983,19 @@ private fun TvSourceDepthRow(
                     size,
                     seeders?.let { StreamRanking.seedersText(it) },
                 ).joinToString("  ·  ")
-                if (facts.quality != null || metaLine.isNotBlank()) {
+                if (art != null) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
+                        Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterVertically))
+                        size?.let { SourceBadge(art, "fact", it, spokenByRow = true) }
+                        seeders?.let { SourceBadge(art, "fact", StreamRanking.seedersText(it), spokenByRow = true) }
+                    }
+                } else if (facts.quality != null || metaLine.isNotBlank()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(top = 2.dp),
@@ -849,20 +1038,29 @@ private fun TvSourceDepthRow(
                         }
                         // Cream on the accent tint, no edge, like the phone's cached badge: at least 6.2:1 for
                         // every accent at rest and focused (light ink on the bright Crimson fill was 2.6:1).
-                        if (cached) {
+                        if (cached && art != null) {
+                            SourceBadge(art, "cached", "showsCached on Android TV", if (focused) colors.surface3 else colors.surface1, spokenByRow = true)
+                        } else if (cached) {
                             TvSourceBadge(text = "Instant", tint = colors.accent.copy(alpha = 0.22f), onTint = colors.textPrimary)
                         }
                         if (pinned) {
                             TvSourceBadge(text = "Pinned", tint = colors.accent, onTint = colors.onAccent)
                         }
-                        facts.pills.forEach { pill ->
+                        if (art != null) {
+                            facts.pills.forEach { pill ->
+                                SourceBadge(art, "pill", pill, spokenByRow = true) {
+                                    TvSourceBadge(pill, if (focused) colors.canvas else colors.surface3, colors.textSecondary)
+                                }
+                            }
+                            facts.tvTail.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
+                        } else facts.pills.forEach { pill ->
                             TvSourceBadge(
                                 text = pill,
                                 tint = if (focused) colors.canvas else colors.surface3,
                                 onTint = colors.textSecondary,
                             )
                         }
-                        if (facts.tvTail.isNotEmpty()) {
+                        if (art == null && facts.tvTail.isNotEmpty()) {
                             Text(
                                 text = facts.tvTailLine,
                                 style = VortXTheme.type.label.copy(color = colors.textSecondary),

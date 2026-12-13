@@ -86,7 +86,8 @@ function explicitResolution(t: string): number | null {
     ["1440", 1440],
     ["1080", 1080],
     ["720", 720],
-    ["576", 540],
+    ["576", 576],
+    ["540", 540],
     ["480", 480],
   ];
   for (const [token, value] of table) {
@@ -103,13 +104,42 @@ function resolution(t: string): number {
 }
 
 /** A short resolution tag ("4K" / "1080p" / ...), or "Other" when the release names none: an untagged
- *  source is of unknown quality, not the best one, so its row draws no quality pill. */
+ *  source is of unknown quality, not the best one, so its row draws no quality pill. A 4K tag, numeric or
+ *  not, is only believed when the file is not far too small for 4K (implausibleFor4K), as on the apps. */
 export function qualityLabel(s: Stream): string {
   const t = qualityText(s);
   const r = explicitResolution(t);
-  if (r !== null) return r >= 4000 ? "4K" : `${r}p`;
-  if (bounded(t, "4k") || bounded(t, "uhd")) return "4K";
+  if (r !== null) {
+    if (r >= 4000) return implausibleFor4K(t) ? "Other" : "4K";
+    return `${r}p`;
+  }
+  if ((bounded(t, "4k") || bounded(t, "uhd")) && !implausibleFor4K(t)) return "4K";
   return "Other";
+}
+
+const EPISODE_RE = /s\d{1,2}[ ._-]?e\d{1,2}/;
+
+/** A file far too small to be real 4K: under 1800 MB for a film, under 700 MB for an episode (an SxxEyy token,
+ *  "season" or "episode"). An unknown size cannot be judged. The apps' implausibleForResolution floors. */
+function implausibleFor4K(t: string): boolean {
+  return smallerThan(t, 700, 1800);
+}
+
+/** The apps' implausibleForResolution: a 4K tag on a file too small for 4K, or a 1080p tag on a file under
+ *  150 MB for an episode or 600 MB for a film. 720p and below are never doubted: small files are normal there. */
+function implausibleForResolution(t: string): boolean {
+  if (t.includes("2160") || bounded(t, "4k") || bounded(t, "uhd")) return implausibleFor4K(t);
+  if (bounded(t, "1080p?")) return smallerThan(t, 150, 600);
+  return false;
+}
+
+/** Whether the stated file size is under the episode or film floor in MB; an unknown size is never doubted. */
+function smallerThan(t: string, episodeMB: number, filmMB: number): boolean {
+  const gb = sizeGB(t);
+  const mb = gb > 0 ? gb * 1024 : sizeMB(t);
+  if (!(mb > 0)) return false;
+  const isEpisode = EPISODE_RE.test(t) || t.includes("season") || t.includes("episode");
+  return mb < (isEpisode ? episodeMB : filmMB);
 }
 
 function sizeGB(t: string): number {
@@ -148,6 +178,9 @@ function isCached(s: Stream, text: string): boolean {
 
 const scoreCache = new WeakMap<Stream, number>();
 
+/** The apps' fake quality sink: larger than the top source type's weight plus the whole quality spread. */
+const IMPLAUSIBLE_SIZE_SINK = 100_000;
+
 /** Base quality score: resolution + source class + HDR + size + audio + cached, best-first. */
 export function score(s: Stream): number {
   const cached = scoreCache.get(s);
@@ -173,6 +206,9 @@ export function score(s: Stream): number {
   else if (t.includes("dts")) value += 20;
   // Cached/instant dominates within its tier.
   if (isCached(s, t)) value += 8000;
+  // A file far too small for the resolution it states sinks below every real source, whatever its type, as on
+  // the apps, so Watch never picks a doubted 4K file over a real 1080p one.
+  if (implausibleForResolution(t)) value -= IMPLAUSIBLE_SIZE_SINK;
   scoreCache.set(s, value);
   return value;
 }
@@ -429,12 +465,14 @@ function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: reado
   return pool.reduce((b, s) => (rankScore(s, sourceOrder, prefer) > rankScore(b, sourceOrder, prefer) ? s : b));
 }
 
-/** A stream's resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare one. */
+/** A stream's advertised resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare
+ *  one. It reads the tag as given, even on a file too small for it, so the quality cap, the resolution floor
+ *  and Hide unknown resolution judge what the add-on claims, as on the apps; only the row's pill doubts it. */
 export function resolutionOf(s: Stream): number | null {
-  const label = qualityLabel(s);
-  if (label === "4K") return 2160;
-  const m = label.match(/^(\d+)p$/);
-  return m ? Number(m[1]) : null;
+  const t = qualityText(s);
+  const r = explicitResolution(t);
+  if (r !== null) return r >= 4000 ? 2160 : r;
+  return bounded(t, "4k") || bounded(t, "uhd") ? 2160 : null;
 }
 
 /** Auto-pick honoring a preferred max resolution: the highest-SCORED playable stream at or under `maxRes`
@@ -467,7 +505,7 @@ export function watchLabel(s: Stream): string {
   else if (t.includes("hdr")) tags.push("HDR");
   if (t.includes("remux")) tags.push("Remux");
   else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-  else if (bounded(t, "web[ .\\-_]?(dl|rip)?")) tags.push("WEB");
+  else if (WEB_CLASS_RE.test(t)) tags.push("WEB");
   return tags.join(" · ");
 }
 
@@ -588,6 +626,12 @@ const DOLBY_DIGITAL_RE = /(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))/;
 const CHANNELS_7_1_RE = /(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
 const CHANNELS_5_1_RE = /(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
 const AVC_RE = boundedPattern("avc");
+/** WEB, WEB-DL, WEBRip, WEBHD or WEBCap as a whole token, so a name such as Webster is not a WEB release. */
+const WEB_CLASS_RE = boundedPattern(String.raw`web[ .\-_]?(dl|rip|hd|cap)?`);
+/** No letter on either side: "AAC2.0" and "HE-AAC" read AAC, a name such as Isaac does not. */
+const AAC_RE = /(?<![a-z])aac(?![a-z])/;
+/** A whole token, as the Hide AV1 filter reads it: "SVT-AV1" is AV1, the dav1d decoder's name is not. */
+const AV1_RE = boundedPattern("av1");
 
 function audioFormatTag(t: string): string | null {
   if (t.includes("atmos")) return "Atmos";
@@ -597,7 +641,7 @@ function audioFormatTag(t: string): string | null {
   if (t.includes("dts")) return "DTS";
   if (t.includes("eac3") || t.includes("e-ac3") || t.includes("ddp") || t.includes("dd+")) return "DD+";
   if (t.includes("ac3") || DOLBY_DIGITAL_RE.test(t)) return "DD";
-  if (t.includes("aac")) return "AAC";
+  if (AAC_RE.test(t)) return "AAC";
   return null;
 }
 
@@ -609,7 +653,7 @@ function channelTag(t: string): string | null {
 
 function videoCodecTag(t: string): string | null {
   if (t.includes("hevc") || t.includes("x265") || t.includes("h265") || t.includes("h.265")) return "HEVC";
-  if (t.includes("av1")) return "AV1";
+  if (AV1_RE.test(t)) return "AV1";
   if (t.includes("x264") || t.includes("h264") || t.includes("h.264") || AVC_RE.test(t)) return "H.264";
   return null;
 }
@@ -654,7 +698,7 @@ function flavorTagsIn(s: Stream, t: string): string[] {
   const tags: string[] = [];
   if (t.includes("remux")) tags.push("Remux");
   else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-  else if (t.includes("web")) tags.push("WEB");
+  else if (WEB_CLASS_RE.test(t)) tags.push("WEB");
   // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so DV is additive.
   if (isDolbyVisionDisplay(t)) tags.push("DV");
   if (t.includes("hdr10+") || t.includes("hdr10plus") || HDR10_PLUS_SHORT_RE.test(t)) tags.push("HDR10+");
@@ -851,10 +895,12 @@ export interface SourceRowFacts {
   showsCached: boolean;
 }
 
-/** The viewer's audio language first, then the rest in sorted order. */
-function viewerLanguageFirst(codes: string[], viewerLang: string): string[] {
-  const viewer = viewerLang.trim().toLowerCase();
-  return [...codes.filter((code) => code === viewer), ...codes.filter((code) => code !== viewer)];
+/** The viewer's audio languages first, in the viewer's own order, then the rest in sorted order. */
+function viewerLanguageFirst(codes: string[], viewerLangs: string | readonly string[]): string[] {
+  const given = typeof viewerLangs === "string" ? [viewerLangs] : viewerLangs;
+  const viewer = [...new Set(given.map((code) => code.trim().toLowerCase()))];
+  const lead = viewer.filter((code) => codes.includes(code));
+  return [...lead, ...codes.filter((code) => !lead.includes(code))];
 }
 
 /** The language a row lists first: the audio language setting, or the browser's own language when that
@@ -869,9 +915,9 @@ function languageSubtag(tag: string): string {
   return tag.trim().toLowerCase().split(/[-_]/)[0] ?? "";
 }
 
-/** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none)
- *  leads the advertised language codes. */
-export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
+/** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none), or
+ *  a list of the viewer's languages in their order, leads the advertised language codes. */
+export function rowFacts(s: Stream, viewerLang: string | readonly string[] = ""): SourceRowFacts {
   const t = rowText(s);
   const tags = flavorTagsIn(s, t);
   const label = qualityLabel(s);
@@ -1029,7 +1075,9 @@ function csvWords(raw: string): string[] {
  *  Returns groups with the same shape but pruned `streams`. Filters that only make sense for torrents
  *  (dead-torrent, direct-links-only) still run so the surfaced/greyed torrent list honours them too. */
 export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGroup[] {
-  // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words.
+  // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words. Any one
+  // Hide word hides a source and any one Require word keeps it, as the Apple and Android apps read the same
+  // synced words (the Require field is "Only words" there).
   const patterns = s.keywordsAreRegex === true;
   const hide = patterns ? [] : csvWords(s.hideWords);
   const need = patterns ? [] : csvWords(s.requireWords);
@@ -1060,7 +1108,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
     if (s.hideUnknownResolution && resolutionOf(stream) === null) return false;
     if (s.preferredAudioOnly && singleForeignAudio(stream, t, viewerLang)) return false;
     if (hide.length && hide.some((w) => t.includes(w))) return false;
-    if (need.length && !need.every((w) => t.includes(w))) return false;
+    if (need.length && !need.some((w) => t.includes(w))) return false;
     if (hidePattern?.test(t)) return false;
     if (needPattern && !needPattern.test(t)) return false;
     return true;

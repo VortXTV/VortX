@@ -1,10 +1,15 @@
 package com.vortx.android.home
 
+import com.vortx.android.imports.MdbListUserLists
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.profile.LayoutMemoryPreferences
+import com.vortx.android.profile.ProfileStore
 import java.util.Base64
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,6 +81,79 @@ class ImportedCatalogsTest {
 
         assertEquals(listOf("Server", "New", "Popular"), result.map(Catalog::title))
     }
+
+    @Test
+    fun `live MDBList rows never paint on a Kids profile`() {
+        val prefs = LayoutMemoryPreferences()
+        val catalogs = ImportedCatalogs(prefs)
+        catalogs.publishMdbListLive(listOf(live(101)))
+        assertEquals(listOf(MdbListUserLists.rowId(101)), catalogs.catalogs.value.map(ImportedListCatalog::id))
+
+        prefs.edit().putBoolean(ProfileStore.ACTIVE_KIDS_KEY, true).apply()
+        assertTrue("switching to Kids hides live rows at once", catalogs.catalogs.value.isEmpty())
+        catalogs.publishMdbListLive(listOf(live(101), live(102)))
+        assertTrue("rows handed over while on Kids stay hidden", catalogs.catalogs.value.isEmpty())
+
+        prefs.edit().putBoolean(ProfileStore.ACTIVE_KIDS_KEY, false).apply()
+        assertEquals(
+            listOf(MdbListUserLists.rowId(101), MdbListUserLists.rowId(102)),
+            catalogs.catalogs.value.map(ImportedListCatalog::id),
+        )
+    }
+
+    @Test
+    fun `live MDBList rows are never stored, whatever the caller hands over`() {
+        val prefs = LayoutMemoryPreferences()
+        val catalogs = ImportedCatalogs(prefs)
+        assertFalse("register refuses a live row id", catalogs.register(live(101)))
+        assertNull(prefs.getString(ImportedCatalogs.KEY, null))
+
+        val pasted = ImportedListCatalog(
+            "imported:letterboxd:user:pasted",
+            "Pasted",
+            ImportedListProvider.LETTERBOXD,
+            "https://letterboxd.com/user/list/pasted",
+            listOf(item("tt5")),
+        )
+        assertTrue(catalogs.register(pasted))
+        catalogs.publishMdbListLive(listOf(live(101)))
+        catalogs.reorder(listOf(MdbListUserLists.rowId(101), pasted.id))
+        catalogs.remove(MdbListUserLists.rowId(101))
+
+        val raw = prefs.getString(ImportedCatalogs.KEY, null).orEmpty()
+        assertFalse("no live row reaches storage", raw.contains(MdbListUserLists.ROW_ID_PREFIX))
+        assertEquals(listOf(pasted.id), ImportedCatalogCodec.decode(raw).map(ImportedListCatalog::id))
+        assertEquals(listOf(pasted.id, MdbListUserLists.rowId(101)), catalogs.catalogs.value.map(ImportedListCatalog::id))
+    }
+
+    @Test
+    fun `the codec never writes or reads a live MDBList row`() {
+        val pasted = ImportedListCatalog(
+            "imported:mdblist:someone:films",
+            "Films",
+            ImportedListProvider.MDBLIST,
+            "https://mdblist.com/lists/someone/films",
+            listOf(item("tt6")),
+        )
+        val encoded = ImportedCatalogCodec.encode(listOf(live(101), pasted))
+        assertFalse("a live row is never written", encoded.contains(MdbListUserLists.ROW_ID_PREFIX))
+        assertEquals(listOf(pasted.id), ImportedCatalogCodec.decode(encoded).map(ImportedListCatalog::id))
+
+        val planted = """[{"id":"${MdbListUserLists.rowId(7)}","title":"Planted","provider":"mdblist","sourceURL":"https://api.mdblist.com/lists/7","requiresConnection":false,"items":[{"id":"tt7","type":"movie","name":"Seven"}]}]"""
+        assertTrue("a stored payload cannot plant a row that only hiding could remove", ImportedCatalogCodec.decode(planted).isEmpty())
+        val prefs = LayoutMemoryPreferences(mapOf(ImportedCatalogs.KEY to planted))
+        val catalogs = ImportedCatalogs(prefs)
+        assertTrue(catalogs.catalogs.value.isEmpty())
+        assertFalse(prefs.getString(ImportedCatalogs.KEY, null).orEmpty().contains(MdbListUserLists.ROW_ID_PREFIX))
+    }
+
+    private fun live(id: Int) = ImportedListCatalog(
+        MdbListUserLists.rowId(id),
+        "List $id",
+        ImportedListProvider.MDBLIST,
+        "https://api.mdblist.com/lists/$id",
+        listOf(item("tt$id")),
+    )
 
     private fun item(id: String) = MetaItem(id, MediaType.MOVIE, id)
 

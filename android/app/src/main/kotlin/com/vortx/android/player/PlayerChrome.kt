@@ -501,6 +501,8 @@ internal fun PlayerChrome(
                         .weight(1f)
                         .padding(start = 4.dp),
                 )
+                // The time of day, when the viewer turned the clock on (PlayerTimeChrome.kt). Not a focus stop.
+                PlayerClock()
                 // Keep the frequent source / track controls reachable in one remote move. Everything else
                 // lives behind More so the title does not collapse into an unclickable icon strip on narrow
                 // landscape phones or TV overscan layouts.
@@ -584,6 +586,7 @@ internal fun PlayerChrome(
             seekBarStyle = seekBarStyle,
             chapters = chapters,
             skipBands = skipBands,
+            rate = speed,
             isTvPlayer = isTvPlayer,
             tvTransportFocus = tvTransportFocus,
             tvHeaderFocus = tvChromeFocus,
@@ -2490,6 +2493,8 @@ private fun TransportBar(
     seekBarStyle: SeekBarStyle = SeekBarStyle.CLASSIC,
     chapters: List<PlayerChapter> = emptyList(),
     skipBands: List<SkipBand> = emptyList(),
+    /// The viewer's playing speed: the time label's Ends at counts the time left at this speed.
+    rate: Float = 1f,
     /// The TV host owns explicit entry/exit focus for this transport region. Phone callers leave these
     /// defaults intact, retaining their existing touch-first layout and focus behavior.
     isTvPlayer: Boolean = false,
@@ -2499,6 +2504,8 @@ private fun TransportBar(
 ) {
     var scrubbing by remember { mutableStateOf(false) }
     var scrubValue by remember { mutableStateOf(0f) }
+    // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
+    val tvTimeLabelFocus = remember { FocusRequester() }
 
     val duration = state.durationMs.coerceAtLeast(0L)
     val position = state.positionMs.coerceIn(0L, if (duration > 0L) duration else Long.MAX_VALUE)
@@ -2689,13 +2696,18 @@ private fun TransportBar(
                 modifier = Modifier
                     .weight(1f)
                     .height(30.dp)
-                    .then(tvTransportControlModifier(isTvPlayer, tvHeaderFocus)),
+                    .then(tvTransportControlModifier(isTvPlayer, tvHeaderFocus))
+                    .then(tvTimeLabelEntryModifier(isTvPlayer && tvHeaderFocus != null && duration > 0L, tvTimeLabelFocus)),
             )
-            Text(
-                text = formatTime(duration),
-                color = Color.White,
-                fontSize = 12.sp,
-                modifier = Modifier.width(52.dp),
+            // Total, Time left or Ends at; pressing it (Select on a remote) switches and remembers the choice.
+            PlayerTimeLabelButton(
+                positionMs = position,
+                durationMs = duration,
+                rate = rate,
+                skipBands = skipBands,
+                accent = emberAccent,
+                onInteraction = onInteraction,
+                modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus, requester = tvTimeLabelFocus),
             )
         }
     }
@@ -2736,6 +2748,11 @@ private fun tvTransportControlModifier(
         .then(if (requester != null) Modifier.focusRequester(requester) else Modifier)
         .focusProperties { up = tvHeaderFocus }
 }
+
+/// The scrubber's Down leads to the time label on TV. Only while the label is a focus target (a known duration),
+/// so Down never names a requester with nothing behind it.
+private fun tvTimeLabelEntryModifier(enabled: Boolean, label: FocusRequester): Modifier =
+    if (enabled) Modifier.focusProperties { down = label } else Modifier
 
 /// The focus properties must sit OUTSIDE the focus group. In Compose 1.9.2, placing them after the group
 /// configures the group node rather than its descendant exit path, allowing D-pad navigation through a scrim.

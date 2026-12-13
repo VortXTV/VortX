@@ -138,3 +138,44 @@ object StillWatchingSettings {
         parityPrefs(context).edit().putInt(AFTER_EPISODES_KEY, count).apply()
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// PlayerTimeLabelSettings - vortx.player.timeLabelMode / showClock / holdSpeed (PlayerTimeLabel keys)
+// ---------------------------------------------------------------------------------------------------
+
+/**
+ * The time beside the progress bar (Total, Time left or Ends at), the clock in the player controls and the speed a
+ * held picture plays at. Same keys and defaults as Apple and the web ([PlayerTimeLabel]), and device-local:
+ * SettingsBackup lists all three as device-local, so neither the account sync nor a backup file carries them.
+ * A stored value of the wrong type or an unknown value reads as the default, through the shared parse helpers.
+ */
+object PlayerTimeLabelSettings {
+    fun mode(context: Context): PlayerTimeLabel.Mode = PlayerTimeLabel.parseTimeLabelMode(
+        runCatching { parityPrefs(context).getString(PlayerTimeLabel.KEY_TIME_LABEL_MODE, null) }.getOrNull(),
+    )
+
+    fun setMode(context: Context, mode: PlayerTimeLabel.Mode) {
+        parityPrefs(context).edit().putString(PlayerTimeLabel.KEY_TIME_LABEL_MODE, mode.storageValue).apply()
+    }
+
+    fun showClock(context: Context): Boolean = PlayerTimeLabel.parseShowClock(
+        runCatching { parityPrefs(context).getBoolean(PlayerTimeLabel.KEY_SHOW_CLOCK, PlayerTimeLabel.DEFAULT_SHOW_CLOCK) }
+            .getOrNull(),
+    )
+
+    fun setShowClock(context: Context, shown: Boolean) {
+        parityPrefs(context).edit().putBoolean(PlayerTimeLabel.KEY_SHOW_CLOCK, shown).apply()
+    }
+
+    /** Stored as a Float: every choice (1.5, 2, 2.5, 3) is exact in one. */
+    fun holdSpeed(context: Context): Double = PlayerTimeLabel.parseHoldSpeed(
+        runCatching {
+            parityPrefs(context).getFloat(PlayerTimeLabel.KEY_HOLD_SPEED, PlayerTimeLabel.DEFAULT_HOLD_SPEED.toFloat())
+        }.getOrNull(),
+    )
+
+    fun setHoldSpeed(context: Context, speed: Double) {
+        parityPrefs(context).edit()
+            .putFloat(PlayerTimeLabel.KEY_HOLD_SPEED, PlayerTimeLabel.parseHoldSpeed(speed).toFloat()).apply()
+    }
+}

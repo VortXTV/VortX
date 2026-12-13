@@ -82,7 +82,11 @@ class HiddenUpRevealContractTests(unittest.TestCase):
 
 VISIBLE_MENU = "            if scrubbing { cancelScrub() } else { withAnimation { showInfo = false } }\n"
 HIDDEN_MENU = "                else { saveProgress(at: currentTime); leavePlayback() }\n"
-AUTO_HIDE = """                if showInfo, !showOptions, !loadFailed, Date() >= hideDeadline {
+# The bar stays while paused or while VoiceOver runs (PlayerBarAutoHide); when it does hide, it is still this
+# one statement that only clears showInfo.
+AUTO_HIDE = """                if PlayerBarAutoHide.hides(shown: showInfo, optionsOpen: showOptions, loadFailed: loadFailed,
+                                           deadlinePassed: Date() >= hideDeadline, paused: isPaused,
+                                           voiceOverRunning: PlayerAssistiveTechnology.voiceOverRunning) {
                     withAnimation { showInfo = false }
                 }
 """

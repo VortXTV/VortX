@@ -105,7 +105,6 @@ struct PlayerScreen {
     var chapterFractions = [0.1, 0.5, 0.9]
     var skipSegments = [SkipSegment(kind: .intro, start: 0, end: 60),
                         SkipSegment(kind: .credits, start: 2_600, end: 2_700)]
-    var endsAtClock: String? = "Ends at 22:30"
     var speed = 1.0
     var audioTracks: [Int] = [1]
     var hasMultipleQualities = true

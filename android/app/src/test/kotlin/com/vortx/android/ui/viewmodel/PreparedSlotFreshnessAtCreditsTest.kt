@@ -92,19 +92,28 @@ class PreparedSlotFreshnessAtCreditsTest {
     }
 
     @Test
-    fun atOneTimesSpeedTheNearCreditsAttemptLeavesAFreshValueForTheEndOfFileAdvance() = runTest {
+    fun atOneTimesSpeedTheFortyPercentValueStaysFreshThroughTheEndOfFileAdvance() = runTest {
         val outcome = replay()
-        assertEquals("the 50% value, then the near-credits re-preparation", 2, outcome.readyAtRemainingMs.size)
-        assertTrue("the 50% value is far older than 120 s at the end", outcome.readyAtRemainingMs.first() > 1_000_000L)
-        assertTrue("the second value is under 100 s old at the end", outcome.readyAtRemainingMs.last() <= 100_000L)
+        assertEquals("one value, prepared at 40 percent, lasts to the end", 1, outcome.readyAtRemainingMs.size)
+        assertTrue("27 minutes before the end", outcome.readyAtRemainingMs.single() > 1_600_000L)
         assertTrue(outcome.freshAtEnd)
         assertTrue("TV hands off at once; phone counts down 6 s", outcome.freshAfterUpNextCountdown)
     }
 
     @Test
+    fun anHourLongEpisodeReplacesItsExpiredValueSeventySecondsBeforeTheEnd() = runTest {
+        val outcome = replay(durationMs = HOUR_MS)
+        assertEquals("the 40 percent value, then the refresh near the credits", 2, outcome.readyAtRemainingMs.size)
+        assertTrue("the 40 percent value is 36 minutes from the end", outcome.readyAtRemainingMs.first() > 2_100_000L)
+        assertTrue("the refresh keeps its 70 s timing", outcome.readyAtRemainingMs.last() <= 70_000L)
+        assertTrue(outcome.freshAtEnd)
+        assertTrue(outcome.freshAfterUpNextCountdown)
+    }
+
+    @Test
     fun aWantedAddonSettlingAtTwentySecondsStillEndsFreshAtTheEnd() = runTest {
         val outcome = replay(preparationMs = 20_000L, attemptTimeoutMs = NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS)
-        assertEquals(2, outcome.readyAtRemainingMs.size)
+        assertEquals(1, outcome.readyAtRemainingMs.size)
         assertTrue(outcome.freshAtEnd)
         assertTrue(outcome.freshAfterUpNextCountdown)
     }
@@ -118,9 +127,9 @@ class PreparedSlotFreshnessAtCreditsTest {
 
     @Test
     fun pausesInTheLastMinuteStillLeaveTimeForThePhoneCountdown() = runTest {
-        for (pause in listOf(20_000L, 30_000L)) {
+        for (pause in listOf(20_000L, 30_000L, 120_000L)) {
             val outcome = replay(pauseAtRemainingMs = 60_000L, pauseMs = pause)
-            assertEquals(2, outcome.readyAtRemainingMs.size)
+            assertEquals(1, outcome.readyAtRemainingMs.size)
             assertTrue(outcome.freshAtEnd)
             assertTrue(outcome.freshAfterUpNextCountdown)
         }
@@ -128,7 +137,7 @@ class PreparedSlotFreshnessAtCreditsTest {
 
     @Test
     fun aLongPauseNeverExtendsTheLeaseOrCreatesAnUnboundedRetry() = runTest {
-        val outcome = replay(pauseAtRemainingMs = 40_000L, pauseMs = 150_000L)
+        val outcome = replay(durationMs = HOUR_MS, pauseAtRemainingMs = 40_000L, pauseMs = 1_900_000L)
         assertFalse(outcome.freshAtEnd)
         assertFalse(outcome.freshAfterUpNextCountdown)
         assertFalse(outcome.reopenedAfterEnd)
@@ -138,6 +147,7 @@ class PreparedSlotFreshnessAtCreditsTest {
     private companion object {
         const val EPISODE = "episode-2"
         const val EPISODE_MS = 2_700_000L
+        const val HOUR_MS = 3_600_000L
         const val TICK_MS = 1_000L
         const val UP_NEXT_COUNTDOWN_MS = 6_000L
     }

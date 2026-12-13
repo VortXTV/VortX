@@ -134,9 +134,13 @@ class NetworkSharesTest {
         val relay = NetworkShareSmbRelay({ FakeFile(content).also { opened += it } }, now = { clock })
         try {
             val location = NetworkSharePolicy.smbLocation("smb://nas/Movies/Up%20(2009).mkv")!!
-            val address = relay.address(SmbTarget(location, NetworkShareClient.Login("dad", "s3cret"), "Up (2009).mkv"))!!
+            // A random hexadecimal grant can contain a short username made of hex digits.
+            val user = "relay-viewer"
+            val password = "relay-pass"
+            val address = relay.address(SmbTarget(location, NetworkShareClient.Login(user, password), "Up (2009).mkv"))!!
             assertTrue(address, address.startsWith("http://127.0.0.1:") && address.endsWith("/Up%20(2009).mkv"))
-            assertFalse(address.contains("dad") || address.contains("s3cret"))
+            assertTrue(address.substringAfter("127.0.0.1:").substringBefore("/Up%20").matches(Regex("[0-9]+/[0-9a-f]{32}")))
+            assertFalse(address.contains(user) || address.contains(password))
 
             val whole = relayRequest(address)
             assertEquals(200, whole.first); assertEquals("700000", whole.second["content-length"]); assertEquals("bytes", whole.second["accept-ranges"])
