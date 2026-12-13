@@ -540,6 +540,23 @@ data class StreamSource(
     @Transient val sourceInstallation: SourceInstallation? = null,
     @Transient val measurement: SourceMeasurement? = null,
 ) {
+    // Some wire readers coerce strings and fractions to an index. Only an explicit integer can
+    // identify a file for list comparisons. Outside the constructor so this never changes row identity.
+    @Transient internal var indexedTorrentEvidence: Int? = null
+        private set
+
+    internal fun withDeclaredIndex(value: Any?): StreamSource = apply {
+        if (isTorrent && fileIdx != null && fileIdx >= 0 &&
+            ((value is Int && value == fileIdx) || (value is Long && value == fileIdx.toLong()))) {
+            indexedTorrentEvidence = fileIdx
+        }
+    }
+
+    internal fun withIndexedTorrentEvidence(from: StreamSource): StreamSource = apply {
+        if (isTorrent && infoHash == from.infoHash && fileIdx == from.fileIdx)
+            indexedTorrentEvidence = from.indexedTorrentEvidence
+    }
+
     override fun toString(): String =
         "StreamSource(id=${if (isUsenet) "<usenet>" else id}, addon=$addon, title=$title, url=${redactedTransportUrl(url)}, " +
             "requestHeaderCount=${requestHeaders.size}, externalSubtitleCount=${externalSubtitleTracks.size})"

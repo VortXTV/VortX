@@ -86,6 +86,10 @@ import com.vortx.android.sources.CanonicalContentIdentity
 import com.vortx.android.sources.ProviderHealth
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.sources.AnimeReleaseAccess
+import com.vortx.android.sources.animeReleaseTarget
+import com.vortx.android.sources.animeViewerKey
+import com.vortx.android.sources.retainIndexedTorrentEvidence
 import com.vortx.android.sources.SourcePinContext
 import com.vortx.android.sources.SourcePinScope
 import com.vortx.android.sources.SourcePinStore
@@ -1019,6 +1023,29 @@ class DetailViewModel(
 
     private fun visiblePlayerGroups(): List<StreamGroup> = sourcePublicationBridge.visibleGroups(
         sourceRequestFence.currentToken(), (_streams.value as? UiState.Success)?.data.orEmpty())
+
+    internal fun animeReleaseAccess(shown: UiState<List<StreamGroup>>, selected: String?): AnimeReleaseAccess? {
+        if (shown !is UiState.Success || shown.data.isEmpty()) return null
+        val epoch = seriesOwner ?: return null
+        val lifetime = viewModelScope.coroutineContext[Job] ?: return null
+        val request = sourceRequestFence.currentToken() ?: return null
+        val detail = (_meta.value as? UiState.Success)?.data ?: return null
+        if (detail.type != type || request.targetId != selected) return null
+        val target = animeReleaseTarget(detail, selected) ?: return null
+        val owner = LastStreamStore.confirmedOwner()?.takeIf { it.isNotBlank() } ?: return null
+        val profiles = ProfileStore.sharedOrNull() ?: return null
+        val access = profiles.preparedPlaybackAccess ?: return null
+        val slot = profiles.activeKeychainAccount
+        fun current() = lifetime.isActive && PlaybackOwnerEpoch.isCurrent(epoch) && isRouteAdmissionCurrent() &&
+            owner == LastStreamStore.confirmedOwner() && profiles.preparedPlaybackAccess === access &&
+            profiles.activeKeychainAccount == slot &&
+            profiles.active?.isKids == false && sourceRequestFence.accepts(request, profiles.activeProfileId) &&
+            _selectedEpisodeId.value == selected && _streams.value === shown &&
+            (_meta.value as? UiState.Success)?.data === detail && detail.id == metaId
+        if (!current()) return null
+        val key = animeViewerKey(owner, request.profileId, slot)
+        return AnimeReleaseAccess(key, target, request, ::current).takeIf { current() }
+    }
 
     // Manual options have already been deduplicated and capped. Neither operation can hide an eligible sibling.
     fun admittedAutomaticSwitches(): List<StreamSource> {
@@ -2090,6 +2117,7 @@ class DetailViewModel(
             val decorated = com.vortx.android.sources.markAccountConfirmedCache(
                 decorateCached(raw, torrentServices.keys), torrentServices.keys, cacheDisplayRevision,
             )
+            if (decorated !== raw) retainIndexedTorrentEvidence(raw, decorated, CACHED_MARKER, CACHED_ID_SUFFIX)
             if (
                 episodeId == _selectedEpisodeId.value &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&

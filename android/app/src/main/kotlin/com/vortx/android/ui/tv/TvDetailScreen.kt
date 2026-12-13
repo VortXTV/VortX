@@ -759,6 +759,7 @@ private fun TvDetailContent(
                     torrentLabel = torrentLabel,
                     releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,
+                    animeAccess = viewModel.animeReleaseAccess(streamsState, selectedEpisodeId),
                     currentCacheRevision = maxOf(cacheDisplayRevision, com.vortx.android.debrid.DebridKeys.credentialRevision.value),
                     best = viewModel.bestSource(),
                     resolving = playback is Playback.Resolving,
