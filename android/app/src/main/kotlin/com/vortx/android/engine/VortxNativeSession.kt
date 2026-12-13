@@ -1961,6 +1961,11 @@ internal class VortxNativeSession private constructor(
         slot.close()
     }
 
+    /** UI choices are ephemeral. Recheck the slot without serialising the native checkpoint on Main. */
+    @Synchronized internal fun retainsMetaTicket(owner: VortxNativeOwner, ticket: UUID): Boolean =
+        !closed && !requiresRecovery() && owner.revision == revision &&
+            slots["meta"]?.let { it.ticket == ticket && it.owner == owner } == true
+
     /** Parsing may occur off-lock; publication must still belong to the exact latest consumer load. */
     @Synchronized fun <T> publish(name: String, owner: VortxNativeOwner, pages: List<VortxResourceSnapshot>, action: () -> T): T =
         publish(name, owner, pages, null, action)
@@ -2032,13 +2037,14 @@ internal class VortxNativeSession private constructor(
 
     /** Source/metadata fanout has one publication lease, but one fresh native budget per provider. */
     suspend fun loadProviders(name: String, owner: VortxNativeOwner, legs: List<NativeProviderLeg>,
+                              remainingPeerMs: (() -> Long?)? = null,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
             val observeRows = NativeStreamRows.enabled() &&
                 legs.count { it.request.resource == VortxResourceRequest.Resource.STREAM } in 1..32
-            collectNativeProviderBatch(legs, load = { leg ->
+            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = { leg ->
                 val bridge = bridge(name, slot)
                 try {
                     bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request, listOf(leg.addon),

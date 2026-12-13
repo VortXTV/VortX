@@ -23,6 +23,7 @@ import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
 import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
 import com.vortx.android.engine.AutomaticAccess
 import com.vortx.android.engine.FailedReleaseRows
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.engine.SourceListModel
@@ -281,6 +282,10 @@ internal class PlaybackResolveFence {
 
 internal fun MetaDetail.episodeForResolve(selectedEpisodeId: String?): Episode? =
     videos.firstOrNull { it.id == selectedEpisodeId }
+
+internal fun MetaDetail.acceptsEpisodeChoice(current: MetaDetail?, episode: Episode): Boolean =
+    current === this && type == MediaType.SERIES && videos.isEmpty() &&
+        supplementalEpisodes.singleOrNull { it.id == episode.id } == episode
 
 internal fun Episode.debridEpisodeForResolve(): DebridResolver.Episode? {
     if (season < 0 || episode <= 0) return null
@@ -900,6 +905,7 @@ class DetailViewModel(
     }
 
     private fun automaticChoice(target: String, exactRetry: Boolean = false): AutomaticChoice? {
+        if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return null
         val mount = acceptedMount ?: return null
         val access = automaticAccess() ?: return null
         // A deliberate audio selection may change the wanted track. Every subsequent await fences that intent.
@@ -1081,8 +1087,11 @@ class DetailViewModel(
         }
         viewModelScope.launch {
             repo.detailUpdates().collect {
-                if (_meta.value !is UiState.Success) return@collect
-                repo.peekMeta(type, metaId)?.let { fresh -> _meta.value = UiState.Success(fresh) }
+                val shown = (_meta.value as? UiState.Success)?.data ?: return@collect
+                repo.peekMeta(type, metaId)?.let { fresh ->
+                    if ((_meta.value as? UiState.Success)?.data === shown)
+                        _meta.value = UiState.Success(shown.refreshingLibrary(fresh))
+                }
             }
         }
         viewModelScope.launch {
@@ -1318,6 +1327,7 @@ class DetailViewModel(
     /// land, instead of making the viewer pick from the list. The init-time programmatic selection passes
     /// false, so opening a detail page never auto-plays.
     fun selectEpisode(episodeId: String, userTap: Boolean = true) {
+        if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return
         clearRandomEpisodePick()
         if (userTap) explicitManualEpisodeId = episodeId
         if (_selectedEpisodeId.value == episodeId) return
@@ -1325,6 +1335,19 @@ class DetailViewModel(
         _selectedEpisodeId.value = episodeId
         pendingAutoPick = userTap && sourcePrefs.autoPickBest
         startSourceLoad(episodeId)
+    }
+
+    // A peer may offer a row to tap. It cannot select itself, arm Smart Source or supply a
+    // playback URL. Ask the ordinary source route for this id and wait for a separate pick.
+    internal fun selectSupplementalEpisode(detail: MetaDetail, episode: Episode): Boolean {
+        if (!isRouteAdmissionCurrent() || detail.id != metaId ||
+            !detail.acceptsEpisodeChoice((_meta.value as? UiState.Success)?.data, episode)) return false
+        clearRandomEpisodePick()
+        pendingAutoPick = false
+        pendingAdvanceHint = null
+        _selectedEpisodeId.value = episode.id
+        startSourceLoad(episode.id)
+        return true
     }
 
     private fun startSourceLoad(
@@ -1337,6 +1360,19 @@ class DetailViewModel(
         invalidateWarmNextSource()
         cancelPlaybackResolveForSourceTargetInvalidation()
         val profileId = sourceSticky.currentProfileId()
+        val shown = (_meta.value as? UiState.Success)?.data
+        // Wait for a tap instead of requesting title streams on open, profile reload or refresh.
+        if (shown?.hasEpisodeChoices == true && (episodeId == null || episodeId != _selectedEpisodeId.value ||
+                shown.supplementalEpisodes.none { it.id == episodeId } || !isRouteAdmissionCurrent())) {
+            // Keep the primary trailer's owner fence alive without requesting title streams.
+            sourceLoadJob?.cancel()
+            sourcesReady = false
+            sourceRequestFence.begin(profileId, null)
+            _selectedEpisodeId.value = null
+            _streams.value = if (episodeId == null && !forceRefresh) UiState.Success(emptyList())
+                else UiState.Error("Choose a current episode to find sources.")
+            return
+        }
         val token = if (forceRefresh) {
             sourceRequestFence.beginRefresh(profileId, episodeId) ?: return
         } else {
@@ -1621,7 +1657,7 @@ class DetailViewModel(
         }
         // Repository-owned source contexts carry the pool lane. The legacy frontend fetch stays dormant.
         singularity.reset(request.generation)
-        communityJs.refresh(
+        if (detail?.hasEpisodeChoices == true) communityJs.reset() else communityJs.refresh(
             scope = viewModelScope,
             imdbId = imdb,
             mediaType = if (type == MediaType.SERIES) "tv" else "movie",
@@ -1635,19 +1671,28 @@ class DetailViewModel(
         sourceModel.setContext(ctx)
         _pinUi.value = readPinUi()
         // Dormant + no network when no media server is connected (matches the pre-assembly guard).
-        val serverGroups = if (MediaServerRepository.hasServers) mediaServerGroups(episodeId) else emptyList()
+        val serverGroups = if (detail?.hasEpisodeChoices != true && MediaServerRepository.hasServers)
+            mediaServerGroups(episodeId) else emptyList()
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         sourceModel.setMediaServerGroups(serverGroups)
 
         try {
-            repo.streamUpdates(
+            fun currentSelection() = detail?.hasEpisodeChoices != true || (isRouteAdmissionCurrent() &&
+                detail.supplementalEpisodes.any { it.id == episodeId })
+            val updates = if (detail?.hasEpisodeChoices == true) {
+                check(currentSelection()) { "Episode selection expired" }
+                val selected = checkNotNull(detail.supplementalEpisodes.singleOrNull { it.id == episodeId })
+                checkNotNull(repo as? NativeCatalogRepository).manualEpisodeStreams(detail, selected)
+            } else repo.streamUpdates(
                 type = type,
                 id = metaId,
                 episodeId = episodeId,
                 rememberedQuality = advanceHint?.first,
                 wantedAddon = advanceHint?.let { bingePreference()?.addon },
                 forceRefresh = forceRefresh,
-            ).collect { update ->
+            )
+            updates.collect { update ->
+                check(currentSelection()) { "Episode selection expired" }
                 // Immediate paint of the ranked add-on groups (already ranked by the engine repo), then feed
                 // the model so the fuller assembled + re-ranked list refines it a beat later.
                 if (
@@ -1736,9 +1781,11 @@ class DetailViewModel(
                     }
                 }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Throwable) {
+                if (error is CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    if (detail?.hasEpisodeChoices != true) throw error
+                }
                 if (
                     episodeId == _selectedEpisodeId.value &&
                     sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
@@ -1750,7 +1797,9 @@ class DetailViewModel(
                     }
                     pendingAutoPick = false
                     pendingAdvanceHint = null
-                    _streams.value = UiState.Error(error.message ?: "Something went wrong loading your add-ons.")
+                    if (detail?.hasEpisodeChoices == true) sourcesReady = false
+                    _streams.value = UiState.Error(if (error is CancellationException) "Episode selection expired"
+                        else error.message ?: "Something went wrong loading your add-ons.")
                     sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
                 }
         }
@@ -2134,6 +2183,11 @@ class DetailViewModel(
         if (_playback.value is Playback.Resolving) return
         val request = sourceRequestFence.currentToken() ?: return
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
+        val manualDetail = (_meta.value as? UiState.Success)?.data?.takeIf { it.hasEpisodeChoices }
+        val manualEpisode = manualDetail?.let {
+            if (!manualPick || request.targetId != _selectedEpisodeId.value) return
+            it.supplementalEpisodes.singleOrNull { row -> row.id == request.targetId } ?: return
+        }
         if (freshPlayback) resetPlaybackAudioIntent()
         if (freshPlayback) {
             failedHandlesByTarget.remove(_selectedEpisodeId.value ?: id)
@@ -2145,14 +2199,14 @@ class DetailViewModel(
             sameSourceReresolved = false   // a different mount gets its own one re-resolve
         }
         _playback.value = Playback.Resolving
-        val resumeMs = startPositionOverrideMs?.coerceAtLeast(0L) ?: resumeOffsetMs()
-        val episode = currentModelEpisode()
+        val resumeMs = if (manualEpisode != null) 0L else startPositionOverrideMs?.coerceAtLeast(0L) ?: resumeOffsetMs()
+        val episode = manualEpisode ?: currentModelEpisode()
         val actionOwner = debridKeys.ownerToken()
         // Resolve the external-sync identity ONCE here, the one place that knows the meta id + the chosen
         // episode, and ride it on the Playable so the player can scrobble it to Trakt / SIMKL (the engine
         // resolve() only knows the opaque source, not the title identity). Null for an id we can't map, in
         // which case playback simply doesn't scrobble.
-        val ref = currentMediaRef()
+        val ref = if (manualEpisode == null) currentMediaRef() else null
         playbackResolveJob?.cancel()
         // Capture, rather than re-read a nullable guard: retiring a random intent must never turn
         // a late resolver into an ordinary, unguarded one.
@@ -2165,7 +2219,8 @@ class DetailViewModel(
             }
         } else null
         val resolveLease = playbackResolveFence.begin(request) {
-            selection?.accepts(source) != false && (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
+            (manualDetail == null || manualDetail.supplementalEpisodes.any { it == manualEpisode }) &&
+                selection?.accepts(source) != false && (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
                 preparedAdmission?.invoke(publishedClass) != false
         }
         val playAdmission = providerPlayAdmission(manualPick, actionOwner) { canPublishPlaybackResolve(resolveLease) }
@@ -2265,16 +2320,22 @@ class DetailViewModel(
                 ?: return Result.failure(IllegalStateException("Choose a source to continue."))
         } else null
         val stickyWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
-        val episode = currentModelEpisode()
+        val manualDetail = (_meta.value as? UiState.Success)?.data?.takeIf { it.hasEpisodeChoices }
+        val episode = manualDetail?.let {
+            it.supplementalEpisodes.singleOrNull { row -> row.id == request.targetId }
+                ?: return Result.failure(IllegalStateException("Episode selection expired"))
+        } ?: currentModelEpisode()
+        fun manualSelectionCurrent() = manualDetail == null || (request.targetId == _selectedEpisodeId.value &&
+            manualDetail.supplementalEpisodes.any { it == episode })
         val actionOwner = debridKeys.ownerToken()
-        val ref = currentMediaRef()
+        val ref = if (manualDetail == null) currentMediaRef() else null
         val playAdmission = providerPlayAdmission(!automatic && switchIsCurrent != null, actionOwner) {
-            switchIsCurrent?.invoke() == true && sourceSwitchCommitGate.isValid() &&
+            manualSelectionCurrent() && switchIsCurrent?.invoke() == true && sourceSwitchCommitGate.isValid() &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
         }
         val result = resolvePlaybackChoice(playAdmission) { resolveForOwner(source, episode, actionOwner) }
         if (
-            selection?.accepts(source) == false || !isActionOwnerCurrent(actionOwner) ||
+            !manualSelectionCurrent() || selection?.accepts(source) == false || !isActionOwnerCurrent(actionOwner) ||
             !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
         ) {
             result.getOrNull()?.playbackLease?.close()
@@ -2298,7 +2359,7 @@ class DetailViewModel(
                 ),
                 commitGate = sourceSwitchCommitGate,
                 commitAuthorityIsCurrent = {
-                    selection?.accepts(source) != false && isActionOwnerCurrent(actionOwner) &&
+                    manualSelectionCurrent() && selection?.accepts(source) != false && isActionOwnerCurrent(actionOwner) &&
                         sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
                 },
                 commitAccepted = {
@@ -2646,6 +2707,10 @@ class DetailViewModel(
     /// [DownloadManager.download] (it returns a FAILED record whose error text the notice surfaces).
     fun download(source: StreamSource) {
         val detail = (_meta.value as? UiState.Success)?.data ?: return
+        if (detail.hasEpisodeChoices) {
+            _downloadNotice.value = "Episode details are needed before downloading."
+            return
+        }
         val episode = detail.videos.firstOrNull { it.id == _selectedEpisodeId.value }
         val actionOwner = debridKeys.ownerToken()
         val boundaryOwner = PlaybackOwnerEpoch.capture()
@@ -3007,6 +3072,7 @@ class DetailViewModel(
     /// published groups directly before the first assembly lands. Null when no sources resolved yet. Drives
     /// the hero Watch button's enabled state.
     fun bestSource(): StreamSource? {
+        if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return null
         val request = sourceRequestFence.currentToken()
         val groups = sourcePublicationBridge.visibleGroups(request, (_streams.value as? UiState.Success)?.data.orEmpty())
         val assembled = sourceModel.state.value.let { state ->
@@ -3086,7 +3152,7 @@ class DetailViewModel(
             val streamState = com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission) {
                 Result.success(streams.first { it !is UiState.Loading })
             }.getOrNull() ?: return@launch
-            if (streamState !is UiState.Success) return@launch
+            if (streamState !is UiState.Success || (_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return@launch
             if (expectedEpisode != null) {
                 if (_selectedEpisodeId.value != expectedEpisode.videoIdentity ||
                     currentModelEpisode()?.let { it.season == expectedEpisode.season && it.episode == expectedEpisode.episode } != true)
@@ -3717,7 +3783,10 @@ class DetailViewModel(
 
     private fun applyMutation(result: Result<MetaDetail>) {
         result.fold(
-            onSuccess = { _meta.value = UiState.Success(it) },
+            onSuccess = { fresh ->
+                val shown = (_meta.value as? UiState.Success)?.data
+                _meta.value = UiState.Success(shown?.refreshingLibrary(fresh) ?: fresh)
+            },
             onFailure = { _mutationError.value = it.message ?: "Couldn't save that change." },
         )
     }
