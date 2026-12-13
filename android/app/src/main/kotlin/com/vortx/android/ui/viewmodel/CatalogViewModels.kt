@@ -383,8 +383,7 @@ class HomeViewModel internal constructor(
         }
         scope.launch {
             MediaServerRepository.configurationBoundary.drop(1).collectLatest {
-                mediaServerCatalogs.clear()
-                mediaServerRails = emptyList()
+                mediaServerRails = mediaServerCatalogs.configurationChanged(mediaServerOwner)
                 publishHome()
                 refreshPersonalizedRails()
             }

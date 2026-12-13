@@ -247,13 +247,16 @@ internal object ExternalMetadataResolver {
     private const val TIMEOUT_MS = 12_000
     private val slots = Semaphore(6)
 
-    suspend fun resolve(seeds: List<ExternalSeed>): List<MetaItem> = coroutineScope {
+    suspend fun resolve(seeds: List<ExternalSeed>): List<MetaItem> = resolveServer(seeds, null)
+
+    suspend fun resolveServer(seeds: List<ExternalSeed>, current: (() -> Boolean)?): List<MetaItem> = coroutineScope {
         seeds.mapIndexed { index, seed ->
-            async { index to slots.withPermit { meta(seed) } }
+            async { index to slots.withPermit { meta(seed, current) } }
         }.awaitAll().sortedBy { it.first }.map { it.second }
     }
 
-    private suspend fun meta(seed: ExternalSeed): MetaItem = withContext(Dispatchers.IO) {
+    private suspend fun meta(seed: ExternalSeed, current: (() -> Boolean)?): MetaItem = withContext(Dispatchers.IO) {
+        if (current?.invoke() == false) return@withContext seed.fallback()
         var connection: HttpURLConnection? = null
         try {
             connection = (URL("$CINEMETA/meta/${seed.type.id}/${seed.imdb}.json").openConnection() as HttpURLConnection).apply {
@@ -263,7 +266,7 @@ internal object ExternalMetadataResolver {
                 useCaches = true
                 setRequestProperty("accept", "application/json")
             }
-            if (connection.responseCode != 200) return@withContext seed.fallback()
+            if (current?.invoke() == false || connection.responseCode != 200) return@withContext seed.fallback()
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val meta = runCatching { JSONObject(text).optJSONObject("meta") }.getOrNull()
                 ?: return@withContext seed.fallback()

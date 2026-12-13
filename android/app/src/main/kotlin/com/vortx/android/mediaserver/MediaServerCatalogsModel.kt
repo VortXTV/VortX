@@ -13,6 +13,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Call
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -31,10 +32,24 @@ internal data class MediaServerRailsRefresh(
     val changed: Boolean,
 )
 
+internal data class HomeServerBatch(
+    val rails: List<Catalog>,
+    val transientIds: Set<String> = emptySet(),
+    val complete: Boolean = transientIds.isEmpty(),
+) {
+    companion object {
+        fun combine(pages: List<HomeServerBatch>) = HomeServerBatch(
+            pages.flatMap { it.rails },
+            pages.flatMapTo(mutableSetOf()) { it.transientIds },
+            pages.all { it.complete },
+        )
+    }
+}
+
 internal interface MediaServerCatalogSource {
     fun configurationGeneration(): Long?
     fun activeServerIds(expectedGeneration: Long): Set<String>
-    suspend fun fetch(expectedGeneration: Long): Result<List<Catalog>>
+    suspend fun fetch(expectedGeneration: Long, viewer: PlaybackOwnerToken): Result<HomeServerBatch>
 }
 
 /** Cached, generation-fenced Home rails from the currently connected Plex/Jellyfin/Emby servers. */
@@ -49,6 +64,7 @@ internal class MediaServerCatalogsModel(
     private var viewer: PlaybackOwnerToken? = null
     private var lastSuccessAt: Long? = null
     private var cachedRails: List<Catalog> = emptyList()
+    private var freshAt: Map<String, Long> = emptyMap()
 
     suspend fun refresh(): MediaServerRailsRefresh = refreshMutex.withLock {
         val captured = PlaybackOwnerEpoch.capture()
@@ -63,28 +79,34 @@ internal class MediaServerCatalogsModel(
             viewer = captured
             cachedRails = visibleRails(cachedRails)
             val last = lastSuccessAt
-            if (last != null && nowMillis() - last < REFRESH_INTERVAL_MS) {
+            if (last != null && nowMillis() - last in 0L until REFRESH_INTERVAL_MS) {
                 return MediaServerRailsRefresh(cachedRails, visibleBefore != cachedRails)
             }
-            FetchPlan(expected, visibleBefore, revision)
+            FetchPlan(expected, captured, visibleBefore, revision)
         }
 
-        val result = source.fetch(plan.expectedGeneration)
+        val result = source.fetch(plan.expectedGeneration, plan.viewer)
         synchronized(stateLock) {
             if (revision != plan.revision) {
                 return@synchronized MediaServerRailsRefresh(cachedRails, plan.visibleBefore != cachedRails)
             }
             if (viewer?.isActive != true || source.configurationGeneration() != plan.expectedGeneration ||
-                result.exceptionOrNull() is MediaServerProviderException.AuthFailed ||
-                result.exceptionOrNull() is MediaServerProviderException.Denied) {
+                result.isFailure) {
                 resetLocked(null)
                 return@synchronized MediaServerRailsRefresh(emptyList(), plan.visibleBefore.isNotEmpty())
             }
-            result.onSuccess { rails ->
-                cachedRails = admittedRails(rails, plan.expectedGeneration)
-                lastSuccessAt = nowMillis()
+            val batch = result.getOrThrow()
+            val now = nowMillis()
+            // Only a transient failure on this exact server and type can borrow its old row.
+            val freshIds = batch.rails.mapTo(hashSetOf()) { it.id }
+            val retained = cachedRails.filter {
+                it.id !in freshIds && it.id in batch.transientIds && withinGrace(it.id, now)
             }
-            cachedRails = visibleRails(cachedRails)
+            cachedRails = admittedRails(batch.rails + retained, plan.expectedGeneration)
+            freshAt = cachedRails.associate { row ->
+                row.id to if (row.id in freshIds) now else freshAt.getValue(row.id)
+            }
+            lastSuccessAt = if (batch.complete) now else null
             MediaServerRailsRefresh(cachedRails, plan.visibleBefore != cachedRails)
         }
     }
@@ -94,8 +116,14 @@ internal class MediaServerCatalogsModel(
     fun visibleRails(rows: List<Catalog>): List<Catalog> = synchronized(stateLock) {
         val expected = generation ?: return@synchronized emptyList()
         if (rows !== cachedRails || viewer?.isActive != true || rows.isEmpty()) return@synchronized emptyList()
-        admittedRails(rows, expected)
+        val admitted = admittedRails(rows, expected)
+        val now = nowMillis()
+        if (admitted.all { withinGrace(it.id, now) }) admitted else admitted.filter { withinGrace(it.id, now) }
     }
+
+    // At most one extra refresh interval. A retry never renews the age of another row.
+    private fun withinGrace(id: String, now: Long): Boolean =
+        freshAt[id]?.let { now - it in 0L until 2 * REFRESH_INTERVAL_MS } == true
 
     private fun admittedRails(rows: List<Catalog>, expected: Long): List<Catalog> {
         if (rows.isEmpty()) return rows
@@ -105,6 +133,20 @@ internal class MediaServerCatalogsModel(
                 it.id.removePrefix(MEDIA_SERVER_CATALOG_PREFIX).substringBefore(':') in active
         }
         return if (allowed.size == rows.size) rows else allowed
+    }
+
+    /** A refusal leaves other grants intact. Retire pending work and bypass the warm-cache timer. */
+    fun configurationChanged(owner: PlaybackOwnerToken?): List<Catalog> = synchronized(stateLock) {
+        val expected = generation
+        if (owner == null || viewer !== owner || !owner.isActive || expected == null ||
+            source.configurationGeneration() != expected) {
+            resetLocked(null)
+        } else {
+            revision++
+            lastSuccessAt = null
+            cachedRails = visibleRails(cachedRails)
+        }
+        cachedRails
     }
 
     fun clear(): MediaServerRailsRefresh = synchronized(stateLock) {
@@ -119,10 +161,12 @@ internal class MediaServerCatalogsModel(
         viewer = null
         lastSuccessAt = null
         cachedRails = emptyList()
+        freshAt = emptyMap()
     }
 
     private data class FetchPlan(
         val expectedGeneration: Long,
+        val viewer: PlaybackOwnerToken,
         val visibleBefore: List<Catalog>,
         val revision: Long,
     )
@@ -144,6 +188,28 @@ internal fun withMediaServerRails(rows: List<Catalog>, rails: List<Catalog>): Li
     return base.toMutableList().apply { addAll(anchor + 1, rails.filter { it.items.isNotEmpty() }) }
 }
 
+/** Admission is per server. Another server's refusal must not invalidate this grant. */
+internal class HomeServerGrant(
+    val config: MediaServerConfig,
+    private val generation: Long,
+    private val viewer: PlaybackOwnerToken,
+    private val activeViewer: () -> PlaybackOwnerToken? = { MediaServerRepository.viewer() },
+    private val snapshot: () -> MediaServerRepository.CatalogSnapshot = { MediaServerRepository.catalogSnapshot() },
+    private val report: (Int) -> Unit = { MediaServerRepository.refused(config.id, generation, viewer, it) },
+) {
+    fun current(): Boolean {
+        if (!viewer.isActive || activeViewer() !== viewer) return false
+        val live = snapshot()
+        return live.generation == generation && config in live.configs && viewer.isActive
+    }
+
+    fun refused(status: Int) {
+        if (current()) report(status)
+    }
+
+    fun http(calls: Call.Factory) = MediaServerHttp(calls, ::current, ::refused)
+}
+
 internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
     override fun configurationGeneration(): Long? =
         MediaServerRepository.viewer()?.let {
@@ -156,75 +222,70 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
         return snapshot.configs.mapTo(hashSetOf()) { it.id.toString() }
     }
 
-    override suspend fun fetch(expectedGeneration: Long): Result<List<Catalog>> = try {
-        val viewer = checkNotNull(MediaServerRepository.viewer())
+    override suspend fun fetch(expectedGeneration: Long, viewer: PlaybackOwnerToken): Result<HomeServerBatch> = try {
+        check(MediaServerRepository.viewer() === viewer)
         val snapshot = MediaServerRepository.catalogSnapshot()
         check(snapshot.generation == expectedGeneration && snapshot.configs.isNotEmpty()) {
             "Media-server configuration changed"
         }
         val serverResults = coroutineScope {
-            snapshot.configs.map { config -> async { fetchServer(config, expectedGeneration, viewer) } }.awaitAll()
+            snapshot.configs.map { config ->
+                async { fetchServer(HomeServerGrant(config, expectedGeneration, viewer)) }
+            }.awaitAll()
         }
         check(MediaServerRepository.viewer() === viewer && MediaServerRepository.catalogSnapshot().generation == expectedGeneration) {
             "Media-server configuration changed"
         }
-        if (serverResults.none(ServerFetch::answered)) {
-            if (serverResults.any(ServerFetch::denied)) throw MediaServerProviderException.Denied
-            error("No media server answered")
-        }
-        Result.success(serverResults.flatMap(ServerFetch::rails))
+        Result.success(HomeServerBatch.combine(serverResults))
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Throwable) {
         Result.failure(error)
     }
 
-    private suspend fun fetchServer(config: MediaServerConfig, generation: Long, viewer: PlaybackOwnerToken): ServerFetch = coroutineScope {
-        val movieWork = async { fetchType(config, MediaType.MOVIE) }
-        val seriesWork = async { fetchType(config, MediaType.SERIES) }
-        val movie = movieWork.await()
-        val series = seriesWork.await()
-        val failures = listOf(movie.exceptionOrNull(), series.exceptionOrNull())
-        val refusal = when {
-            MediaServerProviderException.AuthFailed in failures -> 401
-            MediaServerProviderException.Denied in failures -> 403
-            else -> null
+    internal suspend fun fetchServer(
+        grant: HomeServerGrant,
+        calls: Call.Factory = MediaServerHttp.client,
+        enrich: suspend (List<ExternalSeed>, () -> Boolean) -> List<MetaItem> = ExternalMetadataResolver::resolveServer,
+    ): HomeServerBatch = coroutineScope {
+        val config = grant.config
+        val http = grant.http(calls)
+        if (config.kind != MediaServerKind.PLEX && invalidUser(config)) {
+            grant.refused(401)
+            return@coroutineScope HomeServerBatch(emptyList(), complete = false)
         }
-        if (refusal != null) MediaServerRepository.refused(config.id, generation, viewer, refusal)
-        if (refusal != null || !viewer.isActive || config !in MediaServerRepository.catalogSnapshot().configs)
-            return@coroutineScope ServerFetch(false, emptyList(), denied = true)
-        val rails = buildList {
-            movie.getOrNull()?.takeIf(List<ExternalSeed>::isNotEmpty)?.let { seeds ->
-                add(catalog(config, MediaType.MOVIE, seeds))
+        val results = listOf(MediaType.MOVIE, MediaType.SERIES).map { type ->
+            async {
+                type to when (config.kind) {
+                    MediaServerKind.PLEX -> fetchPlex(config, type, http)
+                    MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> fetchJellyfin(config, type, http)
+                }
             }
-            series.getOrNull()?.takeIf(List<ExternalSeed>::isNotEmpty)?.let { seeds ->
-                add(catalog(config, MediaType.SERIES, seeds))
-            }
+        }.awaitAll()
+        val failures = results.mapNotNull { it.second.exceptionOrNull() }
+        if (MediaServerProviderException.AuthFailed in failures || MediaServerProviderException.Denied in failures)
+            return@coroutineScope HomeServerBatch(emptyList(), complete = false)
+        val rails = mutableListOf<Catalog>()
+        val transientIds = mutableSetOf<String>()
+        for ((type, result) in results) {
+            val id = "$MEDIA_SERVER_CATALOG_PREFIX${config.id}:${type.id}"
+            if (result.exceptionOrNull() is TransientFailure) transientIds += id
+            val seeds = result.getOrNull()?.takeIf { it.isNotEmpty() } ?: continue
+            val admitted = seeds.distinctBy(ExternalSeed::imdb).take(MAX_ITEMS)
+            if (!grant.current()) return@coroutineScope HomeServerBatch(emptyList(), complete = false)
+            val resolved = admittedServerItems(admitted, enrich(admitted, grant::current))
+            rails += Catalog(
+                id = id,
+                title = "Recently added on ${config.displayName}",
+                items = resolved,
+            )
         }
-        if (!viewer.isActive || config !in MediaServerRepository.catalogSnapshot().configs)
-            return@coroutineScope ServerFetch(false, emptyList(), denied = true)
-        ServerFetch(answered = movie.isSuccess || series.isSuccess, rails = rails)
+        if (!grant.current()) return@coroutineScope HomeServerBatch(emptyList(), complete = false)
+        HomeServerBatch(rails, transientIds, complete = failures.isEmpty())
     }
 
-    private suspend fun catalog(
-        config: MediaServerConfig,
-        type: MediaType,
-        seeds: List<ExternalSeed>,
-    ): Catalog {
-        val admitted = seeds.distinctBy(ExternalSeed::imdb).take(MAX_ITEMS)
-        val resolved = admittedServerItems(admitted, ExternalMetadataResolver.resolve(admitted))
-        return Catalog(
-            id = "$MEDIA_SERVER_CATALOG_PREFIX${config.id}:${type.id}",
-            title = "Recently added on ${config.displayName}",
-            items = resolved,
-        )
-    }
-
-    private suspend fun fetchType(config: MediaServerConfig, type: MediaType): Result<List<ExternalSeed>> =
-        when (config.kind) {
-            MediaServerKind.PLEX -> fetchPlex(config, type)
-            MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> fetchJellyfin(config, type)
-        }
+    private fun invalidUser(config: MediaServerConfig) =
+        config.userId.isBlank() || config.userId == "." || config.userId == ".."
 
     internal suspend fun fetchJellyfin(
         config: MediaServerConfig,
@@ -233,7 +294,7 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
     ): Result<List<ExternalSeed>> = requestResult {
         val base = MediaServerResolve.normalizedBase(config.baseUrl) ?: error("Invalid media-server URL")
         val include = if (type == MediaType.MOVIE) "Movie" else "Series"
-        if (config.userId.isBlank() || config.userId == "." || config.userId == "..")
+        if (invalidUser(config))
             throw MediaServerProviderException.AuthFailed
         val user = encode(config.userId)
         val response = http.request(
@@ -242,6 +303,7 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
             headers = config.accessHeaders(),
         )
         requireServerAccess(response.status)
+        if (transient(response.status)) throw TransientFailure()
         check(response.isSuccess) { "Media server HTTP ${response.status}" }
         val raw = response.body.trim()
         val array = if (raw.startsWith("[")) JSONArray(raw) else JSONObject(raw).getJSONArray("Items")
@@ -270,6 +332,7 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
         val bases = config.urls.ifEmpty { listOf(config.baseUrl) }
             .mapNotNull(MediaServerResolve::normalizedBase)
         var lastStatus = 0
+        var onlyTransient = bases.isNotEmpty()
         for (base in bases) {
             val response = http.request(
                 method = "GET",
@@ -283,7 +346,10 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
             )
             lastStatus = response.status
             requireServerAccess(lastStatus)
-            if (!response.isSuccess) continue
+            if (!response.isSuccess) {
+                if (!transient(lastStatus)) onlyTransient = false
+                continue
+            }
             val metadata = JSONObject(response.body)
                 .getJSONObject("MediaContainer").let {
                     it.optJSONArray("Metadata") ?: if (it.opt("size") == 0) JSONArray() else error("Invalid Plex response")
@@ -298,6 +364,7 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
                 }
             }
         }
+        if (onlyTransient) throw TransientFailure()
         error("Plex HTTP $lastStatus")
     }
 
@@ -324,6 +391,7 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
     private fun isImdb(value: String): Boolean =
         value.startsWith("tt") && value.length > 2 && value.drop(2).all(Char::isDigit)
 
-    private data class ServerFetch(val answered: Boolean, val rails: List<Catalog>, val denied: Boolean = false)
+    private class TransientFailure : Exception()
+    private fun transient(status: Int) = status == MediaServerHttp.HOME_NETWORK_FAILURE || status == 408 || status in 500..599
     private const val MAX_ITEMS = 20
 }

@@ -14,8 +14,13 @@ import org.json.JSONObject
 import java.io.IOException
 
 /** A login, Quick Connect secret or server token never follows a Location header. */
-internal class MediaServerHttp(private val calls: Call.Factory = client) {
+internal class MediaServerHttp(
+    private val calls: Call.Factory = client,
+    private val homeCurrent: (() -> Boolean)? = null,
+    private val homeRefused: ((Int) -> Unit)? = null,
+) {
     companion object {
+        const val HOME_NETWORK_FAILURE = -1
         val client by lazy {
             OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
                 .retryOnConnectionFailure(false).build()
@@ -31,11 +36,13 @@ internal class MediaServerHttp(private val calls: Call.Factory = client) {
                     body.orEmpty().toRequestBody("application/json".toMediaType()) else null)
             }.build()
             val call = calls.newCall(request)
-            if (libraryCurrent != null) {
+            if (libraryCurrent != null || homeCurrent != null) {
                 currentCoroutineContext().ensureActive()
-                check(libraryCurrent()) { "Library changed" }
+                check(libraryCurrent?.invoke() != false && homeCurrent?.invoke() != false) { "Library changed" }
             }
             call.execute().use {
+                // Report at headers. Cancellation can discard the return from withContext.
+                if (it.code == 401 || it.code == 403) homeRefused?.invoke(it.code)
                 if (!it.isSuccessful) return@withContext IntegrationsHttp.Response(it.code, "")
                 if (libraryCurrent != null) {
                     currentCoroutineContext().ensureActive()
@@ -48,8 +55,12 @@ internal class MediaServerHttp(private val calls: Call.Factory = client) {
         } catch (_: IllegalArgumentException) {
             // Invalid request text must never reach error messages with a token attached.
             IntegrationsHttp.Response(0, "")
-        } catch (_: IOException) {
-            IntegrationsHttp.Response(0, "")
+        } catch (error: IOException) {
+            // Home must distinguish transport loss from malformed requests and responses.
+            if (homeCurrent != null) currentCoroutineContext().ensureActive()
+            val network = homeCurrent != null && error !is java.net.ProtocolException &&
+                error !is java.util.zip.ZipException && error !is javax.net.ssl.SSLException && error !is java.io.EOFException
+            IntegrationsHttp.Response(if (network) HOME_NETWORK_FAILURE else 0, "")
         }
     }
 }
