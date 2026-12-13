@@ -353,6 +353,18 @@
    "outcome": "invalidPayload"
   },
   {
+   "id": "payload: byte order mark name",
+   "envelope": "{\"box\":\"uw9-fzVh6FMhmq9d9jiq_MazrDq44bnTjJ8qw48ImjU-Skwfh97yTLq1kOjiSsh-FP-9D76tY321088w5P5UCNYcvbNLNY4ydBt-LQiOyxKJtT-R1AolYVLXJKfd98IMsfweeCKEYkEOaDU4w4izRNEt0eYtDM4Sp3gkZ9GhUM3uVpWaVCSrfXv8UECfDnorYJhrE_cH6YZGqHXgnwzX_2FO48RHXfGa2vwC5MpTvTw3BO2cLFzai5ab6-Pfq54I4_z9XseTZfpgtMdOg5yY\",\"sender\":\"WA8WtuwCKSmNcBzOFJOUVEgtFcRpCkmUxcdVN00p2jQ\",\"v\":1}",
+   "tv": "tv",
+   "outcome": "invalidPayload"
+  },
+  {
+   "id": "payload: no-break, ideographic and line separator name",
+   "envelope": "{\"box\":\"J-UCXYXcgFUmrTicIZVrbrhiDR9kwlEelVcj5dApGWd_GVyurfyuJLrxDBpkaduhuztl68pmzYrJ6Yo5wpCIXIIgHQkCFDFRXucd_ZKPTNQRhIR7XC7W7FSPa7qOiCpcVPpMvxf-s2zbfIkcvXvvjjJyY092rCzaLSj6WPPHKUphgtpmjYpEv-jbqKS6VkE412qa0lsRYK7Z-4NqnijPEm2bDKXg6_katB1urEtJQJDewCLXtV_0FOhjfGXlwYwoiA5wIzFQM5hQqvPR7WbDLnvyPF8\",\"sender\":\"WA8WtuwCKSmNcBzOFJOUVEgtFcRpCkmUxcdVN00p2jQ\",\"v\":1}",
+   "tv": "tv",
+   "outcome": "invalidPayload"
+  },
+  {
    "id": "payload: empty username",
    "envelope": "{\"box\":\"u69qd-0Kc0sEHIBcKOtG8l23OOFPLcZdqCN3AjvT82-rYbovB6DcfPRkVy51jncJVkkxFrbj7h-GK8nE1GkOYlkT-qW7KUPySA1pMmrULnpXJfx5MS4t77hVnKfFP3d0FxgUf1H51_gx7QAqiDxc_m4UoPlwlGo56RrRMNCFW5lVrBxxGJDv5xl9rTQC1C5FuwclVqRTSx1WwXsA1_9ojvyozdCcfMIO-1QtNpzRuO_63jgN7CUgjgSJ0v-OiDzGvPzTCDKZjVyN1UPNBMqs\",\"sender\":\"WA8WtuwCKSmNcBzOFJOUVEgtFcRpCkmUxcdVN00p2jQ\",\"v\":1}",
    "tv": "tv",
@@ -433,6 +445,12 @@
   {
    "id": "payload: dot dot file name",
    "envelope": "{\"box\":\"jANWwFCszpCNXvqeTjETbpuSSzkT8j0M6IHT8GniS7TMcWv5X81S1cMEeg4juGqbZVKN7brEqQs2T8q_1RCKE32jHFQ30B7-L_GsJDtnCirksivct7bcQ3BrRM53JgqlxLSZxme7OSAMgMeQT73YTSUE2HP97aaIUwGauX_zGaReX8c851cg695MGzb8apl8xOdUkd1Tn5yDELiYgWlo9HKA7tmJsZDTgdQSNIrBafYcgFoTVOlekTZApxwRqYgrBAOp2jZ5Ks4UKQF3p3lbwD4H-ByGjTyH8KCrVqcF\",\"sender\":\"WA8WtuwCKSmNcBzOFJOUVEgtFcRpCkmUxcdVN00p2jQ\",\"v\":1}",
+   "tv": "tv",
+   "outcome": "invalidPayload"
+  },
+  {
+   "id": "payload: byte order mark file name",
+   "envelope": "{\"box\":\"cxuHHuiFsZx9lj6MNaq8PBdFWdsQYETbDH8NZXH_DfDNq8lS5dEpIppWvb9DCpPHUY6jzW-1KX013ReRCP-bwKdEvplH7W1Ke2C5bgVR6K2XfjeywrIp8dJpnJ-lC1pqNlsga1CAbjS9HMn1buf4nWcSWkyZwzRKsDMN-m2B94QJAnFM98x3RcHKxPJJIQZ3SIV7i7xzmAOBcOv3VzF8sEhOLsNZ-RPwGeECoLAyowvoJeKs8UoaKQpklpQgg3So4k26GbO8MpzL105sHtH5OPYZqWy4OZKGik97Llatnw\",\"sender\":\"WA8WtuwCKSmNcBzOFJOUVEgtFcRpCkmUxcdVN00p2jQ\",\"v\":1}",
    "tv": "tv",
    "outcome": "invalidPayload"
   },

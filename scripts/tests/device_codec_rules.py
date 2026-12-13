@@ -319,8 +319,18 @@ def url_ok(value, schemes):
         and any(value.startswith(s) and len(value) > len(s) and value[len(s)] != "/" for s in schemes)
 
 
+# One explicit set so every twin agrees on what a blank name is: the Unicode space separators, the line and
+# paragraph separators and the byte order mark. Controls are refused before this check. Each platform's own trim
+# differs (only JavaScript drops U+FEFF), so no twin uses it.
+BLANK_CODE_POINTS = frozenset([0x20, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF])
+
+
+def blank(value):
+    return all(ord(ch) in BLANK_CODE_POINTS for ch in value)
+
+
 def name_ok(value):
-    return bounded_text(value, 1, ST["maxNameBytes"]) and value.strip() != ""
+    return bounded_text(value, 1, ST["maxNameBytes"]) and not blank(value)
 
 
 def item_ok(item):
@@ -347,7 +357,7 @@ def item_ok(item):
             and 1 <= len(item["key"]) <= ST["maxApiKeyBytes"] and printable_ascii(item["key"])
     data = o.unb64url(item["data"]) if isinstance(item["data"], str) else None
     name = item["fileName"]
-    return bounded_text(name, 1, ST["maxFileNameBytes"]) and name.strip() != "" and "/" not in name \
+    return bounded_text(name, 1, ST["maxFileNameBytes"]) and not blank(name) and "/" not in name \
         and "\\" not in name and name not in (".", "..") \
         and ("language" not in item or (isinstance(item["language"], str)
                                         and re.fullmatch(r"[A-Za-z0-9-]{2,35}", item["language"]) is not None)) \
