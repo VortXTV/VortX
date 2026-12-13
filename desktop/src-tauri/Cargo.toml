@@ -6,9 +6,8 @@ version = "0.5.6"
 description = "VortX desktop shell (Tauri 2)"
 authors = ["VortX"]
 edition = "2021"
-# Tauri 2.13's minimum (wry 0.58, tao 0.38 and webkit2gtk 3 declare the same); the shell and the
-# engine crates it embeds build on stable.
-rust-version = "1.92"
+# Tauri 2.13 requires Rust 1.92. The locked leaky-bucket and parking_lot 0.13 require 1.95.
+rust-version = "1.95"
 
 [lib]
 # Tauri 2 splits the app into a lib (the app logic) plus a thin main.rs binary, so the same code can

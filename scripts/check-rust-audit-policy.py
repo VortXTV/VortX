@@ -9,7 +9,8 @@ import tomllib
 
 PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 ADVISORY = re.compile(r"RUSTSEC-[0-9]{4}-[0-9]{4}")
-IGNORE = ["RUSTSEC-2024-0429"]
+# Tauri 2.13 retired the glib 0.18 waiver (RUSTSEC-2024-0429).
+IGNORE = []
 TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
