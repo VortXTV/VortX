@@ -615,6 +615,18 @@ extension UsenetNodeClient {
                   && localAfterStop == localBeforeStop,
                   "Back stops the wait, keeps the TorBox job and tries nothing else")
         } else { check(false, "Back stops the wait, keeps the TorBox job and tries nothing else") }
+        // Back before TorBox holds a job: nothing was started there, so the message never says TorBox carries on.
+        await FixtureCloudResolver.shared.setExistingJob(false)
+        let earlyStop = TorBoxUsenetWait(onUpdate: { _ in })
+        earlyStop.token.stop()
+        let noJobStream = FixtureStream(usenetURLs: ["https://fixture.invalid/stopped-before-job"],
+                                        usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let stoppedEarly = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: noJobStream, wait: earlyStop)
+        if case .failed(let message) = stoppedEarly {
+            check(message == TorBoxUsenetWait.stoppedBeforeJobMessage && !message.contains("TorBox"),
+                  "Back before TorBox holds a job never says TorBox carries on")
+        } else { check(false, "Back before TorBox holds a job never says TorBox carries on") }
+        await FixtureCloudResolver.shared.setExistingJob(true)
         // A wait that ends ready plays the same job and calls ready once.
         let readyUpdates = FixtureWaitUpdates()
         let readyWait = TorBoxUsenetWait(onUpdate: { readyUpdates.append($0) })

@@ -112,9 +112,12 @@ struct TorBoxUsenetWait: Sendable {
     /// The owner's choice: wait up to ten minutes. TorBox keeps the job after that.
     static let standardLimit: Duration = .seconds(600)
 
-    /// Back while waiting. No host, link or account detail, like every NZB message.
+    /// Back while waiting, once TorBox holds the job. No host, link or account detail, like every NZB message.
     static let stoppedMessage =
         "Stopped waiting. TorBox carries on preparing this NZB in your account, so select this source again later to play it."
+    /// Back before TorBox held a job (the viewer's own providers were still trying, or nothing was sent yet), so
+    /// nothing carries on.
+    static let stoppedBeforeJobMessage = "Stopped waiting."
     /// The wait limit passed.
     static let stillPreparingMessage =
         "TorBox is still preparing this NZB. It carries on in your account, so select this source again later to play it without starting over."
