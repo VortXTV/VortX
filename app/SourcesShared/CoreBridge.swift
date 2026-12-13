@@ -456,14 +456,38 @@ final class CoreBridge: ObservableObject {
         _ = facade.dispatchForProfile(.object(["type": .string("remove_from_continue_watching"), "metaId": .string(id)]), profileID: profile.uuidString, expectedAccountGeneration: epoch)
     }
 
+    /// Account ownership alone does not prove add-on ownership. A secondary with an independent
+    /// account can still use Main's installations, which this shortcut must never reorder.
+    @MainActor func nativeAddonOrderGeneration(for profile: UserProfile) -> UUID? {
+        let id = profile.id.uuidString
+        guard !enginePublicationBlocked, !profile.isKids, let facade = nativeFacade,
+              let registry = facade.registryBinding, registry.profileID == id,
+              profile.isOwner == (registry.scope.ownerProfileID == id),
+              let state = facade.profileSnapshot()?.state, state["activeProfileId"] == .string(id),
+              let record = state["roster"]?["profiles"]?[id], record["owner"] == .bool(profile.isOwner),
+              record["deleted"] != .bool(true), record["parental"]?["kids"] == .bool(false),
+              let account = try? VortxNativeProfiles.expectedBinding(state: state, profileID: profile.id).account,
+              record["account"] == account, case .string(let kind) = account["kind"],
+              case .string(let grant) = record["addons"] else { return nil }
+        switch (profile.isOwner, profile.usesOwnAccount, kind, grant) {
+        case (true, false, "local_only", "own"), (true, false, "local_only", "share_primary"),
+             (false, true, "own", "own"), (false, false, "local_only", "share_primary"):
+            break
+        case (false, false, "shared", "share_primary") where account["value"] == .string(registry.scope.ownerProfileID):
+            break
+        default: return nil
+        }
+        return facade.addonOrderIsCurrent(addonsForManagement.map(\.transportUrl), registry: registry) ? registry.generation : nil
+    }
+
     @MainActor @discardableResult
-    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID) -> Bool {
+    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID, expectedGeneration: UUID? = nil) -> Bool {
         guard ProfileStore.shared.activeID == profileID, !enginePublicationBlocked,
               let facade = nativeFacadeLock.withLock({ () -> VortxNativeCoreFacade? in
                   guard let capture = nativeCredentialCapture, CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
                   return nativeFacadeStorage
               }) else { return false }
-        return facade.reorderAddonURLs(urls, profileID: profileID.uuidString)
+        return facade.reorderAddonURLs(urls, profileID: profileID.uuidString, expectedGeneration: expectedGeneration)
     }
 
     @MainActor

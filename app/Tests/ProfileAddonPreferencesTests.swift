@@ -26,7 +26,7 @@ final class CoreBridge {
     static let shared = CoreBridge()
     var addons: [TestAddon] = []
     var nativeOrderWrites = 0
-    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID) { nativeOrderWrites += 1 }
+    func reorderAddonsForActiveProfile(_ urls: [String], profileID: UUID, expectedGeneration: UUID? = nil) { nativeOrderWrites += 1 }
 }
 #if VORTX_NATIVE_DATA_ENGINE
 /// Native-only collaborators of the extracted `capturePlayback`, shaped like production's

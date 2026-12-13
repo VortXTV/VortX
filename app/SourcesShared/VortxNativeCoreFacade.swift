@@ -1371,9 +1371,18 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
         }
     }
+    /// The UI cache may still be showing a previous inventory after the registry advances.
+    func addonOrderIsCurrent(_ urls: [String], registry expected: RegistryBinding) -> Bool {
+        lock.withLock {
+            guard !checkpointReopenRequired, resourceRegistryValid, registryBinding == expected,
+                  let state = values["native_state"], let owner = addonOwner(for: state) else { return false }
+            return installedAddonURLs(state: state, owner: owner) == urls
+        }
+    }
+
     /// A synchronous UI admission receipt, not a durable-write acknowledgement. The native FIFO
     /// owns persistence and rejects stale profile gestures before resolving their effective bucket.
-    func reorderAddonURLs(_ urls: [String], profileID: String) -> Bool {
+    func reorderAddonURLs(_ urls: [String], profileID: String, expectedGeneration: UUID? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard !closed, pendingProfileTransitions == 0,
               values["native_state"]?["activeProfileId"] == .string(profileID),
@@ -1383,7 +1392,20 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let bucket = binding == .string("share_primary") ? session.scope.ownerProfileID : profileID
         let action: VortxJSON = .object(["type": .string("reorder_addons"), "profileId": .string(bucket), "transportUrls": .array(urls.map(VortxJSON.string))])
         guard let data = try? JSONEncoder().encode(action) else { return false }
-        return enqueueMutation(type: "reorder_addons", raw: String(decoding: data, as: UTF8.self))
+        let raw = String(decoding: data, as: UTF8.self)
+        guard let expectedGeneration else { return enqueueMutation(type: "reorder_addons", raw: raw) }
+        // Shared profiles write personal rankings elsewhere. A card may only submit its own bucket.
+        guard bucket == profileID, resourceRegistryValid, registryGeneration == expectedGeneration else {
+            return fail("stale_or_invalid_addon_order")
+        }
+        return enqueueMutation(type: "reorder_addons", raw: raw, admission: { [weak self] in
+            guard let self else { return false }
+            return self.lock.withLock {
+                !self.closed && self.resourceRegistryValid && self.registryGeneration == expectedGeneration
+                    && self.values["native_state"]?["activeProfileId"] == .string(profileID)
+                    && self.values["native_state"].flatMap(self.addonOwner) == profileID
+            }
+        })
     }
     /// Deliberate authenticated owner import. Keep every existing live member and its position,
     /// append new imported identities in source order, and commit the complete batch before success.
