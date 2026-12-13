@@ -3464,7 +3464,7 @@ struct TVPlayerView: View {
     private func activate(_ c: Control) {
         switch c {
         case .close:   saveProgress(at: currentTime); leavePlayback()
-        case .timeLabel: PlayerTimeChrome.cycleMode(); flashControls()
+        case .timeLabel: if timeLabelShown { PlayerTimeChrome.cycleMode() }; flashControls()
         case .scrub:   scrubbing ? commitScrub() : toggle()
         case .restart: restart()
         case .back:    seek(-seekStepSeconds)

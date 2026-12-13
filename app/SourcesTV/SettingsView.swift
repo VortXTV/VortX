@@ -131,6 +131,11 @@ struct SettingsView: View {
     /// pauses to ask and auto-advance always proceeds straight through. SAME key iOS/Mac binds.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
+    /// Time label and Show clock: the time beside the progress bar (Total, Time left or Ends at) and the time of
+    /// day on the player bar. Kept on this device under the same keys as iPhone, iPad, Mac, Android and the web
+    /// (PlayerTimeLabel.swift). Apple TV has no press and hold, so its hold speed row lives on the other screens.
+    @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+    @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
     // Default player volume 0-100 (D5): the level a new playback starts at. The in-player volume slider
     // writes this same key, so the last level persists; this picker sets it explicitly. SAME key as iOS/Mac.
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
@@ -708,6 +713,16 @@ struct SettingsView: View {
                           selection: Binding(get: { String(max(1, stillWatchingAfterEpisodes)) },
                                              set: { stillWatchingAfterEpisodes = Int($0) ?? 4 }))
             }
+            choiceRow(PlayerTimeChrome.text("SETTING_TIME_LABEL"),
+                      PlayerTimeLabelCore.Mode.allCases.map { (id: $0.rawValue, label: PlayerTimeChrome.modeTitle($0)) },
+                      selection: Binding(get: { PlayerTimeLabelCore.parseTimeLabelMode(timeLabelModeRaw).rawValue },
+                                         set: { timeLabelModeRaw = $0 }))
+            Text(PlayerTimeChrome.text("SETTING_TIME_LABEL_DESCRIPTION"))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            choiceRow(PlayerTimeChrome.text("SETTING_CLOCK"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { showPlayerClock ? "1" : "0" }, set: { showPlayerClock = ($0 == "1") }))
+            Text(PlayerTimeChrome.text("SETTING_CLOCK_DESCRIPTION"))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
     }
 
