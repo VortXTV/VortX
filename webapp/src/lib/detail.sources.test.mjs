@@ -18,7 +18,10 @@ const mocks = {
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
-  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en"});`,
+  // A test may set globalThis.detailSettings; the source list's sort control saves through updateSettings.
+  "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en"};
+    export const getSettings=()=>({...base,...(globalThis.detailSettings??{})});
+    export const updateSettings=(patch)=>{globalThis.detailSettings={...(globalThis.detailSettings??{}),...patch};};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
   "./board": `export const posterCard=()=>"";`,
@@ -247,4 +250,218 @@ test("a row click plays the row the viewer saw, even after a verdict learned sin
   } finally {
     delete globalThis.localStorage;
   }
+});
+
+// MARK: - Source list order, hidden sources, quick filters and compact rows.
+
+/** The rendered source rows, each from its opening tag to its end. */
+const rowsOf = (html) => html.split('<button class="stream').slice(1).map((row) => row.slice(0, row.indexOf("</button>")));
+/** Each rendered row's add-on and index, the identity a click plays. */
+const rowIds = (html) => rowsOf(html).map((row) => `${row.match(/data-base="([^"]*)"/)[1]}/${row.match(/data-index="(\d+)"/)[1]}`);
+const titled = (base, titles) => ({ transportUrl: base, addonName: base,
+  streams: titles.map((name, i) => ({ url: `https://media.invalid/${base}/${i}`, name })) });
+async function withSettings(patch, run) {
+  globalThis.detailSettings = { ...patch };
+  try { await run(); } finally { delete globalThis.detailSettings; closeDetail(); }
+}
+
+test("the sort control orders the rows across add-ons, starts from the saved choice and keeps click identity", async () => {
+  await withSettings({}, async () => {
+    const f = fixture(movie, async () => [titled("a", ["Film 1080p 2 GB 👤 50", "Film 1080p 9 GB 👤 3"]), titled("b", ["Film 1080p 5 GB 👤 9"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    assert.match(host.innerHTML, /role="group" aria-label="Sort sources by"/);
+    assert.match(host.innerHTML, /data-action="source-sort" data-sort="best" aria-pressed="true">Best</);
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "b/0"], "Best keeps the ranked order");
+    await action("source-sort", { sort: "size" });
+    assert.deepEqual(rowIds(host.innerHTML), ["a/1", "b/0", "a/0"], "largest file first, across add-ons");
+    assert.match(host.innerHTML, /data-sort="size" aria-pressed="true">Size</);
+    assert.equal(globalThis.detailSettings.defaultSourceSort, "size", "the choice is saved, as in the apps");
+    await action("play-stream", { base: "b", index: "0" });
+    assert.equal(f.played.at(-1).url, "https://media.invalid/b/0", "a sorted row still plays itself");
+    await action("source-sort", { sort: "newest" });
+    assert.equal(globalThis.detailSettings.defaultSourceSort, "size", "an unknown order changes nothing");
+    await action("source-sort", { sort: "seeders" });
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "b/0", "a/1"]);
+    await action("play-best");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "Watch plays the best source, not the top row");
+
+    closeDetail();
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await action("toggle-sources");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "b/0", "a/1"], "the next title opens in the saved order");
+  });
+});
+
+test("sources hidden by the filters are counted and can be shown for this visit, marked, without touching Watch", async () => {
+  await withSettings({ hideWords: "cam" }, async () => {
+    const f = fixture(movie, async () => [titled("a", ["Film 1080p WEB", "Film CAM", "Film HDCAM 720p"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0"]);
+    assert.match(host.innerHTML, /2 sources hidden by your filters\./);
+    assert.match(host.innerHTML, /data-action="show-filtered">Show them</);
+    await action("show-filtered");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "a/2"]);
+    assert.match(host.innerHTML, /Showing 2 sources your filters would hide\./);
+    assert.match(host.innerHTML, /data-action="show-filtered">Hide them again</);
+    const [kept, cam] = rowsOf(host.innerHTML);
+    assert.doesNotMatch(kept, /qtag-filtered/);
+    assert.match(cam, /<span class="qtag qtag-filtered">Filtered<\/span>/);
+    assert.match(cam, /aria-label="[^"]*Hidden by your filters/);
+    await action("play-stream", { base: "a", index: "1" });
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "a shown row plays itself");
+    await action("play-best");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/0", "Watch still follows the filters");
+    assert.deepEqual(globalThis.detailSettings, { hideWords: "cam" }, "showing them is never saved");
+    await action("show-filtered");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0"]);
+
+    await action("show-filtered");
+    closeDetail();
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await action("toggle-sources");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0"], "the next title starts filtered again");
+    assert.match(host.innerHTML, /2 sources hidden by your filters\./);
+  });
+});
+
+test("when the filters hide every source the title says so and offers Show anyway", async () => {
+  await withSettings({ hideWords: "cam" }, async () => {
+    fixture(movie, async () => [titled("a", ["Film CAM"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    assert.match(host.innerHTML, /Your filters hide the only source for this title\./);
+    assert.doesNotMatch(host.innerHTML, /None of your add-ons returned a playable source/);
+    assert.match(host.innerHTML, /data-action="show-filtered">Show anyway</);
+    await action("show-filtered");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0"], "the list opens with the hidden source");
+    closeDetail();
+
+    fixture(movie, async () => [titled("a", ["Film CAM", "Film HDCAM"])]);
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    assert.match(host.innerHTML, /Your filters hide all 2 sources for this title\./);
+  });
+});
+
+test("range and codec filters narrow the list only, count each choice, and reset for the next title", async () => {
+  await withSettings({}, async () => {
+    const f = fixture(movie, async () => [titled("a", ["Film 2160p DV HEVC", "Film 1080p HDR10 x264", "Film 1080p x265", "Film 720p"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    assert.match(host.innerHTML, /data-action="quick-menu" data-menu="range" aria-expanded="false">Range: All</);
+    assert.match(host.innerHTML, /data-action="quick-menu" data-menu="codec" aria-expanded="false">Codec: All</);
+    assert.doesNotMatch(host.innerHTML, /Cache:/, "no cache choice: the web has no account cache check");
+    assert.doesNotMatch(host.innerHTML, /List only/, "the help shows once a filter is in use");
+
+    await action("quick-menu", { menu: "range" });
+    assert.match(host.innerHTML, /data-menu="range" aria-expanded="true"/);
+    assert.match(host.innerHTML, /role="group" aria-label="Video range the add-on reports"/);
+    for (const option of ["All ranges (4)", "Dolby Vision (1)", "HDR10 (1)", "Unknown (2)"]) {
+      assert.ok(host.innerHTML.includes(`>${option}</button>`), option);
+    }
+    assert.doesNotMatch(host.innerHTML, />HLG \(/, "a choice with no sources is left out");
+    assert.match(host.innerHTML, /List only: Watch and Quality are unchanged\. Range and codec are what the add-on reports, not checked\. Unknown means not stated, not SDR\./);
+
+    await action("quick-pick", { menu: "range", facet: "bogus" });
+    assert.equal(rowIds(host.innerHTML).length, 4, "an unknown choice changes nothing");
+    await action("quick-pick", { menu: "range", facet: "unknown" });
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1"], "positions within the filtered add-on");
+    assert.match(host.innerHTML, /data-menu="range" aria-expanded="false">Range: Unknown</);
+    assert.doesNotMatch(host.innerHTML, /aria-expanded="true"/, "picking closes the choices");
+    assert.match(host.innerHTML, /data-action="quick-reset">Reset list filters</);
+    await action("play-stream", { base: "a", index: "0" });
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/2", "the row plays what it shows");
+    await action("play-best");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "Watch ignores the list filters");
+
+    await action("quick-pick", { menu: "codec", facet: "avc" });
+    assert.deepEqual(rowIds(host.innerHTML), []);
+    assert.match(host.innerHTML, />Codec: AVC \/ H\.264</);
+    assert.match(host.innerHTML, /No sources match these list filters\. Choose All or Reset list filters\./);
+    await action("quick-pick", { menu: "range", facet: "" });
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0"], "All clears one filter");
+    await action("play-stream", { base: "a", index: "0" });
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/1");
+    await action("quick-reset");
+    assert.equal(rowIds(host.innerHTML).length, 4);
+    assert.doesNotMatch(host.innerHTML, /Reset list filters/);
+
+    await action("quick-pick", { menu: "range", facet: "unknown" });
+    closeDetail();
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await action("toggle-sources");
+    assert.match(host.innerHTML, />Range: All</, "the next title starts unfiltered");
+    assert.equal(rowIds(host.innerHTML).length, 4);
+  });
+});
+
+test("a list filter is kept across a refresh and cleared for the next episode", async () => {
+  await withSettings({}, async () => {
+    fixture(() => series, async (id) => [titled("a", [`${id} 2160p DV`, `${id} 1080p`])]);
+    const host = new Element();
+    await openDetail(host, [], "series", series.id);
+    await action("open-episode", { videoId: "tt123:1:1" }); await flush();
+    await action("toggle-sources");
+    await action("quick-pick", { menu: "range", facet: "dv" });
+    assert.equal(rowIds(host.innerHTML).length, 1);
+    await action("refresh-sources"); await flush();
+    assert.equal(rowIds(host.innerHTML).length, 1, "a refresh keeps the list open and the choice");
+    await action("close-episode");
+    await action("open-episode", { videoId: "tt123:1:2" }); await flush();
+    await action("toggle-sources");
+    assert.equal(rowIds(host.innerHTML).length, 2, "the next episode starts unfiltered");
+    assert.match(host.innerHTML, />Range: All</);
+  });
+});
+
+test("compact rows keep the pills and facts, drop the long release text, and keep the full spoken label", async () => {
+  await withSettings({ compactLabels: true }, async () => {
+    fixture(movie, async () => [{ transportUrl: "a", addonName: "Harbor", streams: [
+      { url: "https://media.invalid/a/0", name: "Harbor 1080p", description: "Saltwater.Meridian.2026.1080p.WEB-DL.DDP5.1.x264 4.4 GB" },
+      { url: "https://media.invalid/a/1", name: "Mystery link" },
+    ] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    const [full, bare] = rowsOf(host.innerHTML);
+    assert.match(full, /^ stream-compact"/);
+    assert.match(full, /qtag qtag-res">1080p</);
+    assert.match(full, /class="stream-facts"/);
+    assert.doesNotMatch(full, /stream-name|stream-desc/);
+    assert.match(full, /aria-label="[^"]*Saltwater\.Meridian\.2026/, "the spoken label stays complete");
+    assert.match(bare, /<div class="stream-name">Mystery link<\/div>/, "a row with nothing else keeps its name");
+  });
+});
+
+test("Prefer words lift Watch and the list within a source type", async () => {
+  await withSettings({ useAddonOrder: false, preferKeywords: "imax" }, async () => {
+    const f = fixture(movie, async () => [titled("a", ["Film 1080p WEB-DL", "Film 720p WEB-DL IMAX"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    assert.match(rowsOf(host.innerHTML)[0], /Film 720p WEB-DL IMAX/, "the IMAX source moves up within its type");
+    await action("play-stream", { base: "a", index: "0" });
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "the top row is the IMAX source");
+    await action("play-best");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "Watch follows the lift");
+  });
+});
+
+test("the source list controls are styled, focus on a TV, and the Filtered pill draws no edge", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rule = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const found = [...css.matchAll(new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]+)\\}`, "g"))];
+    assert.equal(found.length, 1, `one ${selector} rule`);
+    return found[0][1];
+  };
+  for (const selector of [".source-tools", ".source-quick", ".source-help", ".source-hidden", ".stream-compact .stream-meta"]) rule(selector);
+  assert.doesNotMatch(rule(".qtag-filtered"), /border/, "only the quality pill draws an edge");
+  const tv = readFileSync(new URL("../styles/tv.css", import.meta.url), "utf8");
+  assert.match(tv, /\.tv button:focus/, "every list control is a button, so the TV focus ring covers it");
 });
