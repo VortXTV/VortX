@@ -1103,6 +1103,13 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         return cycle
     }
 
+    /// The player turned the hold down (it already plays at the hold speed, say), so the press gives its cycle
+    /// back and letting go is still the tap that toggles the controls. A release from an older cycle does nothing.
+    mutating func releaseHold(_ expectedCycle: UInt64) {
+        guard expectedCycle == cycle else { return }
+        holdOwned = false
+    }
+
     mutating func consumeTap(_ expectedCycle: UInt64) -> Bool {
         guard cycle != 0, expectedCycle == cycle, !multiTouchOwned, !holdOwned, !tapDelivered else { return false }
         tapDelivered = true
@@ -1161,8 +1168,10 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
     let holdEnabled: Bool
     let onTap: () -> Void
     let onPinch: (CGFloat) -> Void
-    /// True when a hold begins, false when it ends; the player decides the speeds.
-    let onHold: (Bool) -> Void
+    /// A hold is due; the player decides the speeds. Returns false when the player turned the hold down, so
+    /// the press stays a tap.
+    let onHoldBegan: () -> Bool
+    let onHoldEnded: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -1214,7 +1223,8 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         let coordinator = context.coordinator
         coordinator.onTap = onTap
         coordinator.onPinch = onPinch
-        coordinator.onHold = onHold
+        coordinator.onHoldBegan = onHoldBegan
+        coordinator.onHoldEnded = onHoldEnded
         coordinator.locked = locked
         coordinator.pinchEnabled = pinchEnabled
         coordinator.attached = true
@@ -1230,11 +1240,12 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         coordinator.attached = false
         coordinator.ownership.invalidate()
         coordinator.pinchCycle = nil
-        if coordinator.holdCycle != nil { coordinator.onHold(false) }
+        if coordinator.holdCycle != nil { coordinator.onHoldEnded() }
         coordinator.holdCycle = nil
         coordinator.onTap = {}
         coordinator.onPinch = { _ in }
-        coordinator.onHold = { _ in }
+        coordinator.onHoldBegan = { false }
+        coordinator.onHoldEnded = {}
         view.began = nil
         view.finished = nil
         view.activate = nil
@@ -1270,7 +1281,8 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         var pinchEnabled = false
         var onTap: () -> Void = {}
         var onPinch: (CGFloat) -> Void = { _ in }
-        var onHold: (Bool) -> Void = { _ in }
+        var onHoldBegan: () -> Bool = { false }
+        var onHoldEnded: () -> Void = {}
 
         /// The three recognizers run side by side; the touch policy, not a failure dependency, decides which
         /// one acts for a touch cycle.
@@ -1284,12 +1296,16 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             switch recognizer.state {
             case .began:
                 guard attached, !locked else { return }
-                holdCycle = ownership.claimHold()
-                if holdCycle != nil { onHold(true) }
+                guard let cycle = ownership.claimHold() else { return }
+                if onHoldBegan() {
+                    holdCycle = cycle
+                } else {
+                    ownership.releaseHold(cycle)
+                }
             case .ended, .cancelled, .failed:
                 guard holdCycle != nil else { return }
                 holdCycle = nil // The cycle stays owned: letting go is not a tap.
-                onHold(false)
+                onHoldEnded()
             default:
                 break
             }
@@ -3207,7 +3223,8 @@ struct PlayerScreen: View {
                 holdEnabled: holdSpeedConditions.allowsHold,
                 onTap: { if isLocked { revealUnlockChip() } else { toggleControls() } },
                 onPinch: handleVideoPinch,
-                onHold: { began in if began { _ = beginHoldSpeed() } else { endHoldSpeed() } })
+                onHoldBegan: { beginHoldSpeed() },
+                onHoldEnded: { endHoldSpeed() })
                 .modifier(PlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction))
                 .ignoresSafeArea()
             #else
