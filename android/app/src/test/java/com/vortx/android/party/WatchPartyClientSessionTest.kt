@@ -23,6 +23,9 @@ class WatchPartyClientSessionTest {
         var duplicatePermitAccepted = false
         var leaderPosition = 12_345L
         var revision = 1L
+        var chatDevice: WatchPartyChat.Device? = WatchPartyChat.Device.PHONE
+        var profileAccess = Any()
+        var clockShift = 0L
         val session = WatchPartyClientSession(
             authAuthority = auth, currentOwner = { auth.owner().copy(sourceRevision = revision) },
             apply = { control, permit, policy ->
@@ -30,7 +33,8 @@ class WatchPartyClientSessionTest {
                 duplicatePermitAccepted = policy.consume(permit, auth.owner(), test.testScheduler.currentTime + 100)
                 if (first) applied += control
                 first
-            }, now = { test.testScheduler.currentTime + 100 }, transport = transport,
+            }, now = { test.testScheduler.currentTime + 100 + clockShift }, transport = transport,
+            chatAccess = { chatDevice?.let { WatchPartyChat.Access(it, profileAccess) } },
             assertMainThread = {}, currentLeaderControl = {
                 WatchPartyWire.Control("play", auth.owner().titleToken, leaderPosition)
             },
@@ -38,10 +42,10 @@ class WatchPartyClientSessionTest {
         fun pump() = test.runCurrent()
         fun link() = WatchPartyInvite.make(SessionValues.roomId, SessionValues.invite, SessionValues.key)
             .let { try { it.link() } finally { it.erase() } }
-        fun connect(leader: Boolean): SessionSocket {
+        fun connect(leader: Boolean, chatId: String? = null, invitation: String? = null): SessionSocket {
             if (leader) session.create() else {
                 val draft = session.InviteDraft()
-                check(draft.confirm(requireNotNull(draft.preview(link()))))
+                check(draft.confirm(requireNotNull(draft.preview(invitation ?: link()))))
             }
             pump()
             transport.requests.last().result.complete(if (leader) SessionValues.created() else SessionValues.joined())
@@ -49,7 +53,7 @@ class WatchPartyClientSessionTest {
             transport.requests.last().result.complete(SessionValues.ticket())
             pump()
             val socket = transport.sockets.last(); socket.open(); pump()
-            socket.frame(SessionValues.connected(leader)); pump()
+            socket.frame(SessionValues.connected(leader).also { if (chatId != null) it.put("chatId", chatId) }); pump()
             val challenge = socket.sent.last { it.optString("kind") == "lease.challenge" }
             socket.frame(SessionValues.proof(challenge.getString("nonce"), 0)); pump()
             assertEquals(WatchPartyClientSession.UiState.Phase.CONNECTED, session.state.value.phase)
@@ -58,12 +62,179 @@ class WatchPartyClientSessionTest {
             return socket
         }
         fun close() { session.close(); pump() }
+        fun chat() = checkNotNull(session.chat.value)
+        fun enable(socket: SessionSocket) {
+            session.setChat(chat().ticket, true)
+            assertEquals("chat.set", socket.sent.last().getString("kind"))
+            assertEquals(true, socket.sent.last().get("enabled"))
+            socket.frame(JSONObject().put("kind", "chat.state").put("enabled", true)); pump()
+            assertEquals(WatchPartyChat.Mode.ON, chat().mode)
+        }
     }
 
     private fun runCase(body: TestScope.(Harness) -> Unit) = runTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         val h = Harness(this)
         try { body(h) } finally { h.close(); Dispatchers.resetMain() }
+    }
+
+    private val self = "s".repeat(24)
+    private val peer = "p".repeat(24)
+    private fun message(seq: Long, body: String = "Hello") = JSONObject().put("kind", "chat.message")
+        .put("sender", peer).put("seq", seq).put("ciphertext", WatchPartyChatWire.seal(
+            body, SessionValues.key, SessionValues.generation, peer, seq))
+
+    @Test fun phoneUsingTvLeadersRealInviteCanSendWhileTvRetainsPlaybackControl() = runCase { tv ->
+        tv.chatDevice = WatchPartyChat.Device.TV
+        val host = tv.connect(true, peer)
+        val phone = Harness(this)
+        try {
+            phone.auth.rotate("guest")
+            val guest = phone.connect(false, self, checkNotNull(tv.session.shareLink()))
+            phone.enable(guest)
+            tv.enable(host)
+            assertTrue(phone.session.sendChat(phone.chat().ticket, "Popcorn?"))
+            val envelope = JSONObject(guest.sent.last().toString()).put("kind", "chat.message").put("sender", self)
+            host.frame(envelope)
+            guest.frame(envelope)
+            tv.pump()
+            assertEquals("Popcorn?", tv.chat().lines.single().text)
+            assertFalse(tv.chat().lines.single().mine)
+            assertTrue(phone.chat().lines.single().mine)
+            assertFalse(tv.session.sendChat(tv.chat().ticket, "Read only"))
+            tv.session.publish("pause", 500)
+            tv.pump()
+            assertEquals("reserve", host.sent.last().getString("kind"))
+            assertTrue(phone.applied.isEmpty() && tv.applied.isEmpty())
+        } finally { phone.close() }
+    }
+
+    @Test fun legacyMalformedAndRestrictedOffersDoNotChangeMembershipOrControls() = runCase { h ->
+        for (offer in listOf(null, "x".repeat(23), "!".repeat(24), self)) {
+            if (offer == self) h.chatDevice = null
+            val socket = h.connect(false, offer)
+            socket.frame(JSONObject().put("kind", "chat.state").put("enabled", true))
+            socket.frame(message(1)); h.pump()
+            assertNull(h.session.chat.value)
+            assertFalse(socket.sent.any { it.getString("kind").startsWith("chat.") })
+            val control = WatchPartyWire.seal(WatchPartyWire.Control("pause", h.auth.owner().titleToken, 3),
+                SessionValues.key, SessionValues.generation, 1, 2)
+            socket.frame(SessionValues.event("sealed", 2, control)); h.pump()
+            assertFalse(socket.closed)
+            h.session.ownerChanged()
+        }
+        assertEquals(4, h.applied.size)
+    }
+
+    @Test fun phoneOptInRequiresEchoAndOwnMessagesAppearOnlyOnAuthenticatedRelay() = runCase { h ->
+        val socket = h.connect(false, self)
+        val off = h.chat()
+        assertEquals(WatchPartyChat.Mode.OFF, off.mode)
+        assertFalse(h.session.sendChat(off.ticket, "Too soon"))
+        socket.frame(message(1)); h.pump()
+        h.session.setChat(off.ticket, true)
+        assertFalse(h.session.sendChat(h.chat().ticket, "Too soon"))
+        socket.frame(JSONObject().put("kind", "chat.state").put("enabled", "true")); h.pump()
+        assertTrue(h.chat().lines.isEmpty())
+        socket.frame(JSONObject().put("kind", "chat.state").put("enabled", true)); h.pump()
+        val on = h.chat()
+        assertFalse(h.session.sendChat(off.ticket, "Wrong consent"))
+        assertFalse(h.session.sendChat(on.ticket, h.link()))
+        assertFalse(h.session.sendChat(on.ticket, h.auth.profile))
+        assertTrue(h.session.sendChat(on.ticket, "Look there!"))
+        assertFalse(h.session.sendChat(on.ticket, "Burst"))
+        val frame = socket.sent.last()
+        assertEquals(setOf("kind", "seq", "ciphertext"), frame.keys().asSequence().toSet())
+        assertEquals("chat.send", frame.getString("kind"))
+        assertFalse(frame.toString().contains("Look there!"))
+        assertEquals(1L, frame.getLong("seq"))
+        assertTrue(h.chat().lines.isEmpty())
+        val echo = JSONObject(frame.toString()).put("kind", "chat.message").put("sender", self)
+        socket.frame(echo); socket.frame(echo); h.pump()
+        assertEquals("Look there!", h.chat().lines.single().text)
+        assertTrue(h.chat().lines.single().mine)
+        assertFalse(h.chat().toString().contains("Look there!"))
+        h.session.setChat(on.ticket, false)
+        assertTrue(h.chat().lines.isEmpty())
+        assertEquals(false, socket.sent.last().get("enabled"))
+        socket.frame(message(1)); socket.frame(JSONObject().put("kind", "chat.state").put("enabled", false)); h.pump()
+        h.enable(socket)
+        socket.frame(echo); h.pump()
+        assertTrue(h.chat().lines.isEmpty())
+        advanceTimeBy(2_001)
+        assertFalse(h.session.sendChat(on.ticket, "Expired editor"))
+        assertTrue(h.session.sendChat(h.chat().ticket, "Still watching"))
+        assertEquals(2L, socket.sent.last().getLong("seq"))
+        assertTrue(h.applied.isEmpty())
+    }
+
+    @Test fun tvOnlyReadsOptedInAuthenticatedTextAndPlaybackSequenceIsIndependent() = runCase { h ->
+        h.chatDevice = WatchPartyChat.Device.TV
+        val socket = h.connect(false, self)
+        h.enable(socket)
+        assertFalse(h.session.sendChat(h.chat().ticket, "No TV input"))
+        for (bad in listOf(message(2).put("sender", self), message(2).put("seq", "2"),
+            message(2).put("seq", 3), message(2).put("ciphertext", "x".repeat(1025)),
+            message(2).put("serverSequence", 2), message(2).put("sender", "bad"),
+            JSONObject().put("kind", "chat.message"))) socket.frame(bad)
+        socket.frame(message(2)); socket.frame(message(1)); socket.frame(message(2)); h.pump()
+        assertEquals("Hello", h.chat().lines.single().text)
+        assertFalse(h.chat().lines.single().mine)
+        val sealed = WatchPartyWire.seal(WatchPartyWire.Control("seek", h.auth.owner().titleToken, 5_678),
+            SessionValues.key, SessionValues.generation, 1, 2)
+        socket.frame(SessionValues.event("sealed", 2, sealed)); h.pump()
+        assertEquals(5_678L, h.applied.single().positionMs)
+        for (seq in 3L..15L) socket.frame(message(seq, "Note $seq"))
+        h.pump()
+        assertEquals(8, h.chat().lines.size)
+        assertEquals("Note 15", h.chat().lines.last().text)
+        h.chatDevice = null
+        advanceTimeBy(251); h.pump()
+        assertNull(h.session.chat.value)
+        assertEquals(false, socket.sent.last().get("enabled"))
+        assertFalse(socket.closed)
+    }
+
+    @Test fun pauseOptOutOwnerAndLeaseLossDiscardDraftAuthorityAndHistory() = runCase { h ->
+        val socket = h.connect(false, self)
+        h.enable(socket)
+        val ticket = h.chat().ticket
+        socket.frame(message(1)); h.pump()
+        h.session.pauseChat()
+        assertNull(h.session.chat.value)
+        assertFalse(h.session.sendChat(ticket, "Too late"))
+        socket.frame(JSONObject().put("kind", "chat.state").put("enabled", false)); h.pump()
+        h.enable(socket)
+        assertTrue(h.chat().lines.isEmpty())
+        h.auth.rotate("other"); h.auth.rotate("profile-a")
+        assertFalse(h.session.sendChat(h.chat().ticket, "Former owner"))
+        assertNull(h.session.chat.value)
+        advanceTimeBy(251); h.pump()
+        val fresh = h.connect(false, "z".repeat(24))
+        h.enable(fresh)
+        assertFalse(h.session.sendChat(ticket, "Old socket"))
+        val current = h.chat().ticket
+        h.clockShift = 20_000
+        assertFalse(h.session.sendChat(current, "At deadline"))
+        assertNull(h.session.chat.value)
+        assertFalse(fresh.sent.any { it.getString("kind") == "chat.send" })
+    }
+
+    @Test fun temporaryKidsOrPickerTransitionCannotReviveConsentForTheSameAdult() = runCase { h ->
+        val socket = h.connect(false, self)
+        h.enable(socket)
+        socket.frame(message(1)); h.pump()
+        val old = h.chat()
+        assertTrue(h.session.chatVisible(old))
+        h.profileAccess = Any()
+        assertFalse(h.session.chatVisible(old))
+        assertFalse(h.session.sendChat(old.ticket, "Stale"))
+        assertEquals("", old.lines.single().text)
+        assertEquals(WatchPartyChat.Mode.MUTING, h.chat().mode)
+        assertEquals(false, socket.sent.last().get("enabled"))
+        socket.frame(JSONObject().put("kind", "chat.state").put("enabled", false)); h.pump()
+        assertEquals(WatchPartyChat.Mode.OFF, h.chat().mode)
+        assertFalse(socket.closed)
     }
 
     @Test fun previewAndDeclineAreLocalAndOnlyTheLastReviewedLinkCanJoinOnce() = runCase { h ->

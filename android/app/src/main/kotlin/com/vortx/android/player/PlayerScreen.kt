@@ -86,6 +86,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.vortx.android.party.WatchPartyButton
+import com.vortx.android.party.WatchPartyChat
 import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.party.WatchPartyOwnerStamp
 import com.vortx.android.party.WatchPartyPanel
@@ -1609,11 +1610,35 @@ fun PlayerScreen(
             if (state.isPaused || state.isBuffering || !playbackIntent.snapshot().shouldPlay) "pause" else "play",
             current.titleToken, state.positionMs.coerceIn(0L, 86_400_000L))
     })
+    // Chat has a narrower foreground and viewer grant than playback or joining the party.
+    val currentChatAccess by rememberUpdatedState<(WatchPartyOwnerStamp) -> WatchPartyChat.Access?>(
+        newValue = { owner ->
+            val store = com.vortx.android.profile.ProfileStore.sharedOrNull()
+            val roster = store?.pickerRoster?.value
+            val active = store?.active
+            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                hostActivity?.isInPictureInPictureMode != false || store == null || roster == null ||
+                active == null || active.isKids || active.id != owner.profileId || roster.activeID != active.id ||
+                roster.account.id != owner.accountId || roster.profiles !== store.profiles ||
+                roster.needsSelection || store.needsPicker) null
+            else store.preparedPlaybackAccess?.let { lifetime ->
+                WatchPartyChat.Access(if (isTvPlayer) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
+            }
+        },
+    )
     val partySession = remember(engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
         subtitleSyncManager?.let { manager -> WatchPartyClientSession(manager,
             currentOwner = { currentPartyOwner() },
             apply = { control, permit, policy -> applyPartyControl(control, permit, policy) },
-            currentLeaderControl = { captureCurrentPartyLeaderControl() }) }
+            currentLeaderControl = { captureCurrentPartyLeaderControl() },
+            chatAccess = { currentChatAccess(it) }) }
+    }
+    DisposableEffect(lifecycleOwner, partySession) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) partySession?.pauseChat()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var partyPanelOpen by remember(partySession) { mutableStateOf(false) }
     val partyButtonFocus = remember { FocusRequester() }
@@ -1669,6 +1694,7 @@ fun PlayerScreen(
     var gestureHud by remember(playbackSessionKey) { mutableStateOf<PlayerGestureHud?>(null) }
     LaunchedEffect(pip.isInPip) {
         if (pip.isInPip) {
+            partySession?.pauseChat()
             invalidateAutoSkipPending(engine.state.value.positionMs)
             controlsVisible = false
             gestureHud = null
