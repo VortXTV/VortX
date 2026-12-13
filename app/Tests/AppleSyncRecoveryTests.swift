@@ -149,6 +149,8 @@ private typealias VortXSyncManager = Manager
     /// How many of the next uploads wait for the test to answer them, like a slow server.
     var holdUploads = 0
     var heldUploads: Int { transportWaiters.count }
+    /// How many of the next uploads the server refuses, after any hold.
+    var refuseUploads = 0
     var uploadsStarted = 0
     var uploads = 0
 
@@ -172,6 +174,10 @@ private typealias VortXSyncManager = Manager
             }
         }
         guard isCurrent(capture) else { return false }
+        if refuseUploads > 0 {
+            refuseUploads -= 1
+            return false
+        }
         uploads += 1
         return true
     }
@@ -457,12 +463,53 @@ private typealias VortXSyncManager = Manager
         slow.answerHeldUpload()
         await settle { @MainActor () -> Bool in slow.uploads == 1 }
         expect(slow.uploads == 1 && slow.waits == 0, "the slow upload was never cancelled and lands")
+        expect(!slow.nativePushQueue.hasPendingPush && !slow.nativeDurablePushPending,
+               "the landed upload covers the request queued at the limit, which held no edit of its own")
         let worker = slow.pendingSync!
         await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
         FixtureSleep.wakeAll()
         await worker.value
-        expect(slow.uploads == 2 && !slow.nativePushQueue.hasPendingPush && !slow.nativeDurablePushPending,
-               "the queued worker sends once more and nothing is left pending")
+        expect(slow.uploads == 1 && slow.uploadsStarted == 1 && !slow.nativePushQueue.hasPendingPush
+               && !slow.nativeDurablePushPending,
+               "the queued worker wakes to nothing left and does not send the same data again")
+
+        // An edit made after the limit is not in the slow upload: the worker still sends it.
+        let edited = WorkerHost()
+        edited.holdUploads = 1
+        let editedTap = Task { () async -> Manager.ConflictResolutionOutcome in
+            await edited.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        }
+        await settle { @MainActor () -> Bool in edited.heldUploads == 1 }
+        let editedOutcome = await editedTap.value
+        edited.nativeMutationDidCommit(credentialCapture: edited.credentialAuthority.capture())
+        edited.answerHeldUpload()
+        await settle { @MainActor () -> Bool in edited.uploads == 1 }
+        expect(editedOutcome == .pending && edited.nativePushQueue.hasPendingPush && edited.nativeDurablePushPending,
+               "a slow upload that lands keeps an edit made after the limit pending")
+        let editedWorker = edited.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await editedWorker.value
+        expect(edited.uploads == 2 && !edited.nativePushQueue.hasPendingPush && !edited.nativeDurablePushPending,
+               "the worker sends that edit once and nothing is left pending")
+
+        // A slow upload the server refuses leaves the request queued: the worker sends it again.
+        let refused = WorkerHost()
+        refused.holdUploads = 1
+        refused.refuseUploads = 1
+        let refusedOutcome = await refused.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        refused.answerHeldUpload()
+        await settle { @MainActor () -> Bool in refused.heldUploads == 0 && refused.waits == 0 }
+        expect(refusedOutcome == .pending && refused.uploads == 0 && refused.nativePushQueue.hasPendingPush
+               && refused.nativeDurablePushPending,
+               "a refused slow upload leaves its request queued, durably")
+        let refusedWorker = refused.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await refusedWorker.value
+        expect(refused.uploads == 1 && refused.uploadsStarted == 2 && !refused.nativePushQueue.hasPendingPush
+               && !refused.nativeDurablePushPending,
+               "the worker sends the refused request once more and it lands")
 
         // A fast own upload is unchanged: completed, acknowledged, no second upload.
         let quick = WorkerHost()
