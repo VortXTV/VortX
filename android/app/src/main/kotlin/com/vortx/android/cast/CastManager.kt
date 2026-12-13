@@ -37,6 +37,7 @@ class CastManager(appContext: Context) {
     private val coordinator = CastSessionCoordinator(validProgress = { pos, dur ->
         nowPlaying?.let { canReportPlayerProgress(it, pos, dur) } == true
     }) { timelineListener(it) }
+    private val receiver = CastReceiverControls()
     private var selectionOwner: String? = null
     private var nowPlaying: Playable? = null
     private var positionProvider: () -> Long = { 0L }
@@ -245,6 +246,33 @@ class CastManager(appContext: Context) {
             session.castDevice?.deviceId == binding.route &&
             client()?.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY) == coordinator.loadId
     }
+    private fun receiverFrame(status: MediaStatus? = client()?.mediaStatus): ReceiverFrame? {
+        val binding = coordinator.binding ?: return null
+        val session = binding.session as? CastSession ?: return null
+        val owner = coordinator.currentOwner ?: return null
+        val load = coordinator.loadId ?: return null
+        val playable = nowPlaying ?: return null
+        if (!attached || observed !== binding || status == null || selectionOwner != owner ||
+            !ownsCurrentMedia() || !session.isConnected || !playable.providerIsCurrent() ||
+            !CastEligibility.isCastable(playable)) return null
+        val sessionId = session.sessionId ?: return null
+        return runCatching { status.receiverFrame(binding, owner, load, sessionId, playable.url) }.getOrNull()
+    }
+
+    /** Send only the chosen receiver's complete ID set. No LOAD, local track edit or new link. */
+    internal fun changeReceiverTrack(owner: String, choice: CastReceiverChoice) {
+        if (owner != selectionOwner) return
+        val target = client() ?: return
+        val change = receiver.begin(choice, receiverFrame(), now()) ?: return publish()
+        runCatching {
+            target.setActiveMediaTracks(change.desired.toLongArray()).setResultCallback { result ->
+                receiver.result(change, result.status.isSuccess, receiverFrame(), now())
+                publish()
+            }
+        }.onFailure { receiver.result(change, false, receiverFrame(), now()) }
+        publish()
+    }
+
     private fun load(ticket: CastSessionCoordinator.LoadTicket) {
         val playable = nowPlaying ?: return
         val client = ticket.binding.client as? RemoteMediaClient ?: return
@@ -308,7 +336,12 @@ class CastManager(appContext: Context) {
                     session.castDevice?.deviceId != binding.route) return
                 val receivedAt = now()
                 handle(coordinator.tick(selectionIsCurrent(), receivedAt))
-                val status = client.mediaStatus ?: return
+                val status = client.mediaStatus
+                if (status == null) {
+                    receiver.clear()
+                    publish()
+                    return
+                }
                 handle(coordinator.freshStatus(binding, CastSessionCoordinator.Status(
                     receipt = status.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY),
                     positionMs = status.streamPosition,
@@ -319,6 +352,12 @@ class CastManager(appContext: Context) {
                     failed = status.playerState == MediaStatus.PLAYER_STATE_IDLE &&
                         status.idleReason == MediaStatus.IDLE_REASON_ERROR,
                 ), receivedAt))
+                receiver.status(receiverFrame(status), receivedAt)
+                publish()
+            }
+            override fun onMetadataUpdated() {
+                if (preservingExit || observed !== binding) return
+                receiver.revalidate(receiverFrame(), now())
                 publish()
             }
         }
@@ -329,6 +368,7 @@ class CastManager(appContext: Context) {
     private fun removeCallback() {
         val client = observed?.client as? RemoteMediaClient
         callback?.let { client?.unregisterCallback(it) }
+        receiver.clear()
         callback = null; observed = null
         statusRequestInFlight = false
         lastStatusRequestMs = Long.MIN_VALUE
@@ -347,7 +387,10 @@ class CastManager(appContext: Context) {
     }
     private fun publish() {
         val point = coordinator.point
+        receiver.expire(now())
+        if (receiver.panel != null && (!attached || !ownsCurrentMedia())) receiver.clear()
         _state.value = _state.value.copy(owner = coordinator.currentOwner, isConnected = coordinator.isOwned,
+            receiver = receiver.panel,
             deviceName = (coordinator.binding?.session as? CastSession)?.castDevice?.friendlyName,
             isPlaying = coordinator.isPlaying, isPaused = coordinator.isPaused, isBuffering = coordinator.isBuffering,
             positionMs = point?.positionMs ?: 0L, durationMs = point?.durationMs ?: 0L)
