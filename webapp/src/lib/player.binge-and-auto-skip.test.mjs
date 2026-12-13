@@ -470,6 +470,30 @@ test("a late end from a replaced source cannot advance the new player or count i
   assert.equal(still.bingeStreak(), 1);
 });
 
+for (const menu of [false, true]) {
+  test("controller Back stays on Still watching over " + (menu ? "a subtitle menu" : "the visible bar"), async () => {
+    const { controllerNavigate } = await import("./tvnav.ts");
+    const v = await playEpisode("Idle");
+    v.paused = false;
+    if (menu) assert.equal(player.handlePlayerGamepad({ action: "tracks" }), true);
+    now += 4 * HOUR;
+    fire(still.STILL_WATCHING_POLL_MS);
+    assert.equal(player.playerGamepadTarget(), dialog());
+    assert.equal(dom.document.activeElement, $("pl-still-go"));
+    for (let i = 0; i < 3; i++) {
+      assert.equal(controllerNavigate("back"), true);
+      assert.equal(player.isPlayerOpen(), true);
+      assert.equal(dialog().hidden, false);
+      assert.equal(dom.document.activeElement, $("pl-still-stop"));
+      assert.equal($("pl-menu-subs").hidden, !menu);
+      assert.equal($("pl-stage").classList.contains("pl-hidden"), false);
+      assert.equal(v.paused, true);
+    }
+    assert.equal(player.handlePlayerGamepad({ action: "select" }), true);
+    assert.equal(player.isPlayerOpen(), false, "only an explicit confirmation leaves playback");
+  });
+}
+
 test("four hours of playing with no activity pauses and asks; Continue resumes; closing stops the poll", async () => {
   const v = await playEpisode("Idle");
   v.paused = false;

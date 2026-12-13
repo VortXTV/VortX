@@ -28,6 +28,8 @@ const mocks = {
     const control = { ctx, video, episodeEnds: 0, atEpisodeEnd(next) { this.episodeEnds++; next(); },
       setHls() {}, dispose() {}, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {},
       consumeAutoMuted() { return false; }, toast(msg) { s.toasts.push(msg); }, timingNotice() {}, notice() {}, setSkipSegments() {},
+      gamepadTarget() { return video; }, gamepad(event) { return event.action === "sources" && !!ctx.onShowSources?.(); },
+      isPrompting() { return false; },
       dismissSurface() { return false; } };
     s.controls.push(control); return control;
   }`,
@@ -113,6 +115,25 @@ function withClock(run) {
 
 const CHAIN = ["https://media.test/a-1080.mp4", "https://media.test/b-720.mp4", "https://media.test/c-1080.mp4", "https://media.test/d-2160.mp4"];
 const CHAIN_FACTS = facts([[CHAIN[0], 1080], [CHAIN[1], 720], [CHAIN[2], 1080], [CHAIN[3], 2160]]);
+
+test("controller delivery belongs to the mounted player and expires at a replacement or close", withClock(async () => {
+  let shown = 0;
+  const event = { action: "sources" };
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, onShowSources: () => { shown++; return true; } });
+  const first = current();
+  const old = state.controls.at(-1).ctx.onShowSources;
+  assert.equal(player.playerGamepadTarget(), first);
+  assert.equal(player.handlePlayerGamepad(event), true);
+  assert.equal(current(), first, "the command cannot try the next file");
+  await player.play(CHAIN[1], "Another title");
+  assert.notEqual(player.playerGamepadTarget(), first);
+  assert.equal(old(), false);
+  assert.equal(player.handlePlayerGamepad(event), false);
+  assert.equal(shown, 1);
+  player.close();
+  assert.equal(player.playerGamepadTarget(), null);
+  assert.equal(player.handlePlayerGamepad(event), false);
+}));
 
 test("a source buffering with no progress hands over to the next source at or above its picture, at the same place", withClock(async () => {
   await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
@@ -428,6 +449,21 @@ async function interrupted(overrides = {}) {
   return run;
 }
 
+test("Back dismisses a quality review without closing the menu underneath", withClock(async () => {
+  const run = await interrupted();
+  const control = state.controls.at(-1);
+  let dismissed = 0;
+  control.dismissSurface = () => { dismissed++; return true; };
+  stallFor(8); playFor(2); stallFor(8);
+  button("Review 720p").click();
+  assert.equal(player.dismissPlayerSurface(), true);
+  assert.equal(prompt(), undefined);
+  assert.equal(dismissed, 0);
+  assert.deepEqual(run.played, []);
+  assert.equal(player.dismissPlayerSurface(), true);
+  assert.equal(dismissed, 1);
+}));
+
 test("two separate buffering spells offer a review, then only explicit Play can change the picture", withClock(async () => {
   const run = await interrupted();
   const first = current();
@@ -478,6 +514,8 @@ test("dismissal, Escape, expiry, owner retirement and a replacement all invalida
     stallFor(8); playFor(2); stallFor(8);
     button("Review 720p").click();
     const confirm = button("Play 720p");
+    assert.equal(player.playerGamepadTarget(), null, "the review owns the player until dismissed");
+    assert.equal(player.handlePlayerGamepad({ action: "sources" }), false);
     if (action === "keep") button("Keep watching").click();
     if (action === "escape") document.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
     if (action === "back") assert.equal(player.dismissPlayerSurface(), true);

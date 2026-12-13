@@ -1868,6 +1868,20 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
         return unique;
       } };
     } : undefined,
+    onShowSources: owner && !kids ? () => {
+      const available = () => current() && sourcesCurrent(owner) && owner.groups === groupsAtPlay &&
+        !owner.streamsLoading && !!owner.listingCurrent?.();
+      if (token !== currentPlayToken() || !available()) return false;
+      const visible = displayedGroups(releases(), owner.sourceSearch);
+      if (!visible.some(g => g.streams.length > 0 && (owner.sourceFilter === null || g.base === owner.sourceFilter))) return false;
+      closePlayer();
+      if (!available()) return false;
+      owner.pickerOpen = false;
+      owner.sourceListMode = "viewer";
+      renderFocusing({ action: "play-stream" });
+      if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
+      return true;
+    } : undefined,
     sourcePresentation: owner && !kids ? url => {
       const selected = byUrl.get(url);
       if (!selected || !sourcesCurrent(owner) || !current() || (getSettings().audioLang ?? "") !== audio) return null;

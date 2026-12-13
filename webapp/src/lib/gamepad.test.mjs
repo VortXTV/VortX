@@ -117,8 +117,8 @@ test("glyphs follow the connected pad, from its USB ids first and then its name"
     }
   }
   for (const v of webIds) assert.equal(g.glyphFamilyForGamepadId(v.id), v.family, v.id);
-  assert.equal(g.controllerSettingDescription(null), "Move around VortX with a gamepad. The D-pad or left stick moves, A chooses and B goes back.");
-  assert.equal(g.controllerSettingDescription("dualsense"), "Move around VortX with a gamepad. The D-pad or left stick moves, Cross chooses and Circle goes back.");
+  assert.equal(g.controllerSettingDescription(null), "Move around VortX with a gamepad. The D-pad or left stick moves, A chooses and B goes back. In the web player, Start plays or pauses, X opens subtitles and Select opens settings and audio. Where available, Y returns to sources, L2/R2 seek and L1/R1 change chapters. R1 can also start the next episode after the last chapter or when there are no chapters.");
+  assert.equal(g.controllerSettingDescription("dualsense"), "Move around VortX with a gamepad. The D-pad or left stick moves, Cross chooses and Circle goes back. In the web player, Options plays or pauses, Square opens subtitles and Create opens settings and audio. Where available, Triangle returns to sources, L2/R2 seek and L1/R1 change chapters. R1 can also start the next episode after the last chapter or when there are no chapters.");
 });
 
 test("the standard gamepad layout is the shared binding", () => {
@@ -197,6 +197,21 @@ test("triggers are read as analogue values and only seek in the player", () => {
   press(p, 3);
   h.at(3100);
   assert.deepEqual(h.actions, [], "outside the player the triggers and Y do nothing");
+});
+
+test("a trigger, stick or button already held on entry must be released, including after a same-context reset", () => {
+  const h = harness({ context: "player" });
+  const p = h.pads[0];
+  press(p, 7); press(p, 9); p.axes[0] = 0.9;
+  h.at(0); h.at(1000);
+  h.poller.reset();
+  h.at(1100); h.at(2500);
+  assert.deepEqual(h.actions, []);
+  lift(p, 7); lift(p, 9); p.axes[0] = 0;
+  h.at(2600);
+  press(p, 7); press(p, 9); p.axes[0] = 0.9;
+  h.at(2700);
+  assert.deepEqual(h.actions, ["seekForward", "playPause", "moveRight"]);
 });
 
 test("the left stick moves like the D-pad, with a gap before it lets go", () => {

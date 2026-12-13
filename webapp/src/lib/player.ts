@@ -6,6 +6,7 @@ import { getSettings, type SubtitlesMode } from "./settings";
 import type { SubtitleTrack } from "./addon";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
+import type { ControllerInputEvent } from "./gamepad";
 import { isLiveType } from "./liveGuide";
 import type { SpeedMemory } from "./playbackSpeed";
 import type { TimingAction } from "./playerTiming";
@@ -92,6 +93,8 @@ export interface PlayOptions {
   momentSource?: (url: string) => { identity: string; current: () => boolean } | null;
   /** Optional display facts for the current source, requested only by the settings sheet. */
   sourcePresentation?: (url: string) => SourceRowFacts | null;
+  /** Reopen the current title's source list without trying another stream. */
+  onShowSources?: () => boolean;
   /** Detail supplies a pre-filtered chain and the owner of this one selection. */
   continuity?: {
     minimumHeight: number | null;
@@ -435,6 +438,7 @@ async function mountAndLoad(
       current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
     } : undefined,
     canSeek: ownsPlay,
+    onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
     skipSegments: opts.skipSegments ?? [],
@@ -2088,14 +2092,25 @@ export function isPlayerOpen(): boolean {
   return el(PLAYER_HOST_ID)?.classList.contains("hidden") === false;
 }
 
+/** Changing the mounted source or modal requires a fresh press, even under the same player host. */
+export function playerGamepadTarget(): HTMLElement | null {
+  if (episodeAdvance === "requested" || (dismissLower && !controller?.isPrompting())) return null;
+  return controller?.gamepadTarget() ?? null;
+}
+
+export function handlePlayerGamepad(event: ControllerInputEvent): boolean {
+  return isPlayerOpen() && !!playerGamepadTarget() && !!controller?.gamepad(event);
+}
+
 /** Close the innermost open surface of the live player (the subtitle ear bar, a Timing view, a menu), as Escape
  *  does inside the player. False when none was open or no web player is live. For a key that is not Escape,
  *  such as a TV remote's BACK, so it closes the whole player only when nothing smaller is open. */
 export function dismissPlayerSurface(): boolean {
-  if (controller?.dismissSurface()) return true;
-  if (!dismissLower) return false;
-  dismissLower();
-  return true;
+  if (dismissLower && !controller?.isPrompting()) {
+    dismissLower();
+    return true;
+  }
+  return controller?.dismissSurface() ?? false;
 }
 
 /** The token identifying the session play() most recently started. The Detail surface reads this right after

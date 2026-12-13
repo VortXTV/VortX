@@ -12,7 +12,7 @@ const mocks = {
     export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
   "../lib/player": `export const play=async(url,title,options)=>{globalThis.detailFixture.played.push({url,title,options});};
     export const currentPlayToken=()=>1; export const setSkipSegments=()=>{};
-    export const close=()=>{}; export const isPlayerOpen=()=>false;`,
+    export const close=()=>{globalThis.detailFixture.closed=true;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
   "../lib/store": `export const installedUrls=()=>[];
@@ -66,6 +66,26 @@ function fixture(meta = movie, streams = async () => []) {
   return globalThis.detailFixture;
 }
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
+
+test("the controller can return to this listing without starting a fallback or closing a newer title", async () => {
+  const f = fixture(movie, async () => [group("a"), group("b")]);
+  const host = new Element();
+  host.querySelectorAll = () => [];
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("play-best");
+  assert.equal(f.played.length, 1);
+  const show = f.played[0].options.onShowSources;
+  assert.equal(show(), true);
+  assert.equal(f.closed, true);
+  assert.equal((host.innerHTML.match(/data-action="play-stream"/g) ?? []).length, 2);
+  assert.equal(f.played.length, 1, "no implicit source choice");
+  await openDetail(host, [], "movie", "tt2"); await flush();
+  f.closed = false;
+  assert.equal(show(), false);
+  assert.equal(f.closed, false);
+  assert.doesNotMatch(host.innerHTML, /data-action="play-stream"/);
+  closeDetail();
+});
 
 test("source pages keep add-on order, exact click identity and reset on filtering", async () => {
   const f = fixture(movie, async () => [group("a", 50), group("b", 50)]);
