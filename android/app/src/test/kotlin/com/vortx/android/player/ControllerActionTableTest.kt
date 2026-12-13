@@ -1,5 +1,8 @@
 package com.vortx.android.player
 
+import android.view.KeyEvent
+import android.view.MotionEvent
+import com.vortx.android.backup.SettingsBackup
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -38,6 +41,51 @@ class ControllerActionTableTest {
         }
         for (id in ControllerButton.entries.map { it.id }) assertEquals(id, ControllerButton.fromId(id)?.id)
         assertNull(ControllerButton.fromId("home"))
+    }
+
+    @Test
+    fun `the switch stays on this device and never rides the account settings`() {
+        val setting = fixture.getJSONObject("setting")
+        assertEquals("device", setting.getString("scope"))
+        val key = ControllerActionTable.SETTING_KEY
+        assertTrue("$key is listed as device-local", key in SettingsBackup.DEVICE_LOCAL_KEYS)
+        assertFalse("$key never syncs", SettingsBackup.isSyncable(key))
+        assertFalse("$key is not a synced setting type", SettingsBackup.SYNCABLE_SETTING_TYPES.containsKey(key))
+    }
+
+    @Test
+    fun `the gamepad key codes and trigger axes are the shared bindings`() {
+        val android = fixture.getJSONObject("bindings").getJSONObject("android")
+        val keys = android.getJSONObject("keys")
+        val bound = mutableMapOf<Int, ControllerButton>()
+        for (name in keys.keyNames()) {
+            val code = requireNotNull(KEY_CODES[name]) { "the fixture names $name; add it to KEY_CODES" }
+            val button = button(keys.getString(name))
+            bound[code] = button
+            assertEquals(name, button, playerGamepadButton(code, fromGamepad = true))
+            assertNull("$name from a keyboard is not the controller map's", playerGamepadButton(code, fromGamepad = false))
+        }
+        for (code in 0..MAX_KEY_CODE) {
+            assertEquals("key code $code", bound[code], playerGamepadButton(code, fromGamepad = true))
+        }
+        val owned = fixture.getJSONObject("systemOwned").getJSONArray("android").strings().toSet()
+        for (button in ControllerButton.entries) {
+            assertEquals(
+                "${button.id} is either Android's own or bound to a key",
+                button.id !in owned,
+                button in bound.values,
+            )
+        }
+
+        val triggers = android.getJSONObject("triggerAxes")
+        val axes = mutableMapOf<Int, ControllerButton>()
+        for (name in triggers.keyNames()) {
+            val axis = requireNotNull(AXES[name]) { "the fixture names $name; add it to AXES" }
+            axes[axis] = button(triggers.getString(name))
+            assertEquals(name, axes[axis], playerGamepadTriggerAxis(axis))
+        }
+        for (axis in 0..MAX_AXIS) assertEquals("axis $axis", axes[axis], playerGamepadTriggerAxis(axis))
+        assertEquals(setOf(ControllerButton.L2, ControllerButton.R2), axes.values.toSet())
     }
 
     @Test
@@ -226,6 +274,38 @@ class ControllerActionTableTest {
     private fun JSONArray.doubles(): List<Double> = (0 until length()).map(::getDouble)
 
     companion object {
+        /**
+         * The fixture's KeyEvent and MotionEvent names. A literal table because KeyEvent.keyCodeFromString is a stub
+         * that answers 0 in unit tests. The constants are compile-time values, so these are the real codes.
+         */
+        private val KEY_CODES = mapOf(
+            "KEYCODE_BUTTON_A" to KeyEvent.KEYCODE_BUTTON_A,
+            "KEYCODE_BUTTON_B" to KeyEvent.KEYCODE_BUTTON_B,
+            "KEYCODE_BUTTON_C" to KeyEvent.KEYCODE_BUTTON_C,
+            "KEYCODE_BUTTON_X" to KeyEvent.KEYCODE_BUTTON_X,
+            "KEYCODE_BUTTON_Y" to KeyEvent.KEYCODE_BUTTON_Y,
+            "KEYCODE_BUTTON_Z" to KeyEvent.KEYCODE_BUTTON_Z,
+            "KEYCODE_BUTTON_L1" to KeyEvent.KEYCODE_BUTTON_L1,
+            "KEYCODE_BUTTON_R1" to KeyEvent.KEYCODE_BUTTON_R1,
+            "KEYCODE_BUTTON_L2" to KeyEvent.KEYCODE_BUTTON_L2,
+            "KEYCODE_BUTTON_R2" to KeyEvent.KEYCODE_BUTTON_R2,
+            "KEYCODE_BUTTON_THUMBL" to KeyEvent.KEYCODE_BUTTON_THUMBL,
+            "KEYCODE_BUTTON_THUMBR" to KeyEvent.KEYCODE_BUTTON_THUMBR,
+            "KEYCODE_BUTTON_START" to KeyEvent.KEYCODE_BUTTON_START,
+            "KEYCODE_BUTTON_SELECT" to KeyEvent.KEYCODE_BUTTON_SELECT,
+            "KEYCODE_BUTTON_MODE" to KeyEvent.KEYCODE_BUTTON_MODE,
+        )
+        private val AXES = mapOf(
+            "AXIS_LTRIGGER" to MotionEvent.AXIS_LTRIGGER,
+            "AXIS_RTRIGGER" to MotionEvent.AXIS_RTRIGGER,
+            "AXIS_BRAKE" to MotionEvent.AXIS_BRAKE,
+            "AXIS_GAS" to MotionEvent.AXIS_GAS,
+        )
+
+        /** Past every key code and axis Android defines today, so a stray extra mapping is caught. */
+        private const val MAX_KEY_CODE = 1024
+        private const val MAX_AXIS = 63
+
         /** The shared fixture lives at the repository root; Gradle runs unit tests from the module directory. */
         fun fixtureFile(): File {
             val start = File(requireNotNull(System.getProperty("user.dir"))).absoluteFile

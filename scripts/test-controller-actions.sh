@@ -32,6 +32,25 @@ printf '%s\n' 'Controller action table: the shared fixture replayed on the Mac'
 nice -n 15 xcrun swiftc "${flags[@]}" "$table" app/Tests/ControllerActionTableTests.swift -o "$dir/table"
 "$dir/table" "$fixture"
 
+# The switch is chosen per device (setting.scope "device"). Apple syncs every app setting that is not on the
+# device-local list, and the pinned engine's website parser rejects unknown synced keys, so the key must be listed
+# there by its exact name. SettingsBackup.swift needs half the app to compile, so its list is read as source.
+python3 - "$fixture" app/SourcesShared/SettingsBackup.swift "$table" <<'PY'
+import json, re, sys
+setting = json.load(open(sys.argv[1]))["setting"]
+backup, table = open(sys.argv[2]).read(), open(sys.argv[3]).read()
+start = backup.index("static let deviceLocalKeys: Set<String> = [")
+local = set(re.findall(r'^\s*"([^"]+)"', backup[start:backup.index("\n    ]", start)], re.M))
+declared = re.search(r'static let settingKey = "([^"]+)"', table)
+failed = []
+if setting.get("scope") != "device": failed.append("the fixture no longer says the switch is per device")
+if not declared or declared.group(1) != setting["key"]: failed.append("ControllerActionTable.settingKey is not the fixture key")
+if setting["key"] not in local: failed.append(f'{setting["key"]} is not in SettingsBackup.deviceLocalKeys, so it would sync')
+for message in failed: print(f"FAIL: {message}")
+print(f'device-local: {setting["key"]} stays on the device' if not failed else "device-local: failed")
+sys.exit(1 if failed else 0)
+PY
+
 # The app targets compile both files on every Apple platform at its floor; Lite builds them with the embedded
 # server off. The observer is the only file that imports GameController.
 check() {
