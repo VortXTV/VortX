@@ -6,6 +6,8 @@ import com.vortx.android.mediaserver.serverSegmentReader
 import com.vortx.android.mediaserver.ServerSegmentReader
 
 import android.app.Activity
+import com.vortx.android.iptv.LivePlayerChannel
+import com.vortx.android.iptv.isGuideChannel
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
 import android.content.ContentResolver
@@ -219,6 +221,7 @@ fun PlayerScreen(
     onQueueNaturalEnd: (() -> Boolean)? = null,
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
+    liveChannels: List<LivePlayerChannel> = emptyList(),
     /// Called ONCE when the live source is judged BAD -- the engine's own hasError, the stall
     /// watchdog, or the runtime-mismatch verdict below (a file implausibly shorter than the title's
     /// expected runtime, e.g. a ~10s junk file standing in for a removed episode). The host is
@@ -3603,6 +3606,14 @@ fun PlayerScreen(
             inheritedAudio = admission.intent ?: admission.preferred,
             queueCount = queueCount,
             onShowQueue = onShowQueue,
+            liveChannels = if (liveChannels.isEmpty() || !evidenceActive() || pip.isInPip || controlsLocked)
+                emptyList() else liveChannels.filter { currentPlayable.isGuideChannel(it.from) },
+            onLiveChannel = { channel ->
+                if (sourceSwitchCoordinator.ownsOuterSession(outerPlaybackSessionId) && evidenceActive() &&
+                    sourceSwitchState.playable.isGuideChannel(channel.from) && !pip.isInPip && !controlsLocked &&
+                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    withCurrentSubtitleOwnerState { true }) channel.open(::exitPlayer)
+            },
             jellyfinProgress = jellyfinProgress,
             jellyfinText = jellyfinText,
             controlSheet = controlSheet,

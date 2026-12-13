@@ -117,6 +117,7 @@ fun TvShell(
     importedReturnSignal: Int = 0,
     onOpenProfilePickerTools: (() -> Unit)? = null,
     onLocalResume: (MetaItem) -> Unit = onItem,
+    onLiveItem: (LiveViewModel, MetaItem) -> Unit = { _, item -> onItem(item) },
 ) {
     val appContext = LocalContext.current.applicationContext
     // Bumped when the active tab is re-selected on the rail. A depth-aware destination (Add-ons) pops its own
@@ -273,8 +274,10 @@ fun TvShell(
                         signedIn = signedIn,
                         reselectSignal = reselectSignal,
                     )
-                TvDestination.LIVE ->
-                    TvLiveScreen(viewModel<LiveViewModel>(factory = factory), onItem)
+                TvDestination.LIVE -> {
+                    val vm = viewModel<LiveViewModel>(factory = factory)
+                    TvLiveScreen(vm, { onLiveItem(vm, it) })
+                }
                 TvDestination.LIBRARY -> {
                     val landingViewModel = viewModel<LibraryLandingViewModel>(factory = factory)
                     Box(modifier = Modifier.fillMaxSize()) {

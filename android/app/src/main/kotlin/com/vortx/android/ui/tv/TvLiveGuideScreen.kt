@@ -231,7 +231,8 @@ private fun TvGuideRow(
             if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(20.dp))
         }
         val cell: @Composable (String, String?, Dp, Boolean, LiveGuideProgramme?) -> Unit = { title, detail, width, onAir, programme ->
-            TvGuideCell(channel, title, detail, width, onAir, programme, state, live, now, onOpen)
+            TvGuideCell(channel, title, detail, width, onAir, programme, state, live, now,
+                (schedule as? LiveGuideLoader.Schedule.Loaded)?.programmes, onOpen)
         }
         Box(modifier = Modifier.width(trackWidth).height(ROW_HEIGHT), contentAlignment = Alignment.CenterStart) {
             when (schedule) {
@@ -276,6 +277,7 @@ private fun TvGuideCell(
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     now: Long,
+    schedule: List<LiveGuideProgramme>?,
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
@@ -283,7 +285,9 @@ private fun TvGuideCell(
     val reminded = programme != null && state.reminded(channel.key, programme)
     val actions = liveChannelActions(channel.key, channel.name, state, live, programme, now)
     val reminderSet = stringResource(R.string.live_reminder_set)
-    LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now, onWatch = onClick)
+    LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now,
+            preview = if (menuOpen && schedule != null) LiveGuidePolicy.preview(channel, schedule, now) else null,
+            onWatch = onClick)
     Surface(
         onClick = onClick,
         onLongClick = { menuOpen = true },

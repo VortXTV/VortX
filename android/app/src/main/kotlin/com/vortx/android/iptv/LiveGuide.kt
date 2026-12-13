@@ -93,6 +93,14 @@ object LiveGuidePolicy {
         }
     }
 
+    /** Look only at the visible station's loaded schedule, even when browsing another time window. */
+    fun preview(channel: LiveGuideChannel, programmes: List<LiveGuideProgramme>, now: Long):
+        Pair<LiveGuideProgramme?, LiveGuideProgramme?> {
+        val slots = programmes.filter { it.stationKey == channel.stationKey && it.startMs < it.endMs }
+        val nextStart = slots.filter { it.startMs > now }.minOfOrNull { it.startMs }
+        return slots.singleOrNull { it.isOn(now) } to slots.singleOrNull { it.startMs == nextStart }
+    }
+
     /** The window the guide opens on: from the current half hour, [hours] long. */
     fun window(nowMs: Long, hours: Int): LiveGuideWindow {
         val start = nowMs / HALF_HOUR_MS * HALF_HOUR_MS
@@ -138,11 +146,19 @@ object LiveGuidePolicy {
         return "${base}meta/${pathSegment(channel.type)}/${pathSegment(channel.id)}.json"
     }
 
+    /** Neither provider nor catalogue IDs may be guessed when a configured value contains a separator. */
+    internal fun manifest(catalog: Catalog): String? {
+        val parts = catalog.id.split('|', limit = 4)
+        if (parts.size != 3 || parts.any { it.isBlank() } || parts[0] == "/manifest.json" ||
+            !parts[0].endsWith("/manifest.json") || catalog.type?.let { it != parts[1] } == true) return null
+        return parts[0]
+    }
+
     /** Unique channels from the live catalog rows (id `<add-on manifest URL>|<type>|<catalog>`), in row order. */
     fun channels(catalogs: List<Catalog>): List<LiveGuideChannel> {
         val seen = HashSet<String>()
         return catalogs.flatMap { catalog ->
-            val base = catalog.id.substringBefore('|')
+            val base = manifest(catalog).orEmpty()
             catalog.items.mapNotNull { item ->
                 if (!seen.add("${item.type.id}|${item.id}")) return@mapNotNull null
                 LiveGuideChannel(item.id, item.type.id, item.name, item.logo ?: item.poster, base)

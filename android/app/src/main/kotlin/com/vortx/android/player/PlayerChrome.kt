@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import android.app.Activity
+import com.vortx.android.iptv.LivePlayerChannel
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
@@ -278,6 +279,8 @@ internal fun PlayerChrome(
     currentSource: StreamSource? = null,
     queueCount: Int = 0,
     onShowQueue: (() -> Unit)? = null,
+    liveChannels: List<LivePlayerChannel> = emptyList(),
+    onLiveChannel: (LivePlayerChannel) -> Unit = {},
     jellyfinProgress: JellyfinProgressChoice? = null,
     jellyfinText: JellyfinTextChoice? = null,
     sourceSwitching: Boolean = false,
@@ -1199,6 +1202,16 @@ internal fun PlayerChrome(
                         add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
                             detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false,
                             onPick = jellyfinProgressPick(controlSheet, progressOffer, progressScope, ::openMoreSubsheet)))
+                    }
+                    liveChannels.forEach { channel ->
+                        val title = if (channel.forward) R.string.live_channel_up else R.string.live_channel_down
+                        add(SheetOption(stringResource(title), false, detail = channel.name, showChevron = true,
+                            dismissOnPick = false, onPick = {
+                                if (openSheet == ControlSheet.MORE && playable.isLive) {
+                                    openSheet = ControlSheet.NONE
+                                    onLiveChannel(channel)
+                                }
+                            }))
                     }
                     onShowQueue?.let { show ->
                         add(SheetOption(stringResource(R.string.player_queue_title), false, showChevron = true,
