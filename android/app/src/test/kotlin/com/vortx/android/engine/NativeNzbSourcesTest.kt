@@ -188,6 +188,84 @@ class NativeNzbSourcesTest {
         nzbSourceAggregator = source.aggregator(), sessionProvider = session,
     )
 
+    @Test fun serverResumeRequiresAnAcceptedReportFromTheExactForegroundMount() = runBlocking {
+        val base = Runtime()
+        var stamp = 4L
+        var position = 12000L // Existing title progress belongs to an unknown version.
+        var editionQueries = 0
+        var reject = false
+        var enabled = true
+        val runtime = object : VortxRuntimeBindings by base {
+            override fun dispatch(handle: Long, action: String): String {
+                val value = JSONObject(action)
+                if (value.getString("type") != "report_progress") return base.dispatch(handle, action)
+                assertFalse(action.contains("edition", ignoreCase = true))
+                if (reject) return """{"ok":false}"""
+                position = value.getLong("positionMs")
+                stamp++
+                return """{"ok":true}"""
+            }
+            override fun resolve(handle: Long, request: String): String {
+                val input = JSONObject(request)
+                return when (input.getString("kind")) {
+                    "profile_playback" -> """{"kind":"profile_playback","profileId":"owner","history":[]}"""
+                    "resume_point" -> JSONObject().put("kind", "resume_point")
+                        .put("resume", if (position >= 90000L) JSONObject.NULL else JSONObject()
+                            .put("offsetMs", position).put("durationMs", 100000).put("updatedAt", stamp)).toString()
+                    "edition_resume" -> {
+                        editionQueries++
+                        assertEquals("tt123456", input.getString("id"))
+                        assertEquals(stamp, input.getLong("updatedAt"))
+                        assertEquals(position, input.getLong("offsetMs"))
+                        JSONObject().put("kind", "edition_resume").put("version", 1).put("offsetMs", position).toString()
+                    }
+                    else -> base.resolve(handle, request)
+                }
+            }
+        }
+        VortxNativeSession.open(scope, "Owner", runtime, Store(), Transport(), true).use { session ->
+            val fixture = EditionFixture()
+            val repo = NativeCatalogRepository(editionResume = fixture.gate { enabled }) { session }
+            suspend fun mount(expected: Long): com.vortx.android.data.PlaybackSessionToken {
+                val playable = fixture.play(repo)
+                try {
+                    assertEquals(expected, playable.startPositionMs)
+                    return repo.beginPlaybackSession(playable.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                } finally { playable.playbackLease?.close() }
+            }
+            val ordinary = fixture.selection(hit = fixture.hit.copy(itemId = "one", mediaSourceCount = 1,
+                streamUrl = "https://server.invalid/Videos/one/stream?static=true&mediaSourceId=one", hasAlternateCuts = false))
+            val defaultOff = fixture.play(NativeCatalogRepository { session }, ordinary)
+            try { assertEquals(0L, defaultOff.startPositionMs) } finally { defaultOff.playbackLease?.close() }
+            val first = mount(0)
+            repo.reportProgress(first, 20001, 100000).getOrThrow()
+            val next = mount(20001)
+            repo.reportProgress(first, 40000, 100000).getOrThrow()
+            repo.endPlaybackSession(next, 21002, 100000).getOrThrow()
+            val completing = mount(21002)
+            repo.endPlaybackSession(completing, 95000, 100000).getOrThrow()
+            val rejected = mount(0)
+            reject = true
+            assertTrue(repo.reportProgress(rejected, 21002, 100000).isFailure)
+            reject = false
+            val switched = mount(0)
+            repo.reportProgress(switched, 25347, 100000).getOrThrow()
+            val alternative = fixture.selection(hit = fixture.hit.copy(itemVersion = "rev-2"))
+            val other = fixture.play(repo, alternative)
+            try { assertEquals(0L, other.startPositionMs) } finally { other.playbackLease?.close() }
+            repo.endPlaybackSession(switched, 30800, 100000).getOrThrow()
+            val picker = mount(0)
+            repo.endPlaybackSession(picker, 31000, 100000).getOrThrow()
+            fixture.access = Any() // Reconfirmed the same viewer, native profile and revision.
+            val disabled = mount(0)
+            repo.reportProgress(disabled, 32000, 100000).getOrThrow()
+            enabled = false
+            assertEquals(2, editionQueries)
+            mount(0)
+            assertEquals(2, editionQueries)
+        }
+    }
+
     @Test fun downloadPreparationIsIsolatedCannotBeAdoptedAndRetiresOnOwnerABA() = runBlocking {
         for (type in listOf(MediaType.MOVIE, MediaType.SERIES)) {
             val episode = if (type == MediaType.SERIES) Episode("tt123456:1:2", "Second", 1, 2) else null

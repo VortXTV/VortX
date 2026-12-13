@@ -1,0 +1,163 @@
+package com.vortx.android.engine
+
+import com.vortx.android.mediaserver.MediaServerConfig
+import com.vortx.android.mediaserver.MediaServerHit
+import com.vortx.android.mediaserver.MediaServerKind
+import com.vortx.android.mediaserver.MediaServerSelection
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.StreamSource
+import java.util.UUID
+import kotlinx.coroutines.flow.collect
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+/** A real opaque row and foreground resolution. No provider client or reader is opened. */
+internal class EditionFixture {
+    val config = MediaServerConfig(MediaServerKind.JELLYFIN, "https://server.invalid", "fixture-secret", "user-a",
+        UUID.randomUUID(), "Server", emptyList())
+    val hit = MediaServerHit(config.kind, "movie", "Movie", "movie", null, 1080,
+        "https://server.invalid/Videos/movie/stream?static=true&mediaSourceId=one", config.id, config.displayName,
+        17000000L, "fixture.mkv", mediaSourceId = "one", editionId = "one", partId = "one",
+        mediaSourceCount = 2, hasAlternateCuts = true, durationMs = 100000, itemVersion = "rev-1")
+    var current = true
+    var access: Any? = Any()
+    fun gate(enabled: () -> Boolean) = ServerEditionResume({ access }, enabled)
+    fun selection(config: MediaServerConfig = this.config, hit: MediaServerHit = this.hit): MediaServerSelection {
+        val original = access
+        return MediaServerSelection(config, hit, { current && original != null && access === original }, {})
+    }
+
+    suspend fun play(repository: NativeCatalogRepository, selection: MediaServerSelection = this.selection()): Playable {
+        var rows = emptyList<StreamSource>()
+        val detail = MetaDetail("tt123456", MediaType.MOVIE, "Fixture")
+        repository.mediaServerStreams(detail, null) { _, _, _, _, _ -> listOf(selection) }
+            .collect { rows = it.groups.flatMap { group -> group.streams } }
+        return repository.resolveExplicitPick(rows.single { it.isMediaServer }, null).getOrThrow()
+    }
+}
+
+class ServerEditionResumeTest {
+    private val fixture = EditionFixture()
+    private val owner = VortxNativeOwner(VortxAccountScope("account-a", "owner"), "owner", 8)
+    private val context = PlaybackContext(PlaybackContext.Owner("owner", true), "tt123456", "tt123456", "movie",
+        null, null, "Movie", null, PlaybackContext.Provenance(null, null, false, null, null), owner.revision)
+    private val selected = fixture.selection()
+    private var enabled = true
+    private val gate = fixture.gate { enabled }
+    private val point = JSONObject("""{"kind":"resume_point","resume":{"offsetMs":20001,"durationMs":100000,"updatedAt":9}}""")
+    private fun reply() = JSONObject("""{"kind":"edition_resume","version":1,"offsetMs":20001}""")
+
+    private fun record(selection: MediaServerSelection = selected, before: Long? = 8L,
+                       ok: Boolean = true, response: JSONObject = point) {
+        gate.clear()
+        assertEquals(0L, gate.selected(owner, context, selection) { error("No receipt") })
+        gate.begin(context)
+        gate.afterReport(context, before, listOf(JSONObject().put("ok", ok).toString()), 20001, 100000) { response }
+        gate.end(context)
+    }
+
+    @Test fun exactProofOnlyAndNoIdentifiersOrLocatorsInTheWire() {
+        record()
+        assertEquals(20001L, gate.selected(owner, context.copy(), fixture.selection()) { request ->
+            assertEquals(setOf("kind", "version", "profileId", "id", "selectedEdition", "recordedEdition",
+                "offsetMs", "durationMs", "updatedAt"), request.keys().asSequence().toSet())
+            assertEquals("edition_resume", request.getString("kind"))
+            assertEquals("owner", request.getString("profileId"))
+            assertEquals("tt123456", request.getString("id"))
+            assertEquals(1, request.get("version"))
+            assertEquals(20001L, request.getLong("offsetMs"))
+            assertEquals(100000L, request.getLong("durationMs"))
+            assertEquals(9L, request.getLong("updatedAt"))
+            val digest = request.getString("selectedEdition")
+            assertTrue(digest.matches(Regex("[0-9a-f]{64}")))
+            assertEquals(digest, request.getString("recordedEdition"))
+            assertNotEquals(selected.editionDigest, digest)
+            for (privateValue in listOf("server.invalid", "fixture-secret", "user-a", "fixture.mkv", fixture.config.id.toString()))
+                assertFalse(request.toString().contains(privateValue))
+            reply()
+        })
+    }
+
+    @Test fun noCrossEditionViewerProfileFileOrSourceReuse() {
+        for (other in listOf(fixture.selection(fixture.config.copy(userId = "user-b")),
+            fixture.selection(hit = fixture.hit.copy(sizeBytes = 18000000)),
+            fixture.selection(hit = fixture.hit.copy(durationMs = 99000)),
+            fixture.selection(hit = fixture.hit.copy(itemVersion = "rev-2")),
+            fixture.selection(hit = fixture.hit.copy(itemId = "another")),
+            fixture.selection(hit = fixture.hit.copy(editionId = "two", partId = "two", mediaSourceId = "two")),
+            fixture.selection(hit = fixture.hit.copy(sizeBytes = null)))) {
+            record()
+            assertEquals(0L, gate.selected(owner, context, other) { fail("Retired file"); reply() })
+            assertEquals(0L, gate.selected(owner, context, selected) { fail("Old selection reinstated"); reply() })
+        }
+        for (other in listOf(owner.copy(revision = 9), owner.copy(profileID = "sibling"),
+            owner.copy(scope = VortxAccountScope("another", "owner")))) {
+            record()
+            val changed = context.copy(owner = PlaybackContext.Owner(other.profileID, true), nativeSessionRevision = other.revision)
+            assertEquals(0L, gate.selected(other, changed, selected) { fail("Other viewer"); reply() })
+        }
+        record()
+        assertEquals(0L, gate.selected(owner, context.copy(videoId = "another"), selected) { fail("Other title"); reply() })
+        record()
+        assertEquals(20001L, gate.selected(owner, context, selected) { reply() })
+        gate.begin(context.copy())
+        assertNull(gate.beforeReport(context) { fail("Copied context"); point })
+        assertEquals(0L, gate.selected(owner, context, selected) { fail("Other source"); reply() })
+    }
+
+    @Test fun sameProfilePickerConfirmationRetiresThePriorGrantEvenWithIdenticalFileAndOwner() {
+        record()
+        val sameAccess = fixture.selection()
+        assertEquals(20001L, gate.selected(owner, context, sameAccess) { reply() })
+        fixture.access = null
+        fixture.access = Any()
+        val replacement = fixture.selection()
+        assertFalse(sameAccess.current())
+        assertTrue(replacement.current())
+        assertEquals(sameAccess.editionDigest, replacement.editionDigest)
+        assertEquals(0L, gate.selected(owner, context, replacement) { fail("Picker retired the old receipt"); reply() })
+        record(replacement)
+        assertEquals(20001L, gate.selected(owner, context, fixture.selection()) { reply() })
+        assertEquals(0L, gate.selected(owner, context, fixture.selection()) { fixture.access = Any(); reply() })
+    }
+
+    @Test fun oldOrUnexpectedResponseNeverSuppliesATitlePosition() {
+        val invalid = listOf(reply().put("kind", "resume_point"), reply().put("version", 2),
+            reply().put("version", 1.0), reply().put("version", "1"), reply().put("extra", 0),
+            reply().put("offsetMs", JSONObject.NULL), reply().put("offsetMs", 20000),
+            reply().put("offsetMs", 0), reply().put("offsetMs", "20001"), reply().put("offsetMs", 20001.0),
+            reply().put("offsetMs", true))
+        for (response in invalid) {
+            record()
+            assertEquals(0L, gate.selected(owner, context, selected) { response })
+        }
+        record()
+        assertEquals(0L, gate.selected(owner, context, selected) { error("Unsupported") })
+        record()
+        assertEquals(0L, gate.selected(owner, context, selected) { enabled = false; reply() })
+        assertEquals(0L, gate.selected(owner, context, selected) { fail("Disabled"); reply() })
+        enabled = true
+        record()
+        assertEquals(0L, gate.selected(owner, context, selected) { fixture.current = false; reply() })
+    }
+
+    @Test fun refusedUnchangedMalformedOrUnprovedProgressCannotMintAReceipt() {
+        fun refused() = assertEquals(0L, gate.selected(owner, context, selected) { fail("No accepted receipt"); reply() })
+        record(ok = false); refused()
+        record(before = null); refused()
+        record(before = 9); refused()
+        for ((key, value) in listOf("offsetMs" to 20000, "durationMs" to 100001, "updatedAt" to "9",
+            "offsetMs" to true, "updatedAt" to 9.0, "durationMs" to JSONObject.NULL)) {
+            val malformed = JSONObject(point.toString())
+            malformed.getJSONObject("resume").put(key, value)
+            record(response = malformed)
+            refused()
+        }
+        record(response = JSONObject().put("kind", "resume_point").put("resume", JSONObject.NULL))
+        refused()
+    }
+}

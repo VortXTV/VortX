@@ -32,6 +32,7 @@ test_source="$repo_root/android/app/src/test/kotlin/com/vortx/android"
     "$source_dir/player/PlayerScreen.kt" "$source_dir/player/PlayerChrome.kt" "$source_dir/player/NextEpisodePreloadPolicy.kt" "$source_dir/player/PlaybackAudioIntent.kt" \
     "$source_dir/ui/VortXApp.kt" "$source_dir/ui/tv/TvApp.kt" \
     "$source_dir/ui/viewmodel/DetailViewModel.kt" "$source_dir/ui/viewmodel/PreparedEpisodeSlot.kt" "$source_dir/ui/viewmodel/EpisodeResolutionBudget.kt" "$source_dir/ui/components/EpisodeRailPolicy.kt" \
+    "$source_dir/engine/ServerEditionResume.kt" "$test_source/engine/ServerEditionResumeTest.kt" \
     "$test_source/engine/NativeNzbSourcesTest.kt" "$test_source/player/PlayerSourceSwitchingTest.kt" "$test_source/player/PlayerRecoveryParityTest.kt" \
     "$test_source/player/NextEpisodePreloadPolicyTest.kt" "$test_source/player/NextEpisodePreloadTaskOwnerTest.kt" \
     "$test_source/player/PlayerBingeHandoffTest.kt" "$test_source/player/TvBingePreloadContractTest.kt" \

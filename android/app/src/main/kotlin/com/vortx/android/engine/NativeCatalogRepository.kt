@@ -186,6 +186,7 @@ internal class NativeCatalogRepository(
      * admission, never sessionProvider/native serialization on Main. Null rejects a retired mount. */
     private val captureAddonPublication: ((VortxNativeSession, Long) -> ((() -> Unit) -> Boolean)?)? = null,
     private val addonVisibilityDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val editionResume: ServerEditionResume = ServerEditionResume(),
     private val sessionProvider: () -> VortxNativeSession,
 ) : CatalogRepository, AuthRepository {
     private data class CatalogSpec(val addon: VortxResourceAddon, val catalog: JSONObject) {
@@ -2032,7 +2033,10 @@ internal class NativeCatalogRepository(
 
     override suspend fun beginPlaybackSession(context: PlaybackContext?, ownerToken: ContinueWatchingOwner?) = attempt {
         val session = session(); val read = session.read()
-        val captured = context ?: return@attempt PlaybackSessionToken.NOOP
+        val captured = context ?: return@attempt synchronized(this) {
+            editionResume.clear()
+            PlaybackSessionToken.NOOP
+        }
         check(ownerToken == owner(read.owner) && captured.owner.profileId == read.owner.profileID && captured.owner.usesEngineHistory)
         check(captured.nativeSessionRevision == null || captured.nativeSessionRevision == read.owner.revision) { "Native playback owner expired" }
         require(captured.type in setOf("movie", "series"))
@@ -2042,6 +2046,7 @@ internal class NativeCatalogRepository(
             "Approved native metadata required for playback"
         }
         session.owned(read.owner) { synchronized(this) {
+            editionResume.begin(captured)
             PlaybackSessionToken(playbackSequence.incrementAndGet()).also { playing = Playing(it, read.owner, captured) }
         } }
     }
@@ -2053,12 +2058,16 @@ internal class NativeCatalogRepository(
         session.owned(current.owner) {
             synchronized(this) {
                 if (playing !== current) return@owned
-                session.dispatch(listOf(action("report_progress").put("metaId", current.context.contentId).put("videoId", current.context.videoId)
+                val before = editionResume.beforeReport(current.context) { session.resolve(it, current.owner) }
+                val report = session.dispatch(listOf(action("report_progress").put("metaId", current.context.contentId).put("videoId", current.context.videoId)
                     .put("name", current.context.title).put("positionMs", positionMs).put("durationMs", durationMs)
                     .put("metadata", JSONObject().put("type", current.context.type).put("poster", current.context.poster))), current.owner,
                     // A periodic tick: its account upload may wait for playback to go quiet. The final report at
                     // the end of playback stays an ordinary edit, so a finish reaches other devices promptly.
                     progressOnly = true)
+                editionResume.afterReport(current.context, before, report, positionMs, durationMs) {
+                    session.resolve(it, current.owner)
+                }
             }
         }
     }
@@ -2086,12 +2095,18 @@ internal class NativeCatalogRepository(
                 if (positionMs == 0L && durationMs == 0L) return@owned null
                 val query = JSONObject().put("kind", "profile_playback").put("profileId", current.owner.profileID)
                 val prior = watchedStamp(nativeSession.resolve(query, current.owner), current.context, false) ?: 0L
-                nativeSession.dispatch(listOf(action("report_progress").put("metaId", current.context.contentId).put("videoId", current.context.videoId)
+                val before = editionResume.beforeReport(current.context) { nativeSession.resolve(it, current.owner) }
+                val report = nativeSession.dispatch(listOf(action("report_progress").put("metaId", current.context.contentId).put("videoId", current.context.videoId)
                     .put("name", current.context.title).put("positionMs", positionMs).put("durationMs", durationMs)
                     .put("metadata", JSONObject().put("type", current.context.type).put("poster", current.context.poster))), current.owner)
                 val committed = nativeSession.resolveCommitted(query, current.owner)
                 check(committed.getString("kind") == "profile_playback" && committed.getString("profileId") == current.owner.profileID)
                 val stamp = watchedStamp(committed, current.context, true)
+                if (stamp == null || stamp <= prior) {
+                    editionResume.afterReport(current.context, before, report, positionMs, durationMs) {
+                        nativeSession.resolve(it, current.owner)
+                    }
+                }
                 // The kernel alone decides completion. A prior watch plus a partial/zero terminal
                 // report is not a new durable finish from this playback session.
                 val admission = if (stamp != null && stamp > prior && durationMs > 0L) captureReclaimAdmission?.invoke(nativeSession, current.owner) else null
@@ -2101,7 +2116,10 @@ internal class NativeCatalogRepository(
                         durableWatchReceipts[it] = DurableWatchProof(current.owner, session, stamp, admission)
                     }
                 }
-            } finally { if (playing === current) playing = null }
+            } finally {
+                editionResume.end(current.context)
+                if (playing === current) playing = null
+            }
         } }
     }
     override fun reclaimAfterDurableWatchedPlaybackReceipt(receipt: DurableWatchedPlaybackReceipt, action: () -> Boolean): Boolean = runCatching { withReclaimLifecycle {
@@ -2166,8 +2184,9 @@ internal class NativeCatalogRepository(
         }
         if (context?.prepared == false && context.episode != null)
             check(episode == context.episode) { "Episode selection changed" }
-        resolveOwned(session, read, source, episode, binding, context,
-            permitsUsenetFallbackCreate = permitsUsenetFallbackCreate, download = download).copy(playbackContext = binding.context)
+        val playable = resolveOwned(session, read, source, episode, binding, context,
+            permitsUsenetFallbackCreate = permitsUsenetFallbackCreate, download = download)
+        if (binding.server == null) playable.copy(playbackContext = binding.context) else playable
     }
     private suspend fun resolveOwned(session: VortxNativeSession, read: VortxNativeRead, source: StreamSource,
         episode: Episode?, binding: SourceBinding? = null, context: SourceContext? = null,
@@ -2217,8 +2236,19 @@ internal class NativeCatalogRepository(
             check(playable.providerIsCurrent()) { "Provider changed" }
             return session.owned(read.owner) {
                 requireCurrent()
-                // Title history has no edition witness. Never seek a different cut to that offset.
-                if (binding == null || binding.server?.requiresEditionResume == true) playable else {
+                if (binding?.server != null) return@owned synchronized(this) {
+                    requireCurrent()
+                    val captured = binding.context.copy()
+                    val offset = editionResume.selected(read.owner, captured, binding.server) { session.resolve(it, read.owner) }
+                    requireCurrent()
+                    check(playable.providerIsCurrent()) { "Server source changed" }
+                    playable.copy(playbackContext = captured, startPositionMs = offset)
+                }
+                if (!download && sequenceOwner === resolveSequence) synchronized(this) {
+                    requireCurrent()
+                    editionResume.clear()
+                }
+                if (binding == null) playable else {
                     val resume = session.resolve(JSONObject().put("kind", "resume_point").put("id", binding.context.videoId), read.owner)
                     check(resume.getString("kind") == "resume_point") { "Native resume projection unavailable" }
                     playable.copy(startPositionMs = resume.optJSONObject("resume")?.getLong("offsetMs") ?: 0L)
