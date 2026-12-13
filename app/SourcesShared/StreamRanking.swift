@@ -735,7 +735,7 @@ enum StreamRanking {
         // exactly the reported case. Smaller than the cached (+8000) and tier (15000) gaps,
         // so cache and the source-type order still win first. Untagged releases (most
         // English originals) are never penalised.
-        score += languageScore(text, preferredAudioLanguages: preferredAudioLanguages)
+        score += languageScore(s, text: text, preferredAudioLanguages: preferredAudioLanguages)
         // Smart Source Selection (Lane A): the Prefer boost and, in "rank" mode, the Avoid demotion. Read
         // through SourcePreferences.reading so the off-main rank uses the frozen Snapshot (race contract).
         // Prefer +2500 lifts a matching source WITHIN its tier but is sized so prefer + cache (+8000) + the
@@ -868,7 +868,8 @@ enum StreamRanking {
     /// carries or can select the viewer's track) keeps its resolution rank. The earlier version
     /// only exempted the literal words "multi"/"dual", so a release tagging several real languages
     /// it could not perfectly match was wrongly sunk below a single-language lower resolution.
-    private static func languageScore(_ text: String, preferredAudioLanguages preferred: Set<String>) -> Int {
+    private static func languageScore(_ s: CoreStream, text: String,
+                                      preferredAudioLanguages preferred: Set<String>) -> Int {
         guard !preferred.isEmpty else { return 0 }
         // Carries the viewer's selected language (anywhere): rank normally.
         if preferred.contains(where: { claimsLanguage(text, $0) }) { return 0 }
@@ -889,7 +890,8 @@ enum StreamRanking {
         // the title, so a foreign word in an English title is not mistaken for foreign audio
         // ("The French Dispatch" / "The Italian Job" are English). Conservative: if no year or
         // resolution marker is present, the whole text is treated as tags (current behaviour).
-        let tags = technicalTags(text)
+        // streamTechnicalTags also skips the title after an add-on name that carries only the quality.
+        let tags = streamTechnicalTags(s)
         let foreign = langTokens.keys.filter { !preferred.contains($0) }
         return foreign.contains(where: { claimsAudioLanguage(tags, $0) }) ? -5000 : 0
     }
@@ -921,9 +923,29 @@ enum StreamRanking {
     /// The technical-tags substring (from the first year or resolution marker onward), where audio
     /// language tags live. The title precedes it; a language WORD in the title is not an audio claim.
     private static func technicalTags(_ text: String) -> String {
-        guard let marker = firstMatch(text, #"(?:19|20)\d{2}|2160p?|1080p?|720p?|480p?"#),
-              let r = text.range(of: marker) else { return text }
-        return String(text[r.lowerBound...])
+        guard let start = technicalTagsStart(text) else { return text }
+        return String(text[start...])
+    }
+
+    /// Where the first year or resolution marker starts in `text`, or nil when it has none.
+    private static func technicalTagsStart(_ text: String) -> String.Index? {
+        guard let marker = firstMatch(text, #"(?:19|20)\d{2}|2160p?|1080p?|720p?|480p?"#) else { return nil }
+        return text.range(of: marker)?.lowerBound
+    }
+
+    /// The technical tags of a whole stream: the one reading the audio language demotion, the "Only my audio
+    /// language" filter and the row's language codes share. An add-on name often carries only the quality
+    /// ("Lantern\n1080p") ahead of the release name, so when the rest (description and file name) has its own
+    /// year or resolution, the title words between the two are skipped too and "The.French.Harbor.2026" claims
+    /// no French. Tags in the name after its quality still count. Otherwise it reads the whole text as
+    /// technicalTags does. Matches the web's streamTechnicalTags and Android's, read by the shared vectors.
+    private static func streamTechnicalTags(_ s: CoreStream) -> String {
+        let name = cleanedText([s.name])
+        let rest = cleanedText([s.description, s.behaviorHints?.filename])
+        guard let nameStart = technicalTagsStart(name), let restStart = technicalTagsStart(rest) else {
+            return technicalTags(qualityText(s))
+        }
+        return String(name[nameStart...]) + " " + String(rest[restStart...])
     }
 
     /// True when `text` advertises audio language `code` (full words by substring, short codes and
@@ -1206,7 +1228,7 @@ enum StreamRanking {
         // language stated, the viewer's language, or multiple languages scores 0 and is always kept,
         // so untagged add-on output can never be emptied by this toggle.
         if prefs.preferredAudioOnly,
-           languageScore(text, preferredAudioLanguages: preferredAudioLanguages) < 0 { return false }
+           languageScore(s, text: text, preferredAudioLanguages: preferredAudioLanguages) < 0 { return false }
         if prefs.maxFileSizeGB > 0 {                                                          // cap advertised file size
             let gb = sizeGB(text) > 0 ? sizeGB(text) : sizeMB(text) / 1024
             if gb > 0, gb > prefs.maxFileSizeGB { return false }                              // unknown-size sources pass
@@ -1708,7 +1730,7 @@ enum StreamRanking {
     /// language, and without the subtitle tags (VOSTFR, legendado, korsub), which name subtitles, not audio.
     /// Always a subset of `languageCodesAdvertised`, which the language index keeps using.
     private static func audioLanguageCodes(_ s: CoreStream) -> [String] {
-        let tags = technicalTags(qualityText(s))
+        let tags = streamTechnicalTags(s)
         return langTokens.keys.filter { claimsAudioLanguage(tags, $0) }.sorted()
     }
 
@@ -1897,14 +1919,18 @@ enum StreamRanking {
     }
 
     private static func uncachedQualityText(_ s: CoreStream) -> String {
+        cleanedText([s.name, s.description, s.behaviorHints?.filename])
+    }
+
+    /// The given stream fields joined and lower-cased, cleaned the way qualityText reads a whole stream.
+    private static func cleanedText(_ fields: [String?]) -> String {
         // Container extensions are stripped from the WHOLE text, not just the filename field:
         // add-ons embed file names in the stream name or description too, and a plain ".ts"
         // (MPEG-TS) must never read as a TeleSync marker to the junk detector. Boundary-checked
         // so only a real dot-extension token disappears.
         // The variation selector comes off first: add-ons emit "⚡️" (U+26A1 U+FE0F), and Swift's
         // grapheme-cluster contains() would never match a bare "⚡" against it.
-        var text = [s.name, s.description, s.behaviorHints?.filename]
-            .compactMap { $0 }.joined(separator: " ").lowercased()
+        var text = fields.compactMap { $0 }.joined(separator: " ").lowercased()
             .replacingOccurrences(of: "\u{FE0F}", with: "")
         // Strip add-on TEMPLATE BLOBS first (H6): a failed add-on template can leak a raw expression like
         // "{cannot_apply_modifier_to_null(replace('2160p','4k'))}" into the stream text. Its literal "2160p"/
