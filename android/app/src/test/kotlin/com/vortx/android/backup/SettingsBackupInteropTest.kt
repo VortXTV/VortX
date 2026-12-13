@@ -17,6 +17,16 @@ import java.util.Date
 class SettingsBackupInteropTest {
 
     @Test
+    fun preparedEpisodePicksStayOnThisDeviceLikeApple() {
+        // Apple keeps the same per-profile key out of every backup and sync (deviceLocalKeyPrefixes).
+        assertFalse(SettingsBackup.isSyncable("stremiox.preparedEpisodePick.profile-one"))
+        assertFalse(SettingsBackup.isSyncable("stremiox.preparedEpisodePick.00000000-0000-0000-0000-000000000000"))
+        val restored = SettingsBackup.settingsFromBlob(blobFromDomain(mapOf<String, Any>(
+            "stremiox.preparedEpisodePick.profile-one" to "{}", "vortx.mergeHomeDiscover" to false)))
+        assertFalse(restored.orEmpty().containsKey("stremiox.preparedEpisodePick.profile-one"))
+    }
+
+    @Test
     fun cinemaNavigationChoicesRoundTripWithoutChangingAbsentDefaults() {
         val choices = mapOf<String, Any>("vortx.mergeHomeDiscover" to false, "vortx.cinema.quickView" to true)
         assertEquals(choices, SettingsBackup.plistSettingsFrom(choices))

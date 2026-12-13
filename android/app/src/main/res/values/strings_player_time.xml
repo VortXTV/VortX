@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The player time label, clock and hold speed (rank 14). The English text is the shared copy in
+         PlayerTimeLabel.COPY, which Apple and the web show too; PlayerTimeLabelWiringTest keeps the two the same. -->
+    <!-- What the time beside the progress bar is showing, read out as the label's state. -->
+    <string name="player_time_mode_total">Total</string>
+    <string name="player_time_mode_remaining">Time left</string>
+    <string name="player_time_mode_ends_at">Ends at</string>
+    <!-- TalkBack reads this after "Double-tap to" on the time label. -->
+    <string name="player_time_label_action">switch the time shown</string>
+    <!-- Settings > Playback section holding the three rows below. -->
+    <string name="player_time_section_title">Time and speed</string>
+    <string name="player_time_setting_label">Time label</string>
+    <string name="player_time_setting_label_description">What the time beside the progress bar shows. Select the time in the player to switch.</string>
+    <string name="player_time_setting_clock">Show clock</string>
+    <string name="player_time_setting_clock_description">Shows the time of day in the player controls.</string>
+    <string name="player_time_setting_hold_speed">Hold to speed up</string>
+    <string name="player_time_setting_hold_speed_description">Press and hold the picture to play faster. Let go to return to your speed.</string>
+</resources>
