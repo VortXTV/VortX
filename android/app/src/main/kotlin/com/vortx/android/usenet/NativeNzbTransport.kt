@@ -122,7 +122,8 @@ internal class NativeNzbTransport(
     ): NativeNzbPlayback {
         require(timeoutMs > 0) { "Invalid NZB deadline" }
         val urls = NativeNzbInputs.mirrors(null, mirrors)
-        val providers = NativeNzbInputs.servers(servers)
+        val providers = NativeNzbInputs.eligibleServers(servers)
+        require(providers.size == servers.size) { "NNTP credentials require TLS" }
         require(urls.isNotEmpty() && providers.isNotEmpty()) { "NZB transport inputs are missing" }
         val payload = selection.appendTo(JSONObject().put("servers", JSONArray(providers)).put("nzbUrls", JSONArray(urls)))
         val admission = { isCurrent() && (playbackIsCurrent?.invoke() ?: true) }
@@ -206,6 +207,7 @@ internal class NativeNzbTransport(
     suspend fun lookUpReleaseOutcomes(base: String, lookup: OutcomeLookup): UsenetOutcomeEngine.Answer =
         withContext(Dispatchers.IO) {
             try {
+                if (lookup.servers.isEmpty()) return@withContext UsenetOutcomeEngine.Answer.Unreachable
                 val origin = localBase(base)
                 val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
                 if (capability.first != 200) return@withContext UsenetOutcomeEngine.Answer.Unreachable
@@ -412,7 +414,8 @@ internal class NativeNzbTransport(
             nzbUrls = urls.filter { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= OUTCOME_LINK_BYTES }
                 .distinct().take(OUTCOME_LOOKUP_LIMIT),
             postHashes = postHashes.mapNotNull(UsenetReleaseMemory::validPostHash).distinct().take(OUTCOME_LOOKUP_LIMIT),
-            servers = servers.mapNotNull(::outcomeServer).distinct().take(OUTCOME_LOOKUP_LIMIT),
+            servers = runCatching { NativeNzbInputs.eligibleServers(servers).mapNotNull(::outcomeServer) }
+                .getOrNull()?.takeIf { it.size == servers.size }?.distinct().orEmpty(),
         )
 
         /**
@@ -422,7 +425,7 @@ internal class NativeNzbTransport(
         fun outcomeServer(raw: String): String? {
             val uri = runCatching { URI(raw) }.getOrNull() ?: return null
             val scheme = uri.scheme?.lowercase() ?: return null
-            if (scheme != "nntp" && scheme != "nntps") return null
+            if (scheme != "nntps" && (scheme != "nntp" || uri.rawUserInfo != null)) return null
             val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
             if (uri.rawQuery != null || uri.rawFragment != null) return null
             val port = if (uri.port == -1) (if (scheme == "nntps") 563 else 119) else uri.port

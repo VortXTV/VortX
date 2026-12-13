@@ -81,7 +81,9 @@ internal class UsenetProviderStore(
     fun load(owner: DebridOwnerToken? = currentOwner()): UsenetProviderCredentials? =
         (snapshot(owner) as? UsenetProviderRead.Available)?.servers?.firstEnabledCredentials
 
-    fun isConfigured(owner: DebridOwnerToken? = currentOwner()): Boolean = load(owner) != null
+    // A saved account awaiting TLS repair is still configured. It cannot imply cloud consent.
+    fun isConfigured(owner: DebridOwnerToken? = currentOwner()): Boolean =
+        (snapshot(owner) as? UsenetProviderRead.Available)?.servers?.enabledServers?.isNotEmpty() == true
 
     /**
      * Save a complete list only if based on [expectedRevision]. A corrupt non-empty encrypted value returns
@@ -93,8 +95,7 @@ internal class UsenetProviderStore(
         owner: DebridOwnerToken? = currentOwner(),
     ): Boolean {
         owner ?: return false
-        val next = UsenetProviderServerList(servers = servers)
-        if (!UsenetProviderServerList.isValid(next)) return false
+        val next = UsenetProviderServerList(servers = servers.toList())
         return UsenetProviderOwnerTransaction.run(
             owner = owner,
             mutateCurrentOwner = mutateCurrentOwner,
@@ -106,17 +107,17 @@ internal class UsenetProviderStore(
             } else {
                 val confirmed = store.confirmedSnapshot(storageKey(owner))
                 val raw = confirmed.values[storageKey(owner)]
+                val previous = if (raw == null) emptyList() else UsenetProviderServerList.decode(raw)?.servers
                 if (confirmed.availability != PersistentCredentialAvailability.AVAILABLE ||
-                    (raw != null && UsenetProviderServerList.decode(raw) == null)
+                    previous == null || !next.canSaveOver(previous)
                 ) {
                     false
                 } else {
-                    val previous = raw?.let(UsenetProviderServerList::decode)?.servers.orEmpty()
                     val saved = store.set(mapOf(storageKey(owner) to next.toJson().toString()))
                     if (saved) {
                         bump(owner)
                         // A new or edited provider may carry a release the old ones were missing.
-                        if (UsenetReleaseMemory.providersAddedOrChanged(releaseIdentities(previous), releaseIdentities(servers))) {
+                        if (UsenetReleaseMemory.providersAddedOrChanged(releaseIdentities(previous), releaseIdentities(next.servers))) {
                             UsenetReleaseMemory.installed()?.clearDead()
                         }
                     }
@@ -126,7 +127,7 @@ internal class UsenetProviderStore(
         }
     }
 
-    /** Old one-server writes update the first server in-place and preserve every fallback after it. */
+    /** Update the account returned by load, or repair the first configured row when none is eligible. */
     fun save(credentials: UsenetProviderCredentials, owner: DebridOwnerToken? = currentOwner()): Boolean {
         if (!credentials.isValid) return false
         val read = snapshot(owner)
@@ -135,10 +136,9 @@ internal class UsenetProviderStore(
             is UsenetProviderRead.Missing -> read.revision
             is UsenetProviderRead.UnavailableOrCorrupt -> return false
         }
-        val old = (read as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
-        // Legacy callers mean “the active single provider”; retain their old behaviour by replacing the
-        // first enabled server, while still preserving every other server and its priority slot.
-        val first = old.firstOrNull { it.enabled } ?: old.firstOrNull()
+        val document = (read as? UsenetProviderRead.Available)?.servers
+        val old = document?.servers.orEmpty()
+        val first = document?.legacySaveTarget
         val replacement = UsenetProviderServer(
             id = first?.id ?: UsenetProviderServer.LEGACY_ID,
             name = first?.name?.takeIf { it.isNotBlank() } ?: credentials.host.trim(),

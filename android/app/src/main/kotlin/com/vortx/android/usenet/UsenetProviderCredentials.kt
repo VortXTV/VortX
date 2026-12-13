@@ -16,9 +16,11 @@ internal data class UsenetProviderCredentials(
     val maxConnections: Int,
     val useSSL: Boolean,
 ) {
-    val isValid: Boolean
+    internal val isReadable: Boolean
         get() = UsenetProviderConfiguration.isBareHost(host) && username.isNotEmpty() && password.isNotEmpty() &&
-            port in 1..65535 && maxConnections in 1..100 && useSSL
+            port in 1..65535 && maxConnections in 1..100
+
+    val isValid: Boolean get() = isReadable && useSSL
 
     /** Never includes a login or password. Safe for bounded diagnostics. */
     val nntpEndpoint: String
@@ -41,7 +43,7 @@ internal data class UsenetProviderCredentials(
                 password = json.requiredString("password"),
                 maxConnections = json.requiredInt("maxConnections"),
                 useSSL = json.requiredBoolean("useSSL"),
-            ).takeIf { it.isValid }
+            ).takeIf { it.isReadable }
         }.getOrNull()
     }
 }
@@ -58,7 +60,8 @@ internal data class UsenetProviderServer(
     val useSSL: Boolean,
     val enabled: Boolean = true,
 ) {
-    val isValid: Boolean get() = credentials.isValid && id.isNotBlank() && name.trim().isNotEmpty()
+    internal val isReadable: Boolean get() = credentials.isReadable && id.isNotBlank() && name.trim().isNotEmpty()
+    val isValid: Boolean get() = isReadable && useSSL
     val credentials: UsenetProviderCredentials get() = UsenetProviderCredentials(host, port, username, password, maxConnections, useSSL)
     val redactedSummary: String get() = "${name.trim()} — ${host.trim()}:$port ${if (useSSL) "SSL" else "plain"} ${if (enabled) "on" else "off"}"
 
@@ -83,9 +86,32 @@ internal data class UsenetProviderServer(
                 username = json.requiredString("username"), password = json.requiredString("password"),
                 maxConnections = json.requiredInt("maxConnections"), useSSL = json.requiredBoolean("useSSL"),
                 enabled = json.requiredBoolean("enabled"),
-            ).takeIf { it.isValid }
+            ).takeIf { it.isReadable }
         }.getOrNull()
     }
+}
+
+/** Called only on Save. Blanks never transfer a saved login to a different server. */
+internal fun UsenetProviderServer?.editedForTls(
+    name: String,
+    host: String,
+    port: Int,
+    username: String,
+    password: String,
+    maxConnections: Int,
+): UsenetProviderServer {
+    val saved = this
+    val sameEndpoint = saved != null && saved.host.trim() == host.trim() &&
+        (saved.port == port || (!saved.useSSL && saved.port == 119 && port == 563))
+    val login = username.ifBlank { if (sameEndpoint) saved.username else "" }
+    val secret = password.ifBlank {
+        if (sameEndpoint && saved.username == login) saved.password else ""
+    }
+    return UsenetProviderServer(
+        id = saved?.id ?: UUID.randomUUID().toString(),
+        name = name.trim(), host = host.trim(), port = port, username = login, password = secret,
+        maxConnections = maxConnections, useSSL = true, enabled = saved?.enabled ?: true,
+    )
 }
 
 /** Versioned encrypted document. Missing is the only state represented by an empty list. */
@@ -94,7 +120,17 @@ internal data class UsenetProviderServerList(
     val servers: List<UsenetProviderServer>,
 ) {
     val enabledServers: List<UsenetProviderServer> get() = servers.filter { it.enabled }
-    val firstEnabledCredentials: UsenetProviderCredentials? get() = enabledServers.firstOrNull()?.credentials
+    private val firstEligible: UsenetProviderServer? get() = enabledServers.firstOrNull { it.isValid }
+    val firstEnabledCredentials: UsenetProviderCredentials? get() = firstEligible?.credentials
+    val legacySaveTarget: UsenetProviderServer? get() =
+        firstEligible ?: enabledServers.firstOrNull() ?: servers.firstOrNull()
+
+    // A blocked row may stay in the list, move down in priority, be disabled or be removed.
+    // Any new, re-enabled or edited account must use TLS.
+    fun canSaveOver(previous: List<UsenetProviderServer>): Boolean =
+        isReadable(this) && servers.all { row ->
+            row.useSSL || row in previous || (!row.enabled && row.copy(enabled = true) in previous)
+        }
 
     fun toJson(): JSONObject = JSONObject().put("version", version).put("servers", JSONArray().also { array -> servers.forEach { array.put(it.toJson()) } })
 
@@ -108,20 +144,25 @@ internal data class UsenetProviderServerList(
             if (document.has("version")) {
                 if (document.requiredInt("version") != CURRENT_VERSION) return null
                 val array = document.requiredArray("servers")
+                if (array.length() > MAX_SERVERS) return null
                 val servers = ArrayList<UsenetProviderServer>(array.length())
                 for (index in 0 until array.length()) {
                     val server = UsenetProviderServer.fromJson(array.requiredObject(index)) ?: return@runCatching null
                     servers += server
                 }
-                UsenetProviderServerList(servers = servers).takeIf(::isValid)
+                UsenetProviderServerList(servers = servers).takeIf(::isReadable)
             } else {
+                if (document.has("servers")) return null
                 UsenetProviderCredentials.fromJson(document)?.let { UsenetProviderServerList(servers = listOf(UsenetProviderServer.legacy(it))) }
             }
         }.getOrNull()
 
-        fun isValid(list: UsenetProviderServerList): Boolean =
+        private fun isReadable(list: UsenetProviderServerList): Boolean =
             list.version == CURRENT_VERSION && list.servers.size <= MAX_SERVERS &&
-                list.servers.all { it.isValid } && list.servers.map { it.id }.toSet().size == list.servers.size
+                list.servers.all { it.isReadable } && list.servers.map { it.id }.toSet().size == list.servers.size
+
+        fun isValid(list: UsenetProviderServerList): Boolean =
+            isReadable(list) && list.servers.all { it.useSSL }
     }
 }
 

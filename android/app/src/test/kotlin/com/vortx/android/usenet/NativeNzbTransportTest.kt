@@ -43,6 +43,19 @@ class NativeNzbTransportTest {
     private val mirrors = listOf("https://one.invalid/nzb?token=SECRET", "https://two.invalid/nzb")
     private val servers = listOf("nntps://user:SECRET@one.invalid:563/4", "nntp://two.invalid:119/3")
 
+    @Test fun cleartextLoginIsRejectedBeforeAnyEngineStartup() = runBlocking {
+        var started = 0
+        val transport = NativeNzbTransport({ started++; null })
+        for (login in listOf("user:SECRET", "user", "%75%3ASECRET", ":SECRET", "")) {
+            val failure = runCatching {
+                transport.create(mirrors, servers + "nntp://$login@blocked.invalid:119/2", 1000) { true }
+            }.exceptionOrNull()
+            assertEquals(0, started)
+            assertTrue(failure is IllegalArgumentException)
+            assertFalse(failure.toString().contains("SECRET"))
+        }
+    }
+
     @Test fun operationSnapshotToleratesTheOnlyMemberRetiringAfterTheSizeRead() {
         // Reproduce the singleton fast path deterministically: a concurrent key set reported one,
         // then the final completion removed it before the iterator was obtained.

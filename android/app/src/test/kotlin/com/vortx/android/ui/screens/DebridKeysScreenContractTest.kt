@@ -12,6 +12,34 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DebridKeysScreenContractTest {
+    @Test
+    fun blockedServerStatusExplainsRepairWithoutExposingLogins() {
+        val owner = com.vortx.android.debrid.DebridOwnerToken(com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 3)
+        val row = com.vortx.android.usenet.UsenetProviderServer("legacy", "Old", "old.example", 119,
+            "private-login", "private-value", 4, false)
+        val data = com.vortx.android.usenet.UsenetProviderServerList(servers = listOf(row))
+        val available = com.vortx.android.usenet.UsenetProviderRead.Available(owner, data, 1)
+        val status = available.editorStatus()
+        assertTrue(status.startsWith("Configured"))
+        assertTrue(status.contains("TLS"))
+        assertFalse(status.contains(row.username) || status.contains(row.password))
+        assertEquals("Not configured", available.copy(servers = data.copy(servers = listOf(row.copy(enabled = false)))).editorStatus())
+        assertEquals("Configured (credentials redacted)", available.copy(servers = data.copy(servers = listOf(row.copy(useSSL = true)))).editorStatus())
+    }
+
+    @Test
+    fun repairRequiresAnExplicitTlsSaveAndDoesNotPreloadStoredSecrets() {
+        val source = readSource("UsenetServersSettingsScreen.kt")
+        val edit = source.substringAfter("fun edit(server: UsenetProviderServer)").substringBefore("fun saveEditor()")
+        assertTrue(edit.contains("port = server.port.toString()"))
+        assertFalse(edit.contains("server.password") || edit.contains("server.username"))
+        assertTrue(source.contains("R.string.usenet_tls_blocked"))
+        assertTrue(source.contains("R.string.usenet_tls_save"))
+        assertTrue(source.contains("enabled = server.useSSL || server.enabled"))
+        assertTrue(source.contains("existing.editedForTls("))
+        assertFalse(source.contains("password.ifBlank { existing?.password.orEmpty() }"))
+    }
+
 
     @Test
     fun `Usenet transient credentials and actions use the rendered owner`() {

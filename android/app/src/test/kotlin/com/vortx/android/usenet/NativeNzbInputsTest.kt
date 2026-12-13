@@ -57,13 +57,36 @@ class NativeNzbInputsTest {
         assertEquals(15, NativeNzbInputs.saved(saved.mapIndexed { index, value -> value.copy(enabled = index != 0) }).size)
     }
 
-    @Test fun `a lookup names every valid enabled provider even when one saved provider is invalid`() {
+    @Test fun `a lookup requires the entire enabled provider set`() {
         val good = UsenetProviderServer(id = "1", name = "Fixture", host = "news.invalid", port = 563,
             username = "user", password = "pass", maxConnections = 8, useSSL = true)
         val broken = good.copy(id = "2", host = "bad host")
         val off = good.copy(id = "3", host = "off.invalid", enabled = false)
         assertThrows(IllegalArgumentException::class.java) { NativeNzbInputs.saved(listOf(good, broken)) }
-        assertEquals(listOf("nntps://user:pass@news.invalid:563/8"), NativeNzbInputs.lookupServers(listOf(broken, good, off)))
-        assertEquals(NativeNzbInputs.MAX_SERVERS, NativeNzbInputs.lookupServers(List(20) { good.copy(id = "$it") }).size)
+        assertTrue(NativeNzbInputs.lookupServers(listOf(broken, good, off)).isEmpty())
+        assertTrue(NativeNzbInputs.lookupServers(List(20) { good.copy(id = "$it") }).isEmpty())
+        val blocked = good.copy(id = "old", port = 119, useSSL = false)
+        assertTrue(NativeNzbInputs.lookupServers(listOf(good, blocked)).isEmpty())
+        assertEquals(listOf("nntps://user:pass@news.invalid:563/8"),
+            NativeNzbInputs.lookupServers(listOf(good, blocked.copy(enabled = false), off)))
+        val second = good.copy(id = "second", host = "second.invalid")
+        assertEquals(NativeNzbInputs.saved(listOf(good, second)), NativeNzbInputs.saved(listOf(good, blocked, second)))
+    }
+
+    @Test fun `a raw outcome lookup never infers coverage from a partial set`() {
+        val ok = "nntps://viewer:secret@safe.invalid:563/4"
+        for (invalid in listOf("nntp://user:secret@blocked.invalid:119/3", "broken", "nntps://another.invalid:563/0")) {
+            val request = NativeNzbTransport.outcomeLookup(listOf("https://one.invalid/nzb"), emptyList(), listOf(ok, invalid))
+            assertTrue(request.servers.isEmpty())
+        }
+        assertTrue(NativeNzbTransport.outcomeLookup(emptyList(), emptyList(), List(17) { ok }).servers.isEmpty())
+    }
+
+    @Test fun `source parsing keeps the blocked add-on witness for routing`() {
+        val raw = listOf("nntp://u:secret@old.invalid:119/8", "nntps://second.invalid:563/8")
+        val source = stream(JSONObject().put("nzbUrl", "https://example.invalid/nzb").put("servers", JSONArray(raw)))
+        assertEquals(raw, source.usenetResolveTarget(null).servers)
+        assertEquals(raw, DebridCoordinator.DebridCandidate(source = source).orderedUsenetServers)
+        assertFalse(source.toString().contains("secret"))
     }
 }
