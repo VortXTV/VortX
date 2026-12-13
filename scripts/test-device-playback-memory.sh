@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Device-local playback memory (last stream, prepared next-episode pick, saved subtitle hand timings, per-series
 # subtitle on and off choices, remembered source list chips, Live TV favourites, recent channels and reminders,
-# pending external player handoffs): the one purge against the real stores, then
+# pending external player handoffs, remembered usenet releases, verified track facts): the one purge against
+# the real stores, then
 # the account and profile boundaries that call it. No app build, network, player or saved app data: the stores
 # run on this test process's own defaults, which are removed again when the script ends, along with the build
 # directory when this run created it empty.
@@ -24,6 +25,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
   app/SourcesShared/InfuseReturn.swift \
   app/SourcesShared/DevicePlaybackMemory.swift \
   app/SourcesShared/UsenetReleaseMemory.swift \
+  app/SourcesShared/VerifiedTrackFacts.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/SourcesShared/SeriesSubtitleMemory.swift \
@@ -195,6 +197,18 @@ check(ownerKey !== '' && localKeys.includes(`"${ownerKey}"`), 'settings sync kee
 const releaseKey = literal('app/SourcesShared/UsenetReleaseMemory.swift', 'static let storeKey');
 check(releaseKey !== '' && localKeys.includes(`"${releaseKey}"`),
   'settings sync keeps the remembered usenet releases on the device');
+// The verified track facts are what this account's plays found on this device, forgotten at its account boundary:
+// an account copy would bring a purged memory back, and a peer's copy is not what this device played.
+const factsKey = literal('app/SourcesShared/VerifiedTrackFacts.swift', 'static let storeKey');
+check(factsKey !== '' && localKeys.includes(`"${factsKey}"`), 'settings sync keeps the verified track facts on the device');
+const factsStore = read('app/SourcesShared/VerifiedTrackFacts.swift');
+check(!factsStore.includes('suiteName') && factsStore.includes('static let shared = VerifiedTrackFactsStore(defaults: .standard)'),
+  'the verified track facts are kept where the account boundary purges, not in a suite of their own');
+const purge = read('app/SourcesShared/DevicePlaybackMemory.swift');
+check(ordered(slice(purge, '    private static func remove(from defaults: UserDefaults', '\n    }\n}'),
+  ['defaults.removeObject(forKey: key)', 'if defaults === UserDefaults.standard, isOwned(VerifiedTrackFactsStore.storeKey) {',
+    'VerifiedTrackFactsStore.shared.forgetAll()']),
+  'the account purge drops the verified track facts\' in-memory view after their saved value, through the store\'s own save order');
 // The engine forget owed since this device's last account boundary is a statement about this device's engine:
 // a copy from another device could pay or bring back a debt that is not its own.
 for (const declaration of ['static let engineForgetOwedKey', 'static let engineForgetPaidKey']) {

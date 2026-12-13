@@ -90,6 +90,9 @@ enum SettingsBackup {
         // confirmed. A copy from another device could pay a debt that is not its own, or bring a paid one back.
         "vortx.usenetReleaseMemory.engineForgetOwed",
         "vortx.usenetReleaseMemory.engineForgetPaid",
+        // The tracks this device's players verified inside the files they opened (VerifiedTrackFactsStore). They
+        // are forgotten at this device's account boundary, so an account copy would bring a purged memory back.
+        "vortx.verifiedTrackFacts.v1",
         // Network shares are addresses on this device's network, and their passwords stay in this
         // device's Keychain, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
