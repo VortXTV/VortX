@@ -10,14 +10,15 @@ sed -n '1,/^\/\/\/ The profile roster and the active selection\./{ /^\/\/\/ The 
 } > "$profile_test_dir/Discovery.swift"
 {
   printf '%s\n' 'import Foundation' 'extension ProfileStore {'
-  for method in 'toggleAddon' 'isAddonDisabledForActive' 'addonPreferences' 'effectiveDisabledAddons' 'effectiveAddonRanking' 'applyAddonPreferences' 'customizeAddonVisibility' 'resetAddonVisibilityToMain' 'customizeAddonRanking' 'resetAddonRankingToMain' 'setAddonOrder' 'capturePlayback' 'profileCapturingPlayback'; do
+  for method in 'toggleAddon' 'isAddonDisabledForActive' 'addonPreferences' 'effectiveDisabledAddons' 'effectiveAddonRanking' 'applyAddonPreferences' 'customizeAddonVisibility' 'resetAddonVisibilityToMain' 'customizeAddonRanking' 'resetAddonRankingToMain' 'setAddonOrder' 'nativePlaybackProjectionRepresents' 'nativePreferenceProjectionMatches' 'capturePlayback' 'profileCapturingPlayback'; do
     sed -n "/^    .*func ${method}(/,/^    }/p" app/SourcesShared/Profiles.swift | sed 's/private func /func /'
   done
   sed -n '/^    var activeSharesMainAddons:/p' app/SourcesShared/Profiles.swift
   sed -n '/^    var activeInheritsAddonVisibility:/,/^    }/p' app/SourcesShared/Profiles.swift
   sed -n '/^    var activeInheritsAddonRanking:/,/^    }/p' app/SourcesShared/Profiles.swift
   sed -n '/^    private var ownerAddonRanking:/,/^    }/p' app/SourcesShared/Profiles.swift | sed 's/private var /var /'
-  sed -n '/^    static func activeAddonOrder(/,/^    }/p' app/SourcesShared/Profiles.swift
+  sed -n '/^    private struct NativePlaybackProjectionSource:/,/^    }/p' app/SourcesShared/Profiles.swift | sed 's/private struct /struct /'
+  sed -n '/^    nonisolated static func activeAddonOrder(/,/^    }/p' app/SourcesShared/Profiles.swift
   printf '%s\n' '}'
 } > "$profile_test_dir/LiveMethods.swift"
 for profile_test_mode in legacy native; do
