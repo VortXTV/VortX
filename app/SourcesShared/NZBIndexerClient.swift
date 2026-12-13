@@ -220,18 +220,31 @@ final class NZBIndexerTestSession: Sendable {
 
     func close() { session.invalidateAndCancel() }
 
-    /// Throws only when the test itself was cancelled; every network outcome is a reply.
+    /// Throws only when the test itself was cancelled; every network outcome is a reply. The time left is a hard
+    /// limit: a trickle of bytes keeps URLSession's idle timer alive (and URLSession may hold small reads back
+    /// until the answer ends), so only a timer of its own can end the fetch when the budget does.
     func fetch(_ url: URL, timeout: TimeInterval) async throws -> NZBIndexerConnectionTest.Reply {
+        try await withThrowingTaskGroup(of: NZBIndexerConnectionTest.Reply.self) { group in
+            group.addTask { try await self.read(url, timeout: timeout) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(max(0, timeout)))
+                return .failed(.timedOut)
+            }
+            // Whichever finishes first answers; the other is cancelled and its result set aside.
+            defer { group.cancelAll() }
+            return try await group.next() ?? .failed(.timedOut)
+        }
+    }
+
+    private func read(_ url: URL, timeout: TimeInterval) async throws -> NZBIndexerConnectionTest.Reply {
         var request = URLRequest(url: url)
         request.timeoutInterval = max(1, timeout)
-        let deadline = Date().addingTimeInterval(timeout)
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { return .failed(.unreachable) }
             if delegate.rejectedRedirect || (300..<400).contains(http.statusCode) { return .failed(.redirected) }
             var data = Data()
             for try await byte in bytes {
-                guard Date() < deadline else { return .failed(.timedOut) }
                 guard data.count < NZBIndexerClient.maxResponseBytes else { return .failed(.tooLarge) }
                 data.append(byte)
             }
