@@ -5082,6 +5082,7 @@ struct iOSPlayerLaunch: Identifiable {
     /// to reresolve a fresh link on a later CW resume. Carried on a CW debrid-reresolve; nil for torrent/direct.
     var debridRef: DebridPlaybackRef? = nil
     var sourceStream: CoreStream? = nil
+    var sourceInstallation: String? = nil
     /// Exact series engine identity confirmed by the launch path. nil keeps engine writes closed.
     var enginePlayerVideoId: String? = nil
     /// True when this launch is the user's exact chosen source (a CW-card-tap that reresolved the SAME debrid
@@ -5091,6 +5092,8 @@ struct iOSPlayerLaunch: Identifiable {
     /// True when this launch is a Continue-Watching RESUME (directResume). Plays the exact stored source first
     /// but hops to a fresh source on a HARD load failure (a stale debrid link) instead of dead-ending.
     var wasResume: Bool = false
+    var preparedUpNext: Bool = false
+    var preparedChoice: SeriesSourceSticky.Snapshot? = nil
     /// Series only: all-series episodes ordered across every season + a resolver, so a Continue-Watching resume gets the
     /// same in-player Next / Prev / episode-list as the detail page. Empty/nil for movies + paste-a-link.
     var episodes: [PlayerEpisodeRef] = []
@@ -5140,9 +5143,11 @@ extension View {
                 // launch paths (paste-a-link, downloads) unchanged.
                 recordDebridRef: item.debridRef,
                 initialSourceStream: item.sourceStream,
+                initialSourceInstallation: item.sourceInstallation,
                 initialEnginePlayerVideoId: item.enginePlayerVideoId,
                 startedFromExplicitPick: item.wasExplicitPick,
-                startedFromResume: item.wasResume,
+                startedFromResume: item.wasResume, startedPreparedUpNext: item.preparedUpNext,
+                initialPreparedChoice: item.preparedChoice,
                 audioSidecarURL: item.audioSidecarURL,
                 episodes: item.episodes, loadEpisode: item.loadEpisode,
                 loadEpisodeWithMetadata: item.loadEpisodeWithMetadata,
@@ -5214,7 +5219,7 @@ extension View {
 /// The successor a player prepared before exiting, in the remembered-link shape the direct resume plays.
 /// Nil (with one diagnostics line) keeps the Up next detail-page path.
 @MainActor
-private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) -> LastStreamStore.Entry? {
+private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) -> PreparedEpisodeLaunch? {
     let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
     let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
     let decision = PreparedEpisodePickPolicy.upNextDecision(
@@ -5222,20 +5227,23 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
         finishedVideoID: item.cwVideoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
         choice: PreparedEpisodePickPolicy.KeepSourceChoice(
             addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
-            resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue
+            resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue,
+            installation: sticky.installation, measuredResolution: sticky.measuredResolution,
+            displayedHeight: sticky.displayedHeight
         ),
         torrentsDisabled: PlaybackSettings.torrentsDisabled,
         now: Date(),
         activeIsKids: ProfileStore.activeIsKids()
     )
-    guard decision == .startDirectly, let pick else {
+    guard decision == .startDirectly, let pick,
+              EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
         if case .fallback(let reason) = decision {
             LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
         }
         return nil
     }
     LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
-    return LastStreamStore.Entry(
+    let entry = LastStreamStore.Entry(
         videoId: pick.videoID, url: pick.url, title: pick.title,
         season: pick.season, episode: pick.episode, name: pick.name,
         poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
@@ -5244,6 +5252,7 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
         debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
         fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
     )
+    return PreparedEpisodeLaunch(entry: entry, choice: sticky)
 }
 
 /// Resume the EXACT link a Continue-Watching title last played, straight into the player, instead of
@@ -5264,10 +5273,12 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // Up next: the remembered link is the finished episode. A pick the player prepared for its successor
     // starts directly; without a valid one, detail picks the next episode as before.
     var startsPreparedUpNext = false
+    var preparedChoice: SeriesSourceSticky.Snapshot?
     let remembered: LastStreamStore.Entry?
     if item.cwUpNext {
         guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return nil }
-        remembered = upNext
+        remembered = upNext.entry
+        preparedChoice = upNext.choice
         startsPreparedUpNext = true
     } else {
         remembered = LastStreamStore.entry(for: item.id, profileID: pid)
@@ -5547,7 +5558,17 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         }
     }
     if hasEpisodicPhysicalIdentity {
-        let groups = core.streamGroups(forStreamId: entry.videoId)
+        var groups = core.streamGroups(forStreamId: entry.videoId)
+        if startsPreparedUpNext {
+            guard stillCurrent(), ProfileStore.shared.activeID == pid,
+                  account.credentialBoundaryGeneration == accountBoundary,
+                  let fresh = iOSPreparedUpNextEntry(for: item, profileID: pid),
+                  fresh.entry == entry, fresh.choice == preparedChoice,
+                  let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(preparedChoice),
+                  let exact = proof.preparedRow(in: groups, url: playURL, season: entry.season, episode: entry.episode),
+                  (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else { return nil }
+            groups = [exact]
+        }
         let flattened = groups.flatMap(\.streams)
         let source: CoreStream? = {
             if let hash = entry.infoHash {
@@ -5581,14 +5602,17 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
-    return iOSPlayerLaunch(url: playURL, title: entry.title, headers: entry.headers,
+    return iOSPlayerLaunch(url: playURL, title: entry.title,
+                           headers: entry.debridService == nil && !refreshed ? entry.headers : nil,
                            resume: resume, meta: meta,
                            qualityText: entry.qualityText, bingeGroup: entry.bingeGroup,
                            isTorrent: refreshed ? false : (entry.torrent ?? false),
                            debridRef: explicitDebridRef, sourceStream: launchSource,
+                           sourceInstallation: preparedChoice?.installation,
                            enginePlayerVideoId: enginePlayerVideoId,
                            wasExplicitPick: !startsPreparedUpNext && wasExplicitPick,
-                           wasResume: !startsPreparedUpNext,
+                           wasResume: !startsPreparedUpNext, preparedUpNext: startsPreparedUpNext,
+                           preparedChoice: preparedChoice,
                            episodes: episodes, loadEpisode: loadEpisode,
                            loadEpisodeWithMetadata: loadEpisodeWithMetadata,
                            warmNextEpisode: warmNextEpisode,

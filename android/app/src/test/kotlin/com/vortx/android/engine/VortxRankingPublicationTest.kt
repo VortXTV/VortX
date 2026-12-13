@@ -8,10 +8,13 @@ import org.junit.Test
 class VortxRankingPublicationTest {
     @Test fun comparisonIsOptInAtTheAcceptedDetailPublication() {
         assertEquals("sourceOrderComparison", VortxRankingShadow.FLAG_KEY)
+        assertEquals("sourceGradeComparison", VortxRankingShadow.GRADE_KEY)
         val root = File("src/main/kotlin/com/vortx/android")
         val vm = File(root, "ui/viewmodel/DetailViewModel.kt").readText()
         val load = vm.substringAfter("private fun startSourceLoad(").substringBefore("private fun episodeBudget(")
         assertTrue(load.contains("comparisonAccess = currentComparisonAccess(token)"))
+        assertTrue(load.contains("VortxRankingShadow.shared.mode()"))
+        assertTrue(vm.contains("comparisonType = type"))
         assertEquals(1, vm.split("comparisonAccess = currentComparisonAccess(").size - 1)
         val detail = vm.substringAfter("sourceModel.state.collect { st ->").substringBefore("ProfileStore.sharedOrNull()")
         val display = detail.indexOf("_streams.value = UiState.Success(visible)")
@@ -24,5 +27,6 @@ class VortxRankingPublicationTest {
         assertTrue(guard.contains("_streams.value === shown"))
         assertTrue(detail.contains("access.first == token.generation"))
         assertTrue(guard.contains("currentComparisonAccess(token) === access.second"))
+        assertTrue(guard.contains("VortxRankingShadow.shared.mode() == access.third"))
     }
 }

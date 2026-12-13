@@ -990,9 +990,11 @@ enum EpisodicAssetSanityPolicy {
 
     /// Use the actual decoded picture. Normalize the marketing 4K rank and allow
     /// a small crop while rejecting even a one-tier drop on an automatic pick.
-    static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool) -> Verdict {
-        guard automatic, let floor, floor > 0, !evidence.isLive, !evidence.isTrailer,
-              evidence.actualWidth > 0, evidence.actualHeight > 0 else { return .accept }
+    static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool, minimumHeight: Int? = nil) -> Verdict {
+        guard automatic, !evidence.isLive, !evidence.isTrailer else { return .accept }
+        if let minimumHeight, minimumHeight > 0,
+           evidence.actualWidth <= 0 || evidence.actualHeight < minimumHeight { return .reject }
+        guard let floor, floor > 0, evidence.actualWidth > 0, evidence.actualHeight > 0 else { return .accept }
         let lines = decodedResolutionClass(width: evidence.actualWidth, height: evidence.actualHeight)
         return lines + lines / 20 < (floor == 4000 ? 2160 : floor) ? .reject : .accept
     }

@@ -1,6 +1,7 @@
 package com.vortx.android.engine
 
 import com.vortx.android.config.RemoteConfig
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlaybackOwnerEpoch
@@ -33,7 +34,11 @@ class VortxRankingShadowTest {
         var opens = 0
         var closes = 0
         var requests = mutableListOf<String>()
-        override fun create(ownerId: String, ownerName: String) = (++opens).toLong()
+        var onOpen: () -> Unit = {}
+        override fun create(ownerId: String, ownerName: String): Long {
+            onOpen()
+            return (++opens).toLong()
+        }
         override fun resolve(handle: Long, request: String): String? {
             requests += request
             return result(request)
@@ -65,9 +70,11 @@ class VortxRankingShadowTest {
         val original = RemoteConfig.current()
         val fake = Fake { good }
         try {
-            val config = JSONObject().put("features", JSONObject().put(VortxRankingShadow.FLAG_KEY, true))
+            val config = JSONObject().put("features", JSONObject().put(VortxRankingShadow.FLAG_KEY, true)
+                .put(VortxRankingShadow.GRADE_KEY, true))
             snapshot.set(RemoteConfig, validate.invoke(RemoteConfig, config))
             assertTrue(RemoteConfig.isFeatureOn(VortxRankingShadow.FLAG_KEY, false))
+            assertTrue(RemoteConfig.isFeatureOn(VortxRankingShadow.GRADE_KEY, false))
             val shadow = VortxRankingShadow(bindings = fake)
             assertFalse(shadow.enabled())
             assertNull(shadow.compare(this, input()) { true })
@@ -82,14 +89,128 @@ class VortxRankingShadowTest {
         val disabled = RemoteConfig::class.java.getDeclaredMethod("masterDisabled", JSONObject::class.java).apply { isAccessible = true }
         for (bad in listOf(1, "true", JSONObject.NULL)) {
             val features = JSONObject().put("existingFeature", false)
-                .put("sourceOrderComparison", bad).put("usenetSegmentHealth", bad)
+                .put("sourceOrderComparison", bad).put("sourceGradeComparison", bad).put("usenetSegmentHealth", bad)
             val root = JSONObject().put("features", features)
             val snapshot = validate.invoke(RemoteConfig, root) as RemoteConfig.Snapshot
             assertFalse(snapshot.isFeatureOn("existingFeature", true))
             assertFalse(snapshot.isFeatureOn("sourceOrderComparison", false))
+            assertFalse(snapshot.isFeatureOn("sourceGradeComparison", false))
             assertFalse(snapshot.isFeatureOn("usenetSegmentHealth", false))
             root.put("master", JSONObject().put("remoteConfigEnabled", false))
             assertEquals(true, disabled.invoke(RemoteConfig, root))
+        }
+    }
+
+    private fun gradeInput(before: List<StreamSource> = rows, after: List<StreamSource> = before,
+                           type: MediaType? = MediaType.MOVIE, target: String? = null) =
+        VortxRankingShadow.capture(groups(before), groups(after), checkNotNull(PlaybackOwnerEpoch.capture()),
+            VortxRankingShadow.Mode.GRADE, type, target)
+
+    private val gradeReply = """{"kind":"compare_streams","version":1,"order":[1,2,0,3]}"""
+
+    @Test fun gradeRequiresTheParentSwitchAndResolvedVideoKind() = runBlocking {
+        val fake = Fake { gradeReply }
+        val disabled = VortxRankingShadow({ false }, fake, {}, gradeEnabled = { true })
+        assertNull(disabled.compare(this, checkNotNull(gradeInput())) { true })
+        for (type in listOf(null, MediaType.TV, MediaType.CHANNEL)) assertNull(gradeInput(type = type, target = "episode"))
+        for (target in listOf(null, "", " ")) assertNull(gradeInput(type = MediaType.SERIES, target = target))
+        assertEquals(0, fake.opens)
+        val reports = mutableListOf<String>()
+        val shadow = VortxRankingShadow({ true }, fake, reports::add, 2000, gradeEnabled = { true })
+        for (type in listOf(MediaType.MOVIE, MediaType.SERIES)) {
+            val shown = listOf(second, first, instant, equal)
+            val sample = checkNotNull(gradeInput(after = shown, type = type, target = "opaque"))
+            checkNotNull(shadow.compare(this, sample) { true }).join()
+            val request = JSONObject(fake.requests.last())
+            assertEquals(setOf("kind", "version", "contentKind", "streams", "cached"), request.keys().asSequence().toSet())
+            assertEquals("compare_streams", request.getString("kind"))
+            assertEquals(1, request.get("version"))
+            assertEquals(type.id, request.getString("contentKind"))
+            assertEquals("[false,false,true,false]", request.getJSONArray("cached").toString())
+            assertTrue(reports.last().matches(Regex("source_grade compared=4 agreeing=2 rejected=0 durationMs=[0-9]+")))
+            assertEquals(listOf(second, first, instant, equal), shown)
+        }
+        assertEquals(2, fake.requests.size)
+        assertEquals(2, fake.closes)
+    }
+
+    @Test fun gradeSendsOnlyClosedTokensAndConservativeInstantEvidence() = runBlocking {
+        val examples = listOf(
+            "720p 2160 seeds The Web HDTV" to "720p HDTV",
+            "The Web 1440p Blu-Ray DV HDR10+ Atmos HEVC" to "1440p BluRay DV HDR10+ Atmos HEVC",
+            "UHD 720×576 WebRip AV1" to "576p WebRip AV1",
+            "960x540 web.dl h264" to "540p WEB-DL H.264",
+            "480p BluRay REMUX HDR10" to "480p Remux HDR10",
+            "{2160p} The Web 540 seeds 576 MB" to "Other",
+            "4K DVB HDR" to "2160p HDR",
+            "1080p ⚡ [RD+] cached" to "1080p",
+            "1080p uncached" to "1080p",
+            "1080p not cached" to "1080p",
+            "1080p cached: false" to "1080p",
+            "1080p un-cached" to "1080p",
+            "1080p cached (false)" to "1080p",
+            "1080p" to "1080p",
+        )
+        val sources = examples.mapIndexed { index, (title, _) ->
+            (if (index < 8) first else instant).copy(title = title, addon = "unshared", description = "private",
+                requestHeaders = mapOf("unused" to "private"), accountConfirmedCacheRevision = 123L)
+        }
+        val fake = Fake { """{"kind":"compare_streams","version":1,"order":[${sources.indices.joinToString()}]}""" }
+        val reports = mutableListOf<String>()
+        val shadow = VortxRankingShadow({ true }, fake, reports::add, 2000, gradeEnabled = { true })
+        checkNotNull(shadow.compare(this, checkNotNull(gradeInput(sources))) { true }).join()
+        val request = JSONObject(fake.requests.single())
+        val projected = request.getJSONArray("streams")
+        assertEquals(examples.map { it.second }, (0 until projected.length()).map {
+            val row = projected.getJSONObject(it)
+            assertEquals(setOf("title"), row.keys().asSequence().toSet())
+            row.getString("title")
+        })
+        val cached = request.getJSONArray("cached")
+        assertEquals(sources.indices.map { it == sources.lastIndex }, (0 until cached.length()).map { cached.get(it) })
+        assertTrue(reports.single().startsWith("source_grade compared=14 agreeing=14 rejected=0 "))
+    }
+
+    @Test fun gradeRejectsMalformedOrUnsupportedRepliesWithoutRetryOrDataInProbe() = runBlocking {
+        val bad = listOf(null, good, """{"kind":"error","error":"private"}""", gradeReply + "x",
+            gradeReply.replace("compare_streams", "streams"), gradeReply.replace("1,2,0,3", "1,2,3"),
+            gradeReply.replace("1,2,0,3", "1,2,0,3,4"), gradeReply.replace("1,2,0,3", "1,2,1,3"),
+            gradeReply.replaceFirst("version", """version":1,"version"""),
+            gradeReply.replaceFirst("order", """extra":"private","order""")) +
+            listOf("2", "1.0", "1e0", "\"1\"", "null", "true").map { gradeReply.replaceFirst(":1,", ":$it,") } +
+            listOf("-1", "-0", "4", "0.0", "0e0", "\"0\"", "null", "false", "4294967296").map {
+                gradeReply.replace(",0,", ",$it,")
+            }
+        for (result in bad) {
+            val reports = mutableListOf<String>()
+            val fake = Fake { result }
+            val shadow = VortxRankingShadow({ true }, fake, reports::add, 2000, gradeEnabled = { true })
+            checkNotNull(shadow.compare(this, checkNotNull(gradeInput())) { true }).join()
+            assertEquals("compare_streams", JSONObject(fake.requests.single()).getString("kind"))
+            assertEquals(1, fake.closes)
+            assertTrue(reports.single().matches(Regex("source_grade compared=0 agreeing=0 rejected=1 durationMs=[0-9]+")))
+        }
+    }
+
+    @Test fun frozenComparisonCannotSwitchQueriesOrReportAfterTheModeChanges() = runBlocking {
+        for (grades in listOf(false, true)) for (phase in listOf("entry", "queued", "open", "reply")) {
+            var on = grades
+            val reports = mutableListOf<String>()
+            val fake = Fake {
+                if (phase == "reply") on = !grades
+                if (grades) gradeReply else good
+            }
+            if (phase == "open") fake.onOpen = { on = !grades }
+            val shadow = VortxRankingShadow({ true }, fake, reports::add, 2000, gradeEnabled = { on })
+            val sample = if (grades) checkNotNull(gradeInput()) else input()
+            if (phase == "entry") on = !grades
+            val job = shadow.compare(this, sample) { true }
+            if (phase == "queued") on = !grades
+            job?.join()
+            assertEquals(if (phase == "reply") 1 else 0, fake.requests.size)
+            assertEquals(if (phase == "entry" || phase == "queued") 0 else 1, fake.opens)
+            assertEquals(fake.opens, fake.closes)
+            assertTrue(reports.isEmpty())
         }
     }
 
@@ -313,5 +434,18 @@ class VortxRankingShadowTest {
         val shadow = VortxRankingShadow({ true }, loaded, reports::add)
         shadow.compare(this, input(after = listOf(second, instant, first, equal))) { true }!!.join()
         assertTrue(reports.single().startsWith("source_order compared=4 agreeing=4 rejected=0 "))
+        val expected = System.getenv("VORTX_EXPECT_SOURCE_GRADES") ?: return@runBlocking
+        require(expected == "1" || expected == "0")
+        val grades = VortxRankingShadow({ true }, loaded, reports::add, 2000, gradeEnabled = { true })
+        for (type in listOf(MediaType.MOVIE, MediaType.SERIES)) {
+            for ((low, high) in listOf("1080p" to "1440p", "540p" to "576p")) {
+                val pair = listOf(first.copy(title = low), second.copy(title = high))
+                val mixed = checkNotNull(gradeInput(pair, pair.reversed(), type, "opaque"))
+                reports.clear()
+                checkNotNull(grades.compare(this, mixed) { true }).join()
+                val outcome = if (expected == "1") "compared=2 agreeing=2 rejected=0" else "compared=0 agreeing=0 rejected=1"
+                assertTrue(reports.single().startsWith("source_grade $outcome "))
+            }
+        }
     }
 }

@@ -31,6 +31,23 @@ import Foundation
         precondition(!inventory.permitsCommit(owner: "E27-old"), "retired topology cannot admit a replacement")
         precondition(inventory.evaluate(owner: "E27-replacement", languages: ["eng", "jpn"], desired: "en", now: 101.2) == .accepted)
         precondition(inventory.permitsCommit(owner: "E27-replacement"))
+        for route in ["home", "recovery"] {
+            precondition(inventory.evaluate(owner: route, languages: ["eng", "hin"], desired: "hi", now: 100) == .accepted)
+            precondition(inventory.evaluate(owner: route, languages: ["eng"], desired: "hi", now: 101) == .mismatch)
+            precondition(!inventory.permitsCommit(owner: route))
+            precondition(inventory.evaluate(owner: route + "-late", languages: [], desired: "hi", now: 102) == .waiting)
+            precondition(inventory.evaluate(owner: route + "-late", languages: [], desired: "hi", now: 105) == .unavailable)
+            let parked = route + "-parked"
+            var effects = 0
+            for (time, tags) in [(100.0, [String]()), (100.2, []), (100.4, ["fra"])] {
+                _ = inventory.evaluate(owner: parked, languages: tags, desired: "hi", now: time)
+                if inventory.permitsCommit(owner: parked) { effects += 1 }
+            }
+            precondition(effects == 0, "a parked frame, duration, then wrong tracks cannot start playback")
+            precondition(inventory.evaluate(owner: parked + "-good", languages: [], desired: "hi", now: 101) == .waiting)
+            precondition(inventory.evaluate(owner: parked + "-good", languages: ["eng", "hin"], desired: "hi", now: 101.2) == .accepted)
+            precondition(inventory.permitsCommit(owner: parked + "-good") && !inventory.permitsCommit(owner: parked))
+        }
         precondition(inventory.evaluate(owner: "untagged", languages: [""], desired: "en", now: 102) == .accepted)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 103) == .waiting)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 105.999) == .waiting)
@@ -322,6 +339,17 @@ import Foundation
             precondition(source.contains("restartEpisodeResolutionForAudioChoice(choice)"))
             precondition(source.contains("currentPickWasExplicit || SeriesSourceSticky.admits(incomingEpisodeChoice)"))
             precondition(source.contains("incomingAudioInventory.permitsCommit(owner: loadToken)"))
+            for boundary in ["settleAssetSanityIfPossible", "acceptIncompleteAssetSanityIfCurrent",
+                             "publishAssetSanityStartEffectsIfNeeded", "publishAcceptedDurationSideEffectsIfNeeded"] {
+                let body = source.components(separatedBy: "private func " + boundary + "(").last!
+                    .components(separatedBy: "private func").first!
+                precondition(body.contains("audioAllowsEffects(loadToken)"),
+                             "committed duration or tracks cannot bypass the held audio inventory in " + boundary)
+                if boundary == "settleAssetSanityIfPossible" {
+                    precondition(body.contains("recheckParkedAssetAfterTelemetry(loadToken: loadToken)"),
+                                 "late track and duration receipts re-enter admission")
+                }
+            }
             precondition(source.contains("assetSanityDeferredStartPosition = d\n                    guard admitIncomingEpisodeAudio"),
                          "an owned late track receipt must re-enter the held first frame")
             precondition(admission.contains("pendingAdvance?.loadToken == loadToken else { return }"),

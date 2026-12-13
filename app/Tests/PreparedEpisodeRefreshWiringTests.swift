@@ -268,8 +268,10 @@ struct PreparedEpisodeRefreshWiringTests {
             )
             expect(
                 fallback.contains("strictEpisode: true") && fallback.contains("sticky: choice.source")
-                    && !fallback.contains("automaticEpisodeGroups(\n                currentSourceGroups, sticky:"),
-                "mid-play failover ranks like the binge: the watched add-on and release first, then any qualifying source"
+                    && fallback.contains("proof.groups(currentSourceGroups, directOnly: true)")
+                && fallback.contains("WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode)")
+                && !fallback.contains("StreamRanking.best("),
+                "mid-play failover checks the watched installation, release and episode before ranking"
             )
         }
 

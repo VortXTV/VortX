@@ -27,4 +27,4 @@ process.stdout.write('enum SourcePreferences {\n' + weights[0].replace('filepriv
 process.stdout.write(block(pins, 'struct SourcePin: Codable, Equatable, Sendable {') +
   block(pins, 'enum SourcePinScope: String, Codable, CaseIterable, Sendable {') +
   block(pins, 'struct ResolvedPin: Equatable, Sendable {') +
-  'enum SourcePinStore {\n' + block(pins, 'static func matches(_ stream: CoreStream, addon: String, pin: ResolvedPin) -> Bool {') + '}\n');
+  'enum SourcePinStore {\n' + block(pins, 'static func matches(_ stream: CoreStream, addon: String, groupID: String, pin: ResolvedPin) -> Bool {') + '}\n');

@@ -98,6 +98,7 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     // iPhone and iPad and OFF for Apple TV (BingePrefetchConfig.bakedDefault); a remote value flips any of them.
     ("bingePrefetchHandoff",      true,  "BingePrefetchHandoff.swift"),
     ("sourceOrderComparison",     false, "SourceListModel.swift"),
+    ("sourceGradeComparison",     false, "SourceOrderComparison.swift"),
     ("usenetSegmentHealth",       false, "UsenetProvider.swift"),
 ]
 
@@ -232,7 +233,7 @@ struct RemoteConfigValidationTests {
         }
 
         // A malformed experiment flag must not discard a valid update to another switch.
-        for key in ["sourceOrderComparison", "usenetSegmentHealth"] {
+        for key in ["sourceOrderComparison", "sourceGradeComparison", "usenetSegmentHealth"] {
             let companion = key == "sourceOrderComparison" ? "usenetSegmentHealth" : "sourceOrderComparison"
             for bad in ["1", #""true""#, "[]", "{}"] {
                 let config = resolved(#"{"master":{"remoteConfigEnabled":false},"features":{"\#(key)":\#(bad),"\#(companion)":false,"plainRemux":false}}"#)
@@ -267,7 +268,7 @@ struct RemoteConfigValidationTests {
         "ambientScreen":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
         "languageIndexContribute":false,
-        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"usenetSegmentHealth":false}}
+        "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"sourceGradeComparison":false,"usenetSegmentHealth":false}}
         """#
         expect(fingerprint(resolved(allOff)) != emptyFingerprint,
                "REGRESSION GUARD: a config turning every one of these switches OFF is no longer identical to an empty config")
@@ -282,7 +283,7 @@ struct RemoteConfigValidationTests {
         "ambientScreen":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
         "languageIndexContribute":true,
-        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"usenetSegmentHealth":true}}
+        "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"sourceGradeComparison":true,"usenetSegmentHealth":true}}
         """#
         for hatch in escapeHatches {
             expect(resolved(allOn).isFeatureOn(hatch.key, default: false) == true,

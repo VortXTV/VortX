@@ -128,6 +128,50 @@ class CastHistoryTransactionTest {
         }
     }
 
+    @Test fun `a cut keeps the mount start or a verified backward seek without overriding protected Cast`() = runTest {
+        val cut = PlayerState(positionMs = 2_610_000L, durationMs = DURATION, hasEnded = true)
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv)
+            f.begin(); runCurrent()
+            fun retry(admittedMs: Long) = f.timeline.retryPositionMs(cut, f.playable, admittedMs)
+            assertEquals(15_000L, retry(15_000L))
+            assertTrue(f.emitted.isEmpty())
+            f.timeline.local(2_605_000L, DURATION)
+            // A real seek, including to zero, can land after the last periodic history tick.
+            assertEquals(600_000L, retry(600_000L))
+            assertEquals(0L, retry(0L))
+            assertEquals(1, f.emitted.size)
+            f.start(); f.status(1_200_000L)
+            assertEquals(1_200_000L, retry(0L))
+            f.coordinator.leavePlayer(OWNER)
+            assertEquals(1_200_000L, retry(0L))
+            f.end(); advanceUntilIdle()
+            assertFalse(f.watched)
+        }
+    }
+
+    @Test fun `pending picture or audio evidence cannot credit a tick exit or finish on the mounted timeline`() {
+        val owner = PlaybackOwnerToken()
+        val playable = Playable("https://fixture.invalid/movie.mkv", "Movie", expectedDurationMs = DURATION)
+        val writes = mutableListOf<PlayerProgressSnapshot>()
+        var pending = true
+        val timeline = PlayerProgressTimeline(OWNER, owner, { owner.isActive },
+            { pos, dur -> !pending && canReportPlayerProgress(playable, pos, dur) }, { writes += it })
+        val credits = PlayerState(positionMs = DURATION - 10_000L, durationMs = DURATION)
+        timeline.local(credits.positionMs, DURATION)
+        timeline.exit(credits, playable, viewerExit = true)
+        timeline.finish(DURATION, DURATION)
+        timeline.remote(CastConfirmedProgress(OWNER, DURATION, DURATION), active = true, resumePositionMs = null)
+        assertTrue(writes.isEmpty())
+        assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(rejected = pending)), 0.0)
+        pending = false
+        timeline.remote(CastConfirmedProgress(OWNER, DURATION, DURATION), active = true, resumePositionMs = null)
+        assertEquals(DURATION, writes.single().positionMs)
+        assertEquals(100.0, requireNotNull(timeline.scrobbleStopProgress(rejected = pending)), 0.0)
+        owner.retire()
+        assertNull(timeline.scrobbleStopProgress(rejected = false))
+    }
+
     @Test fun `a cut after a real late tick keeps its last position without recording a watch on either host`() = runTest {
         val cut = PlayerState(positionMs = 2_610_000L, durationMs = 2_700_000L, hasEnded = true)
         val unexpected = mutableListOf<String>()

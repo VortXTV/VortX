@@ -102,6 +102,9 @@ object VortxServer {
     /// ~4 s if streams are open, milliseconds when idle.
     external fun nativeStop(handle: Long)
 
+    /** Optional protected command ABI. Older builds do not export this symbol. */
+    external fun nativeProtectedV1(control: ByteArray, body: ByteArray): String?
+
     // ---- Process-scoped lifecycle manager ----
 
     /// The live server handle (0 = not running) + its base URL. Written only under the object

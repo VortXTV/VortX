@@ -1224,7 +1224,7 @@ struct CoreContinueWatchingRow: View {
     /// plays. Nil (with one diagnostics line) keeps the detail-page path. The same decision as iPhone: the
     /// finished episode, a live web link, the binge keep-source choice the pick was ranked under, torrents
     /// allowed, thirty-minute freshness, plus the Kids setting the ranking ran under.
-    private func preparedUpNextEntry(_ item: CoreCWItem, profileID pid: UUID?) -> LastStreamStore.Entry? {
+    private func preparedUpNextEntry(_ item: CoreCWItem, profileID pid: UUID?) -> PreparedEpisodeLaunch? {
         let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
         let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
         let decision = PreparedEpisodePickPolicy.upNextDecision(
@@ -1232,20 +1232,23 @@ struct CoreContinueWatchingRow: View {
             finishedVideoID: item.state.videoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
             choice: PreparedEpisodePickPolicy.KeepSourceChoice(
                 addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
-                resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue
+                resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue,
+                installation: sticky.installation, measuredResolution: sticky.measuredResolution,
+                displayedHeight: sticky.displayedHeight
             ),
             torrentsDisabled: PlaybackSettings.torrentsDisabled,
             now: Date(),
             activeIsKids: ProfileStore.activeIsKids()
         )
-        guard decision == .startDirectly, let pick else {
+        guard decision == .startDirectly, let pick,
+              EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
             if case .fallback(let reason) = decision {
                 LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
             }
             return nil
         }
         LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
-        return LastStreamStore.Entry(
+        let entry = LastStreamStore.Entry(
             videoId: pick.videoID, url: pick.url, title: pick.title,
             season: pick.season, episode: pick.episode, name: pick.name,
             poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
@@ -1254,12 +1257,13 @@ struct CoreContinueWatchingRow: View {
             debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
             fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
         )
+        return PreparedEpisodeLaunch(entry: entry, choice: sticky)
     }
 
     /// An Up next press. The card was decided when it rendered, so decide again now, then capture the profile,
     /// PIN and Kids setting the press belongs to. A pick that no longer fits opens the detail page, the same
     /// place an Up next card without a pick goes.
-    private func startPreparedUpNext(_ item: CoreCWItem, entry rendered: LastStreamStore.Entry, profileID pid: UUID?) {
+    private func startPreparedUpNext(_ item: CoreCWItem, entry rendered: PreparedEpisodeLaunch, profileID pid: UUID?) {
         guard isActive, detailTarget == nil, presenter.request == nil,
               intent?.isCurrent(core: core, profiles: profiles) != false else { return }
         guard let lock = currentProfileLock(), lock.profileID == pid, upNextStartIsCurrent(lock),
@@ -1267,7 +1271,7 @@ struct CoreContinueWatchingRow: View {
             openDetails(item)
             return
         }
-        startRemembered(item, entry: rendered, profileID: pid, upNextLock: lock)
+        startRemembered(item, entry: rendered.entry, profileID: pid, upNextLock: lock, preparedChoice: rendered.choice)
     }
 
     private func currentProfileLock() -> PreparedEpisodePickPolicy.ProfileLock? {
@@ -1289,7 +1293,8 @@ struct CoreContinueWatchingRow: View {
 
     /// Start a remembered link (or a prepared Up next episode, with `upNextLock`) straight into the player.
     private func startRemembered(_ item: CoreCWItem, entry: LastStreamStore.Entry, profileID pid: UUID?,
-                                 upNextLock: PreparedEpisodePickPolicy.ProfileLock?) {
+                                 upNextLock: PreparedEpisodePickPolicy.ProfileLock?,
+                                 preparedChoice: SeriesSourceSticky.Snapshot? = nil) {
         let hasEpisodicPhysicalIdentity = EpisodePlaybackIdentity.isEpisodicContext(
             type: entry.type, season: entry.season, episode: entry.episode,
             videoID: entry.videoId
@@ -1396,7 +1401,7 @@ struct CoreContinueWatchingRow: View {
                     debridRef: ref, sourceStream: source,
                     enginePlayerVideoId: engineVideoID,
                     // A prepared Up next episode continues the binge's own choice; it is not a manual pick.
-                    wasExplicitPick: !startsUpNext, wasResume: true,
+                    wasExplicitPick: !startsUpNext, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
                     // Resume at the exact offset printed on this card. For Trakt-sourced cards this
                     // deliberately overrides the unrelated local/account position for this one play.
                     startAtSeconds: startAt)
@@ -1424,7 +1429,19 @@ struct CoreContinueWatchingRow: View {
                   intent?.isCurrent(core: core, profiles: profiles) != false else { return }
             guard traktSessionID == nil
                     || TraktAuth.storedSessionID == traktSessionID else { return }
-            let groups = bridge.streamGroups(forStreamId: entry.videoId)
+            var groups = bridge.streamGroups(forStreamId: entry.videoId)
+            if startsUpNext {
+                guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }
+                guard let fresh = preparedUpNextEntry(item, profileID: pid),
+                      fresh.entry == entry, fresh.choice == preparedChoice,
+                      let proof = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).watchedRelease(preparedChoice),
+                      let exact = proof.preparedRow(in: groups, url: resolvedURL, season: entry.season, episode: entry.episode),
+                      (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else {
+                    openDetails(item)
+                    return
+                }
+                groups = [exact]
+            }
             let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
             let engineVideoID = source.flatMap {
                 bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
@@ -1435,8 +1452,10 @@ struct CoreContinueWatchingRow: View {
             presenter.request = PlaybackRequest(
                 url: resolvedURL, title: entry.title, meta: meta,
                 episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
-                headers: entry.headers, sourceStream: source,
-                enginePlayerVideoId: engineVideoID, wasResume: true,
+                headers: entry.debridService == nil ? entry.headers : nil,
+                sourceStream: source, sourceInstallation: preparedChoice?.installation,
+                enginePlayerVideoId: engineVideoID, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
+                preparedChoice: preparedChoice,
                 startAtSeconds: startAt)
         }
     }

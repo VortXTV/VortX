@@ -250,7 +250,8 @@ class SubtitleOffsetMemoryTest {
             "engine.applySubtitleStyle()",
             "LaunchedEffect(pendingSourceSwitch?.authority)",
             "resolveAndApplyPlayerSourceSwitch(",
-            "latestPositionMs = { latestState.positionMs }",
+            "latestPositionMs = { admission.position.positionMs }",
+            "admission.position.observe(playerState, admission.pending.value, terminal,",
         )
         val chromeRequirements = listOf(
             "subtitleStyle: SubtitleStyle",
@@ -298,13 +299,23 @@ class SubtitleOffsetMemoryTest {
             subtitlePlayerIntegrationIsComplete(
                 screen,
                 chrome,
-                switching.replace(qualityFloorAssignment, "bingeQualityFloor = null"),
+                switching.replace(qualityFloorAssignment, "null"),
             ),
+        )
+        assertFalse(
+            "an automatic switch must retain measured picture evidence",
+            subtitlePlayerIntegrationIsComplete(screen, chrome, switching.replace(measuredHeightAssignment, "null")),
+        )
+        assertFalse(
+            "the resolver must know whether this was an automatic switch",
+            subtitlePlayerIntegrationIsComplete(screen, chrome, switching.replace(selectionAssignment, "resolution.automaticSelection = false")),
         )
     }
 
-    private val forcedSourceAssignment = "userForcedSource = !pending.automatic || resolution.playable.userForcedSource"
-    private val qualityFloorAssignment = "bingeQualityFloor = if (pending.automatic) state.playable.bingeQualityFloor else null"
+    private val selectionAssignment = "resolution.automaticSelection = pending.automatic"
+    private val forcedSourceAssignment = "userForcedSource = !pending.automatic"
+    private val qualityFloorAssignment = "resolution.playable.bingeQualityFloor ?: state.playable.bingeQualityFloor"
+    private val measuredHeightAssignment = "resolution.playable.bingeMeasuredHeight ?: state.playable.bingeMeasuredHeight"
 
     private fun subtitlePlayerIntegrationIsComplete(
         screen: String,
@@ -323,7 +334,8 @@ class SubtitleOffsetMemoryTest {
             "engine.applySubtitleStyle()",
             "LaunchedEffect(pendingSourceSwitch?.authority)",
             "resolveAndApplyPlayerSourceSwitch(",
-            "latestPositionMs = { latestState.positionMs }",
+            "latestPositionMs = { admission.position.positionMs }",
+            "admission.position.observe(playerState, admission.pending.value, terminal,",
         )
         val chromeRequirements = listOf(
             "subtitleStyle: SubtitleStyle",
@@ -338,11 +350,17 @@ class SubtitleOffsetMemoryTest {
             .trimIndent()
         return screenRequirements.all(screen::contains) &&
             chromeRequirements.all(chrome::contains) &&
+            switching.substringBefore("val replacement = resolution.playable").trimEnd().endsWith(selectionAssignment) &&
             replacement == """
                 .atSourceSwitchPosition(latestPositionMs)
                 .copy(
                     $forcedSourceAssignment,
-                    $qualityFloorAssignment,
+                    bingeQualityFloor = if (pending.automatic) {
+                        $qualityFloorAssignment
+                    } else null,
+                    bingeMeasuredHeight = if (pending.automatic) {
+                        $measuredHeightAssignment
+                    } else null,
                 )
             """.trimIndent()
     }

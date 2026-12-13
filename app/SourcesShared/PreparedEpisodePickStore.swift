@@ -39,6 +39,9 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     /// Optional for decoding older device-local picks. A constrained start requires proof.
     var supplyingAddon: String? = nil
     var watchedClass: String? = nil
+    var installation: String? = nil
+    var measuredResolution: Int? = nil
+    var displayedHeight: Int? = nil
     /// Whether the profile was a Kids profile when the pick was ranked. The Kids content guard runs inside the
     /// ranking (`StreamRanking.passesUserFilters`), so this says which guard the pick already passed. Optional
     /// for decoding older picks, which read as ranked for an ordinary profile.
@@ -48,7 +51,9 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     /// watched add-on and release are an order, not a filter, so a pick from another add-on or release is the
     /// binge's own fallback. A legacy pick with no recorded supplier proves nothing, and the class must hold.
     func matchesSource(sourceClass: String?) -> Bool {
-        guard watchedClass == sourceClass, supplyingAddon?.isEmpty == false else { return false }
+        guard let sourceClass, watchedClass == sourceClass, let supplyingAddon, !supplyingAddon.isEmpty,
+              let stickyAddon, stickyAddon.caseInsensitiveCompare(supplyingAddon) == .orderedSame,
+              let bingeGroup, !bingeGroup.isEmpty, stickyBingeGroup == bingeGroup else { return false }
         if sourceClass == "instant" && torrent { return false }
         return true
     }
@@ -63,7 +68,9 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     }
 
     func matchesChoice(_ choice: PreparedEpisodePickPolicy.KeepSourceChoice) -> Bool {
-        matchesChoice(addon: choice.addon, bingeGroup: choice.bingeGroup, audioLanguage: choice.audioLanguage,
+        installation == choice.installation && measuredResolution == choice.measuredResolution
+            && displayedHeight == choice.displayedHeight
+            && matchesChoice(addon: choice.addon, bingeGroup: choice.bingeGroup, audioLanguage: choice.audioLanguage,
                       resolution: choice.resolution, watchedClass: choice.watchedClass)
     }
 }
@@ -87,6 +94,9 @@ enum PreparedEpisodePickPolicy {
         let audioLanguage: String?
         let resolution: Int?
         let watchedClass: String?
+        var installation: String? = nil
+        var measuredResolution: Int? = nil
+        var displayedHeight: Int? = nil
     }
 
     /// An Up next press. The pick must have been ranked under exactly `choice` (`matchesChoice`) and under the

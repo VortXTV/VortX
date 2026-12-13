@@ -38,6 +38,8 @@ struct EpisodeSourceOwner {
         inventory?.sources(for: videoID) ?? []
     }
 
+    var installed: [(base: String, name: String)] { inventory?.installed ?? [] }
+
     var isCurrent: Bool {
         guard !Task.isCancelled && profileID != nil && ProfileStore.shared.activeID == profileID
             && ContinueWatchingPreferences.selectionEpoch == profileEpoch
@@ -85,6 +87,9 @@ struct EpisodeSourceInventory: Decodable, Equatable {
         }
     }
     private let descriptors: [Descriptor]
+    var installed: [(base: String, name: String)] {
+        descriptors.map { ($0.transportUrl, $0.manifest.name) }
+    }
     init(from decoder: Decoder) throws { descriptors = try decoder.singleValueContainer().decode([DescriptorRow].self).compactMap(\.value) }
     init(legacyAddons: [AddonDescriptor]) {
         descriptors = legacyAddons.map { addon in

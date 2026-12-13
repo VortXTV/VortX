@@ -63,6 +63,17 @@ struct CoreStream {
     var behaviorHints: BehaviorHints?
 }
 
+// Pin quarantine only exercises reload and persistence. No provider is installed here.
+struct SourceOrigin { let id: String; let addon: String }
+enum PlaybackInstallation {
+    static func pinToken(for base: String, profile: String) -> String? { nil }
+}
+struct EpisodeSourceOwner {
+    let installed: [(base: String, name: String)] = []
+    let isCurrent = false
+    init(legacySources: [String], legacyIsCurrent: () -> Bool) {}
+}
+
 // MARK: - Harness
 
 nonisolated(unsafe) var passed = 0

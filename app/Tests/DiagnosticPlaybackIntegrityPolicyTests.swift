@@ -951,6 +951,15 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             && P.decodedFloor(width: 640, height: 480) == 480
             && P.decodedFloor(width: 0, height: 1080) == nil,
             "the outgoing frame sets a crop-tolerant floor only with known dimensions")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 3840, actualHeight: 1600), floor: 2160,
+                               automatic: true, minimumHeight: 2160) == .reject
+               && P.qualityVerdict(evidence: evidence(actualWidth: 3840, actualHeight: 1600), floor: 2160,
+                                   automatic: true, minimumHeight: 1600) == .accept
+               && P.qualityVerdict(evidence: evidence(actualWidth: 0, actualHeight: 0), floor: 2160,
+                                   automatic: true, minimumHeight: 1600) == .reject
+               && P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 720), floor: 2160,
+                                   automatic: false, minimumHeight: 1600) == .accept,
+               "the same width class cannot hide a drop from a displayed height of 2160")
         expect(P.qualityVerdict(evidence: evidence(actualWidth: 0, actualHeight: 0), floor: 1080, automatic: true) == .accept,
                "unknown dimensions fail open")
         expect(P.qualityVerdict(evidence: evidence(isLive: true, actualWidth: 640, actualHeight: 480), floor: 1080, automatic: true) == .accept

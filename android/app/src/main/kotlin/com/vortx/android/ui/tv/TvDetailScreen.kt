@@ -384,6 +384,14 @@ private fun TvDetailContent(
     var focusRestoreRevision by remember(detail.id) { mutableStateOf(0) }
     LaunchedEffect(episodeBrowseAnchor) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
+        if (anchor.showSources) {
+            if (selectedEpisodeId == anchor.videoId) {
+                initialFocus.viewerActed()
+                initialFocus.record(runCatching { sourcesFocus.requestFocus() }.getOrDefault(false))
+            }
+            viewModel.consumeEpisodeBrowseAnchor(anchor.revision)
+            return@LaunchedEffect
+        }
         focusRestoreEpisodeId = anchor.videoId
         focusRestoreRevision++
         viewModel.consumeEpisodeBrowseAnchor(anchor.revision)

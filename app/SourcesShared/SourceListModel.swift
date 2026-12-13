@@ -681,16 +681,22 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     publicationOwner.settlementDeadlineTask = nil
                 }
                 if let sample, let comparisonOwner, let comparisonTarget {
-                    SourceOrderComparison.start(sample, current: { [weak publicationOwner] in
+                    SourceOrderComparison.start(sample, mode: comparisonOwner.mode, current: { [weak publicationOwner] in
                         guard let model = publicationOwner, model.generation == gen,
                               model.context == ctx, model.pendingSignature == nil,
                               let core = model.core, ObjectIdentifier(core) == originalCoreIdentity,
+                              SourceOrderComparison.acceptsTarget(mode: comparisonOwner.mode, title: ctx.titleMatch,
+                                  streamID: ctx.streamId, metaID: ctx.metaId, selectedID: core.metaDetails?.selected?.metaPath.id,
+                                  selectedType: core.metaDetails?.selected?.metaPath.type),
                               let cache = model.debridCache,
                               SourceOrderComparison.admission(for: cache, rankedHashes: sample.cachedHashes) == comparisonOwner,
                               comparisonTarget.stillOwnsCurrentContext(core: core) else { return false }
                         return signature == model.currentPlaybackSignature(context: model.livePlaybackContext(pin: ctx.pin))
                     }, consume: { report in
-                        VXProbe.log("sources", report.diagnostic)
+                        switch comparisonOwner.mode {
+                        case .legacy: VXProbe.log("sources", report.diagnostic)
+                        case .grades: SourceOrderComparison.recordGrade(report)
+                        }
                     })
                 }
             }

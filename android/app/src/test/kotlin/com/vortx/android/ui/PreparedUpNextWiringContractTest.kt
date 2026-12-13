@@ -84,6 +84,25 @@ class PreparedUpNextWiringContractTest {
         assertTrue(resolve.substringAfter("withBingeTransport(instantOnly)").contains("!canPublishPlaybackResolve(resolveLease)"))
     }
 
+    @Test fun `fresh Home hints with no accepted mount open the exact source picker without resolving`() {
+        val home = model.substringAfter("fun playPreparedUpNext(").substringBefore("\n    }\n")
+        val admission = home.indexOf("automaticChoiceForAdvance(pick.videoId)")
+        val choice = home.indexOf("showEpisodeSources(pick.videoId)")
+        val resolve = home.indexOf("playAutomatically(source,")
+        assertTrue(admission >= 0 && choice > admission && resolve > choice)
+        assertTrue(home.substring(choice, resolve).contains("return@launch"))
+        val prompt = model.substringAfter("fun showEpisodeSources(").substringBefore("\n    }\n")
+        assertTrue(prompt.contains("pendingAutoPick = false"))
+        assertTrue(prompt.contains("selectEpisode(target.id, userTap = false)"))
+        assertTrue(prompt.contains("showSources = true"))
+        val phoneUi = File("src/main/kotlin/com/vortx/android/ui/screens/DetailScreen.kt").readText()
+        val tvUi = File("src/main/kotlin/com/vortx/android/ui/tv/TvDetailScreen.kt").readText()
+        assertTrue(phoneUi.substringAfter("if (anchor.showSources)").substringBefore("return@LaunchedEffect")
+            .contains("sourcesOpen = true"))
+        assertTrue(tvUi.substringAfter("if (anchor.showSources)").substringBefore("return@LaunchedEffect")
+            .contains("sourcesFocus.requestFocus()"))
+    }
+
     @Test fun `both shells forget the picks when the account signs out`() {
         assertTrue(phone.contains("PreparedEpisodePickSignOutPurge"))
         assertTrue(phone.contains("preparedPickPurge.observe(vortxSessionUi)"))

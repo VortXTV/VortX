@@ -257,7 +257,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
         groups = TorBoxSearchSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: torbox.publishedTarget, page: target), auxiliary.torbox, into: groups)
         groups = SourceIndexServeSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target), auxiliary.sourceIndex, into: groups)
         groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), auxiliary.mediaServers, into: groups)
-        let displayGroups = iOSDisplayGroups(groups)
+        let displayGroups = sourceOwner.automaticGroups(iOSDisplayGroups(groups), choice: choice,
+                                                         season: video.season, episode: video.episode)
         if let rows = BingePickDiagnostics.chosenAddonRows(displayGroups, chosenAddon: sticky.addon,
                                                            desiredAudio: choice.audioLanguage,
                                                            debridCachedHashes: context.cachedHashes) {

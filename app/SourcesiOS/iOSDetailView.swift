@@ -179,11 +179,15 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
             && (requiredChoice == nil || SeriesSourceSticky.admits(requiredChoice))
     }
-    guard let groups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
+    guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
         season: v.season ?? defaultSeason, episode: v.episode, title: seriesName,
         providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: wantedAddon,
         deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
         isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
+    let groups = preserveChosenRelease
+        ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
+                                      cachedHashes: providers?.hashes ?? [], directOnly: false)
+        : settledGroups
     let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
     // The SAME sticky (read above) + provider-health terms the player and the preload rank with (diag-21). This
     // is the lane a viewer actually hits by tapping an episode (and the one a Continue-Watching resume uses), so
@@ -795,6 +799,7 @@ struct iOSDetailView: View {
         var debridRef: DebridPlaybackRef? = nil
         var sourceStream: CoreStream? = nil
         var sourceAddon: String? = nil
+        var sourceInstallation: String? = nil
         /// Set only after the presenter synchronously dispatches an exact episode engine load.
         var enginePlayerVideoId: String? = nil
         /// One-launch engine choice from the detail/source surface. nil keeps the persisted automatic route;
@@ -1272,12 +1277,13 @@ struct iOSDetailView: View {
             switch item {
             case .player(let launch):
                 PlayerScreen(
-                    url: launch.url, title: launch.title, headers: launch.headers, resumeSeconds: launch.resume,
+                    url: launch.url, title: launch.title, headers: launch.debridRef == nil ? launch.headers : nil, resumeSeconds: launch.resume,
                     recordMeta: launch.meta, recordQualityText: launch.qualityText,
                     recordBingeGroup: launch.bingeGroup, recordIsTorrent: launch.isTorrent,
                     recordDebridRef: launch.debridRef,
                     initialSourceStream: launch.sourceStream,
                     initialSourceAddon: launch.sourceAddon,
+                    initialSourceInstallation: launch.sourceInstallation,
                     initialEnginePlayerVideoId: launch.enginePlayerVideoId,
                     initialEnginePreference: launch.enginePreference,
                     playbackQueueToken: launch.playbackQueueToken,
@@ -4126,6 +4132,7 @@ struct iOSDetailView: View {
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,
                                             sourceStream: stream,
                                             sourceAddon: sourceOrigin?.addon,
+                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: true,
                                             playbackQueueToken: playbackQueueToken))
@@ -5976,12 +5983,13 @@ struct iOSEpisodeStreams: View {
             switch item {
             case .player(let launch):
                 PlayerScreen(
-                    url: launch.url, title: launch.title, headers: launch.headers, resumeSeconds: launch.resume,
+                    url: launch.url, title: launch.title, headers: launch.debridRef == nil ? launch.headers : nil, resumeSeconds: launch.resume,
                     recordMeta: launch.meta, recordQualityText: launch.qualityText,
                     recordBingeGroup: launch.bingeGroup, recordIsTorrent: launch.isTorrent,
                     recordDebridRef: launch.debridRef,
                     initialSourceStream: launch.sourceStream,
                     initialSourceAddon: launch.sourceAddon,
+                    initialSourceInstallation: launch.sourceInstallation,
                     initialEnginePlayerVideoId: launch.enginePlayerVideoId,
                     initialEnginePreference: launch.enginePreference,
                     playbackQueueToken: launch.playbackQueueToken,
@@ -6667,6 +6675,7 @@ struct iOSEpisodeStreams: View {
                                             isTorrent: isTorrent, debridRef: ref,
                                             sourceStream: stream,
                                             sourceAddon: sourceOrigin?.addon,
+                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePlayerVideoId: engineVideoID,
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: explicit,
@@ -7081,13 +7090,15 @@ struct iOSEpisodeStreams: View {
         func admitted() -> Bool {
             sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
         }
-        guard let groups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
+        guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
             season: v.season ?? season, episode: v.episode, title: meta.name,
             defaultVideoID: meta.behaviorHints?.defaultVideoId,
             providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id), wantedAddon: wantedAddon,
             deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
             isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
         // A source selected automatically for a different episode must still match the watched release.
+        let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
+                                                cachedHashes: providers.hashes, directOnly: false)
         let candidates = StreamRanking.rankedCandidates(groups, continuity: rememberedQuality, binge: lastBinge, pin: sourcePin,
                                             sticky: sticky, stickyAuthoritative: false,
                                             preserveChosenRelease: true,
@@ -8406,7 +8417,7 @@ struct iOSSourceList: View {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(spacing: Theme.Space.sm) {
                 Button { playSourceRow(stream, url, origin: origin) } label: {
-                    iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(addon, stream),
+                    iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(origin, stream),
                                    debridCached: isDebridCached(stream))
                 }
                 .buttonStyle(iOSSourceRowFocusStyle(
@@ -8415,7 +8426,7 @@ struct iOSSourceList: View {
                 .contextMenu {
                     sourcePlayerMenu(stream, url, origin: origin)
                     Divider()
-                    pinMenu(addon, stream)
+                    pinMenu(origin, stream)
                     if let download {
                         Button {
                             if let downloadWithAddon { downloadWithAddon(stream, url, addon) }
@@ -8454,7 +8465,7 @@ struct iOSSourceList: View {
             }
         } else if canResolveWithoutURL(stream) {
             Button { playUnresolvedSource?(stream, origin, nil) } label: {
-                iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(addon, stream),
+                iOSStreamLabel(addon: addon, stream: stream, enabled: true, pinned: isPinned(origin, stream),
                                debridCached: isDebridCached(stream))
             }
             .buttonStyle(iOSSourceRowFocusStyle(
@@ -8464,7 +8475,7 @@ struct iOSSourceList: View {
                 Button("VortX Player") { playUnresolvedSource?(stream, origin, .mpv) }
                 Button("AVPlayer when compatible") { playUnresolvedSource?(stream, origin, .avfoundation) }
                 Divider()
-                pinMenu(addon, stream)
+                pinMenu(origin, stream)
             }
         } else {
             iOSStreamLabel(addon: addon, stream: stream, enabled: false, pinned: false,
@@ -8547,21 +8558,23 @@ struct iOSSourceList: View {
     }
 
     /// True when this stream is the one the effective pin floats to the top - drives the row's pin badge.
-    private func isPinned(_ addon: String, _ stream: CoreStream) -> Bool {
+    private func isPinned(_ origin: SourceOrigin, _ stream: CoreStream) -> Bool {
         guard let ctx = pinContext, let pin = pinStore.effectivePin(ctx) else { return false }
-        return SourcePinStore.matches(stream, addon: addon, pin: pin)
+        return SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin)
     }
 
     /// Long-press / right-click menu: pin this source for just this title, or for every title, or unpin.
     /// A pin is a strong preference (it tops the list + auto-pick), not a lock - failover still hops if dead.
-    @ViewBuilder private func pinMenu(_ addon: String, _ stream: CoreStream) -> some View {
+    @ViewBuilder private func pinMenu(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         if let ctx = pinContext {
-            Button {
-                pinStore.pin(stream, addon: addon, scope: .entry, context: ctx)
-            } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
-            Button {
-                pinStore.pin(stream, addon: addon, scope: .global, context: ctx)
-            } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            if pinStore.canPin(origin) {
+                Button {
+                    pinStore.pin(stream, origin: origin, scope: .entry, context: ctx)
+                } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
+                Button {
+                    pinStore.pin(stream, origin: origin, scope: .global, context: ctx)
+                } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            }
             if pinStore.entryPin(ctx) != nil {
                 Button(role: .destructive) {
                     pinStore.unpin(scope: .entry, context: ctx)

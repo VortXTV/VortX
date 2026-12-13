@@ -126,9 +126,13 @@ internal class PlayerProgressTimeline(
             else -> local(state.positionMs, state.durationMs)
         }
     }
-    fun retryPositionMs(state: PlayerState, playable: Playable): Long {
-        val current = state.positionMs.coerceAtLeast(0L)
-        return if (state.isRejectedPlayerEnd(playable)) lastPublished?.positionMs ?: current else current
+    fun retryPositionMs(state: PlayerState, playable: Playable, admittedPositionMs: Long? = null): Long {
+        val current = (admittedPositionMs ?: state.positionMs).coerceAtLeast(0L)
+        if (!state.isRejectedPlayerEnd(playable)) return current
+        // The admitted local clock can include a seek after the last history tick. Only a confirmed
+        // receiver still owning this timeline can override it, including during Cast handback.
+        return lastPublished?.takeIf { admittedPositionMs == null || (remoteProtected && remote == it) }
+            ?.positionMs ?: current
     }
     fun scrobbleStopProgress(rejected: Boolean): Double? {
         // A real Back closes timeline admission before disposal. Only an owner change revokes this token.

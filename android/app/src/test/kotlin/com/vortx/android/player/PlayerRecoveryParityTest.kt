@@ -60,6 +60,173 @@ class PlayerRecoveryParityTest {
         assertFalse(knownWrongAutomaticAudio(listOf(PlayerTrack(1, title = "Unknown", lang = "zzz")), prefs, false))
     }
 
+    @Test fun inheritedHindiMainRejectsWrongLanguageAndRoleDespiteEnglishPreference() {
+        val wanted = PlaybackAudioIntent.fromTrack(PlayerTrack(9, "Hindi Main", "hin"))
+        val english = PlayerTrack(9, "English", "eng", selected = true)
+        assertEquals(9, TrackSelector.select(listOf(english), emptyList(), prefs).audioId)
+        for (wrong in listOf(english, PlayerTrack(10, "Hindi Commentary", "hi"), PlayerTrack(11, "Audio Description", "hin"))) {
+            val result = inheritedAudioDecision(wanted, listOf(wrong))
+            assertTrue(result.matches.isEmpty())
+            assertEquals(MountedAudioVerdict.WRONG, result.verdict)
+        }
+        val commentary = PlaybackAudioIntent.fromTrack(PlayerTrack(22, "Hindi Commentary", "hi"))
+        val main = PlayerTrack(8, "Main", "hin", selected = true)
+        assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(commentary, listOf(main)).verdict)
+    }
+
+    @Test fun lateHindiMustActuallyReplaceTheSelectedEnglishDefault() {
+        val wanted = PlaybackAudioIntent.fromTrack(PlayerTrack(9, "Hindi", "hi"))
+        val english = PlayerTrack(9, "English", "eng", selected = true)
+        val hindi = PlayerTrack(34, "Hindi", "hin")
+        val tracks = listOf(english, PlayerTrack(2, "Hindi Commentary", "hi"), hindi)
+        val pending = inheritedAudioDecision(wanted, tracks)
+        assertEquals(listOf(34), pending.matches.map { it.id })
+        assertEquals(MountedAudioVerdict.WRONG, pending.verdict)
+        val applied = tracks.map { it.copy(selected = it.id == 34) }
+        assertEquals(MountedAudioVerdict.ACCEPTED, inheritedAudioDecision(wanted, applied).verdict)
+        assertEquals(MountedAudioVerdict.UNVERIFIED, inheritedAudioDecision(wanted, listOf(hindi)).verdict)
+        assertEquals(MountedAudioVerdict.UNVERIFIED, inheritedAudioDecision(wanted, listOf(english, hindi.copy(selected = true))).verdict)
+    }
+
+    @Test fun unconfirmedAudioRequiresAChoiceAndManualSourcesRemainExempt() {
+        val wanted = PlaybackAudioIntent.fromTrack(PlayerTrack(9, "Hindi", "hin"))
+        assertEquals(MountedAudioVerdict.UNVERIFIED, inheritedAudioDecision(wanted, emptyList()).verdict)
+        for (lang in listOf(null, "und", "unknown", "zzz", "hix", "Hindi")) {
+            val result = inheritedAudioDecision(wanted, listOf(PlayerTrack(9, "Hindi", lang, selected = true)))
+            assertTrue(result.matches.isEmpty())
+            assertEquals(MountedAudioVerdict.UNVERIFIED, result.verdict)
+        }
+        val auto = outgoing.copy(inheritedAudioIntent = wanted)
+        assertEquals(wanted, auto.requiredPlaybackAudio(localSession = false))
+        assertNull(auto.requiredPlaybackAudio(localSession = true))
+        assertNull(auto.copy(userForcedSource = true).requiredPlaybackAudio(localSession = false))
+        assertNull(auto.copy(isLive = true).requiredPlaybackAudio(localSession = false))
+        assertNull(auto.copy(isTrailer = true).requiredPlaybackAudio(localSession = false))
+        assertNull(outgoing.requiredPlaybackAudio(localSession = false))
+        val b = source.copy(id = "source-b")
+        val c = source.copy(id = "source-c")
+        val ledger = AutomaticAudioAlternates(maxAlternates = 1)
+        assertEquals(b, ledger.next(source, listOf(b)))
+        assertNull(ledger.next(b, listOf(c)))
+    }
+
+    @Test fun regionSeparatorsCannotTurnEstonianIntoSpanishOrRomanianIntoRussian() {
+        for ((locale, correct, wrong) in listOf(Triple(" est_EE ", "et", "es"), Triple("rum_RO", "ro", "ru"),
+            Triple("est-EE", "et", "es"), Triple("ron-RO", "ro", "ru"))) {
+            val track = PlayerTrack(1, "Main", locale, selected = true)
+            assertEquals(correct, PlaybackAudioIntent.fromTrack(track).language)
+            val right = PlaybackAudioIntent(correct, PlaybackAudioIntent.Role.MAIN)
+            val other = PlaybackAudioIntent(wrong, PlaybackAudioIntent.Role.MAIN)
+            assertEquals(MountedAudioVerdict.ACCEPTED, inheritedAudioDecision(right, listOf(track)).verdict)
+            assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(other, listOf(track)).verdict)
+            assertTrue(other.matchingTracks(listOf(track)).isEmpty())
+        }
+    }
+
+    @Test fun knownIsoThreeLetterTracksCannotCollapseToAnUnrelatedLanguagePrefix() {
+        for ((raw, intended, unrelated) in listOf(Triple("jav_ID", "jv", "ja"), Triple("gla-GB", "gd", "gl"))) {
+            val track = PlayerTrack(5, "Main", raw, selected = true)
+            assertEquals(intended, PlaybackAudioIntent.fromTrack(track).language)
+            fun verdict(code: String) = inheritedAudioDecision(PlaybackAudioIntent(code, PlaybackAudioIntent.Role.MAIN),
+                listOf(track)).verdict
+            assertEquals(MountedAudioVerdict.ACCEPTED, verdict(intended))
+            assertEquals(MountedAudioVerdict.WRONG, verdict(unrelated))
+        }
+    }
+
+    @Test fun everyAvailableIsoLanguageAgreesWithItsThreeLetterCode() {
+        val current = mapOf("iw" to "he", "in" to "id", "ji" to "yi")
+        val mismatches = java.util.Locale.getISOLanguages().mapNotNull { two ->
+            val three = java.util.Locale.forLanguageTag(two).isO3Language
+            val expected = current[two] ?: two
+            val actual = playbackAudioLanguage(three)
+            if (expected == actual && playbackAudioLanguage(two) == expected) null else "$three ($two) -> $actual"
+        }
+        assertTrue(mismatches.toString(), mismatches.isEmpty())
+    }
+
+    @Test fun manualAudioIsBestEffortAndLateRejectionUsesTheLastAdmittedPosition() {
+        val screen = java.io.File("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt").readText()
+        assertTrue(screen.contains("remember(key.outerSessionId)"))
+        assertTrue(screen.contains("sessionAudio.value = selected"))
+        assertTrue(screen.contains("admission.intent ?: admission.preferred"))
+        assertTrue(screen.contains("admission.preferredTracks(audioTracks).isEmpty()"))
+        assertTrue(screen.contains("latestPositionMs = { admission.position.positionMs }"))
+        assertTrue(screen.contains("dispatch(admission.position.positionMs)"))
+        assertTrue(screen.contains("admission.position.observe(playerState"))
+        assertFalse(screen.contains("if (awaitingQuality) currentPlayable.startPositionMs"))
+    }
+
+    @Test fun manualEpisodeAndSourceChangesPreferTheChosenHindiRoleWithoutRequiringIt() {
+        val hindi = PlaybackAudioIntent.fromTrack(PlayerTrack(9, "Hindi Commentary", "hin"))
+        val english = PlayerTrack(9, "English", "eng", selected = true)
+        val main = PlayerTrack(21, "Hindi", "hi")
+        val commentary = PlayerTrack(42, "Hindi Commentary", "hin_IN")
+        for (manual in listOf(outgoing, outgoing.copy(userForcedSource = true))) {
+            assertNull(manual.requiredPlaybackAudio(false))
+            assertEquals(hindi, manual.preferredPlaybackAudio(hindi, false))
+            assertEquals(9, TrackSelector.select(listOf(english, main, commentary), emptyList(), prefs).audioId)
+            assertEquals(listOf(commentary), manual.preferredPlaybackAudio(hindi, false)
+                ?.matchingTracks(listOf(english, main, commentary)))
+            assertTrue(manual.preferredPlaybackAudio(hindi, false)?.matchingTracks(listOf(english, main)).isNullOrEmpty())
+        }
+        val automatic = outgoing.copy(inheritedAudioIntent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        assertNull(automatic.preferredPlaybackAudio(hindi, false))
+        assertNull(outgoing.preferredPlaybackAudio(hindi, true))
+        assertNull(outgoing.preferredPlaybackAudio(null, false))
+    }
+
+    @Test fun aLateAudioChangeCannotRewindOrAdvanceRecoveryAndBackwardSeeksStayValid() {
+        val wanted = PlaybackAudioIntent("hi", PlaybackAudioIntent.Role.MAIN)
+        val good = PlayerState(positionMs = 1_320_000, durationMs = 3_600_000,
+            startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            audioTracks = listOf(PlayerTrack(1, "Hindi", "hin", selected = true)))
+        val wrong = good.copy(positionMs = 1_360_000, audioTracks = listOf(PlayerTrack(7, "English", "eng", selected = true)))
+        val point = AdmittedPlayerPosition(outgoing.copy(startPositionMs = 15_000L))
+        point.observe(good, pending = true, terminal = false, required = wanted)
+        assertEquals(15_000L, point.positionMs)
+        point.observe(good, false, false, wanted)
+        // A newly reported selected track can arrive one composition before the delayed verdict.
+        point.observe(wrong, false, false, wanted)
+        point.observe(wrong.copy(positionMs = 0), true, false, wanted)
+        assertEquals(1_320_000L, point.positionMs)
+        point.observe(good.copy(positionMs = 600_000L, isPaused = true), false, false, wanted)
+        point.observe(good.copy(positionMs = 0, hasError = true), false, false, wanted)
+        point.observe(good, false, true, wanted)
+        assertEquals(600_000L, point.positionMs)
+        point.observe(good.copy(positionMs = 0), false, false, wanted)
+        assertEquals(0L, point.positionMs)
+        assertEquals(0L, AdmittedPlayerPosition(outgoing).positionMs)
+    }
+
+    @Test fun mountedPlayerVerifiesActualAudioAndGuardsWritesAcrossBothShellRetries() {
+        fun read(relative: String) = java.io.File("src/main/kotlin/com/vortx/android/$relative.kt").readText()
+        val screen = read("player/PlayerScreen")
+        assertFalse(screen.contains("intentTracks.ifEmpty { audioTracks }"))
+        assertFalse(screen.contains("playbackAudioIntent != null || trackSelectionPhases.audio"))
+        assertTrue(screen.contains("remember(key) { PlayerMountAdmission(playable, localSession, sessionAudio) }"))
+        assertTrue(screen.contains("pendingPicture || audio != MountedAudioVerdict.ACCEPTED"))
+        assertTrue(screen.contains("val awaitingQuality by admission.pending"))
+        assertTrue(screen.contains("valid = { pos, dur -> !awaitingQuality"))
+        assertTrue(screen.contains("!playerState.hasEnded || awaitingQuality"))
+        assertTrue(screen.contains("if (!s.isPaused && !awaitingQuality"))
+        assertTrue(screen.contains("inheritedAudioDecision(intent, tracks)"))
+        assertTrue(screen.contains("trackSelectionPhases = trackSelectionPhases.holdAudio()"))
+        assertTrue(screen.contains("admission.holdAudio("))
+        assertTrue(screen.contains("audioVerdict != MountedAudioVerdict.WRONG"))
+        for (path in listOf("ui/VortXApp", "ui/tv/TvApp")) {
+            val host = read(path)
+            assertTrue(host.contains("notePlaybackAudioIntent(intent)"))
+            assertTrue(host.contains("?.admittedAutomaticSwitches().orEmpty()"))
+        }
+        val phone = read("ui/VortXApp")
+        assertTrue(phone.substringAfter("onEnded = {").substringBefore("onSourceFailed =").contains("ownsReplacement()"))
+        assertTrue(phone.substringAfter("val nextEp = upNext").substringBefore("UpNextOverlay(")
+            .contains("nextEp != null && advanceVm != null && ownsReplacement()"))
+        assertTrue(phone.substringAfter("fun requestNext(automatic: Boolean)").substringBefore("UpNextOverlay(")
+            .contains("!ownsReplacement()"))
+    }
+
     @Test fun `automatic audio alternates are three total sources and cannot revisit ABA source`() {
         val b = source.copy(id = "source-b"); val c = source.copy(id = "source-c"); val d = source.copy(id = "source-d")
         val ledger = AutomaticAudioAlternates()

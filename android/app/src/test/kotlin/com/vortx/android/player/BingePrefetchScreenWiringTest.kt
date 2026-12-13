@@ -95,8 +95,24 @@ class BingePrefetchScreenWiringTest {
         val retry = screen.substringAfter("val dispatch = currentOnSourceFailed ?: return@LaunchedEffect")
             .substringBefore("// The auto-hide countdown")
         assertTrue("retry still forwards the discarded terminal sample",
-            retry.contains("dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable))"))
+            retry.contains("dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))"))
         assertFalse(retry.contains("dispatch(latestState.positionMs"))
+    }
+
+    @Test fun `the timeline and the mounted admission guard the same retry tick and scrobble`() {
+        val compact = screen.replace(Regex("""\s+"""), " ")
+        val retry = compact.substringAfter("sourceFailureDispatched = true ").substringBefore("// The auto-hide countdown")
+        assertTrue("a verified cut retries from its timeline, other faults keep the admitted playhead", retry.contains(
+            "if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) { " +
+                "dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs)) } else { " +
+                "dispatch(admission.position.positionMs) }"))
+        val tick = compact.substringAfter("// Periodic progress writeback while playing").substringBefore("progressTimeline.local(")
+        assertTrue("a pending or ended sample must not drive history or the next warm", tick.contains(
+            "if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && " +
+                "!s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs))"))
+        assertTrue("the current timeline must also suppress pending audio or picture scrobbles", compact.contains(
+            "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, " +
+                "awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)"))
     }
 
     @Test fun `every non-advance natural end disarms before it leaves`() {
