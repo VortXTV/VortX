@@ -1,0 +1,108 @@
+package com.vortx.android.ui.screens
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import com.vortx.android.downloads.RecoveryOffer
+import com.vortx.android.usenet.RecoveryInput
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Deliberately not saveable. A new screen cannot inherit document access or confirmation. */
+@Composable
+internal fun RecoveryDialog(
+    offer: RecoveryOffer, dismiss: () -> Unit, confirm: suspend (Uri, Uri, String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var raw by remember { mutableStateOf<Uri?>(null) }
+    var parity by remember { mutableStateOf<Uri?>(null) }
+    var hash by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val chooseRaw = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == Activity.RESULT_OK && !busy) raw = it.data?.data
+    }
+    val chooseParity = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (it.resultCode == Activity.RESULT_OK && !busy) parity = it.data?.data
+    }
+    fun choose(original: Boolean) {
+        val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+            type = "*/*"
+        }
+        error = null
+        try {
+            if (original) chooseRaw.launch(request) else chooseParity.launch(request)
+        } catch (_: Exception) {
+            error = "The local file picker is unavailable."
+        }
+    }
+    LaunchedEffect(offer) {
+        while (withContext(Dispatchers.IO) { runCatching(offer.current).getOrDefault(false) }) delay(300)
+        dismiss()
+    }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(if (busy) "Verifying download…" else "Repair and save a copy?") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(offer.title)
+                offer.file.episode?.let { Text("Season ${offer.file.season}, episode $it") }
+                Text("Choose a damaged MP4 or MKV with its original length and one complete PAR2 file from local storage. Each file can be up to 8 MiB.")
+                TextButton(enabled = !busy, onClick = { choose(true) }) {
+                    Text(if (raw == null) "Choose damaged video" else "Video selected · Change")
+                }
+                TextButton(enabled = !busy, onClick = { choose(false) }) {
+                    Text(if (parity == null) "Choose PAR2 file" else "PAR2 selected · Change")
+                }
+                OutlinedTextField(
+                    value = hash,
+                    onValueChange = { hash = it.trim().take(65).lowercase() },
+                    enabled = !busy,
+                    label = { Text("Original video SHA-256") },
+                    supportingText = { Text("Use all 64 characters from an independent, trusted source.") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("Repair contacts the selected NZB source and your saved unmetered servers to check the file. " +
+                    "Your files and checksum stay on this device. Only a verified copy is saved for this viewer. The originals stay unchanged.")
+                if (raw != null && raw == parity) Text("Choose two different files.")
+                error?.let { Text(it) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && raw != null && parity != null && raw != parity && RecoveryInput.validDigest(hash),
+                onClick = {
+                    val video = raw ?: return@TextButton
+                    val packets = parity ?: return@TextButton
+                    if (!busy) {
+                        busy = true
+                        scope.launch { confirm(video, packets, hash) }
+                    }
+                },
+            ) { Text("Repair and save") }
+        },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+    )
+}

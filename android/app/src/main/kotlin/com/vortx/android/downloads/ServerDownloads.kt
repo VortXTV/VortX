@@ -19,6 +19,7 @@ import org.json.JSONObject
 /** Only an original selected in the foreground can issue a single worker grant. */
 internal object ServerDownloads {
     const val MARKER = "vortx-offline:original-v1"
+    const val RECOVERED = "vortx-offline:recovered-v1"
     private const val UNBOUND = "vortx-offline:unverified"
     const val RESELECT = "Select the same original in Sources to resume or restart."
     const val UNAVAILABLE = "Offline saving needs separate download permission for one original file with a verified size and version."
@@ -43,11 +44,20 @@ internal object ServerDownloads {
     }
 
     fun visible(row: DownloadRecord, viewer: String?): Boolean {
-        val ref = row.serverOriginal ?: return row.remoteURL != MARKER && row.remoteURL != UNBOUND
-        return row.remoteURL == MARKER && ref.owner == viewer && row.headers == null
+        val ref = row.serverOriginal ?: return !scoped(row)
+        return (row.remoteURL == MARKER || recovered(row)) && ref.owner == viewer && row.headers == null
     }
 
-    fun scoped(row: DownloadRecord) = row.serverOriginal != null || row.remoteURL == UNBOUND || row.remoteURL == MARKER
+    fun scoped(row: DownloadRecord) = row.serverOriginal != null || row.remoteURL == UNBOUND ||
+        row.remoteURL == MARKER || row.remoteURL == RECOVERED
+
+    /** A recovered copy uses only the viewer and opaque edition fields of the local index.
+     * It can never be used as a server grant, a playback locator or a resumable job. */
+    fun recovered(row: DownloadRecord) = row.remoteURL == RECOVERED && row.serverOriginal != null &&
+        row.state == DownloadState.COMPLETED && row.bytesDone == row.bytesTotal && row.bytesTotal in 1L..8_388_608L &&
+        row.headers == null && row.transferGeneration == null && row.debridOwnerIdentity == null &&
+        row.debridOwnerGeneration == null && row.representationETag == null && !row.isTorrent &&
+        digestPattern.matches(row.serverOriginal.owner) && digestPattern.matches(row.serverOriginal.edition)
 
     fun requiresConsent(source: StreamSource): Boolean = source.isMediaServer ||
         source.vortxProvider?.let { runCatching { UUID.fromString(it).toString().equals(it, true) }.getOrDefault(false) } == true
@@ -97,6 +107,8 @@ internal object ServerDownloads {
 
     /** Old streaming records have no proven owner. Keep files and identity, strip reusable transport. */
     fun sanitize(row: DownloadRecord, declared: Boolean = false): DownloadRecord {
+        if (recovered(row)) return row.copy(poster = null, sourceName = "Recovered copy", qualityText = null,
+            taskIdentifier = null, retryNote = null, errorText = null)
         if (row.remoteURL == MARKER && row.serverOriginal != null && row.headers == null &&
             digestPattern.matches(row.serverOriginal.owner) && digestPattern.matches(row.serverOriginal.edition)) {
             return row.copy(representationETag = row.representationETag?.takeIf(digestPattern::matches), poster = null)
@@ -124,7 +136,7 @@ internal object ServerDownloads {
         if (!file.supported(config)) return null
         val ref = file.reference(viewer, config)
         val videoId = episode?.id ?: contentId
-        val existing = DownloadStore.records.value.filter { it.serverOriginal == ref }
+        val existing = DownloadStore.records.value.filter { it.remoteURL == MARKER && it.serverOriginal == ref }
         val previous = existing.singleOrNull()
         if (existing.size > 1 || previous != null && (previous.contentId != contentId || previous.videoId != videoId ||
                 previous.type != (if (episode == null) "movie" else "series") ||

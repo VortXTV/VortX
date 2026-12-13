@@ -2208,6 +2208,40 @@ internal class NativeCatalogRepository(
                 latestGroups.any { source in it.streams }
         }
 
+    /** A recovery tap is tied to the same original installation and foreground identity.
+     * It never obtains a player lease or authorises a debrid transfer. */
+    internal class RecoverySelection(
+        val current: () -> Boolean,
+        val admit: (() -> Boolean) -> Boolean,
+    )
+
+    internal fun recoverySelection(source: StreamSource, contentId: String, episode: Episode?): RecoverySelection? {
+        val context = synchronized(this) { foregroundSources } ?: return null
+        val token = source.nativePlaybackToken ?: return null
+        val binding = synchronized(this) { context.bindings[token] } ?: return null
+        val original = binding.usenet ?: return null
+        val target = binding.context
+        if (context.prepared || context.downloadOnly || context.id != contentId ||
+            binding.pooled != null || binding.server != null || binding.owner != context.read.owner ||
+            target.contentId != contentId || target.videoId != (episode?.id ?: contentId) ||
+            target.season != episode?.season || target.episode != episode?.episode ||
+            (context.type == MediaType.SERIES) != (episode != null) ||
+            !source.isUsenet || source.sourceInstallation == null ||
+            original.sourceInstallation !== source.sourceInstallation ||
+            original.id != source.id || original.usenetUrls != source.usenetUrls ||
+            original.usenetServers != source.usenetServers || original.usenetKnownHash != source.usenetKnownHash ||
+            original.fileIdx != source.fileIdx || original.fileMustInclude != source.fileMustInclude ||
+            original.url != source.url) return null
+        val revision = downloadSourceRevision.get()
+        fun current() = revision == downloadSourceRevision.get() && context.isCurrent() &&
+            context.stillPublished(source, binding) && revision == downloadSourceRevision.get()
+        return RecoverySelection(::current) { action ->
+            context.session.withCurrentRead { live ->
+                live.owner == context.read.owner && !parental(live) && current() && action()
+            }
+        }
+    }
+
     /** Read the native owner once off the UI thread. The list never receives a playable or a grant. */
     internal fun currentServerCopies(contentId: String, episode: Episode?, rows: List<StreamSource>): Set<StreamSource> {
         val context = synchronized(this) { foregroundSources } ?: return emptySet()

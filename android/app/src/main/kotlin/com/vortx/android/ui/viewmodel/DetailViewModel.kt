@@ -29,6 +29,7 @@ import com.vortx.android.catalog.DetailMetaRecoveryPolicy
 import com.vortx.android.downloads.DownloadDiscovery
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
+import com.vortx.android.downloads.RecoveryOffer
 import com.vortx.android.downloads.ServerDownloadOffer
 import com.vortx.android.downloads.ServerDownloads
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
@@ -814,6 +815,96 @@ class DetailViewModel(
     internal val serverDownload = _serverDownload.asStateFlow()
     private var preparingOriginal: Job? = null
 
+    private val _recovery = MutableStateFlow<RecoveryOffer?>(null)
+    internal val recovery = _recovery.asStateFlow()
+    @Volatile private var recoveryTicket: Any? = null
+
+    internal fun dismissRecovery() {
+        recoveryTicket = null
+        _recovery.value = null
+    }
+
+    /** Only the tapped, currently displayed installation can offer a dedicated recovery.
+     * This preflight is local. No NZB is submitted until the separate confirmation. */
+    internal fun offerRecovery(source: StreamSource) {
+        dismissServerDownload()
+        val runtime = com.vortx.android.engine.VortxServer.protectedRuntime ?: return
+        val native = repo as? NativeCatalogRepository ?: return
+        val slot = source.sourceInstallation?.usenetRouteSlot ?: return
+        val url = source.usenetUrls.singleOrNull()?.takeIf { it.startsWith("https://") } ?: return
+        if (!source.isUsenet || source.usenetServers.isNotEmpty() || source.isTorrent ||
+            source.communityJsTransport || ServerDownloads.requiresConsent(source)) return
+        val request = sourceRequestFence.currentToken() ?: return
+        val detail = (_meta.value as? UiState.Success)?.data ?: return
+        if (detail.id != metaId || detail.type != type || detail.hasEpisodeChoices) return
+        val episode = when (type) {
+            MediaType.MOVIE -> if (request.targetId == null || request.targetId == detail.id) null else return
+            MediaType.SERIES -> detail.videos.singleOrNull { it.id == request.targetId } ?: return
+            else -> return
+        }
+        val selection = native.recoverySelection(source, detail.id, episode) ?: return
+        val file = com.vortx.android.usenet.NativeNzbTransport.Selection(
+            source.fileIdx, source.fileMustInclude, episode?.season, episode?.episode)
+        if (file.fileIdx == null && file.fileMustInclude.isNullOrBlank() && episode == null) {
+            _downloadNotice.value = "Recovery needs a source that identifies one file."
+            return
+        }
+        val epoch = PlaybackOwnerEpoch.capture() ?: return
+        val account = debridKeys.ownerToken() ?: return
+        val witness = usenetRoutes.witness(slot)
+        val ticket = Any()
+        recoveryTicket = ticket
+        fun selected() = recoveryTicket === ticket && PlaybackOwnerEpoch.isCurrent(epoch) && witness() &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+            _selectedEpisodeId.value == request.targetId && (_meta.value as? UiState.Success)?.data === detail &&
+            isRouteAdmissionCurrent() && visiblePlayerGroups().any { source in it.streams }
+        viewModelScope.launch {
+            val prompt = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val routes = usenetRoutes.capture(slot) ?: return@withContext null
+                    val viewer = ServerDownloads.viewer() ?: return@withContext null
+                    if (!routes.routes.saved || !selected() || !selection.admit { true }) return@withContext null
+                    val session = runtime.await() ?: return@withContext null
+                    val supported = session.recoveryWitness()
+                    fun current() = selected() && routes.current() && supported() &&
+                        session.authority.epoch === epoch && session.authority.account == account &&
+                        ServerDownloads.viewer() == viewer && selection.current()
+                    if (!current() || session.authority.saved().isEmpty()) return@withContext null
+                    RecoveryOffer(detail.name, id, episode?.id ?: id, viewer, url, file, session, selection, ::current)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) { null }
+            if (!selected()) return@launch
+            if (prompt == null) {
+                _downloadNotice.value = "Recovery needs a compatible local engine and saved unmetered TLS servers."
+                dismissRecovery()
+            } else _recovery.value = prompt
+        }
+    }
+
+    internal suspend fun confirmRecovery(
+        prompt: RecoveryOffer, original: android.net.Uri, parity: android.net.Uri, digest: String,
+    ) {
+        if (_recovery.value !== prompt) return
+        val saved = try {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                prompt.confirm(app, original, parity, digest)
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) { false }
+        val current = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching(prompt.current).getOrDefault(false)
+        }
+        if (_recovery.compareAndSet(prompt, null)) {
+            recoveryTicket = null
+            if (!current) return
+            _downloadNotice.value = if (saved) "Verified copy saved in Downloads."
+                else "No copy saved. Check the selected files, checksum, server access and available space."
+        }
+    }
+
     /** The shortcut only projects already displayed rows for the selected foreground request. */
     internal suspend fun currentServerCopies(target: String?, rows: List<StreamSource>): Set<StreamSource> {
         val native = repo as? NativeCatalogRepository ?: return emptySet()
@@ -838,6 +929,7 @@ class DetailViewModel(
     }
 
     internal fun dismissServerDownload() {
+        dismissRecovery()
         preparingOriginal?.cancel()
         preparingOriginal = null
         _serverDownload.value = null

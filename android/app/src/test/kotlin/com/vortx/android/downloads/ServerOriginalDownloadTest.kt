@@ -37,6 +37,53 @@ class ServerOriginalDownloadTest {
         .put("Etag", "version1").put("IndexNumber", 2).put("ParentIndexNumber", 1).put("PartCount", 1)
         .put("MediaSources", JSONArray().put(JSONObject().put("Id", item).put("Size", 8).put("Container", "mkv")))
 
+    @Test fun recoveryOnlyInitialisesATrustworthyEmptyDownloadDirectory() {
+        val root = java.nio.file.Files.createTempDirectory("recovery-index").toFile()
+        try {
+            val missing = DownloadIndexHydration.Receipt.Missing
+            val empty = emptyList<DownloadRecord>()
+            assertFalse(DownloadStore.recoveryIndexReady(missing, empty, root) { false })
+            assertFalse(DownloadStore.recoveryIndexReady(missing, listOf(row), root) { error("index lost") })
+            assertFalse(DownloadStore.recoveryIndexReady(DownloadIndexHydration.Receipt.Unreadable, empty, root) {
+                error("cannot overwrite")
+            })
+            assertTrue(DownloadStore.recoveryIndexReady(missing, empty, root) {
+                File(root, "index.json").writeText("[]")
+                true
+            })
+            val index = File(root, "index.json")
+            val staged = File(root, row.localFilename + ".reclaiming").apply { writeBytes(byteArrayOf(1)) }
+            val loaded = DownloadIndexHydration.read(index) { DownloadStore.decodeIndexRecords(it.readText()) }
+            assertTrue(DownloadIndexHydration.authorizesArtifactRecovery(loaded))
+            assertTrue(DownloadStore.recoveryIndexReady(loaded, empty, root) { error("already loaded") })
+            assertFalse(DownloadStore.recoveryIndexReady(loaded, listOf(row), root) { error("diverged") })
+            assertTrue(index.delete())
+            assertFalse(DownloadStore.recoveryIndexReady(missing, empty, root) { error("preserve staging") })
+            assertTrue(staged.exists())
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun completedRecoveryRetainsOnlyTheScopedLocalIdentityAndCannotBeRequeued() {
+        val recovered = row.copy(remoteURL = ServerDownloads.RECOVERED, state = DownloadState.COMPLETED,
+            bytesDone = row.bytesTotal, sourceName = "Recovered copy")
+        assertTrue(ServerDownloads.recovered(recovered))
+        val stored = DownloadStore.recordToJson(recovered.copy(poster = "https://example.invalid/private",
+            taskIdentifier = 17, errorText = "private", retryNote = "private"))
+        assertFalse(stored.toString().contains("private"))
+        assertEquals(recovered, DownloadStore.recordFromJson(stored))
+        assertTrue(ServerDownloads.visible(recovered, owner))
+        assertFalse(ServerDownloads.visible(recovered, null))
+        assertFalse(ServerDownloads.visible(recovered, ServerDownloads.owner("account1", "other")))
+        assertFalse(DownloadReplacement.supports(recovered))
+        assertTrue(ServerDownloads.reserved(recovered.remoteURL, null))
+        for (bad in listOf(recovered.copy(state = DownloadState.QUEUED),
+            recovered.copy(bytesDone = 1L), recovered.copy(transferGeneration = "stale"),
+            recovered.copy(headers = mapOf("Authorization" to "private")), recovered.copy(serverOriginal = null))) {
+            assertFalse(ServerDownloads.visible(bad, owner))
+            assertFalse(ServerDownloads.visible(ServerDownloads.sanitize(bad), owner))
+        }
+    }
+
     @Test fun freshReadProjectsBothTheOriginalValidatorAndExplicitDownloadPermission() {
         val url = file.verificationUrl(config)
         assertEquals("/box/Items", url.encodedPath)
