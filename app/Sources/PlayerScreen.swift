@@ -853,6 +853,9 @@ private struct PlayerTimeReadout {
     /// The playback speed, so Time left and Ends at count real minutes.
     let rate: Double
     let segments: [PlayerTimeLabelCore.Segment]
+    /// The seek bar's scrub state. While the viewer scrubs, Time left and Ends at count from the knob.
+    let scrubbing: Binding<Bool>
+    let scrubTarget: Binding<Double>
     /// A tap on the label is player input: it keeps the controls up for a full wait.
     let touched: () -> Void
 }
@@ -860,12 +863,22 @@ private struct PlayerTimeReadout {
 /// The time beside the iPhone, iPad and Mac progress bar: Total, Time left or Ends at at the playback speed, with
 /// the credits time beside it when a credits segment lies ahead (PlayerTimeLabelCore). It observes the playback
 /// clock itself, so a position tick redraws only this leaf, and it redraws once a second only while it shows a
-/// time of day, so Ends at keeps moving while the picture is paused. A tap or a click moves it to the next mode,
-/// kept for next time on this device.
+/// time of day, so Ends at keeps moving while the picture is paused. While the viewer scrubs it counts from the
+/// knob, as the Apple TV label does. A tap or a click moves it to the next mode, kept for next time on this device.
 private struct PlayerCyclingTimeLabel: View {
     @ObservedObject var clock: TimePosClock
     let readout: PlayerTimeReadout
+    /// Observed here, not by the timeline row, so a drag redraws only this label.
+    @Binding private var scrubbing: Bool
+    @Binding private var scrubTarget: Double
     @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var modeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+
+    init(clock: TimePosClock, readout: PlayerTimeReadout) {
+        _clock = ObservedObject(wrappedValue: clock)
+        self.readout = readout
+        _scrubbing = readout.scrubbing
+        _scrubTarget = readout.scrubTarget
+    }
 
     private var mode: PlayerTimeLabelCore.Mode { PlayerTimeLabelCore.parseTimeLabelMode(modeRaw) }
 
@@ -878,8 +891,9 @@ private struct PlayerCyclingTimeLabel: View {
     }
 
     @ViewBuilder private func content(now: Date) -> some View {
-        if let label = PlayerTimeChrome.deviceLabel(mode: mode, position: clock.position, duration: readout.duration,
-                                                    rate: readout.rate, segments: readout.segments, now: now) {
+        if let label = PlayerTimeChrome.deviceLabel(mode: mode, position: scrubbing ? scrubTarget : clock.position,
+                                                    duration: readout.duration, rate: readout.rate,
+                                                    segments: readout.segments, now: now) {
             #if os(iOS)
             HStack(spacing: 8) {
                 credits(label)
@@ -10880,7 +10894,7 @@ struct PlayerScreen: View {
         PlayerBottomTimeline(clock: timePosClock,
                              readout: PlayerTimeReadout(duration: duration, rate: speed, segments: skipSegments.map {
                                  PlayerTimeLabelCore.Segment(kind: $0.kind.rawValue, start: $0.start)
-                             }, touched: { scheduleHide() }),
+                             }, scrubbing: $scrubbing, scrubTarget: $scrubTarget, touched: { scheduleHide() }),
                              thumbnails: scrubThumbnails) { size in
             PlayerSeekTimelineTrack(
                 clock: timePosClock,
