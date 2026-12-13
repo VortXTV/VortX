@@ -1,5 +1,6 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.engine.OHJson
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -145,24 +146,47 @@ internal data class UsenetProviderServerList(
             row.useSSL || row in previous || (!row.enabled && row.copy(enabled = true) in previous)
         }
 
-    fun toJson(): JSONObject = JSONObject().put("version", version).put("servers", JSONArray().also { array -> servers.forEach { array.put(it.toJson()) } })
+    fun toJson(): JSONObject {
+        // A v2 reader ignores unknown fields. A disabled restriction must survive re-enabling
+        // on another build, so only a completely unrestricted list may use the old envelope.
+        val guarded = servers.any { it.automaticUse != UsenetAutomaticUse.UNMETERED }
+        val storageVersion = if (guarded && version == CURRENT_VERSION) POLICY_VERSION else version
+        val rows = JSONArray()
+        for (server in servers) {
+            val row = server.toJson()
+            if (guarded) row.put("automaticUse", server.automaticUse.wire)
+            rows.put(row)
+        }
+        return JSONObject().put("version", storageVersion).put("servers", rows)
+    }
 
     companion object {
         const val CURRENT_VERSION = 2
+        private const val POLICY_VERSION = 3
         const val MAX_SERVERS = 16
 
         /** A version marker is authoritative: malformed/future documents cannot be treated as legacy. */
         fun decode(raw: String): UsenetProviderServerList? = runCatching {
             val document = JSONObject(raw)
             if (document.has("version")) {
-                if (document.requiredInt("version") != CURRENT_VERSION) return null
+                // Platform JSONObject accepts duplicate keys and rounds decimal version numbers.
+                val guarded = when (OHJson.integer(OHJson.Obj(raw.toByteArray()).raw("version"))) {
+                    CURRENT_VERSION.toLong() -> false
+                    POLICY_VERSION.toLong() -> true
+                    else -> return null
+                }
                 val array = document.requiredArray("servers")
                 if (array.length() > MAX_SERVERS) return null
                 val servers = ArrayList<UsenetProviderServer>(array.length())
                 for (index in 0 until array.length()) {
-                    val server = UsenetProviderServer.fromJson(array.requiredObject(index)) ?: return@runCatching null
+                    val row = array.requiredObject(index)
+                    if (guarded && !row.has("automaticUse")) return null
+                    val server = UsenetProviderServer.fromJson(row) ?: return@runCatching null
                     servers += server
                 }
+                if (guarded && servers.none { it.automaticUse != UsenetAutomaticUse.UNMETERED }) return null
+                // Normalise to the in-memory list. The next write derives its envelope again, so
+                // an explicit edit removing the final restriction restores v2 compatibility.
                 UsenetProviderServerList(servers = servers).takeIf(::isReadable)
             } else {
                 if (document.has("servers")) return null
