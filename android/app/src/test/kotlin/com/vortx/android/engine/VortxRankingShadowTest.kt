@@ -281,6 +281,26 @@ class VortxRankingShadowTest {
         assertSame(baseline.best, observed.best)
     }
 
+    @Test fun explicitAddonOrderPreservesRowsAndPickWithoutComparison() {
+        val raw = listOf(StreamGroup("one", listOf(first, second)), StreamGroup("two", listOf(instant, equal)))
+        val defaults = SourceListModel.Context()
+        val context = defaults.copy(prefs = defaults.prefs.copy(useAddonOrder = true))
+        fun assemble(observe: ((List<StreamGroup>) -> Unit)?) = SourceListModel.assemble(
+            raw, emptyList(), emptyList(), emptyList(), emptyList(), context, onEligible = observe)
+        val previous = StreamRanking.reading()
+        try {
+            val baseline = assemble(null)
+            var captures = 0
+            val observed = assemble { captures++ }
+            assertEquals(raw, observed.groups)
+            assertSame(first, observed.best)
+            assertEquals(baseline, observed)
+            assertEquals(0, captures)
+        } finally {
+            StreamRanking.installReading(previous)
+        }
+    }
+
     @Test fun explicitHostArtifactYieldsExactOrder() = runBlocking {
         val path = System.getenv("VORTX_JNI_LIBRARY")
         assumeTrue(!path.isNullOrBlank())

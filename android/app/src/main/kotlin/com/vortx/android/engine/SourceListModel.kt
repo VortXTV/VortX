@@ -364,7 +364,7 @@ class SourceListModel(
             )
 
             assembled = displayGroups(assembled, ctx)
-            onEligible?.invoke(assembled)
+            if (!ctx.prefs.useAddonOrder) onEligible?.invoke(assembled)
 
             // Install the frozen snapshot so tiers()/resolutionOptions() (which read the installed reading) and
             // the explicit-prefs rankedGroups()/best() all rank against the SAME frozen copy, never a live
