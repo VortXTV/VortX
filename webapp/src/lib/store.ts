@@ -38,6 +38,15 @@ function nativeKey(base: string): string {
 function nativeProfileKey(base: string, scope: string, profileId: string, binding: string): string {
   return `${base}.${encodeURIComponent(scope)}.${profileId}.${encodeURIComponent(binding)}`;
 }
+/** Preserve the original caption key without another read of the active profile. */
+export function captionStyleProfile(accountId?: string) {
+  const view = nativeProjection;
+  const selected = sourcePreferenceProfile(accountId);
+  if (!selected || view !== nativeProjection || nativeBlockedScope) return null;
+  if (!view) return { ...selected, slot: scopedBaseKey("captions", selected.owner ? "" : selected.id) };
+  if (!selected.binding) return null;
+  return { ...selected, slot: nativeProfileKey("captions", view.scope, selected.id, selected.binding) };
+}
 export function nativeLibraryItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
   const profile = nativeProfile();

@@ -24,7 +24,7 @@ globalThis.HTMLElement = class extends EventTarget {};
 const dom = createFakeDom({ Base: globalThis.HTMLElement });
 globalThis.document = dom.document;
 // Auto-hide and toast timers never need to fire here.
-globalThis.window = { setTimeout: () => 0, clearTimeout: () => {} };
+globalThis.window = Object.assign(new EventTarget(), { setTimeout: () => 0, clearTimeout: () => {} });
 
 const { mountControls } = await import("./playerControls.ts");
 const { initialTiming, reduceTiming, statusText } = await import("./subtitleTiming.ts");
@@ -116,7 +116,9 @@ test("the Timing group shows the status line and the machine's rows; a step chan
   const ui = mount(LINES);
   ui.openMenu();
   const headers = ui.menu.querySelectorAll(".pl-menu-h").map((header) => header.textContent);
-  assert.deepEqual(headers, ["Subtitles", TIMING_COPY.H_TIMING, "Size", "Background"], "Timing sits after the subtitle list");
+  assert.deepEqual(headers, ["Subtitles", TIMING_COPY.H_TIMING, "Size", "Background", "Subtitle style",
+    "Caption position", "Bold text", "Outline", "Text opacity", "Background opacity", "Style 1", "Style 2",
+    "Reset style"], "Timing sits after the subtitle list and before the appearance controls");
   assert.equal(ui.menu.querySelector("#pl-timing-status").textContent, TIMING_COPY.ST_ORIGINAL_PLAYER);
   assert.deepEqual(ui.rows(), ["R_STEP_EARLIER_COARSE", "R_STEP_LATER_COARSE", "R_STEP_EARLIER_FINE", "R_STEP_LATER_FINE", "R_LINE", "R_TAP", "R_RATIO"]);
   assert.equal(ui.row("R_LINE").querySelector(".pl-menu-detail").textContent, "Pause on a line, pick it");
@@ -302,14 +304,14 @@ test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refu
 
 /** A clock for window timers: `advance(ms)` runs every timer that falls due, in order. */
 function withClock(run) {
-  const realWindow = globalThis.window;
+  const { setTimeout, clearTimeout } = window;
   const timers = new Map();
   let now = 0;
   let nextId = 1;
-  globalThis.window = {
+  Object.assign(window, {
     setTimeout(callback, delay = 0) { const id = nextId++; timers.set(id, { at: now + delay, callback }); return id; },
     clearTimeout(id) { timers.delete(id); },
-  };
+  });
   const advance = (ms) => {
     const until = now + ms;
     for (;;) {
@@ -324,12 +326,14 @@ function withClock(run) {
   try {
     run(advance);
   } finally {
-    globalThis.window = realWindow;
+    Object.assign(window, { setTimeout, clearTimeout });
   }
 }
 
 test("timing notices share one quiet slot: the newest replaces the older, and each shows for NOTICE_SECONDS", () => {
+  const target = window;
   withClock((advance) => {
+    assert.equal(window, target, "the clock must keep the player's existing window listeners");
     const ui = mount(LINES);
     const slots = () => ui.host.querySelectorAll(".pl-timing-notice");
     assert.equal(slots().length, 1, "one slot, built with the controls");
