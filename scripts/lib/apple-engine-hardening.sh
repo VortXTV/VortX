@@ -60,8 +60,8 @@ apple_check_symbol_rows() {
         /non-external/ {
             if ($3 != "non-external" || length($1) != 16 || $1 !~ /^[0-9a-fA-F]+$/ ||
                 $2 !~ /^\([_a-zA-Z0-9]+,[_a-zA-Z0-9]+\)$/) exit 1
-            if (NF == 4 && $NF ~ /^[Ll](tmp|BB|BE)[0-9_]+$/) next
             if (kind != "object") exit 1
+            if (NF == 4 && $NF ~ /^[Ll](tmp|BB|BE)[0-9_]+$/) next
             note = ""
             for (i = 4; i < NF; i++) note = note " " $i
             former = " (was a private external)"
@@ -115,18 +115,33 @@ apple_engine_localize() { # original archive, fresh slice directory, literal lin
     apple_check_exports "$out/libvortx_ffi.a" "$exports"
 }
 
-apple_strip_daemon() { # input, stripped output, separate private original
+# nm -a -x includes STABS that nm -m hides. The linked executable must
+# contain only external undefined imports and external section definitions.
+apple_check_daemon_rows() {
+    awk '
+        NF == 0 {next}
+        NF != 6 || length($1) != 16 || $1 !~ /^[0-9a-fA-F]+$/ {exit 1}
+        $2 == "01" && $3 == "00" && $1 == "0000000000000000" {next}
+        tolower($2) == "0f" && $3 ~ /^[0-9a-fA-F][0-9a-fA-F]$/ && $3 != "00" {defined++; next}
+        {exit 1}
+        END {if (!defined) exit 1}
+    '
+}
+
+apple_stage_daemon() { # linked input, staged output, separate private original
     [[ -s "$1" && ! -e "$2" && ! -L "$2" && ! -e "$3" && ! -L "$3" ]] || return 1
-    cp "$1" "$3" && xcrun strip -x -S -o "$2" "$3" || return 1
-    chmod 755 "$2" || return 1
-    apple_check_stripped "$2" || return 1
-    xcrun nm -m -gU "$2" | awk '/ external / {if ($NF=="_main") main++; else if ($NF!="__mh_execute_header") bad=1} END {exit bad || main!=1}' || return 1
-    xcrun otool -l "$2" | awk '
+    # Strip at final link. A subsequent Darwin strip can introduce N_OPT.
+    cp "$1" "$3" || return 1
+    xcrun nm -a -x -p "$3" | apple_check_daemon_rows || return 1
+    apple_check_stripped "$3" || return 1
+    xcrun nm -m -gU "$3" | awk '/ external / {if ($NF=="_main") main++; else if ($NF!="__mh_execute_header") bad=1} END {exit bad || main!=1}' || return 1
+    xcrun otool -l "$3" | awk '
         $1=="cmd" && $2=="LC_BUILD_VERSION" {n++}
         $1=="platform" && ($2=="MACOS" || $2=="1") {mac++}
         $1=="minos" && $2=="14.0" {floor++}
         END {exit n!=1 || mac!=1 || floor!=1}
-    '
+    ' || return 1
+    cp "$3" "$2" && chmod 755 "$2" && cmp -s "$3" "$2"
 }
 
 apple_engine_framework() { # private intermediate directory, fresh kit, macOS only, kernel only, xcodebuild inputs
@@ -160,12 +175,12 @@ apple_target_cargo() ( # Rust target, slice mode, Cargo arguments
     case "$mode" in
         ios-tvos)
             cargo "$@" --no-default-features --lib -p vortx-ffi -p vortx-streaming-server \
-                --features vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off ;;
+                --features vortx-ffi/server,vortx-ffi/resource-host,vortx-streaming-server/contributor,tracing/release_max_level_off ;;
         macos)
             cargo "$@" --no-default-features -p vortx-ffi --features resource-host ;;
         daemon)
-            cargo "$@" --features tracing/release_max_level_off -- \
-                -C link-arg=-Wl,-no_adhoc_codesign -C link-arg=-Wl,-exported_symbol,_main ;;
+            cargo "$@" --features vortx-streaming-server/contributor,tracing/release_max_level_off -- \
+                -C link-arg=-Wl,-no_adhoc_codesign -C link-arg=-Wl,-exported_symbol,_main -C link-arg=-Wl,-x,-S ;;
         *) return 1 ;;
     esac
 )
@@ -274,7 +289,7 @@ apple_contributor_build() {
         apple_target_cargo aarch64-apple-darwin daemon "+$toolchain" rustc --offline --locked \
             --manifest-path "$engine/Cargo.toml" --target aarch64-apple-darwin --target-dir "$target" --release \
             -p "$daemon" --bin "$daemon"
-    apple_strip_daemon "$target/aarch64-apple-darwin/release/$daemon" "$kit/$daemon" "$work/$daemon.unstripped"
+    apple_stage_daemon "$target/aarch64-apple-darwin/release/$daemon" "$kit/$daemon" "$work/$daemon.linked"
     phase=validation
     check_engine
     python3 -IB "$scripts/generate-public-engine-header.py" --private "$private_header" \
