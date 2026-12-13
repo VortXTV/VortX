@@ -104,6 +104,18 @@ internal class PeerDownload private constructor(
 
         const val MARKER = "vortx-peer:offline"
         const val RESELECT = "Select the torrent in Sources to restart this download."
+        /** Under the manager lock only a successful one-shot claim owns cleanup. A duplicate
+         * leaves that worker alone, even when its own viewer or clock is already stale. */
+        fun takeForWorker(transfer: PeerDownload?, current: DownloadRecord, observed: DownloadRecord,
+                          viewer: PlaybackOwnerToken?, stopUnclaimed: () -> Unit): PeerDownload? {
+            if (transfer?.claimed?.get() == true) return null
+            try {
+                return transfer?.takeIf { it.matches(current) && it.claim(observed, viewer) }
+            } finally {
+                if (transfer?.claimed?.get() != true) stopUnclaimed()
+            }
+        }
+
         fun requiresReselection(row: DownloadRecord) = row.remoteURL == MARKER &&
             row.state != DownloadState.COMPLETED && row.state != DownloadState.FAILED
 

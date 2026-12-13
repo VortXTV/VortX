@@ -529,12 +529,9 @@ object DownloadManager {
                            viewer: com.vortx.android.player.PlaybackOwnerToken?): PeerDownload? = synchronized(lock) {
         val current = DownloadStore.record(row.id) ?: return@synchronized null
         if (current.remoteURL != PeerDownload.MARKER || !ownsTransferLocked(current, generation)) return@synchronized null
-        val transfer = peerTransfers[generation]
-        if (transfer == null || !transfer.accepts(viewer) || !transfer.matches(current) || !transfer.matches(row)) {
+        PeerDownload.takeForWorker(peerTransfers[generation], current, row, viewer) {
             stopPeerLocked(current, generation)
-            return@synchronized null
         }
-        transfer.takeIf { it.claim(row, viewer) }
     }
 
     private fun stopPeerLocked(row: DownloadRecord, generation: String) {
@@ -1171,8 +1168,9 @@ object DownloadManager {
     fun handleTransferStopped(id: String, generation: String, serverNotice: String? = null) {
         synchronized(lock) {
             val current = DownloadStore.record(id) ?: return
-            if (checkTransferAccessLocked(current, generation) != DownloadTransferAdmission.AUTHORIZED) return
+            // Revocation must not probe the expired viewer again. stopPeerLocked checks generation ownership.
             if (current.remoteURL == PeerDownload.MARKER) return stopPeerLocked(current, generation)
+            if (checkTransferAccessLocked(current, generation) != DownloadTransferAdmission.AUTHORIZED) return
             releaseActive(id, generation)
             DownloadStore.updateIf(
                 id = id,

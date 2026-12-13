@@ -146,6 +146,59 @@ class PeerDownloadTest {
         assertFalse(expired.claim(row, owner))
     }
 
+    @Test fun expiredRevokedOrCancelledDuringAdmissionReleasesTheUnclaimedGeneration() {
+        for (mode in listOf("expired", "revoked", "cancelled")) {
+            // The current row, the arriving viewer and the final worker row each check liveness.
+            // Advance only on the selected read, after every previous check saw a valid grant.
+            for (step in 1..3) {
+                val viewer = PlaybackOwnerToken()
+                var armed = false
+                var reads = 0
+                var stops = 0
+                val cancellation = CancellationException("worker cancelled")
+                val file = PeerDownloadFile(viewer, hash, 0, { true }) { true }
+                val peer = checkNotNull(PeerDownload.bind(row, file) {
+                    if (!armed) 0L else if (++reads < step) 59_999L else when (mode) {
+                        "expired" -> 60_000L
+                        "revoked" -> { viewer.retire(); 59_999L }
+                        else -> throw cancellation
+                    }
+                })
+                armed = true
+                val outcome = runCatching {
+                    PeerDownload.takeForWorker(peer, row, row, viewer) {
+                        peer.retire()
+                        stops++
+                    }
+                }
+                if (mode == "cancelled") assertSame(cancellation, outcome.exceptionOrNull())
+                else assertNull(outcome.getOrThrow())
+                assertEquals(step, reads)
+                assertEquals(1, stops)
+                assertFalse(peer.live())
+            }
+        }
+    }
+
+    @Test fun failedAdmissionCleansUpButADuplicateNeverRetiresTheWinningWorker() {
+        var stops = 0
+        assertNull(PeerDownload.takeForWorker(null, row, row, owner) { stops++ })
+        for (changed in listOf(row.copy(transferGeneration = "other"), row.copy(episode = 7))) {
+            assertNull(PeerDownload.takeForWorker(bind(), row, changed, owner) { stops++ })
+            assertNull(PeerDownload.takeForWorker(bind(), changed, row, owner) { stops++ })
+        }
+        assertNull(PeerDownload.takeForWorker(bind(), row, row, null) { stops++ })
+        assertEquals(6, stops)
+        val winner = bind()
+        now = 59_999
+        assertSame(winner, PeerDownload.takeForWorker(winner, row, row, owner) { stops++ })
+        assertNull(PeerDownload.takeForWorker(winner, row, row, owner) { stops++ })
+        assertTrue(winner.live())
+        now = 60_000
+        assertNull(PeerDownload.takeForWorker(winner, row, row, owner) { stops++ })
+        assertEquals(6, stops)
+    }
+
     private inner class Runtime : PeerDownloadRuntime {
         val starts = mutableListOf<File>()
         var stops = 0
@@ -265,7 +318,16 @@ class PeerDownloadTest {
         assertFalse(resolver.contains("awaitStartIfNeeded") || resolver.contains("transferObservation("))
         val worker = read("downloads/DownloadWorker")
         assertTrue(worker.contains("DownloadManager.claimPeer(") && worker.contains("permit.transfer("))
+        val setup = worker.substringAfter("DownloadManager.claimPeer(").substringBefore("if (server) {")
+        val guarded = setup.indexOf("try {")
+        val foreground = setup.indexOf("setForeground(")
+        assertTrue(guarded in 0 until foreground && setup.indexOf("DownloadActivity.begin(") > foreground)
+        assertTrue(setup.contains("if (peer != null && it is kotlinx.coroutines.CancellationException) throw it"))
         val manager = read("downloads/DownloadManager")
+        val admission = manager.substringAfter("internal fun claimPeer(").substringBefore("private fun stopPeerLocked(")
+        assertTrue(admission.contains("!ownsTransferLocked(current, generation)"))
+        assertTrue(admission.contains("PeerDownload.takeForWorker(peerTransfers[generation], current, row, viewer)"))
+        assertTrue(admission.contains("stopPeerLocked(current, generation)"))
         assertTrue(manager.contains("peerTransfers.remove(generation)?.retire()"))
         assertTrue(manager.substringAfter("fun download(").substringBefore("?.let { existing ->")
             .contains("it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED"))
