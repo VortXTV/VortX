@@ -3446,6 +3446,130 @@
       }
     },
     {
+      "id": "lang-add-on-quality-line-title-word",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "an add-on name carrying only the quality ahead of the release name: the title words between the two are not an audio claim",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a6",
+        "name": "Lantern\n1080p",
+        "description": "The.French.Harbor.2026.1080p.WEB-DL.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-add-on-quality-line-tags-count",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "with the add-on quality line, a tag in the name after its quality and a tag in the release after its year both count",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a7",
+        "name": "Lantern\n1080p German",
+        "description": "The.Harbor.2026.1080p.WEB-DL.x264.FRENCH"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "DE FR"
+        ],
+        "factsLine": "WEB · H.264 · DE FR",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "de",
+          "fr"
+        ],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
       "id": "media-server-junk-word",
       "addon": "Home server",
       "platforms": [
