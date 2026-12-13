@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// DIRECT NZB INDEXERS (Apple) — saved Newznab endpoint configurations.
 ///
@@ -254,5 +255,70 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
         let secure = NZBIndexerSecureDocument(document: doc, keys: keys)
         guard valid(secure), isCurrent(scope), let data = try? JSONEncoder().encode(secure) else { return false }
         return Keychain.set(String(decoding: data, as: UTF8.self), for: metadataAccount(scope)) == .success
+    }
+}
+
+// MARK: - Automatic search activity
+
+/// Count one logical search after fallback and deduplication. Keep only counters and the
+/// original credential generation, profile, document revision and opaque saved indexer ID.
+@MainActor final class NZBIndexerActivity: ObservableObject {
+    static let session = NZBIndexerActivity()
+
+    struct Counts: Equatable {
+        var completed = 0
+        var results = 0
+        var failures = 0
+    }
+    private struct Entry {
+        let scope: NZBIndexerStore.Scope
+        let revision: Int
+        let id: String
+        var counts = Counts()
+    }
+    @Published private var entries: [Entry] = []
+
+    // The store can resolve a missing selection to the device owner. Activity always needs
+    // an explicit adult viewer and the account bound to this credential generation.
+    static func permits(_ scope: NZBIndexerStore.Scope) -> Bool {
+        let profiles = ProfileStore.shared
+        let sync = VortXSyncManager.shared
+        guard profiles.activeID == scope.profileID, let viewer = profiles.active, viewer.id == scope.profileID,
+              !viewer.isKids, !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              sync.accountRestoreState != .restoring, sync.accountRestoreState != .failed,
+              NZBIndexerStore.isCurrent(scope) else { return false }
+        switch scope.capture.scope {
+        case .signedOutDevice: return !sync.isSignedIn && sync.account == nil
+        case .account(let id): return sync.isSignedIn && sync.account?.id == id.uuidString.lowercased()
+        }
+    }
+
+    func snapshot(scope: NZBIndexerStore.Scope, revision: Int) -> [String: Counts] {
+        guard Self.permits(scope) else { return [:] }
+        let rows = entries.filter { $0.scope == scope && $0.revision == revision }
+        guard !rows.isEmpty, NZBIndexerStore.isCurrent(scope, revision: revision) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.counts) })
+    }
+
+    func record(scope: NZBIndexerStore.Scope, revision: Int, id: String, results: Int?,
+                isCurrent: @MainActor @Sendable () -> Bool) {
+        // This is the original search's lifecycle and document check, run again after the response.
+        guard !Task.isCancelled, isCurrent(), Self.permits(scope) else { return }
+        var updated = entries
+        var entry: Entry
+        if let i = updated.firstIndex(where: { $0.scope == scope && $0.revision == revision && $0.id == id }) {
+            entry = updated.remove(at: i)
+        } else {
+            entry = Entry(scope: scope, revision: revision, id: id)
+        }
+        if let results {
+            entry.counts.completed += 1
+            entry.counts.results += results
+        } else {
+            entry.counts.failures += 1
+        }
+        if updated.count >= 128 { updated.removeFirst() }
+        updated.append(entry)
+        entries = updated
     }
 }
