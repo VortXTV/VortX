@@ -28,7 +28,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.player.PlaybackBehaviorSettings
+import com.vortx.android.R
 import com.vortx.android.sources.SourcePinStore
+import com.vortx.android.sources.SourceQuickFilterMemory
+import androidx.compose.ui.res.stringResource
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.sources.SourcePreset
 import com.vortx.android.sources.SourceType
@@ -79,6 +82,10 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var directLinksOnly by remember {
         mutableStateOf(PlaybackBehaviorSettings.directLinksOnly(appContext))
     }
+    // Remember filters lives outside the ranking store: it never changes what plays, only which list chips a
+    // new title opens with, and it stays on this device.
+    val quickFilterMemory = remember { SourceQuickFilterMemory(appContext) }
+    var rememberFilters by remember { mutableStateOf(quickFilterMemory.enabled) }
 
     // ONE snapshot of the store drives the whole screen, and every write re-reads it. This is deliberate
     // over ~15 independent state vars: `apply(preset)` mutates six fields at once, and `moveType` rewrites
@@ -181,6 +188,15 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     detail = "Show just the badges and size, without the full release title.",
                     checked = ui.compactStreamLabels,
                     onCheckedChange = { value -> mutate { compactStreamLabels = value } },
+                )
+                ToggleRow(
+                    label = stringResource(R.string.source_remember_filters_title),
+                    detail = stringResource(R.string.source_remember_filters_detail),
+                    checked = rememberFilters,
+                    onCheckedChange = { value ->
+                        quickFilterMemory.setEnabled(value)
+                        rememberFilters = value
+                    },
                 )
             }
 

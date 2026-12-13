@@ -93,9 +93,15 @@ import com.vortx.android.catalog.WatchAvailability
 import com.vortx.android.catalog.WatchProvidersClient
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterIndex
+import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
+import com.vortx.android.sources.sortedSources
+import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.SourceSearchField
+import androidx.compose.ui.res.stringResource
 import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Episode
 import com.vortx.android.model.DownloadRecord
@@ -2242,7 +2248,11 @@ private fun SourcesSection(
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
     var audioOpen by remember { mutableStateOf(false) }
-    var quickFilters by remember(quickFilterScope) { mutableStateOf(SourceQuickFilters()) }
+    // Remember filters (Sources settings, Display): a new title or episode opens with this profile's last chips
+    // when the setting is on. The search always starts empty and is never kept.
+    val appContext = LocalContext.current.applicationContext
+    val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
+    var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
     val clipboard = LocalClipboardManager.current
     // Compact source rows (SET-10, Apple `vortx.streams.compactLabels`). Read live off SharedPreferences so
     // returning from the Sources settings screen recomposes this and reflects the new density immediately;
@@ -2260,7 +2270,7 @@ private fun SourcesSection(
                 val total = groups.sumOf { it.streams.size }
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
-                val facetIndex = remember(filteredGroups) { SourceQuickFilterIndex(filteredGroups) }
+                val facetIndex = remember(filteredGroups) { SourceQuickFilterIndex(filteredGroups, ::sourceSearchFacts) }
                 val facetGroups = remember(facetIndex, quickFilters, currentCacheRevision) {
                     facetIndex.matchingGroups(quickFilters, currentCacheRevision)
                 }
@@ -2307,6 +2317,17 @@ private fun SourcesSection(
                             },
                         )
                     }
+                    // Search: every typed word must match the add-on, the release text or its parsed facts. It is a
+                    // list filter like the chips below, so Reset list filters clears it too.
+                    SourceSearchField(
+                        query = quickFilters.search,
+                        onChange = {
+                            quickFilters = quickFilters.copy(search = it)
+                            pinMenuFor = null
+                            renderLimit = SOURCE_WINDOW_INITIAL
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     // Sort (Best/Size/Seeders) + the two-level Quality menu + Copy all links, on one scrolling row.
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -2416,6 +2437,7 @@ private fun SourcesSection(
                             filters = quickFilters,
                             onChange = {
                                 quickFilters = it
+                                quickFilterMemory.remember(it)
                                 pinMenuFor = null
                                 renderLimit = SOURCE_WINDOW_INITIAL
                             },
@@ -2440,7 +2462,11 @@ private fun SourcesSection(
                 if (total == 0) {
                     Text("No sources yet -- your add-ons may still be answering.", style = VortXTheme.type.body)
                 } else if (facetCount == 0) {
-                    Text("No sources match these list filters. Choose All or Reset list filters.", style = VortXTheme.type.body)
+                    Text(
+                        if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
+                        else "No sources match these list filters. Choose All or Reset list filters.",
+                        style = VortXTheme.type.body,
+                    )
                 }
                 // DET-2 grouped, collapsible, windowed list. One tappable header per add-on (name + count +
                 // chevron, remembered collapsed set) with its rows beneath, filtered by the active chip. The
@@ -2520,11 +2546,7 @@ private const val SOURCE_WINDOW_STEP = 60
 /// Size and Seeders sort descending WITHIN the group (unknown values sink, sizeForSort 0 / seedersForSort
 /// -1), so the grouping survives. Mirrors Apple `sortedStreams`.
 private fun sortedStreamsInGroup(streams: List<StreamSource>, sort: String): List<StreamSource> =
-    when (sort) {
-        "size" -> streams.sortedByDescending { StreamRanking.sizeForSort(it) }
-        "seeders" -> streams.sortedByDescending { StreamRanking.seedersForSort(it) }
-        else -> streams
-    }
+    sortedSources(streams, sort)
 
 /// Every playable direct / debrid / HLS link across the groups, de-duplicated, for "Copy all links".
 /// Torrents with no pre-resolved URL are skipped (they resolve through the debrid path at play time and

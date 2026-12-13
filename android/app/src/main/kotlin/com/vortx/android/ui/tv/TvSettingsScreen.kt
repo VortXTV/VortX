@@ -55,6 +55,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
+import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.BuildConfig
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -180,6 +181,9 @@ fun TvSettingsScreen(
     var directLinksOnly by remember {
         mutableStateOf(PlaybackBehaviorSettings.directLinksOnly(appContext))
     }
+    // Remember filters: shown here and in Source ranking, so it re-reads whenever the route changes.
+    val quickFilterMemory = remember { SourceQuickFilterMemory(appContext) }
+    var rememberFilters by remember(route) { mutableStateOf(quickFilterMemory.enabled) }
     // TV-2: the Play Next "Continue Watching" row Show/Hide toggle. Seeded from the same key the publisher
     // reads; turning it off clears the published rows immediately (an on flip republishes on the next CW tick).
     var showCwOnHome by remember { mutableStateOf(TopShelfSettings.showContinueWatching(appContext)) }
@@ -810,6 +814,7 @@ fun TvSettingsScreen(
             if (show(
                     "source selection", "sources", "source ranking", "quality preset", "size cap",
                     "min quality", "max quality", "add-on order", "regex", "stated quality", "direct links",
+                    "remember filters", "filters",
                 )
             ) item {
                 TvSettingsSection("Sources") {
@@ -825,6 +830,16 @@ fun TvSettingsScreen(
                         onToggle = {
                             directLinksOnly = !directLinksOnly
                             PlaybackBehaviorSettings.setDirectLinksOnly(appContext, directLinksOnly)
+                        },
+                    )
+                    TvToggleRow(
+                        label = stringResource(R.string.source_remember_filters_title),
+                        detail = stringResource(R.string.source_remember_filters_detail),
+                        checked = rememberFilters,
+                        onToggle = {
+                            val next = !rememberFilters
+                            quickFilterMemory.setEnabled(next)
+                            rememberFilters = next
                         },
                     )
                 }

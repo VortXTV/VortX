@@ -122,6 +122,10 @@ object SettingsBackup {
         // Network shares are addresses on this device's network with passwords in this device's encrypted
         // store, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
+        // Remember filters and the chips it keeps belong to this device and its profiles (Apple twin lists the
+        // same). The pinned engine's website parser also rejects unknown synced keys.
+        "vortx.streams.rememberQuickFilters",
+        "vortx.streams.savedQuickFilters",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */
