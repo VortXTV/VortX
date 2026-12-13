@@ -5352,7 +5352,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     // ("Tried N sources / this source didn't load"). CWResume mints a fresh link for the SAME file when the
     // entry carries debrid provenance; a non-debrid entry returns the stored url unchanged (refreshed == false),
     // so torrent / plain-direct resumes are byte-identical to before.
-    let (resolvedURL, refreshed) = await CWResume.resolvedURL(for: entry)
+    let (resolvedURL, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
     guard stillCurrent(), (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession),
           ProfileStore.shared.activeID == pid,
           account.credentialBoundaryGeneration == accountBoundary else { return nil }
@@ -5370,7 +5370,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // Fresh link for the SAME source: resume it as an EXPLICIT pick (no silent hop), carrying the debrid
         // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
         explicitDebridRef = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
-                                              torrentId: entry.debridTorrentId, fileId: entry.debridFileId,
+                                              torrentId: verifiedTorrentId, fileId: verifiedFileId,
                                               fileIdx: entry.fileIdx)
         wasExplicitPick = true
         NSLog("[cw-probe] ios directResume: svc=%@ hash=%@ fileIdx=%@ reresolve=FRESH path=exact-source", service.rawValue, hashShort, entry.fileIdx.map(String.init) ?? "-")

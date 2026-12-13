@@ -157,7 +157,7 @@ func iOSEngineAddonBase(for stream: CoreStream,
 @MainActor
 func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: String,
                              seriesName: String, defaultSeason: Int, fallbackPoster: String?,
-                             continuity: String?, binge: String? = nil, cachedHashes: Set<String> = [],
+                             continuity: String?, binge: String? = nil, providers: DebridProviderSnapshot? = nil,
                              preserveChosenRelease: Bool = false,
                              core: CoreBridge,
                              account: StremioAccount) async -> PlayerEpisodeStream? {
@@ -200,7 +200,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                         keepInstantSource: preserveChosenRelease && choice.keepsInstantSource,
                                         strictEpisode: preserveChosenRelease,
                                         providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
-                                        debridCachedHashes: cachedHashes)
+                                        debridCachedHashes: providers?.hashes ?? [])
         .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
     DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
     let targetSeason = v.season ?? defaultSeason
@@ -211,7 +211,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     let episodeHint = targetSeason >= 0 && (targetEpisode ?? -1) >= 0
         ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
     guard let selected = await iOSResolveRankedEpisodeCandidate(
-        candidates, episode: episodeHint, cachedHashes: cachedHashes.isEmpty ? nil : cachedHashes,
+        candidates, episode: episodeHint, providers: providers,
         requireInstant: preserveChosenRelease && choice.keepsInstantSource,
         deadline: resolutionBudget.candidateDeadline,
         stillCurrent: admitted
@@ -245,16 +245,18 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
 /// Resolve the frozen ordered list, retaining alternate releases if the preferred NZB cannot resolve.
 /// This does not reuse the outgoing episode's URL or alter its saved manual source preference.
 @MainActor func iOSResolveRankedEpisodeCandidate(
-    _ candidates: [CoreStream], episode: DebridEpisode?, cachedHashes: Set<String>? = nil,
+    _ candidates: [CoreStream], episode: DebridEpisode?, providers: DebridProviderSnapshot? = nil,
     requireInstant: Bool = false, waitForLocalUsenetNode: Bool = false,
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
+    let permitsNewJob = EpisodeResolutionBudget.current?.origin == .manual
     let overallDeadline = deadline ?? EpisodeResolutionBudget.current?.candidateDeadline
         ?? (ProcessInfo.processInfo.systemUptime + 25)
     for (index, stream) in candidates.enumerated() {
         guard !Task.isCancelled, stillCurrent() else { return nil }
         let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { return nil }
+        let evidence = providers?.evidence(for: stream)
         let ref: DebridPlaybackRef?
         if stream.url == nil, episode == nil { ref = nil }
         else {
@@ -263,15 +265,20 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                 isUsenet: stream.isUsenet, remainingCandidates: candidates.count - index) else { return nil }
             ref = await BoundedPreloadWorkPool.valueBeforeDeadline(legDeadline) {
                 await DebridCoordinator.shared.resolvedPlaybackRef(
-                    for: stream, episode: episode, confirmedCachedHashes: cachedHashes,
+                    for: stream, episode: episode, confirmedCachedHashes: evidence.map { [$0.hash] },
                     waitForLocalUsenetNode: waitForLocalUsenetNode && stream.isUsenet,
-                    usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)))
+                    usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)),
+                    providerEvidence: evidence, permitsProviderCreate: permitsNewJob && index == 0)
             } ?? nil
         }
-        guard !Task.isCancelled, stillCurrent(), ProcessInfo.processInfo.systemUptime < overallDeadline else { return nil }
+        guard !Task.isCancelled, stillCurrent(), ProcessInfo.processInfo.systemUptime < overallDeadline else {
+            ref?.nativeUsenetLease?.close()
+            return nil
+        }
         // A hash is safe only when the debrid resolver actually supplied a link. A cache
         // marker, an account snapshot or a resolver timeout must never open the local engine.
         if requireInstant, stream.isTorrent, ref == nil { continue }
+        if ref == nil, evidence != nil { continue }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: ref?.url,
             fallbackURL: stream.playableURL(isEpisode: true)) else { continue }
@@ -3820,20 +3827,15 @@ struct iOSDetailView: View {
         }
         let preparingAttempt = preparation.begin()
         defer { preparation.finish(preparingAttempt) }
-        // EXACT-SOURCE RESUME (owner requirement): if this title was last played through a specific debrid
-        // source, play THAT source directly (reresolve a fresh link for the same file) instead of re-running
-        // source selection across every add-on (the "Tried N sources / this source didn't load" failure). This
-        // covers BOTH resume (seek to saved position) AND play-from-start (seek to 0): the source is the same,
-        // only the start position differs, so fromStart must not fall through to the auto-pick race below and
-        // swap the source. Only when the stored source is genuinely gone do we fall through to that race.
-        // Movies only (a series episode resumes via its own path); skipped when it is a torrent while torrents
-        // are off.
+        // Resume renews the saved source without starting a replacement transfer.
+        let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         if let entry = LastStreamStore.entry(for: moviePlaybackMeta.libraryId, profileID: ProfileStore.shared.activeID),
            URL(string: entry.url)?.isFileURL != true,
            let service = entry.debridService.flatMap(DebridService.init(rawValue:)),
            let hash = entry.infoHash, !hash.isEmpty,
            !(PlaybackSettings.torrentsDisabled && entry.torrent == true) {
-            let (url, refreshed) = await CWResume.resolvedURL(for: entry)
+            let (url, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
+            guard !Task.isCancelled, await playbackOwner.isCurrent() else { return }
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
             }
@@ -3848,7 +3850,8 @@ struct iOSDetailView: View {
                 if let quickWatchScope {
                     guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
                 }
-                guard initialContinueWatchingIntent?.isCurrent() != false,
+                guard !Task.isCancelled, await playbackOwner.isCurrent(),
+                      initialContinueWatchingIntent?.isCurrent() != false,
                       let admittedResume = initialResumeGate.admit(
                     resumeProposal,
                     currentSessionID: TraktAuth.storedSessionID
@@ -3859,32 +3862,26 @@ struct iOSDetailView: View {
                                                     qualityText: entry.qualityText, bingeGroup: entry.bingeGroup,
                                                     isTorrent: false,
                                                     debridRef: DebridPlaybackRef(url: url, service: service,
-                                                        infoHash: hash, torrentId: entry.debridTorrentId,
-                                                        fileId: entry.debridFileId, fileIdx: entry.fileIdx),
+                                                        infoHash: hash, torrentId: verifiedTorrentId,
+                                                        fileId: verifiedFileId, fileIdx: entry.fileIdx),
                                                     enginePreference: launchEnginePreference,
                                                     wasExplicitPick: true,
                                                     playbackQueueToken: playbackQueueToken))
                 return
             }
+            moviePlaybackMessage = "The saved link could not be refreshed. Choose a source to play."
+            return
         }
-        // CACHED DEBRID: a raw torrent the user's debrid serves plays as a direct link (fail-soft; no-key is
-        // a zero-await nil → today's path). On a debrid hit we play a remote direct URL with isTorrent:false
-        // and DON'T run primePlayback (no `/create`); otherwise `prime` stays true and the path is exactly
-        // today's (primePlayback → engine + torrent prime), so the no-key path is byte-identical.
-        //
-        // AUTO-PICK PARALLELISM: this is the top-cached "Watch" path, so race the top few CACHED candidates
-        // (StreamRanking order preserved) concurrently and play the FIRST that resolves; the user reaches a
-        // genuinely-cached source in ~2-4s instead of committing to `movieBest` alone when it is a
-        // false-cached row. Fail-soft: a nil race result falls straight through to the single-resolve on
-        // `movieBest` below, so the no-key / no-cache path is byte-identical. (A manual source-row tap uses
-        // `playStream`, which stays single-resolve on the exact chosen row.)
+        // Resolve only the source shown on the button. A failed attempt must not start a second one.
         // The model's published groups ARE StreamRanking.rankedGroups over the same inputs (and `stream`
         // above is the model's `best`, so candidates and best stay consistent); re-ranking 1000+ streams
         // synchronously on the main thread here was a press-time stall for no gain.
         let candidates = rankedMovie().groups.flatMap(\.streams)
-        if let win = await DebridCoordinator.shared.resolveFirstPlayable(
+        let selection = await DebridCoordinator.shared.resolveFirstPlayable(
             candidates: candidates, cachedHashes: debridCache.cachedHashes,
-            cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: stream) {
+            cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: stream,
+            confirmedService: debridCache.confirmedService(for: stream), permitsProviderCreate: explicitSourceChoice)
+        if let win = selection.winner {
             var didTransferPlayback = false
             defer { if !didTransferPlayback { win.ref.nativeUsenetLease?.close() } }
             if let quickWatchScope {
@@ -3900,7 +3897,8 @@ struct iOSDetailView: View {
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { return }
             }
-            guard initialContinueWatchingIntent?.isCurrent() != false,
+            guard !Task.isCancelled, await playbackOwner.isCurrent(),
+                  initialContinueWatchingIntent?.isCurrent() != false,
                   let admittedResume = initialResumeGate.admit(
                 resumeProposal,
                 currentSessionID: TraktAuth.storedSessionID
@@ -3917,12 +3915,15 @@ struct iOSDetailView: View {
                                                 playbackQueueToken: playbackQueueToken))
             return
         }
+        guard !Task.isCancelled, await playbackOwner.isCurrent() else { return }
+        guard selection.permitsFallback else {
+            if let quickWatchScope, !quickWatchScopeIsCurrent(quickWatchScope) { return }
+            moviePlaybackMessage = "This source could not be resolved. Try another source or check your debrid account."
+            return
+        }
         let permitsUncachedResolution = explicitSourceChoice && canResolveMovieWithoutURL(stream)
-        // INSTANT FIRST-PLAY: the parallel-cached race above already tried every confirmed-cached candidate, so
-        // this single-resolve fallback on the ranked best cache-gates too: a not-confirmed best returns a nil
-        // ref with zero network and primes+plays the embedded torrent instantly instead of blocking.
         let ref: DebridPlaybackRef?
-        if stream.isUsenet {
+        if stream.isUsenet && explicitSourceChoice {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=movie \(UsenetPlaybackDiagnostics.routes(stream))")
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
@@ -3941,9 +3942,15 @@ struct iOSDetailView: View {
                 return
             }
         } else {
+            let evidence = debridCache.providerEvidence(for: stream)
             ref = await DebridCoordinator.shared.resolvedPlaybackRef(
                 for: stream, confirmedCachedHashes: permitsUncachedResolution ? nil : debridCache.cachedHashes,
-                confirmedUsenetURLs: debridCache.cachedUsenetURLs)
+                confirmedUsenetURLs: debridCache.cachedUsenetURLs, providerEvidence: evidence,
+                permitsProviderCreate: explicitSourceChoice)
+            guard ref != nil || evidence == nil else {
+                moviePlaybackMessage = "This provider could not play the selected source. Choose another source."
+                return
+            }
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else { ref?.nativeUsenetLease?.close(); return }
             }
@@ -4061,9 +4068,15 @@ struct iOSDetailView: View {
             // INSTANT FIRST-PLAY: cache-gate the manual resolve on the account-confirmed sets, so only a genuinely
             // cached tap runs the blocking resolve; a not-confirmed tap returns a nil ref with zero network and
             // primes+plays the embedded torrent instantly, exactly the pre-511c973 tap-to-play snap.
+            let evidence = debridCache.providerEvidence(for: stream)
             ref = await DebridCoordinator.shared.resolvedPlaybackRef(
                 for: stream, confirmedCachedHashes: permitsUncachedResolution ? nil : debridCache.cachedHashes,
-                confirmedUsenetURLs: debridCache.cachedUsenetURLs)
+                confirmedUsenetURLs: debridCache.cachedUsenetURLs, providerEvidence: evidence,
+                permitsProviderCreate: true)
+            guard ref != nil || evidence == nil else {
+                moviePlaybackMessage = "This provider could not play the selected source. Choose another source."
+                return
+            }
         }
         var didTransferPlayback = false
         var attemptPrime: Task<Void, Never>?
@@ -4127,7 +4140,9 @@ struct iOSDetailView: View {
     /// account / libraryItem docs.
     private func downloadStream(_ stream: CoreStream, url: URL, owner: NativeDownloadOwner) async {
         guard owner.allows(stream) else { return }
-        let ref = await DebridCoordinator.shared.resolvedPlaybackRef(for: stream)
+        let evidence = debridCache.providerEvidence(for: stream)
+        let ref = await DebridCoordinator.shared.resolvedPlaybackRef(for: stream, providerEvidence: evidence, permitsProviderCreate: true)
+        guard ref != nil || evidence == nil else { return }
         guard owner.allows(stream) else { ref?.nativeUsenetLease?.close(); return }
         let resolved = ref?.url
         // A raw torrent downloads through the loopback server, which must be told to /create the torrent
@@ -4159,7 +4174,7 @@ struct iOSDetailView: View {
     private func presentMovieDownloadPicker() {
         downloadPicker = DownloadPickerRequest(
             meta: moviePlaybackMeta, episode: nil, groups: rankedMovie().groups,
-            continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes,
+            continuity: rememberedQuality, pin: sourcePin, providers: debridCache.providerSnapshot,
             owner: sourcesOwner)
     }
 
@@ -4197,7 +4212,7 @@ struct iOSDetailView: View {
                               season: video.season, episode: video.episode)
         downloadPicker = DownloadPickerRequest(
             meta: pm, episode: ep, groups: groups,
-            continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes,
+            continuity: rememberedQuality, pin: sourcePin, providers: debridCache.providerSnapshot,
             subtitle: video.season.flatMap { s in video.episode.map { "S\(s)E\($0)" } },
             owner: owner)
     }
@@ -5174,7 +5189,7 @@ struct iOSDetailView: View {
             ),
             fallbackPoster: m.poster,
             episodes: vids, continuity: rememberedQuality, pin: sourcePin,
-            cachedHashes: debridCache.cachedHashes)
+            providers: debridCache.providerSnapshot)
     }
     #endif
 
@@ -6515,8 +6530,7 @@ struct iOSEpisodeStreams: View {
     /// passed-in `url`/torrent path, unchanged). A debrid URL is a remote direct stream: skip the torrent
     /// prime and mark isTorrent:false.
     /// `explicit`: true when the user tapped this exact source row / quality (honor it in the player, no
-    /// silent hop on a start-timeout); false when it is an auto fallback (the ranked-best Watch path /
-    /// the parallel-cached race's single-resolve fallback), which may hop normally.
+    /// silent hop on a start-timeout). Auto picks retain the ordinary recovery policy.
     private func play(
         _ stream: CoreStream,
         url: URL? = nil,
@@ -6584,7 +6598,13 @@ struct iOSEpisodeStreams: View {
                 return
             }
         } else {
-            (ref, isTorrent) = await playbackRef(for: stream, episode: ep, cacheGated: !permitsUncachedResolution)
+            let evidence = debridCache.providerEvidence(for: stream)
+            (ref, isTorrent) = await playbackRef(for: stream, episode: ep, cacheGated: !permitsUncachedResolution,
+                                                 providerEvidence: evidence, permitsProviderCreate: explicit || explicitSourceChoice)
+            guard ref != nil || evidence == nil else {
+                episodePlaybackMessage = "This provider could not play the selected episode. Choose another source."
+                return
+            }
         }
         var didTransferPlayback = false
         var attemptPrime: Task<Void, Never>?
@@ -6653,12 +6673,7 @@ struct iOSEpisodeStreams: View {
                                             playbackQueueToken: playbackQueueToken))
     }
 
-    /// AUTO-PICK play for the episode "Watch in <quality>" button: race the top few CACHED candidates
-    /// (ranking order preserved) in parallel and play the FIRST that resolves, so the user reaches a
-    /// genuinely-cached source fast instead of committing to the single ranked best when it is a
-    /// false-cached row. FAIL-SOFT: a nil race result falls back to today's single-resolve on the ranked
-    /// best (`play`), so the no-key / no-cache path is byte-identical. A MANUAL row tap / Quality pick still
-    /// goes through `play(_:url:)` on the exact chosen row.
+    /// Watch uses the ranked row. Only an untouched provider path may fall back to a single resolve.
     private func playBest(
         _ candidates: [CoreStream],
         labeledBest: CoreStream,
@@ -6670,14 +6685,19 @@ struct iOSEpisodeStreams: View {
         let targetGeneration = episodeTargetGeneration
         guard !preparing,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
-        // Hold `preparing` for the whole race so a second Watch tap can't launch a duplicate resolve. It is
-        // RELEASED before the single-resolve fallback below, which sets its own guard (`play` early-returns
-        // while `preparing`), so the fallback path is unchanged.
+        let playbackOwner = UsenetLocalResolver.captureNativeOwner()
         let preparingAttempt = preparation.begin()
         let ep = debridHint(for: target)
-        if let ep, let win = await DebridCoordinator.shared.resolveFirstPlayable(
-            candidates: candidates, episode: ep, cachedHashes: debridCache.cachedHashes,
-            cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: labeledBest) {
+        let selection: DebridCoordinator.WatchResolution
+        if let ep {
+            selection = await DebridCoordinator.shared.resolveFirstPlayable(
+                candidates: candidates, episode: ep, cachedHashes: debridCache.cachedHashes,
+                cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: labeledBest,
+                confirmedService: debridCache.confirmedService(for: labeledBest), permitsProviderCreate: explicitSourceChoice)
+        } else {
+            selection = .unattempted
+        }
+        if let win = selection.winner {
             var didTransferPlayback = false
             defer { if !didTransferPlayback { win.ref.nativeUsenetLease?.close() }; preparation.finish(preparingAttempt) }
             guard presentation == nil,
@@ -6690,7 +6710,7 @@ struct iOSEpisodeStreams: View {
                                   season: target.season, episode: target.episode)
             guard offeredPlaybackIsCurrent(pm) else { return }
             let resumeProposal = await proposedResume(pm)
-            guard presentation == nil,
+            guard !Task.isCancelled, await playbackOwner.isCurrent(), presentation == nil,
                   episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
             let bindingBase = iOSEngineAddonBase(for: win.stream, in: sourceList.groups,
                                                 native: core.usesNativeProfileState)
@@ -6720,13 +6740,14 @@ struct iOSEpisodeStreams: View {
                                                 playbackQueueToken: playbackQueueToken))
             return
         }
-        preparation.finish(preparingAttempt) // Release only this race before the fallback's own claim.
+        preparation.finish(preparingAttempt)
         guard presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
-        // No acceptable parallel-cached winner (false-cached best, or every resolved leg a lower resolution
-        // than a confirmed-cached label): single-resolve the LABELED best so the played quality matches the
-        // button, instead of the first playable candidate (which could itself be a lower tier). Fall back to
-        // the first playable only if the labeled best somehow has no URL.
+        guard !Task.isCancelled, await playbackOwner.isCurrent() else { return }
+        guard selection.permitsFallback else {
+            episodePlaybackMessage = "This source could not be resolved for the selected episode. Try another source or check your debrid account."
+            return
+        }
         let fallback = EpisodePlaybackIdentity.episodePlaybackFallback(labeledBest, candidates: candidates,
             hasOwnEpisodeResolver: ep != nil && debridKeys.hasAnyKey, isExplicitChoice: explicitSourceChoice)
         guard let best = fallback else { return }
@@ -6802,7 +6823,10 @@ struct iOSEpisodeStreams: View {
            !episodeTargetIsCurrent(target, generation: targetGeneration) { return }
         // A download is not a tap: keep the unconditional (non-cache-gated) resolve so it still resolves a
         // debrid direct link for an uncached-but-servable pick, exactly as before this play-path change.
-        let (ref, isTorrent) = await playbackRef(for: stream, episode: ep, cacheGated: false)
+        let evidence = debridCache.providerEvidence(for: stream)
+        let (ref, isTorrent) = await playbackRef(for: stream, episode: ep, cacheGated: false,
+                                                 providerEvidence: evidence, permitsProviderCreate: true)
+        guard ref != nil || evidence == nil else { return }
         guard episodeTargetIsCurrent(target, generation: targetGeneration), owner.allows(stream) else {
             ref?.nativeUsenetLease?.close()
             return
@@ -6846,7 +6870,7 @@ struct iOSEpisodeStreams: View {
     /// through to the embedded torrent path (pre-511c973 snap). The DOWNLOAD path passes `cacheGated: false`
     /// to keep its unconditional resolve (a download isn't a tap and can afford the add-then-poll).
     private func playbackRef(for stream: CoreStream, episode: DebridEpisode?,
-                             cacheGated: Bool = true) async -> (ref: DebridPlaybackRef?, isTorrent: Bool) {
+                             cacheGated: Bool, providerEvidence: DebridProviderEvidence?, permitsProviderCreate: Bool) async -> (ref: DebridPlaybackRef?, isTorrent: Bool) {
         // Never hand a raw episodic container to native debrid without a positive filename target. A valid
         // Stremio fileIdx may still play locally through playableURL(isEpisode:true); provider selection does
         // not get to fall back to largest-file behavior.
@@ -6854,7 +6878,8 @@ struct iOSEpisodeStreams: View {
         let ref = await DebridCoordinator.shared.resolvedPlaybackRef(
             for: stream, episode: episode,
             confirmedCachedHashes: cacheGated ? debridCache.cachedHashes : nil,
-            confirmedUsenetURLs: cacheGated ? debridCache.cachedUsenetURLs : nil)
+            confirmedUsenetURLs: cacheGated ? debridCache.cachedUsenetURLs : nil,
+            providerEvidence: providerEvidence, permitsProviderCreate: permitsProviderCreate)
         if let ref { return (ref, false) }
         return (nil, stream.isTorrent)
     }
@@ -7052,6 +7077,7 @@ struct iOSEpisodeStreams: View {
         let sticky = choice.source
         let wantedAddon = sticky.addon
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        let providers = debridCache.providerSnapshot
         func admitted() -> Bool {
             sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
         }
@@ -7069,7 +7095,7 @@ struct iOSEpisodeStreams: View {
                                             qualityFloor: choice.resolution,
                                             keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
-                                            debridCachedHashes: debridCache.cachedHashes)
+                                            debridCachedHashes: providers.hashes)
             .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
         DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
         let targetSeason = v.season ?? season
@@ -7078,7 +7104,7 @@ struct iOSEpisodeStreams: View {
         let episodeHint = targetSeason >= 0 && (targetEpisode ?? -1) >= 0
             ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
         guard let selected = await iOSResolveRankedEpisodeCandidate(
-            candidates, episode: episodeHint, requireInstant: choice.keepsInstantSource,
+            candidates, episode: episodeHint, providers: providers, requireInstant: choice.keepsInstantSource,
             waitForLocalUsenetNode: true, deadline: resolutionBudget.candidateDeadline,
             stillCurrent: admitted
         ) else { return nil }
@@ -7681,12 +7707,7 @@ struct iOSSourceList: View {
     /// a start-timeout. Distinct from `play` (a per-row / quality tap), which is an EXPLICIT choice the
     /// player honors in place. Defaults to `play` when the caller doesn't wire an auto variant.
     var playAuto: ((CoreStream, URL) -> Void)? = nil
-    /// AUTO-PICK play for the primary "Watch in <quality>" button ONLY: hands the caller the ranked
-    /// candidate list (best first) so it can race the top few CACHED sources in parallel and play the first
-    /// that resolves, reaching a genuinely-cached link fast instead of committing to `best` alone. Optional:
-    /// when nil, the Watch button falls back to the single-resolve `play(best, url)` (byte-identical to
-    /// before). The per-row taps and the Quality picker NEVER use this; a user choosing a specific row still
-    /// resolves exactly that row through `play`.
+    /// Watch passes the ranked group and label together so the chosen source can be verified.
     var playBest: (([CoreStream], CoreStream) -> Void)? = nil
     /// Ranked best playable stream, computed once off-main by SourceListModel; the control bar's Watch pick.
     /// Defaults nil so a caller that omits it keeps the Watch button hidden rather than crashing.
@@ -8034,8 +8055,6 @@ struct iOSSourceList: View {
                     // Watch-Now waits until every add-on has answered (or the settle timeout fired), so one
                     // press plays the best of ALL sources, not the best of whoever replied first, the tvOS
                     // gate. The Quality picker stays live so a manual pick is always available immediately.
-                    // AUTO-PICK: race the top cached candidates in parallel via `playBest` when the caller
-                    // wired it (best first, ranking order preserved), else the single-resolve `play(best)`.
                     if showsPrimaryPlayButton {
                     Button {
                         if let playBest { playBest(groups.flatMap(\.streams), best) }

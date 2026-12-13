@@ -3,7 +3,7 @@ import Foundation
 /// One monotonic budget, minted before episode discovery and inherited through callback-based
 /// resolvers. A nested local NNTP/cloud wait cannot silently start a new full request window.
 struct EpisodeResolutionBudget: Equatable, Sendable {
-    enum Origin: String, Sendable { case automatic, manual, languageRecovery }
+    enum Origin: String, Sendable { case automatic, manual, languageRecovery, retry }
     static let preferredUsenetSeconds: TimeInterval = 35
     static let fallbackSeconds: TimeInterval = 8
     static let admissionSeconds: TimeInterval = 2

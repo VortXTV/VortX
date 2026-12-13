@@ -355,9 +355,18 @@ extension UsenetNodeClient {
         let cloudAfterRetirement = await FixtureCloudResolver.shared.calls
         check(retiredFailureResult == nil && cloudBeforeRetirement == cloudAfterRetirement,
               "actual final local error plus owner retirement makes zero cloud calls")
-        let ordinaryFallback = await CoordinatorFixture().resolvedPlaybackRef(for: failureStream)
+        let automatic = await CoordinatorFixture().resolvedPlaybackRef(for: failureStream)
+        let automaticCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(automatic == nil && automaticCreate == false, "automatic local fallback must not submit an NZB")
+        let automaticCached = await CoordinatorFixture().resolvedPlaybackRef(
+            for: failureStream, confirmedUsenetURLs: Set(failureStream.usenetURLs))
+        let automaticCachedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(automaticCached == nil && automaticCachedCreate == false, "cached label does not authorise an automatic NZB create")
+        let beforeExplicit = await FixtureCloudResolver.shared.calls
+        let ordinaryFallback = await CoordinatorFixture().resolvedPlaybackRef(
+            for: failureStream, permitsUsenetFallbackCreate: true)
         let cloudAfterNormalFallback = await FixtureCloudResolver.shared.calls
-        check(ordinaryFallback?.usenetRoute == .torBoxCloud && cloudAfterNormalFallback == cloudAfterRetirement + 1,
+        check(ordinaryFallback?.usenetRoute == .torBoxCloud && cloudAfterNormalFallback == beforeExplicit + 1,
               "actual live-owner local failure preserves configured cloud fallback")
         let fallbackAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
         check(fallbackAllowedCreate == true, "without own providers the cloud fallback may start a download")
