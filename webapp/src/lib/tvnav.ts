@@ -202,22 +202,25 @@ function move(dir: Dir): void {
 /** BACK: close the player's innermost open surface (a menu, a subtitle timing tool), else hide its visible
  *  control bar (as a TV viewer expects, so one press never ends playback they only wanted to tidy), else the
  *  player, else leave Detail, else head to Home, else exit to the launcher. Mirrors the Escape handling in
- *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. */
-function back(): void {
+ *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. `canExit` is false in
+ *  a browser tab, where Home has nowhere further back; the return says whether anything happened. */
+function back(canExit = true): boolean {
   if (isPlayerOpen()) {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
-    return;
+    return true;
   }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
     navigate({ name: "home" });
-    return;
+    return true;
   }
   if (parseRoute().name !== "home") {
     navigate({ name: "home" });
-    return;
+    return true;
   }
+  if (!canExit) return false;
   exitApp();
+  return true;
 }
 
 /** Return to the platform launcher from Home. Each TV exposes its own exit; window.close() is the webOS
@@ -284,6 +287,37 @@ function onKeydown(e: KeyboardEvent): void {
     default:
       return;
   }
+}
+
+const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", moveDown: "down", moveLeft: "left", moveRight: "right" };
+
+/** A game controller's choose, back and move presses (controllerInput.ts). Unlike the remote keys above this
+ *  works in the browser build too, so it never waits for the TV layer; only Back from Home leaves the app, and
+ *  only on a TV. Over the player only Back is used for now: the player's own controller actions come with the
+ *  player wiring. The first choose with nothing focused only seats focus, so a stray press never opens a title.
+ *  Returns whether the press was used. */
+export function controllerNavigate(action: string): boolean {
+  if (action === "back") return back(active);
+  if (isPlayerOpen()) return false;
+  const roots = scopeRoots();
+  if (!roots.length) return false;
+  if (action === "select") {
+    const current = document.activeElement;
+    if (current instanceof HTMLElement && current !== document.body && current.isConnected) {
+      current.click();
+      return true;
+    }
+    return !!ensureSeated(roots);
+  }
+  const dir = CONTROLLER_DIRECTIONS[action];
+  if (!dir) return false;
+  if ((dir === "left" || dir === "right") && isTextInput(document.activeElement)) return false; // caret movement
+  // In a browser tab nothing is focused at first: that press shows where focus starts instead of moving past it.
+  const current = document.activeElement as HTMLElement | null;
+  const seated = !!current && current !== document.body && roots.some((root) => root.contains(current)) && isDisplayed(current);
+  if (!seated) return !!ensureSeated(roots);
+  move(dir);
+  return true;
 }
 
 /** Re-seat focus after a surface re-render tore the focused node out of the DOM. Debounced to a frame so

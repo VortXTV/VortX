@@ -40,6 +40,8 @@ import {
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
+import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
+import { connectedControllerFamily } from "../lib/controllerInput";
 import {
   HOLD_SPEED_CHOICES,
   TIME_LABEL_COPY,
@@ -122,6 +124,7 @@ export function renderSettings(target: HTMLElement): void {
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
       ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming)}
       ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge)}
+      ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
@@ -463,6 +466,13 @@ function subtitleStyleSection(scale: number, font: SubtitleFont, color: Subtitle
   return group("Subtitle Style", body, "Styles the player's subtitle track.");
 }
 
+/** Game controller: one device-local switch, off until turned on. The description names the buttons printed on
+ *  the pad used last (the generic A and B before any pad has been used). */
+function controllerSection(on: boolean, family: GlyphFamily | null): string {
+  const label = "Use a game controller";
+  return group("Game controller", row(label, toggle("toggle-controller", on, label), controllerSettingDescription(family)));
+}
+
 function backupSection(): string {
   const body = `
     <div class="settings-actions">
@@ -499,8 +509,10 @@ function segmented(opts: { value: string; label: string; on: boolean }[], action
   return `<div class="segmented" role="group">${items}</div>`;
 }
 
-function toggle(action: string, on: boolean): string {
-  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-action="${action}"><span class="switch-knob"></span></button>`;
+/** A switch. `label` gives it its own spoken name when the row's text alone is not enough for a screen reader. */
+function toggle(action: string, on: boolean, label?: string): string {
+  const name = label ? ` aria-label="${escapeHtml(label)}"` : "";
+  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}"${name} data-action="${action}"><span class="switch-knob"></span></button>`;
 }
 
 /** A -/+ stepper showing a percentage. `dir` is carried on data-dir; `kind` distinguishes which value. */
@@ -605,6 +617,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ holdSpeed: parseHoldSpeed(Number(d.speed)) });
     case "toggle-sub-timing":
       return commit({ subtitleAutoTiming: !getSettings().subtitleAutoTiming });
+    case "toggle-controller":
+      return commit({ controllerEnabled: !getSettings().controllerEnabled });
     case "toggle-alerts":
       return toggleAlerts();
     case "source-move":

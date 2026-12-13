@@ -82,6 +82,9 @@ export interface Settings {
   timeLabelMode: TimeLabelMode; // the time beside the progress bar: total, time left or the time it ends
   showClock: boolean; // the time of day in the player controls
   holdSpeed: number; // the speed a press and hold on the picture plays at (1.5 | 2 | 2.5 | 3)
+  // Game controller (controllerInput.ts). Device-local like the player controls above; the apps keep the same
+  // value under vortx.input.controllerEnabled. Off until the viewer turns it on.
+  controllerEnabled: boolean;
 }
 
 /** The accent palette, ported 1:1 from ThemeManager.accents (the app's source of truth). base/bright are
@@ -166,6 +169,7 @@ const DEFAULTS: Settings = {
   timeLabelMode: DEFAULT_TIME_LABEL_MODE,
   showClock: DEFAULT_SHOW_CLOCK,
   holdSpeed: DEFAULT_HOLD_SPEED,
+  controllerEnabled: false,
 };
 
 // SubtitleStyle.sizeScaleRange (0.60...1.80). The webapp's floor used to be 0.7, so the web slider could
@@ -231,6 +235,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
     showClock: parseShowClock(s.showClock),
     holdSpeed: parseHoldSpeed(s.holdSpeed),
+    controllerEnabled: s.controllerEnabled === true,
   };
 }
 
