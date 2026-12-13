@@ -132,7 +132,7 @@ enum Theme {
         // label 13, eyebrow 11). The live textScale still multiplies whichever base applies, so the
         // App Text Size setting scales everything exactly as before.
         private static func scaled(_ size: CGFloat) -> CGFloat {
-            (size * CGFloat(ThemeManager.shared.textScale)).rounded()
+            (size * CGFloat(ThemeManager.shared.effectiveTextScale)).rounded()
         }
         #if os(tvOS)
         static var hero: Font        { .system(size: scaled(64), weight: .heavy, design: .serif) }
@@ -604,7 +604,7 @@ struct GlassFocusOutline: View {
         let width: CGFloat = increaseContrast ? 3 : 2
         let reach = Self.gap + width
         RoundedRectangle(cornerRadius: cornerRadius + reach, style: .continuous)
-            .strokeBorder(Theme.Palette.accentBright, lineWidth: width)
+            .strokeBorder(ThemeManager.shared.focusRing, lineWidth: width)
             .padding(-reach)
             .allowsHitTesting(false)
             .accessibilityHidden(true)

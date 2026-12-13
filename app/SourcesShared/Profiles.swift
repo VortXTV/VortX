@@ -660,6 +660,7 @@ final class ProfileStore: ObservableObject {
             #endif
             SourceBadgeChoice.store(nil, profile: badgeKey)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
+            LocalThemeFile.remove(viewerKey: badgeKey)
             nativeProfileError = nil; return true
         }
         catch { CoreBridge.shared.reportNativeProfileFailure("remove", error: error); nativeProfileError = "Couldn't remove this profile. Tap again to retry."; return false }
@@ -1998,6 +1999,7 @@ final class ProfileStore: ObservableObject {
         SourceBadgeChoice.removeDeleted(deleted, prefix: prefix)
         for id in deleted {
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
+            LocalThemeFile.remove(viewerKey: prefix + id)
         }
     }
 

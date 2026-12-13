@@ -277,7 +277,7 @@ struct VortXiOSApp: App {
                 .environmentObject(VortXSyncManager.shared)
                 // Tint the whole scene so system chrome inside separately-presented sheets (SignIn /
                 // OpenLink) and the ProfileEditor cover renders the app accent, not system blue.
-                .tint(Theme.Palette.accent)
+                .modifier(LocalThemeHost())
         }
     }
 

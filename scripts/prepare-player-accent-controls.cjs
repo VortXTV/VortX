@@ -118,6 +118,8 @@ private struct AccentSpec {
 
     static var accent: Color { current.baseColor }
     static var accentBright: Color { current.brightColor }
+    private struct ImportedPalette { let playerAccent: Color }
+    private static let imported: ImportedPalette? = nil
 
 ${playerThemeProjection}
 
