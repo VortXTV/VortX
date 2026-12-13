@@ -83,10 +83,17 @@ check(pill.includes('.accessibilityLabel(hold.pill.accessibility)'), 'iOS and Ma
 const surface = section(phone, '@MainActor private struct PlayerVideoInteractionSurface: UIViewRepresentable', '#endif');
 for (const contract of ['UILongPressGestureRecognizer', 'hold.minimumPressDuration = PlayerHoldSpeed.pressSeconds',
   'hold.allowableMovement = PlayerHoldSpeed.allowedMovement', 'UITouch.TouchType.indirectPointer',
-  'holdCycle = ownership.claimHold()', 'coordinator.hold?.isEnabled = holdEnabled && !locked', 'coordinator.onHold = onHold']) {
+  'guard let cycle = ownership.claimHold() else { return }', 'coordinator.hold?.isEnabled = holdEnabled && !locked',
+  'coordinator.onHoldBegan = onHoldBegan', 'coordinator.onHoldEnded = onHoldEnded']) {
   check(surface.includes(contract), 'iPhone and iPad hold: ' + contract);
 }
+// A hold the player turned down gives its touch back, so letting go still toggles the controls.
+check(/if onHoldBegan\(\) \{\s*holdCycle = cycle\s*\} else \{\s*ownership\.releaseHold\(cycle\)\s*\}/.test(surface),
+  'iPhone and iPad: a turned-down hold is still a tap');
 check(/PlayerVideoInteractionSurface\([^)]*holdEnabled: holdSpeedConditions\.allowsHold/s.test(phone), 'iPhone and iPad: the hold listens only where it can start');
+const phoneSurfaceUse = section(phone, 'PlayerVideoInteractionSurface(locked:', '.modifier(PlayerKeyboardShortcuts');
+check(phoneSurfaceUse.includes('onHoldBegan: { beginHoldSpeed() }') && phoneSurfaceUse.includes('onHoldEnded: { endHoldSpeed() }'),
+  'iPhone and iPad: the surface hears whether the player took the hold');
 const mac = section(phone, '@MainActor private struct MacPlayerPressSurface: View', '\n}\n');
 check(mac.includes('PlayerPressTracker') && mac.includes('PlayerHoldSpeed.pressSeconds'), 'Mac: a long click holds after the same wait');
 const wheel = section(phone, '@MainActor private struct MacPlayerWheelSeek: NSViewRepresentable', '\n}\n');
