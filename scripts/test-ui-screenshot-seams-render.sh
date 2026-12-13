@@ -25,7 +25,7 @@ function block(source, start) {
 }
 const theme = read('app/SourcesShared/Theme.swift');
 const detail = read('app/SourcesiOS/iOSDetailView.swift');
-const root = read('app/SourcesiOS/iOSRootView.swift');
+const badges = read('app/SourcesShared/SourceRowBadges.swift');
 const tokens = ['enum Palette', 'enum Space', 'enum Radius', 'enum Motion', 'enum Typography']
   .map(start => block(theme, start)).join('\n');
 const homeAtmospherePolicy = block(theme, 'enum HomeAtmospherePolicy {');
@@ -55,6 +55,9 @@ final class ThemeManager: ObservableObject, @unchecked Sendable {
   var onAccent: Color { Color(.sRGB, red: 0.059, green: 0.051, blue: 0.039) }
 }
 enum Theme { ${tokens} }
+${block(theme, '@propertyWrapper\nstruct GlassDeviceTier: DynamicProperty')}
+${block(badges, 'private struct SourceBadgeHighlightedKey: EnvironmentKey {')}
+extension EnvironmentValues { ${block(badges, 'var sourceBadgeHighlighted: Bool {')} }
 ${homeAtmospherePolicy}
 ${components}
 `);

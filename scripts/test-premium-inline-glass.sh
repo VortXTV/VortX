@@ -30,10 +30,11 @@ writeFileSync(`${dir}/ProductionInlineGlass.swift`, `import SwiftUI
 enum Theme {
   ${['enum Palette', 'enum Space', 'enum Radius', 'enum Typography'].map(start => block(theme, start)).join('\n')}
 }
+${block(theme, '@propertyWrapper\nstruct GlassDeviceTier: DynamicProperty')}
 ${block(root, 'private struct iOSLibraryHubCard:').replace('private ', '')}
 ${block(root, 'private struct iOSLibraryHubCardSurface:').replace('private ', '')}
 // Compile the actual native Section modifier propagation without launching a native Form host.
-struct ProductionSettingsSectionHost {
+@MainActor struct ProductionSettingsSectionHost {
   var usesWideSettingsLayout = true
   ${block(settings, 'private var settingsRowInsets:').replace('private ', '')}
   ${block(settings, 'private func styledSettingsSection<').replace('private ', '')}
