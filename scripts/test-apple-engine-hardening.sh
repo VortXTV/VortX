@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Offline. Retain the synthetic kit for separate archive and disclosure checks
 # only when VORTX_APPLE_FIXTURE_ROOT names a fresh absolute directory.
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "Apple synthetic fixture stopped at line $LINENO." >&2' ERR
 export LC_ALL=C
 umask 077
 scripts="$(cd "$(dirname "$0")" && pwd -P)"
@@ -82,7 +83,8 @@ while read -r triple sdk platform floor slice section; do
     grep -q '_fixture_local' "$out/before.nm"
     xcrun nm -ap "$after" > "$out/after.nm"
     if grep -Eq ' (OSO|SO) |fixture_(local|unlisted|other)' "$out/after.nm"; then exit 1; fi
-    xcrun nm -m "$after" | awk '/non-external / && $NF !~ /^[Ll](tmp|BB|BE)[0-9_]+$/ {exit 1}'
+    reject apple_check_stripped "$before" object
+    xcrun nm -m "$after" | awk '/non-external / && $NF !~ /^([Ll](tmp|BB|BE)[0-9_]+|l[0-9][0-9][0-9]+)$/ {exit 1}'
     xcrun nm -gjU "$after" | sort > "$out/actual"
     sort "$root/private/$section.exports" > "$out/expected"
     cmp "$out/expected" "$out/actual"

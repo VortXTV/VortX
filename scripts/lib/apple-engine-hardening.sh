@@ -54,10 +54,14 @@ apple_check_exports() { # Mach-O object or archive, exact linker names
 
 apple_check_stripped() {
     xcrun nm -ap "$1" | awk '/ (OSO|SO) / {exit 1}' || return 1
-    xcrun nm -m "$1" | awk '
-        /private external / {exit 1}
-        /non-external / && $NF !~ /^[Ll](tmp|BB|BE)[0-9_]+$/ {exit 1}
-    ' || return 1
+    # Darwin strip retains anonymous relocation anchors such as l001 in
+    # relocatable objects. Never accept a named local or a private external.
+    xcrun nm -m "$1" | awk -v kind="${2:-executable}" '
+        /private external/ {exit 1}
+        /non-external / && $NF !~ /^[Ll](tmp|BB|BE)[0-9_]+$/ {
+            if (kind != "object" || $NF !~ /^l[0-9][0-9][0-9]+$/) exit 1
+        }
+    ' || { echo 'Unexpected symbol in stripped Apple input.' >&2; return 1; }
     xcrun otool -l "$1" | awk '$1=="cmd" && $2=="LC_CODE_SIGNATURE" {exit 1} $1=="segname" && $2=="__DWARF" {exit 1}'
 }
 
@@ -86,7 +90,7 @@ apple_engine_localize() { # original archive, fresh slice directory, literal lin
     # Partial links can still carry local names needed for atom boundaries.
     # Strip the staged object only. Keep the original local map for review.
     xcrun strip -x -S "$object" || return 1
-    apple_check_exports "$object" "$exports" && apple_check_stripped "$object" || return 1
+    apple_check_exports "$object" "$exports" && apple_check_stripped "$object" object || return 1
     before="$(apple_text_size "$keep")" && after="$(apple_text_size "$object")" || return 1
     [[ "$before" == "$after" ]] || return 1
     ZERO_AR_DATE=1 xcrun libtool -static -o "$out/libvortx_ffi.a" "$object" || return 1
