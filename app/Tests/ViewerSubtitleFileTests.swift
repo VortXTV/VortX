@@ -389,7 +389,7 @@ private func storedZip() -> Data {
 /// iPhone and iPad: when the player has no title to open a dropped file for, it removes the app's own copy before
 /// giving up, and never reaches `open` with it.
 private func unopenedDropIsDiscarded(_ iOS: String) -> Bool {
-    let open = declaration(iOS, "private func openViewerSubtitleFile(_ url: URL?) {")
+    let open = declaration(iOS, "private func openViewerSubtitleFile(_ url: URL?)")
     guard let bail = open.range(of: "let loadLifetime = player.captureSubtitleContributionLoad(for: load) else {"),
           let close = open.range(of: "\n        }\n", range: bail.upperBound..<open.endIndex),
           let read = open.range(of: "ViewerSubtitleFile.open(url") else { return false }
