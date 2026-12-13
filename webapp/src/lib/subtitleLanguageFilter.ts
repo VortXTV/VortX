@@ -24,23 +24,26 @@ const UNTAGGED: ReadonlySet<string> = new Set(["", "und", "unknown"]);
 
 /** The base language of a tag: lower case, region dropped, a known three letter code or name read as its two
  *  letter code ("FR-ca" and "fre" are both "fr"). */
-function baseLanguage(tag: string): string {
+export function baseLanguage(tag: string): string {
+  if (typeof tag !== "string") return "";
   const base = tag.trim().toLowerCase().replace(/_/g, "-").split("-")[0] ?? "";
   return LANGUAGE_ALIASES.get(base) ?? base;
 }
 
-/** The items whose language is the preferred subtitle language, plus every item that names no language. With
- *  the switch off, or no preferred language, the items come back unchanged. */
+/** Filter by both choices but always keep untagged files and tracks the player must retain. */
 export function keepingPreferredSubtitleLanguages<T>(
   items: readonly T[],
   preferredLanguage: string,
   onlyPreferred: boolean,
   language: (item: T) => string,
+  backupLanguage = "",
+  retain?: (item: T, index: number) => boolean,
 ): T[] {
   const preferred = baseLanguage(preferredLanguage);
   if (!onlyPreferred || !preferred) return [...items];
-  return items.filter((item) => {
-    const raw = (language(item) ?? "").trim().toLowerCase();
-    return UNTAGGED.has(raw) || baseLanguage(raw) === preferred;
+  const backup = baseLanguage(backupLanguage);
+  return items.filter((item, index) => {
+    const base = baseLanguage(language(item));
+    return UNTAGGED.has(base) || base === preferred || base === backup || !!retain?.(item, index);
   });
 }

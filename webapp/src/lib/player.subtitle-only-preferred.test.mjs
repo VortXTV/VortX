@@ -130,3 +130,47 @@ test("Audio & Subtitles shows the switch with its state and a spoken name", () =
     assert.match(rowHtml, /aria-label="Only show subtitles in my languages"/);
   }
 });
+
+test("two independent local backup pickers offer None, restore the selection and stay out of account settings", () => {
+  const source = stripTypeScriptTypes([
+    viewPart("const LANGS", "const SKIP_STEPS"),
+    viewPart("function group(", "function row("), viewPart("function row(", "function profilesSection("),
+    viewPart("function audioSubtitlesSection(", "function subtitleStyleSection("),
+    viewPart("function segmented(", "function toggle("), viewPart("function toggle(", "/** A -/+ stepper"),
+    viewPart("function langSelect(", "/** The source-type priority list"),
+    viewPart("function wireSettings(", "function setBackupStatus("),
+  ].join("\n"), { mode: "strip" });
+  const { render, wire } = Function("escapeHtml", "TIMING_COPY", "updateSettings", source +
+    ";return {render:audioSubtitlesSection, wire:wireSettings};")(escapeHtml, { S_NAME: "Timing", S_DESCRIPTION: "", S_WEB_EXTRA: "" }, settings.updateSettings);
+  const html = render("en", "fr", "always", true, true, "ja", "hi");
+  const controls = [];
+  for (const [id, code] of [["audio-fallback", "ja"], ["subtitle-fallback", "hi"]]) {
+    const menu = html.match(new RegExp('<select[^>]+id="' + id + '"[^>]*>(.*?)</select>'))?.[1];
+    assert.ok(menu, id);
+    assert.match(menu, /value="">None/);
+    assert.ok(menu.includes('value="' + code + '" selected'));
+    controls.push(Object.assign(new EventTarget(), { dataset: { select: id }, value: code, isConnected: true }));
+  }
+  wire({ querySelectorAll: selector => selector === "select[data-select]" ? controls : [], querySelector: () => null });
+  for (const control of controls) control.dispatchEvent(new Event("change"));
+  const chosen = settings.getSettings();
+  assert.equal(chosen.audioFallbackLang, "ja");
+  assert.equal(chosen.subtitleFallbackLang, "hi");
+  for (const field of ["audioFallbackLang", "subtitleFallbackLang"]) {
+    assert.equal(hostSettingField(field), null);
+    assert.throws(() => validatePlaybackPatch({ [field]: "en" }));
+    assert.equal(settings.canonicalizeSettings({ ...chosen, [field]: [] })[field], "");
+  }
+  assert.doesNotMatch(JSON.stringify(mergeWebappSettingsIntoProfile({}, chosen)), /FallbackLang/);
+});
+
+test("a second subtitle language keeps its aliases, unknown files and a stable unique list", () => {
+  const all = files("en", "fr", "de", "fre", "und", "", "Hindi", "hi-IN");
+  const listed = player.__playerTestHooks.listedSubtitles;
+  settings.updateSettings({ subtitleLang: "fr", subtitleFallbackLang: "hi", subOnlyPreferred: true });
+  assert.deepEqual(listed(all).map(langOf), ["fr", "fre", "und", "", "Hindi", "hi-IN"]);
+  settings.updateSettings({ subtitleFallbackLang: "fr" });
+  assert.deepEqual(listed(all).map(langOf), ["fr", "fre", "und", ""]);
+  settings.updateSettings({ subtitleLang: "", subtitleFallbackLang: "hi" });
+  assert.deepEqual(listed(all), all);
+});

@@ -9,7 +9,7 @@ const hlsMock = `
   state.importStarted = true; await state.gate.promise;
   export const ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
   export default class Hls {
-    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error" };
+    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error", AUDIO_TRACKS_UPDATED: "audio" };
     static isSupported() { return true; }
     constructor() { this.handlers = new Map(); this.starts = 0; this.recovers = 0; this.destroyed = false; state.instances.push(this); }
     loadSource(url) { this.url = url; }
@@ -24,7 +24,7 @@ const mocks = {
   "hls.js": hlsMock,
   "./dom": "export const el = () => globalThis.__playerSourceFence.host;",
   "./store": "export const cwPosition = () => 0; export const recordProgress = (...args) => globalThis.__playerSourceFence.recorded?.push(args); export const captureProgressAdmission = () => () => true;",
-  "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '' });",
+  "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '', ...globalThis.__playerSourceFence.languageOverrides });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
@@ -686,3 +686,138 @@ for (const reason of ["final seconds", "unknown duration", "different length", "
     }
   });
 }
+
+test("HLS chooses a main backup over commentary and default, restores a manual pick by identity, then resets", async () => {
+  state.gate.resolve();
+  state.languageOverrides = { audioLang: "fr", audioFallbackLang: "ja" };
+  const a = "https://media.invalid/first.m3u8", b = "https://media.invalid/second.m3u8";
+  const japanese = { lang: "jpn", name: "Japanese" };
+  const english = { lang: "eng", name: "English", default: true };
+  const commentary = { lang: "fr", name: "Director commentary" };
+  const update = async (rows, selected) => {
+    const hls = state.instances.at(-1);
+    Object.assign(hls, { audioTracks: rows, audioTrack: selected });
+    hls.handlers.get("audio")?.();
+    await Promise.resolve();
+    return hls;
+  };
+  try {
+    await player.play(a, "One", { fallbacks: [a, b] });
+    const first = await update([english, commentary, japanese], 0);
+    assert.equal(first.audioTrack, 2);
+    const stale = state.controls.at(-1).ctx;
+    assert.match(stale.audioMenu().reason, /backup/i);
+    stale.audioMenu().tracks[0].choose();
+    assert.equal(first.audioTrack, 0);
+    await update([japanese, english, { lang: "fr", name: "French" }], 0);
+    assert.equal(first.audioTrack, 1);
+    stale.onTryNextSource();
+    await waitFor(() => state.instances.at(-1) !== first);
+    const second = await update([japanese, commentary, english], 0);
+    assert.equal(second.audioTrack, 2);
+    assert.match(state.controls.at(-1).ctx.audioMenu().reason, /your choice/i);
+    await player.play(a, "Two");
+    const next = await update([english, japanese, { lang: "fra", name: "French" }], 0);
+    assert.equal(next.audioTrack, 2);
+    assert.match(state.controls.at(-1).ctx.audioMenu().reason, /preferred/i);
+  } finally { player.close(); delete state.languageOverrides; }
+});
+
+test("native audio follows the current viewer, respects Original and ignores duplicate or absent backups", async () => {
+  let live = true;
+  const audio = [{ language: "en", enabled: true }, { language: "es", enabled: false }];
+  try {
+    for (const [primary, backup, expected] of [["", "es", 0], ["it", "it", 0], ["it", "", 0], ["it", "es", 1]]) {
+      state.languageOverrides = { audioLang: primary, audioFallbackLang: backup };
+      await player.play("https://media.invalid/test", "Native", { continuity: {
+        current: () => live, minimumHeight: null, automatic: () => true, choose: () => assert.fail(),
+      } });
+      const { video, ctx } = state.controls.at(-1);
+      video.audioTracks = structuredClone(audio);
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.deepEqual(video.audioTracks.map(t => t.enabled), [expected === 0, expected === 1]);
+      const button = ctx.audioMenu().tracks[1 - expected];
+      live = false;
+      button.choose();
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.deepEqual(video.audioTracks.map(t => t.enabled), [expected === 0, expected === 1]);
+      live = true;
+    }
+  } finally { player.close(); delete state.languageOverrides; }
+});
+
+for (const source of ["native", "HLS"]) {
+  test(source + " forced metadata wins over a neutral label, with no match by language or name alone", async () => {
+    state.gate.resolve();
+    state.languageOverrides = { subtitleLang: "fr", subtitleFallbackLang: "ja", subtitlesMode: "forced", subOnlyPreferred: true };
+    try {
+      await player.play(source === "HLS" ? "https://media.invalid/signs.m3u8" : "https://media.invalid/signs.mp4", "Signs");
+      const { video, ctx, hls } = state.controls.at(-1);
+      const decoy = { kind: "subtitles", language: "it", label: "Italian", mode: "disabled" };
+      const actual = { ...decoy, kind: source === "native" ? "forced" : "subtitles" };
+      const full = { kind: "subtitles", language: "fr", label: "French", mode: "showing" };
+      video.textTracks.push(decoy, full, actual);
+      if (hls) hls.subtitleTracks = [
+        { forced: true, trackNode: { track: actual } },
+        { forced: false, trackNode: { track: decoy } },
+        { forced: true, trackNode: { track: { ...full } } },
+      ];
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.deepEqual(video.textTracks.map(t => t.mode), ["disabled", "disabled", "showing"]);
+      assert.match(ctx.subtitleMenu().reason, /forced/i);
+      ctx.onSelectSubtitle(null);
+      video.dispatchEvent(new Event("loadedmetadata"));
+      assert.equal(actual.mode, "disabled");
+      const kept = ctx.subtitleMenu().tracks;
+      assert.deepEqual(kept, [full, actual]);
+      assert.equal(kept[1], actual);
+      assert.equal(kept.includes(decoy), false);
+    } finally { player.close(); delete state.languageOverrides; }
+  });
+}
+
+test("an admitted 1080p retry keeps manual track choices by identity without bypassing the source chooser", async () => {
+  const fallbacks = ["https://media.invalid/guarded", "https://media.invalid/mirror"];
+  const sourceFacts = new Map(fallbacks.map(url => [url, { resolution: 1080, p2p: false }]));
+  const audio = label => ({ language: "en", label, enabled: label === "Main" });
+  const caption = language => ({ language, label: language, kind: "captions", mode: "disabled" });
+  state.languageOverrides = { audioLang: "en", subtitleLang: "fr", subtitlesMode: "always" };
+  let holds = 0, owner = true;
+  window.setInterval = setInterval;
+  window.clearInterval = clearInterval;
+  try {
+    await player.play(fallbacks[0], "Episode", {
+      fallbacks, sourceFacts, continuity: {
+        language: "en", minimumHeight: 1080, minimumFloor: 1080, current: () => owner, automatic: () => true,
+        measured: () => {}, choose: () => { holds++; }, audioChanged: () => assert.fail("same language"),
+      },
+    });
+    const first = state.controls.at(-1);
+    Object.assign(first.video, { videoWidth: 1920, videoHeight: 1080, currentTime: 12,
+      audioTracks: [audio("Main"), audio("Alternate")], textTracks: [caption("fr"), caption("es")] });
+    first.video.dispatchEvent(new Event("loadedmetadata"));
+    first.video.dispatchEvent(new Event("playing"));
+    first.ctx.audioMenu().tracks[1].choose();
+    first.ctx.onSelectSubtitle(first.video.textTracks[1]);
+    state.languageOverrides.subOnlyPreferred = true;
+    first.video.dispatchEvent(new Event("error"));
+    const second = state.controls.at(-1);
+    assert.equal(second.video.src, fallbacks[1]);
+    Object.assign(second.video, { videoWidth: 1920, videoHeight: 1080,
+      audioTracks: [audio("Alternate"), audio("Main")], textTracks: [caption("es"), caption("fr")] });
+    second.video.dispatchEvent(new Event("loadedmetadata"));
+    second.video.dispatchEvent(new Event("playing"));
+    assert.equal(second.video.currentTime, 12);
+    assert.equal(holds, 0);
+    assert.deepEqual(second.video.audioTracks.map(t => t.enabled), [true, false]);
+    assert.deepEqual(second.video.textTracks.map(t => t.mode), ["showing", "disabled"]);
+    assert.equal(second.ctx.subtitleMenu().tracks[0], second.video.textTracks[0]);
+    second.ctx.onTryNextSource();
+    assert.equal(holds, 1, "an explicit source change still returns to the chooser");
+    owner = false;
+    second.ctx.onSelectSubtitle(null);
+    assert.equal(second.video.textTracks[0].mode, "showing");
+  } finally {
+    player.close(); delete state.languageOverrides; delete window.setInterval; delete window.clearInterval;
+  }
+});

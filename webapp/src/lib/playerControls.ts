@@ -107,6 +107,8 @@ export interface PlayerControlsCtx {
    *  cancelled or that were skipped. Absent: these controls keep their own. */
   autoSkipMemory?: { get(): AutoSkipState; set(state: AutoSkipState): void };
   onSelectSubtitle: (track: TextTrack | null) => void;
+  audioMenu?: () => { tracks: { label: string; active: boolean; choose: () => void }[]; reason: string };
+  subtitleMenu?: () => { tracks: TextTrack[]; reason: string };
   /** The subtitle timing for the Timing group: the machine, its status line and the app file it times. */
   timing?: () => TimingSnapshot | null;
   /** Ask for a timing change from the Timing group or a tool; false when nothing changed. */
@@ -617,7 +619,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     openMenu = null;
     timing.menuClosed();
   };
+  let audioChoices: (() => void)[] = [];
+  let subtitleChoices: TextTrack[] = [];
+  const explanation = (reason?: string) => reason ? `<div class="pl-menu-empty">${escapeHtml(reason)}</div>` : "";
   const buildSettingsMenu = () => {
+    const focused = focusedItem(settingsMenu);
     const sections: string[] = [];
     // Quality (hls levels). -1 == Auto. levels[].height gives the resolution.
     const levels = (hls?.levels ?? []) as Array<{ height?: number; bitrate?: number }>;
@@ -632,12 +638,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       );
       sections.push(`<div class="pl-menu-h">Quality</div>${menuItems(rows, "player-quality")}`);
     }
-    // Audio tracks (hls). Only when there's a real choice.
-    const audio = (hls?.audioTracks ?? []) as Array<{ name?: string; lang?: string }>;
-    if (audio.length > 1 && hls) {
-      const curA = hls.audioTrack;
-      const rows = audio.map((a, i) => ({ label: a.name || a.lang || `Audio ${i + 1}`, value: String(i), active: curA === i }));
-      sections.push(`<div class="pl-menu-h">Audio</div>${menuItems(rows, "player-audio")}`);
+    const audio = ctx.audioMenu?.();
+    if (audio) {
+      audioChoices = audio.tracks.map(track => track.choose);
+      const rows = audio.tracks.map(({ label, active }, i) => ({ label, active, value: String(i) }));
+      sections.push(`<div class="pl-menu-h">Audio</div>${explanation(audio.reason)}${menuItems(rows, "player-audio")}`);
     }
     // Speed (always available).
     const rate = video.playbackRate || 1;
@@ -651,6 +656,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const sleepRows = SLEEPS.map((s) => ({ label: s.label, value: String(s.mins), active: sleepMins === s.mins }));
     sections.push(`<div class="pl-menu-h">Sleep Timer</div>${menuItems(sleepRows, "player-sleep")}`);
     settingsMenu.innerHTML = sections.join("");
+    refocus(settingsMenu, focused);
   };
   const buildSubsMenu = () => {
     const focused = focusedItem(subsMenu);
@@ -660,7 +666,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (!timing.afterRender()) refocus(subsMenu, focused);
       return;
     }
-    const tracks = Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
+    const selection = ctx.subtitleMenu?.();
+    const tracks = selection?.tracks ?? Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
+    subtitleChoices = tracks;
     const anyShowing = tracks.some((t) => t.mode === "showing");
     const rows = [{ label: "Off", value: "-1", active: !anyShowing }].concat(
       tracks.map((t, i) => ({ label: t.label || (t.language || `Track ${i + 1}`).toUpperCase(), value: String(i), active: t.mode === "showing" })),
@@ -678,7 +686,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       ? `<button class="pl-menu-item" role="menuitem" data-action="player-subtitle-file">${escapeHtml(TIMING_COPY.R_ADD_FILE)}</button>`
       : "";
     subsMenu.innerHTML =
-      `<div class="pl-menu-h">Subtitles</div>${tracks.length ? menuItems(rows, "player-subtitle") : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
+      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${menuItems(rows, "player-subtitle")}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
       timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}`;
@@ -787,15 +795,16 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (action === "player-quality" && hls) {
       hls.currentLevel = Number(value);
       buildSettingsMenu();
-    } else if (action === "player-audio" && hls) {
-      hls.audioTrack = Number(value);
+    } else if (action === "player-audio") {
+      audioChoices[Number(value)]?.();
       buildSettingsMenu();
     } else if (action === "player-speed") {
       video.playbackRate = Number(value);
       buildSettingsMenu();
     } else if (action === "player-subtitle") {
-      const tracks = Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
-      ctx.onSelectSubtitle(tracks[Number(value)] ?? null);
+      const track = subtitleChoices[Number(value)];
+      if (value === "-1") ctx.onSelectSubtitle(null);
+      else if (track && Array.from(video.textTracks).includes(track)) ctx.onSelectSubtitle(track);
       closeMenus();
     } else if (action === "player-subtitle-file") {
       closeMenus();

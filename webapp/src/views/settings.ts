@@ -146,7 +146,7 @@ export function renderSettings(target: HTMLElement): void {
       ${streamsSection(s)}
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
-      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred)}
+      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred, s.audioFallbackLang, s.subtitleFallbackLang)}
       ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge, s.subBrightness)}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
@@ -514,6 +514,8 @@ function audioSubtitlesSection(
   mode: SubtitlesMode,
   autoTiming: boolean,
   onlyPreferred: boolean,
+  audioFallback = "",
+  subtitleFallback = "",
 ): string {
   // Order and ids follow TrackPreferences.ForcedPolicy (off / forced / always). "Always" is what the webapp
   // used to call "on".
@@ -523,16 +525,18 @@ function audioSubtitlesSection(
     { value: "always", label: "Always", on: mode === "always" },
   ], "subtitles-mode", "mode");
   const body =
-    row("Audio language", langSelect("audio-lang", audioLang, "Original")) +
-    row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None")) +
+    row("Audio language", langSelect("audio-lang", audioLang, "Original", "Audio language")) +
+    row("Backup audio language", langSelect("audio-fallback", audioFallback, "None", "Backup audio language")) +
+    row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None", "Subtitle language")) +
+    row("Backup subtitle language", langSelect("subtitle-fallback", subtitleFallback, "None", "Backup subtitle language")) +
     row("Subtitles", subMode) +
     row("Only show subtitles in my languages",
       toggle("toggle-sub-only-preferred", onlyPreferred, false, "Only show subtitles in my languages"),
-      "Hides subtitles in other languages from the player's list. Subtitles that name no language always stay.") +
+      "Keeps both languages, the selected track, forced captions, unlabelled tracks and your files.") +
     // Stored on this device only. The web player cannot check timing itself yet, so the extra line says
     // where the hand timing is instead (design S1 and S5).
     row(TIMING_COPY.S_NAME, toggle("toggle-sub-timing", autoTiming), TIMING_COPY.S_DESCRIPTION, TIMING_COPY.S_WEB_EXTRA);
-  return group("Audio & Subtitles", body, "Preferred languages are requested when a source offers multiple tracks.");
+  return group("Audio & Subtitles", body, "Choose a first language to use its backup on this device. Original keeps the source’s audio choice.");
 }
 
 function subtitleStyleSection(
@@ -669,12 +673,12 @@ function secretField(id: string, key: string, value: string, placeholder: string
   </span>`;
 }
 
-function langSelect(id: string, value: string, defaultLabel: string): string {
+function langSelect(id: string, value: string, defaultLabel: string, name: string): string {
   const opts = LANGS.map((l) => {
     const label = l.code === "" ? defaultLabel : l.name;
     return `<option value="${l.code}"${l.code === value ? " selected" : ""}>${label}</option>`;
   }).join("");
-  return `<select class="settings-select" id="${id}" data-select="${id}">${opts}</select>`;
+  return `<select class="settings-select" id="${id}" aria-label="${name}" data-select="${id}">${opts}</select>`;
 }
 
 /** The source-type priority list (highest first), each row with up/down controls. */
@@ -920,7 +924,10 @@ function wireSettings(target: HTMLElement): void {
     input.addEventListener("change", () => changeTint(input.dataset.colour, input.value)));
   target.querySelectorAll<HTMLSelectElement>("select[data-select]").forEach((sel) => {
     sel.addEventListener("change", () => {
-      if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });
+      if (!sel.isConnected) return;
+      if (sel.dataset.select === "audio-fallback") updateSettings({ audioFallbackLang: sel.value });
+      else if (sel.dataset.select === "subtitle-fallback") updateSettings({ subtitleFallbackLang: sel.value });
+      else if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });
       else if (sel.dataset.select === "subtitle-lang") updateSettings({ subtitleLang: sel.value });
       else if (sel.dataset.select === "trailer-lang") updateSettings({ trailerLanguage: canonTrailerLanguage(sel.value) });
     });

@@ -65,7 +65,7 @@ class FakeVideo extends EventTarget {
   pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new Event("pause")); }
 }
 
-function mount({ segments = [], paused = false, duration = 3000 } = {}) {
+function mount({ segments = [], paused = false, duration = 3000, context = {} } = {}) {
   timers = new Map();
   now = NOW;
   store.delete("vortx.web.player.volume.v2");
@@ -74,7 +74,7 @@ function mount({ segments = [], paused = false, duration = 3000 } = {}) {
   const video = new FakeVideo();
   video.paused = paused;
   video.duration = duration;
-  const controller = mountControls(host, video, { title: "Clock", skipStep: 10, skipSegments: segments, onSelectSubtitle() {} });
+  const controller = mountControls(host, video, { title: "Clock", skipStep: 10, skipSegments: segments, onSelectSubtitle() {}, ...context });
   const stage = host.querySelector("#pl-stage");
   return {
     host, video, controller, stage,
@@ -398,4 +398,32 @@ test("the wheel seeks by the skip step, Shift and the wheel changes the volume, 
   live.wheel({ deltaY: -100, shiftKey: true });
   assert.equal(live.video.volume, 0.55, "but the volume still changes");
   live.dispose();
+});
+
+test("track menus explain the applied rule and choose the displayed track even when rows are filtered", () => {
+  const manual = { label: "Selected", kind: "captions", language: "hi", mode: "showing" };
+  const other = { label: "Hidden", kind: "subtitles", language: "de", mode: "disabled" };
+  let chosen, audio;
+  const ui = mount({ context: {
+    audioMenu: () => ({ reason: "Backup audio language", tracks: [
+      { label: "EN", active: false, choose: () => { audio = "en"; } },
+      { label: "ES", active: true, choose: () => { audio = "es"; } },
+    ] }),
+    subtitleMenu: () => ({ reason: "Your choice", tracks: [manual] }),
+    onSelectSubtitle: track => { chosen = track; }, onSubtitleFile() {},
+  } });
+  try {
+    ui.video.textTracks = [other, manual];
+    ui.host.querySelector("#pl-settings-btn").click();
+    assert.match(ui.host.textContent, /Backup audio language/);
+    ui.host.querySelector('[data-action="player-audio"][data-value="0"]').click();
+    assert.equal(audio, "en");
+    ui.host.querySelector("#pl-subs-btn").click();
+    assert.match(ui.host.textContent, /Your choice/);
+    assert.doesNotMatch(ui.host.textContent, /Hidden/);
+    assert.ok(ui.host.querySelector('[data-action="player-subtitle-file"]'));
+    assert.ok(ui.host.querySelector('[data-action="player-subtitle"][data-value="-1"]'));
+    ui.host.querySelector('[data-action="player-subtitle"][data-value="0"]').click();
+    assert.equal(chosen, manual);
+  } finally { ui.dispose(); }
 });
