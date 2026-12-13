@@ -594,18 +594,19 @@ struct CoreMetaDetails: Decodable, Sendable {
     /// meta whose add-on is earliest in the applied order so the detail honors the same priority the
     /// catalog does. With no applied order this is exactly the old `.first` (engine order) behavior, so
     /// English users and un-reordered accounts are unchanged.
-    var meta: CoreMetaItem? {
-        // (addon transport base, meta) for every add-on that returned a ready meta, in engine order.
-        var ready: [(base: String, meta: CoreMetaItem)] = []
+    var meta: CoreMetaItem? { preferredMetadata?.meta }
+
+    private var preferredMetadata: (entry: CoreMetaEntry, meta: CoreMetaItem)? {
+        var ready: [(entry: CoreMetaEntry, meta: CoreMetaItem)] = []
         let disabled = ProfileStore.activeDisabledAddons()
         for entry in metaItems where !disabled.contains(ProfileAddonPreferencesPolicy.identity(entry.request.base)) {
             let display = entry.content?.ready
                 ?? (entry.content?.isLoading == true ? entry.retainedWhileLoading?.ready : nil)
-            if let m = display { ready.append((entry.request.base, m)) }
+            if let m = display { ready.append((entry, m)) }
         }
         guard let first = ready.first else { return nil }
         let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
-        guard !order.isEmpty else { return first.meta }   // no user order -> engine order, unchanged
+        guard !order.isEmpty else { return first }   // no user order -> engine order, unchanged
         var rank: [String: Int] = [:]
         for (i, url) in order.enumerated() where rank[ProfileAddonPreferencesPolicy.identity(url)] == nil {
             rank[ProfileAddonPreferencesPolicy.identity(url)] = i
@@ -613,14 +614,14 @@ struct CoreMetaDetails: Decodable, Sendable {
         // Earliest applied-order add-on wins; add-ons not in the order sort AFTER the ordered ones and keep
         // engine order among themselves (a stable min: equal ranks fall back to the first ready seen).
         let best = ready.min { a, b in
-            switch (rank[ProfileAddonPreferencesPolicy.identity(a.base)], rank[ProfileAddonPreferencesPolicy.identity(b.base)]) {
+            switch (rank[ProfileAddonPreferencesPolicy.identity(a.entry.request.base)], rank[ProfileAddonPreferencesPolicy.identity(b.entry.request.base)]) {
             case let (x?, y?): return x < y
             case (_?, nil):    return true
             case (nil, _?):    return false
             case (nil, nil):   return false
             }
         }
-        return best?.meta ?? first.meta
+        return best ?? first
     }
 
     var selectedMetaID: String? { selected?.metaPath.id }
@@ -700,6 +701,101 @@ struct CoreMetaDetails: Decodable, Sendable {
     }
 
     var watchedIds: Set<String> { Set(watchedVideoIds ?? []) }
+}
+
+extension CoreMetaDetails {
+    /// Manual detail choices only. Never promote a secondary list into the preferred metadata
+    /// used by progress, completion, automatic playback or download season boundaries.
+    func supplementalEpisodes(for requestedID: String, streamID: String? = nil, admitted: Bool) -> [CoreVideo] {
+        guard admitted, !requestedID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let path = selected?.metaPath, path.resource == "meta", path.type == "series",
+              path.id == requestedID,
+              selected?.streamPath == streamID.map({ CoreResourcePath(resource: "stream", type: "series", id: $0) }),
+              let primary = preferredMetadata?.entry,
+              primary.request.path == path, let shell = primary.content?.ready,
+              shell.id == requestedID, shell.type == path.type, shell.videos?.isEmpty != false,
+              shell.behaviorHints?.hasScheduledVideos != true else { return [] }
+
+        let identity = ProfileAddonPreferencesPolicy.identity
+        let primaryBase = identity(primary.request.base)
+        guard !primaryBase.isEmpty else { return [] }
+        let disabled = ProfileStore.activeDisabledAddons()
+        let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
+        let ranked = ProfileAddonPreferencesPolicy.sorted(metaItems, order: order, key: { $0.request.base })
+        for entry in ranked {
+            let base = identity(entry.request.base)
+            guard !base.isEmpty, base != primaryBase, !disabled.contains(base),
+                  entry.request.path == path, let candidate = entry.content?.ready,
+                  candidate.id == requestedID, candidate.type == path.type,
+                  candidate.behaviorHints?.hasScheduledVideos != true,
+                  let videos = candidate.videos, !videos.isEmpty else { continue }
+            guard Self.agreeOnYear(shell.releaseInfo, candidate.releaseInfo),
+                  Self.consistentEpisodes(videos, title: requestedID, preferred: shell, donor: candidate) else { continue }
+            // A subsequent episode page can load artwork and persist launch metadata. Hand it only
+            // the verified routing fields, never the secondary add-on's URLs, text or release date.
+            return videos.orderedBySeasonEpisode.map {
+                CoreVideo(id: $0.id, title: nil, released: nil, overview: nil, thumbnail: nil,
+                          season: $0.season, episode: $0.episode)
+            }
+        }
+        return []
+    }
+
+    private static func agreeOnYear(_ primary: String?, _ secondary: String?) -> Bool {
+        var known: Int?
+        for raw in [primary, secondary].compactMap({ $0 }) {
+            guard raw.utf8.count <= 32 else { return false }
+            let years = raw.components(separatedBy: CharacterSet(charactersIn: "-–—"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard years.count <= 2, years[0].count == 4, let start = Int(years[0]),
+                  (1900...2099).contains(start), known == nil || known == start else { return false }
+            if years.count == 2, !years[1].isEmpty {
+                guard years[1].count == 4, let end = Int(years[1]), (start...2099).contains(end) else { return false }
+            }
+            known = start
+        }
+        return true
+    }
+
+    /// A matching envelope cannot override a contradictory episode ID. Keep opaque IDs opaque,
+    /// but require all known title heads to agree within each namespace throughout the list.
+    private static func consistentEpisodes(_ videos: [CoreVideo], title: String,
+                                           preferred: CoreMetaItem, donor: CoreMetaItem) -> Bool {
+        var heads: [String: Substring] = [:]
+        func matches(_ raw: String, video: CoreVideo? = nil) -> Bool {
+            guard !raw.isEmpty, raw.utf8.count <= 128, raw == raw.trimmingCharacters(in: .whitespacesAndNewlines),
+                  raw.rangeOfCharacter(from: .controlCharacters) == nil else { return false }
+            var parts = raw.split(separator: ":", omittingEmptySubsequences: false)[...]
+            let namespace: String
+            let head: Substring
+            if raw.hasPrefix("tt") {
+                namespace = "tt"
+                head = parts.removeFirst().dropFirst(2)
+            } else if raw.hasPrefix("tmdb:") || raw.hasPrefix("kitsu:") {
+                namespace = String(parts.removeFirst())
+                head = parts.removeFirst()
+            } else {
+                return true
+            }
+            guard !head.isEmpty, head.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  heads[namespace] == nil || heads[namespace] == head else { return false }
+            heads[namespace] = head
+            if parts.isEmpty { return video == nil }
+            guard parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+                  let last = parts.last, let episode = Int(last) else { return false }
+            if namespace == "kitsu", parts.count == 1 { return video == nil || video?.episode == episode }
+            guard parts.count == 2, let season = Int(parts[parts.startIndex]) else { return false }
+            return video == nil || (video?.season == season && video?.episode == episode)
+        }
+        let hints = [preferred.behaviorHints?.defaultVideoId, donor.behaviorHints?.defaultVideoId]
+        guard matches(title), hints.compactMap({ $0 }).allSatisfy({ matches($0) }) else { return false }
+        var ids = Set<String>(), coordinates = Set<[Int]>()
+        return videos.allSatisfy { video in
+            guard let season = video.season, season >= 0, let episode = video.episode, episode > 0 else { return false }
+            return video.id != title && matches(video.id, video: video)
+                && ids.insert(video.id).inserted && coordinates.insert([season, episode]).inserted
+        }
+    }
 }
 
 /// `ResourceLoadable<MetaItem>`, one addon's meta response ({request, content}).

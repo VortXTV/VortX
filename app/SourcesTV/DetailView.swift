@@ -35,6 +35,7 @@ struct DetailView: View {
         let video: CoreVideo
         let episodes: [CoreVideo]
     }
+    @State private var supplementalChoice: SupplementalEpisodeChoices.Selection?
     @State private var randomSeriesPlayRoute: TVRandomSeriesPlayRoute?
     @State private var didRouteRandomSeriesPlay = false
     var initialResumeSeconds: Double? = nil
@@ -213,6 +214,8 @@ struct DetailView: View {
                 } else if let videos = meta.videos, !videos.isEmpty,
                           (effectiveType == "series" || (videos.count > 1 && meta.behaviorHints?.hasScheduledVideos != true)) {
                     seriesPage(meta, videos: videos)
+                } else if effectiveType == "series" {
+                    seriesPage(meta, videos: [])
                 } else {
                     moviePage(meta)
                 }
@@ -234,6 +237,7 @@ struct DetailView: View {
             }
         }
 
+        .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
         // BEGIN RANDOM PICK EPISODE LIFECYCLE
         .sheet(isPresented: randomEpisodePreviewPresented) {
             if let ticket = randomEpisodePreview {
@@ -1343,28 +1347,38 @@ struct DetailView: View {
                              onDetailMove: { direction, region in
                                  handleDetailMove(direction, from: region, using: proxy)
                              })
-                        HStack(spacing: Theme.Space.md) {
-                            Button(action: selectRandomEpisode) {
-                                Label("Random episode", systemImage: "shuffle")
+                        if videos.isEmpty {
+                            SupplementalEpisodeChoices(meta: meta, core: core) { choice in
+                                didRouteRandomSeriesPlay = true
+                                randomPlayIntent?.revoke()
+                                supplementalChoice = choice
                             }
-                            .buttonStyle(ChipButtonStyle())
-                            if let candidate = PlaybackTitleQueuePolicy.Candidate(
-                                contentID: meta.id, type: effectiveType, title: meta.name
-                            ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPlayIntent?.revoke() }) }
-                        }
-                        .padding(.horizontal, Theme.Space.screenEdge)
-                        CoreSeasonedEpisodes(meta: meta, videos: videos,
-                                             orderedEpisodes: ordered,
-                                             watched: watched,
-                                             initialSeason: resumeSeasonHint(ordered: ordered, metaID: meta.id) ?? primary?.video.season,
-                                             initialTraktSessionID: initialTraktNextEpisodeOffer == nil ? nil : initialTraktSessionID,
-                                             initialContinueWatchingIntent: initialTraktNextEpisodeOffer == nil ? nil : initialContinueWatchingIntent,
-                                             initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
-                                             playbackQueueToken: playbackQueueToken,
-                                             onSeasonPickerFocus: {
-                                                 proxy.scrollTo(CoreSeasonedEpisodes.seasonPickerAnchor, anchor: .center)
-                                             })
+                            .padding(.horizontal, Theme.Space.screenEdge)
                             .id("detailContent")
+                        } else {
+                            HStack(spacing: Theme.Space.md) {
+                                Button(action: selectRandomEpisode) {
+                                    Label("Random episode", systemImage: "shuffle")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                                if let candidate = PlaybackTitleQueuePolicy.Candidate(
+                                    contentID: meta.id, type: effectiveType, title: meta.name
+                                ) { PlaybackTitleQueueButton(candidate: candidate, onInteraction: { randomPlayIntent?.revoke() }) }
+                            }
+                            .padding(.horizontal, Theme.Space.screenEdge)
+                            CoreSeasonedEpisodes(meta: meta, videos: videos,
+                                                 orderedEpisodes: ordered,
+                                                 watched: watched,
+                                                 initialSeason: resumeSeasonHint(ordered: ordered, metaID: meta.id) ?? primary?.video.season,
+                                                 initialTraktSessionID: initialTraktNextEpisodeOffer == nil ? nil : initialTraktSessionID,
+                                                 initialContinueWatchingIntent: initialTraktNextEpisodeOffer == nil ? nil : initialContinueWatchingIntent,
+                                                 initialTraktNextEpisodeOffer: initialTraktNextEpisodeOffer,
+                                                 playbackQueueToken: playbackQueueToken,
+                                                 onSeasonPickerFocus: {
+                                                     proxy.scrollTo(CoreSeasonedEpisodes.seasonPickerAnchor, anchor: .center)
+                                                 })
+                                .id("detailContent")
+                        }
                         castSection
                             .onMoveCommand { handleDetailMove($0, from: .lower, using: proxy) }
                         whereToWatchSection
@@ -1392,14 +1406,17 @@ struct DetailView: View {
         // library `times_watched` stays 0. Read-only: fed into WatchedIndex, never a write. Recomputed when the
         // watched set changes (a mark) or the episode list streams in.
         .onAppear {
+            guard !videos.isEmpty else { return }
             WatchedIndex.shared.noteSeriesWatched(meta.id,
                 isFullyWatched: SeriesWatched.isFullyWatched(videos: videos, watched: watched))
         }
         .onChange(of: watched) {
+            guard !videos.isEmpty else { return }
             WatchedIndex.shared.noteSeriesWatched(meta.id,
                 isFullyWatched: SeriesWatched.isFullyWatched(videos: videos, watched: watched))
         }
         .onChange(of: videos) {
+            guard !videos.isEmpty else { return }
             WatchedIndex.shared.noteSeriesWatched(meta.id,
                 isFullyWatched: SeriesWatched.isFullyWatched(videos: videos, watched: watched))
         }
