@@ -11,8 +11,12 @@ import java.util.Locale
  * running instead of starting a cold one (6.7 s of the 7.1 s binge on the owner's Mac was that open).
  *
  * libmpv: `prefetch-playlist`, `keep-open=always` and a `loadfile <url> append`; mpv opens the appended entry
- * once the playing demuxer reaches its end, and a same-URL `loadfile replace` adopts it. Media3: the next
- * MediaItem in the player's playlist, which ExoPlayer preloads, and a playlist transition at the advance.
+ * once the playing demuxer reaches its end, and a same-URL `loadfile replace` adopts it.
+ *
+ * Media3 does not arm yet ([PlayerEngine.supportsNextEpisodePrefetch] stays false on ExoPlayer): a queued next
+ * MediaItem needs its own metadata load and embedded reference capture while the current episode still plays,
+ * and [ExoMetadataInputs] tracks one load, so beginning the next one would drop the current episode's facts.
+ * Media3 opens the captured final URL instead ([media3TransportTarget]).
  */
 internal object BingePrefetchConfig {
     /** The remote switch, the same key on every platform. */
