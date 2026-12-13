@@ -120,6 +120,7 @@ test("Subtitle Style shows a Brightness row with the four levels and the saved o
   const html = render(1, "modern", "white", "outline", "60");
   assert.match(html, /Brightness/);
   for (const id of ["100", "80", "60", "40"]) assert.match(html, new RegExp(`data-action="set-sub-brightness" data-brightness="${id}">${id}%<`));
-  assert.match(html, /class="seg selected" data-action="set-sub-brightness" data-brightness="60"/);
-  assert.equal((html.match(/seg selected" data-action="set-sub-brightness"/g) ?? []).length, 1);
+  assert.match(html, /class="seg selected" aria-pressed="true" data-action="set-sub-brightness" data-brightness="60"/);
+  assert.equal((html.match(/seg selected" aria-pressed="true" data-action="set-sub-brightness"/g) ?? []).length, 1);
+  assert.match(html, /<div class="segmented" role="group" aria-label="Brightness"><button class="seg" aria-pressed="false" data-action="set-sub-brightness"/);
 });

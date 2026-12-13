@@ -324,12 +324,14 @@ function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "
 /** The apps' automatic skip row: Off, or the seconds of real playback before a known intro, recap, preview or
  *  credits segment is skipped. */
 function autoSkipRow(delay: number | undefined): string {
+  const name = "Auto-skip intro, recap & credits";
   const choices = segmented(
     AUTO_SKIP_CHOICES.map((n) => ({ value: String(n), label: n === 0 ? "Off" : `${n}s`, on: delay === n })),
     "set-auto-skip",
     "delay",
+    name,
   );
-  return row("Auto-skip intro, recap & credits", choices,
+  return row(name, choices,
     "Waits for this much playback in a known segment, then skips it. Pausing and buffering do not count down. Off keeps the Skip button.");
 }
 
@@ -338,12 +340,14 @@ function stillWatchingRows(on: boolean, afterEpisodes: number): string {
   const prompt = row("Still watching prompt", toggle("toggle-still-watching", on, false, "Still watching prompt"),
     "Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.");
   if (!on) return prompt;
+  const countName = "Ask after this many episodes";
   const counts = segmented(
     STILL_WATCHING_EPISODE_CHOICES.map((n) => ({ value: String(n), label: String(n), on: afterEpisodes === n })),
     "set-still-watching-after",
     "episodes",
+    countName,
   );
-  return prompt + row("Ask after this many episodes", counts,
+  return prompt + row(countName, counts,
     "Counts episodes that started by themselves, one after another. Any press, click or key starts the count again.");
 }
 
@@ -567,6 +571,7 @@ function subtitleStyleSection(
     SUB_BRIGHTNESS_IDS.map((id) => ({ value: id, label: `${id}%`, on: brightness === id })),
     "set-sub-brightness",
     "brightness",
+    "Brightness",
   );
   const body =
     row("Font", fontSeg) +
@@ -611,14 +616,17 @@ function aboutSection(): string {
 
 // ---- Controls -----------------------------------------------------------------------------------
 
-function segmented(opts: { value: string; label: string; on: boolean }[], action: string, dataKey: string): string {
+/** A row of choices with one on. Each button tells a screen reader whether it is the one that is on, and `label`
+ *  (the row's own name) names the group, so a choice is heard as "5s, Auto-skip intro, recap & credits". */
+function segmented(opts: { value: string; label: string; on: boolean }[], action: string, dataKey: string, label?: string): string {
   const items = opts
     .map(
       (o) =>
-        `<button class="seg${o.on ? " selected" : ""}" data-action="${escapeHtml(action)}" data-${dataKey}="${escapeHtml(o.value)}">${escapeHtml(o.label)}</button>`,
+        `<button class="seg${o.on ? " selected" : ""}" aria-pressed="${o.on ? "true" : "false"}" data-action="${escapeHtml(action)}" data-${dataKey}="${escapeHtml(o.value)}">${escapeHtml(o.label)}</button>`,
     )
     .join("");
-  return `<div class="segmented" role="group">${items}</div>`;
+  const name = label ? ` aria-label="${escapeHtml(label)}"` : "";
+  return `<div class="segmented" role="group"${name}>${items}</div>`;
 }
 
 /** A switch. A locked one (`locked`) shows its state but cannot be pressed; its row says why. `label` gives it its

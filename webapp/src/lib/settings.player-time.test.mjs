@@ -138,7 +138,7 @@ test("Playback shows the time label, clock and hold speed rows with the shared c
     const modes = [["total", C.MODE_TOTAL], ["remaining", C.MODE_REMAINING], ["endsAt", C.MODE_ENDS_AT]];
     for (const [value, name] of modes) {
       const selected = value === mode ? " selected" : "";
-      assert.ok(modeRow.includes(`<button class="seg${selected}" data-action="set-time-label" data-mode="${value}">${escapeHtml(name)}</button>`), `${value} chip`);
+      assert.ok(modeRow.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-time-label" data-mode="${value}">${escapeHtml(name)}</button>`), `${value} chip`);
     }
     const clockRow = rowOf(markup, C.SETTING_CLOCK);
     assert.ok(clockRow.includes(escapeHtml(C.SETTING_CLOCK_DESCRIPTION)));
@@ -148,7 +148,7 @@ test("Playback shows the time label, clock and hold speed rows with the shared c
     assert.ok(speedRow.includes(escapeHtml(C.SETTING_HOLD_SPEED_DESCRIPTION)));
     for (const choice of label.HOLD_SPEED_CHOICES) {
       const selected = choice === speed ? " selected" : "";
-      assert.ok(speedRow.includes(`<button class="seg${selected}" data-action="set-hold-speed" data-speed="${choice}">${label.holdPill(choice).text}</button>`), `${choice} chip`);
+      assert.ok(speedRow.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-hold-speed" data-speed="${choice}">${label.holdPill(choice).text}</button>`), `${choice} chip`);
     }
   }
 });

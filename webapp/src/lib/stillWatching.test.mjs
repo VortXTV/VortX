@@ -227,7 +227,7 @@ test("Playback shows the prompt switch, and the episode count only while the pro
   assert.match(on, /<span>Ask after this many episodes<\/span>/);
   for (const n of [2, 3, 4, 5, 6, 8, 10]) {
     const selected = n === 6 ? " selected" : "";
-    assert.ok(on.includes(`<button class="seg${selected}" data-action="set-still-watching-after" data-episodes="${n}">${n}</button>`), `${n} chip`);
+    assert.ok(on.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-still-watching-after" data-episodes="${n}">${n}</button>`), `${n} chip`);
   }
   const off = playbackSection(false, 10, 0, true, { ...settings.getSettings(), stillWatchingPrompt: false });
   assert.ok(off.includes(`aria-checked="false" aria-label="Still watching prompt"`));

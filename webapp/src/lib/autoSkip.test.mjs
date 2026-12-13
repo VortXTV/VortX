@@ -193,7 +193,7 @@ test("Playback shows the auto-skip choices with the saved one selected, and a pr
   assert.match(markup, /<span>Auto-skip intro, recap &amp; credits<\/span>/);
   for (const [value, label] of [[0, "Off"], [5, "5s"], [10, "10s"], [15, "15s"], [30, "30s"]]) {
     const selected = value === 15 ? " selected" : "";
-    assert.ok(markup.includes(`<button class="seg${selected}" data-action="set-auto-skip" data-delay="${value}">${label}</button>`), `${value} chip`);
+    assert.ok(markup.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-auto-skip" data-delay="${value}">${label}</button>`), `${value} chip`);
   }
 
   const click = Function("actionOf", "getSettings", "commit", "parseAutoSkipDelay", stripTypeScriptTypes(
