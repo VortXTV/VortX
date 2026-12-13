@@ -76,7 +76,16 @@ struct MediaServerRecord: Identifiable, Equatable {
 struct MetaPreview: Equatable, Sendable { let id: String; let type: String }
 enum CinemetaPreviewResolver {
     static func preview(imdb: String, type: String, fallbackTitle: String) async -> MetaPreview? {
-        MetaPreview(id: imdb, type: type)
+        let expire = ServerFixture.edit { state in
+            state.previewTypes.append(type)
+            return state.expireAfterPreview
+        }
+        if let expire {
+            await MainActor.run {
+                if let owner = MediaServerOwner.current { owner.expired(expire) }
+            }
+        }
+        return MetaPreview(id: imdb, type: type)
     }
 }
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) { fatalError("unexpected log") } }
@@ -116,6 +125,10 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         var requests = [URLRequest]()
         var wire = [String]()
         var hold = false
+        var holdLatestUser: String?
+        var latestStatus: [String: Int] = [:]
+        var previewTypes: [String] = []
+        var expireAfterPreview: UUID?
         var held: ServerFixture?
         var revokeOnChunk = false
         var approved: Bool?
@@ -149,10 +162,11 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let snap = Self.edit { state in
             state.requests.append(request)
-            if state.hold { state.held = self }
+            let heldPath = state.holdLatestUser.map { "/Users/\($0)/Items/Latest" }
+            if state.hold || heldPath.map({ request.url?.path.hasSuffix($0) == true }) == true { state.held = self }
             return state
         }
-        guard !snap.hold else { return }
+        guard snap.held !== self else { return }
         if snap.networkError { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)); return }
         respond(snap)
     }
@@ -180,7 +194,8 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         case "Items": body = #"{"Items":[\#(item)]}"#
         default: body = "{}"
         }
-        let code = url.path.contains("/expired/") ? 401 : url.path.contains("/denied/") ? 403 : snap.status
+        let latestStatus = snap.latestStatus.first { url.path.hasSuffix("/Users/\($0.key)/Items/Latest") }?.value
+        let code = url.path.contains("/expired/") ? 401 : url.path.contains("/denied/") ? 403 : (latestStatus ?? snap.status)
         client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data((snap.payload ?? body).utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -331,6 +346,84 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
                     $0.requests[0].value(forHTTPHeaderField: "X-Emby-Token") == token
             }, "retained \(kind) catalogue transport")
         }
+    }
+
+    static func cachedRefusals(_ record: MediaServerRecord) async throws {
+        let sibling = MediaServerRecord(name: "Sibling", kind: .jellyfin, urls: [base], userId: "sibling")
+        for status in [401, 403] {
+            ServerFixture.reset()
+            store.add(record, token: token)
+            store.servers.append(sibling)
+            let model = MediaServerCatalogsModel()
+            model.refresh()
+            await model.fixtureRefresh?.value
+            check(model.rails.map(\.serverID) == [record.id, sibling.id], "both recent rails visible before refresh")
+            let owner = MediaServerOwner.current
+            ServerFixture.reset()
+            ServerFixture.edit {
+                $0.latestStatus[record.userId] = status
+                $0.holdLatestUser = sibling.userId
+            }
+            model.expireFixtureCache()
+            model.refresh()
+            try await wait { ServerFixture.edit { $0.held != nil } }
+            let pending = ServerFixture.edit { state in state.holdLatestUser = nil; return state }
+            let expected: MediaServerCatalogsModel.State = status == 401 ? .reconnect : .denied
+            check(model.rails.map(\.serverID) == [sibling.id] && model.notices.count == 1 &&
+                  model.notices.first?.id == record.id && model.notices.first?.state == expected,
+                  "cached refused rail withdrawn before held sibling returns (\(status))")
+            check(owner == MediaServerOwner.current && owner?.allows(sibling.id) == true &&
+                  store.servers.first?.needsReauth == (status == 401) && pending.requests.count == 2,
+                  "only an expired login requires reconnection, sibling grant remains current")
+            pending.held?.respond(pending)
+            await model.fixtureRefresh?.value
+            check(model.rails.map(\.serverID) == [sibling.id] && model.notices.count == 1 &&
+                  model.notices.first?.state == expected && ServerFixture.edit { $0.requests.count == 3 },
+                  "final shelf retains denial and refreshed sibling without retry")
+        }
+
+        // Deliver the same old denial after a viewer, a grant, or just the request was replaced.
+        for replacement in ["viewer", "grant", "request"] {
+            ServerFixture.reset()
+            store.add(record, token: token)
+            let model = MediaServerCatalogsModel()
+            ServerFixture.edit { $0.hold = true; $0.status = 401 }
+            model.refresh()
+            let oldTask = model.fixtureRefresh
+            try await wait { ServerFixture.edit { $0.held != nil } }
+            let old = ServerFixture.edit { $0 }
+            ServerFixture.reset()
+            switch replacement {
+            case "viewer": CoreBridge.shared.generation = UUID()
+            case "grant": store.add(record, token: token)
+            default: model.clear()
+            }
+            if replacement != "request" {
+                old.held?.respond(old)
+                await oldTask?.value
+                check(store.servers.first?.needsReauth == false, "old refusal cannot revoke a replacement \(replacement)")
+            }
+            model.refresh()
+            await model.fixtureRefresh?.value
+            if replacement == "request" {
+                old.held?.respond(old)
+                await oldTask?.value
+            }
+            check(model.rails.map(\.serverID) == [record.id] && model.notices.isEmpty &&
+                  store.servers.first?.needsReauth == false, "stale denial cannot clear successor shelf (\(replacement))")
+        }
+
+        ServerFixture.reset()
+        store.add(record, token: token)
+        let model = MediaServerCatalogsModel()
+        ServerFixture.edit {
+            $0.payload = #"[{"Name":"Movie or series","ProviderIds":{"Imdb":"tt1234567"}}]"#
+            $0.expireAfterPreview = record.id
+        }
+        model.refresh()
+        await model.fixtureRefresh?.value
+        check(ServerFixture.edit { $0.previewTypes == ["movie"] } && model.rails.isEmpty &&
+              model.notices.first?.state == .reconnect, "revoked movie lookup cannot publish or request series metadata")
     }
 
     static func concurrent(_ record: MediaServerRecord) async throws {
@@ -596,6 +689,7 @@ final class ServerFixture: URLProtocol, @unchecked Sendable {
         let record = MediaServerRecord(name: "Fixture", kind: .jellyfin, urls: [base], userId: "user1")
         try await link()
         try await catalogue(record)
+        try await cachedRefusals(record)
         try await concurrent(record)
         try await play(record)
         try await editions(record)
