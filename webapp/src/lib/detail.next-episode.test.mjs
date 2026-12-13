@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { createFakeDom } from "./fixtures/fakeDom.mjs";
 
 // The web next episode: its sources are found ahead of time when the player asks (never opening a link), used at
 // once when the viewer moves on, and its automatic pick follows the source being watched. Real detail rendering,
@@ -37,20 +38,27 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
-class Element {
-  innerHTML = "";
-  dataset;
-  constructor(dataset = {}) { this.dataset = dataset; }
-  closest() { return this; }
-  querySelector() { return null; }
-}
-globalThis.HTMLElement = Element;
-globalThis.document = { title: "" };
+globalThis.HTMLElement = class extends EventTarget {};
+const dom = createFakeDom({ Base: globalThis.HTMLElement });
+globalThis.document = dom.document;
 // Preparing an episode must never open a link: no request leaves except the add-on stream listing (a fixture).
 globalThis.fetch = async (url) => { throw new Error(`a request left the page: ${url}`); };
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
-const action = (name, data = {}) => handleDetailClick(new Element({ action: name, ...data }));
+/** Press a control with `data`, as a click on it would (the page resolves rows by their data, as it drew them). */
+function action(name, data = {}) {
+  const control = dom.document.createElement("button");
+  control.setAttribute("data-action", name);
+  for (const [key, value] of Object.entries(data)) control.setAttribute(`data-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`, value);
+  return handleDetailClick(control);
+}
+/** A Detail overlay in the document. */
+function newHost() {
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  dom.document.activeElement = dom.document.body;
+  return host;
+}
 const series = { id: "tt7", type: "series", name: "Harbour", videos: [1, 2, 3].map((episode) =>
   ({ id: `tt7:1:${episode}`, season: 1, episode, title: `Episode ${episode}` })) };
 const row = (id, name, extra = {}) => ({ url: `https://media.invalid/${id}/${encodeURIComponent(name)}`, name, ...extra });
@@ -88,7 +96,7 @@ function firstFrame(f, at, width, height) {
 
 test("the player's ask finds the next episode's sources once, opens no link and changes nothing on screen", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
-  const host = new Element();
+  const host = newHost();
   await watchEpisode(host, 1);
   const prepare = f.played[0].options.onPrepareNextEpisode;
   assert.equal(typeof prepare, "function");
@@ -103,14 +111,14 @@ test("the player's ask finds the next episode's sources once, opens no link and 
 
 test("the last episode has no next one to prepare", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
-  await watchEpisode(new Element(), 3);
+  await watchEpisode(newHost(), 3);
   assert.equal(f.played[0].options.onPrepareNextEpisode, undefined);
   closeDetail();
 });
 
 test("moving on to a prepared episode plays it at once, with no second lookup", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"))]);
-  const host = new Element();
+  const host = newHost();
   await watchEpisode(host, 1);
   f.played[0].options.onPrepareNextEpisode(); await flush();
   f.played[0].options.onNextEpisode();
@@ -126,7 +134,7 @@ test("moving on to a prepared episode plays it at once, with no second lookup", 
 test("moving on while the lookup is still out waits for it rather than asking again", async () => {
   const pending = deferred();
   const f = fixture((id) => (id === "tt7:1:2" ? pending.promise : [addon("a", row(id, "A 1080p WEB-DL"))]));
-  await watchEpisode(new Element(), 1);
+  await watchEpisode(newHost(), 1);
   f.played[0].options.onPrepareNextEpisode();
   f.played[0].options.onNextEpisode(); await flush();
   assert.equal(f.calls("tt7:1:2"), 1);
@@ -142,7 +150,7 @@ test("a lookup that found nothing, or one older than thirty minutes, is done aga
   try {
     let empty = true;
     const f = fixture((id) => (id === "tt7:1:2" && empty ? [] : [addon("a", row(id, "A 1080p WEB-DL"))]));
-    await watchEpisode(new Element(), 1);
+    await watchEpisode(newHost(), 1);
     const { onPrepareNextEpisode, onNextEpisode } = f.played[0].options;
     onPrepareNextEpisode(); await flush();
     empty = false;
@@ -160,7 +168,7 @@ test("a lookup that found nothing, or one older than thirty minutes, is done aga
 
 test("every play tells the player each source's label and class", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL"), row(id, "A 720p WEB-DL"))]);
-  await watchEpisode(new Element(), 1);
+  await watchEpisode(newHost(), 1);
   const { fallbacks, sourceFacts } = f.played[0].options;
   assert.equal(fallbacks.length, 2);
   assert.deepEqual(fallbacks.map((url) => sourceFacts.get(url)), [{ resolution: 1080, p2p: false }, { resolution: 720, p2p: false }]);
@@ -172,7 +180,7 @@ test("the next episode keeps the add-on and release being watched, ahead of a hi
     addon("b", row(id, "B 2160p REMUX")),
     addon("a", row(id, "A 1080p WEB-DL", { behaviorHints: { bingeGroup: "a|1080|web" } })),
   ]);
-  const host = new Element();
+  const host = newHost();
   await openDetail(host, [], "series", series.id);
   await action("open-episode", { videoId: "tt7:1:1" }); await flush();
   await action("toggle-sources");
@@ -192,7 +200,7 @@ test("with nothing as good as the source watched, the next episode does not star
   const f = fixture((id) => (id === "tt7:1:1"
     ? [addon("a", row(id, "A 1080p WEB-DL"))]
     : [addon("a", row(id, "A 720p WEB-DL")), addon("b", { infoHash: "0000000000000000000000000000000000000002", fileIdx: 0, name: "B 2160p WEB-DL" })]));
-  const host = new Element();
+  const host = newHost();
   await watchEpisode(host, 1);
   firstFrame(f, 0, 1920, 1080);
   f.played[0].options.onNextEpisode(); await flush();
@@ -215,7 +223,7 @@ test("a next episode started on its own falls back only to sources that qualify"
   const f = fixture((id) => (id === "tt7:1:1"
     ? [addon("a", row(id, "A 1080p WEB-DL"))]
     : [addon("a", row(id, "A 1080p WEB-DL")), addon("b", row(id, "B 720p WEB-DL")), addon("c", row(id, "C 2160p WEB-DL"))]));
-  await watchEpisode(new Element(), 1);
+  await watchEpisode(newHost(), 1);
   firstFrame(f, 0, 1920, 1080);
   f.played[0].options.onNextEpisode(); await flush();
   const { fallbacks, sourceFacts } = f.played[1].options;
@@ -226,7 +234,7 @@ test("a next episode started on its own falls back only to sources that qualify"
 
 test("an automatic source that plays a lower picture than its label never lowers what the next episode follows", async () => {
   const f = fixture((id) => [addon("a", row(id, "A 1080p WEB-DL")), addon("b", row(id, "B 720p WEB-DL"))]);
-  await watchEpisode(new Element(), 1);
+  await watchEpisode(newHost(), 1);
   firstFrame(f, 0, 1920, 1080);
   f.played[0].options.onNextEpisode(); await flush();
   // Episode 2 starts on its own and its first frame is a lower picture than the 1080p it claimed.
@@ -234,5 +242,54 @@ test("an automatic source that plays a lower picture than its label never lowers
   f.played[1].options.onNextEpisode(); await flush();
   assert.equal(f.played[2].url, "https://media.invalid/tt7:1:3/A%201080p%20WEB-DL");
   assert.ok(!f.played[2].options.fallbacks.some((url) => url.includes("B%20720p")));
+  closeDetail();
+});
+
+test("a fallback the player moved to after the viewer's pick played is not their pick: it never lowers the next episode's floor", async () => {
+  const f = fixture((id) => (id === "tt7:1:2"
+    ? [addon("a", row(id, "A 720p WEB-DL"))]
+    : [addon("a", row(id, "A 1080p WEB-DL"), row(id, "A 720p WEB-DL"))]));
+  await watchEpisode(newHost(), 1);
+  const { url, options } = f.played[0];
+  assert.equal(url, "https://media.invalid/tt7:1:1/A%201080p%20WEB-DL");
+  options.onSourceOutcome(url, { kind: "played", width: 1920, height: 1080 });
+  // Minutes in the 1080p source fails, and the player falls back to the 720p row of the same add-on.
+  const fallback = options.fallbacks.find((candidate) => candidate.includes("A%20720p"));
+  options.onSourceOutcome(fallback, { kind: "played", width: 1280, height: 720 });
+  options.onNextEpisode(); await flush();
+  assert.equal(f.played.length, 1, "episode 2's only source is below the 1080p the viewer chose, so it does not start on its own");
+  closeDetail();
+});
+
+test("the held note belongs to the episode it was held on: opening another episode clears it", async () => {
+  const f = fixture((id) => (id === "tt7:1:1"
+    ? [addon("a", row(id, "A 1080p WEB-DL"))]
+    : [addon("a", row(id, "A 720p WEB-DL"))]));
+  const host = newHost();
+  await watchEpisode(host, 1);
+  firstFrame(f, 0, 1920, 1080);
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.match(host.innerHTML, /did not start on its own/);
+  await action("open-episode", { videoId: "tt7:1:3" }); await flush();
+  assert.match(host.innerHTML, /Episode 3/);
+  assert.doesNotMatch(host.innerHTML, /did not start on its own/, "episode 3 was never held");
+  closeDetail();
+});
+
+test("a slower lookup for the episode before cannot replace the prepared episode's sources once they are shown", async () => {
+  const slow = deferred();
+  let refreshing = false;
+  const f = fixture((id) => (id === "tt7:1:1" && refreshing ? slow.promise : [addon("a", row(id, "A 1080p WEB-DL"))]));
+  const host = newHost();
+  await watchEpisode(host, 1);
+  f.played[0].options.onPrepareNextEpisode(); await flush();
+  // The viewer asks for episode 1's sources again; that lookup is still out when episode 2 is moved on to.
+  refreshing = true;
+  void action("refresh-sources"); await flush();
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.played[1].url, "https://media.invalid/tt7:1:2/A%201080p%20WEB-DL");
+  slow.resolve([addon("a", row("tt7:1:1", "A 1080p WEB-DL"))]); await flush(); await flush();
+  await action("play-best");
+  assert.equal(f.played.at(-1).url, "https://media.invalid/tt7:1:2/A%201080p%20WEB-DL", "Watch still plays episode 2");
   closeDetail();
 });
