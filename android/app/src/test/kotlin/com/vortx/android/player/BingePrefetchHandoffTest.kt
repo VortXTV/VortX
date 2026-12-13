@@ -285,6 +285,17 @@ class BingePrefetchHandoffTest {
         assertTrue(lines[1], lines[1].contains("prefetch=not-armed"))
     }
 
+    @Test fun `the ledger times the open from loadfile for the prefetch label`() {
+        var now = 100L
+        val ledger = PlayerLoadTimingLedger { now }
+        assertNull(ledger.sinceIssueMs())
+        ledger.begin(1L, "https://addon.example/e2", 0L)
+        now = 350L
+        assertEquals(250L, ledger.sinceIssueMs())
+        ledger.clear()
+        assertNull(ledger.sinceIssueMs())
+    }
+
     @Test fun `a verdict noted before the bind is kept for the staged load`() {
         val lines = mutableListOf<String>()
         val recorder = BingeHandoffRecorder<Int>(nowMs = { 1_000L }, label = { "t$it" }, emit = { lines += it })
