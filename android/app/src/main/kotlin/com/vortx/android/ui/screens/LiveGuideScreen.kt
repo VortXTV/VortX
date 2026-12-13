@@ -126,12 +126,15 @@ fun LiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel)
             }
         }
         due?.let { (reminder, at) ->
-            LiveReminderBanner(reminder, at, Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.xs).fillMaxWidth()) {
-                Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                    live.dismissReminder(reminder)
-                    channels.firstOrNull { it.key == reminder.channelKey }?.let(onOpen)
-                })
-                Chip(stringResource(R.string.live_dismiss), selected = false, onClick = { live.dismissReminder(reminder) })
+            val available = channels.any { it.key == reminder.channelKey }
+            LiveReminderBanner(reminder, at, Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.xs).fillMaxWidth(),
+                available = available) {
+                if (available) {
+                    Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
+                        live.watchReminder(reminder) { key -> channels.firstOrNull { it.key == key } }?.let(onOpen)
+                    })
+                }
+                Chip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
             }
         }
         if (channels.isNotEmpty() && shown.isEmpty()) {

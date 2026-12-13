@@ -18,6 +18,8 @@
     <string name="live_on_now">On now</string>
     <!-- Reminder banner: "BBC One at 9:00 pm". -->
     <string name="live_reminder_channel_time">%1$s at %2$s</string>
+    <!-- Reminder banner when the reminded channel is not listed right now, so only Dismiss is offered. -->
+    <string name="live_channel_unavailable">This channel is not available right now</string>
     <string name="live_channel_number">Channel number</string>
     <string name="live_channel_number_description">Channel %1$d</string>
     <string name="live_no_channel">No channel %1$d</string>

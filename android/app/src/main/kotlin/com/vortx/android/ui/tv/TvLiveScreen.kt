@@ -170,12 +170,14 @@ private fun TvLiveContent(
             if (due != null) {
                 val (reminder, now) = due
                 item(key = "live-reminder") {
-                    LiveReminderBanner(reminder, now, Modifier.padding(horizontal = TvDimens.edge).fillMaxWidth()) {
-                        TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                            live.dismissReminder(reminder)
-                            byKey[reminder.channelKey]?.let(onItem)
-                        })
-                        TvFilterChip(stringResource(R.string.live_dismiss), selected = false, onClick = { live.dismissReminder(reminder) })
+                    val available = byKey.containsKey(reminder.channelKey)
+                    LiveReminderBanner(reminder, now, Modifier.padding(horizontal = TvDimens.edge).fillMaxWidth(), available = available) {
+                        if (available) {
+                            TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
+                                live.watchReminder(reminder) { byKey[it] }?.let(onItem)
+                            })
+                        }
+                        TvFilterChip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
                     }
                 }
             }

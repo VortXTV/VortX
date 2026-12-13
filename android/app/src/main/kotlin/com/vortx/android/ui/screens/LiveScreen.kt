@@ -130,12 +130,14 @@ private fun LiveContent(
         if (due != null) {
             val (reminder, now) = due
             item(key = "live-reminder") {
-                LiveReminderBanner(reminder, now, Modifier.padding(horizontal = VortXTheme.spacing.edge).fillMaxWidth()) {
-                    Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                        live.dismissReminder(reminder)
-                        byKey[reminder.channelKey]?.let(open)
-                    })
-                    Chip(stringResource(R.string.live_dismiss), selected = false, onClick = { live.dismissReminder(reminder) })
+                val available = byKey.containsKey(reminder.channelKey)
+                LiveReminderBanner(reminder, now, Modifier.padding(horizontal = VortXTheme.spacing.edge).fillMaxWidth(), available = available) {
+                    if (available) {
+                        Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
+                            live.watchReminder(reminder) { byKey[it] }?.let(open)
+                        })
+                    }
+                    Chip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
                 }
             }
         }

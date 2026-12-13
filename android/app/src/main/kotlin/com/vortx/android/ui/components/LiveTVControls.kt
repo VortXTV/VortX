@@ -72,7 +72,9 @@ fun liveChannelItems(rows: List<Catalog>): Map<String, MetaItem> {
 @Composable
 fun rememberLiveTVPreferences(): LiveTVPreferences {
     val context = LocalContext.current.applicationContext
-    return remember { LiveTVPreferences.shared(context) }
+    // Read again on every Live screen: the device owner may have changed (another account, or a sign-out) since
+    // the memory was read, and another owner's lists must not show.
+    return remember { LiveTVPreferences.shared(context).also { it.refresh() } }
 }
 
 /** Digits typed on a remote's number keys, and the channel they open after a pause (or at once when unambiguous). */
@@ -173,6 +175,7 @@ fun rememberDueReminder(live: LiveTVPreferences): Pair<LiveReminder, Long>? {
     LaunchedEffect(Unit) {
         while (true) {
             now = System.currentTimeMillis()
+            live.refresh(now)
             delay(BANNER_TICK_MS)
         }
     }
@@ -183,9 +186,17 @@ fun rememberDueReminder(live: LiveTVPreferences): Pair<LiveReminder, Long>? {
 /**
  * The banner for a reminded programme, from two minutes before it starts until it ends. In-app only, so no
  * notification permission. TalkBack reads it once as it appears; [actions] holds the Watch and Dismiss buttons.
+ * [available] says whether the channel is listed right now (its catalog may still be loading, or its add-on was
+ * removed): when it is not, the banner says so and the screen offers only Dismiss.
  */
 @Composable
-fun LiveReminderBanner(reminder: LiveReminder, nowMs: Long, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit) {
+fun LiveReminderBanner(
+    reminder: LiveReminder,
+    nowMs: Long,
+    modifier: Modifier = Modifier,
+    available: Boolean = true,
+    actions: @Composable RowScope.() -> Unit,
+) {
     val colors = VortXTheme.colors
     val time = remember(reminder.startMs) { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(reminder.startMs)) }
     Row(
@@ -203,6 +214,10 @@ fun LiveReminderBanner(reminder: LiveReminder, nowMs: Long, modifier: Modifier =
             Text(reminder.title, style = VortXTheme.type.cardTitle.copy(color = colors.textPrimary), maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(stringResource(R.string.live_reminder_channel_time, reminder.channelName, time),
                 style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!available) {
+                Text(stringResource(R.string.live_channel_unavailable),
+                    style = VortXTheme.type.label.copy(color = colors.textTertiary), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
         actions()
     }

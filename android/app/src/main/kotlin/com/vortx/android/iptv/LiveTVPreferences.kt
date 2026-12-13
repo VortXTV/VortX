@@ -2,7 +2,9 @@ package com.vortx.android.iptv
 
 import android.content.Context
 import android.view.KeyEvent
+import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,7 +15,8 @@ import org.json.JSONObject
 // The Live TV memory each profile keeps on this device: favourite channels, the last ten channels opened (and so
 // the previous channel), and reminders for programmes in the guide. The same rules, limits and storage keys as
 // Apple (LiveTVPreferences.swift) and the web (liveGuide.ts). Nothing here syncs: it lives in its own
-// preferences file, which the settings backup does not list.
+// preferences file, which the settings backup does not list and Android backup and device transfer leave out.
+// The owner profile has the same id in every account, so the memory also names the device owner it belongs to.
 
 /** A channel's identity across the list, the guide and the memory: its type and id. */
 object LiveChannelKey {
@@ -173,9 +176,15 @@ object LiveReminderPolicy {
 interface LiveTVStorage {
     fun read(key: String): String?
     fun write(key: String, value: String?)
+
+    /** Forgets everything kept here, for every profile. */
+    fun clear()
 }
 
-/** This device's own preferences file for Live TV. It is not in the settings backup, so it never syncs. */
+/**
+ * This device's own preferences file for Live TV. It is not in the settings backup, so it never syncs, and backup
+ * and device transfer leave it out (`backup_rules.xml`, `data_extraction_rules.xml`).
+ */
 class SharedPreferencesLiveTVStorage(context: Context) : LiveTVStorage {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
@@ -185,26 +194,47 @@ class SharedPreferencesLiveTVStorage(context: Context) : LiveTVStorage {
         prefs.edit().apply { if (value == null) remove(key) else putString(key, value) }.apply()
     }
 
+    override fun clear() {
+        prefs.edit().clear().apply()
+    }
+
     companion object {
         const val FILE = "vortx_live"
     }
 }
 
-/** The active profile's Live TV memory, kept under keys that end with the profile's id. */
+/**
+ * The active profile's Live TV memory, kept under keys that end with the profile's id.
+ *
+ * The owner profile id is the same fixed value in every account, so the profile key alone does not keep two
+ * accounts on one device apart. The memory names the device owner it belongs to (the account, or the signed-out
+ * device, as a digest so no account id is stored), under the same fence as the last played source
+ * ([LastStreamStore.activateAccount]). Another owner's memory is never shown or extended: it is cleared before this
+ * owner's first use. Until the session manager confirms who owns the device, and while it cannot tell, nothing is
+ * read or written. Apple forgets the same memory at every account boundary (`DevicePlaybackMemory`).
+ */
 class LiveTVPreferences(
     private val storage: LiveTVStorage,
     profileId: String = DEFAULT_PROFILE,
     nowMs: Long = System.currentTimeMillis(),
+    /** Who reads and writes: the device owner the session manager confirmed, null while there is none. */
+    private val owner: () -> String? = { LastStreamStore.confirmedOwner() },
 ) {
     data class State(
         val profileId: String,
         val favourites: List<String> = emptyList(),
         val recents: List<String> = emptyList(),
         val reminders: List<LiveReminder> = emptyList(),
+        /** The digest of the owner this memory was read for; null while no owner is confirmed and nothing is read. */
+        val ownerTag: String? = null,
     ) {
         val previousKey: String? get() = LiveTVLibraryPolicy.previous(recents)
         val reminderIds: Set<String> get() = reminders.mapTo(HashSet()) { it.id }
     }
+
+    // The last owner's digest, so a check for a changed owner costs a string compare.
+    private var taggedOwner: String? = null
+    private var taggedDigest: String? = null
 
     private val mutableState = MutableStateFlow(load(profileId, nowMs))
     val state: StateFlow<State> = mutableState.asStateFlow()
@@ -212,15 +242,19 @@ class LiveTVPreferences(
     /** Switches to another profile's memory; called when the active profile changes. */
     @Synchronized
     fun bind(profileId: String, nowMs: Long = System.currentTimeMillis()) {
-        if (profileId == mutableState.value.profileId) return
+        val state = mutableState.value
+        if (profileId == state.profileId && state.ownerTag == currentOwnerTag()) return
         mutableState.value = load(profileId, nowMs)
     }
+
+    /** Reads the memory again when the device owner changed since it was read: another account, or a sign-out. */
+    fun refresh(nowMs: Long = System.currentTimeMillis()) = bind(mutableState.value.profileId, nowMs)
 
     fun isFavourite(key: String): Boolean = key in mutableState.value.favourites
 
     @Synchronized
     fun toggleFavourite(key: String) {
-        val state = mutableState.value
+        val state = owned() ?: return
         val favourites = LiveTVLibraryPolicy.toggled(key, state.favourites)
         writeList(FAVOURITES_KEY, state.profileId, favourites)
         mutableState.value = state.copy(favourites = favourites)
@@ -229,7 +263,7 @@ class LiveTVPreferences(
     /** Files a channel the viewer just opened in the recents. */
     @Synchronized
     fun recordOpened(key: String) {
-        val state = mutableState.value
+        val state = owned() ?: return
         val recents = LiveTVLibraryPolicy.opened(key, state.recents)
         if (recents == state.recents) return
         writeList(RECENTS_KEY, state.profileId, recents)
@@ -241,30 +275,77 @@ class LiveTVPreferences(
 
     @Synchronized
     fun toggleReminder(reminder: LiveReminder, nowMs: Long = System.currentTimeMillis()) {
-        saveReminders(LiveReminderPolicy.toggled(reminder, mutableState.value.reminders, nowMs))
+        val state = owned(nowMs) ?: return
+        saveReminders(state, LiveReminderPolicy.toggled(reminder, state.reminders, nowMs))
     }
 
     @Synchronized
     fun dismissReminder(reminder: LiveReminder) {
-        saveReminders(mutableState.value.reminders.filter { it.id != reminder.id })
+        val state = owned() ?: return
+        saveReminders(state, state.reminders.filter { it.id != reminder.id })
     }
 
     fun dueReminders(nowMs: Long = System.currentTimeMillis()): List<LiveReminder> =
         LiveReminderPolicy.due(mutableState.value.reminders, nowMs)
 
-    private fun saveReminders(reminders: List<LiveReminder>) {
-        val state = mutableState.value
+    /**
+     * Watch on a reminder's banner: the reminder's channel, found by [resolve] among the channels listed right now.
+     * Only a channel that is found uses the reminder up; one that is not (its catalog is still loading, or its
+     * add-on was removed) opens nothing and keeps the reminder.
+     */
+    fun <T : Any> watchReminder(reminder: LiveReminder, resolve: (String) -> T?): T? {
+        val channel = resolve(reminder.channelKey) ?: return null
+        dismissReminder(reminder)
+        return channel
+    }
+
+    /** A removed profile's favourites, recent channels and reminders go with it, saved and on screen. */
+    @Synchronized
+    fun forgetProfile(profileId: String, nowMs: Long = System.currentTimeMillis()) {
+        forget(storage, profileId)
+        if (mutableState.value.profileId == profileId) mutableState.value = load(profileId, nowMs)
+    }
+
+    private fun saveReminders(state: State, reminders: List<LiveReminder>) {
         storage.write(key(REMINDERS_KEY, state.profileId), reminders.takeIf { it.isNotEmpty() }?.let(LiveReminderPolicy::encode))
         mutableState.value = state.copy(reminders = reminders)
     }
 
+    /** The confirmed owner's digest, or null while no owner is confirmed. */
+    private fun currentOwnerTag(): String? {
+        val current = owner()?.takeIf { it.isNotBlank() } ?: return null
+        if (current != taggedOwner) {
+            taggedDigest = ownerTag(current)
+            taggedOwner = current
+        }
+        return taggedDigest
+    }
+
+    /**
+     * The state to change, read again first when the owner changed since it was read, so a store that still holds
+     * another owner's lists never writes them back. Null while no owner is confirmed: nothing is written then.
+     */
+    private fun owned(nowMs: Long = System.currentTimeMillis()): State? {
+        val state = mutableState.value
+        val tag = currentOwnerTag() ?: return null
+        if (state.ownerTag == tag) return state
+        return load(state.profileId, nowMs).also { mutableState.value = it }
+    }
+
     private fun load(profileId: String, nowMs: Long): State {
+        val tag = currentOwnerTag() ?: return State(profileId)
+        if (storage.read(OWNER_KEY) != tag) {
+            // Another owner's memory (another account, or the signed-out device), or memory that names nobody: none
+            // of it is this owner's to see or extend, so it goes before this owner's first use.
+            storage.clear()
+            storage.write(OWNER_KEY, tag)
+        }
         val stored = LiveReminderPolicy.decode(storage.read(key(REMINDERS_KEY, profileId)))
         val reminders = LiveReminderPolicy.pruned(stored, nowMs)
         if (reminders.size != stored.size) {
             storage.write(key(REMINDERS_KEY, profileId), reminders.takeIf { it.isNotEmpty() }?.let(LiveReminderPolicy::encode))
         }
-        return State(profileId, readList(FAVOURITES_KEY, profileId), readList(RECENTS_KEY, profileId), reminders)
+        return State(profileId, readList(FAVOURITES_KEY, profileId), readList(RECENTS_KEY, profileId), reminders, tag)
     }
 
     private fun readList(base: String, profileId: String): List<String> {
@@ -285,9 +366,27 @@ class LiveTVPreferences(
         const val FAVOURITES_KEY = "vortx.live.favorites"
         const val RECENTS_KEY = "vortx.live.recents"
         const val REMINDERS_KEY = "vortx.live.reminders"
+        /** The digest of the device owner the memory belongs to. */
+        const val OWNER_KEY = "vortx.live.owner"
         const val DEFAULT_PROFILE = "default"
+        private const val OWNER_TAG_CHARS = 16
 
         private fun key(base: String, profileId: String) = "$base.$profileId"
+
+        /** The owner the memory names: a digest of the owner, so no account id is ever stored. */
+        internal fun ownerTag(owner: String): String =
+            MessageDigest.getInstance("SHA-256").digest("live-tv-owner|$owner".toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(OWNER_TAG_CHARS)
+
+        /** Removes one profile's favourites, recent channels and reminders from [storage]. */
+        fun forget(storage: LiveTVStorage, profileId: String) {
+            listOf(FAVOURITES_KEY, RECENTS_KEY, REMINDERS_KEY).forEach { storage.write(key(it, profileId), null) }
+        }
+
+        /** A removed profile's Live TV memory goes with it, through the app's store when one is running. */
+        fun forgetProfile(context: Context, profileId: String) {
+            instance?.forgetProfile(profileId) ?: forget(SharedPreferencesLiveTVStorage(context), profileId)
+        }
 
         @Volatile private var instance: LiveTVPreferences? = null
 
