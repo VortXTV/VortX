@@ -178,3 +178,14 @@ test("sorting by size or seeders is stable and descending, and Best keeps the ra
   assert.deepEqual(rows.map((row) => row.index), [0, 1, 2, 3, 4, 5], "the input is not reordered");
   assert.deepEqual(order("anything else"), [0, 1, 2, 3, 4, 5]);
 });
+
+test("Prefer words choose which release stands for a flavour in the Quality picker", () => {
+  const plain = { url: "https://media.invalid/a.mp4", name: "[RD+]", title: "Film 1080p WEB-DL 8 GB" };
+  const imax = { url: "https://media.invalid/b.mp4", name: "[RD+]", title: "Film 1080p WEB-DL IMAX 4 GB" };
+  const ranked = rankedGroups([{ transportUrl: "a", addonName: "A", streams: [plain, imax] }], false, debridFirst);
+  const web = (...prefer) => ranking.variantOptions(ranked, "1080p", undefined, ...prefer).find((o) => o.label.startsWith("WEB"));
+  assert.equal(web().stream, plain, "without Prefer words the larger file stands for WEB");
+  assert.equal(web("").stream, plain);
+  assert.equal(web("imax").stream, imax, "the preferred release stands for WEB");
+  assert.equal(web("imax").label, "WEB  ·  4 GB", "the label names the release it plays");
+});

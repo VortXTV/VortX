@@ -465,3 +465,16 @@ test("the source list controls are styled, focus on a TV, and the Filtered pill 
   const tv = readFileSync(new URL("../styles/tv.css", import.meta.url), "utf8");
   assert.match(tv, /\.tv button:focus/, "every list control is a button, so the TV focus ring covers it");
 });
+
+test("the Quality picker offers and plays the preferred release for a flavour", async () => {
+  await withSettings({ useAddonOrder: false, preferKeywords: "imax" }, async () => {
+    const f = fixture(movie, async () => [titled("a", ["Film 1080p WEB-DL 8 GB", "Film 1080p WEB-DL IMAX 4 GB"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-picker");
+    await action("picker-tier", { tier: "1080p" });
+    assert.match(host.innerHTML, /data-action="play-variant" data-tier="1080p" data-index="0">WEB  ·  4 GB</);
+    await action("play-variant", { tier: "1080p", index: "0" });
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "the variant plays the release it names");
+  });
+});
