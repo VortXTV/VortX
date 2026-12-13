@@ -182,7 +182,7 @@ class ProtectedNzbCommandsTest {
     }
 
     private fun Trial.coordinator(
-        modes: List<String>, control: ProtectedNzbRuntime?, native: Boolean = true,
+        modes: List<String>, control: ProtectedNzbRuntime?, native: Boolean = true, disabled: Set<Int> = emptySet(),
     ): DebridCoordinator {
         val keys = DebridKeys(object : DebridKeyValueStore {
             override fun snapshot(vararg keys: String) = DebridStorageSnapshot(DebridStorageAvailability.AVAILABLE,
@@ -192,7 +192,7 @@ class ProtectedNzbCommandsTest {
             override fun claimLegacyOwner(owner: String) = true
         }, DebridAccountOwnerBinding().apply { bind { DebridAccountOwnerState.Account("fixture", 1) } })
         val rows = modes.mapIndexed { i, mode ->
-            val row = UsenetProviderServer("row-$i", "Saved", "news.invalid", 563, "user", "password", 4, true)
+            val row = UsenetProviderServer("row-$i", "Saved", "news.invalid", 563, "user", "password", 4, true, enabled = i !in disabled)
             val json = row.toJson()
             if (mode != "legacy") json.put("automaticUse", mode)
             requireNotNull(UsenetProviderServer.fromJson(json))
@@ -216,7 +216,7 @@ class ProtectedNzbCommandsTest {
             val control = trial.runtime { f.adapter() }
             try {
                 val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, nzbUrl = trial.urls.single())
-                for (mode in listOf("blocked", "metered")) {
+                for (mode in listOf("blocked", "metered", "backup")) {
                     val modes = listOf(mode, "legacy")
                     for (coordinator in listOf(trial.coordinator(modes, control),
                         trial.coordinator(modes, null), trial.coordinator(modes, null, native = false))) {
@@ -232,6 +232,78 @@ class ProtectedNzbCommandsTest {
                 old.progressiveSession?.close()
             } finally { control.stop(); control.settle(); trial.scope.cancel() }
         }
+    }
+
+    @Test fun anEnabledBackupRequiresBothExactCapabilitiesBeforeAnySavedSubmit() = runBlocking {
+        val eligibility = "savedProviderEligibility"
+        val backup = "savedProviderBackup"
+        for ((valid, other) in listOf(eligibility to backup, backup to eligibility)) {
+            for (value in listOf(null, "false", "true", "null", "0", "2", "1.0", "1e0", "\"1\"", "{}", "[]")) {
+                val trial = Trial()
+                val f = Fake()
+                val extra = value?.let { ",\"$other\":$it" }.orEmpty()
+                f.launch = { it.replace("\"raw\":true", "\"raw\":true,\"$valid\":1$extra") }
+                val control = trial.runtime { f.adapter() }
+                try {
+                    val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls)
+                    val modes = listOf("backup", "legacy")
+                    val error = runCatching { trial.coordinator(modes, control).resolvePlaybackRef(source) }
+                        .exceptionOrNull() as NativeNzbTransport.Unavailable
+                    assertTrue(UsenetFailureMessages.forFailure(error)?.contains("Settings") == true)
+                    assertFalse("submit" in f.ops)
+                    assertTrue(f.payloads.all { it.isEmpty() })
+                    val ready = requireNotNull(trial.coordinator(modes, control, disabled = setOf(0)).resolvePlaybackRef(source))
+                    val sent = OHJson.Obj(f.payloads.last())
+                    assertFalse(eligibility in sent.keys)
+                    assertEquals(trial.servers, OHJson.array(sent.raw("servers")).map(OHJson::text))
+                    ready.progressiveSession?.close()
+                } finally { control.stop(); control.settle(); trial.scope.cancel() }
+            }
+        }
+    }
+
+    @Test fun backupsKeepSavedPriorityWithoutLeakingIntoAddonOrRunningWithoutAPrimary() = runBlocking {
+        val trial = Trial()
+        val f = Fake().apply {
+            launch = { it.replace("\"raw\":true", "\"raw\":true,\"savedProviderEligibility\":1,\"savedProviderBackup\":1") }
+        }
+        val control = trial.runtime { f.adapter() }
+        try {
+            val modes = listOf("backup", "unmetered", "metered", "blocked", "backup", "unmetered")
+            val noPrimary = trial.coordinator(modes, control, disabled = setOf(1, 5))
+            val denied = runCatching { noPrimary.resolvePlaybackRef(DebridCoordinator.DebridCandidate(nzbUrls = trial.urls)) }
+                .exceptionOrNull() as NativeNzbTransport.Unavailable
+            assertTrue(UsenetFailureMessages.forFailure(denied)?.contains("Settings") == true)
+            assertTrue(f.ops.isEmpty())
+            val addon = listOf("nntps://addon.invalid:563/4")
+            val independent = requireNotNull(noPrimary.resolvePlaybackRef(
+                DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, usenetServers = addon)))
+            assertEquals("addon", f.controls.last().text("route"))
+            val addonBody = OHJson.Obj(f.payloads.last())
+            assertFalse("savedProviderEligibility" in addonBody.keys)
+            assertEquals(addon, OHJson.array(addonBody.raw("servers")).map(OHJson::text))
+            independent.progressiveSession?.close()
+            control.settle()
+            var submits = 0
+            f.command = {
+                assertEquals("submit", it)
+                if (++submits == 1) """{"kind":"reply","status":422,"body":{"error":"selection_unmatched"}}""" else opened
+            }
+            val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, fileIdx = 4, fileMustInclude = "episode")
+            val ready = requireNotNull(trial.coordinator(modes, control, disabled = setOf(3)).resolvePlaybackRef(source))
+            assertEquals(2, submits)
+            for (i in f.controls.indices.filter { f.ops[it] == "submit" }.takeLast(2)) {
+                assertEquals("saved", f.controls[i].text("route"))
+                val sent = OHJson.Obj(f.payloads[i])
+                assertEquals(List(5) { trial.servers.single() }, OHJson.array(sent.raw("servers")).map(OHJson::text))
+                val policy = sent.obj("savedProviderEligibility")
+                assertEquals(1L, OHJson.integer(policy.raw("version")))
+                assertEquals(listOf("backup", "unmetered", "metered", "backup", "unmetered"),
+                    OHJson.array(policy.raw("byOrdinal")).map(OHJson::text))
+            }
+            ready.progressiveSession?.close()
+            assertFalse("forgetMemory" in f.ops)
+        } finally { control.stop(); control.settle(); trial.scope.cancel() }
     }
 
     @Test fun negotiatedSavedPolicyRetainsOriginalDuplicateOrdinalsAcrossRetriesAndReattachment() = runBlocking {
@@ -280,6 +352,9 @@ class ProtectedNzbCommandsTest {
         val adapter = f.adapter()
         val owner = requireNotNull(adapter.open())
         fun input(values: List<String>) = OHJson.Obj(body).set("servers", OHJson.array(values.map(OHJson::quote))).encoded()
+        val backup = requireNotNull(NativeNzbInputs.RestrictedSaved.from(listOf(
+            row, row.copy(id = "backup", host = "backup.invalid", automaticUse = UsenetAutomaticUse.BACKUP))))
+        assertNull(adapter.submit(owner, Route.SAVED, input(backup.servers), restricted = backup))
         assertNull(adapter.submit(owner, Route.ADDON, input(policy.servers), restricted = policy))
         assertNull(adapter.submit(owner, Route.SAVED, input(policy.servers.reversed()), restricted = policy))
         assertNull(adapter.submit(owner, Route.SAVED, input(policy.servers.drop(1)), restricted = policy))

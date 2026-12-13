@@ -16,11 +16,15 @@ class UsenetProviderServerListTest {
     private fun documentWithUsage(value: Any, enabled: Boolean = true): UsenetProviderServerList? {
         val document = UsenetProviderServerList(servers = listOf(server("first", enabled = enabled), server("second"))).toJson()
         document.getJSONArray("servers").getJSONObject(0).put("automaticUse", value)
+        if (value == "backup") {
+            document.put("version", 3)
+            document.getJSONArray("servers").getJSONObject(1).put("automaticUse", "unmetered")
+        }
         return UsenetProviderServerList.decode(document.toString())
     }
 
     @Test fun restrictedMembershipNeverBecomesAnUnprotectedOrLookupRequest() = runTest {
-        for (mode in listOf("blocked", "metered")) {
+        for (mode in listOf("blocked", "metered", "backup")) {
             val list = requireNotNull(documentWithUsage(mode))
             val read = UsenetProviderRead.Available(DebridOwnerToken(DebridOwnerScope.Account("fixture"), 1), list, 2)
             assertEquals(2, list.enabledServers.size)
@@ -39,13 +43,49 @@ class UsenetProviderServerListTest {
         }
     }
 
+    @Test fun aBackupCannotBeReadFromAnEnvelopeThatMayIgnoreItsPolicy() {
+        for (enabled in listOf(true, false)) {
+            val list = requireNotNull(documentWithUsage("backup", enabled))
+            val document = list.toJson()
+            assertEquals(3, document.getInt("version"))
+            assertEquals(list, UsenetProviderServerList.decode(document.toString()))
+            assertEquals(null, UsenetProviderServerList.decode(document.put("version", 2).toString()))
+        }
+        val legacy = credentials("news.example").toJson().put("automaticUse", "backup")
+        assertEquals(null, UsenetProviderServerList.decode(legacy.toString()))
+    }
+
+    @Test fun anEnabledBackupNeedsAPermittedPrimaryForPlaybackButNeverBlocksDisablingOrDeletingOne() {
+        val list = requireNotNull(documentWithUsage("backup"))
+        val (backup, primary) = list.servers
+        assertFalse(NativeNzbInputs.needsBackupPrimary(list.servers))
+        assertEquals(listOf("backup", "unmetered"),
+            NativeNzbInputs.RestrictedSaved.from(list.servers)?.usage?.map { it.wire })
+        for (rows in listOf(listOf(backup), listOf(backup, primary.copy(enabled = false)),
+            listOf(backup, primary.copy(automaticUse = UsenetAutomaticUse.METERED)),
+            listOf(backup, primary.copy(automaticUse = UsenetAutomaticUse.BLOCKED)),
+            listOf(backup, primary.copy(host = "localhost")), listOf(backup, primary.copy(password = "x".repeat(1025))))) {
+            val changed = list.copy(servers = rows)
+            assertTrue(changed.canSaveOver(list.servers))
+            assertEquals(changed, UsenetProviderServerList.decode(changed.toJson().toString()))
+            assertTrue(NativeNzbInputs.needsBackupPrimary(rows))
+            assertEquals(null, NativeNzbInputs.RestrictedSaved.from(rows))
+            assertTrue(NativeNzbInputs.saved(rows).isEmpty())
+        }
+        val off = listOf(backup.copy(enabled = false))
+        assertFalse(NativeNzbInputs.needsBackupPrimary(off))
+        assertEquals(3, list.copy(servers = off).toJson().getInt("version"))
+        assertEquals(null, NativeNzbInputs.RestrictedSaved.from(off + primary))
+        assertEquals(NativeNzbInputs.saved(listOf(primary)), NativeNzbInputs.saved(off + primary))
+    }
+
     @Test fun invalidSavedUsageCannotSilentlyEnableAnAccount() {
-        for (bad in listOf(org.json.JSONObject.NULL, "", "METERED", "unknown", false, 1, org.json.JSONArray()))
+        for (bad in listOf(org.json.JSONObject.NULL, "", "METERED", "Backup", "backup ", "unknown", false, 1, org.json.JSONArray()))
             assertEquals(null, documentWithUsage(bad))
     }
 
     @Test fun encryptedUsageFollowsTheAccountThroughEditingAndReordering() {
-        for (mode in listOf("blocked", "metered")) {
+        for (mode in listOf("blocked", "metered", "backup")) {
             val list = requireNotNull(documentWithUsage(mode))
             val row = list.servers.first()
             val edited = row.editedForTls("Updated", row.host, row.port, "", "", row.maxConnections)
@@ -60,7 +100,7 @@ class UsenetProviderServerListTest {
     }
 
     @Test fun onlyAnExplicitRemovalOfTheLastRestrictionReturnsToTheOlderReadableFormat() {
-        for (mode in listOf(UsenetAutomaticUse.METERED, UsenetAutomaticUse.BLOCKED)) {
+        for (mode in listOf(UsenetAutomaticUse.METERED, UsenetAutomaticUse.BLOCKED, UsenetAutomaticUse.BACKUP)) {
             val first = server("first").copy(automaticUse = mode)
             val second = server("second", enabled = false).copy(automaticUse = mode)
             val document = UsenetProviderServerList(servers = listOf(first, second))
