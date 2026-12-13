@@ -8,6 +8,10 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import com.vortx.android.model.Playable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import okhttp3.Call
 import okhttp3.Request
 import okhttp3.Response
@@ -15,6 +19,7 @@ import java.io.IOException
 
 /** Do not infer subscription, location, device approval or a concurrent-stream cap from a denial. */
 internal enum class ServerPlaybackIssue(val message: String, val stopRetry: Boolean = true) {
+    ACCESS_ENDED("Access to this file has ended. Choose another source or check with the server owner."),
     SIGN_IN("The server rejected this login. Sign in again in Media servers."),
     DENIED("The server denied playback. Ask its administrator to check your permissions."),
     PLEX_DENIED("Plex denied playback. If you’re away from home, ask the server owner to check remote access and your playback permissions."),
@@ -24,6 +29,9 @@ internal enum class ServerPlaybackIssue(val message: String, val stopRetry: Bool
 
 internal fun Playable.serverPlaybackIssue(): ServerPlaybackIssue? =
     (playbackLease as? MediaServerPlayback)?.issue
+
+internal fun Playable.serverAccessEnded(): Boolean =
+    (playbackLease as? MediaServerPlayback)?.active() == false
 
 /** Limit this policy to the private progressive reader. Other sources retain their retry policy. */
 @UnstableApi
@@ -47,8 +55,42 @@ internal class MediaServerPlayback(
     @Volatile private var lastIssue: ServerPlaybackIssue? = null
     val issue: ServerPlaybackIssue? get() = if (closed) null else lastIssue
     @Volatile private var closed = false
-    @Volatile private var pending: Call? = null
-    fun active() = !closed && current()
+    private val retired = MutableStateFlow(false)
+    private val pending = mutableMapOf<Call, Response?>()
+    private var opened = false
+
+    fun active(): Boolean {
+        if (closed || retired.value) return false
+        if (!current()) retire()
+        return !closed && !retired.value
+    }
+
+    // A catalogue refusal can arrive while the whole remainder of the file is buffered.
+    // The boundary is only a wakeup. Recheck this exact grant, including on first subscription.
+    suspend fun awaitRetirement(boundary: StateFlow<Long> = MediaServerRepository.configurationBoundary) {
+        combine(retired, boundary) { ended, _ -> ended || !active() }.first { it }
+    }
+
+    private fun retire(denial: ServerPlaybackIssue? = null): Boolean {
+        val outstanding = synchronized(pending) {
+            if (retired.value) return false
+            lastIssue = if (opened || denial == null) ServerPlaybackIssue.ACCESS_ENDED else denial
+            retired.value = true
+            pending.keys.toList().also { pending.clear() }
+        }
+        outstanding.forEach { it.cancel() }
+        return true
+    }
+
+    private fun report(issue: ServerPlaybackIssue?) = synchronized(pending) {
+        if (!retired.value) lastIssue = issue
+    }
+
+    fun release(response: Response) {
+        try { response.close() } finally {
+            synchronized(pending) { pending.values.remove(response) }
+        }
+    }
 
     fun open(uri: String, position: Long, length: Long): Response {
         if (uri != handle || !active() || position < 0 ||
@@ -66,24 +108,34 @@ internal class MediaServerPlayback(
             }.build()
         if (!active()) throw IOException("Server playback expired")
         val call = calls.newCall(request)
-        pending = call
-        if (!active()) { call.cancel(); throw IOException("Server playback expired") }
+        synchronized(pending) {
+            if (retired.value) throw IOException("Server playback expired")
+            pending[call] = null
+        }
         val response = try {
+            if (!active()) throw IOException("Server playback expired")
             call.execute()
-        } catch (failure: IOException) {
-            if (active() && !call.isCanceled()) lastIssue = ServerPlaybackIssue.UNAVAILABLE
+        } catch (failure: Throwable) {
+            synchronized(pending) { pending.remove(call) }
+            if (failure is IOException && active() && !call.isCanceled()) report(ServerPlaybackIssue.UNAVAILABLE)
             throw failure
         }
         try {
             if (!active()) throw IOException("Server playback expired")
-            lastIssue = when (response.code) {
-                401 -> ServerPlaybackIssue.SIGN_IN
-                403 -> if (kind == MediaServerKind.PLEX) ServerPlaybackIssue.PLEX_DENIED else ServerPlaybackIssue.DENIED
+            if (response.code == 401 || response.code == 403) {
+                val denial = when {
+                    response.code == 401 -> ServerPlaybackIssue.SIGN_IN
+                    kind == MediaServerKind.PLEX -> ServerPlaybackIssue.PLEX_DENIED
+                    else -> ServerPlaybackIssue.DENIED
+                }
+                if (retire(denial) && !closed && current()) refusal(response.code)
+                throw IOException("Server playback denied")
+            }
+            report(when (response.code) {
                 429 -> ServerPlaybackIssue.RATE_LIMITED
                 in 500..599 -> ServerPlaybackIssue.UNAVAILABLE
                 else -> null
-            }
-            if (response.code == 401 || response.code == 403) refusal(response.code)
+            })
             if (response.code == 206) {
                 val range = RANGE.matchEntire(response.header("Content-Range").orEmpty())
                 val start = range?.groupValues?.get(1)?.toLongOrNull()
@@ -95,8 +147,17 @@ internal class MediaServerPlayback(
             } else if (response.code != 200 || position != 0L) {
                 throw IOException("Server playback unavailable (HTTP ${response.code})")
             }
+            synchronized(pending) {
+                if (retired.value) throw IOException("Server playback expired")
+                opened = true
+                pending[call] = response
+            }
             return response
-        } catch (error: Throwable) { response.close(); throw error }
+        } catch (error: Throwable) {
+            synchronized(pending) { pending.remove(call) }
+            response.close()
+            throw error
+        }
     }
 
     fun read(input: java.io.InputStream, buffer: ByteArray, offset: Int, size: Int): Int {
@@ -108,7 +169,7 @@ internal class MediaServerPlayback(
 
     override fun close() {
         closed = true
-        pending?.cancel()
+        retire()
     }
 
     private companion object {
@@ -153,6 +214,6 @@ internal class MediaServerDataSource(private val lease: MediaServerPlayback) : B
         val prior = response ?: return
         response = null
         uri = null
-        try { prior.close() } finally { transferEnded() }
+        try { lease.release(prior) } finally { transferEnded() }
     }
 }

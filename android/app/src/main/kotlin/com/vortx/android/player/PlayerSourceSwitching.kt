@@ -9,6 +9,7 @@ import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.mediaserver.MediaServerPlayback
+import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
@@ -510,8 +511,16 @@ internal fun applyPlayerEpisodeSwitchCompletion(
         completion.resolution?.discard()
         return currentState
     }
+    // A server refusal can race a warmed Up Next or arrive while the resolver is suspended.
+    // Keep the interruption visible instead of opening the next episode's recovery sheet.
+    if (currentState.playable.serverAccessEnded()) {
+        completion.resolution?.discard()
+        return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null)
+    }
     val resolution = completion.resolution ?: return completion.state
-    if (resolution.commitIfCurrent(hostAuthorityIsCurrent) { publishAccepted(completion.state, it) }) return completion.state
+    val mayAdvance = { hostAuthorityIsCurrent() && !currentState.playable.serverAccessEnded() }
+    if (resolution.commitIfCurrent(mayAdvance) { publishAccepted(completion.state, it) }) return completion.state
+    if (currentState.playable.serverAccessEnded()) return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null)
     return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, errorMessage = "")
 }
 
@@ -564,7 +573,7 @@ internal fun StreamSource.sameAutomaticRelease(candidate: StreamSource): Boolean
 
 internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean {
     val current = currentSource ?: return false
-    if (!current.sameAutomaticRelease(candidate)) return false
+    if (playable.serverAccessEnded() || !current.sameAutomaticRelease(candidate)) return false
     val preference = SeriesSourceSticky.Preference(
         current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
     )
@@ -657,7 +666,8 @@ internal fun applyPlayerSourceSwitchCompletion(
         return currentState
     }
     val resolution = completion.resolution ?: return completion.state
-    if (resolution.commitIfCurrent(hostAuthorityIsCurrent) { publishAccepted(completion.state, it) }) return completion.state
+    val maySwitch = { hostAuthorityIsCurrent() && (!pending.automatic || !currentState.playable.serverAccessEnded()) }
+    if (resolution.commitIfCurrent(maySwitch) { publishAccepted(completion.state, it) }) return completion.state
     return currentState.copy(pendingSwitch = null, errorMessage = "")
 }
 
@@ -736,7 +746,9 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
 ) {
     val resolutionContext = currentCoroutineContext()
     val result = try {
-        resolver(pending.episode)
+        if (currentState().playable.serverAccessEnded()) {
+            Result.failure(IllegalStateException("Choose another source to continue."))
+        } else resolver(pending.episode)
     } catch (cancelled: CancellationException) {
         resolutionContext.ensureActive()
         Result.failure(IllegalStateException("Choose another source to continue."))
