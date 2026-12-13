@@ -1,0 +1,1404 @@
+{
+ "schema": "vortx.link.vectors",
+ "version": 1,
+ "rules": [
+  "Two forms name a title: the app form vortx://open?type=&id= with optional season, episode, t and play, and the web form https://vortx.tv/watch/<type>/<id> (or www.vortx.tv) with optional s, e, t and play.",
+  "The scheme and the host compare without regard to case. The app form has no user, port or path other than one slash; the web form has no user or port and exactly the path /watch/<type>/<id> with at most one slash after it.",
+  "Every raw character is printable ASCII. Query fields split on & and then the first =; empty fields are skipped; names and values are percent decoded as strict UTF-8 and + stays a plus sign; any bad escape anywhere in the query refuses the link. The first value of a repeated name wins and unknown names are ignored. A fragment is ignored and never decoded.",
+  "type is exactly movie or series. id is decoded, loses ASCII white space (tab, line feed, vertical tab, form feed, carriage return and space) at each end, and must then be 1 to 256 Unicode scalars with no control character (U+0000 to U+001F and U+007F).",
+  "Numbers are 1 to 6 ASCII digits, no sign. season is 0 to 9999 and episode 1 to 99999, and they come together, only on a series. t is seconds, 0 to 86400; 0 means no time. A series needs an episode to carry a time. play is 1 or 0. A value that is present must be valid, or the whole link is refused.",
+  "A play link opens the title with Play focused and never starts playback by itself; the profile, PIN and Kids rules run before the title page shows.",
+  "Built links percent encode every UTF-8 byte of the id except letters, digits, - . _ ~ and :, write the fields in the order type, id, season, episode, t, play (s, e, t, play on the web form), leave out a time of 0 and a play of 0, and refuse a link the parser would refuse.",
+  "An episode is found in a title's videos by season and episode number; the first listed match wins, so one link works with every catalogue's own episode ids."
+ ],
+ "limits": {
+  "maxIdScalars": 256,
+  "maxDigits": 6,
+  "maxSeason": 9999,
+  "maxEpisode": 99999,
+  "maxSeconds": 86400
+ },
+ "parse": [
+  {
+   "id": "scheme-movie",
+   "url": "vortx://open?type=movie&id=tt0111161",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-series",
+   "url": "vortx://open?type=series&id=tt0903747",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-episode",
+   "url": "vortx://open?type=series&id=tt0903747&season=2&episode=3",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 2,
+    "episode": 3,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-episode-time",
+   "url": "vortx://open?type=series&id=tt0903747&season=1&episode=1&t=754",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 1,
+    "episode": 1,
+    "t": 754,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-movie-time",
+   "url": "vortx://open?type=movie&id=tt0111161&t=3600",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": 3600,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-play",
+   "url": "vortx://open?type=movie&id=tt0111161&play=1",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": true
+   }
+  },
+  {
+   "id": "scheme-play-zero",
+   "url": "vortx://open?type=movie&id=tt0111161&play=0",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-play-episode-time",
+   "url": "vortx://open?type=series&id=tt0903747&season=5&episode=14&t=90&play=1",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 5,
+    "episode": 14,
+    "t": 90,
+    "play": true
+   }
+  },
+  {
+   "id": "scheme-specials-season-zero",
+   "url": "vortx://open?type=series&id=tt0903747&season=0&episode=1",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 0,
+    "episode": 1,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-leading-zeros",
+   "url": "vortx://open?type=series&id=tt0903747&season=02&episode=007&t=000090",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 2,
+    "episode": 7,
+    "t": 90,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-time-zero-is-no-time",
+   "url": "vortx://open?type=movie&id=tt0111161&t=0",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-largest-numbers",
+   "url": "vortx://open?type=series&id=tt1&season=9999&episode=99999&t=86400",
+   "link": {
+    "type": "series",
+    "id": "tt1",
+    "season": 9999,
+    "episode": 99999,
+    "t": 86400,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-any-order",
+   "url": "vortx://open?episode=3&id=tt0903747&season=2&type=series",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 2,
+    "episode": 3,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-unknown-ignored",
+   "url": "vortx://open?type=movie&id=tt1&utm_source=share&ref&s=4&e=5",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-first-duplicate-wins",
+   "url": "vortx://open?type=movie&type=series&id=first&id=second&t=5&t=x",
+   "link": {
+    "type": "movie",
+    "id": "first",
+    "season": null,
+    "episode": null,
+    "t": 5,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-empty-fields",
+   "url": "vortx://open?&type=movie&&id=tt1&",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-encoded-id",
+   "url": "vortx://open?type=series&id=series%3Aid%2F1",
+   "link": {
+    "type": "series",
+    "id": "series:id/1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-plus-is-literal",
+   "url": "vortx://open?type=movie&id=a+b%2Bc",
+   "link": {
+    "type": "movie",
+    "id": "a+b+c",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-utf8-id",
+   "url": "vortx://open?type=series&id=show-%E2%82%AC",
+   "link": {
+    "type": "series",
+    "id": "show-\u20ac",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-trims-ascii-space",
+   "url": "vortx://open?type=movie&id=%20tt123%20",
+   "link": {
+    "type": "movie",
+    "id": "tt123",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-trims-tab-and-newline",
+   "url": "vortx://open?type=movie&id=%09tt123%0D%0A",
+   "link": {
+    "type": "movie",
+    "id": "tt123",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-keeps-inner-space",
+   "url": "vortx://open?type=movie&id=my%20film",
+   "link": {
+    "type": "movie",
+    "id": "my film",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-keeps-unicode-space",
+   "url": "vortx://open?type=movie&id=%C2%A0tt1",
+   "link": {
+    "type": "movie",
+    "id": "\u00a0tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-encoded-name",
+   "url": "vortx://open?ty%70e=movie&%69d=%74t1",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-kitsu-episode",
+   "url": "vortx://open?type=series&id=kitsu:1:2&season=1&episode=5",
+   "link": {
+    "type": "series",
+    "id": "kitsu:1:2",
+    "season": 1,
+    "episode": 5,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-case-insensitive-scheme-and-host",
+   "url": "VORTX://OPEN?type=movie&id=tt1",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-trailing-slash",
+   "url": "vortx://open/?type=movie&id=tt1",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-fragment-ignored",
+   "url": "vortx://open?type=movie&id=tt1#%ZZ",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-longest-id",
+   "url": "vortx://open?type=movie&id=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "link": {
+    "type": "movie",
+    "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-longest-id-counts-characters",
+   "url": "vortx://open?type=movie&id=%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC",
+   "link": {
+    "type": "movie",
+    "id": "\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac\u20ac",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "scheme-raw-reserved-ok",
+   "url": "vortx://open?type=movie&id=tt1:@!$'()*,;",
+   "link": {
+    "type": "movie",
+    "id": "tt1:@!$'()*,;",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "refuse-empty",
+   "url": "",
+   "link": null
+  },
+  {
+   "id": "refuse-other-scheme",
+   "url": "stremio://open?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-lite-scheme-by-default",
+   "url": "vortx-lite://open?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-opaque",
+   "url": "vortx:open?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-other-host",
+   "url": "vortx://closed?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-trailer-host",
+   "url": "vortx://trailer?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-no-query",
+   "url": "vortx://open",
+   "link": null
+  },
+  {
+   "id": "refuse-path",
+   "url": "vortx://open/extra?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-user",
+   "url": "vortx://me@open?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-port",
+   "url": "vortx://open:80?type=movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-type-case",
+   "url": "vortx://open?type=Movie&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-type-unknown",
+   "url": "vortx://open?type=channel&id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-type-missing",
+   "url": "vortx://open?id=tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-id-missing",
+   "url": "vortx://open?type=movie",
+   "link": null
+  },
+  {
+   "id": "refuse-id-empty",
+   "url": "vortx://open?type=movie&id=",
+   "link": null
+  },
+  {
+   "id": "refuse-id-only-space",
+   "url": "vortx://open?type=movie&id=%20%09%20",
+   "link": null
+  },
+  {
+   "id": "refuse-id-too-long",
+   "url": "vortx://open?type=movie&id=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "link": null
+  },
+  {
+   "id": "refuse-id-too-long-characters",
+   "url": "vortx://open?type=movie&id=%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC",
+   "link": null
+  },
+  {
+   "id": "refuse-id-control",
+   "url": "vortx://open?type=movie&id=tt%001",
+   "link": null
+  },
+  {
+   "id": "refuse-id-delete",
+   "url": "vortx://open?type=movie&id=tt%7F1",
+   "link": null
+  },
+  {
+   "id": "refuse-bad-escape",
+   "url": "vortx://open?type=movie&id=%ZZ",
+   "link": null
+  },
+  {
+   "id": "refuse-lone-percent",
+   "url": "vortx://open?type=movie&id=tt1%",
+   "link": null
+  },
+  {
+   "id": "refuse-short-escape",
+   "url": "vortx://open?type=movie&id=tt1%2",
+   "link": null
+  },
+  {
+   "id": "refuse-truncated-utf8",
+   "url": "vortx://open?type=movie&id=%E2%82",
+   "link": null
+  },
+  {
+   "id": "refuse-invalid-utf8",
+   "url": "vortx://open?type=movie&id=%C3%28",
+   "link": null
+  },
+  {
+   "id": "refuse-overlong-utf8",
+   "url": "vortx://open?type=movie&id=%C0%AF",
+   "link": null
+  },
+  {
+   "id": "refuse-surrogate-utf8",
+   "url": "vortx://open?type=movie&id=%ED%A0%80",
+   "link": null
+  },
+  {
+   "id": "refuse-bad-escape-in-unknown",
+   "url": "vortx://open?type=movie&id=tt1&x=%G0",
+   "link": null
+  },
+  {
+   "id": "refuse-raw-space",
+   "url": "vortx://open?type=movie&id=tt 1",
+   "link": null
+  },
+  {
+   "id": "refuse-raw-non-ascii",
+   "url": "vortx://open?type=movie&id=tt\u20ac",
+   "link": null
+  },
+  {
+   "id": "refuse-raw-control",
+   "url": "vortx://open?type=movie&id=tt1\n",
+   "link": null
+  },
+  {
+   "id": "refuse-season-without-episode",
+   "url": "vortx://open?type=series&id=tt1&season=1",
+   "link": null
+  },
+  {
+   "id": "refuse-episode-without-season",
+   "url": "vortx://open?type=series&id=tt1&episode=1",
+   "link": null
+  },
+  {
+   "id": "refuse-episode-on-movie",
+   "url": "vortx://open?type=movie&id=tt1&season=1&episode=1",
+   "link": null
+  },
+  {
+   "id": "refuse-episode-zero",
+   "url": "vortx://open?type=series&id=tt1&season=1&episode=0",
+   "link": null
+  },
+  {
+   "id": "refuse-negative",
+   "url": "vortx://open?type=series&id=tt1&season=-1&episode=1",
+   "link": null
+  },
+  {
+   "id": "refuse-plus-sign",
+   "url": "vortx://open?type=series&id=tt1&season=%2B1&episode=1",
+   "link": null
+  },
+  {
+   "id": "refuse-fraction",
+   "url": "vortx://open?type=series&id=tt1&season=1.5&episode=1",
+   "link": null
+  },
+  {
+   "id": "refuse-empty-number",
+   "url": "vortx://open?type=series&id=tt1&season=&episode=1",
+   "link": null
+  },
+  {
+   "id": "refuse-season-too-big",
+   "url": "vortx://open?type=series&id=tt1&season=10000&episode=1",
+   "link": null
+  },
+  {
+   "id": "refuse-episode-too-big",
+   "url": "vortx://open?type=series&id=tt1&season=1&episode=100000",
+   "link": null
+  },
+  {
+   "id": "refuse-too-many-digits",
+   "url": "vortx://open?type=movie&id=tt1&t=0000001",
+   "link": null
+  },
+  {
+   "id": "refuse-non-ascii-digits",
+   "url": "vortx://open?type=movie&id=tt1&t=%D9%A1",
+   "link": null
+  },
+  {
+   "id": "refuse-time-word",
+   "url": "vortx://open?type=movie&id=tt1&t=abc",
+   "link": null
+  },
+  {
+   "id": "refuse-time-units",
+   "url": "vortx://open?type=movie&id=tt1&t=90s",
+   "link": null
+  },
+  {
+   "id": "refuse-time-too-big",
+   "url": "vortx://open?type=movie&id=tt1&t=86401",
+   "link": null
+  },
+  {
+   "id": "refuse-time-on-series-without-episode",
+   "url": "vortx://open?type=series&id=tt1&t=60",
+   "link": null
+  },
+  {
+   "id": "refuse-play-true",
+   "url": "vortx://open?type=movie&id=tt1&play=true",
+   "link": null
+  },
+  {
+   "id": "refuse-play-empty",
+   "url": "vortx://open?type=movie&id=tt1&play",
+   "link": null
+  },
+  {
+   "id": "web-movie",
+   "url": "https://vortx.tv/watch/movie/tt0111161",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-episode-time",
+   "url": "https://vortx.tv/watch/series/tt0903747?s=2&e=3&t=90",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 2,
+    "episode": 3,
+    "t": 90,
+    "play": false
+   }
+  },
+  {
+   "id": "web-www",
+   "url": "https://www.vortx.tv/watch/series/tt0903747?s=1&e=1",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 1,
+    "episode": 1,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-case-insensitive-scheme-and-host",
+   "url": "HTTPS://VortX.TV/watch/movie/tt1",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-trailing-slash",
+   "url": "https://vortx.tv/watch/movie/tt1/",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-encoded-id",
+   "url": "https://vortx.tv/watch/series/kitsu%3A1%3A2?s=1&e=5",
+   "link": {
+    "type": "series",
+    "id": "kitsu:1:2",
+    "season": 1,
+    "episode": 5,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-raw-colon-id",
+   "url": "https://vortx.tv/watch/series/kitsu:1:2?s=1&e=5",
+   "link": {
+    "type": "series",
+    "id": "kitsu:1:2",
+    "season": 1,
+    "episode": 5,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-encoded-slash",
+   "url": "https://vortx.tv/watch/series/series%2Fid",
+   "link": {
+    "type": "series",
+    "id": "series/id",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-play",
+   "url": "https://vortx.tv/watch/movie/tt1?play=1&t=60",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": 60,
+    "play": true
+   }
+  },
+  {
+   "id": "web-fragment-ignored",
+   "url": "https://vortx.tv/watch/movie/tt1#top",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-query-and-fragment",
+   "url": "https://vortx.tv/watch/movie/tt1?t=30#top",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": 30,
+    "play": false
+   }
+  },
+  {
+   "id": "web-unknown-ignored",
+   "url": "https://vortx.tv/watch/movie/tt1?utm_source=share",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-app-names-are-unknown-here",
+   "url": "https://vortx.tv/watch/series/tt1?season=1&episode=2",
+   "link": {
+    "type": "series",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "web-empty-query",
+   "url": "https://vortx.tv/watch/movie/tt1?",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   }
+  },
+  {
+   "id": "refuse-web-http",
+   "url": "http://vortx.tv/watch/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-client-host",
+   "url": "https://web.vortx.tv/watch/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-other-host",
+   "url": "https://example.com/watch/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-lookalike-host",
+   "url": "https://vortx.tv.example.com/watch/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-port",
+   "url": "https://vortx.tv:8443/watch/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-user",
+   "url": "https://me@vortx.tv/watch/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-no-id",
+   "url": "https://vortx.tv/watch/movie",
+   "link": null
+  },
+  {
+   "id": "refuse-web-empty-id",
+   "url": "https://vortx.tv/watch/movie/",
+   "link": null
+  },
+  {
+   "id": "refuse-web-empty-type",
+   "url": "https://vortx.tv/watch//tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-extra-segment",
+   "url": "https://vortx.tv/watch/movie/tt1/more",
+   "link": null
+  },
+  {
+   "id": "refuse-web-two-trailing-slashes",
+   "url": "https://vortx.tv/watch/movie/tt1//",
+   "link": null
+  },
+  {
+   "id": "refuse-web-path-case",
+   "url": "https://vortx.tv/Watch/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-other-path",
+   "url": "https://vortx.tv/title/movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-type-unknown",
+   "url": "https://vortx.tv/watch/channel/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-type-case",
+   "url": "https://vortx.tv/watch/Movie/tt1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-episode-on-movie",
+   "url": "https://vortx.tv/watch/movie/tt1?s=1&e=1",
+   "link": null
+  },
+  {
+   "id": "refuse-web-bad-escape",
+   "url": "https://vortx.tv/watch/movie/%ZZ",
+   "link": null
+  },
+  {
+   "id": "refuse-web-time-without-episode",
+   "url": "https://vortx.tv/watch/series/tt1?t=60",
+   "link": null
+  }
+ ],
+ "build": [
+  {
+   "id": "build-movie",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": "vortx://open?type=movie&id=tt0111161",
+   "web": "https://vortx.tv/watch/movie/tt0111161"
+  },
+  {
+   "id": "build-series",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": "vortx://open?type=series&id=tt0903747",
+   "web": "https://vortx.tv/watch/series/tt0903747"
+  },
+  {
+   "id": "build-everything",
+   "link": {
+    "type": "series",
+    "id": "tt0903747",
+    "season": 2,
+    "episode": 3,
+    "t": 90,
+    "play": true
+   },
+   "app": "vortx://open?type=series&id=tt0903747&season=2&episode=3&t=90&play=1",
+   "web": "https://vortx.tv/watch/series/tt0903747?s=2&e=3&t=90&play=1"
+  },
+  {
+   "id": "build-movie-time",
+   "link": {
+    "type": "movie",
+    "id": "tt0111161",
+    "season": null,
+    "episode": null,
+    "t": 3600,
+    "play": false
+   },
+   "app": "vortx://open?type=movie&id=tt0111161&t=3600",
+   "web": "https://vortx.tv/watch/movie/tt0111161?t=3600"
+  },
+  {
+   "id": "build-play-only",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": true
+   },
+   "app": "vortx://open?type=movie&id=tt1&play=1",
+   "web": "https://vortx.tv/watch/movie/tt1?play=1"
+  },
+  {
+   "id": "build-kitsu",
+   "link": {
+    "type": "series",
+    "id": "kitsu:1:2",
+    "season": 1,
+    "episode": 5,
+    "t": null,
+    "play": false
+   },
+   "app": "vortx://open?type=series&id=kitsu:1:2&season=1&episode=5",
+   "web": "https://vortx.tv/watch/series/kitsu:1:2?s=1&e=5"
+  },
+  {
+   "id": "build-encodes-id",
+   "link": {
+    "type": "movie",
+    "id": "a/b+c d\u20ac&?#%",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": "vortx://open?type=movie&id=a%2Fb%2Bc%20d%E2%82%AC%26%3F%23%25",
+   "web": "https://vortx.tv/watch/movie/a%2Fb%2Bc%20d%E2%82%AC%26%3F%23%25"
+  },
+  {
+   "id": "build-time-zero-left-out",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": 0,
+    "play": false
+   },
+   "app": "vortx://open?type=movie&id=tt1",
+   "web": "https://vortx.tv/watch/movie/tt1"
+  },
+  {
+   "id": "build-specials",
+   "link": {
+    "type": "series",
+    "id": "tt1",
+    "season": 0,
+    "episode": 1,
+    "t": null,
+    "play": false
+   },
+   "app": "vortx://open?type=series&id=tt1&season=0&episode=1",
+   "web": "https://vortx.tv/watch/series/tt1?s=0&e=1"
+  },
+  {
+   "id": "build-refuses-episode-on-movie",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": 1,
+    "episode": 1,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-half-an-episode",
+   "link": {
+    "type": "series",
+    "id": "tt1",
+    "season": 1,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-time-without-episode",
+   "link": {
+    "type": "series",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": 60,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-empty-id",
+   "link": {
+    "type": "movie",
+    "id": "",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-padded-id",
+   "link": {
+    "type": "movie",
+    "id": " tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-control-id",
+   "link": {
+    "type": "movie",
+    "id": "tt\u00011",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-long-id",
+   "link": {
+    "type": "movie",
+    "id": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-unknown-type",
+   "link": {
+    "type": "channel",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-episode-zero",
+   "link": {
+    "type": "series",
+    "id": "tt1",
+    "season": 1,
+    "episode": 0,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-negative-season",
+   "link": {
+    "type": "series",
+    "id": "tt1",
+    "season": -1,
+    "episode": 1,
+    "t": null,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-big-time",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": 86401,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  },
+  {
+   "id": "build-refuses-negative-time",
+   "link": {
+    "type": "movie",
+    "id": "tt1",
+    "season": null,
+    "episode": null,
+    "t": -1,
+    "play": false
+   },
+   "app": null,
+   "web": null
+  }
+ ],
+ "episode": [
+  {
+   "id": "match-exact",
+   "want": {
+    "season": 1,
+    "episode": 2
+   },
+   "videos": [
+    {
+     "id": "tt0903747:1:1",
+     "season": 1,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:1:2",
+     "season": 1,
+     "episode": 2
+    },
+    {
+     "id": "tt0903747:2:1",
+     "season": 2,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:0:1",
+     "season": 0,
+     "episode": 1
+    }
+   ],
+   "videoId": "tt0903747:1:2"
+  },
+  {
+   "id": "match-next-season",
+   "want": {
+    "season": 2,
+    "episode": 1
+   },
+   "videos": [
+    {
+     "id": "tt0903747:1:1",
+     "season": 1,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:1:2",
+     "season": 1,
+     "episode": 2
+    },
+    {
+     "id": "tt0903747:2:1",
+     "season": 2,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:0:1",
+     "season": 0,
+     "episode": 1
+    }
+   ],
+   "videoId": "tt0903747:2:1"
+  },
+  {
+   "id": "match-specials",
+   "want": {
+    "season": 0,
+    "episode": 1
+   },
+   "videos": [
+    {
+     "id": "tt0903747:1:1",
+     "season": 1,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:1:2",
+     "season": 1,
+     "episode": 2
+    },
+    {
+     "id": "tt0903747:2:1",
+     "season": 2,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:0:1",
+     "season": 0,
+     "episode": 1
+    }
+   ],
+   "videoId": "tt0903747:0:1"
+  },
+  {
+   "id": "match-missing-episode",
+   "want": {
+    "season": 1,
+    "episode": 3
+   },
+   "videos": [
+    {
+     "id": "tt0903747:1:1",
+     "season": 1,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:1:2",
+     "season": 1,
+     "episode": 2
+    },
+    {
+     "id": "tt0903747:2:1",
+     "season": 2,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:0:1",
+     "season": 0,
+     "episode": 1
+    }
+   ],
+   "videoId": null
+  },
+  {
+   "id": "match-missing-season",
+   "want": {
+    "season": 3,
+    "episode": 1
+   },
+   "videos": [
+    {
+     "id": "tt0903747:1:1",
+     "season": 1,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:1:2",
+     "season": 1,
+     "episode": 2
+    },
+    {
+     "id": "tt0903747:2:1",
+     "season": 2,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:0:1",
+     "season": 0,
+     "episode": 1
+    }
+   ],
+   "videoId": null
+  },
+  {
+   "id": "match-order-free",
+   "want": {
+    "season": 1,
+    "episode": 1
+   },
+   "videos": [
+    {
+     "id": "tt0903747:0:1",
+     "season": 0,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:2:1",
+     "season": 2,
+     "episode": 1
+    },
+    {
+     "id": "tt0903747:1:2",
+     "season": 1,
+     "episode": 2
+    },
+    {
+     "id": "tt0903747:1:1",
+     "season": 1,
+     "episode": 1
+    }
+   ],
+   "videoId": "tt0903747:1:1"
+  },
+  {
+   "id": "match-first-of-duplicates",
+   "want": {
+    "season": 1,
+    "episode": 1
+   },
+   "videos": [
+    {
+     "id": "a",
+     "season": 1,
+     "episode": 1
+    },
+    {
+     "id": "b",
+     "season": 1,
+     "episode": 1
+    }
+   ],
+   "videoId": "a"
+  },
+  {
+   "id": "match-other-id-scheme",
+   "want": {
+    "season": 1,
+    "episode": 5
+   },
+   "videos": [
+    {
+     "id": "kitsu:1:4",
+     "season": 1,
+     "episode": 4
+    },
+    {
+     "id": "kitsu:1:5",
+     "season": 1,
+     "episode": 5
+    }
+   ],
+   "videoId": "kitsu:1:5"
+  },
+  {
+   "id": "match-empty-list",
+   "want": {
+    "season": 1,
+    "episode": 1
+   },
+   "videos": [],
+   "videoId": null
+  }
+ ]
+}
