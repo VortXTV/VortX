@@ -96,7 +96,8 @@ struct MDBListHTTPResponse: Sendable {
         var lowered: [String: String] = [:]
         for (name, value) in headers { lowered[name.lowercased()] = value }
         self.headers = lowered
-        self.body = body
+        // Preserve the status and quota headers when discarding an oversized body.
+        self.body = body.count <= MDBListUserLists.maxResponseBytes ? body : Data()
     }
 
     func header(_ name: String) -> String? { headers[name.lowercased()] }
@@ -122,6 +123,7 @@ struct MDBListItemsResult: Equatable, Sendable {
     let entries: [MDBListItemEntry]
     let quota: MDBListQuota?
     let requestCount: Int
+    let partialFailure: MDBListFailure?
 }
 
 /// A parsed list items page.
@@ -135,7 +137,7 @@ enum MDBListUserLists {
     static let host = "api.mdblist.com"
     /// Device-local setting on every platform: the MDBList list ids the viewer chose to show, as a JSON array.
     static let shownListsKey = "vortx.mdblist.shownLists"
-    /// At most this many lists show at once, so a launch costs at most one request per list plus one.
+    /// The number of chosen lists that can make paged requests in one refresh.
     static let maxShownLists = 10
     /// Titles read per list, matching the paste a list import cap.
     static let itemCap = 150
@@ -210,8 +212,7 @@ enum MDBListUserLists {
         return .success(MDBListMyLists(lists: lists, quota: quota(from: response)))
     }
 
-    /// Reads up to `cap` titles from one list, following cursors. A failure after the first page keeps what
-    /// was read; a failure on the first page is reported.
+    /// Report a failed cursor alongside any usable earlier titles. A refused key or list invalidates them.
     static func fetchItems(listID: Int, key rawKey: String, cap: Int,
                            transport: any MDBListTransport) async -> Result<MDBListItemsResult, MDBListFailure> {
         let key: String
@@ -226,6 +227,7 @@ enum MDBListUserLists {
         var seenCursors = Set<String>()
         var quota: MDBListQuota?
         var requests = 0
+        var partialFailure: MDBListFailure?
         while requests < maxPages {
             guard let url = itemsURL(listID: listID, key: key, limit: limit, cursor: cursor) else {
                 return .failure(.badResponse)
@@ -233,24 +235,29 @@ enum MDBListUserLists {
             let response: MDBListHTTPResponse
             do { response = try await transport.get(url) } catch {
                 if entries.isEmpty { return .failure(.network) }
+                partialFailure = .network
                 break
             }
             requests += 1
             quota = self.quota(from: response) ?? quota
             if let failure = failure(for: response) {
-                if entries.isEmpty { return .failure(failure) }
+                if failure == .invalidKey || failure == .forbidden { return .failure(failure) }
+                if entries.isEmpty { return .failure(quota?.remaining == 0 ? .dailyLimit : failure) }
+                partialFailure = failure
                 break
             }
             guard let page = parseItemsPage(response.body, headers: response) else {
-                if entries.isEmpty { return .failure(.badResponse) }
+                if entries.isEmpty { return .failure(quota?.remaining == 0 ? .dailyLimit : .badResponse) }
+                partialFailure = .badResponse
                 break
             }
             entries += page.entries
-            if entries.count >= cap { break }
+            if entries.count >= cap || quota?.remaining == 0 { break }
             guard let next = page.nextCursor, page.hasMore != false, seenCursors.insert(next).inserted else { break }
             cursor = next
         }
-        return .success(MDBListItemsResult(entries: Array(entries.prefix(cap)), quota: quota, requestCount: requests))
+        return .success(MDBListItemsResult(entries: Array(entries.prefix(cap)), quota: quota,
+                                           requestCount: requests, partialFailure: partialFailure))
     }
 
     // MARK: Classification
@@ -500,7 +507,6 @@ struct MDBListURLSessionTransport: MDBListTransport {
         defer { session.finishTasksAndInvalidate() }
         let (data, response) = try await session.data(for: request, delegate: MDBListRedirectRefusal.shared)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        guard data.count <= MDBListUserLists.maxResponseBytes else { throw URLError(.dataLengthExceedsMaximum) }
         var headers: [String: String] = [:]
         for (name, value) in http.allHeaderFields {
             if let name = name as? String, let value = value as? String { headers[name] = value }

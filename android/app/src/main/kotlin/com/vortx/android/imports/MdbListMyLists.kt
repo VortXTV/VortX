@@ -221,8 +221,15 @@ internal class MdbListMyListsModel(
             val result = MdbListUserLists.fetchMyLists(key, transport)
             if (!isCurrent(ticket)) return
             when (result) {
-                is MdbListResult.Success -> _state.update {
-                    it.copy(lists = result.value.lists, quota = result.value.quota ?: it.quota, phase = MdbListMyListsState.Phase.Loaded)
+                is MdbListResult.Success -> {
+                    val shown = MdbListUserLists.effectiveShown(_state.value.shownIds, result.value.lists.map { it.id })
+                    if (shown != _state.value.shownIds) {
+                        prefs.edit().putString(MdbListUserLists.SHOWN_LISTS_KEY, MdbListUserLists.encodeShownLists(shown)).apply()
+                    }
+                    _state.update {
+                        it.copy(lists = result.value.lists, shownIds = shown, quota = result.value.quota,
+                            rowFailure = null, phase = MdbListMyListsState.Phase.Loaded)
+                    }
                 }
                 is MdbListResult.Failure -> {
                     _state.update { it.copy(phase = MdbListMyListsState.Phase.Failed(result.failure), quota = spent(it.quota, result.failure)) }
@@ -242,32 +249,39 @@ internal class MdbListMyListsModel(
         publishRows()
         if (rowMode == RowMode.NONE) return
 
+        if (_state.value.quota?.remaining == 0) {
+            _state.update { it.copy(rowFailure = MdbListFailure.DAILY_LIMIT) }
+            return
+        }
         _state.update { it.copy(rowFailure = null) }
-        var failure: MdbListFailure? = null
         for (id in shown) {
             if (rowMode == RowMode.MISSING && rows.containsKey(id)) continue
             val list = lists.firstOrNull { it.id == id } ?: continue
             _state.update { it.copy(loadingRows = it.loadingRows + id) }
             val read = MdbListUserLists.fetchItems(id, key, MdbListUserLists.ITEM_CAP, transport)
             if (!isCurrent(ticket)) return
-            when (read) {
+            val failure = when (read) {
                 is MdbListResult.Success -> {
                     _state.update { it.copy(quota = read.value.quota ?: it.quota) }
                     val items = resolve(read.value.entries)
                     if (!isCurrent(ticket)) return
                     if (items.isEmpty()) rows.remove(id) else rows[id] = catalog(list, items)
-                    _state.update { it.copy(loadingRows = it.loadingRows - id) }
                     publishRows()
+                    if (read.value.quota?.remaining == 0) MdbListFailure.DAILY_LIMIT else read.value.partialFailure
                 }
-                is MdbListResult.Failure -> {
-                    failure = read.failure
-                    _state.update { it.copy(loadingRows = it.loadingRows - id, rowFailure = read.failure, quota = spent(it.quota, read.failure)) }
-                }
+                is MdbListResult.Failure -> read.failure
             }
-            // Out of requests or no longer allowed: stop here and keep the rows already on Home.
-            if (failure == MdbListFailure.DAILY_LIMIT || failure == MdbListFailure.RATE_LIMITED || failure == MdbListFailure.INVALID_KEY) break
+            _state.update { it.copy(loadingRows = it.loadingRows - id) }
+            if (failure == null) continue
+            _state.update { it.copy(rowFailure = failure, quota = spent(it.quota, failure)) }
+            if (failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN) {
+                rows.clear()
+                publishRows()
+                break
+            }
+            if (failure == MdbListFailure.DAILY_LIMIT || failure == MdbListFailure.RATE_LIMITED) break
         }
-        if (rowMode == RowMode.ALL && failure == null) lastRowsRefresh = clock()
+        if (rowMode == RowMode.ALL && _state.value.rowFailure == null) lastRowsRefresh = clock()
     }
 
     /** The daily limit means nothing is left today, whatever the last successful answer said. */

@@ -3,6 +3,17 @@ import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
+private struct AmbientShowingKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var ambientShowing: Bool {
+        get { self[AmbientShowingKey.self] }
+        set { self[AmbientShowingKey.self] = newValue }
+    }
+}
+
 /// Watches the remote while the shell is on screen and decides when the ambient screen appears, using the pure
 /// rules in `AmbientIdle`. Owned once by `RootView`, which feeds it what blocks ambient (playback, the profile
 /// picker or a PIN, a covered shell, the app in the background) and every press the window sees.
@@ -85,12 +96,13 @@ final class AmbientIdleMonitor: ObservableObject {
     /// Keeps the system screen saver away while ambient counts down or shows, and lets go at the maximum time.
     /// Once playback owns the screen the player keeps its own hold, so letting go never clears the player's.
     private func applyIdleHold(_ wanted: Bool) {
-        guard wanted != holdsIdle else { return }
-        holdsIdle = wanted
         if wanted {
+            // The player can release its hold after the shell reappears. Renew ours on every tick.
+            holdsIdle = true
             UIApplication.shared.isIdleTimerDisabled = true
-        } else if !playbackActive {
-            UIApplication.shared.isIdleTimerDisabled = false
+        } else if holdsIdle {
+            holdsIdle = false
+            if !playbackActive { UIApplication.shared.isIdleTimerDisabled = false }
         }
     }
 
@@ -99,7 +111,16 @@ final class AmbientIdleMonitor: ObservableObject {
             .compactMap { $0 as? UIWindowScene }
             .flatMap(\.windows)
         guard let root = windows.first(where: \.isKeyWindow)?.rootViewController else { return false }
-        return root.presentedViewController != nil
+        // A title page pushed in the selected tab is not a presented controller. Ignore dormant tabs.
+        func covered(_ controller: UIViewController) -> Bool {
+            if controller.presentedViewController != nil { return true }
+            if let tabs = controller as? UITabBarController {
+                return tabs.selectedViewController.map(covered) ?? false
+            }
+            if let nav = controller as? UINavigationController, nav.viewControllers.count > 1 { return true }
+            return controller.children.contains { $0.viewIfLoaded?.window != nil && covered($0) }
+        }
+        return covered(root)
     }
 }
 
@@ -172,12 +193,13 @@ struct AmbientActivityProbe: UIViewRepresentable {
 struct AmbientScreen: View {
     let shownSince: Date
     @ObservedObject var calendar: ReleaseCalendarModel
-    let onPress: @MainActor (AmbientIdle.Press, AmbientSlide) -> Void
+    let onPress: @MainActor (AmbientIdle.Press, AmbientSlide, RandomPickUIAccess?) -> Void
 
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var account: StremioAccount
     @ReducedMotion private var reduceMotion
+    @State private var showingAccess: RandomPickUIAccess?
     @State private var slides: [AmbientSlide] = [.generic]
     @State private var librarySeries: Set<String> = []
     @FocusState private var focused: Bool
@@ -186,11 +208,12 @@ struct AmbientScreen: View {
         TimelineView(.periodic(from: shownSince, by: 1)) { context in
             let shown = context.date.timeIntervalSince(shownSince)
             let index = AmbientIdle.slideIndex(shownSeconds: shown, count: slides.count)
-            let slide = slides.indices.contains(index) ? slides[index] : .generic
+            let access = currentAccess
+            let slide = access != nil && slides.indices.contains(index) ? slides[index] : .generic
             let offset = AmbientIdle.drift(shownSeconds: shown, reduceMotion: reduceMotion)
             let dim = AmbientIdle.dimLevel(shownSeconds: shown)
             Button {
-                onPress(.select, current())
+                onPress(.select, slide, access)
             } label: {
                 ZStack {
                     Color.black
@@ -204,12 +227,13 @@ struct AmbientScreen: View {
                 .animation(.easeInOut(duration: reduceMotion ? 1.0 : 1.6), value: slide.identity)
                 .animation(reduceMotion ? nil : .linear(duration: 1), value: offset)
                 .animation(.easeInOut(duration: 3), value: dim)
+                .id(access != nil) // Never fade the previous viewer's art into the privacy screen.
             }
             .buttonStyle(AmbientButtonStyle())
             .focused($focused)
-            .onMoveCommand { _ in onPress(.other, current()) }
-            .onPlayPauseCommand { onPress(.other, current()) }
-            .onExitCommand { onPress(.back, current()) }
+            .onMoveCommand { _ in onPress(.other, slide, access) }
+            .onPlayPauseCommand { onPress(.other, slide, access) }
+            .onExitCommand { onPress(.back, slide, access) }
             .accessibilityLabel(Self.accessibilityLabel(for: slide))
             .accessibilityHint(slide.resumable
                 ? String(localized: "Press select to resume. Any other button closes the ambient screen.")
@@ -218,19 +242,22 @@ struct AmbientScreen: View {
         .ignoresSafeArea()
         .onAppear {
             focused = true
+            showingAccess = RandomPickUIAccess.capture(profiles: profiles, core: core)
             rebuild()
             refreshToday()
         }
         .onReceive(calendar.$upcoming) { _ in DispatchQueue.main.async { rebuild() } }
     }
 
-    private func current() -> AmbientSlide {
-        let index = AmbientIdle.slideIndex(shownSeconds: Date().timeIntervalSince(shownSince), count: slides.count)
-        return slides.indices.contains(index) ? slides[index] : .generic
+    private var currentAccess: RandomPickUIAccess? {
+        guard !AmbientIdle.usesGenericArt(), let showingAccess,
+              showingAccess.isCurrent(profiles: profiles, core: core) else { return nil }
+        return showingAccess
     }
 
     private func rebuild() {
-        let isKids = profiles.active?.isKids == true
+        guard let access = currentAccess else { slides = [.generic]; return }
+        let isKids = access.profile.isKids
         slides = AmbientFeed.build(continueWatching: continueWatching(),
                                    airingToday: airingToday(),
                                    watchlist: isKids ? [] : watchlist(),
@@ -273,18 +300,17 @@ struct AmbientScreen: View {
         }
     }
 
-    /// The For You picks this Apple TV last kept for this profile, no older than the Top Shelf keeps them.
+    /// Use the same readiness and visibility checks as Home, even for a retained recommendation.
     private func forYou() -> [AmbientFeed.Candidate] {
-        guard let profileID = profiles.activeID?.uuidString, let kept = TopShelfRecommendationStore.load(),
-              kept.profileID == profileID,
-              (0...TopShelfPlan.retentionLifetime).contains(Date().timeIntervalSince(kept.savedAt)) else { return [] }
-        return kept.forYou.map {
-            AmbientFeed.Candidate(id: $0.id, type: $0.type, title: $0.title, poster: $0.background ?? $0.poster)
-        }
+        let store = ForYouStore.shared
+        guard let active = profiles.activeID, store.ready, store.profileID == active else { return [] }
+        return AmbientFeed.recommendations(retained: TopShelfRecommendationStore.load(), profileID: active.uuidString,
+                                           hidden: HomeRailPreferences.shared.isHidden(.forYou),
+                                           watchedIDs: WatchedIndex.shared.ids, now: Date())
     }
 
     private func refreshToday() {
-        guard !AmbientIdle.usesGenericArt() else { return }
+        guard currentAccess != nil else { return }
         let series = (core.library?.catalog ?? []).filter { $0.type == "series" && $0.removed != true }
         librarySeries = Set(series.map(\.id))
         let names = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })

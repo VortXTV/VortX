@@ -214,7 +214,7 @@ struct RootView: View {
     @StateObject private var ambient = AmbientIdleMonitor()
     @Environment(\.scenePhase) private var scenePhase
     @State private var ambientResume: AmbientResumeRoute?
-    @State private var pendingAmbientResume: AmbientSlide?
+    @State private var pendingAmbientResume: (slide: AmbientSlide, access: RandomPickUIAccess)?
 
     private struct LinkHold: Equatable {
         let target: DeepLinkDetailTarget
@@ -272,6 +272,7 @@ struct RootView: View {
                     }
                 }
             RootTabView(launchReady: shellVisible)
+                .environment(\.ambientShowing, ambient.phase == .showing)
                 // Keep profile/account boundary invalidation mounted while the player covers the shell.
                 .modifier(PlaybackTitleQueueBoundaryObserver())
                 .opacity(shellVisible ? 1 : 0)
@@ -436,9 +437,8 @@ struct RootView: View {
         )
     }
 
-    /// One binding drives the shell-child cover. A host-triggered dismissal never clears its route; only a
-    /// user dismissal acknowledges the exact queue/deep-link item. This keeps a successor ticket or a parked
-    /// Top Shelf link alive across player/profile cover transitions.
+    /// A host dismissal preserves queue and deep-link routes across player and profile transitions.
+    /// An ambient resume instead retires its one-shot route as soon as the player takes over.
     private var shellCoverBinding: Binding<ShellCover?> {
         let expectedID = presentedShellCover?.id
         return Binding(
@@ -510,17 +510,21 @@ struct RootView: View {
 
     /// Any press closes the ambient screen without doing anything else, except select on a Continue Watching
     /// slide, which resumes that title once the ambient screen has gone.
-    private func handleAmbientPress(_ press: AmbientIdle.Press, _ slide: AmbientSlide) {
+    private func handleAmbientPress(_ press: AmbientIdle.Press, _ slide: AmbientSlide, _ access: RandomPickUIAccess?) {
         let outcome = AmbientIdle.pressOutcome(phase: ambient.phase, press: press, resumable: slide.resumable)
-        pendingAmbientResume = outcome == .resume ? slide : nil
+        pendingAmbientResume = nil
+        if outcome == .resume, let access, !AmbientIdle.usesGenericArt(),
+           access.isCurrent(profiles: profiles, core: core) {
+            pendingAmbientResume = (slide, access)
+        }
         ambient.dismissed()
     }
 
     private func ambientDidDismiss() {
-        guard let slide = pendingAmbientResume else { return }
+        guard let (slide, access) = pendingAmbientResume else { return }
         pendingAmbientResume = nil
-        guard slide.resumable, shellVisible, presentedShellCover == nil, presenter.request == nil,
-              let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { return }
+        guard slide.resumable, shellVisible, presentedShellCover == nil, scenePhase == .active,
+              !AmbientIdle.usesGenericArt(), access.isCurrent(profiles: profiles, core: core) else { return }
         let routeID = UUID()
         let intent = RandomPickPlayIntent(ticketID: routeID, access: access) { ambientResume?.id == routeID }
         ambientResume = AmbientResumeRoute(id: routeID, type: slide.type, contentID: slide.id,
@@ -552,14 +556,13 @@ struct RootView: View {
                     beginHostDismissal(); return
                 }
             case .ambientResume(let route):
-                // The player covering the page keeps the route, so leaving playback returns to this title page
-                // as it would from any title page. A changed profile or account ends it.
-                guard ambientResume?.id == route.id,
+                // Starting playback dismisses this title page, so leaving playback returns to the shell.
+                // A profile or account change also ends this route.
+                guard shellVisible, ambientResume?.id == route.id,
                       route.intent.routeIsCurrent(core: core, profiles: profiles) else {
-                    if ambientResume?.id == route.id { ambientResume = nil }
+                    dismissShellCover(presented)
                     beginHostDismissal(); return
                 }
-                guard shellVisible else { beginHostDismissal(); return }
             }
             return
         }

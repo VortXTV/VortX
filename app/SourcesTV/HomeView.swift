@@ -770,12 +770,13 @@ private struct TopShelfHandoff: ViewModifier {
 /// The hero's ambient trailer, observing the trailer model itself so a resolved or cleared clip re-renders
 /// only this layer.
 private struct HomeHeroTrailerLayer: View {
+    @Environment(\.ambientShowing) private var ambientShowing
     @ObservedObject var model: HomeHeroTrailerModel
     @EnvironmentObject private var presenter: PlayerPresenter
     let enabled: Bool
 
     private var presentation: UUID? {
-        enabled && presenter.request == nil ? presenter.requestGeneration : nil
+        enabled && !ambientShowing && presenter.request == nil ? presenter.requestGeneration : nil
     }
 
     var body: some View {

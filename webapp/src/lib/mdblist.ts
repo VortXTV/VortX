@@ -353,10 +353,13 @@ export async function fetchMyLists(rawKey: string | null | undefined, fetchImpl:
 }
 
 /**
- * Up to `cap` titles from one list, following cursors, at most MDBLIST_MAX_PAGES requests. A failure after the
- * first page keeps what was read; a failure on the first page is reported.
+ * Keep earlier pages on a partial read and report the failure alongside them. A refused key or list
+ * invalidates those titles. The caller can retire a load between pages.
  */
-export async function fetchListItems(listId: number, rawKey: string | null | undefined, cap: number, fetchImpl: MdblistFetch = defaultFetch): Promise<MdblistResult<{ entries: MdblistItemEntry[]; quota: MdblistQuota | null; requestCount: number }>> {
+export async function fetchListItems(
+  listId: number, rawKey: string | null | undefined, cap: number,
+  fetchImpl: MdblistFetch = defaultFetch, isCurrent: () => boolean = () => true,
+): Promise<MdblistResult<{ entries: MdblistItemEntry[]; quota: MdblistQuota | null; requestCount: number; partialFailure: MdblistFailure | null }>> {
   const key = usableKey(rawKey);
   if (!key.ok) return key;
   const bounded = Math.max(Math.trunc(cap) || 1, 1);
@@ -366,33 +369,38 @@ export async function fetchListItems(listId: number, rawKey: string | null | und
   let cursor: string | null = null;
   let quota: MdblistQuota | null = null;
   let requests = 0;
-  while (requests < MDBLIST_MAX_PAGES) {
+  let partialFailure: MdblistFailure | null = null;
+  while (requests < MDBLIST_MAX_PAGES && isCurrent()) {
     const url = itemsUrl(listId, key.value, limit, cursor);
     if (!url) return { ok: false, failure: "badResponse" };
     const answer = await apiGet(url, fetchImpl);
     if (!answer) {
       if (!entries.length) return { ok: false, failure: "network" };
+      partialFailure = "network";
       break;
     }
     requests += 1;
     quota = quotaFrom(answer.response) ?? quota;
     const failure = failureFor(answer.response, answer.body);
     if (failure) {
-      if (!entries.length) return { ok: false, failure };
+      if (failure === "invalidKey" || failure === "forbidden") return { ok: false, failure };
+      if (!entries.length) return { ok: false, failure: quota?.remaining === 0 ? "dailyLimit" : failure };
+      partialFailure = failure;
       break;
     }
     const page = parseItemsPage(answer.body, answer.response);
     if (!page) {
-      if (!entries.length) return { ok: false, failure: "badResponse" };
+      if (!entries.length) return { ok: false, failure: quota?.remaining === 0 ? "dailyLimit" : "badResponse" };
+      partialFailure = "badResponse";
       break;
     }
     entries.push(...page.entries);
-    if (entries.length >= bounded) break;
+    if (entries.length >= bounded || quota?.remaining === 0) break;
     if (page.nextCursor === null || page.hasMore === false || seenCursors.has(page.nextCursor)) break;
     seenCursors.add(page.nextCursor);
     cursor = page.nextCursor;
   }
-  return { ok: true, value: { entries: entries.slice(0, bounded), quota, requestCount: requests } };
+  return { ok: true, value: { entries: entries.slice(0, bounded), quota, requestCount: requests, partialFailure } };
 }
 
 /** The stored choice: a JSON array of positive list ids, first occurrence kept, anything else ignored. */

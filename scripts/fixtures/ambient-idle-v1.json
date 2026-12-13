@@ -86,7 +86,7 @@
       ],
       "airingToday": [
         { "id": "tt9000001", "type": "series", "title": "Harbour Lights" },
-        { "id": "tt9000003", "type": "series", "title": "Quiet Coast" }
+        { "id": "tt9000003", "type": "series", "title": "Quiet Coast", "videoID": "tt9000003:3:1", "resumeSeconds": 90 }
       ],
       "watchlist": [
         { "id": "tt9000004", "type": "movie", "title": "North Window" },

@@ -179,7 +179,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   // or a still-decoding <video>.
   const myToken = ++playToken;
   teardownMedia(host);
-  beginSessionMemory();
+  beginSessionMemory(opts.item);
   subAbort = new AbortController();
   subtitleTiming = newSubtitleTimingSession(myToken, opts.item);
   host.classList.remove("hidden");
@@ -271,7 +271,11 @@ async function mountAndLoad(
     onTimingAction: (action) => isCurrentSource() && subtitleTimingAction(action),
   });
 
-  if (opts.item) wireProgress(vid, opts.item);
+  if (opts.item) {
+    const admitted = sessionProgressAdmission;
+    // A replaced video may still deliver an ended event to this session's new controls.
+    wireProgress(vid, opts.item, () => isCurrentSource() && admitted());
+  }
   wireKeyboard(host, vid, selectSubtitle, isCurrentSource);
   wireMobileAudio(vid);
   wireAudioFailure(host, vid, myGen);
@@ -585,9 +589,13 @@ const sessionAutoSkipMemory = {
 };
 
 /** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
-function beginSessionMemory(): void {
+function beginSessionMemory(item: CWItem | undefined): void {
   sessionAutoSkip = autoSkipState();
-  if (!bingeAdvancePending) resetBingeStreak();
+  // An automatic request can fail before it opens the next episode. A different title
+  // or a replay of the old episode must not inherit the unfinished request.
+  const previous = sessionOptions.item;
+  if (!bingeAdvancePending || !item || item.id !== previous?.id || item.type !== previous.type ||
+      item.resumeId === previous.resumeId) resetBingeStreak();
   bingeAdvancePending = false;
 }
 

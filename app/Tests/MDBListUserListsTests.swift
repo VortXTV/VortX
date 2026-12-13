@@ -222,6 +222,77 @@ private enum MDBListUserListsTests {
             listID: listID, key: key, cap: cap,
             transport: FixtureTransport([response((fx["errors"] as? [[String: Any]] ?? [])[1])]))
         expect(dailyItems == .failure(.dailyLimit), "list items report the daily limit")
+        let oversized = MDBListHTTPResponse(status: 403, headers: ["X-RateLimit-Remaining": "0"],
+                                            body: Data(count: MDBListUserLists.maxResponseBytes + 1))
+        expect(oversized.body.isEmpty && MDBListUserLists.failure(for: oversized) == .forbidden &&
+               MDBListUserLists.quota(from: oversized)?.remaining == 0, "oversized answers discard only the body")
+        let atCap = MDBListHTTPResponse(status: 200, headers: [:], body: Data(count: MDBListUserLists.maxResponseBytes))
+        expect(atCap.body.count == MDBListUserLists.maxResponseBytes, "the response cap remains inclusive")
+
+        #if MDBLIST_MODEL_FIXTURES
+        let suite = "mdblist-fixtures-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        @MainActor func settled(_ model: MDBListMyListsModel, afterFailure: Bool = false) async {
+            for _ in 0..<1000 {
+                await Task.yield()
+                if afterFailure, case .failed = model.phase { continue }
+                if model.phase != .idle && model.phase != .loading && model.loadingRows.isEmpty { return }
+            }
+            expect(false, "fixture model settled")
+        }
+        let errors = fx["errors"] as? [[String: Any]] ?? []
+        for (index, expected) in [(1, MDBListFailure.dailyLimit), (7, .rateLimited), (0, .invalidKey), (3, .forbidden)] {
+            defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
+            let transport = FixtureTransport([response(my), pages[0], response(errors[index]), pages[1]])
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            model.refreshNow()
+            await settled(model)
+            expect(transport.requests.count == 3, "\(expected) stops later list reads")
+            expect(model.rowFailure == expected, "\(expected) is reported after page one")
+            if expected == .invalidKey || expected == .forbidden {
+                expect(ImportedCatalogs.shared.published.isEmpty, "a refused key publishes no private titles")
+            } else {
+                expect(ImportedCatalogs.shared.published.count == 1, "quota failure preserves page one")
+                expect(model.quota?.remaining == (expected == .dailyLimit ? 0 : 412), "latest quota survives a cursor failure")
+            }
+        }
+        for (status, expected) in [(503, MDBListFailure.dailyLimit), (200, .dailyLimit), (401, .invalidKey), (403, .forbidden)] {
+            defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
+            let first = MDBListHTTPResponse(status: status, headers: ["X-RateLimit-Remaining": "0"], body: Data("{".utf8))
+            let transport = FixtureTransport([response(my), first, pages[1]])
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            model.refreshNow()
+            await settled(model)
+            expect(transport.requests.count == 2, "HTTP \(status) with no quota stops later list reads")
+            expect(model.rowFailure == expected, "HTTP \(status) reports exhaustion without masking a refused key")
+            expect(ImportedCatalogs.shared.published.isEmpty, "unusable first page publishes nothing")
+            if expected == .dailyLimit { expect(model.quota?.remaining == 0, "an exhausted quota is visible") }
+        }
+        for atList in [true, false] {
+            defaults.set("[101,102]", forKey: MDBListUserLists.shownListsKey)
+            let final = MDBListHTTPResponse(status: 200, headers: ["X-RateLimit-Remaining": "0"],
+                                            body: atList ? response(my).body : pages[0].body)
+            let transport = FixtureTransport(atList ? [final, pages[0], pages[1]] : [response(my), final, pages[1]])
+            let model = MDBListMyListsModel(transport: transport, defaults: defaults)
+            model.refreshNow()
+            await settled(model)
+            expect(transport.requests.count == (atList ? 1 : 2), "zero remaining stops requests after a successful response")
+            expect(model.rowFailure == .dailyLimit && model.quota?.remaining == 0, "an exhausted quota is visible")
+            expect(ImportedCatalogs.shared.published.count == (atList ? 0 : 1), "the last allowed response is used")
+        }
+        let stale = Array(901...910)
+        defaults.set(MDBListUserLists.encodeShownLists(stale), forKey: MDBListUserLists.shownListsKey)
+        let model = MDBListMyListsModel(transport: FixtureTransport([response(errors[4]), response(my)]), defaults: defaults)
+        model.refreshNow()
+        await settled(model)
+        expect(model.shownIDs == stale, "unsuccessful refresh preserves choices")
+        ApiKeys.shared.mdblist = "OTHER"
+        model.refreshNow()
+        await settled(model, afterFailure: true)
+        expect(model.remainingSlots == 10, "successful key switch releases stale slots")
+        expect(defaults.string(forKey: MDBListUserLists.shownListsKey) == "[]", "removed selections stay removed")
+        #endif
 
         // The key only ever goes to the MDBList API host.
         expect(MDBListUserLists.isMDBListAPI(URL(string: "https://api.mdblist.com/lists/user")!), "the API host is allowed")

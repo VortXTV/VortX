@@ -55,6 +55,23 @@ class TitleLanguageChipsWiringContractTest {
         assertFalse("the row uses no button chip", Regex("\\bChip\\(").containsMatchIn(row))
     }
 
+    @Test fun `a same-size source replacement restarts the settled language lookup on phone and TV`() {
+        for (page in listOf("ui/screens/DetailScreen.kt", "ui/tv/TvDetailScreen.kt")) {
+            val call = source(page).substringAfter("rememberTitleLanguageChips(").substringBefore("limit =")
+            assertTrue(page, call.contains("groups = (streamsState as? UiState.Success)?.data"))
+        }
+        val row = source("ui/components/TitleLanguageChips.kt")
+        // A new episode can replace one stream with another after the previous lookup has finished.
+        val effect = "LaunchedEffect(contentKey, witnesses, sources, returns, limit)"
+        assertTrue("equal-size replacements must restart the effect", row.contains(effect))
+        assertTrue(row.substringBefore(effect).contains("val sources = groups.orEmpty()"))
+        val lookup = row.substringAfter(effect).substringBefore("return chips")
+        val settle = lookup.indexOf("delay(SOURCE_SETTLE_MS)")
+        val claims = lookup.indexOf("TitleLanguageObservations.claims(sources)")
+        assertTrue("read the keyed sources after settling", settle >= 0 && claims > settle)
+        assertTrue("publish only after the cancellable lookup returns", lookup.indexOf("chips = outcome.chips") > claims)
+    }
+
     @Test fun `the row's decisions are the tested ones`() {
         val row = source("ui/components/TitleLanguageChips.kt")
         // The witnesses are asked only behind the feature flag, through the tested helper.

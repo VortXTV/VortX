@@ -148,6 +148,81 @@ class MdbListMyListsModelTest {
         assertEquals(0, harness.model.state.value.quota?.remaining)
     }
 
+    @Test fun `a terminal cursor failure stops every later list and reports quota`() = runTest {
+        for ((index, expected) in listOf(1 to MdbListFailure.DAILY_LIMIT, 7 to MdbListFailure.RATE_LIMITED,
+            0 to MdbListFailure.INVALID_KEY, 3 to MdbListFailure.FORBIDDEN)) {
+            val harness = Harness(this, shown = listOf(101, 102)) { url ->
+                if (url.contains("cursor=")) response(fixture.getJSONArray("errors").getJSONObject(index))
+                else fixtureResponse(url)
+            }
+            harness.model.start()
+            advanceUntilIdle()
+            assertEquals(listOf("/lists/user", "/lists/101/items", "/lists/101/items"), harness.paths)
+            assertEquals(expected, harness.model.state.value.rowFailure)
+            if (expected == MdbListFailure.INVALID_KEY || expected == MdbListFailure.FORBIDDEN) {
+                assertTrue(harness.rows.isEmpty())
+            } else {
+                assertEquals(1, harness.rows.size)
+                assertEquals(if (expected == MdbListFailure.DAILY_LIMIT) 0 else 412, harness.model.state.value.quota?.remaining)
+            }
+        }
+    }
+
+    @Test fun `an unusable first items page can exhaust quota but never masks a refused key`() = runTest {
+        for ((status, expected) in listOf(503 to MdbListFailure.DAILY_LIMIT, 200 to MdbListFailure.DAILY_LIMIT,
+            401 to MdbListFailure.INVALID_KEY, 403 to MdbListFailure.FORBIDDEN)) {
+            val harness = Harness(this, shown = listOf(101, 102)) { url ->
+                if (java.net.URI(url).path == "/lists/101/items")
+                    MdbListHttpResponse(status, mapOf("X-RateLimit-Remaining" to "0"), "{")
+                else fixtureResponse(url)
+            }
+            harness.model.start()
+            advanceUntilIdle()
+            assertEquals("HTTP $status", listOf("/lists/user", "/lists/101/items"), harness.paths)
+            assertEquals(expected, harness.model.state.value.rowFailure)
+            assertTrue(harness.rows.isEmpty())
+            if (expected == MdbListFailure.DAILY_LIMIT) assertEquals(0, harness.model.state.value.quota?.remaining)
+        }
+    }
+
+    @Test fun `the last daily request may return usable lists or a partial row but cannot start another read`() = runTest {
+        for (atList in listOf(true, false)) {
+            val harness = Harness(this, shown = listOf(101, 102)) { url ->
+                val result = fixtureResponse(url)
+                if (java.net.URI(url).path == (if (atList) "/lists/user" else "/lists/101/items"))
+                    MdbListHttpResponse(200, mapOf("X-RateLimit-Remaining" to "0"), result.body)
+                else result
+            }
+            harness.model.start()
+            advanceUntilIdle()
+            assertEquals(if (atList) 1 else 2, harness.requests.size)
+            assertEquals(if (atList) 0 else 1, harness.rows.size)
+            assertEquals(MdbListFailure.DAILY_LIMIT, harness.model.state.value.rowFailure)
+            assertEquals(0, harness.model.state.value.quota?.remaining)
+        }
+    }
+
+    @Test fun `only a successful refresh releases stale selection slots`() = runTest {
+        val stale = (901..910).toList()
+        var fail = true
+        val harness = Harness(this, shown = stale) { url ->
+            if (fail) MdbListHttpResponse(503, emptyMap(), "") else fixtureResponse(url)
+        }
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        assertEquals(stale, harness.model.state.value.shownIds)
+        fail = false
+        harness.key = "OTHER"
+        harness.revision.value = 1
+        advanceUntilIdle()
+        assertEquals(10, harness.model.state.value.remainingSlots)
+        assertEquals("[]", harness.prefs.getString(MdbListUserLists.SHOWN_LISTS_KEY, null))
+        harness.model.setShown(101, true)
+        advanceUntilIdle()
+        assertEquals(listOf(101), harness.model.state.value.shownIds)
+        assertEquals(1, harness.rows.size)
+    }
+
     @Test fun `a Kids switch drops live rows`() = runTest {
         val harness = Harness(this, shown = listOf(101))
         harness.model.start(harness.revision)

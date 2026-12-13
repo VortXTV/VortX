@@ -81,7 +81,12 @@ internal sealed interface MdbListResult<out T> {
 }
 
 internal data class MdbListMyLists(val lists: List<MdbListUserList>, val quota: MdbListQuota?)
-internal data class MdbListItemsResult(val entries: List<MdbListItemEntry>, val quota: MdbListQuota?, val requestCount: Int)
+internal data class MdbListItemsResult(
+    val entries: List<MdbListItemEntry>,
+    val quota: MdbListQuota?,
+    val requestCount: Int,
+    val partialFailure: MdbListFailure?,
+)
 internal data class MdbListItemsPage(val entries: List<MdbListItemEntry>, val nextCursor: String?, val hasMore: Boolean?)
 
 /** What a key or profile change does to the rows: drop them, and whether to read them again. */
@@ -154,8 +159,7 @@ internal object MdbListUserLists {
     }
 
     /**
-     * Reads up to [cap] titles from one list, following cursors. A failure after the first page keeps what was
-     * read; a failure on the first page is reported.
+     * Report a failed cursor alongside any usable earlier titles. A refused key or list invalidates them.
      */
     suspend fun fetchItems(listId: Int, rawKey: String?, cap: Int, transport: MdbListTransport): MdbListResult<MdbListItemsResult> {
         val key = when (val usable = usableKey(rawKey)) {
@@ -169,32 +173,41 @@ internal object MdbListUserLists {
         var cursor: String? = null
         var quota: MdbListQuota? = null
         var requests = 0
+        var partialFailure: MdbListFailure? = null
         while (requests < MAX_PAGES) {
             val url = itemsUrl(listId, key, limit, cursor) ?: return MdbListResult.Failure(MdbListFailure.BAD_RESPONSE)
             val response = getOrNull(url, transport)
             if (response == null) {
                 if (entries.isEmpty()) return MdbListResult.Failure(MdbListFailure.NETWORK)
+                partialFailure = MdbListFailure.NETWORK
                 break
             }
             requests += 1
             quota = quotaFrom(response) ?: quota
             val failure = failureFor(response)
             if (failure != null) {
-                if (entries.isEmpty()) return MdbListResult.Failure(failure)
+                if (failure == MdbListFailure.INVALID_KEY || failure == MdbListFailure.FORBIDDEN) {
+                    return MdbListResult.Failure(failure)
+                }
+                if (entries.isEmpty()) return MdbListResult.Failure(if (quota?.remaining == 0) MdbListFailure.DAILY_LIMIT else failure)
+                partialFailure = failure
                 break
             }
             val page = parseItemsPage(response.body, response)
             if (page == null) {
-                if (entries.isEmpty()) return MdbListResult.Failure(MdbListFailure.BAD_RESPONSE)
+                if (entries.isEmpty()) return MdbListResult.Failure(
+                    if (quota?.remaining == 0) MdbListFailure.DAILY_LIMIT else MdbListFailure.BAD_RESPONSE,
+                )
+                partialFailure = MdbListFailure.BAD_RESPONSE
                 break
             }
             entries += page.entries
-            if (entries.size >= bounded) break
+            if (entries.size >= bounded || quota?.remaining == 0) break
             val next = page.nextCursor ?: break
             if (page.hasMore == false || !seenCursors.add(next)) break
             cursor = next
         }
-        return MdbListResult.Success(MdbListItemsResult(entries.take(bounded), quota, requests))
+        return MdbListResult.Success(MdbListItemsResult(entries.take(bounded), quota, requests, partialFailure))
     }
 
     private suspend fun getOrNull(url: String, transport: MdbListTransport): MdbListHttpResponse? = try {

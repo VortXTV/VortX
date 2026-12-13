@@ -37,6 +37,7 @@ enum AmbientIdleControllerTests {
         checkDrift(object(fixture["drift"]))
         checkPresses(list(fixture["presses"]))
         checkFeeds(list(fixture["feeds"]))
+        checkRecommendations()
         print("ambient screen rules: \(passes) checks passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -147,6 +148,32 @@ enum AmbientIdleControllerTests {
                                          poster: nil, videoID: string(entry["videoID"]),
                                          resumeSeconds: entry["resumeSeconds"].map(double))
         }
+    }
+
+    static func checkRecommendations() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func pick(_ id: String, year: String = "2025", poster: String = "https://art.example/poster.jpg",
+                  background: String? = nil) -> TopShelfPlan.RecommendationCandidate {
+            .init(id: id, type: "movie", title: id, poster: poster, background: background,
+                  summary: nil, genre: nil, releaseInfo: year)
+        }
+        let items = [pick("tt1000001", background: "http://art.example/insecure.jpg"), pick("tt1000002"),
+                     pick("tt1000003", year: "2030"), pick("tt1000004", poster: "http://art.example/http.jpg"),
+                     pick("tt1000005", background: "https://art.example/wide.jpg")]
+        func picks(hidden: Bool = false, owner: String = "active", age: TimeInterval = 0) -> [AmbientFeed.Candidate] {
+            let copy = TopShelfPlan.RetainedRecommendations(profileID: owner, savedAt: now.addingTimeInterval(-age),
+                                                             forYou: items, catalogs: [])
+            return AmbientFeed.recommendations(retained: copy, profileID: "active", hidden: hidden,
+                                               watchedIDs: ["tt1000002"], now: now)
+        }
+        let selected = picks()
+        check("only unwatched, released picks with secure art survive", selected.map(\.id) == ["tt1000001", "tt1000005"])
+        check("a non-secure background falls back to the secure poster", selected.first?.poster == "https://art.example/poster.jpg")
+        check("a secure background survives", selected.last?.poster == "https://art.example/wide.jpg")
+        check("a hidden Home rail has no ambient picks", picks(hidden: true).isEmpty)
+        check("another profile's picks stay private", picks(owner: "other").isEmpty)
+        check("an old recommendation copy expires after a refresh interval", picks(age: 86_401).isEmpty)
+        check("a future recommendation copy is ignored", picks(age: -1).isEmpty)
     }
 
     static func checkFeeds(_ cases: [Any]) {

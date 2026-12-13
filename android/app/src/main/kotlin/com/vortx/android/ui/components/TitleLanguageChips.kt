@@ -16,7 +16,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -82,8 +81,7 @@ fun rememberTitleLanguageChips(
     var chips by remember(contentKey) { mutableStateOf(emptyList<LanguageIndexClient.Chip>()) }
     var witnesses by remember(contentKey) { mutableStateOf<TitleLanguageRow.Witnesses?>(null) }
     val seenSources = remember(contentKey) { TitleLanguageRow.SeenSources() }
-    val currentGroups by rememberUpdatedState(groups.orEmpty())
-    val streamCount = groups?.sumOf { it.streams.size } ?: 0
+    val sources = groups.orEmpty()
     val returns = rememberResumeCount()
 
     LaunchedEffect(contentKey, isSeries) {
@@ -97,11 +95,12 @@ fun rememberTitleLanguageChips(
         }
     }
 
-    LaunchedEffect(contentKey, witnesses, streamCount, returns, limit) {
+    // A refresh or episode switch can replace every source without changing the count.
+    // Key the cancellable lookup on the same snapshot it reads before publishing the result.
+    LaunchedEffect(contentKey, witnesses, sources, returns, limit) {
         val key = contentKey ?: return@LaunchedEffect
         val known = witnesses ?: return@LaunchedEffect
-        if (streamCount > 0) delay(SOURCE_SETTLE_MS)
-        val sources = currentGroups
+        if (sources.any { it.streams.isNotEmpty() }) delay(SOURCE_SETTLE_MS)
         val outcome = withContext(Dispatchers.IO) {
             val facts = VerifiedTrackFactsStore.shared(appContext).snapshot()
             val listed = seenSources.add(TitleLanguageObservations.claims(sources))

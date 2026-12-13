@@ -4,7 +4,7 @@ import Foundation
 /// shows full screen, drifting slowly and dimming in steps, and after the maximum time hands the screen back to
 /// the system screen saver or sleep. Off until the viewer turns it on.
 ///
-/// These are the pure rules only, Foundation and nothing else, so the same answers come out on every Apple
+/// These are the pure rules only, so the same answers come out on every Apple
 /// platform and on Android (AmbientIdleController.kt). Both replay scripts/fixtures/ambient-idle-v1.json.
 enum AmbientIdle {
     // MARK: Settings (all three stay on the device, see SettingsBackup.deviceLocalKeys)
@@ -184,6 +184,24 @@ enum AmbientFeed {
     }
 
     static let limits: [AmbientSlide.Kind: Int] = [.continueWatching: 6, .airingToday: 4, .watchlist: 4, .forYou: 4]
+
+    /// Only use recent picks from the active profile. Apply the shelf's title and artwork rules afresh
+    /// because the viewer may have hidden the Home rail or watched a film since these picks were saved.
+    static func recommendations(retained: TopShelfPlan.RetainedRecommendations?, profileID: String,
+                                hidden: Bool, watchedIDs: Set<String>, now: Date) -> [Candidate] {
+        guard let retained, retained.profileID == profileID,
+              (0...TopShelfPlan.retentionRefreshInterval).contains(now.timeIntervalSince(retained.savedAt)) else { return [] }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? calendar.timeZone
+        let selected = TopShelfPlan.select(forYou: retained.forYou, catalogs: [], scope: .all,
+                                           forYouAllowed: !hidden, catalogsAllowed: false,
+                                           excluding: [], watchedIDs: watchedIDs, currentYear: calendar.component(.year, from: now))
+        return selected.items.map { item in
+            let wide = TopShelfPlan.wideCandidates(source: .forYou, scope: .all, derived: nil, routeHint: nil,
+                                                   supplied: item.background, poster: item.poster)
+            return Candidate(id: item.id, type: item.type, title: item.title, poster: wide.first ?? item.poster)
+        }
+    }
 
     /// A Kids profile sees only its own Continue Watching and today's episodes of its own shows, never a
     /// watchlist or a recommendation. Generic art, or nothing to show, gives the one generic slide.

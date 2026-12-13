@@ -30,6 +30,7 @@ work=$(mktemp -d "$PWD/app/build/mdblist-user-lists.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
     -module-cache-path "$work/mc" \
+    -D MDBLIST_MODEL_FIXTURES app/SourcesShared/MDBListMyLists.swift app/Tests/MDBListModelFixtureServices.swift \
     app/SourcesShared/MDBListUserLists.swift app/Tests/MDBListUserListsTests.swift \
     -o "$work/mdblist-user-lists"
 "$work/mdblist-user-lists"

@@ -224,7 +224,13 @@ final class MDBListMyListsModel: ObservableObject {
             switch result {
             case .success(let page):
                 lists = page.lists
-                quota = page.quota ?? quota
+                let shown = MDBListUserLists.effectiveShown(stored: shownIDs, available: lists.map(\.id))
+                if shown != shownIDs {
+                    shownIDs = shown
+                    defaults.set(MDBListUserLists.encodeShownLists(shown), forKey: MDBListUserLists.shownListsKey)
+                }
+                quota = page.quota
+                rowFailure = nil
                 phase = .loaded
             case .failure(let failure):
                 phase = .failed(failure)
@@ -243,29 +249,40 @@ final class MDBListMyListsModel: ObservableObject {
         publishRows()
         guard rowMode != .none else { return }
 
+        if quota?.remaining == 0 {
+            rowFailure = .dailyLimit
+            return
+        }
         rowFailure = nil
-        rowLoop: for id in shown {
+        for id in shown {
             if rowMode == .missing, rows[id] != nil { continue }
             guard let list = lists.first(where: { $0.id == id }) else { continue }
             loadingRows.insert(id)
             let result = await MDBListUserLists.fetchItems(listID: id, key: key, cap: MDBListUserLists.itemCap,
                                                            transport: transport)
             guard isCurrent(ticket) else { loadingRows.remove(id); return }
+            let failure: MDBListFailure?
             switch result {
             case .success(let read):
                 quota = read.quota ?? quota
                 let items = await ListImport.resolve(read.entries.map(Self.rawEntry))
                 guard isCurrent(ticket) else { loadingRows.remove(id); return }
                 rows[id] = items.isEmpty ? nil : Self.catalog(for: list, items: items)
-                loadingRows.remove(id)
                 publishRows()
-            case .failure(let failure):
-                loadingRows.remove(id)
-                rowFailure = failure
-                quota = Self.spent(quota, failure)
-                // Out of requests or no longer allowed: stop here and keep the rows already on Home.
-                if failure == .dailyLimit || failure == .rateLimited || failure == .invalidKey { break rowLoop }
+                failure = read.quota?.remaining == 0 ? .dailyLimit : read.partialFailure
+            case .failure(let error):
+                failure = error
             }
+            loadingRows.remove(id)
+            guard let failure else { continue }
+            rowFailure = failure
+            quota = Self.spent(quota, failure)
+            if failure == .invalidKey || failure == .forbidden {
+                rows = [:]
+                publishRows()
+                break
+            }
+            if failure == .dailyLimit || failure == .rateLimited { break }
         }
         if rowMode == .all, rowFailure == nil { lastRowsRefresh = Date() }
     }

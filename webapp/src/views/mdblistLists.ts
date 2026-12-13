@@ -17,7 +17,7 @@ import { posterCard } from "./board";
 // locked profiles never see the section and never send a request.
 
 const REFRESH_MS = 30 * 60 * 1000;
-const STOPS_ALL: ReadonlySet<MdblistFailure> = new Set(["dailyLimit", "rateLimited", "invalidKey"]);
+const STOPS_ALL: ReadonlySet<MdblistFailure> = new Set(["dailyLimit", "rateLimited", "invalidKey", "forbidden"]);
 
 interface Snapshot {
   at: number;
@@ -57,12 +57,16 @@ export function mountMdblistLists(host: HTMLElement): void {
   const storageKey = profileLocalKey(MDBLIST_SHOWN_LISTS_KEY);
   mounted = section && storageKey !== null ? section : null;
   // A Kids or locked profile: stop a load still running for the profile before it, so no further request goes out.
-  if (storageKey === null && inflight !== null) abandonLoad();
-  if (!section || storageKey === null) return;
+  if (storageKey === null) {
+    abandonLoad();
+    cache = null;
+    return;
+  }
+  if (!section) return;
   const key = getSettings().mdblistKey.trim();
   const identity = key ? `${storageKey}\n${key}` : null;
   // Another profile or key: a load still running for the old one must never paint here.
-  if (inflight !== null && inflight !== identity) abandonLoad();
+  if ((inflight !== null && inflight !== identity) || (cache && cache.identity !== identity)) abandonLoad();
   if (!key) {
     cache = null;
     paint(section, storageKey, null, mdblistFailureMessage("missingKey") ?? "");
@@ -79,10 +83,13 @@ function abandonLoad(): void {
   inflight = null;
 }
 
+function ownsLists(storageKey: string, identity: string): boolean {
+  return profileLocalKey(MDBLIST_SHOWN_LISTS_KEY) === storageKey && `${storageKey}\n${getSettings().mdblistKey.trim()}` === identity;
+}
+
 /** Paints the section on screen now, if it still belongs to the identity that asked. */
 function paintMounted(identity: string, storageKey: string, snapshot: Snapshot | null, status = ""): void {
-  const key = getSettings().mdblistKey.trim();
-  if (mounted?.isConnected && profileLocalKey(MDBLIST_SHOWN_LISTS_KEY) === storageKey && `${storageKey}\n${key}` === identity) {
+  if (mounted?.isConnected && ownsLists(storageKey, identity)) {
     paint(mounted, storageKey, snapshot, status);
   }
 }
@@ -91,8 +98,12 @@ async function load(storageKey: string, key: string, identity: string): Promise<
   const ticket = ++generation;
   inflight = identity;
   paintMounted(identity, storageKey, cache?.snapshot ?? null, "Loading your lists");
+  const isCurrent = () => ticket === generation && ownsLists(storageKey, identity);
   const mine = await fetchMyLists(key);
-  if (ticket !== generation) return;
+  if (!isCurrent()) {
+    if (ticket === generation) abandonLoad();
+    return;
+  }
   const snapshot: Snapshot = { at: Date.now(), lists: [], quota: null, failure: null, rows: new Map(), rowFailure: null };
   if (!mine.ok) {
     snapshot.failure = mine.failure;
@@ -102,8 +113,11 @@ async function load(storageKey: string, key: string, identity: string): Promise<
     snapshot.quota = mine.value.quota;
     const shown = effectiveShownLists(storedIds(storageKey), snapshot.lists.map((list) => list.id));
     for (const id of shown) {
-      const stop = await readRow(snapshot, id, key);
-      if (ticket !== generation) return;
+      const stop = await readRow(snapshot, id, key, isCurrent);
+      if (!isCurrent()) {
+        if (ticket === generation) abandonLoad();
+        return;
+      }
       if (stop) break;
     }
   }
@@ -113,35 +127,48 @@ async function load(storageKey: string, key: string, identity: string): Promise<
 }
 
 /** Reads one list into the snapshot. True when the failure means no more requests should go out now. */
-async function readRow(snapshot: Snapshot, id: number, key: string): Promise<boolean> {
-  const result = await fetchListItems(id, key, MDBLIST_ITEM_CAP);
+async function readRow(snapshot: Snapshot, id: number, key: string, isCurrent: () => boolean): Promise<boolean> {
+  const stopped = () => snapshot.rowFailure !== null && STOPS_ALL.has(snapshot.rowFailure);
+  if (!isCurrent() || stopped()) return true;
+  if (snapshot.quota?.remaining === 0) {
+    snapshot.rowFailure = "dailyLimit";
+    return true;
+  }
+  const result = await fetchListItems(id, key, MDBLIST_ITEM_CAP, undefined, () => isCurrent() && !stopped());
+  if (!isCurrent()) return true;
+  // Another toggle can stop the entire snapshot while this request is in flight. A late
+  // authorisation refusal must still clear private rows, even if the quota ran out first.
+  const refused = !result.ok && (result.failure === "invalidKey" || result.failure === "forbidden");
+  if (stopped() && !refused) return true;
   if (result.ok) {
     snapshot.rows.set(id, listPosterItems(result.value.entries));
     snapshot.quota = result.value.quota ?? snapshot.quota;
-    return false;
   }
-  snapshot.rowFailure = result.failure;
-  if (result.failure === "dailyLimit") snapshot.quota = { limit: snapshot.quota?.limit ?? null, remaining: 0, resetEpochSeconds: snapshot.quota?.resetEpochSeconds ?? null };
-  return STOPS_ALL.has(result.failure);
+  const failure = !result.ok ? result.failure : snapshot.quota?.remaining === 0 ? "dailyLimit" : result.value.partialFailure;
+  if (!failure) return false;
+  snapshot.rowFailure = failure;
+  if (failure === "invalidKey" || failure === "forbidden") snapshot.rows.clear();
+  if (failure === "dailyLimit") snapshot.quota = { limit: snapshot.quota?.limit ?? null, remaining: 0, resetEpochSeconds: snapshot.quota?.resetEpochSeconds ?? null };
+  return STOPS_ALL.has(failure);
 }
 
 async function toggle(section: HTMLElement, storageKey: string, id: number, show: boolean): Promise<void> {
   const current = cache;
-  if (!current) return;
+  if (inflight !== null || !current || mounted !== section || !section.isConnected || !ownsLists(storageKey, current.identity)) return;
   const ids = storedIds(storageKey).filter((stored) => stored !== id);
   saveIds(storageKey, show ? [...ids, id] : ids);
   const snapshot = current.snapshot;
   if (!show) {
     snapshot.rows.delete(id);
-    paint(section, storageKey, snapshot);
+    paintMounted(current.identity, storageKey, snapshot);
     return;
   }
   const key = getSettings().mdblistKey.trim();
-  if (!key || current.identity !== `${storageKey}\n${key}`) return mountMdblistLists(section.parentElement ?? section);
   const ticket = generation;
-  paint(section, storageKey, snapshot, "Loading titles");
-  await readRow(snapshot, id, key);
-  if (ticket === generation && section.isConnected) paint(section, storageKey, snapshot);
+  const isCurrent = () => ticket === generation && cache === current && ownsLists(storageKey, current.identity);
+  paintMounted(current.identity, storageKey, snapshot, "Loading titles");
+  await readRow(snapshot, id, key, isCurrent);
+  if (isCurrent()) paintMounted(current.identity, storageKey, snapshot);
 }
 
 function paint(section: HTMLElement, storageKey: string, snapshot: Snapshot | null, status = ""): void {
@@ -152,12 +179,14 @@ function paint(section: HTMLElement, storageKey: string, snapshot: Snapshot | nu
   const failure = snapshot?.failure ?? snapshot?.rowFailure ?? null;
   const notice = failure ? `<p class="mdblist-notice" role="alert">${escapeHtml(mdblistFailureMessage(failure) ?? "")}</p>` : "";
   const empty = snapshot && !snapshot.failure && !lists.length ? `<p>${escapeHtml(MDBLIST_NO_LISTS_MESSAGE)}</p>` : "";
+  // Refresh builds a replacement snapshot. The cached picker is display-only until it lands.
+  const loading = inflight !== null;
   const chips = lists.map((list) => {
     const on = shown.has(list.id);
     const label = `${list.name}, ${mdblistItemCountText(list.itemCount)}${list.isPrivate ? ", private" : ""}`;
     const blocked = !on && full;
     return `<button class="chip${on ? " selected" : ""}" type="button" data-mdblist-list="${list.id}" aria-pressed="${on}"` +
-      ` aria-label="${escapeHtml(label)}"${blocked ? ` disabled title="You already show ${MDBLIST_MAX_SHOWN_LISTS} lists. Hide one to show this one."` : ""}>` +
+      ` aria-label="${escapeHtml(label)}"${loading || blocked ? " disabled" : ""}${blocked ? ` title="You already show ${MDBLIST_MAX_SHOWN_LISTS} lists. Hide one to show this one."` : ""}>` +
       `<span>${escapeHtml(list.name)}</span><span class="mdblist-count" aria-hidden="true">${escapeHtml(mdblistItemCountText(list.itemCount))}</span></button>`;
   }).join("");
   const rails = lists.filter((list) => shown.has(list.id) && snapshot?.rows.has(list.id)).map((list) => {
@@ -168,7 +197,6 @@ function paint(section: HTMLElement, storageKey: string, snapshot: Snapshot | nu
       `</section>`;
   }).join("");
   const canRefresh = Boolean(snapshot) && getSettings().mdblistKey.trim() !== "";
-  const loading = inflight !== null;
   section.innerHTML =
     `<h2 class="rail-title" id="mdblist-lists-title">Your MDBList lists</h2>` +
     `<p>Pick lists to show here. VortX reads them with the API key you saved for ratings and never changes them.</p>` +
@@ -179,15 +207,15 @@ function paint(section: HTMLElement, storageKey: string, snapshot: Snapshot | nu
     (canRefresh ? `<button class="chip" type="button" data-mdblist-refresh${loading ? " disabled" : ""}>Refresh lists</button>` : "");
   section.querySelectorAll<HTMLButtonElement>("[data-mdblist-list]").forEach((button) => {
     button.addEventListener("click", () => {
+      if (button.disabled || !button.isConnected || cache?.snapshot !== snapshot) return;
       const id = Number(button.dataset.mdblistList);
       if (Number.isSafeInteger(id)) void toggle(section, storageKey, id, button.getAttribute("aria-pressed") !== "true");
     });
   });
-  section.querySelector<HTMLButtonElement>("[data-mdblist-refresh]")?.addEventListener("click", () => {
-    const key = getSettings().mdblistKey.trim();
-    if (key && profileLocalKey(MDBLIST_SHOWN_LISTS_KEY) === storageKey) {
-      mounted = section;
-      void load(storageKey, key, `${storageKey}\n${key}`);
-    }
+  const refresh = section.querySelector<HTMLButtonElement>("[data-mdblist-refresh]");
+  refresh?.addEventListener("click", () => {
+    if (!refresh.isConnected || mounted !== section || inflight !== null || !cache ||
+        cache.snapshot !== snapshot || !ownsLists(storageKey, cache.identity)) return;
+    void load(storageKey, getSettings().mdblistKey.trim(), cache.identity);
   });
 }

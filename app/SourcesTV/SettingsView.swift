@@ -1142,17 +1142,6 @@ struct SettingsView: View {
         }
     }
 
-    /// The Top Shelf rows: what tvOS shows on its OWN Home screen when VortX is focused, above the app grid. That
-    /// screen is visible to the whole room the moment the TV wakes, without opening VortX and without passing the
-    /// profile picker.
-    ///
-    /// Each row republishes from its SETTER, not from a chained `.onChange` on a body: the Appearance section's body
-    /// already sits against the type-check budget that the b176 gate hit, and one more chained modifier is how that
-    /// regresses. It also has to be immediate rather than left to Home's next re-seed, because someone who just hid
-    /// a row may well press the TV button straight from here, and the shelf must already match when they land.
-    /// `@AppStorage` writes through synchronously, so the publish reads the value just set.
-    ///
-    /// VortX Lite ships no Top Shelf extension, so it shows one line saying so instead of controls that do nothing.
     /// Settings > Appearance > Ambient screen. All three choices stay on this Apple TV.
     @ViewBuilder private var ambientSettings: some View {
         choiceRow(String(localized: "Ambient screen"), [("1", String(localized: "On")), ("0", String(localized: "Off"))],
@@ -1172,6 +1161,17 @@ struct SettingsView: View {
         }
     }
 
+    /// The Top Shelf rows: what tvOS shows on its OWN Home screen when VortX is focused, above the app grid. That
+    /// screen is visible to the whole room the moment the TV wakes, without opening VortX and without passing the
+    /// profile picker.
+    ///
+    /// Each row republishes from its SETTER, not from a chained `.onChange` on a body: the Appearance section's body
+    /// already sits against the type-check budget that the b176 gate hit, and one more chained modifier is how that
+    /// regresses. It also has to be immediate rather than left to Home's next re-seed, because someone who just hid
+    /// a row may well press the TV button straight from here, and the shelf must already match when they land.
+    /// `@AppStorage` writes through synchronously, so the publish reads the value just set.
+    ///
+    /// VortX Lite ships no Top Shelf extension, so it shows one line saying so instead of controls that do nothing.
     @ViewBuilder private var topShelfSettings: some View {
         if Self.shipsTopShelf {
             choiceRow(String(localized: "Continue Watching on the TV Home screen"), [("1", "Show"), ("0", "Hide")],

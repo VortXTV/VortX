@@ -14,9 +14,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
@@ -26,8 +29,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,17 +45,19 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreInterceptKeyBeforeSoftKeyboard
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -72,7 +79,10 @@ import com.vortx.android.library.WatchlistStore
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.profile.UserProfile
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.HomeViewModel
@@ -131,7 +141,54 @@ internal object TvAmbientSettings {
 }
 
 /** What the rotation shows, and the exact Home items a Select press may resume. */
-internal data class TvAmbientFeed(val slides: List<AmbientSlide>, val resumeItems: Map<String, MetaItem>)
+internal data class TvAmbientFeed(val slides: List<AmbientSlide>, val resumeItems: Map<String, MetaItem>) {
+    fun display(viewer: TvAmbientViewer?, shownSeconds: Double): TvAmbientDisplay {
+        if (viewer == null || !viewer.token.isActive) return TvAmbientDisplay.GENERIC
+        val slide = slides.getOrNull(AmbientIdleController.slideIndex(shownSeconds, slides.size))
+        if (slide == null || slide.kind == AmbientSlide.Kind.GENERIC) return TvAmbientDisplay.GENERIC
+        return TvAmbientDisplay(viewer, slide, resumeItems[slide.identity])
+    }
+}
+
+internal data class TvAmbientViewer(val token: PlaybackOwnerToken, val profileId: String, val isKids: Boolean)
+
+/** The remote acts on the exact frame selected for display, even at a rotation boundary. */
+internal data class TvAmbientDisplay(val viewer: TvAmbientViewer?, val slide: AmbientSlide, private val item: MetaItem?) {
+    fun resumeFor(current: TvAmbientViewer?): MetaItem? =
+        item?.takeIf { slide.resumable && viewer != null && viewer == current && viewer.token.isActive }
+
+    companion object {
+        val GENERIC = TvAmbientDisplay(null, AmbientSlide.GENERIC, null)
+    }
+}
+
+/** Swallow the remote key that dismissed ambient through its release, then resume at most once. */
+internal class TvAmbientPress {
+    private var swallowKeyCode: Int? = null
+    private var pendingResume: TvAmbientDisplay? = null
+
+    fun arm(keyCode: Int, resume: TvAmbientDisplay?) {
+        swallowKeyCode = keyCode
+        pendingResume = resume
+    }
+
+    fun intercept(keyCode: Int, freshDown: Boolean, release: Boolean, onRelease: (TvAmbientDisplay) -> Unit): Boolean {
+        // A focus handoff can drop KeyUp. A new press, even on the same key, owns its own release.
+        if (freshDown) clear()
+        if (swallowKeyCode != keyCode) return false
+        if (release) {
+            val pending = pendingResume
+            clear()
+            pending?.let(onRelease)
+        }
+        return true
+    }
+
+    private fun clear() {
+        swallowKeyCode = null
+        pendingResume = null
+    }
+}
 
 /**
  * Builds the rotation from Home's loaded rows (already under the profile's Kids and maturity rules) and the
@@ -201,6 +258,7 @@ internal class TvAmbientBlocks {
 }
 
 internal val LocalTvAmbientBlocks = staticCompositionLocalOf<TvAmbientBlocks?> { null }
+internal val LocalTvAmbientShowing = compositionLocalOf { false }
 
 /** Holds the ambient screen back for as long as the calling screen is shown. */
 @Composable
@@ -221,12 +279,6 @@ private class AmbientIdleState {
     var remoteAllowed by mutableStateOf(AmbientIdleController.REMOTE_DEFAULT)
     var delayMinutes by mutableIntStateOf(AmbientIdleController.DELAY_DEFAULT_MINUTES)
 
-    /** The key that closed the ambient screen: its repeats and release are swallowed so they act on nothing. */
-    var swallowKeyCode: Int? = null
-
-    /** Select on a Continue Watching slide: resumed on release, so the release cannot reach the title page. */
-    var pendingResume: MetaItem? = null
-
     private val idleSeconds: Double get() = (now - lastActivity) / 1000.0
     val phase: AmbientIdleController.Phase
         get() = AmbientIdleController.phase(enabled, remoteAllowed, blocked, idleSeconds, delayMinutes)
@@ -244,6 +296,7 @@ private class AmbientIdleState {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TvAmbientHost(
     repo: CatalogRepository,
@@ -257,7 +310,8 @@ internal fun TvAmbientHost(
     val blocks = remember { TvAmbientBlocks() }
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
-    val isBlocked = blocked || blocks.count > 0 || !windowFocused || !lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    val isBlocked = blocked || blocks.count > 0 || !windowFocused || WindowInsets.isImeVisible ||
+        !lifecycle.isAtLeast(Lifecycle.State.RESUMED)
     LaunchedEffect(isBlocked) {
         state.blocked = isBlocked
         state.noteActivity()
@@ -270,7 +324,7 @@ internal fun TvAmbientHost(
         }
     }
     val phase by remember(state) { derivedStateOf { state.phase } }
-    val showing = phase == AmbientIdleController.Phase.SHOWING
+    val showing = !isBlocked && phase == AmbientIdleController.Phase.SHOWING
 
     // Keeps the TV screen saver away while ambient counts down or shows; lets go at the maximum time.
     val view = LocalView.current
@@ -289,26 +343,59 @@ internal fun TvAmbientHost(
     } else {
         null
     }
-    var feed by remember { mutableStateOf(TvAmbientFeed(listOf(AmbientSlide.GENERIC), emptyMap())) }
+    val profiles = if (home != null) ProfileStore.sharedOrNull() else null
+    val activeProfile = profiles?.activeProfile?.collectAsStateWithLifecycle()?.value
+    val pendingPress = remember(isBlocked, activeProfile) { TvAmbientPress() }
+    val displayed = if (showing && home != null) {
+        ambientDisplay(home, state.shownSeconds, activeProfile)
+    } else {
+        TvAmbientDisplay.GENERIC
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onPreInterceptKeyBeforeSoftKeyboard { event ->
+                // The on-screen keyboard can consume the key before it reaches onPreviewKeyEvent.
+                if (event.type == KeyEventType.KeyDown && state.phase != AmbientIdleController.Phase.SHOWING) {
+                    state.noteActivity()
+                }
+                false
+            }
+            .pointerInput(state) {
+                awaitPointerEventScope {
+                    var swallow = false
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.type == PointerEventType.Press || event.type == PointerEventType.Move ||
+                            event.type == PointerEventType.Scroll
+                        ) {
+                            if (state.phase == AmbientIdleController.Phase.SHOWING) swallow = true
+                            state.noteActivity()
+                        }
+                        // Keep consuming through release even after the overlay has disappeared.
+                        if (swallow) event.changes.forEach { it.consume() }
+                        if (event.changes.none { it.pressed }) swallow = false
+                    }
+                }
+            }
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
-                if (state.swallowKeyCode == native.keyCode) {
-                    if (event.type == KeyEventType.KeyUp) {
-                        state.swallowKeyCode = null
-                        state.pendingResume?.let { item ->
-                            state.pendingResume = null
-                            // Re-admitted against Home's current row at the moment of the press.
+                val consumed = pendingPress.intercept(
+                    keyCode = native.keyCode,
+                    freshDown = event.type == KeyEventType.KeyDown && native.repeatCount == 0,
+                    release = event.type == KeyEventType.KeyUp,
+                ) { pending ->
+                    if (!isBlocked && !native.isCanceled && activeProfile == profiles?.active &&
+                        state.phase == AmbientIdleController.Phase.WAITING
+                    ) {
+                        pending.resumeFor(currentAmbientViewer(appContext))?.let { item ->
                             home?.localContinueWatchingResume(item)?.let(onResume)
                         }
-                        return@onPreviewKeyEvent true
                     }
-                    if (native.repeatCount > 0) return@onPreviewKeyEvent true
                 }
-                if (state.phase != AmbientIdleController.Phase.SHOWING) {
+                if (consumed) return@onPreviewKeyEvent true
+                if (isBlocked || state.phase != AmbientIdleController.Phase.SHOWING) {
                     if (event.type == KeyEventType.KeyDown) state.noteActivity()
                     return@onPreviewKeyEvent false
                 }
@@ -320,52 +407,65 @@ internal fun TvAmbientHost(
                     AndroidKeyEvent.KEYCODE_BUTTON_B -> AmbientIdleController.Press.BACK
                     else -> AmbientIdleController.Press.OTHER
                 }
-                val slide = feed.slides.getOrElse(AmbientIdleController.slideIndex(state.shownSeconds, feed.slides.size)) {
-                    AmbientSlide.GENERIC
-                }
-                val outcome = AmbientIdleController.pressOutcome(state.phase, press, slide.resumable)
-                state.swallowKeyCode = native.keyCode
-                state.pendingResume = feed.resumeItems[slide.identity]
-                    ?.takeIf { outcome == AmbientIdleController.PressOutcome.RESUME }
+                val outcome = AmbientIdleController.pressOutcome(state.phase, press, displayed.slide.resumable)
+                pendingPress.arm(native.keyCode, displayed.takeIf { showing && outcome == AmbientIdleController.PressOutcome.RESUME })
                 state.noteActivity()
                 true
             },
     ) {
-        CompositionLocalProvider(LocalTvAmbientBlocks provides blocks) {
+        CompositionLocalProvider(LocalTvAmbientBlocks provides blocks, LocalTvAmbientShowing provides showing) {
             content()
         }
         if (showing) {
             // Registered while shown, so it outranks every handler in the shell: Back only closes ambient.
             BackHandler { state.noteActivity() }
-            if (home != null) AmbientFeedLoader(home) { feed = it }
-            TvAmbientScreen(state = state, slides = feed.slides)
+            // A privacy change must dispose the outgoing Crossfade, including its old artwork.
+            key(displayed.viewer) {
+                TvAmbientScreen(state = state, slide = displayed.slide)
+            }
         }
     }
 }
 
+private fun currentAmbientViewer(context: Context): TvAmbientViewer? {
+    val token = PlaybackOwnerEpoch.capture() ?: return null
+    val store = ProfileStore.sharedOrNull() ?: return null
+    val profile = store.active ?: return null
+    if (store.needsPicker || TvAmbientSettings.genericArt(context) || !token.isActive) return null
+    return TvAmbientViewer(token, profile.id, profile.isKids)
+}
+
+/** Scoped to this showing only. Until Home belongs to the same viewer, show no personal data. */
 @Composable
-private fun AmbientFeedLoader(home: HomeViewModel, onBuilt: (TvAmbientFeed) -> Unit) {
+private fun ambientDisplay(home: HomeViewModel, shownSeconds: Double, activeProfile: UserProfile?): TvAmbientDisplay {
     val appContext = LocalContext.current.applicationContext
+    val viewer = remember { currentAmbientViewer(appContext) } ?: return TvAmbientDisplay.GENERIC
+    if (activeProfile?.id != viewer.profileId || activeProfile?.isKids != viewer.isKids ||
+        viewer != currentAmbientViewer(appContext)
+    ) return TvAmbientDisplay.GENERIC
+
     val homeState by home.state.collectAsStateWithLifecycle()
-    val watchlist by WatchlistStore.shared(appContext).items.collectAsStateWithLifecycle()
-    val profileStore = ProfileStore.sharedOrNull()
-    val activeProfile by (profileStore?.activeProfile?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(null) })
-    val rows = (homeState as? UiState.Success)?.data.orEmpty()
-    val isKids = activeProfile?.isKids == true
-    val genericArt = TvAmbientSettings.genericArt(appContext)
-    LaunchedEffect(rows, watchlist, isKids, genericArt) {
-        onBuilt(buildTvAmbientFeed(rows, watchlist, isKids, genericArt, Instant.now(), ZoneId.systemDefault(), Locale.getDefault()))
+    val watchlistStore = WatchlistStore.shared(appContext)
+    val watchlist by watchlistStore.items.collectAsStateWithLifecycle()
+    val rows = (homeState as? UiState.Success)?.data ?: return TvAmbientDisplay.GENERIC
+    if (!home.ownsAmbientRows(rows, viewer.profileId) || watchlist !== watchlistStore.items.value) {
+        return TvAmbientDisplay.GENERIC
     }
+    val feed = remember(viewer, rows, watchlist) {
+        buildTvAmbientFeed(rows, watchlist, viewer.isKids, false, Instant.now(), ZoneId.systemDefault(), Locale.getDefault())
+    }
+    return feed.display(viewer, shownSeconds)
 }
 
 /** One slide and, under Reduce Motion, the slide window its picture holds still for. */
 private data class AmbientFrame(val slide: AmbientSlide, val window: Int)
 
 @Composable
-private fun TvAmbientScreen(state: AmbientIdleState, slides: List<AmbientSlide>) {
+private fun TvAmbientScreen(state: AmbientIdleState, slide: AmbientSlide) {
     val reduced = VortXTheme.reducedMotion
     val shown = state.shownSeconds
-    val slide = slides.getOrElse(AmbientIdleController.slideIndex(shown, slides.size)) { AmbientSlide.GENERIC }
+    // Sample wall time on the idle tick. Elapsed time drives the rotation, even across clock changes.
+    val minute = System.currentTimeMillis() / 60_000L
     val window = if (reduced) (shown / AmbientIdleController.SLIDE_SECONDS).toInt() else 0
     val drift = AmbientIdleController.drift(shown, reduced)
     val glide = if (reduced) snap<Float>() else tween<Float>(durationMillis = 1_000, easing = LinearEasing)
@@ -382,10 +482,7 @@ private fun TvAmbientScreen(state: AmbientIdleState, slides: List<AmbientSlide>)
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .semantics {
-                contentDescription = label
-                liveRegion = LiveRegionMode.Polite
-            },
+            .semantics { contentDescription = label },
     ) {
         Crossfade(targetState = AmbientFrame(slide, window), animationSpec = tween(1_600), label = "ambientSlide") { frame ->
             // Under Reduce Motion each picture keeps its own still position, so the move hides inside the fade.
@@ -398,15 +495,17 @@ private fun TvAmbientScreen(state: AmbientIdleState, slides: List<AmbientSlide>)
                         translationY = with(density) { (held?.y?.toFloat() ?: driftY).dp.toPx() }
                     },
             ) {
-                AmbientSlideArt(frame.slide)
+                AmbientSlideArt(frame.slide, minute)
             }
         }
         Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = shade)))
     }
 }
 
+internal fun ambientTime(minute: Long, format: java.text.DateFormat): String = format.format(Date(minute * 60_000L))
+
 @Composable
-private fun AmbientSlideArt(slide: AmbientSlide) {
+private fun AmbientSlideArt(slide: AmbientSlide, minute: Long) {
     val colors = VortXTheme.colors
     val context = LocalContext.current
     val generic = slide.kind == AmbientSlide.Kind.GENERIC
@@ -431,14 +530,14 @@ private fun AmbientSlideArt(slide: AmbientSlide) {
             horizontalAlignment = Alignment.End,
         ) {
             Text(
-                text = DateFormat.getTimeFormat(context).format(Date()),
+                text = ambientTime(minute, DateFormat.getTimeFormat(context)),
                 style = if (generic) VortXTheme.type.hero else VortXTheme.type.sectionTitle,
                 color = colors.textPrimary,
             )
             if (generic) {
                 Text(
                     text = DateTimeFormatter.ofLocalizedDate(FormatStyle.FULL).withLocale(Locale.getDefault())
-                        .withZone(ZoneId.systemDefault()).format(Instant.now()),
+                        .withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(minute * 60L)),
                     style = VortXTheme.type.label,
                     color = colors.textSecondary,
                 )

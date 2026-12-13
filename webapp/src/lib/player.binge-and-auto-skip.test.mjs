@@ -107,9 +107,9 @@ const press = (key) => {
 };
 
 /** One episode, started the way Detail starts it. `next` stands in for Detail's playEpisodeById. */
-async function playEpisode(name, { next, segments, fallbacks } = {}) {
+async function playEpisode(name, { next, segments, fallbacks, seriesId = "tt0000001" } = {}) {
   await player.play(`https://media.test/${name}.mp4`, `Show · ${name}`, {
-    item: { id: "tt0000001", type: "series", name: "Show", resumeId: name },
+    item: { id: seriesId, type: "series", name: "Show", resumeId: name },
     onNextEpisode: next,
     skipSegments: segments,
     fallbacks,
@@ -217,6 +217,31 @@ test("a title started by hand while the count runs starts a new run; only the bi
   assert.equal(still.bingeStreak(), 3, "the fourth episode in a row is playing");
   await playEpisode("chosen", { next: () => {} }); // a play that no episode end asked for
   assert.equal(still.bingeStreak(), 0);
+});
+
+test("an unanswered next episode request cannot pass the count to another series", async () => {
+  await bingeRun(3);
+  end();
+  assert.equal(still.bingeStreak(), 3);
+  let advances = 0;
+  await playEpisode("Other1", { seriesId: "tt0000002", next: () => { advances += 1; } });
+  end();
+  assert.equal(advances, 1, "the first episode of a different series rolls straight on");
+  assert.equal(dialog().hidden, true);
+});
+
+test("a late end from a replaced source cannot advance the new player or count its episode", async () => {
+  let advances = 0;
+  const old = await playEpisode("E1", { next: () => { advances += 1; },
+    fallbacks: ["https://media.test/E1.mp4", "https://media.test/E1-alt.mp4"] });
+  old.dispatchEvent(new FakeEvent("error"));
+  assert.notEqual(video(), old);
+  end(old);
+  assert.equal(advances, 0);
+  assert.equal(still.bingeStreak(), 0);
+  end();
+  assert.equal(advances, 1);
+  assert.equal(still.bingeStreak(), 1);
 });
 
 test("four hours of playing with no activity pauses and asks; Continue resumes; closing stops the poll", async () => {
