@@ -50,6 +50,7 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -612,13 +613,16 @@ internal suspend fun PointerInputScope.detectPlayerHoldToSpeed(
 
 /// Waits while a press could still become a hold, and returns once it cannot: the finger lifted, a second
 /// finger joined, the press left the dead zone, or another gesture (the seek and level drags) took the press.
-/// Reads the Final pass, so the drags have had their say first.
+/// Reads the Final pass, so the drags have had their say first. The first event read here is the down itself,
+/// which the host's tap layer always consumes in its Main pass, so only a later change taken by another gesture
+/// counts as taken.
 private suspend fun AwaitPointerEventScope.awaitHoldBreak(down: PointerInputChange, slopPx: Float) {
     while (true) {
         val event = awaitPointerEvent(PointerEventPass.Final)
         val change = event.changes.firstOrNull { it.id == down.id } ?: return
         if (event.changes.any { it.id != down.id && it.pressed }) return
-        if (!change.pressed || change.isConsumed) return
+        if (!change.pressed) return
+        if (change.isConsumed && !change.changedToDownIgnoreConsumed()) return
         val moved = change.position - down.position
         if (PlayerHoldMath.leftDeadZone(moved.x, moved.y, slopPx)) return
     }
