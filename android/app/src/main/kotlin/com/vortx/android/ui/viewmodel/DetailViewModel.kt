@@ -2210,10 +2210,7 @@ class DetailViewModel(
     ): Result<PlayerSourceSwitchResolution> {
         val prepared = claimed.episode
         val preference = bingePreference()
-        val instantOnly = preference?.keepsInstantSource == true
-        // The binge transport proved a prepared hash; only a raw swarm or a row below the floor is refused.
-        if ((instantOnly && prepared.playable.isTorrent) ||
-            !StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)) {
+        if (!admitsPreparedEpisode(prepared, preference)) {
             prepared.close()
             return Result.failure(IllegalStateException("Choose a source to continue this episode."))
         }
@@ -2806,6 +2803,28 @@ class DetailViewModel(
     }
 
     fun hasPreparedNextEpisode(episodeId: String): Boolean = preparedEpisodeSlot.hasReady(episodeId)
+
+    /** The binge transport proved a prepared hash; only a raw swarm or a row below the floor is refused. */
+    private fun admitsPreparedEpisode(prepared: PreparedEpisode, preference: SeriesSourceSticky.Preference?): Boolean {
+        val instantOnly = preference?.keepsInstantSource == true
+        return !(instantOnly && prepared.playable.isTorrent) &&
+            StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)
+    }
+
+    /**
+     * The prepared next episode exactly as its advance would open it (the same admission and final-URL adoption
+     * as [preparedEpisodeResolution]), for the player's prefetch arm. Null until that value is settled for
+     * [holdMs] more. The slot keeps the value and its lease: the copy carries no lease and is never played.
+     */
+    fun preparedNextForPrefetch(episodeId: String, holdMs: Long): Playable? {
+        if (type != MediaType.SERIES) return null
+        val peek = preparedEpisodeSlot.peekSettled(episodeId, holdMs) ?: return null
+        if (!admitsPreparedEpisode(peek.episode, bingePreference())) return null
+        val adopted = PreparedTransportPolicy.adoptedUrl(peek.transport, episodeId, peek.playable.url,
+            finalTransportEnabled(), System.nanoTime() / 1_000_000L)
+        return peek.playable.copy(startPositionMs = 0L, watchPartyVideoId = episodeId, transportUrl = adopted,
+            playbackLease = null)
+    }
 
     /// The next-episode preparation attempt this series admits: the longer wanted-add-on bound when the viewer
     /// has a remembered add-on for it, else the plain attempt. Both shells pass it to the preload policy.

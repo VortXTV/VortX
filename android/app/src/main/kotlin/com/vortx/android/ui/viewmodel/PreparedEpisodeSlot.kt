@@ -111,12 +111,18 @@ internal class PreparedEpisodeSlot<C : Any>(
     data class Ticket<C>(val generation: Long, val capture: C)
     /** [transport] is the final URL the ready value's probe captured, if any; the claimer decides whether to open it. */
     data class Claim<C>(val ticket: Ticket<C>, val episode: PreparedEpisode, val transport: PreparedTransport? = null)
+    /** A read of the ready value for the next episode's prefetch arm; the value stays in the slot. */
+    data class Peek(val episode: PreparedEpisode, val transport: PreparedTransport?) {
+        val playable: Playable get() = episode.playable
+    }
     private var generation = 0L
     private var active: Ticket<C>? = null
     private var ready: PreparedEpisode? = null
     // Retained through claim: a delayed host must not adopt a value after its freshness window.
     private var readyAt: Long? = null
     private var readyTransport: PreparedTransport? = null
+    // The ready value's probe has finished (or none runs): its final URL can no longer change.
+    private var readyTransportSettled = false
 
     @Synchronized fun invalidate() {
         generation++
@@ -125,6 +131,7 @@ internal class PreparedEpisodeSlot<C : Any>(
         ready = null
         readyAt = null
         readyTransport = null
+        readyTransportSettled = false
         previous?.let { runCatching { it.close() } }
     }
 
@@ -151,7 +158,20 @@ internal class PreparedEpisodeSlot<C : Any>(
         return Claim(requireNotNull(active), requireNotNull(ready), readyTransport).also {
             ready = null
             readyTransport = null
+            readyTransportSettled = false
         }
+    }
+
+    /**
+     * The ready value for the prefetch arm, only once it can no longer change before the advance: its probe has
+     * finished, and it stays claimable for [holdMs] more (the rest of the file plus the advance margin), so no
+     * expiry or re-preparation can replace it. Never claims; the advance still claims it as before.
+     */
+    @Synchronized fun peekSettled(episodeId: String, holdMs: Long): Peek? {
+        if (!hasReady(episodeId) || !readyTransportSettled) return null
+        val at = readyAt ?: return null
+        if (nowMs() - at + holdMs.coerceAtLeast(0L) >= freshnessMs) return null
+        return Peek(requireNotNull(ready), readyTransport)
     }
 
     /**
@@ -194,6 +214,7 @@ internal class PreparedEpisodeSlot<C : Any>(
                         ready = value
                         readyAt = nowMs()
                         readyTransport = null
+                        readyTransportSettled = false
                         true
                     }
                 }
@@ -206,6 +227,8 @@ internal class PreparedEpisodeSlot<C : Any>(
                 } catch (failure: Exception) {
                     // The value stays ready on its add-on link; only the final-URL shortcut is lost.
                     DiagnosticsLog.log("binge", "next prepare transport capture=none reason=${failure.javaClass.simpleName}")
+                } finally {
+                    synchronized(this) { if (ready === value) readyTransportSettled = true }
                 }
             }
             return retained
