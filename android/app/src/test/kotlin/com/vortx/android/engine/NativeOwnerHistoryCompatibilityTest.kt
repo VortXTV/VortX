@@ -61,6 +61,8 @@ class NativeOwnerHistoryCompatibilityTest {
         fails { state.delta(delta.set("reuseExactOwnerHistoryFromWitness", OHJson.quote("other")).encoded(), parent) }
     }
     @Test fun coldNativeNormalizationRetainsOmittedUnknownsAndRejectsKnownOrSourceDrift() {
+        checkGenreDropLocations()
+        checkGenreOpenCallbacks()
         val original = snapshot(); val raw = original.obj("nativeSync")
             .set("future", b("{\"wide\":18446744073709551615,\"zero\":-0.0}"))
             .set("ownerHistory", b("{\"retainedProof\":-0.0}"))
@@ -76,6 +78,7 @@ class NativeOwnerHistoryCompatibilityTest {
         fails { OHState.requireColdNativeConservation(raw.encoded(), native.copy().set("future", b("{}")).encoded()) }
     }
     @Test fun warmPeerUnknownSiblingsSurviveNormalizationAndCollisionsRefuseBeforeFork() {
+        checkGenreMergeAndCheckpoint()
         val localUnknown = b("{\"localOnly\":-0.0,\"sharedFuture\":18446744073709551615}")
         val fixture = Fixture(localUnknown)
         val incoming = snapshot().obj("nativeSync").set("peerOnly", b("{\"zero\":-0,\"wide\":18446744073709551615}"))
@@ -99,6 +102,133 @@ class NativeOwnerHistoryCompatibilityTest {
         assertArrayEquals(retained, NativeOwnerHistoryAccount(fixture.owner.checkpoint(nextCapture).accountBase).raw("nativeSync"))
         assertTrue(fixture.owner.close())
     }
+    private val itemPath = "/libraries/${scope.ownerProfileID}/records/movie:a~1~0/value"
+    private fun paths(vararg values: String) = OHJson.array(values.map(OHJson::quote))
+    private fun item(extra: String = "") = """{"kind":"standard","id":"a/~","name":"T","type":"movie"$extra}"""
+    private fun nativeWithItem(item: String) = snapshot().obj("nativeSync").set("libraries",
+        b("""{"${scope.ownerProfileID}":{"records":{"movie:a/~":{"value":$item,"addedAt":5}}}}"""))
+
+    private fun checkGenreDropLocations() {
+        val p = scope.ownerProfileID
+        val digest = "a".repeat(64)
+        val all = paths(itemPath, "/accountSlots/$p/slots/shared/library/records/movie:a~1~0/value",
+            "/accountSlots/$p/slots/own:$digest/sourceBaseline/library/items/0",
+            "/legacyImport/baseline/libraries/$p/items/1", "/ownerHistory/sources/sources/$digest/library/items/0")
+        fun document(item: String): ByteArray {
+            val native = nativeWithItem(item)
+            val bucket = OHJson.utf8(native.obj("libraries").raw(p))
+            return native.set("accountSlots", b("""{"$p":{"slots":{"shared":{"library":$bucket},
+                "own:$digest":{"sourceBaseline":{"library":{"items":[$item]}}}}}}"""))
+                .set("legacyImport", b("""{"baseline":{"libraries":{"$p":{"items":[{},$item]}}}}"""))
+                .set("ownerHistory", b("""{"sources":{"sources":{"$digest":{"library":{"items":[$item]}}}},
+                    "attestations":{"$digest":{"receipt":18446744073709551615}}}""")).encoded()
+        }
+        val raw = document(item(""","genres":["Drama"],"vortxGenreFact":{"observedAt":0,"value":["Drama"]}"""))
+        val typed = document(item())
+        OHState.requireColdNativeConservation(raw, typed, all)
+        OHState.requirePeerNativeConservation(raw, typed, all)
+        fails { OHState.requirePeerNativeConservation(raw, typed, paths(itemPath)) }
+        fails { OHState.requireColdNativeConservation(raw, b(OHJson.utf8(typed).replace("615", "614")), all) }
+        fails { OHState.requirePeerNativeConservation(raw, document(item(""","genres":["Other"]""")), all) }
+        val single = nativeWithItem(item(""","genres":["Drama"],"vortxGenreFact":false""")).encoded()
+        val plain = nativeWithItem(item()).encoded()
+        for (bad in listOf(null, b("null"), b("[]"), b("{}"), b("[1]"), paths(itemPath, itemPath),
+            paths(""), paths(itemPath.substring(1)), paths("$itemPath/genres"), paths("/nativeSync$itemPath"),
+            paths(itemPath.replace("~1", "~2")), paths(itemPath.replace("~0", "~")),
+            paths("/legacyImport/baseline/libraries/$p/items/00"), paths("/legacyImport/baseline/libraries/$p/items/2"),
+            paths("/ownerHistory/attestations/$digest/library/items/0"), paths("/watches/$p/records/movie:a~1~0/value"),
+            paths("/accountSlots/$p/slots/shared/sourceBaseline/library/items/0"), paths("x".repeat(4097)),
+            OHJson.array(List(4097) { OHJson.quote(itemPath) }), b("[" + " ".repeat(1024 * 1024) + "]"))) {
+            fails { OHState.requirePeerNativeConservation(single, plain, bad) }
+        }
+        for (other in listOf(item().replace("standard", "native_magnet"), item().replace("\"T\"", "\"Changed\""),
+            item(""","future":-0.0"""), item(""","genres":["Drama"]"""), item(""","vortxGenreFact":false"""))) {
+            fails { OHState.requirePeerNativeConservation(single, nativeWithItem(other).encoded(), paths(itemPath)) }
+        }
+        fails { OHState.requirePeerNativeConservation(single, single, paths(itemPath)) }
+        fails { OHState.requirePeerNativeConservation(plain, single, paths(itemPath)) }
+        fails { OHState.requirePeerNativeConservation(single, b(OHJson.utf8(plain).replace("addedAt\":5", "addedAt\":6")), paths(itemPath)) }
+        val wrong = item().replace("standard", "native_magnet")
+        fails { OHState.requirePeerNativeConservation(nativeWithItem(wrong.replace("}", ""","genres":null}""")).encoded(),
+            nativeWithItem(wrong).encoded(), paths(itemPath)) }
+        val unexpected = """{"future":{"kind":"standard","id":"a/~","name":"T","type":"movie","genres":[]}}"""
+        fails { OHState.requirePeerNativeConservation(b(unexpected), b("""{"future":${item()}}"""), paths("/future")) }
+    }
+
+    private fun checkGenreOpenCallbacks() {
+        val raw = nativeWithItem(item(""","genres":["Drama"],"vortxGenreFact":null""")).set("unknown", b("-0.0"))
+        val typed = nativeWithItem(item())
+        val unstamped = nativeWithItem(item(""","genres":["Drama"]"""))
+        fun opening(original: ByteArray?) = NativeOwnerHistoryCoordinator.Verify(scope, target, "owner-uid",
+            Authority(), ProtocolFixture(), NativeOwnerHistorySources.empty(scope), NativeOwnerHistoryCoordinator.Mode.OPEN,
+            openingNative = original)
+        fun check(purpose: String, declaration: ByteArray?, native: OHJson.Obj = typed): ByteArray {
+            val check = OHJson.Obj().set("contract", OHJson.quote("vortx.owner-history-complete-archive/1"))
+                .set("purpose", OHJson.quote(purpose)).set("candidateState", snapshot().set("nativeSync", native.encoded()).encoded())
+            declaration?.let { check.set("droppedGenreFacts", it) }
+            return OHJson.Obj().set("kind", OHJson.quote("full")).set("check", check.encoded()).encoded()
+        }
+        val input = "session_open_input"; val normalized = "session_open_normalized"
+        val declared = paths(itemPath)
+        val verifier = opening(raw.encoded())
+        assertFalse(verifier.callback.verify(check(input, declared, unstamped)))
+        assertTrue(opening(unstamped.encoded()).callback.verify(check(input, null, unstamped)))
+        OHState.requirePeerNativeConservation(unstamped.encoded(), unstamped.encoded(), null)
+        OHState.requirePeerNativeConservation(unstamped.encoded(), unstamped.encoded(), b("[]"))
+        fails { OHState.requirePeerNativeConservation(raw.encoded(), unstamped.set("unknown", b("-0.0")).encoded(), declared) }
+        assertTrue(verifier.callback.verify(check(input, declared)))
+        assertFalse(verifier.callback.verify(check(normalized, null)))
+        assertFalse(verifier.callback.verify(check(normalized, declared, typed.copy().set("unknown", b("0.0")))))
+        assertTrue(verifier.callback.verify(check(normalized, declared)))
+        val original = snapshot().set("nativeSync", raw.encoded()).encoded()
+        val complete = OHState(original, fence("one")).full(requireNotNull(verifier.full), fence("one"))
+        assertTrue(OHJson.equal(typed.copy().set("unknown", b("-0.0")).encoded(), complete.native()))
+        assertTrue("vortxGenreFact" in OHJson.utf8(original))
+        assertFalse("vortxGenreFact" in OHJson.utf8(complete.native()))
+        assertFalse("genres" in OHJson.utf8(complete.native()))
+        assertFalse(opening(raw.encoded()).callback.verify(check(input, null)))
+        assertFalse(opening(null).callback.verify(check(input, declared))) // installed checkpoint stays exact
+        assertTrue(opening(null).callback.verify(check(input, b("[]"))))
+    }
+
+    private fun checkGenreMergeAndCheckpoint() {
+        val fixture = Fixture()
+        val fact = ""","genres":["Drama"],"vortxGenreFact":{"observedAt":50,"value":["Drama"]}"""
+        val extra = fact.dropLast(1) + ""","source":"fixture"}"""
+        val original = nativeWithItem(item(extra)).encoded()
+        val typed = nativeWithItem(item(fact)).encoded()
+        val peer = NativeOwnerHistoryAccount(OHJson.Obj().set("nativeSync", original).set("future", b("-0.0")).encoded())
+        val tx = NativeOwnerHistoryCoordinator.Transaction(peer, fixture.authority) { }
+        val capture = fixture.owner.capture(target, fixture.authority)
+        fixture.native.typedIncoming = typed
+        fails { fixture.owner.peerCandidate(peer, capture, tx) } // old pins cannot authorize a drop
+        fixture.native.drops = paths(itemPath)
+        for (sequence in listOf(listOf("session_merge_peer"), listOf("session_merge"),
+            listOf("session_source_transition"), listOf("session_merge", "session_merge_peer"),
+            listOf("session_merge_peer", "session_merge_peer"))) {
+            fixture.native.mergePurposes = sequence
+            fails { fixture.owner.peerCandidate(peer, capture, tx) }
+        }
+        fixture.native.mergePurposes = listOf("session_merge_peer", "session_merge")
+        fixture.native.changedUnion = true
+        fails { fixture.owner.peerCandidate(peer, capture, tx) }
+        fixture.native.changedUnion = false
+        for (bad in listOf(fact.replace("50", "51"), fact.replace("Drama", "Other"), fact + ""","future":1""")) {
+            fixture.native.typedIncoming = nativeWithItem(item(bad)).encoded()
+            fails { fixture.owner.peerCandidate(peer, capture, tx) }
+        }
+        assertTrue(fixture.native.order.isEmpty())
+        fixture.native.typedIncoming = typed
+        val accepted = fixture.owner.commit(fixture.owner.peerCandidate(peer, capture, tx), b("{}"))
+        assertEquals(listOf("persist", "accept"), fixture.native.order)
+        assertArrayEquals(original, peer.raw("nativeSync"))
+        val stored = NativeOwnerHistoryCoordinator.decodeEnvelope(accepted.envelope(), scope)
+        assertTrue(OHJson.equal(typed, OHJson.Obj(stored.snapshot).raw("nativeSync")))
+        assertTrue(OHJson.equal(typed, OHJson.Obj(stored.accountBase).raw("nativeSync")))
+        assertArrayEquals(b("-0.0"), OHJson.Obj(stored.accountBase).raw("future"))
+        assertTrue(fixture.owner.close())
+    }
+
     @Test fun fullAccountUnknownCarrierDoesNotInheritOverlayNodeBudget() {
         val large = "[" + List(100_001) { "0" }.joinToString(",") + "]"
         val raw = b("{\"future\":$large,\"number\":18446744073709551615,\"vortx\":{\"byProfile\":{}}}")
@@ -344,6 +474,11 @@ class NativeOwnerHistoryCompatibilityTest {
         private val generations = mutableMapOf<Long, Long>()
         private val journals = mutableMapOf<Long, MutableList<ByteArray>>()
         var forceCoarse = false
+        var typedIncoming: ByteArray? = null
+        var drops: ByteArray? = null
+        var mergePurposes = listOf("session_merge_peer", "session_merge")
+        var changedUnion = false
+        private fun merged() = snapshot().also { state -> typedIncoming?.let { state.set("nativeSync", it) } }.encoded()
         var next = 1L; var failCloseHandle = -1L; val parents = mutableMapOf<Long, ByteArray?>(); val order = mutableListOf<String>()
         override fun canonicalize(evidence: ByteArray): ByteArray? = error("Unexpected canonicalizer in source-free fixture")
         override fun open(snapshot: ByteArray, verifier: NativeOwnerHistoryVerifier): Long {
@@ -365,18 +500,22 @@ class NativeOwnerHistoryCompatibilityTest {
             check(verifier.verify(lease(handle, f, if (kind == "accept") "checkpoint_accepted" else kind)))
             return when (kind) {
                 "merge" -> {
-                    val full = OHJson.Obj().set("kind", OHJson.quote("full")).set("check", OHJson.Obj()
-                        .set("contract", OHJson.quote("vortx.owner-history-complete-archive/1"))
-                        .set("purpose", OHJson.quote("session_merge_peer")).set("peer", r.raw("peer"))
-                        .set("incomingNative", r.raw("document")).set("candidateState", snapshot().encoded()).encoded())
-                    check(verifier.verify(full.encoded()))
+                    for (purpose in mergePurposes) {
+                        val receipt = OHJson.Obj().set("contract", OHJson.quote("vortx.owner-history-complete-archive/1"))
+                            .set("purpose", OHJson.quote(purpose)).set("candidateState", merged())
+                        if (purpose == "session_merge_peer") {
+                            receipt.set("peer", r.raw("peer")).set("incomingNative", typedIncoming ?: r.raw("document"))
+                            drops?.let { receipt.set("droppedGenreFacts", it) }
+                        } else if (changedUnion) receipt.set("candidateState", snapshot().encoded())
+                        check(verifier.verify(OHJson.Obj().set("kind", OHJson.quote("full")).set("check", receipt.encoded()).encoded()))
+                    }
                     OHJson.Obj().set("kind", OHJson.quote("source_candidate")).set("instanceId", OHJson.quote(handle.toString()))
                         .set("mutationGeneration", OHJson.quote("0")).set("sourceSetWitnessId", OHJson.quote("witness"))
                         .set("activeTarget", OHJson.Obj().set("profileId", OHJson.quote(scope.ownerProfileID))
                             .set("binding", OHJson.Obj(f).raw("binding")).encoded()).encoded()
                 }
                 "checkpoint" -> OHJson.Obj().set("kind", OHJson.quote("checkpoint")).set("fence", f)
-                    .set("state", snapshot().encoded()).set("durableAck", b("false"))
+                    .set("state", merged()).set("durableAck", b("false"))
                     .set("requiresCompleteArchiveEnvelope", b("true")).encoded()
                 "capture" -> OHJson.Obj().set("kind", OHJson.quote("capture")).set("fence", f).set("advertise", b("false")).also { reply ->
                     formats?.let { reply.set("checkpointDeltaFormats", it) }
