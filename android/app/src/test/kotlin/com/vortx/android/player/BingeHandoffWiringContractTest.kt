@@ -24,7 +24,8 @@ class BingeHandoffWiringContractTest {
     @Test fun `an accepted episode replacement binds the summary to the next file`() {
         val accepted = screen.substringAfter("acceptedEpisodeReplacement(previous, accepted)?.let { replacement ->")
             .substringBefore("currentOnEpisodeSwitched(replacement.playable")
-        assertTrue(accepted.contains("BingeHandoffTrace.recorder.bind(replacement.playable.url)"))
+        // The bind names the add-on link and which transport the engine opens for it (final URL or add-on link).
+        assertTrue(accepted.contains("BingeHandoffTrace.recorder.bind(replacement.playable.url,"))
     }
 
     @Test fun `the first presented frame marks the summary and a deadline writes a lane without audio`() {

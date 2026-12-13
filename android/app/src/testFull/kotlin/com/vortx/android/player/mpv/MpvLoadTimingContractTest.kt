@@ -10,9 +10,10 @@ class MpvLoadTimingContractTest {
 
     @Test fun `every loadfile is stamped before the command and logged after it`() {
         val load = source.substringAfter("override fun load(playable: Playable)").substringBefore("override fun play(")
-        val begin = load.indexOf("loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs)")
+        val begin = load.indexOf("loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs, openedUrl = target)")
         val mark = load.indexOf("BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADFILE, playable.url)")
-        val command = load.indexOf("mpv.loadFileWithEntryID(playable.url)")
+        // The command opens the load's target: the add-on link, or the prepared final URL the engine adopted for it.
+        val command = load.indexOf("mpv.loadFileWithEntryID(target)")
         val issued = load.indexOf("loadTimingLedger.issued(metadataEntryID)")
         assertTrue("stamped before the command", begin in 0 until command && mark in 0 until command)
         assertTrue("logged after the command returns", issued > command)
