@@ -865,13 +865,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     holdTimer = 0;
     holdFrom = null;
   };
-  const endHold = (): boolean => {
+  // Lets go of a hold however it ends: the release, a cancelled or lost pointer, another window or a hidden page.
+  // The click that ends the same press is then not a tap (the next press clears that).
+  const endHold = () => {
     cancelHoldTimer();
-    if (heldRate === null) return false;
+    if (heldRate === null) return;
+    window.removeEventListener("blur", endHold);
+    document.removeEventListener("visibilitychange", endHold);
     video.playbackRate = heldRate;
     heldRate = null;
     ratePill.hidden = true;
-    return true;
+    suppressClick = true;
   };
   const onHoldDown = (e: PointerEvent) => {
     suppressClick = false;
@@ -879,9 +883,18 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!Number.isFinite(video.duration) || video.paused || openMenu || timing.earOpen()) return;
     cancelHoldTimer();
     holdFrom = { x: e.clientX, y: e.clientY };
+    const pointerId = e.pointerId;
     holdTimer = window.setTimeout(() => {
       holdTimer = 0;
       holdFrom = null;
+      // The hold keeps its pointer, so the release comes back to the picture wherever it happens.
+      try {
+        stage.setPointerCapture(pointerId);
+      } catch {
+        return; // the pointer has already gone, so there is no hold to start
+      }
+      window.addEventListener("blur", endHold);
+      document.addEventListener("visibilitychange", endHold);
       heldRate = video.playbackRate || 1;
       const speed = getSettings().holdSpeed;
       video.playbackRate = speed;
@@ -894,16 +907,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const onHoldMove = (e: PointerEvent) => {
     if (holdFrom && Math.hypot(e.clientX - holdFrom.x, e.clientY - holdFrom.y) > HOLD_SLOP_PX) cancelHoldTimer();
   };
-  const onHoldUp = () => {
-    if (endHold()) suppressClick = true;
-  };
-  const onHoldCancel = () => {
-    endHold();
-  };
   stage.addEventListener("pointerdown", onHoldDown);
   stage.addEventListener("pointermove", onHoldMove);
-  stage.addEventListener("pointerup", onHoldUp);
-  stage.addEventListener("pointercancel", onHoldCancel);
+  stage.addEventListener("pointerup", endHold);
+  stage.addEventListener("pointercancel", endHold);
+  stage.addEventListener("lostpointercapture", endHold);
 
   // ---- wheel ----
   // Over the picture or the bar, the wheel seeks by the skip step (up is forward), and Shift and the wheel change
