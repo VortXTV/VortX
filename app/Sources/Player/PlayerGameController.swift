@@ -160,7 +160,7 @@ enum PlayerControllerCopy {
         if platform == .appleTV {
             return String(localized: "Your controller already moves around, chooses and goes back. Turn this on to use its other buttons in the player: \(start) plays or pauses, \(l2) and \(r2) skip back and forward, faster the longer you hold, \(l1) and \(r1) go to the previous or next chapter or episode, \(x) opens subtitles and audio, \(y) opens sources and \(select) shows playback info.")
         }
-        return String(localized: "In the player, \(a) or \(start) plays or pauses, \(b) goes back, the D-pad skips and changes the volume, \(l2) and \(r2) skip back and forward, faster the longer you hold, \(l1) and \(r1) go to the previous or next chapter or episode, \(x) opens subtitles and audio, \(y) opens sources and \(select) shows playback info.")
+        return String(localized: "On Home, Discover or Library, press the D-pad to open the destination menu. Move with the D-pad or left stick, choose with \(a) and cancel with \(b). In the player, \(a) or \(start) plays or pauses, \(b) goes back, the D-pad skips and changes the volume, \(l2) and \(r2) skip back and forward, faster the longer you hold, \(l1) and \(r1) go to the previous or next chapter or episode, \(x) opens subtitles and audio, \(y) opens sources and \(select) shows playback info.")
     }
 
     /// The name printed on the button. A sign alone (+ or - on a Nintendo pad) is written as its word.

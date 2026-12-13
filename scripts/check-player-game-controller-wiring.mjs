@@ -148,8 +148,49 @@ const local = declaration(backup, 'static let deviceLocalKeys: Set<String> = [')
 check(local.includes('"vortx.input.controllerEnabled"') || backup.includes('"vortx.input.controllerEnabled",'),
   'the switch stays on this device');
 
+// Outside playback only a visible browse root or the dedicated destination sheet takes the pad.
+const shell = read('app/SourcesiOS/iOSRootView.swift');
+const menuPath = 'app/SourcesiOS/ControllerMenu.swift';
+const menu = fs.existsSync(path.join(root, menuPath)) ? read(menuPath) : '';
+check(shell.includes('@AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault')
+  && shell.includes('.sheet(isPresented: $controllerMenuOpen)') && shell.includes('ControllerDestinationMenu('),
+  'Apple navigation: the opt-in shell presents a real menu');
+const available = declaration(shell, 'private var controllerMenuAllowed: Bool {');
+for (const gate of ['controllerEnabled', 'launchReady', 'shellVisible', '!playbackGate.playerActive', '!profiles.needsPicker',
+  'quickViewPresenter.presentation == nil', 'updates.prompt == nil', '!showSeedingNag', '!macSearchPresented', '!macSearchFocused']) {
+  check(available.includes(gate), 'Apple menu gate: ' + gate);
+}
+const select = declaration(shell, 'private func chooseControllerTab(_ id: Int) {');
+check(select.includes('controllerMenuOpen') && select.includes('controllerMenuAllowed') &&
+  select.includes('controllerTabs.contains') && select.includes('selectTab(') && !select.includes('play('),
+  'Apple menu: only an eligible destination can use the existing tab router');
+check((shell.match(/\.controllerMenuShortcut\(when:/g) || []).length === 3 &&
+  shell.includes('!showSignIn && !showCustomizeHome') && shell.includes('randomLibraryPreview == nil') &&
+  shell.includes('!showFilters && !controllerSearchFocused && searchQuery.isEmpty'),
+  'Apple menu: only unblocked Home, Library and Discover roots offer shortcuts');
+for (const part of ['GameControllerInput(context: .browse)', 'input.start()', 'input.stop()', 'input.onAction = nil',
+  'window.isKeyWindow', 'window.attachedSheet == nil', 'presentedViewController', 'isDescendant(of:',
+  'ControllerMenuStep.opens', 'ControllerMenuStep.next', 'proxy.scrollTo', '.accessibilityAction(.escape)',
+  'vortx.browseControllerActivity']) {
+  check(menu.includes(part), 'Apple menu: ' + part);
+}
+check(!menu.includes('GCController.') && !menu.includes('dispatchPlayer'), 'Apple menu leaves raw ownership and media to their existing hosts');
+const front = declaration(menu, 'private var isFrontmost: Bool {');
+check(menu.includes('NSMenu.didBeginTrackingNotification') && menu.includes('NSMenu.didEndTrackingNotification')
+  && front.includes('!menuTracking') && front.includes('window.firstResponder is NSText')
+  && front.includes('window.firstResponder is NSTextField'),
+  'Apple menu: a native Mac context menu or field owns input even when the key window does not change');
+check(front.includes('!editing(front)') && front.includes('!covered(top)')
+  && menu.includes('view.isFirstResponder && view is UIKeyInput') && menu.includes('controller.children.contains'),
+  'Apple menu: an active iOS editor or child presentation does not leak controller input to a tab');
+const padHub = read('app/SourcesShared/GameControllerInput.swift');
+check(padHub.includes('owners.stop(input)?.resumeBrowseInput()') &&
+  padHub.includes('menuSticks.handoff(GCController.controllers()') &&
+  padHub.includes('menuSticks.admits(source, x: x, y: y)'),
+  'Apple menu: handoff, including owner restoration, waits for a held stick to return to neutral per controller');
+
 if (failures.length) {
   for (const failure of failures) console.log(`FAIL  ${failure}`);
   process.exit(1);
 }
-console.log('PASS  game controller wiring: Apple TV, iPhone, iPad and Mac players and Settings');
+console.log('PASS  game controller wiring: Apple TV, iPhone, iPad and Mac players and Settings, iPhone, iPad and Mac navigation');
