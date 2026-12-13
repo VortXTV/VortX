@@ -21,6 +21,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme as TvMaterialTheme
 import androidx.tv.material3.darkColorScheme as tvDarkColorScheme
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.ContinueWatchingOwner
@@ -50,6 +51,7 @@ import com.vortx.android.ui.screens.XperienceCollectionsEntry
 import com.vortx.android.home.HomeRailSurface
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.MpvEngineFactory
+import com.vortx.android.player.BingePrefetchConfig
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.NextEpisodePreloadTaskOwner
 import com.vortx.android.player.PlayerEngineRouter
@@ -762,17 +764,23 @@ fun TvApp(
                     }
                 },
                 onWarmNext = onWarmNext@{ positionMs, durationMs ->
-                    if (advancingEpisode || retryingSource) return@onWarmNext
-                    if (launchedPlayerViewModel !== playerVm) return@onWarmNext
-                    if (launchedPlayerPrincipal != currentPlayerPrincipal) return@onWarmNext
-                    val vm = playerVm ?: return@onWarmNext
-                    val next = vm.nextEpisode() ?: return@onWarmNext
+                    if (advancingEpisode || retryingSource) return@onWarmNext null
+                    if (launchedPlayerViewModel !== playerVm) return@onWarmNext null
+                    if (launchedPlayerPrincipal != currentPlayerPrincipal) return@onWarmNext null
+                    val vm = playerVm ?: return@onWarmNext null
+                    val next = vm.nextEpisode() ?: return@onWarmNext null
                     val target = NextEpisodePreloadPolicy.Target(next.id, historyIdentity.acceptedRevision)
                     if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                    // The next episode's prefetch arm: the prepared value, read without claiming it, once it stays
+                    // settled for the rest of this file. The guards above are the episode resolver's own; a queue
+                    // that would take this end never arms.
+                    val prefetch = BingePrefetchConfig.holdMs(positionMs, durationMs, RemoteConfig::isFeatureOn)
+                        ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() }
+                        ?.let { vm.preparedNextForPrefetch(next.id, it) }
                     val attempt = preloadPolicy.evaluate(
                         target, positionMs, durationMs, android.os.SystemClock.elapsedRealtime(),
                         attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
-                    ) ?: return@onWarmNext
+                    ) ?: return@onWarmNext prefetch
                     preloadTaskOwner.launch(
                         target = target,
                         prepare = { vm.warmNextEpisode(next.id) },
@@ -781,6 +789,8 @@ fun TvApp(
                         },
                         timeoutMs = (attempt.deadlineMs - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L),
                     )
+                    // A warm attempt launched on this tick may still change the value: arm on a later tick.
+                    null
                 },
                 onBack = ::exitPlayer,
                 onError = ::exitPlayer,

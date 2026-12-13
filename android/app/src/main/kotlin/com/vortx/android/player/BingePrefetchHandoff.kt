@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.config.RemoteConfigDefaults
+import com.vortx.android.model.Playable
 import java.net.URI
 import java.util.Locale
 
@@ -31,6 +32,14 @@ internal object BingePrefetchConfig {
 
     fun inArmWindow(positionMs: Long, durationMs: Long): Boolean =
         durationMs > 0L && positionMs >= 0L && durationMs - positionMs in 0L..ARM_WINDOW_MS
+
+    /**
+     * How long the host's prepared next value must stay claimable for this tick's arm (the rest of this file plus
+     * [ADVANCE_MARGIN_MS]), or null when the switch is off or the file is outside the arm window, so the host
+     * does not read the value at all.
+     */
+    fun holdMs(positionMs: Long, durationMs: Long, feature: (String, Boolean) -> Boolean): Long? =
+        if (inArmWindow(positionMs, durationMs) && isEnabled(feature)) durationMs - positionMs + ADVANCE_MARGIN_MS else null
 }
 
 /** Everything the arm gate needs, sampled on one progress tick. */
@@ -81,6 +90,40 @@ internal object BingePrefetchArmGate {
 
     private fun isLoopback(host: String): Boolean =
         host == "localhost" || host.endsWith(".localhost") || host == "::1" || host.startsWith("127.")
+}
+
+/** One arm check on the player's progress tick (Apple `armBingePrefetchIfEligible`). */
+internal object BingePrefetchArmTick {
+    /**
+     * The prepared next episode to hand the engine on this tick, or null. [prepared] is the host's value, read
+     * without claiming it and only once it stays settled for [BingePrefetchConfig.holdMs]; the gate judges the URL
+     * the advance opens.
+     */
+    fun nextToArm(
+        enabled: Boolean,
+        engineSupports: Boolean,
+        live: Boolean,
+        positionMs: Long,
+        durationMs: Long,
+        autoplayAdvances: Boolean,
+        advanceInFlight: Boolean,
+        prepared: Playable?,
+    ): Playable? {
+        val hold = BingePrefetchArmGate.hold(BingePrefetchArmCandidate(
+            enabled = enabled,
+            engineSupports = engineSupports,
+            live = live,
+            inArmWindow = BingePrefetchConfig.inArmWindow(positionMs, durationMs),
+            autoplayAdvances = autoplayAdvances,
+            // Android's binge boundary prompt runs when the NEXT episode mounts (StillWatchingPolicy at mount)
+            // and pauses that episode after the advance opened it, so it never stops this advance.
+            stillWatchingDue = false,
+            advanceInFlight = advanceInFlight,
+            transportSettled = prepared != null,
+            url = prepared?.let { it.transportUrl ?: it.url },
+        ))
+        return prepared.takeIf { hold == null }
+    }
 }
 
 /**

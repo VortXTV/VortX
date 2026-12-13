@@ -86,6 +86,7 @@ import com.vortx.android.party.WatchPartyOwnerStamp
 import com.vortx.android.party.WatchPartyPanel
 import com.vortx.android.party.WatchPartyWire
 import com.vortx.android.VortXApplication
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.cast.CastButton
@@ -235,7 +236,12 @@ fun PlayerScreen(
     /// Fired periodically while playback rolls with the live (positionMs, durationMs), so the host can drive
     /// its next-episode PRELOAD policy (warm the next episode's source before the current one ends). Default
     /// no-op keeps the screen usable in isolation; the phone shell wires it to [NextEpisodePreloadPolicy].
-    onWarmNext: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
+    /// It returns the prepared next episode exactly as its advance would open it, read without claiming it and
+    /// only once it stays settled for [BingePrefetchConfig.holdMs], for the engine's prefetch arm; null when this
+    /// end would not take the in-player advance (a queue, no episode resolver) or nothing is settled. The return
+    /// rides this hook because the composable body sits at the JVM's 64 KiB method limit: a new parameter costs
+    /// more than the remaining room.
+    onWarmNext: (positionMs: Long, durationMs: Long) -> Playable? = { _, _ -> null },
     /// How many episodes auto-advanced back-to-back (with no interaction) to reach THIS playback, so the
     /// binge boundary of the "Still watching?" guard can fire. The host counts the streak across the
     /// auto-advance chain and resets it on any manual play. 0 (the default) never trips the binge boundary.
@@ -689,7 +695,41 @@ fun PlayerScreen(
             if (resumeAt >= 0L) currentPlayable.copy(startPositionMs = resumeAt) else currentPlayable
         val wantsMpv = !forceExoPlayer &&
             PlayerEngineRouter.choose(currentPlayable, enginePreference) == PlayerEngineRouter.Engine.MPV
-        val engine: PlayerEngine = if (wantsMpv) {
+        // BINGE PREFETCH CARRY (BingePrefetchHandoff.kt): the accepted advance parked the engine that already
+        // opens this episode (its prefetch arm). Only exactly this key, route and playable take it, still bound
+        // and still owned by this mount; anything else is released here and this key builds its own engine.
+        val carried = (resourceReleaseGate.claimParked(playbackSessionKey) as? PlayerEngine)?.let {
+            if ((it !is ExoPlayerEngine) == wantsMpv && resumeAt < 0L && downloadAdmissionCurrent() &&
+                it.adoptsNextEpisodePrefetch(currentPlayable)) it else {
+                it.release()
+                resourceReleaseGate.decoderReleased()
+                null
+            }
+        }
+        val engine: PlayerEngine = if (carried != null) {
+            engineHolder.set(carried)
+            val loadCarried = {
+                prepareAndLoadEngine(
+                    carried,
+                    playableForEngine,
+                    lifecycleStarted = {
+                        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                    },
+                    pausePlaybackInBackground = { !KeepPlayingBackgroundSetting.isEnabled(context) },
+                    playbackIntent = playbackIntent,
+                    mayStart = ::downloadAdmissionCurrent,
+                ) {
+                    if (carried.audioOutputModeAvailable) carried.setAudioOutputMode(audioOutputMode)
+                }
+            }
+            // libmpv loads off the main thread, as its build does; Media3 stays on its own looper.
+            val loaded = if (wantsMpv) withContext(Dispatchers.Default + NonCancellable) { loadCarried() } else loadCarried()
+            if (!loaded) {
+                exitPlayer()
+                return@LaunchedEffect
+            }
+            carried
+        } else if (wantsMpv) {
             // NonCancellable: a half-initialized native mpv context must never be abandoned mid-build
             // (cancellation would leak it un-releasable); the block always completes, and the isActive
             // check below hands a build that lost its composition straight to release.
@@ -1223,6 +1263,13 @@ fun PlayerScreen(
                 if (accepted.revision > previous.revision) {
                     downloadBoundaryFence.invalidate()
                     engine.pause()
+                }
+                // The engine already opens exactly this episode (its prefetch arm): park it for the new key BEFORE
+                // the key changes, so the old key's release finds an empty holder and never destroys the open.
+                acceptedEpisodeReplacement(previous, accepted)?.let {
+                    if (engine.adoptsNextEpisodePrefetch(it.playable) && engineHolder.compareAndSet(engine, null)) {
+                        resourceReleaseGate.park(accepted.sessionKey, engine) { engine.release() }
+                    }
                 }
                 sourceSwitchState = accepted
                 acknowledgePublished()
@@ -2646,6 +2693,7 @@ fun PlayerScreen(
         ) return@LaunchedEffect
         if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable)) {
             // Let an explicitly chosen file play out, then return to details without auto-advancing.
+            engine.disarmNextEpisodePrefetch("junk")
             if (currentPlayable.userForcedSource) exitPlayer() else runtimeMismatch = true
             return@LaunchedEffect
         }
@@ -2653,6 +2701,7 @@ fun PlayerScreen(
         // than auto-advancing to the next episode. Mirrors the Apple sleepAtEpisodeEnd branch.
         if (sleepAtEpisodeEnd) {
             sleepAtEpisodeEnd = false
+            engine.disarmNextEpisodePrefetch("sleep")
             exitPlayer()
             return@LaunchedEffect
         }
@@ -2688,7 +2737,10 @@ fun PlayerScreen(
             !isJunkEof(s.positionMs, s.durationMs, currentPlayable)
         ) {
             queueCompletionAttempted = true
-            if (currentOnQueueNaturalEnd?.invoke() == true) return@LaunchedEffect
+            if (currentOnQueueNaturalEnd?.invoke() == true) {
+                engine.disarmNextEpisodePrefetch("queue")
+                return@LaunchedEffect
+            }
         }
         BingeHandoffTrace.recorder.armAtEof()
         currentOnEnded()
@@ -2714,7 +2766,23 @@ fun PlayerScreen(
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
                 // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
                 // which for a download play can belong to an earlier streamed title (AND-DL-01).
-                if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested) currentOnWarmNext(s.positionMs, s.durationMs)
+                if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested) {
+                    val prepared = currentOnWarmNext(s.positionMs, s.durationMs)
+                    // NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt): in the last 150 s, let the engine open the
+                    // prepared next episode ahead of the advance, once per file. The advance input mirrors the
+                    // end-of-episode branch; the host's value already accounts for the queue and the resolver.
+                    BingePrefetchArmTick.nextToArm(
+                        enabled = BingePrefetchConfig.isEnabled(RemoteConfig::isFeatureOn),
+                        engineSupports = engine.supportsNextEpisodePrefetch,
+                        live = currentPlayable.isLive,
+                        positionMs = s.positionMs,
+                        durationMs = s.durationMs,
+                        autoplayAdvances = !sleepAtEpisodeEnd && !isLocalSession && !currentPlayable.isTrailer &&
+                            !castOwned && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && !s.hasError,
+                        advanceInFlight = sourceSwitchState.isSwitching || playerExitRequested,
+                        prepared = prepared,
+                    )?.let(engine::armNextEpisodePrefetch)
+                }
             }
         }
     }

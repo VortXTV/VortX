@@ -75,6 +75,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.DurableWatchReclaimCoordinator
@@ -106,6 +107,7 @@ import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
+import com.vortx.android.player.BingePrefetchConfig
 import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.NextEpisodePreloadTaskOwner
 import com.vortx.android.player.MpvEngineFactory
@@ -1278,16 +1280,21 @@ fun VortXApp(
                         }
                     },
                     onWarmNext = onWarmNext@{ pos, dur ->
-                        val vm = advanceVm ?: return@onWarmNext
-                        val next = vm.nextEpisode() ?: return@onWarmNext
+                        val vm = advanceVm ?: return@onWarmNext null
+                        val next = vm.nextEpisode() ?: return@onWarmNext null
                         val target = NextEpisodePreloadPolicy.Target(
                             episodeId = next.id,
                             generation = historyIdentity.acceptedRevision,
                         )
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                        // The next episode's prefetch arm: the prepared value, read without claiming it, once it
+                        // stays settled for the rest of this file. A queue that would take this end never arms.
+                        val prefetch = BingePrefetchConfig.holdMs(pos, dur, RemoteConfig::isFeatureOn)
+                            ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() }
+                            ?.let { vm.preparedNextForPrefetch(next.id, it) }
                         val attempt = preloadPolicy.evaluate(target, pos, dur, now,
-                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs()) ?: return@onWarmNext
+                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs()) ?: return@onWarmNext prefetch
                         preloadTaskOwner.launch(
                             target = target,
                             prepare = { vm.warmNextEpisode(next.id) },
@@ -1296,6 +1303,8 @@ fun VortXApp(
                             },
                             timeoutMs = (attempt.deadlineMs - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L),
                         )
+                        // A warm attempt launched on this tick may still change the value: arm on a later tick.
+                        null
                     },
                     onBack = {
                         advanceVm?.abandonPlaybackRoute()
