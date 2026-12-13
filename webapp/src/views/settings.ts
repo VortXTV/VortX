@@ -1,6 +1,7 @@
 import { actionOf, escapeHtml } from "../lib/dom";
 import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
-import { badgeStyleControls, badgeColours } from "./sourceBadgeControls";
+import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
+import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
@@ -136,6 +137,12 @@ let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
+let markEditor: ReturnType<typeof sourceMarks> = null;
+
+onMarkChange(() => {
+  const panel = host?.querySelector<HTMLElement>("[data-mark-editor]");
+  if (panel && !markEditor?.choices()) panel.textContent = "Reopen Settings to see your badges.";
+});
 
 export function renderSettings(target: HTMLElement): void {
   host = target;
@@ -145,6 +152,7 @@ export function renderSettings(target: HTMLElement): void {
   sourceEditor = sourcePreferenceEditor();
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  markEditor = unavailable || active.kids ? null : sourceMarks(active);
   const s = getSettings();
   if (!previous || !captions?.current()) captions = captionEditor();
   else captions.refresh();
@@ -184,6 +192,7 @@ export function renderSettings(target: HTMLElement): void {
       .forEach(button => { button.disabled = true; });
   }
   wireSettings(target);
+  wireMarkControls(target, markEditor, s);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
 }
@@ -551,6 +560,8 @@ function appearanceSection(accentID: string, background: string, textScale: numb
     row("Accent", `<div class="swatches">${swatches}</div>`) +
     row("Badge style", badgeStyleControls(getSettings()), "How the details on each source look. Classic is today's look.") +
     badgeColours(getSettings()) +
+    row("Personal source badges", markControls(markEditor, getSettings()),
+      "Choose a detail for each symbol. Badges only label matching sources and leave playback and list order unchanged.") +
     row("Background", bg) +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
     row("Performance", perf, "Reduced trims animations for low-power devices");

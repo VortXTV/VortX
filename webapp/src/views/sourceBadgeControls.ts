@@ -1,6 +1,7 @@
 import { escapeHtml } from "../lib/dom";
 import { accentById, type Settings } from "../lib/settings";
 import { STYLE, TINTS, readTints } from "../lib/sourceBadgeSettings";
+import { markExample, markOptions, marks, matchingMarks, type sourceMarks } from "../lib/sourceMarks";
 import type { SourceRowFacts } from "../lib/streamRanking";
 import { badgePainter, resolveBadge, sourceBadgeSummary, sourceBadgeData as data } from "../lib/sourceBadges";
 import { colourNote } from "../lib/sourceBadgeColours";
@@ -24,6 +25,49 @@ export function badgeStyleControls(s: Settings): string {
     `<button class="chip${id === s[STYLE] ? " selected" : ""}" data-action="badge-style" data-style="${id}" aria-pressed="${id === s[STYLE]}">${label}</button>`
   ).join("");
   return `<div class="sb-style" role="group" aria-label="${copy.settings.badgeStyleRow}">${preview}${choices}</div>`;
+}
+
+type MarkEditor = ReturnType<typeof sourceMarks>;
+
+export function personalBadges(choices: string[] | null, facts: SourceRowFacts): string {
+  return matchingMarks(choices, facts).map(mark =>
+    `<span class="qtag" data-personal-mark><span aria-hidden="true">${mark.symbol}</span>&nbsp;${mark.label}</span>`
+  ).join("");
+}
+
+function markPreview(s: Settings, values: string[], selected?: string): string {
+  const example = selected && selected !== "off" ? selected : values.find(value => value !== "off");
+  if (!example) return "Choose a detail to preview a badge.";
+  const facts = markExample(example);
+  return `Example ${sourceBadgeSummary(s, facts)}${personalBadges(values, facts)}`;
+}
+
+export function markControls(editor: MarkEditor, s: Settings): string {
+  const values = editor?.choices();
+  if (!values) return '<span class="settings-row-sub">Unavailable for this profile</span>';
+  const fields = marks.map(({ symbol, label }, i) =>
+    `<label class="sb-style"><span aria-hidden="true">${symbol}</span> ${label}
+      <select class="settings-select" data-select="source-marks" data-mark="${i}" aria-label="${label} matches">
+        ${markOptions.map(value => `<option value="${value}"${values[i] === value ? " selected" : ""}>${value === "off" ? "Off" : value}</option>`).join("")}
+      </select></label>`).join("");
+  return `<div data-mark-editor><div class="sb-style">${fields}</div>
+    <span class="sb-sample small" role="status" data-mark-preview>${markPreview(s, values)}</span></div>`;
+}
+
+export function wireMarkControls(host: HTMLElement, editor: MarkEditor, s: Settings): void {
+  const panel = host.querySelector<HTMLElement>("[data-mark-editor]");
+  if (!panel || !editor) return;
+  const preview = panel.querySelector<HTMLElement>("[data-mark-preview]")!;
+  panel.querySelectorAll<HTMLSelectElement>("select[data-mark]").forEach((field, i) => {
+    field.addEventListener("change", () => {
+      if (!field.isConnected) return;
+      const saved = editor.save(i, field.value);
+      const values = editor.choices();
+      if (!values) { panel.textContent = "Reopen Settings to see your badges."; return; }
+      field.value = values[i];
+      preview.innerHTML = saved ? markPreview(s, values, field.value) : "Could not save this badge on this browser.";
+    });
+  });
 }
 
 export function badgeColours(s: Settings): string {
