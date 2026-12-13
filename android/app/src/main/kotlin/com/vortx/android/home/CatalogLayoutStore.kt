@@ -18,7 +18,8 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 class CatalogLayoutStore internal constructor(
     private val prefs: SharedPreferences,
-    @Suppress("UNUSED_PARAMETER") notes: SharedPreferences,
+    /** This device's own file for the note flag, never the settings file a backup or sync carries. */
+    private val notes: SharedPreferences,
     private val capture: () -> Unit = { ProfileStore.sharedOrNull()?.captureDiscovery() },
 ) {
     private val lock = Any()
@@ -36,12 +37,13 @@ class CatalogLayoutStore internal constructor(
 
     /**
      * Whether this device already told the viewer that Home now follows a layout made elsewhere. Device-local
-     * on purpose: it is about what this screen has shown, not a profile choice.
+     * on purpose: it is about what this screen has shown, not a profile choice, so it lives in [notes] and a
+     * settings backup restored on another device never carries it.
      */
-    val noteSeen: Boolean get() = prefs.getBoolean(NOTE_SEEN_KEY, false)
+    val noteSeen: Boolean get() = notes.getBoolean(NOTE_SEEN_KEY, false)
 
     fun markNoteSeen() {
-        if (!noteSeen) prefs.edit().putBoolean(NOTE_SEEN_KEY, true).apply()
+        if (!noteSeen) notes.edit().putBoolean(NOTE_SEEN_KEY, true).apply()
     }
 
     fun setHidden(key: String, hidden: Boolean) = edit { current ->
@@ -66,12 +68,12 @@ class CatalogLayoutStore internal constructor(
             val current = read()
             val next = change(current)
             // A viewer who edits the layout here knows about it, so the note never needs to explain it.
-            val editor = prefs.edit().putBoolean(NOTE_SEEN_KEY, true)
+            markNoteSeen()
             if (next != current) {
-                editor.putStringSet(HIDDEN_KEY, next.hidden.toSet())
+                prefs.edit().putStringSet(HIDDEN_KEY, next.hidden.toSet())
                     .putString(ORDER_KEY, ProfileDiscoveryPreferencesStore.encodeCatalogOrder(next.order))
+                    .apply()
             }
-            editor.apply()
             _state.value = next
             next != current
         }
@@ -90,12 +92,16 @@ class CatalogLayoutStore internal constructor(
         /** Device-local, never synced or backed up as a profile choice. */
         const val NOTE_SEEN_KEY = "vortx.home.catalogLayoutNoteSeen"
 
+        /** The note flag's own file, kept apart from the settings file that backups and sync read. */
+        const val NOTES_FILE = "vortx_home_notes"
+
         @Volatile private var instance: CatalogLayoutStore? = null
 
         fun shared(context: Context): CatalogLayoutStore = instance ?: synchronized(this) {
-            instance ?: context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE).let {
-                CatalogLayoutStore(it, it)
-            }.also { instance = it }
+            instance ?: CatalogLayoutStore(
+                context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE),
+                context.applicationContext.getSharedPreferences(NOTES_FILE, Context.MODE_PRIVATE),
+            ).also { instance = it }
         }
     }
 }
