@@ -1,5 +1,7 @@
 package com.vortx.android.player
 
+import com.vortx.android.mediaserver.serverPlaybackIssue
+
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
@@ -1754,6 +1756,7 @@ fun PlayerScreen(
                 ) ||
                 playerExitRequested
         ) return@LaunchedEffect
+        if (currentPlayable.serverPlaybackIssue()?.stopRetry == true) return@LaunchedEffect
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
         sourceFailureDispatched = true
         if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) {
@@ -3480,6 +3483,7 @@ fun PlayerScreen(
                 currentOnError()
             },
             errorDetail = when {
+                playerState.hasError && currentPlayable.serverPlaybackIssue() != null -> currentPlayable.serverPlaybackIssue()?.message
                 qualityMismatch -> BingeQualityAdmission.BELOW_FLOOR_MESSAGE
                 knownAudioMismatch -> "Could not confirm the requested audio. Choose another source."
                 else -> null

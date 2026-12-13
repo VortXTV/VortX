@@ -136,6 +136,23 @@ sealed class MediaServerProviderException(message: String) : Exception(message) 
     data class ProviderError(val detail: String) : MediaServerProviderException(detail)
 }
 
+/** Only allow listed reasons onto the sign-in surface. A transport exception can contain a URL or secret. */
+internal fun serverSignInMessage(error: Exception, password: Boolean = false): String = when (error) {
+    MediaServerAuthException.DeviceDenied -> MediaServerAuthException.DeviceDenied.message!!
+    MediaServerAuthException.BadUrl -> MediaServerAuthException.BadUrl.message!!
+    MediaServerAuthException.Decode -> MediaServerAuthException.Decode.message!!
+    MediaServerAuthException.TimedOut -> "Approval timed out. Start again to request a new code."
+    is MediaServerAuthException.Network -> "Could not reach the server. Check your connection."
+    is MediaServerAuthException.Http -> when (error.status) {
+        401 -> if (password) "Sign-in failed. Check your username and password."
+               else "The server rejected this sign-in. Start again."
+        403 -> "Access denied. Ask the server administrator to check your permissions."
+        429 -> "Too many requests. Wait before trying again."
+        else -> "The server could not complete sign-in. Try again later."
+    }
+    else -> "Could not complete sign-in. Try again."
+}
+
 /// Typed failures surfaced by the connect flows, mapping the documented HTTP statuses + transport/decode
 /// faults, so the settings screen can show a real message. Mirrors the Apple `MediaServerAuthError`.
 sealed class MediaServerAuthException(message: String) : Exception(message) {

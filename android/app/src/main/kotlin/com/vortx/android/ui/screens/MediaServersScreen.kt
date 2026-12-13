@@ -38,6 +38,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.vortx.android.mediaserver.MediaServerAuthException
+import com.vortx.android.mediaserver.serverSignInMessage
 import com.vortx.android.mediaserver.MediaServerAuthResult
 import com.vortx.android.mediaserver.MediaServerAddResult
 import com.vortx.android.mediaserver.MediaServerKind
@@ -333,7 +334,7 @@ private fun PlexAddFlow(onDone: () -> Unit) {
                             throw e
                         } catch (e: Exception) {
                             code = null
-                            error = e.message ?: "Could not connect to Plex."
+                            error = serverSignInMessage(e)
                         } finally {
                             busy = false
                         }
@@ -359,11 +360,14 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var qcCode by remember { mutableStateOf<String?>(null) }
+    var checkingApproval by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var pendingResult by remember { mutableStateOf<MediaServerAuthResult?>(null) }
     val retryIdentities = remember { MediaServerRetryIdentities() }
     val viewer = remember { MediaServerRepository.viewer() }
+
+    fun isCurrent(server: String) = viewer != null && MediaServerRepository.viewer() === viewer && server == base
 
     fun finish(result: MediaServerAuthResult) {
         val root = MediaServerResolve.normalizedBase(base)
@@ -407,41 +411,58 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
     Text("Jellyfin", style = VortXTheme.type.cardTitle)
     when (phase) {
         Phase.URL -> {
-            ServerUrlField(base) { base = it }
+            ServerUrlField(base) { if (!busy) base = it }
             PrimaryButton(
                 text = "Continue",
                 enabled = MediaServerResolve.normalizedBase(base) != null && !busy,
                 loading = busy,
                 onClick = {
+                    val server = base
+                    if (busy || !isCurrent(server)) return@PrimaryButton
                     quickConnectLifecycle.cancel()
+                    busy = true
                     scope.launch {
-                        busy = true
                         error = null
                         try {
+                            if (!isCurrent(server)) return@launch
                             val deviceId = MediaServerRepository.deviceId
-                            val server = base
-                            if (!JellyfinClient.shared.quickConnectEnabled(server, deviceId)) {
+                            val enabled = JellyfinClient.shared.quickConnectEnabled(server, deviceId)
+                            if (!isCurrent(server)) return@launch
+                            if (!enabled) {
                                 phase = Phase.PASSWORD
                             } else {
                                 val init = JellyfinClient.shared.initiateQuickConnect(server, deviceId)
+                                if (!isCurrent(server)) return@launch
+                                checkingApproval = true
                                 qcCode = init.code
                                 phase = Phase.QUICK_CONNECT
                                 quickConnectLifecycle.start(
                                     await = {
-                                        JellyfinClient.shared.awaitQuickConnect(server, init.secret, deviceId)
+                                        JellyfinClient.shared.awaitQuickConnect(server, init.secret, deviceId,
+                                            current = { isCurrent(server) },
+                                            onPending = { checkingApproval = false })
                                     },
-                                    onSuccess = ::finish,
-                                    onFailure = {
+                                    onSuccess = {
+                                        qcCode = null
                                         phase = Phase.PASSWORD
-                                        error = it.message ?: "Could not finish Quick Connect."
+                                        finish(it)
+                                    },
+                                    onFailure = {
+                                        if (isCurrent(server)) {
+                                            qcCode = null
+                                            phase = Phase.PASSWORD
+                                            error = serverSignInMessage(it)
+                                        }
                                     },
                                 )
                             }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            phase = Phase.PASSWORD
-                            error = e.message
+                            if (isCurrent(server)) {
+                                phase = Phase.PASSWORD
+                                error = serverSignInMessage(e)
+                            }
                         } finally {
                             busy = false
                         }
@@ -458,6 +479,7 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
                     instruction = "In your Jellyfin app or on the web, open Quick Connect and enter this code.",
                     openLabel = null,
                     onOpen = {},
+                    status = if (checkingApproval) "Checking Quick Connect…" else "Waiting for approval in Jellyfin…",
                 )
             }
             Chip(
@@ -480,15 +502,19 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
                 enabled = username.isNotEmpty() && password.isNotEmpty() && !busy,
                 loading = busy,
                 onClick = {
+                    val server = base
+                    if (busy || !isCurrent(server)) return@PrimaryButton
+                    busy = true
+                    pendingResult = null
                     scope.launch {
-                        busy = true
                         error = null
                         try {
-                            finish(JellyfinClient.shared.authByPassword(base, username, password, MediaServerRepository.deviceId))
+                            if (!isCurrent(server)) return@launch
+                            finish(JellyfinClient.shared.authByPassword(server, username, password, MediaServerRepository.deviceId))
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            error = e.message ?: "Could not sign in."
+                            error = serverSignInMessage(e, password = true)
                         } finally {
                             busy = false
                         }
@@ -576,7 +602,7 @@ private fun EmbyAddFlow(onDone: () -> Unit) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    error = e.message ?: "Could not sign in."
+                    error = serverSignInMessage(e, password = true)
                 } finally {
                     busy = false
                 }
@@ -654,7 +680,8 @@ internal class JellyfinQuickConnectLifecycle(private val scope: CoroutineScope) 
 }
 
 @Composable
-private fun PairingPanel(code: String, instruction: String, openLabel: String?, onOpen: () -> Unit) {
+private fun PairingPanel(code: String, instruction: String, openLabel: String?, onOpen: () -> Unit,
+                         status: String = "Waiting for you to authorize…") {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
         Text(
@@ -668,7 +695,7 @@ private fun PairingPanel(code: String, instruction: String, openLabel: String?, 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(20.dp))
-            Text("Waiting for you to authorize…", style = VortXTheme.type.body.copy(color = colors.textSecondary))
+            Text(status, style = VortXTheme.type.body.copy(color = colors.textSecondary))
         }
         if (openLabel != null) {
             PrimaryButton(text = openLabel, onClick = onOpen, modifier = Modifier.fillMaxWidth())
