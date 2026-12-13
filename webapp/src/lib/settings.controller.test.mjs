@@ -114,6 +114,28 @@ test("Settings shows a Game controller switch that names the buttons of the pad 
   assert.match(page, /controllerSection\(s\.controllerEnabled, connectedControllerFamily\(\)\)/);
 });
 
+test("a change in Settings repaints the page and puts focus back on the control that made it", () => {
+  const calls = [];
+  const host = { id: "settings-host" };
+  const mark = { tag: "BUTTON", data: [["action", "toggle-controller"]] };
+  const rerender = Function("host", "renderSettings", "markFocus", "restoreFocus", viewSource([
+    viewPart("function rerender(", "function clampScale("),
+  ]) + ";return rerender;")(
+    host,
+    (target) => calls.push(["render", target]),
+    (root) => { calls.push(["mark", root]); return mark; },
+    (root, marked) => calls.push(["restore", root, marked]),
+  );
+  rerender();
+  assert.deepEqual(calls, [["mark", host], ["render", host], ["restore", host, mark]]);
+  const noHost = Function("host", "renderSettings", "markFocus", "restoreFocus", viewSource([
+    viewPart("function rerender(", "function clampScale("),
+  ]) + ";return rerender;")(null, () => calls.push("render"), () => calls.push("mark"), () => calls.push("restore"));
+  calls.length = 0;
+  noHost();
+  assert.deepEqual(calls, [], "before the screen first paints there is nothing to repaint");
+});
+
 test("pressing the switch flips the stored value", () => {
   const handleSettingsClick = Function("actionOf", "getSettings", "commit", viewSource([
     viewPart("export function handleSettingsClick(", "/** Persist a settings patch"),
