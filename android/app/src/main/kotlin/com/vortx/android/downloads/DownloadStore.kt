@@ -160,16 +160,27 @@ object DownloadStore {
      * bytes are flushed (`fd.sync`) and finalized, so a process death cannot turn a media tombstone into a claimed
      * committed deletion merely because a direct index overwrite was torn.
      */
-    private fun persistLocked(records: List<DownloadRecord> = _records.value): Boolean {
+    private fun persistLocked(records: List<DownloadRecord> = _records.value, replacementCurrent: (() -> Boolean)? = null): Boolean {
         val array = JSONArray()
         records.forEach { array.put(recordToJson(it)) }
         return runCatching {
             ensureDownloadsDirectoryExists()
+            val bytes = array.toString().toByteArray(Charsets.UTF_8)
+            if (replacementCurrent != null && bytes.size > DownloadIndexHydration.MAX_INDEX_BYTES) return@runCatching false
             val atomic = AtomicFile(indexFile())
             val output = atomic.startWrite()
-            try {
-                output.write(array.toString().toByteArray(Charsets.UTF_8))
+            fun writeAndSync() {
+                output.write(bytes)
                 output.fd.sync()
+            }
+            if (replacementCurrent != null) return@runCatching DownloadReplacement.persistIndex(
+                expected = bytes, current = replacementCurrent, writeAndSync = ::writeAndSync,
+                finish = { atomic.finishWrite(output) }, abort = { atomic.failWrite(output) },
+                openRead = { AtomicFile(indexFile()).openRead() },
+                restore = { persistLocked(_records.value) },
+            )
+            try {
+                writeAndSync()
                 atomic.finishWrite(output)
                 true
             } catch (failure: Throwable) {
@@ -196,6 +207,25 @@ object DownloadStore {
             persistLocked()
         }
     }
+
+    /** Publish the new UUID only after its index entry is durable. Never rename old bytes onto it. */
+    internal fun replaceFailed(old: DownloadRecord, next: DownloadRecord, current: () -> Boolean): Boolean =
+        hydrationGate.withLock {
+            val updated = DownloadReplacement.swap(_records.value, old, next) ?: return@withLock false
+            val from = managedFilesFor(old) ?: return@withLock false
+            val to = managedFilesFor(next) ?: return@withLock false
+            if (from.part.name != old.localFilename + ".part" || (from.part.exists() && !from.part.isFile) ||
+                from.tombstone.name != old.localFilename + RECLAIM_TOMBSTONE_SUFFIX ||
+                to.part.name != next.localFilename + ".part" || to.tombstone.name != next.localFilename + RECLAIM_TOMBSTONE_SUFFIX ||
+                from.tombstone.exists() || to.media.exists() || to.part.exists() || to.tombstone.exists() ||
+                !current()) return@withLock false
+            DownloadReclaimTransaction().reclaim(from.media, from.tombstone, from.part) {
+                if (!runCatching { current() && persistLocked(updated, current) }.getOrDefault(false)) false else {
+                    _records.value = updated
+                    true
+                }
+            } == DownloadReclaimTransaction.Result.RECLAIMED
+        }
 
     /**
      * Mutate a record in place (progress / state transitions) and persist. No-op if the id is gone (e.g. the user

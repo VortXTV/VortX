@@ -395,6 +395,28 @@ object DownloadManager {
     internal fun supportsRowRetry(record: DownloadRecord): Boolean =
         DownloadTransferStatePolicy.mayResume(record.state) && (record.isTorrent || !isHLSPlaylistURL(record.remoteURL))
 
+    internal fun canReplaceFailed(row: DownloadRecord): Boolean = synchronized(lock) {
+        restored && DownloadReplacement.supports(row) && DownloadStore.record(row.id) === row &&
+            row.id !in activeGenerations && debridOwnerStatus(row) == DownloadDebridOwnerPolicy.Status.CURRENT &&
+            DownloadReplacement.onlyTarget(DownloadStore.records.value, row)
+    }
+
+    /** Keep the existing manager -> native session -> account -> index lock order. */
+    internal fun replaceFailed(
+        old: DownloadRecord,
+        next: DownloadRecord,
+        admit: (() -> Boolean) -> Boolean,
+        current: () -> Boolean,
+    ): Boolean = synchronized(lock) {
+        if (!canReplaceFailed(old) || !admit { DownloadStore.replaceFailed(old, next, current) }) return@synchronized false
+        _queueOrder.value = DownloadReplacement.order(_queueOrder.value, old, next)
+        persistQueueOrder()
+        if (awaitingUnlock.remove(old.id)) persistAwaitingUnlock()
+        releaseSlotReservation(old.id, old.transferGeneration)
+        fillAvailableSlots()
+        true
+    }
+
     /** A stale UI action must never fail, park or restart a different owner's transfer. */
     internal fun retryFromRow(
         record: DownloadRecord,
