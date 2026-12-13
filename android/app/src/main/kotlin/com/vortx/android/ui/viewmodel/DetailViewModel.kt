@@ -13,6 +13,7 @@ import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.DebridService
+import com.vortx.android.debrid.TorBoxWaitShownOnRow
 import com.vortx.android.catalog.DetailMetaRecoveryPolicy
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
@@ -592,6 +593,8 @@ class DetailViewModel(
     // (top pick dead -> next cached, honouring the label-authoritative quality gate), and the 20-min
     // fresh-link resume replay. Both were built + build-green in the prior wave; this class makes them live.
     private val debridKeys = DebridKeys(app)
+    // The TorBox waits this page began for tapped NZB rows (set up before any play can start).
+    private val torBoxWaits = DetailTorBoxWaits()
     private val debrid = DebridCoordinator(DebridResolver(debridKeys), debridKeys)
     private val torbox = TorBoxSearchSource(debridKeys)
     private val singularity = SourceIndexServeSource()
@@ -1963,7 +1966,8 @@ class DetailViewModel(
                         )
                     }
                 },
-                onFailure = { Playback.Failed(it.message ?: "Could not start this source.") },
+                // A stopped or still preparing TorBox wait is already said on its source row.
+                onFailure = { if (it is TorBoxWaitShownOnRow) Playback.Idle else Playback.Failed(it.message ?: "Could not start this source.") },
             )
             if (!publishPlaybackResolve(resolveLease, nextPlayback)) return@launch
             // Persistence follows successful publication. A failed resolve, blank URL, superseded target, or
@@ -2571,16 +2575,49 @@ class DetailViewModel(
         // True only for the source row the viewer tapped on the detail page.
         explicitPick: Boolean = false,
     ): Result<Playable> {
-        val budget = automaticEpisodeBudget?.takeIf { it.first === sourceRequestFence.currentToken() }?.second ?: EpisodeResolutionBudget()
-        return budget.candidate(discard = { it.getOrNull()?.playbackLease?.close() }) {
-            com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission, discard = { it.playbackLease?.close() }) {
-                ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
-                    discard = { it.playbackLease?.close() }) {
-                    if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+        // A tapped NZB row on an account with TorBox waits for TorBox (up to ten minutes) with its own budget.
+        val torBoxWait = if (explicitPick) beginTorBoxWait(source, owner) else null
+        val budget = torBoxWait?.let(torBoxWaits::budget)
+            ?: automaticEpisodeBudget?.takeIf { it.first === sourceRequestFence.currentToken() }?.second ?: EpisodeResolutionBudget()
+        return torBoxWaits.run(torBoxWait, discard = { it.getOrNull()?.playbackLease?.close() }) {
+            budget.candidate(discard = { it.getOrNull()?.playbackLease?.close() }) {
+                com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission, discard = { it.playbackLease?.close() }) {
+                    ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
+                        discard = { it.playbackLease?.close() }) {
+                        if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                    }
                 }
             }
         } ?: Result.failure(IllegalStateException("Source preparation timed out. Try another source."))
     }
+
+    // TorBox usenet waits: the detail page shows each one on its source row. Nothing reaches TorBox through a wait
+    // without the viewer's tap, and leaving the page stops waiting while TorBox keeps the job.
+    private suspend fun beginTorBoxWait(source: StreamSource, owner: DebridOwnerToken?) =
+        torBoxWaits.begin(source, owner?.let(com.vortx.android.debrid.TorBoxUsenetWaitBoard::ownerTag)) {
+            owner != null && kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                debridKeys.isConfigured(DebridService.TOR_BOX, owner)
+            }
+        }
+
+    private fun torBoxWaitOwner(): String? =
+        debridKeys.ownerToken()?.let(com.vortx.android.debrid.TorBoxUsenetWaitBoard::ownerTag)
+
+    /** The detail page is on screen: a tapped NZB row may wait for TorBox. */
+    fun showTorBoxWaits() = torBoxWaits.show()
+
+    /** Back, the player taking over, or another page: stop waiting. TorBox keeps every job it started. */
+    fun leaveTorBoxWaits() = torBoxWaits.leave()
+
+    /** This account's TorBox waits by release key, for the source rows. */
+    internal fun torBoxWaitStatuses() =
+        torBoxWaits.statuses(DebridKeys.credentialRevision, ::torBoxWaitOwner)
+
+    /** A row's Stop waiting. */
+    fun stopTorBoxWait(key: String) = torBoxWaits.stop(key, torBoxWaitOwner())
+
+    /** A row's Dismiss. */
+    fun dismissTorBoxWait(key: String) = torBoxWaits.dismiss(key, torBoxWaitOwner())
 
     private fun currentModelEpisode(): Episode? {
         if (type != MediaType.SERIES) return null
