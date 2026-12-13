@@ -452,6 +452,14 @@ test("gamepad shoulders prefer chapters, use the real next episode and refuse li
     assert.equal(advanced, 1);
     ui.video.textTracks = [{ kind: "chapters", mode: "hidden", get cues() { throw Error("not readable"); } }];
     assert.equal(padPress(ui, "next"), false);
+    for (const [mode, cues] of [["disabled", null], ["hidden", []], ["showing", null]]) {
+      const unavailable = { kind: "chapters", mode, cues };
+      ui.video.textTracks = [unavailable];
+      assert.equal(padPress(ui, "next"), false, mode);
+      assert.equal(advanced, 1, "declared chapters are not an invitation to start the next episode");
+      assert.equal(ui.video.currentTime, 720);
+      assert.equal(unavailable.mode, mode, "the controller never enables a track");
+    }
     ui.video.textTracks = [];
     assert.equal(padPress(ui, "previous"), false, "no previous episode action exists");
     assert.equal(padPress(ui, "next"), true);
@@ -463,6 +471,25 @@ test("gamepad shoulders prefer chapters, use the real next episode and refuse li
     assert.equal(live.video.currentTime, 600);
     assert.equal(advanced, 2);
   } finally { live.dispose(); }
+});
+
+test("a focused volume range still allows controller navigation, while a text editor owns the input", () => {
+  const ui = mount();
+  try {
+    ui.host.querySelector("#pl-vol").focus();
+    assert.equal(padPress(ui, "seekForward"), true);
+    assert.equal(ui.video.currentTime, 610);
+    assert.equal(padPress(ui, "moveLeft"), true);
+    assert.equal(document.activeElement.id, "pl-play");
+    const field = document.createElement("input");
+    ui.stage.appendChild(field);
+    field.focus();
+    assert.equal(ui.controller.gamepadTarget(), null);
+    assert.equal(padPress(ui, "seekForward"), false);
+    assert.equal(ui.video.currentTime, 610);
+    ui.host.querySelector("#pl-play").focus();
+    assert.equal(ui.controller.gamepadTarget(), ui.stage);
+  } finally { ui.dispose(); }
 });
 
 test("gamepad focus stays in the active player surface and never chooses a hidden button", () => {

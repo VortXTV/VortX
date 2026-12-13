@@ -147,6 +147,7 @@ export interface PlayerControlsCtx {
 export interface PlayerController {
   gamepadTarget(): HTMLElement | null;
   gamepad(event: ControllerInputEvent): boolean;
+  isPrompting(): boolean;
   stepSpeed(direction: 1 | -1): boolean;
   seekKey(event: KeyboardEvent, delta: number): boolean;
   /** Wire the Quality + Audio-track menus from an hls.js instance (call once it exists; null for direct). */
@@ -1031,6 +1032,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
   // the Subtitles menu, then a menu, then an upcoming episode or a running automatic skip countdown.
   const dismissSurface = (): boolean => {
+    if (stillWatching.isPrompting()) {
+      // Back offers Stop, but only an explicit choice can leave or resume playback.
+      $("pl-still-stop")?.focus();
+      return true;
+    }
     if (cancelSeek()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return dismissUpcoming("back") || cancelCountdown();
@@ -1583,6 +1589,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
         previewTime !== null || scrubPointer !== null || holdFrom || heldRate !== null) return null;
     if (stillDialog && !stillDialog.hidden) return stillDialog;
+    if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
     if (timing.earOpen()) return earBar;
     return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;
   };
@@ -1593,7 +1600,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   const gamepad = ({ action, multiplier, repeat }: ControllerInputEvent): boolean => {
     const root = gamepadTarget();
-    if (!root || !(ctx.canSeek?.() ?? true) || document.activeElement?.matches("input,textarea,[contenteditable]")) return false;
+    if (!root || !(ctx.canSeek?.() ?? true)) return false;
     const move = action === "moveUp" || action === "moveLeft" ? -1 : action === "moveDown" || action === "moveRight" ? 1 : 0;
     const seek = action === "seekForward" || action === "seekBack";
     if (repeat && !move && !seek) return false;
@@ -1629,11 +1636,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (action !== "previous" && action !== "next") return false;
     // Only the first loaded chapter track. Never enable or fetch one, or interpret inaccessible cues as Next.
     const chapters: number[] = [];
+    let declared = false;
     try {
       for (const track of Array.from(video.textTracks)) {
-        if (track.kind !== "chapters" || track.mode === "disabled") continue;
+        if (track.kind !== "chapters") continue;
+        declared = true;
+        if (track.mode !== "hidden" && track.mode !== "showing") continue;
         const cues = track.cues;
-        if (!cues || cues.length > 10000) return false;
+        if (!cues?.length) continue;
+        if (cues.length > 10000) return false;
         for (const cue of Array.from(cues)) {
           if (!Number.isFinite(cue.startTime) || cue.startTime < 0 || cue.startTime >= video.duration) return false;
           chapters.push(cue.startTime);
@@ -1641,6 +1652,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         break;
       }
     } catch { return false; }
+    if (declared && !chapters.length) return false;
     const target = resolveShoulder({
       direction: action, position: video.currentTime, chapters, live: false,
       hasPreviousEpisode: false, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
@@ -1664,6 +1676,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   return {
     gamepadTarget,
     gamepad,
+    isPrompting: stillWatching.isPrompting,
     stepSpeed,
     seekKey: keys.press,
     setHls(next: Hls | null) {

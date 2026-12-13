@@ -41,6 +41,7 @@ function deliver(): void {
     ? controllerNavigate(event.action)
     : surface && handlePlayerGamepad(event);
   if (handled) document.documentElement.classList.add(FOCUS_CLASS);
+  else if (surface) poller?.reset(); // A rejected press cannot start acting later as a repeat.
 }
 
 function step(): void {

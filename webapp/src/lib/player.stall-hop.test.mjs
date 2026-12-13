@@ -29,6 +29,7 @@ const mocks = {
       setHls() {}, dispose() {}, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {},
       consumeAutoMuted() { return false; }, toast(msg) { s.toasts.push(msg); }, timingNotice() {}, notice() {}, setSkipSegments() {},
       gamepadTarget() { return video; }, gamepad(event) { return event.action === "sources" && !!ctx.onShowSources?.(); },
+      isPrompting() { return false; },
       dismissSurface() { return false; } };
     s.controls.push(control); return control;
   }`,
@@ -447,6 +448,21 @@ async function interrupted(overrides = {}) {
   playFor(60);
   return run;
 }
+
+test("Back dismisses a quality review without closing the menu underneath", withClock(async () => {
+  const run = await interrupted();
+  const control = state.controls.at(-1);
+  let dismissed = 0;
+  control.dismissSurface = () => { dismissed++; return true; };
+  stallFor(8); playFor(2); stallFor(8);
+  button("Review 720p").click();
+  assert.equal(player.dismissPlayerSurface(), true);
+  assert.equal(prompt(), undefined);
+  assert.equal(dismissed, 0);
+  assert.deepEqual(run.played, []);
+  assert.equal(player.dismissPlayerSurface(), true);
+  assert.equal(dismissed, 1);
+}));
 
 test("two separate buffering spells offer a review, then only explicit Play can change the picture", withClock(async () => {
   const run = await interrupted();

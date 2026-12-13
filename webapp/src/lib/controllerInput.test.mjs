@@ -17,7 +17,7 @@ const mocks = {
   "./player": `const s = globalThis.__controllerInput;
     export const isPlayerOpen = () => s.open;
     export const playerGamepadTarget = () => s.surface;
-    export const handlePlayerGamepad = (event) => { s.events.push(event); return event.action !== "sources"; };`,
+    export const handlePlayerGamepad = (event) => { s.events.push(event); return !s.reject && event.action !== "sources"; };`,
   "./settings": `const s = globalThis.__controllerInput;
     export const getSettings = () => ({ controllerEnabled: s.enabled });
     export const onSettingsChange = (fn) => { s.listeners.push(fn); return () => {}; };`,
@@ -148,6 +148,22 @@ test("playback receives the seek repeat, but a replacement or a change of visibi
   tap(p, 9, true); runFrames();
   assert.equal(state.events.at(-1).action, "playPause");
   tap(p, 9, false); runFrames();
+});
+
+test("a rejected trigger cannot start seeking when the same video becomes ready mid-hold", () => {
+  const p = pads[0];
+  state.events = [];
+  state.reject = true;
+  tap(p, 7, true); runFrames();
+  assert.equal(state.events.length, 1);
+  state.reject = false;
+  runFrames(70);
+  assert.equal(state.events.length, 1);
+  tap(p, 7, false); runFrames();
+  tap(p, 7, true); runFrames();
+  assert.equal(state.events.length, 2);
+  assert.equal(state.events[1].repeat, false);
+  tap(p, 7, false); runFrames();
 });
 
 test("Back retains priority over a simultaneous shortcut and blocked players never leak presses into browsing", () => {

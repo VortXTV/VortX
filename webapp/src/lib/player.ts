@@ -2094,7 +2094,7 @@ export function isPlayerOpen(): boolean {
 
 /** Changing the mounted source or modal requires a fresh press, even under the same player host. */
 export function playerGamepadTarget(): HTMLElement | null {
-  if (dismissLower || episodeAdvance === "requested") return null;
+  if (episodeAdvance === "requested" || (dismissLower && !controller?.isPrompting())) return null;
   return controller?.gamepadTarget() ?? null;
 }
 
@@ -2106,10 +2106,11 @@ export function handlePlayerGamepad(event: ControllerInputEvent): boolean {
  *  does inside the player. False when none was open or no web player is live. For a key that is not Escape,
  *  such as a TV remote's BACK, so it closes the whole player only when nothing smaller is open. */
 export function dismissPlayerSurface(): boolean {
-  if (controller?.dismissSurface()) return true;
-  if (!dismissLower) return false;
-  dismissLower();
-  return true;
+  if (dismissLower && !controller?.isPrompting()) {
+    dismissLower();
+    return true;
+  }
+  return controller?.dismissSurface() ?? false;
 }
 
 /** The token identifying the session play() most recently started. The Detail surface reads this right after
