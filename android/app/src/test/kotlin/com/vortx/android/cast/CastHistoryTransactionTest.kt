@@ -539,7 +539,7 @@ class CastHistoryTransactionTest {
         fun start() {
             check(coordinator.chooseRoute(OWNER, "receiver", 0L))
             coordinator.starting(session, "receiver", 1L)
-            check(coordinator.begin(coordinator.started(session, client, "receiver", 2L, session)!!, "load", 3L))
+            check(coordinator.begin(coordinator.started(session, client, "receiver", 2L, session)!!, "load", 3L, "https://receiver.invalid/file"))
         }
         fun status(position: Long, duration: Long = DURATION, paused: Boolean = false) {
             val binding = coordinator.binding ?: return

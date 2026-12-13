@@ -3066,6 +3066,8 @@ fun PlayerScreen(
     val jellyfinPlayback by rememberUpdatedState(newValue = { expected: com.vortx.android.mediaserver.MediaServerPlayback ->
         val phase = partySession?.state?.value?.phase
         if (serverLease !== expected || pip.isInPip || currentPlayable.isTrailer || currentPlayable.isLive || engine !is ExoPlayerEngine ||
+            !serverMountMatches(expected, sourceSwitchState.playable.playbackLease, sourceSwitchState.playable.url) ||
+            engine.serverReadKey(expected) == null ||
             phase == WatchPartyClientSession.UiState.Phase.CONNECTED || phase == WatchPartyClientSession.UiState.Phase.CONNECTING ||
             !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
             !evidenceActive() || !withCurrentSubtitleOwnerState { true }) null else engine.state.value
@@ -3087,7 +3089,7 @@ fun PlayerScreen(
     }
 
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
-    val serverFile = currentPlayable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
+    val serverFile = serverLease
     val serverRead = if (serverFile != null && controlSheet.value == ControlSheet.INFO && evidenceActive())
         (engine as? ExoPlayerEngine)?.serverReadKey(serverFile) else null
     fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive() &&

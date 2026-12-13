@@ -28,6 +28,10 @@ private fun MediaTrack.track(): ReceiverTrack {
     return ReceiverTrack(id, kind, receiverLabel(name) ?: languageLabel, String(digest.digest(), Charsets.ISO_8859_1))
 }
 
+/** A receiver can reuse custom data while switching to an ad or a different queue item. */
+internal fun receiverOwnsContent(expected: String?, contentId: String?, contentUrl: String?, ad: Boolean) =
+    !ad && !expected.isNullOrBlank() && contentId == expected && (contentUrl.isNullOrBlank() || contentUrl == expected)
+
 internal fun MediaStatus.receiverFrame(
     binding: CastSessionCoordinator.Binding, owner: String, load: String, sessionId: String, expectedContent: String,
 ): ReceiverFrame? {

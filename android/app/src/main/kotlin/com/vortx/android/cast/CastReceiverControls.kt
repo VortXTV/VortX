@@ -19,6 +19,7 @@ internal data class ReceiverTrack(
 )
 
 /** A missing or ambiguous active set cannot prove what a whole-set replacement would preserve. */
+@ConsistentCopyVisibility
 internal data class ReceiverInventory private constructor(
     val tracks: List<ReceiverTrack>, val active: Set<Long>, val editable: Boolean,
 ) {

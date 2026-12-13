@@ -1,5 +1,9 @@
 package com.vortx.android.cast
 
+import java.security.MessageDigest
+
+private fun castContentDigest(url: String) = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+
 /** In-memory media proof. The owner is an opaque mounted selection, never an account or source URL. */
 data class CastConfirmedProgress(val owner: String, val positionMs: Long, val durationMs: Long)
 internal data class CastTimelineUpdate(val point: CastConfirmedProgress?, val remoteActive: Boolean, val resumePositionMs: Long?)
@@ -24,11 +28,13 @@ internal class CastSessionCoordinator(
     data class Binding(val session: Any, val client: Any, val route: String, val epoch: Long) {
         fun same(other: Binding?): Boolean = other != null && session === other.session && client === other.client && route == other.route && epoch == other.epoch
     }
-    class Stop(val binding: Binding, val loadId: String) {
+    class Stop(val binding: Binding, val loadId: String, private val content: ByteArray) {
         var issued = false
             private set
-        fun claim(current: Binding?, receipt: String?): Boolean {
-            if (issued || !binding.same(current) || receipt != loadId) return false
+        fun claim(current: Binding?, receipt: String?, contentId: String?, contentUrl: String?, ad: Boolean): Boolean {
+            if (issued || !binding.same(current) || receipt != loadId || contentId.isNullOrBlank() || ad ||
+                !contentUrl.isNullOrBlank() && contentUrl != contentId ||
+                !MessageDigest.isEqual(content, castContentDigest(contentId))) return false
             issued = true
             return true
         }
@@ -41,7 +47,7 @@ internal class CastSessionCoordinator(
         val caption: CastCaptionApproval?, var session: Any? = null)
     private data class Resume(val deadline: Long, var ready: Boolean = false, var proof: Status? = null)
     private data class Load(val owner: String, val id: String, var binding: Binding,
-        var deadline: Long?, var confirmed: Boolean = false, var point: CastConfirmedProgress? = null,
+        var deadline: Long?, val content: ByteArray, var confirmed: Boolean = false, var point: CastConfirmedProgress? = null,
         var playing: Boolean = false, var paused: Boolean = false, var buffering: Boolean = true,
         var resume: Resume? = null, var seekTarget: Long? = null, var seekDeadline: Long? = null)
     private var owner: String? = null
@@ -113,10 +119,11 @@ internal class CastSessionCoordinator(
         grant = null
         return LoadTicket(requireNotNull(owner), requireNotNull(binding), pending?.caption).also { ticket = it }
     }
-    fun begin(request: LoadTicket, id: String, now: Long): Boolean {
+    fun begin(request: LoadTicket, id: String, now: Long, content: String): Boolean {
+        if (content.isBlank()) return false
         if (leaving || ticket !== request || owner != request.owner || !request.binding.same(binding) || id.isBlank()) return false
         ticket = null
-        load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS)
+        load = Load(request.owner, id, request.binding, now + LOAD_TIMEOUT_MS, castContentDigest(content))
         return true
     }
     fun failLoad(source: Binding, id: String, reason: CastFailure = CastFailure.MEDIA): Stop? {
@@ -269,7 +276,7 @@ internal class CastSessionCoordinator(
     }
     fun retire(stopReceiver: Boolean): Stop? {
         val active = load ?: return null
-        val stop = if (stopReceiver) Stop(active.binding, active.id) else null
+        val stop = if (stopReceiver) Stop(active.binding, active.id, active.content) else null
         val deadline = active.deadline
         if (stop != null && !active.confirmed && deadline != null) {
             if (lateStops.size == MAX_LATE_STOPS) lateStops.removeAt(0)

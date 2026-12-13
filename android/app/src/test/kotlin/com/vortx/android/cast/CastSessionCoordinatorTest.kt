@@ -26,12 +26,12 @@ class CastSessionCoordinatorTest {
         assertTrue(f.coordinator.chooseRoute("owner", "A", 0L))
         f.coordinator.starting(f.a, "A", 1L)
         val ticket = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
-        assertTrue(f.coordinator.begin(ticket, "load-A", 3L))
+        assertTrue(f.coordinator.begin(ticket, "load-A", 3L, "https://receiver.invalid/file"))
         assertFalse(f.coordinator.isOwned)
         f.status(f.coordinator.binding!!, "load-A", 300_000L)
         assertTrue(f.coordinator.isOwned)
         assertEquals(300_000L, f.coordinator.point!!.positionMs)
-        assertFalse(f.coordinator.begin(ticket, "second-load", 4L))
+        assertFalse(f.coordinator.begin(ticket, "second-load", 4L, "https://receiver.invalid/file"))
     }
 
     @Test fun `first suspension expires even without a resuming callback and repeats cannot extend it`() {
@@ -208,7 +208,7 @@ class CastSessionCoordinatorTest {
             if (!startingFirst) f.coordinator.starting(f.b, "B", 300L)
             val ticket = f.coordinator.started(f.b, f.cb, "B", 400L, f.b)
             assertNotNull("owned=$ownedA startingFirst=$startingFirst", ticket)
-            assertTrue(f.coordinator.begin(ticket!!, "load-B", 500L))
+            assertTrue(f.coordinator.begin(ticket!!, "load-B", 500L, "https://receiver.invalid/file"))
             val boundB = f.coordinator.binding!!
             f.coordinator.ended(f.a)
             assertNull(f.coordinator.started(f.a, f.ca, "A", 600L, f.b))
@@ -292,7 +292,7 @@ class CastSessionCoordinatorTest {
         assertTrue(f.coordinator.chooseRoute("owner", "A", 0L))
         f.coordinator.starting(f.a, "A", 1L)
         val ticket = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
-        assertTrue(f.coordinator.begin(ticket, "new-load", 3L))
+        assertTrue(f.coordinator.begin(ticket, "new-load", 3L, "https://receiver.invalid/file"))
         val binding = f.coordinator.binding!!
         f.status(binding, "foreign-old-load", 1_999_000L, now = 4L)
         f.coordinator.freshStatus(binding, status("foreign-old-load", 0L).copy(playing = false), 5L)
@@ -302,7 +302,7 @@ class CastSessionCoordinatorTest {
         assertFalse(f.coordinator.canControl)
         assertFalse(f.coordinator.isPlaying)
         assertTrue(f.events.isEmpty())
-        assertFalse(f.coordinator.begin(ticket, "duplicate-request", 7L))
+        assertFalse(f.coordinator.begin(ticket, "duplicate-request", 7L, "https://receiver.invalid/file"))
         f.status(binding, "new-load", 60_000L, now = 8L)
         assertTrue(f.coordinator.isOwned)
         assertEquals("new-load", f.coordinator.loadId)
@@ -318,7 +318,7 @@ class CastSessionCoordinatorTest {
             assertTrue(f.coordinator.chooseRoute("owner", "A", 0L))
             f.coordinator.starting(f.a, "A", 1L)
             val ticket = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
-            assertTrue(f.coordinator.begin(ticket, "pending", 3L))
+            assertTrue(f.coordinator.begin(ticket, "pending", 3L, "https://receiver.invalid/file"))
             val binding = f.coordinator.binding!!
             f.status(binding, "old", 1_999_000L, now = 4L)
             val stop = when (resolution) {
@@ -403,7 +403,7 @@ class CastSessionCoordinatorTest {
         selected = "es"
         assertNull(first.caption?.currentKey())
         assertTrue(f.coordinator.chooseRoute("owner", "B", 3L))
-        assertFalse(f.coordinator.begin(first, "stale", 4L))
+        assertFalse(f.coordinator.begin(first, "stale", 4L, "https://receiver.invalid/file"))
         f.coordinator.starting(f.b, "B", 5L)
         assertNull(f.coordinator.started(f.b, f.cb, "B", 6L, f.b)!!.caption)
     }
@@ -412,19 +412,23 @@ class CastSessionCoordinatorTest {
         val f = Fixture().pending()
         val binding = f.coordinator.binding!!
         val expired = f.coordinator.tick(true, 60_003L)!!
-        assertFalse(expired.claim(binding, null))
-        assertFalse(expired.claim(binding, "other-media"))
+        assertFalse(expired.claim(binding, "load-A", "https://receiver.invalid/file", null, true))
+        assertFalse(expired.claim(binding, "load-A", "https://receiver.invalid/other", null, false))
+        assertFalse(expired.claim(binding, "load-A", "https://receiver.invalid/file", "https://receiver.invalid/other", false))
+        assertFalse(expired.issued)
+        assertFalse(expired.claim(binding, null, "https://receiver.invalid/file", null, false))
+        assertFalse(expired.claim(binding, "other-media", "https://receiver.invalid/file", null, false))
         val late = status("load-A", 1_999_000L)
         assertNull(f.coordinator.freshStatus(binding, status("foreign", 100L), 60_004L))
         for (other in listOf(binding.copy(session = Any()), binding.copy(client = Any()),
             binding.copy(route = "B"), binding.copy(epoch = 900L))) {
-            assertFalse(expired.claim(other, "load-A"))
+            assertFalse(expired.claim(other, "load-A", "https://receiver.invalid/file", null, false))
             assertNull(f.coordinator.freshStatus(other, late, 60_005L))
         }
         val stop = f.coordinator.freshStatus(binding, late, 60_006L)!!
-        assertFalse(stop.claim(binding, "foreign")) // Media changed again before the SDK call.
-        assertTrue(f.coordinator.freshStatus(binding, late, 60_007L)!!.claim(binding, "load-A"))
-        assertFalse(expired.claim(binding, "load-A"))
+        assertFalse(stop.claim(binding, "foreign", "https://receiver.invalid/file", null, false)) // Media changed again before the SDK call.
+        assertTrue(f.coordinator.freshStatus(binding, late, 60_007L)!!.claim(binding, "load-A", "https://receiver.invalid/file", null, false))
+        assertFalse(expired.claim(binding, "load-A", "https://receiver.invalid/file", null, false))
         assertNull(f.coordinator.freshStatus(binding, late, 60_008L))
         assertFalse(f.coordinator.isOwned)
         assertNull(f.coordinator.takeResume("owner"))
@@ -449,17 +453,17 @@ class CastSessionCoordinatorTest {
                     assertTrue(f.coordinator.chooseRoute("owner", "A", 60_004L))
                     f.coordinator.starting(f.a, "A", 60_005L)
                     val ticket = f.coordinator.started(f.a, f.ca, "A", 60_006L, f.a)!!
-                    assertTrue(f.coordinator.begin(ticket, "retry", 60_007L))
+                    assertTrue(f.coordinator.begin(ticket, "retry", 60_007L, "https://receiver.invalid/file"))
                     val old = f.coordinator.freshStatus(binding, late, 60_008L)!!
-                    assertFalse(old.claim(binding, "retry"))
-                    assertTrue(old.claim(binding, "load-A"))
+                    assertFalse(old.claim(binding, "retry", "https://receiver.invalid/file", null, false))
+                    assertTrue(old.claim(binding, "load-A", "https://receiver.invalid/file", null, false))
                     f.status(binding, "retry", 400L, now = 60_009L)
                     assertNull(f.coordinator.freshStatus(binding, late, 60_010L))
                     assertTrue(f.coordinator.isOwned)
                     assertEquals(400L, f.events.single().point!!.positionMs)
                 }
                 "immediate" -> {
-                    assertTrue(stop.claim(binding, "load-A"))
+                    assertTrue(stop.claim(binding, "load-A", "https://receiver.invalid/file", null, false))
                     assertNull(f.coordinator.freshStatus(binding, late, 60_004L))
                 }
             }
@@ -477,7 +481,7 @@ class CastSessionCoordinatorTest {
         fun pending(): Fixture {
             check(coordinator.chooseRoute("owner", "A", 0L))
             coordinator.starting(a, "A", 1L)
-            check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L))
+            check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L, "https://receiver.invalid/file"))
             return this
         }
         fun active(): Fixture {

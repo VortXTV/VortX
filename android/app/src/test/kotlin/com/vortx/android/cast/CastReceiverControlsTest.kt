@@ -5,6 +5,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CastReceiverControlsTest {
+    @Test fun aCopiedLoadIdentifierCannotMoveTheTimelineToAnotherVideoOrAnAd() {
+        val current = "https://media.invalid/selected"
+        val other = "https://media.invalid/another"
+        assertTrue(receiverOwnsContent(current, current, null, false))
+        assertTrue(receiverOwnsContent(current, current, current, false))
+        assertFalse(receiverOwnsContent(current, current, other, false))
+        assertFalse(receiverOwnsContent(current, other, current, false))
+        assertFalse(receiverOwnsContent(current, current, current, true))
+        assertFalse(receiverOwnsContent(null, null, null, false))
+        val text = File("src/main/kotlin/com/vortx/android/cast/CastManager.kt").readText()
+        val callback = text.substringAfter("override fun onStatusUpdated()").substringBefore("handle(coordinator.freshStatus")
+        assertTrue(callback.contains("receipt == coordinator.loadId") && callback.contains("!receiverOwnsContent("))
+        assertTrue(callback.indexOf("status == null || status.isPlayingAd") in 0 until callback.indexOf("val receipt ="))
+        assertTrue(callback.substringAfter("!receiverOwnsContent(").contains("coordinator.retire(stopReceiver = false)"))
+        assertTrue(text.substringAfter("private fun ownsCurrentMedia()").substringBefore("private fun receiverFrame")
+            .contains("receiverOwnsContent("))
+    }
+
     private val binding = CastSessionCoordinator.Binding(Any(), Any(), "living-room", 7L)
     private val media = ReceiverMedia("mounted-viewer", "load-1", "session", 15L, 3)
     private val tracks = listOf(

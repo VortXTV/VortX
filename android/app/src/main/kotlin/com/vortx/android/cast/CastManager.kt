@@ -241,10 +241,13 @@ class CastManager(appContext: Context) {
     private fun ownsCurrentMedia(): Boolean {
         val binding = coordinator.binding ?: return false
         val session = binding.session as? CastSession ?: return false
+        val status = client()?.mediaStatus ?: return false
+        val info = status.mediaInfo ?: return false
         return !preservingExit && selectionIsCurrent() && coordinator.canControl &&
             session === castContext?.sessionManager?.currentCastSession && session.remoteMediaClient === binding.client &&
             session.castDevice?.deviceId == binding.route &&
-            client()?.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY) == coordinator.loadId
+            info.customData?.opt(CastMediaRequest.LOAD_ID_KEY) == coordinator.loadId &&
+            receiverOwnsContent(nowPlaying?.url, info.contentId, info.contentUrl, status.isPlayingAd)
     }
     private fun receiverFrame(status: MediaStatus? = client()?.mediaStatus): ReceiverFrame? {
         val binding = coordinator.binding ?: return null
@@ -277,7 +280,7 @@ class CastManager(appContext: Context) {
         val playable = nowPlaying ?: return
         val client = ticket.binding.client as? RemoteMediaClient ?: return
         val id = UUID.randomUUID().toString()
-        if (!coordinator.begin(ticket, id, now())) return
+        if (!coordinator.begin(ticket, id, now(), playable.url)) return
         fun admitted(): Boolean {
             val session = castContext?.sessionManager?.currentCastSession
             return attached && !preservingExit && ticket.owner == selectionOwner && selectionIsCurrent() &&
@@ -312,9 +315,12 @@ class CastManager(appContext: Context) {
         if (stop == null) return
         val session = stop.binding.session as? CastSession ?: return
         val client = stop.binding.client as? RemoteMediaClient ?: return
+        val status = client.mediaStatus ?: return
+        val info = status.mediaInfo ?: return
         if (session === castContext?.sessionManager?.currentCastSession && session.remoteMediaClient === client &&
             session.castDevice?.deviceId == stop.binding.route &&
-            stop.claim(coordinator.binding, client.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY))) {
+            stop.claim(coordinator.binding, info.customData?.opt(CastMediaRequest.LOAD_ID_KEY) as? String,
+                info.contentId, info.contentUrl, status.isPlayingAd)) {
             client.stop()
         }
     }
@@ -337,13 +343,23 @@ class CastManager(appContext: Context) {
                 val receivedAt = now()
                 handle(coordinator.tick(selectionIsCurrent(), receivedAt))
                 val status = client.mediaStatus
-                if (status == null) {
+                if (status == null || status.isPlayingAd) {
+                    receiver.clear()
+                    publish()
+                    return
+                }
+                val info = status.mediaInfo
+                val receipt = info?.customData?.opt(CastMediaRequest.LOAD_ID_KEY) as? String
+                // A late echo for a retired load must still reach its one-shot STOP handler.
+                if (receipt != null && receipt == coordinator.loadId &&
+                    !receiverOwnsContent(nowPlaying?.url, info?.contentId, info?.contentUrl, status.isPlayingAd)) {
+                    coordinator.retire(stopReceiver = false)
                     receiver.clear()
                     publish()
                     return
                 }
                 handle(coordinator.freshStatus(binding, CastSessionCoordinator.Status(
-                    receipt = status.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY),
+                    receipt = receipt,
                     positionMs = status.streamPosition,
                     durationMs = status.mediaInfo?.streamDuration ?: 0L,
                     playing = status.playerState == MediaStatus.PLAYER_STATE_PLAYING,
