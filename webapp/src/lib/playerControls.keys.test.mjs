@@ -82,6 +82,7 @@ function mount({ segments = [], paused = false, duration = 3000 } = {}) {
     credits: () => host.querySelector("#pl-credits"),
     clock: () => host.querySelector("#pl-clock"),
     pill: () => host.querySelector("#pl-rate"),
+    rateStatus: () => host.querySelector("#pl-rate-status"),
     hidden: () => stage.classList.contains("pl-hidden"),
     pointer(type, init = {}) {
       const event = new FakeEvent(type, { bubbles: true, button: 0, isPrimary: true, pointerId: 1, clientX: 50, clientY: 50, ...init });
@@ -228,7 +229,7 @@ test("press and hold plays at the hold speed with a pill, and letting go restore
   assert.equal(ui.video.playbackRate, 2);
   assert.equal(ui.pill().hidden, false);
   assert.equal(ui.pill().textContent, "2x");
-  assert.equal(ui.pill().getAttribute("aria-label"), "Playing at 2 times speed");
+  assert.equal(ui.rateStatus().textContent, "Playing at 2 times speed");
 
   ui.pointer("pointerup");
   ui.stage.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
@@ -265,6 +266,30 @@ test("press and hold plays at the hold speed with a pill, and letting go restore
   live.pointer("pointerdown");
   assert.equal(pending(450).length, 0, "not on a live stream");
   live.dispose();
+});
+
+test("a screen reader hears each hold: a status that is always there gets the spoken speed, and loses it on letting go", () => {
+  reset();
+  const ui = mount();
+  const status = ui.rateStatus();
+  assert.ok(status, "a spoken status for the hold speed");
+  assert.equal(status.hidden, false, "always rendered, so a change to its text is announced");
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(status.getAttribute("aria-live"), "polite");
+  assert.equal(status.textContent, "");
+  assert.equal(ui.pill().getAttribute("aria-hidden"), "true", "the visible pill is not read a second time");
+  assert.equal(ui.pill().getAttribute("role"), null);
+
+  ui.pointer("pointerdown");
+  fire(450);
+  assert.equal(status.textContent, "Playing at 2 times speed");
+  ui.pointer("pointerup");
+  assert.equal(status.textContent, "", "cleared on letting go, so the next hold is a change again");
+
+  ui.pointer("pointerdown");
+  fire(450);
+  assert.equal(status.textContent, "Playing at 2 times speed", "the next hold is announced again");
+  ui.dispose();
 });
 
 test("a hold whose release never reaches the picture still ends: a lost pointer, another window or a hidden page", () => {
