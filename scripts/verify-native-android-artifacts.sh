@@ -29,9 +29,10 @@ strip="${STRIP:-}"
 [[ -n "$staged_dir" && -d "$staged_dir" ]] || { echo "native-only mode requires the staged jniLibs directory" >&2; exit 1; }
 [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "native-only mode requires the exact 40-character VortX engine source SHA" >&2; exit 1; }
 [[ -n "$strip" && -x "$strip" ]] || { echo "STRIP must point to the pinned NDK llvm-strip" >&2; exit 1; }
-# Normal source must prove its added owner-history JNI ABI. Explicit beta2 interpretation
+# Normal source must also prove the two server entry points. Historical beta2 interpretation
 # retains its real old surface; an arbitrary 40-character string is not an admitted mode.
 case "$source_sha" in
+    aec13c1ba9097b1b941c8d0bcc1d1b851b995318) abi_mode=protected-server ;;
     4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac) abi_mode=owner-history ;;
     2ea2e0f27dd2e53b7b28228435ca35a70f92831f) abi_mode=owner-history ;;
     d2ca37b89556c732da6edc1e5ca1f5908cf5d508) abi_mode=owner-history ;;

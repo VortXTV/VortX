@@ -66,7 +66,7 @@ require_grep "signed candidate APK and AAB both verify complete engine ABIs" \
     'verify-native-android-artifacts\.sh .*--native-only|--native-only --staged-dir android/app/src/main/jniLibs' \
     <(printf '%s\n' "$candidate_signing_step")
 native_pin="$(awk '/^      NORMAL_NATIVE_REVISION:/{print $2}' "$APPLE_RELEASE_WF")"
-[[ "$native_pin" = 4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac ]] || fail "Apple normal native pin differs from the reviewed revision"
+[[ "$native_pin" = aec13c1ba9097b1b941c8d0bcc1d1b851b995318 ]] || fail "Apple normal native pin differs from the reviewed revision"
 apple_native_ref="$(awk '/repository: VortXTV\/vortx-core/{active=1; next}
     active && /^[[:space:]]+ref:/{sub(/^[[:space:]]+ref: /, ""); print; exit}' "$APPLE_RELEASE_WF")"
 [[ "$apple_native_ref" = '${{ steps.native_source.outputs.revision }}' ]] || fail "Apple checkout must consume the authenticated source selection"
@@ -231,6 +231,8 @@ native_abi_step="$(awk '/name: Verify complete native engine ABI/{active=1; next
     active && /^[[:space:]]+- name:/{exit} active{print}' "$APPLE_RELEASE_WF")"
 for native_abi_literal in \
     'EXPECTED_NATIVE_REVISION: ${{ steps.native_source.outputs.revision }}' \
+    'aec13c1ba9097b1b941c8d0bcc1d1b851b995318)' \
+    './scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework protected-server ;;' \
     '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac)' \
     '2ea2e0f27dd2e53b7b28228435ca35a70f92831f)' \
     './scripts/verify-native-engine-abi.sh apple app/Vendor/VortxEngine.xcframework owner-history ;;' \
@@ -239,6 +241,8 @@ for native_abi_literal in \
     '*) echo "::error::native ABI mode has no admitted source revision"; exit 1 ;;'; do
     grep -Fq -- "$native_abi_literal" <<< "$native_abi_step" || fail "Apple native ABI selection lost $native_abi_literal"
 done
+require_grep "Apple server slices require the protected control ABI" \
+    'expected.*vortx_server_protected_v1' "$REPO_ROOT/scripts/verify-native-engine-abi.sh"
 for owner_history_symbol in vortx_owner_history_canonicalize_evidence_json \
     vortx_owner_history_session_open vortx_owner_history_session_fork \
     vortx_owner_history_session_json vortx_owner_history_session_free; do
@@ -264,6 +268,7 @@ done
 require_grep "native-only Android verifier invokes its source-selected extended ABI" \
     'verify-native-engine-abi\.sh.*android.*\$abi_mode' "$REPO_ROOT/scripts/verify-native-android-artifacts.sh"
 for native_abi_literal in \
+    'aec13c1ba9097b1b941c8d0bcc1d1b851b995318) abi_mode=protected-server ;;' \
     '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac) abi_mode=owner-history ;;' \
     '2ea2e0f27dd2e53b7b28228435ca35a70f92831f) abi_mode=owner-history ;;' \
     'd2ca37b89556c732da6edc1e5ca1f5908cf5d508) abi_mode=owner-history ;;' \

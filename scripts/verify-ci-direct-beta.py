@@ -49,7 +49,8 @@ NATIVE_BETA15_TAG = "v0.5.6-beta.15"
 NATIVE_058_BETA1_TAG = "v0.5.8-beta.1"
 NATIVE_058_BETA2_TAG = "v0.5.8-beta.2"
 NATIVE_058_TAGS = (NATIVE_058_BETA1_TAG, NATIVE_058_BETA2_TAG)
-NATIVE_058_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
+NATIVE_058_BETA1_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
+NATIVE_058_BETA2_ENGINE = "aec13c1ba9097b1b941c8d0bcc1d1b851b995318"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
     NATIVE_BETA12_TAG: ("v0.5.6-beta.12-candidate.3", "283", "beta12-candidate-preflight"),
@@ -434,8 +435,10 @@ def build_tag(tag):
 
 def expected_engine(tag):
     # Exact reviewed tag interpretation, never a caller-supplied/fallback engine pin.
-    if tag in NATIVE_058_TAGS:
-        return NATIVE_058_ENGINE
+    if tag == NATIVE_058_BETA1_TAG:
+        return NATIVE_058_BETA1_ENGINE
+    if tag == NATIVE_058_BETA2_TAG:
+        return NATIVE_058_BETA2_ENGINE
     if tag in NATIVE_TAGS:
         return NATIVE_BETA7_ENGINE
     if tag == "v0.5.6-beta.2":
@@ -757,10 +760,11 @@ def protected_apple_gate(contents, pointer, tag, source):
 
 def protected_android_gate(contents, tag, source):
     reports = "reports/native-sync-host/"
+    toolchain = "nightly-2026-12-13" if tag == NATIVE_058_BETA2_TAG else "nightly-2026-07-19"
     host, accepted = (json.loads(contents[reports + name]) for name in ("host-jni.json", "host-jni-accepted.json"))
     require(host.get("schema") == 1 and host.get("appSource") == source and
             host.get("engineSource") == expected_engine(tag) and host.get("features") == "jni,server,resource-host" and
-            host.get("toolchain") == "nightly-2026-07-19" and host.get("hostTarget") == "x86_64-unknown-linux-gnu" and
+            host.get("toolchain") == toolchain and host.get("hostTarget") == "x86_64-unknown-linux-gnu" and
             all(accepted.get(key) == value for key, value in host.items()), "Android host JNI identity differs")
     library, source_inputs = sha(host["librarySha256"]), sha(host["sourceInputsSha256"])
     classes, subset, executed, real = jni_tables(tag)
