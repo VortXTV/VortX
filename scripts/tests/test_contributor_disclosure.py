@@ -18,17 +18,20 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 
-def macho(platform, names, *, executable=False, extra=(), section=b"__text", minimum=14, unwind=None):
+def macho(platform, names, *, executable=False, extra=(), section=b"__text", minimum=14, unwind=None,
+          locals_first=(), group=b"__TEXT", section_flags=0, content=bytes(4)):
     strings = bytearray(b"\0")
     records = bytearray()
-    for name, flags in [(name, 0x0f) for name in sorted(names)] + list(extra):
-        records += pack("<IBBHQ", len(strings), flags, 1, 0, 0)
+    symbols = list(locals_first) + [(key, 0x0f, 0, 0) for key in sorted(names)]
+    symbols.extend((key, info, 0, 0) for key, info in extra)
+    for name, flags, descriptor, value in symbols:
+        records += pack("<IBBHQ", len(strings), flags, 1, descriptor, value)
         strings += name + b"\0"
     start = 312 if unwind else 232
-    payload = bytes(8 + unwind[3] if unwind else 4)
+    payload = content + (bytes(4 + unwind[3]) if unwind else b"")
     segment = pack("<II16s4Q4I", 0x19, start - 80, b"__TEXT" if executable else b"",
                    0, len(payload), start, len(payload), 5, 5, 2 if unwind else 1, 0)
-    segment += pack("<16s16sQQ8I", section, b"__TEXT", 0, 4, start, 2, 0, 0, 0, 0, 0, 0)
+    segment += pack("<16s16sQQ8I", section, group, 0, len(content), start, 2, 0, 0, section_flags, 0, 0, 0)
     if unwind:
         group, label, flags, length = unwind
         segment += pack("<16s16sQQ8I", label, group, 8, length, start + 8, 3, 0, 0, flags, 0, 0, 0)
@@ -199,7 +202,8 @@ class DisclosureTest(unittest.TestCase):
         self.populate("apple")
         path = self.sdk / gate.XC / "ios-arm64" / "libvortx_ffi.a"
         unwind = (b"__LD", b"__compact_unwind", 0x02000000, 32)
-        path.write_bytes(archive(2, extra=[(b"l001", 0xe), (b"l002", 0xe), (b"l003", 0xe)], unwind=unwind))
+        path.write_bytes(archive(2, locals_first=[(b"l001", 0xe, 0, 0), (b"l002", 0xe, 0, 1),
+                                                  (b"l003", 0xe, 0, 2)], unwind=unwind))
         self.refresh()
         self.invoke(ok=True)
         for name, flags in [(b"l00", 0xe), (b"l000", 0xe), (b"l0001", 0xe), (b"L001", 0xe),
@@ -218,6 +222,38 @@ class DisclosureTest(unittest.TestCase):
             (self.sdk / gate.DAEMON).write_bytes(macho(1, {b"_main"}, executable=True, **options))
             self.refresh()
             self.invoke()
+
+    def test_ordinal_locals_require_exact_nlist_position_and_descriptor(self):
+        self.populate("apple")
+        path = self.sdk / gate.XC / "ios-arm64" / "libvortx_ffi.a"
+        locals_ = [(f"l{i:03}".encode(), 0x0e, 0x20, 0) for i in range(1, 1000)]
+        locals_ += [(b"l1000", 0x1e, 0, 1), (b"l1001", 0x1e, 0xa0, 2)]
+        path.write_bytes(archive(2, locals_first=locals_))
+        self.refresh()
+        self.invoke(ok=True)
+        for bad in [(b"l1001", 0x1e, 0, 0), (b"l01000", 0x1e, 0, 0), (b"l1000", 0x1e, 0x20, 0),
+                    (b"l1000", 0x0e, 0xa0, 0), (b"l1000", 0x1f, 0, 0), (b"l1000", 0x11, 0, 0),
+                    (b"l1000", 0x1e, 0, 4), (b"ltmp0", 0x1e, 0, 0), (b"l1000_extra", 0x1e, 0, 0)]:
+            path.write_bytes(archive(2, locals_first=locals_[:999] + [bad]))
+            self.refresh()
+            self.invoke()
+
+    def test_ordinal_string_labels_require_the_start_of_a_real_cstring(self):
+        config = dict(section=b"__cstring", section_flags=2, content=b"ab\0\0",
+                      locals_first=[(b"LC001", 0x1e, 0, 0), (b"LC002", 0x1e, 0, 3)])
+        self.assertEqual(gate.macho(macho(2, set(), **config), 2), set())
+        for change in [dict(group=b"__DATA"), dict(section=b"__cstringX"), dict(section_flags=0),
+                       dict(content=b"abc\0"), dict(content=b"ab\0x"),
+                       dict(locals_first=[(b"l001", 0x1e, 0, 0)]),
+                       dict(locals_first=[(b"LC001", 0x1e, 0, 4)]),
+                       dict(locals_first=[(b"LC002", 0x1e, 0, 0)]),
+                       dict(locals_first=[(b"LC001", 0x0e, 0, 0)]),
+                       dict(locals_first=[(b"LC001", 0x1e, 0xa0, 0)]),
+                       dict(locals_first=[(b"LC001", 0x1f, 0, 0)])]:
+            with self.assertRaises(gate.Rejected):
+                gate.macho(macho(2, set(), **{**config, **change}), 2)
+        with self.assertRaises(gate.Rejected):
+            gate.macho(macho(1, set(), executable=True, **config), 1, executable=True)
 
     def test_external_pins_detect_substitution_even_with_new_self_consistent_hashes(self):
         self.populate("apple")
