@@ -24,6 +24,15 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+/** Main is set before the fixture is built, so the fixture's dispatcher shares Main's test scheduler. When the
+ * fixture cannot be built (a plain unit run has no JNI runtime), Main is reset before the failure leaves, so no
+ * later test class inherits this class's scheduler. Once built, each scenario's finally resets Main. */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun <T> buildBackupFixtureOnTestMain(build: () -> T): T {
+    Dispatchers.setMain(UnconfinedTestDispatcher())
+    return try { build() } catch (failure: Throwable) { Dispatchers.resetMain(); throw failure }
+}
+
 /** Actual manager encryption, lease, native merge/checkpoint, and exact ACK against a strict-newer
  * CAS backup service. The peer uses a second real native runtime; no provider/user account calls. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -127,23 +136,7 @@ class VortXSyncManagerBackupRevisionTest {
         override fun close() { local.retire(); peer.retire(); NativeProviderAccess.unbindForTest(); directory.deleteRecursively() }
     }
 
-    /** Main is set before the fixture is built, so the fixture's dispatcher shares Main's test scheduler. When the
-     * fixture cannot be built (a plain unit run has no JNI runtime), Main is reset before the failure leaves, so no
-     * later test class inherits this class's scheduler. Once built, each scenario's finally resets Main. */
-    private fun fixtureOnTestMain(build: () -> Fixture = { Fixture() }): Fixture {
-        Dispatchers.setMain(UnconfinedTestDispatcher())
-        return try { build() } catch (failure: Throwable) { Dispatchers.resetMain(); throw failure }
-    }
-
-    @Test fun `a fixture that cannot be built leaves no test Main behind for later classes`() {
-        try {
-            val failure = runCatching { fixtureOnTestMain { error("No native runtime") } }.exceptionOrNull()
-            assertEquals("No native runtime", failure?.message)
-            // A test Main left in place hands its scheduler to every new test dispatcher, which is how a later
-            // runTest class inherited this class's clock.
-            assertNotSame(UnconfinedTestDispatcher().scheduler, UnconfinedTestDispatcher().scheduler)
-        } finally { Dispatchers.resetMain() }
-    }
+    private fun fixtureOnTestMain(): Fixture = buildBackupFixtureOnTestMain { Fixture() }
 
     @Test fun `stale prepared peer cannot overwrite winner and fresh merged base survives cold reopen`() = runBlocking {
         val fixture = fixtureOnTestMain()

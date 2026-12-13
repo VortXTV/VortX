@@ -42,6 +42,7 @@ class VortxNativeSessionTest {
         var next = 0L
         var dispatched = 0
         fun profile(id: String, owner: Boolean) = JSONObject().put("id", id).put("name", id).put("owner", owner).put("deleted", false)
+            .put("account", JSONObject().put("kind", "local_only"))
             .put("addons", "share_primary").put("parental", JSONObject().put("kids", false)).put("settings", JSONObject().put("disabledAddons", JSONArray()))
         fun library() = JSONObject().put("items", JSONArray()).put("history", JSONArray()).put("resume", JSONObject()).put("watched", JSONObject()).put("cwBoard", JSONArray())
         override fun create(ownerId: String, ownerName: String): Long {
@@ -298,11 +299,18 @@ class VortxNativeSessionTest {
         val store = VortxEncryptedCheckpointStore(directory) { key }
         val runtime = Runtime()
         try {
-            val before = VortxNativeSession.open(scope, "Owner", runtime, store, Transport(), true).use { it.read().state.toString() }
-            assertEquals(before, store.read(scope))
+            val (before, written) = VortxNativeSession.open(scope, "Owner", runtime, store, Transport(), true).use {
+                it.read().state.toString().toByteArray() to requireNotNull(store.read(scope))
+            }
+            // The snapshot sorts object keys. Compare the projection losslessly, then cold-read the exact plaintext.
+            assertTrue(OHJson.equal(before, written.toByteArray()))
+            val cold = VortxEncryptedCheckpointStore(directory) { key }
+            assertTrue("Cold read must preserve every byte", written == cold.read(scope))
             val target = directory.listFiles()!!.single()
             assertFalse(target.readBytes().toString(Charsets.UTF_8).contains("account-A"))
-            VortxNativeSession.open(scope, "Owner", runtime, store, Transport()).use { assertEquals(before, it.read().state.toString()) }
+            VortxNativeSession.open(scope, "Owner", runtime, cold, Transport()).use {
+                assertTrue(OHJson.equal(before, it.read().state.toString().toByteArray()))
+            }
             val wrong = VortxEncryptedCheckpointStore(directory) { KeyGenerator.getInstance("AES").apply { init(256) }.generateKey() }
             assertTrue(runCatching { wrong.read(scope) }.isFailure)
             val other = VortxAccountScope("account-B", "owner")

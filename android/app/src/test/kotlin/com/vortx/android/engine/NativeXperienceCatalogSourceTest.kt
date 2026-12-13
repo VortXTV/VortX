@@ -48,8 +48,11 @@ class NativeXperienceCatalogSourceTest {
     }
     private fun snapshot(raw: ByteArray): ByteArray = OHJson.Obj()
         .set("activeProfileId", OHJson.quote(owner))
-        .set("roster", b("""{"profiles":{"$owner":{"id":"$owner","name":"Owner","owner":true,"deleted":false,"addons":"share_primary","account":{"kind":"local_only"},"settings":{"disabledAddons":[]},"parental":{"kids":true,"maturityCeiling":null}}}}"""))
-        .set("libraries", b("""{"$owner":{}}"""))
+        .set("roster", b("""{"profiles":{
+            "$owner":{"id":"$owner","name":"Owner","owner":true,"deleted":false,"addons":"share_primary","account":{"kind":"local_only"},"settings":{"disabledAddons":[]},"parental":{"kids":true,"maturityCeiling":null}},
+            "$other":{"id":"$other","name":"Other","owner":false,"deleted":false,"addons":"share_primary","account":{"kind":"local_only"},"settings":{"disabledAddons":[]},"parental":{"kids":false,"maturityCeiling":null}}
+        }}"""))
+        .set("libraries", b("""{"$owner":{},"$other":{}}"""))
         .set("nativeSync", b("""{"schemaVersion":5,"scope":"${scope.accountID}","ownerProfileId":"$owner","profiles":{},"addons":{},"libraries":{},"watches":{}}"""))
         .set("hostProfilePreferences", b("""{"$owner":{"id":"$owner","name":"Owner"}}"""))
         .set("nativeHostPreferenceState", raw).encoded()
@@ -142,6 +145,14 @@ class NativeXperienceCatalogSourceTest {
             }
         }
         override fun close() { coordinator.retire(); jobs.coroutineContext[Job]?.cancel(); raw.fill(0) }
+    }
+    @Test fun orphanHostBucketStillFailsEvenWhenEmpty() {
+        val raw = local()
+        val roster = JSONObject(OHJson.utf8(snapshot(raw))).getJSONObject("roster").getJSONObject("profiles")
+        roster.remove(other)
+        val failure = runCatching { NativeHostPreferences.projectProfiles(JSONObject(OHJson.utf8(raw)), JSONObject(), roster) }.exceptionOrNull()
+        assertTrue(failure is IllegalArgumentException)
+        assertEquals("Host preference profile is not in native roster", failure?.message)
     }
     @Test fun rawObservationPreservesOtherProfileAndEqualProgressButNeverSurvivesSameProfileABA() {
         Fixture(local(register(), register())).use { f ->
