@@ -643,8 +643,6 @@ internal class PendingSyncAttempt internal constructor(
     internal val window = ProgressUploadWindow()
     /** Wakes a worker that is only sitting out a playback-progress window when a real edit arrives. */
     internal val urgentWake = Channel<Unit>(Channel.CONFLATED)
-    /** Upload attempts for these edits that finished without an accepted upload. */
-    internal val failedUploads = MutableStateFlow(0)
     /**
      * Held while these edits upload, by the worker or by Sync now, so the two never send them at once.
      * Sync now waits only while it is held; a worker that is merely sleeping leaves it free.
@@ -4764,7 +4762,6 @@ class VortXSyncManager internal constructor(
             ?: return@writer PendingUpload.NOT_OWNED
         val synced = syncUp(lease)
         DiagnosticsLog.log("sync", "upload result=${if (synced) "accepted" else "failed"}")
-        if (!synced) attempt.failedUploads.update { it + 1 }
         if (synced) pendingState.acknowledgeUpload(attempt, runningJob, editGeneration)
         when {
             !synced -> PendingUpload.FAILED
