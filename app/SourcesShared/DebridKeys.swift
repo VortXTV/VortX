@@ -172,6 +172,8 @@ final class DebridKeys: ObservableObject {
         owner = newOwner
         revision &+= 1
         keys = loaded
+        // No TorBox wait outlives the account that began it.
+        TorBoxUsenetWaitBoard.shared.clearAll()
         publishPlaybackAvailability()
         reloadResolvers(capture: capture)
     }
@@ -423,6 +425,8 @@ final class DebridKeys: ObservableObject {
         }
         if let expected { keys[service.rawValue] = expected }
         else { keys.removeValue(forKey: service.rawValue) }
+        // Another TorBox key is another TorBox account: its waits and their final words no longer apply.
+        if service == .torBox { TorBoxUsenetWaitBoard.shared.clearAll() }
         publishPlaybackAvailability()
         revision &+= 1
         // Rebuild the debrid resolvers so a CHANGED key takes effect: the coordinator's lazy warm only
@@ -543,3 +547,12 @@ struct DebridKeysView: View {
     }
 }
 #endif
+
+extension TorBoxUsenetWaitBoard {
+    /// The owner a TorBox wait belongs to: this stay of the bound account on the device. It holds through a
+    /// rebind of the same account and changes on sign-out, an account switch, or the account coming back later.
+    nonisolated static func currentOwner() -> String {
+        let mark = CredentialScopeRegistry.shared.ownerMark()
+        return "\(mark.scope.storageNamespace)#\(mark.epoch)"
+    }
+}

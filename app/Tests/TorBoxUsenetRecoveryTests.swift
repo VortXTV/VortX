@@ -391,33 +391,72 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
 
     @MainActor static func boardCases() async {
         let board = TorBoxUsenetWaitBoard()
+        let a = "owner-a", b = "owner-b"
         let key = TorBoxUsenetWait.key(nzbURL: nzb, knownHash: "Fixture-Hash")
         require(key == "fixture-hash" && TorBoxUsenetWait.key(nzbURL: nzb, knownHash: nil)
                 == TorBoxUsenetResolver.identifier(forNzbURL: nzb), "the board keys a release like the job ledger")
-        let first = board.begin(key)
+        let first = board.begin(key, owner: a)
         let progress = TorBoxUsenetProgress.observe(state: "downloading", progress: 0.4, eta: 60, ready: false)
         first.onUpdate(.progress(progress))
-        for _ in 0..<200 where board.status(key) != .waiting(progress) { await Task.yield() }
-        require(board.status(key) == .waiting(progress) && board.isWaiting(key), "the board shows live progress")
+        for _ in 0..<200 where board.status(key, owner: a) != .waiting(progress) { await Task.yield() }
+        require(board.status(key, owner: a) == .waiting(progress) && board.isWaiting(key, owner: a),
+                "the board shows live progress")
         first.onUpdate(.ready)
-        for _ in 0..<200 where board.status(key) != .ready { await Task.yield() }
-        require(board.status(key) == .ready && !board.isWaiting(key), "the board offers to play when ready")
+        for _ in 0..<200 where board.status(key, owner: a) != .ready { await Task.yield() }
+        require(board.status(key, owner: a) == .ready && !board.isWaiting(key, owner: a), "the board offers to play when ready")
         // A late progress line from the same wait never takes the offer away.
         board.apply(.progress(progress), key: key, token: first.token, sequence: 1)
-        require(board.status(key) == .ready, "an out-of-order progress update cannot replace ready")
+        require(board.status(key, owner: a) == .ready, "an out-of-order progress update cannot replace ready")
+        // Back after the job is ready, or a late end, keeps the offer to play.
+        board.stop(key, owner: a)
+        require(board.status(key, owner: a) == .ready, "Back after ready keeps the offer to play")
+        board.apply(.ended, key: key, token: first.token, sequence: 50)
+        first.onUpdate(.ended)
+        for _ in 0..<200 { await Task.yield() }
+        require(board.status(key, owner: a) == .ready, "an ended wait keeps its final status")
 
-        let second = board.begin(key)
+        let second = board.begin(key, owner: a)
         require(first.token.isStopped && !second.token.isStopped, "a new wait for the same release replaces the old one")
         board.apply(.failed, key: key, token: first.token, sequence: 99)
-        require(board.status(key) == .waiting(nil), "a replaced wait cannot publish")
-        board.stop(key)
-        require(second.token.isStopped && board.status(key) == .stopped, "Back stops waiting and says so")
+        require(board.status(key, owner: a) == .waiting(nil), "a replaced wait cannot publish")
+        board.stop(key, owner: a)
+        require(second.token.isStopped && board.status(key, owner: a) == .stopped, "Back stops waiting and says so")
         board.apply(.ready, key: key, token: second.token, sequence: 5)
-        require(board.status(key) == .stopped, "a stopped wait cannot publish")
-        _ = board.begin(key)
-        board.clear(key)
-        require(board.status(key) == nil && !board.isWaiting(key), "clearing forgets the release")
-        print("PASS the wait board publishes progress and ready, ignores stale waits, stops on Back")
+        require(board.status(key, owner: a) == .stopped, "a stopped wait cannot publish")
+
+        // Still preparing and failed are final too: a later Back never replaces them.
+        for (label, final, shown) in [("still preparing", TorBoxUsenetWait.Update.stillPreparing(progress),
+                                       TorBoxUsenetWaitBoard.Status.stillPreparing(progress)),
+                                      ("failed", .failed, .failed)] {
+            let wait = board.begin(key, owner: a)
+            board.apply(final, key: key, token: wait.token, sequence: 1)
+            board.stop(key, owner: a)
+            require(board.status(key, owner: a) == shown, "Back after \(label) keeps it")
+        }
+        // A wait that ends with no word from TorBox is forgotten, not left spinning.
+        let ending = board.begin(key, owner: a)
+        board.apply(.progress(progress), key: key, token: ending.token, sequence: 1)
+        board.apply(.ended, key: key, token: ending.token, sequence: 2)
+        require(board.status(key, owner: a) == nil && !board.isWaiting(key, owner: a),
+                "a wait that ends without a TorBox verdict is forgotten")
+
+        // Another account never sees, stops or keeps this account's waits.
+        let mine = board.begin(key, owner: a)
+        require(board.status(key, owner: b) == nil && !board.isWaiting(key, owner: b),
+                "another account never sees this account's wait")
+        board.stop(key, owner: b)
+        board.clear(key, owner: b)
+        require(!mine.token.isStopped && board.isWaiting(key, owner: a), "another account cannot stop this account's wait")
+        let theirs = board.begin("other-release", owner: b)
+        require(mine.token.isStopped && board.status(key, owner: a) == nil && board.isWaiting("other-release", owner: b),
+                "a wait under a new account forgets the earlier account's waits")
+        board.clearAll()
+        require(theirs.token.isStopped && board.status("other-release", owner: b) == nil,
+                "a sign-out or key change forgets every wait")
+        _ = board.begin(key, owner: a)
+        board.clear(key, owner: a)
+        require(board.status(key, owner: a) == nil && !board.isWaiting(key, owner: a), "clearing forgets the release")
+        print("PASS the wait board keeps final statuses, forgets ended waits and never shows one account's wait to another")
     }
 
     static func waitCases(session: URLSession) async throws {

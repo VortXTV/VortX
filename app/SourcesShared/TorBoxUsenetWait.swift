@@ -128,6 +128,15 @@ struct TorBoxUsenetWait: Sendable {
         let early: Duration
         let earlyCount: Int
         let later: Duration
+        /// How long a wait rides out failed looks (no connection, a busy or failing TorBox) before it stops looking.
+        let offlineGrace: Duration
+
+        init(early: Duration, earlyCount: Int, later: Duration, offlineGrace: Duration = .seconds(60)) {
+            self.early = early
+            self.earlyCount = earlyCount
+            self.later = later
+            self.offlineGrace = offlineGrace
+        }
 
         static let standard = Schedule(early: .seconds(3), earlyCount: 10, later: .seconds(5))
 
@@ -146,6 +155,9 @@ struct TorBoxUsenetWait: Sendable {
         case stillPreparing(TorBoxUsenetProgress?)
         /// TorBox could not finish the download.
         case failed
+        /// The wait ended without a verdict from TorBox: it was never asked, the connection failed before TorBox
+        /// held a job, the account changed, or the play was cancelled. A screen forgets a wait still showing.
+        case ended
     }
 
     let token: TorBoxUsenetWaitToken
@@ -169,9 +181,13 @@ struct TorBoxUsenetWait: Sendable {
     }
 }
 
-/// Live TorBox usenet waits for the detail screens, by release. A source row shows the progress, and offers to
-/// play once the job is ready, even after the viewer left the page and came back. Process memory only: never
-/// persisted, synced or logged.
+/// Live TorBox usenet waits for the detail screens, by account and release. A source row shows the progress while
+/// the viewer waits, then the wait's final word: ready to play, still preparing, stopped or failed. A final word
+/// stays until the row plays or clears it, so a viewer who comes back to the page still sees it. Back stops the
+/// looks, so a job that finishes after Back is not announced here; selecting the source again finds it ready on
+/// TorBox and plays at once. Each wait belongs to the account that began it (`currentOwner()` in DebridKeys): no
+/// other account sees it, and a wait under another account, a sign-out or a TorBox key change forgets the rest.
+/// Process memory only: never persisted, synced or logged.
 @MainActor final class TorBoxUsenetWaitBoard: ObservableObject {
     static let shared = TorBoxUsenetWaitBoard()
 
@@ -188,70 +204,101 @@ struct TorBoxUsenetWait: Sendable {
         case failed
     }
 
-    @Published private(set) var statuses: [String: Status] = [:]
+    @Published private var statuses: [String: Status] = [:]
+    private var owners: [String: String] = [:]
     private var tokens: [String: TorBoxUsenetWaitToken] = [:]
     private var applied: [ObjectIdentifier: Int] = [:]
 
     init() {}
 
-    func status(_ key: String) -> Status? { statuses[key] }
+    /// The release's status for `owner`, nil when that account has no wait for it.
+    func status(_ key: String, owner: String) -> Status? {
+        owners[key] == owner ? statuses[key] : nil
+    }
 
-    func isWaiting(_ key: String) -> Bool {
-        if case .waiting = statuses[key] { return true }
+    func isWaiting(_ key: String, owner: String) -> Bool {
+        if case .waiting = status(key, owner: owner) { return true }
         return false
     }
 
-    /// Starts waiting for one release and returns the wait to hand to the resolver. A wait already running for the
-    /// same release is replaced: one wait per release on this device.
-    func begin(_ key: String, limit: Duration = TorBoxUsenetWait.standardLimit,
+    /// Starts waiting for one release on `owner`'s behalf and returns the wait to hand to the resolver. A wait
+    /// already running for the same release is replaced: one wait per release on this device. One account uses a
+    /// device at a time, so a wait under another account forgets the earlier account's waits.
+    func begin(_ key: String, owner: String, limit: Duration = TorBoxUsenetWait.standardLimit,
                schedule: TorBoxUsenetWait.Schedule = .standard) -> TorBoxUsenetWait {
-        if let earlier = tokens[key] {
-            applied[ObjectIdentifier(earlier)] = nil
-            earlier.stop()
-        }
+        owners.filter { $0.value != owner }.keys.forEach(forget)
+        forget(key)
         let token = TorBoxUsenetWaitToken()
         tokens[key] = token
+        owners[key] = owner
         statuses[key] = .waiting(nil)
         let order = UpdateOrder()
         return TorBoxUsenetWait(token: token, limit: limit, schedule: schedule) { [weak self] update in
-            let sequence = order.next()
+            guard let sequence = order.next(for: update) else { return }
             Task { @MainActor [weak self] in self?.apply(update, key: key, token: token, sequence: sequence) }
         }
     }
 
-    /// Back: stop waiting for this release. TorBox keeps the job.
-    func stop(_ key: String) {
-        guard let token = tokens[key] else { return }
+    /// Back: stop waiting for this release. TorBox keeps the job. Only a wait still running stops: a final word
+    /// such as ready stays.
+    func stop(_ key: String, owner: String) {
+        guard isWaiting(key, owner: owner), let token = tokens[key] else { return }
         token.stop()
         statuses[key] = .stopped
     }
 
     /// Forget a release once it played or the viewer dismissed its offer. A running wait is stopped first.
-    func clear(_ key: String) {
-        if let token = tokens.removeValue(forKey: key) {
-            applied[ObjectIdentifier(token)] = nil
-            token.stop()
-        }
-        statuses[key] = nil
+    func clear(_ key: String, owner: String) {
+        guard owners[key] == owner else { return }
+        forget(key)
     }
 
-    /// Applies one update from the current, unstopped wait for `key`, in the order the wait sent them.
+    /// Sign-out, an account switch or a TorBox key change: stop and forget every wait.
+    func clearAll() {
+        Set(owners.keys).union(tokens.keys).forEach(forget)
+    }
+
+    /// Applies one update from the current, unstopped wait for `key`, in the order the wait sent them. Only a
+    /// waiting row moves on: a final word stays, and a wait that ended without one is forgotten.
     func apply(_ update: TorBoxUsenetWait.Update, key: String, token: TorBoxUsenetWaitToken, sequence: Int) {
         guard tokens[key] === token, !token.isStopped,
               sequence > applied[ObjectIdentifier(token), default: 0] else { return }
         applied[ObjectIdentifier(token)] = sequence
+        guard case .waiting = statuses[key] else { return }
         switch update {
         case .progress(let progress): statuses[key] = .waiting(progress)
         case .ready: statuses[key] = .ready
         case .stillPreparing(let progress): statuses[key] = .stillPreparing(progress)
         case .failed: statuses[key] = .failed
+        case .ended: forget(key)
         }
     }
 
-    /// Numbers a wait's updates as it sends them, so a late hop to the main actor cannot undo a newer one.
+    private func forget(_ key: String) {
+        if let token = tokens.removeValue(forKey: key) {
+            applied[ObjectIdentifier(token)] = nil
+            token.stop()
+        }
+        owners[key] = nil
+        statuses[key] = nil
+    }
+
+    /// Numbers a wait's updates as it sends them, so a late hop to the main actor cannot undo a newer one. An end
+    /// after the wait's final word adds nothing and is dropped here, so it can never overtake that word.
     private final class UpdateOrder: @unchecked Sendable {
         private let lock = NSLock()
         private var last = 0
-        func next() -> Int { lock.withLock { last += 1; return last } }
+        private var settled = false
+        func next(for update: TorBoxUsenetWait.Update) -> Int? {
+            lock.withLock {
+                switch update {
+                case .progress: break
+                case .ended: if settled { return nil }; settled = true
+                case .ready, .stillPreparing, .failed: settled = true
+                }
+                last += 1
+                return last
+            }
+        }
     }
 }
