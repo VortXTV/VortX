@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.sources.ResolvedPin
@@ -80,6 +81,15 @@ class SourceListModel(
     private var communityJs: CommunityJsProviderSource? = null
     private var job: Job? = null
     private var publishedSignature: Signature? = null
+    @Volatile private var comparison: VortxRankingShadow.Input? = null
+
+    internal fun comparePublishedOrder(state: SourceListState, current: () -> Boolean) {
+        val input = comparison ?: return
+        if (input.displayed !== state.groups) return
+        VortxRankingShadow.shared.compare(scope, input) {
+            comparison === input && _state.value === state && current()
+        }
+    }
 
     /// The view-owned ranking inputs the assembly needs, the Kotlin analogue of Apple's `Context` struct.
     /// [prefs] is the FROZEN [SourcePrefsSnapshot] the off-thread rank reads (never a live store); [contentId]
@@ -204,6 +214,7 @@ class SourceListModel(
         val tb = torbox ?: return
         val sing = singularity ?: return
         val js = communityJs
+        val compareOwner = if (VortxRankingShadow.shared.enabled()) PlaybackOwnerEpoch.capture() else null
         val ctx = context.value
         val raw = rawGroups.value
         val media = mediaServerGroups.value
@@ -240,13 +251,19 @@ class SourceListModel(
 
         // The repository has already attached any authorized pool rows to raw. A second frontend snapshot
         // carries no repository binding authority and must never be merged into the live list.
-        val assembled = assemble(raw, torboxSnapshot.streams, emptyList(), jsSnapshot.streams, media, ctx, releases).copy(
+        var eligible: List<StreamGroup>? = null
+        val assembled = assemble(raw, torboxSnapshot.streams, emptyList(), jsSnapshot.streams, media, ctx, releases,
+            onEligible = if (compareOwner != null) { groups -> eligible = groups } else null,
+        ).copy(
             torboxEpoch = torboxSnapshot.epoch,
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
             rawGroupsHash = raw.hashCode(),
             mediaServerGroupsHash = media.hashCode(),
         )
+        comparison = if (compareOwner == null) null else eligible?.takeIf(VortxRankingShadow::bounded)?.let {
+            VortxRankingShadow.Input(it, assembled.groups, ctx.streamId != null, compareOwner)
+        }
         _state.value = assembled
     }
 
@@ -327,6 +344,7 @@ class SourceListModel(
             mediaServerGroups: List<StreamGroup>,
             ctx: Context,
             releases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY,
+            onEligible: ((List<StreamGroup>) -> Unit)? = null,
         ): SourceListState {
             // Repository-authorized pool groups already travel in raw and remain visible. Contribution
             // eligibility is a separate boundary below, so displaying raw cannot recapture pooled rows.
@@ -346,6 +364,7 @@ class SourceListModel(
             )
 
             assembled = displayGroups(assembled, ctx)
+            onEligible?.invoke(assembled)
 
             // Install the frozen snapshot so tiers()/resolutionOptions() (which read the installed reading) and
             // the explicit-prefs rankedGroups()/best() all rank against the SAME frozen copy, never a live

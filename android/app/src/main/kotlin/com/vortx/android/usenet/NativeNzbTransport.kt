@@ -1,6 +1,8 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.engine.OHJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -50,6 +52,7 @@ internal class NativeNzbTransport(
         .callTimeout(40, TimeUnit.SECONDS).build(),
     /** How much of a release the engine may download ahead to disk (null: leave the engine default). */
     private val diskAllowance: () -> Long? = { null },
+    private val segmentHealthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
 ) {
     private val client = client.newBuilder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
     /**
@@ -124,6 +127,7 @@ internal class NativeNzbTransport(
         val payload = selection.appendTo(JSONObject().put("servers", JSONArray(providers)).put("nzbUrls", JSONArray(urls)))
         val admission = { isCurrent() && (playbackIsCurrent?.invoke() ?: true) }
         var operation: Operation? = null
+        var missingParts: Int? = null
         try {
             // Keep the operation lease even if withContext discards a late return on cancellation.
             return withTimeout(timeoutMs) {
@@ -141,6 +145,8 @@ internal class NativeNzbTransport(
                     checkCurrent(admission)
                     val owned = Operation(base, UUID.randomUUID().toString(), playbackIsCurrent ?: isCurrent).also { operation = it }
                     payload.put("operationId", owned.id)
+                    val requestHealth = segmentHealthEnabled() && advertisesSegmentHealth(capability.second)
+                    if (requestHealth) payload.put("segmentHealth", true)
                     val response = request(Request.Builder().url("$base/nzb/create")
                         .post(payload.toString().toRequestBody("application/json".toMediaType())).build(), timeoutMs)
                     releaseSink?.let { sink -> runCatching { sink(releaseReport(response.first, response.second)) } }
@@ -159,8 +165,16 @@ internal class NativeNzbTransport(
                     // Rust keys are opaque random lowercase hex. Never accept another URL or path from the response.
                     if (key == null || !key.matches(Regex("[a-f0-9]{32}"))) throw unavailable("invalid_key")
                     DiagnosticsLog.log("usenet", "native_create result=ready servers=${providers.size} mirrors=${urls.size}")
+                    if (requestHealth) missingParts = selectedMissingParts(response.second)
                     checkCurrent(admission)
                     NativeNzbPlayback("$base/nzb/stream?key=$key", owned)
+                }
+            }.also {
+                // Publish only after a successful return through both cancellation boundaries.
+                val count = missingParts
+                if (count != null && segmentHealthEnabled() && admission() &&
+                    currentCoroutineContext().isActive && operation?.isOpen == true) {
+                    DiagnosticsLog.log("usenet", "selected_media missingParts=$count")
                 }
             }
         } catch (_: TimeoutCancellationException) {
@@ -230,6 +244,7 @@ internal class NativeNzbTransport(
     private inner class Operation(private val base: String, val id: String,
         playbackIsCurrent: () -> Boolean) : AutoCloseable {
         private val closed = AtomicBoolean(false)
+        val isOpen: Boolean get() = !closed.get()
         private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         init {
             liveOperations += this
@@ -453,6 +468,19 @@ internal class NativeNzbTransport(
                 posts = (0 until posts.length()).map { releaseOutcome(posts.opt(it), fromPosts = true) },
             )
         }
+
+        /** Optional, versioned evidence. Keep JSON types and duplicate keys visible to validation. */
+        private fun advertisesSegmentHealth(raw: String): Boolean = runCatching {
+            OHJson.integer(OHJson.Obj(raw.toByteArray()).raw("segmentHealth")) == 1L
+        }.getOrDefault(false)
+
+        private fun selectedMissingParts(raw: String): Int? = runCatching {
+            val response = OHJson.Obj(raw.toByteArray())
+            if ("error" in response.keys) return@runCatching null
+            val health = response.obj("segmentHealth")
+            if (health.keys != setOf("missingParts")) return@runCatching null
+            OHJson.integer(health.raw("missingParts")).takeIf { it in 1L..Int.MAX_VALUE }?.toInt()
+        }.getOrNull()
 
         fun advertisesDiskPreload(raw: String): Boolean =
             runCatching { JSONObject(raw).optBoolean("diskPreload", false) }.getOrDefault(false)

@@ -18,6 +18,7 @@ import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
 import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
 import com.vortx.android.engine.SourceListModel
+import com.vortx.android.engine.VortxRankingShadow
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.engine.withBingeTransport
@@ -604,6 +605,14 @@ class DetailViewModel(
     }
     private val trackPrefs = TrackPreferencesStore(app)
     private val sourceRequestFence = SourceRequestFence(sourceSticky.currentProfileId())
+    private var comparisonAccess: Pair<Long, Any>? = null
+
+    private fun currentComparisonAccess(token: SourceRequestFence.Token): Any? {
+        if (!VortxRankingShadow.shared.enabled()) return null
+        val store = ProfileStore.sharedOrNull() ?: return null
+        return store.pickerRoster.value?.comparisonAccess(store.profiles, store.active, store.needsPicker, token.profileId)
+    }
+
     private val sourcePublicationBridge = SourceIndexPublicationBridge(repo::isSourcePoolPublicationCurrent)
     private val sourceSwitchCommitGate = PlayerSourceSwitchCommitGate()
     private var sourceLoadJob: Job? = null
@@ -972,7 +981,22 @@ class DetailViewModel(
                     ) &&
                     sourceRequestFence.accepts(token, sourceSticky.currentProfileId())
                 ) {
-                    _streams.value = UiState.Success(sourcePublicationBridge.visibleGroups(token, st.groups))
+                    val visible = sourcePublicationBridge.visibleGroups(token, st.groups)
+                    _streams.value = UiState.Success(visible)
+                    val access = comparisonAccess
+                    if (visible === st.groups && access != null && access.first == token.generation) {
+                        // StateFlow keeps its existing instance when the immediate paint was already equal.
+                        val shown = _streams.value
+                        sourceModel.comparePublishedOrder(st) {
+                            sourcesReady && _streams.value === shown && isRouteAdmissionCurrent() &&
+                                currentComparisonAccess(token) === access.second &&
+                                sourceRequestFence.accepts(token, sourceSticky.currentProfileId()) &&
+                                acceptsDetailSourceSelection(
+                                    DetailSourceSelectionRevision(st.requestGeneration, _sourceAudioLanguageHint.value),
+                                    sourceSelectionRevision,
+                                ) && sourcePublicationBridge.visibleGroups(token, st.groups) === st.groups
+                        }
+                    }
                 }
             }
         }
@@ -1148,6 +1172,8 @@ class DetailViewModel(
         } else {
             sourceRequestFence.begin(profileId, episodeId)
         }
+        // Bind only a fresh load. A re-rank, restored context or prepared handoff cannot re-authorize old rows.
+        comparisonAccess = currentComparisonAccess(token)?.let { token.generation to it }
         sourcePublicationBridge.clear()
         sourceSelectionRevision = DetailSourceSelectionRevision(token.generation, _sourceAudioLanguageHint.value)
         // Install the witness before launch: an immediate cached source update may not suspend.

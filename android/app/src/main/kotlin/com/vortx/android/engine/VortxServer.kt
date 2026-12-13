@@ -40,10 +40,10 @@ object VortxServer {
     private const val TAG = "VortxServer"
 
     /// The kill-switch flag key, in the app's flat `vortx.*` settings namespace (the same
-    /// `vortx_settings` file every other streaming preference lives in, mirroring
-    /// [VortxRankingShadow.FLAG_KEY]). DEFAULT ON: with the server absent a raw torrent could
-    /// only ever throw, so serving it is a strict improvement; the flag exists so the lane can
-    /// be killed remotely-by-settings without a build if the in-process server misbehaves.
+    /// `vortx_settings` file every other streaming preference lives in). DEFAULT ON: with the
+    /// server absent a raw torrent could only ever throw, so serving it is a strict improvement;
+    /// the flag exists so the lane can be killed remotely-by-settings without a build if the
+    /// in-process server misbehaves.
     const val FLAG_KEY = "vortx.engine.torrentStreaming"
 
     /// The server data root, a subdir of the app CACHE dir: settings.json, the piece cache, and
