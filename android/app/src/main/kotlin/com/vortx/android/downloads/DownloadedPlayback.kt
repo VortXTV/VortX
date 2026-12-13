@@ -99,7 +99,8 @@ internal suspend fun downloadedTitleAvailability(
     if (!PlaybackOwnerEpoch.isCurrent(token) || policy?.witness?.isCurrent() == false) return DownloadedTitleAvailability()
     val permitted = local.filter { policy == null || it.playbackContext(owner) in policy.permitted }
     return DownloadedTitleAvailability(
-        records = permitted.distinctBy { Triple(it.videoId, it.season, it.episode) }
+        records = ServerDownloads.implicitCopies(permitted, sameTitle = true)
+            .distinctBy { Triple(it.videoId, it.season, it.episode) }
             .sortedWith(compareBy({ it.season }, { it.episode }, { it.videoId })),
         allowsMetadataFallback = policy?.let { !it.restricted } ?: (ProfileStore.sharedOrNull()?.activeIsKids != true),
     )
@@ -139,7 +140,8 @@ internal data class ContinueWatchingDownloadTarget(
 ) {
     fun matches(record: DownloadRecord): Boolean =
         record.state == DownloadState.COMPLETED && record.contentId == contentId && record.type == type.id &&
-            record.videoId == videoId && record.season == season && record.episode == episode
+            record.videoId == videoId && record.season == season && record.episode == episode &&
+            ServerDownloads.visible(record)
 }
 
 internal fun continueWatchingDownloadTarget(item: MetaItem): ContinueWatchingDownloadTarget? {
@@ -230,7 +232,7 @@ internal fun immediateDownloadedSuccessor(
             it.episode == episode + 1 && it.state == DownloadState.COMPLETED && it.videoId != current.videoId
     }
     if (coordinate.map { it.videoId }.distinct().size != 1) return null
-    return coordinate.firstOrNull(isAvailable)
+    return ServerDownloads.implicitCopies(coordinate).firstOrNull(isAvailable)
 }
 
 internal fun playableDownloadResumeMs(offsetMs: Long, durationMs: Long): Long {
@@ -249,7 +251,7 @@ internal fun isDownloadedPlaybackAdmissionCurrent(playable: Playable): Boolean {
     val admission = playable.downloadedPlaybackAdmission ?: return false
     return playable.playbackContext == admission.target && isDownloadedPlaybackOwnerCurrent(playable) &&
         admission.policyWitness?.isCurrent() != false &&
-        admission.rollover?.isCurrent(DownloadStore.records.value) != false
+        admission.rollover?.isCurrent(ServerDownloads.visibleRows(DownloadStore.records.value)) != false
 }
 
 internal suspend fun openDownloadedPlayback(
@@ -275,7 +277,8 @@ private suspend fun openDownloadedPlaybackWithResume(
         refreshSeasonBoundaryOnMount) ?: return null
     val bound = local.playbackContext ?: return null
     val native = nativeDownloads(context)
-    val resume = if (native != null) {
+    // Shared title history has no proof of the saved cut.
+    val resume = if (record.serverOriginal != null) 0L else if (native != null) {
         native.downloadedResumePositionMs(bound, ownerToken)
     } else if (!owner.usesEngineHistory) {
         val entry = ProfileStore.sharedOrNull()?.watch?.get(bound.contentId)
@@ -334,7 +337,7 @@ internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): 
     if (!isDownloadedPlaybackOwnerCurrent(ended) || !ended.url.startsWith("file:")) return null
     if (readDownloadedAdmission(context, current, admission.recordId, admission.ownerToken) == null) return null
     val (next, rollover) = withContext<Pair<DownloadRecord, DownloadedRollover?>?>(Dispatchers.IO) {
-        val records = DownloadStore.records.value
+        val records = ServerDownloads.visibleRows(DownloadStore.records.value)
         val origin = records.firstOrNull { it.id == admission.recordId } ?: return@withContext null
         if (origin.state != DownloadState.COMPLETED || origin.playbackContext(current.owner) != current ||
             !DownloadStore.matchesManagedFileUri(origin, ended.url)) return@withContext null
@@ -343,7 +346,7 @@ internal suspend fun nextDownloadedPlayback(context: Context, ended: Playable): 
         }?.let { return@withContext it to null }
         val boundary = origin.seasonBoundary?.takeIf { it.matchesOrigin(origin) } ?: return@withContext null
         if (records.any(boundary::contradicts)) return@withContext null
-        val successor = records.firstOrNull {
+        val successor = ServerDownloads.implicitCopies(records).firstOrNull {
             boundary.matchesNext(it) && DownloadStore.completedPlaybackFile(it) != null
         } ?: return@withContext null
         successor to DownloadedRollover(DownloadedSeasonFile(origin), DownloadedSeasonFile(successor), boundary)
@@ -366,7 +369,7 @@ internal suspend fun refreshDownloadedPlaybackAdmission(context: Context, playab
         val record = DownloadStore.record(admission.recordId) ?: return@withContext false
         record.playbackContext(target.owner) == target && DownloadStore.completedPlaybackFile(record) != null &&
             DownloadStore.matchesManagedFileUri(record, playable.url) &&
-            admission.rollover?.isCurrent(DownloadStore.records.value) != false
+            admission.rollover?.isCurrent(ServerDownloads.visibleRows(DownloadStore.records.value)) != false
     }
     if (!exists) return null
     val current = readDownloadedAdmission(context, target, admission.recordId, admission.ownerToken) ?: return null

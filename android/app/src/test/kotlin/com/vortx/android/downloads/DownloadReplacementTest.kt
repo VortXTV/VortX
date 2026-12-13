@@ -85,6 +85,8 @@ class DownloadReplacementTest {
         assertNull(DownloadReplacement.swap(rows, failed, replacement.copy(localFilename = failed.localFilename)))
         assertNull(DownloadReplacement.swap(rows, failed, replacement.copy(episode = 3)))
         assertNull(DownloadReplacement.swap(rows, failed, replacement.copy(bytesDone = 1)))
+        assertNull(DownloadReplacement.swap(rows, failed, replacement.copy(
+            remoteURL = "https://media.invalid/$filename?X-Plex-Token=fixture")))
         assertNull(DownloadReplacement.swap(rows, failed, replacement.copy(representationETag = "\"old\"")))
         assertNull(DownloadReplacement.swap(rows + failed.copy(id = "other", state = DownloadState.COMPLETED), failed, replacement))
         assertNull(DownloadReplacement.swap(rows + failed.copy(id = "other", videoId = "changed-id",
@@ -141,6 +143,7 @@ class DownloadReplacementTest {
             source.copy(communityJsTransport = true), source.copy(externalUrl = "handoff"),
             source.copy(nativePlaybackToken = null), source.copy(sourceInstallation = null),
             source.copy(url = failed.remoteURL), source.copy(url = "file:///private/$filename"),
+            source.copy(url = "https://media.invalid/$filename?X-Plex-Token=fixture"),
             source.copy(url = "http://127.0.0.1/$filename"), source.copy(url = "https://media.invalid/file.m3u8"),
             source.copy(requestHeaders = mapOf("Range" to "bytes=50-")),
         ).forEachIndexed { index, candidate -> assertNull("Case $index", DownloadReplacement.fileName(failed, candidate)) }

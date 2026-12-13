@@ -709,7 +709,7 @@ fun SettingsScreen(
     }
     // Live download count + size, recomputed when the index changes rather than sampled once, so the row tracks a
     // transfer that finishes while Settings is open.
-    val downloadRecords by DownloadStore.records.collectAsStateWithLifecycle()
+    val downloadRecords = com.vortx.android.downloads.visibleDownloads()
     val downloadsValue = if (downloadRecords.isEmpty()) {
         "None"
     } else {

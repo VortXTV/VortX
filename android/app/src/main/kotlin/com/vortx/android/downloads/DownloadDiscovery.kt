@@ -31,6 +31,8 @@ internal object DownloadDiscovery {
         lookup: suspend () -> Result<Playable>,
     ): Result<Playable>? {
         if (!isCurrent()) return null
+        if (ServerDownloads.requiresConsent(source))
+            return Result.failure(IllegalStateException(ServerDownloads.UNAVAILABLE))
         fun installation() = groups().asSequence().filter { source in it.streams }
             .map { it.sourceInstanceId }.distinct().singleOrNull()
         val instance = installation() ?: return null
@@ -46,7 +48,7 @@ internal object DownloadDiscovery {
             val cloud = source.isUsenet && playable.url.toHttpUrlOrNull()?.let {
                 it.isHttps && it.username.isEmpty() && it.password.isEmpty() && NativeNzbInputs.permittedHost(it.host)
             } == true
-            if ((source.isUsenet && !cloud) ||
+            if (ServerDownloads.reserved(playable.url, playable.headers) || (source.isUsenet && !cloud) ||
                 (lease != null && !(cloud && NativeNzbRouting.isCloudPlaceholder(lease, playable.url)))) {
                 Result.failure(IllegalStateException(
                     "This source needs a playback session. Choose a direct file or a cloud link to download."))
