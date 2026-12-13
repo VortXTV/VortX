@@ -65,6 +65,15 @@ for (const file of ['app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideVi
   check(watch.includes('.watchReminder(reminder'), `${file} opens the channel before the reminder is used up`);
 }
 
+// The Previous chip on Apple TV pushes a value that stays put. Opening the previous channel files it in the
+// recents, which makes the other channel the previous one; a link whose page is built from the previous channel
+// would then swap the page it pushed for the channel the viewer just left.
+const tv = read('app/SourcesTV/LiveView.swift');
+const previous = slice(slice(tv, '    private var chips: some View {', '\n    }\n'), 'if let key = live.previousKey', '.accessibilityLabel(');
+check(!previous.includes('NavigationLink'), 'the Previous chip is not a link built from the previous channel');
+check(previous.includes('Button { open(previous) }'), 'the Previous chip opens its channel through the one value route');
+check(tv.includes('.navigationDestination(item: $opened)'), 'the value route pushes the channel it was given');
+
 if (failures.length) {
   for (const failure of failures) console.error('FAIL ' + failure);
   process.exit(1);
