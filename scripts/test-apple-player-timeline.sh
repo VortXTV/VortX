@@ -33,6 +33,7 @@ if [[ "${1:-}" == "--prepare-only" ]]; then
 fi
 xcrun swiftc -swift-version 6 -O -parse-as-library \
   "$timeline_test_dir/timeline.swift" app/Sources/Player/SkipSegments.swift \
+  app/SourcesShared/PlayerTimeLabel.swift app/Sources/Player/PlayerTimeChrome.swift \
   app/SourcesShared/GlassStyle.swift app/SourcesShared/Theme.swift app/SourcesShared/ThemeManager.swift app/SourcesShared/SeekBarStyle.swift \
   app/SourcesShared/ChipButtonStyle.swift app/SourcesShared/SkipEditPolicy.swift \
   app/SourcesShared/VisualEffects.swift app/SourcesShared/ReducedMotion.swift \

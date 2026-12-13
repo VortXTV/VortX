@@ -82,7 +82,10 @@ check.require(
     "episode loading and playback recovery publish status announcements"
 )
 
-let catcher = section(player, from: "private struct RemoteCatcher", to: "private extension") ?? String(player.suffix(20_000))
+// The catcher runs to the end of the file when no private extension follows it; a fixed-size tail of the file
+// stopped covering it once the catcher grew.
+let catcher = section(player, from: "private struct RemoteCatcher", to: "private extension")
+    ?? player.range(of: "private struct RemoteCatcher").map { String(player[$0.lowerBound...]) } ?? ""
 check.require(
     catcher.contains("ActionAccessibilityElement: UIAccessibilityElement")
         && catcher.contains("override func accessibilityActivate() -> Bool")

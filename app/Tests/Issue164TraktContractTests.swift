@@ -83,8 +83,9 @@ struct Issue164TraktContractTests {
                 "iOS and macOS Home must consume the selected Trakt source and local catalog artwork")
 
         // Blocker 2: the offset printed on a Trakt card is the direct player's start offset.
-        require(occurrences(of: "startAtSeconds: item.resumeSeconds", in: tvHome) == 2,
-                "both tvOS direct-resume branches must pass the displayed card offset")
+        require(occurrences(of: "startAtSeconds: startAt)", in: tvHome) == 2
+                    && tvHome.contains("let startAt: Double? = startsUpNext ? nil : item.resumeSeconds"),
+                "both tvOS direct-resume branches must pass the displayed card offset (Up next starts its own episode)")
         require(iosHome.contains("if let displayed = item.resumeSeconds"),
                 "iOS direct resume must prefer the displayed card offset")
 

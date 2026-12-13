@@ -551,6 +551,8 @@ struct TVPlayerView: View {
         candidates: SubtitleCandidateCheck(diagnose: SubtitleTimingGates.diagnose))
     /// The automatic attempt the player runs for the timing coordinator, so the next pick can cancel it.
     @State private var subtitleTimingAttemptRequest: UInt64?
+    /// The line picker's search, typed on the system keyboard: Apple TV has no search box to focus (design S3).
+    @State private var lineSearchEntry: RemoteCatcher.TextEntry?
     @State private var subFingerprint: String?
     @State private var subFingerprintKey = ""
     @State private var showOptions = false             // options panel (audio / subtitles / aspect / episodes)
@@ -892,6 +894,10 @@ struct TVPlayerView: View {
     @State private var sleepAtEpisodeEnd = false          // stop at episode end instead of auto-advancing
     @State private var sleepTask: Task<Void, Never>? = nil
     @AppStorage("stremiox.seekStep") private var seekStep = "10"   // skip step in seconds ("10"/"15"/"30"), shared with iOS
+    /// What the label beside the progress bar shows (Total, Time left or Ends at) and whether the bar shows the
+    /// time of day. Device-local keys shared with iPhone, iPad, Mac, Android and the web (PlayerTimeLabel.swift).
+    @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+    @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
     private var seekStepSeconds: Double { Double(seekStep) ?? 10 }
     @State private var apiSkipCandidates: [SegmentCandidate] = []   // crowd-sourced spans for the current title
@@ -1108,6 +1114,11 @@ struct TVPlayerView: View {
     @State private var playSpeed = 1.0                  // mpv playback speed (sticky for the session)
     private let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     @State private var showStats = false                // live playback info overlay
+    /// The game controller buttons the focus engine leaves free (Start, the triggers, the shoulders, X, Y and
+    /// Select), started and stopped with the player. Nothing arrives while the controller switch is off.
+    @State private var gameController = GameControllerInput(context: .player)
+    /// Drops the remote press tvOS also makes of a pad's Menu or Options press, so that press acts once.
+    @State private var controllerEcho = PlayerControllerRemoteEchoGate()
     @State private var statsRows: [(String, String)] = []
     @State private var showStreamQR = false             // QR overlay sharing the playing link to a phone
     @State private var showWatchParty = false
@@ -1153,7 +1164,7 @@ struct TVPlayerView: View {
     }
 
     /// Which on-screen control is currently highlighted (driven by remote left/right, not SwiftUI focus).
-    private enum Control: Hashable { case close, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit }
+    private enum Control: Hashable { case close, timeLabel, scrub, restart, back, play, fwd, audio, subs, aspect, playback, prev, next, episodes, chapters, sources, quality, settings, skipEdit }
     private enum PanelKind: String { case audio, audioSettings, subtitles, subtitleSettings, subtitleLanguage, aspect, playback, episodes, chapters, sources, sourceAudio, quality, playerSettings, engine, sleep, skipEditor, queue, queueItem }
     @State private var queueSelectedEntryID: UUID?
     @State private var selected: Control = .play
@@ -1241,7 +1252,7 @@ struct TVPlayerView: View {
             // repeats and callbacks instead of leaving its exclusive UIKit focus lock above the panel.
             if !showWatchParty {
             RemoteCatcher(
-                onPress: { handlePress($0) },
+                onPress: { handleRemotePress($0) },
                 onKeyboardAction: handlePlayerKeyboardAction,
                 onSwipe: { if !showWatchParty { noteInteraction(); if !stillWatching && !showStreamQR { showControls() } } },
                 accessibilityItems: remoteAccessibilityItems,
@@ -1250,7 +1261,10 @@ struct TVPlayerView: View {
                 onAccessibilityFocus: remoteAccessibilityFocus,
                 onAccessibilityActivate: remoteAccessibilityActivate,
                 onAccessibilityAdjust: remoteAccessibilityAdjust,
-                onAccessibilityEscape: { handlePress(.menu) }
+                onAccessibilityEscape: { handlePress(.menu) },
+                textEntry: timingLinePicker == nil ? nil : lineSearchEntry,
+                onTextEntryChange: { lineSearchTyped($0) },
+                onTextEntryEnd: { lineSearchEnded($0) }
             )
             }
 
@@ -1318,6 +1332,7 @@ struct TVPlayerView: View {
             firstFrameCover.beginPresentation()
             if downloadedPlayback != nil { downloadProfileID = ProfileStore.shared.activeID }
             VXProbeState.shared.setRoute("player")
+            startGameController()
             // #130 mitigation: hold a short background assertion while a loopback (torrent) stream plays, so a
             // quick app-switch away does not immediately suspend us and tear down the server listener. No-op
             // for direct/debrid URLs; the in-node rebind is the real recovery for the long-background case.
@@ -2153,6 +2168,7 @@ struct TVPlayerView: View {
     /// Player teardown on disappear. Kept out of the view's modifier chain so the type checker
     /// checks it on its own instead of as part of one very large expression.
     private func handlePlayerDisappear() {
+        stopGameController()
         invalidateWatchParty()
         embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
         embeddedContributionTask?.cancel(); embeddedContributionTask = nil
@@ -2165,7 +2181,7 @@ struct TVPlayerView: View {
         VortXSyncManager.shared.releasePlaybackProgressUploads(
             owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
-        invalidateNextEpisodePreparation(reason: "player view disappeared")
+        invalidateNextEpisodePreparation(reason: "player view disappeared", keepPersistedPick: true)
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
         hideTask?.cancel(); loadTimeout?.cancel(); recoveryDeadline?.cancel(); autoRetryTask?.cancel(); skipFetchTask?.cancel(); stallWatchdog?.cancel(); avStartWatchdog?.cancel(); avPostReplacementFirstFrameDeadline?.cancel(); libmpvResumeWatchdog?.cancel(); clearPostFrameResumeSeekWatchdog(); avToMPVHandoffTask?.cancel(); engineNoteTask?.cancel(); trickplayCaptureTimer?.cancel(); sleepTask?.cancel(); terminalAdvanceDeadlineTask?.cancel()
@@ -3168,10 +3184,7 @@ struct TVPlayerView: View {
             if !isRepeat { handlePress(.playPause) }
             return true
         }
-        guard hasStartedPlaying, !loadFailed, !refinding, !showOptions, !showStreamQR,
-              !stillWatching, !scrubbing, !switchingEpisode, pendingAdvance == nil,
-              supersededAdvance == nil, !hasUncommittedIssuedMedia,
-              coordinator.player?.activeLoadToken != nil else { return false }
+        guard acceptsPlayerCommand() else { return false }
         if isRepeat && !action.repeats { return true }
         switch action {
         case .subtitles:
@@ -3213,6 +3226,113 @@ struct TVPlayerView: View {
         }
         noteInteraction()
         return true
+    }
+
+    /// When a keyboard or controller command may act: playback has started and nothing else has the remote.
+    /// `withPanel` lets a controller's panel buttons act over an open panel, to move on from it or close it.
+    private func acceptsPlayerCommand(withPanel: Bool = false) -> Bool {
+        hasStartedPlaying && !loadFailed && !refinding && (withPanel || !showOptions) && !showStreamQR &&
+            !stillWatching && !scrubbing && !switchingEpisode && pendingAdvance == nil &&
+            supersededAdvance == nil && !hasUncommittedIssuedMedia &&
+            coordinator.player?.activeLoadToken != nil
+    }
+
+    /// Every Siri Remote press arrives here first. tvOS also turns a game controller's Menu (and on some pads
+    /// Options) press into a remote press, which would act a second time after the pad button already did; that
+    /// copy is dropped. With the controller switch off nothing is read and every press goes straight through.
+    private func handleRemotePress(_ type: UIPress.PressType) {
+        let press: PlayerControllerRemotePress
+        switch type {
+        case .select: press = .select
+        case .menu: press = .menu
+        case .playPause: press = .playPause
+        default: press = .direction
+        }
+        guard controllerEcho.admitsRemotePress(press, controllerEnabled: gameController.isEnabled,
+                                               padMenuButtonDown: PlayerControllerPad.menuButtonDown(),
+                                               now: ProcessInfo.processInfo.systemUptime) else { return }
+        handlePress(type)
+    }
+
+    // MARK: - Game controller (the buttons the focus engine leaves to the player)
+
+    private func startGameController() {
+        gameController.onAction = { handleControllerAction($0) }
+        gameController.start()
+    }
+
+    private func stopGameController() {
+        gameController.stop()
+        gameController.onAction = nil
+    }
+
+    /// One controller action (ControllerActionTable, player context). A, B and the D-pad never arrive here on
+    /// Apple TV: the focus engine sends them as remote presses. Everything else runs a command the player already
+    /// has, with the same checks as the keyboard and the remote.
+    private func handleControllerAction(_ event: ControllerInputEvent) {
+        guard !leftPlayback, !showWatchParty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard controllerEcho.admitsPadAction(event.button, now: now) else { return }
+        noteInteraction()   // any controller press is presence, like a remote press
+        switch PlayerControllerCommand.command(for: event, on: .appleTV) {
+        case .keyboard(let action):
+            _ = handlePlayerKeyboardAction(action, isRepeat: event.isRepeat)
+        case .skip(let steps):
+            guard acceptsPlayerCommand(), isSeekable, !isCurrentLiveStream, duration.isFinite, duration > 0 else { return }
+            let delta = seekStepSeconds * Double(steps)
+            // With the bar hidden the time pill shows the skip, as for the remote's left and right.
+            if controlsHidden { hiddenSeek(delta) } else { seek(delta) }
+        case .shoulder(let direction):
+            controllerShoulder(direction, isRepeat: event.isRepeat)
+        case .panel(let target):
+            guard !event.isRepeat else { return }
+            controllerPanel(target)
+        case .none:
+            break
+        }
+    }
+
+    /// LB and RB: the previous or next chapter like a disc player, else the previous or next episode.
+    private func controllerShoulder(_ direction: ControllerShoulder.Direction, isRepeat: Bool) {
+        guard !isRepeat, acceptsPlayerCommand() else { return }
+        let episodes = downloadedPlayback == nil ? episodeControlAvailability : (previous: false, next: false)
+        let chapters = isSeekable && hasChapters ? (coordinator.player?.chapters() ?? []).map(\.start) : []
+        switch ControllerShoulder.resolve(direction: direction, position: currentTime, chapters: chapters,
+                                          hasPreviousEpisode: episodes.previous, hasNextEpisode: episodes.next,
+                                          isLive: isCurrentLiveStream) {
+        case .chapter(let seconds):
+            issueSeek(to: seconds, reason: "chapter")
+            flashControls()
+        case .episode:
+            _ = handlePlayerKeyboardAction(direction == .previous ? .previousEpisode : .nextEpisode, isRepeat: false)
+        case .none:
+            break
+        }
+    }
+
+    /// X moves from Subtitles to Audio to closed, Y opens and closes Sources. Never over another panel or tool.
+    private func controllerPanel(_ target: PlayerControllerPanel) {
+        guard acceptsPlayerCommand(withPanel: true), timingLinePicker == nil, subtitleTiming.earTool == nil else { return }
+        switch PlayerControllerPanels.step(for: target, showing: controllerShowing,
+                                           hasAudioChoices: !audioTracks.isEmpty, hasOtherSources: hasAlternateSources) {
+        case .openSubtitles: openPanel(.subtitles)
+        case .openAudio: openPanel(.audio)
+        case .openSources: openPanel(.sources)
+        case .close: closePanel()
+        case .openInfo: togglePlaybackInfo()
+        case .none: break
+        }
+    }
+
+    /// The open panel as the controller's panel buttons see it. A settings page inside a panel counts as it.
+    private var controllerShowing: PlayerControllerShowing {
+        guard showOptions else { return .nothing }
+        switch panelKind {
+        case .subtitles, .subtitleSettings, .subtitleLanguage: return .subtitles
+        case .audio, .audioSettings: return .audio
+        case .sources, .sourceAudio: return .sources
+        default: return .other
+        }
     }
 
     private func handlePress(_ type: UIPress.PressType) {
@@ -3404,11 +3524,15 @@ struct TVPlayerView: View {
         return c
     }
 
-    /// Left/right: seek when on the scrubber, otherwise move within the button row. `.close` is alone.
+    /// Left/right: seek when on the scrubber, otherwise move within the button row. `.close` is alone, and Left
+    /// from the time label goes back to the bar beside it.
     private func horizontal(_ d: Int) {
         switch selected {
         case .scrub: scrubBy(d)
         case .close: flashControls()
+        case .timeLabel:
+            if d < 0, PlayerTVBarRow.leftOfTimeLabel == .scrub { selected = .scrub }
+            flashControls()
         default:
             let row = buttonRow
             let i = row.firstIndex(of: selected) ?? 0
@@ -3423,30 +3547,40 @@ struct TVPlayerView: View {
     /// into the controls" work, replacing the old flat left/right-only list.
     private func vertical(_ d: Int) {
         commitScrubIfNeeded()
-        // Live has no scrubber row (it shows a LIVE indicator instead), so up/down skips straight
-        // between the close button and the transport row, never landing on the absent `.scrub`.
-        if isCurrentLiveStream {
-            switch selected {
-            case .close: if d > 0 { selected = lastButton }
-            default:     if d < 0 { selected = .close }
-            }
-            flashControls()
-            return
-        }
+        // Live has no scrubber row (it shows a LIVE indicator instead), so up/down skips straight between the
+        // close button and the transport row. The time label beside the bar is its own stop between Close and
+        // the bar, so Left and Right on the bar keep seeking (PlayerTVBarRow).
+        let row: PlayerTVBarRow
         switch selected {
-        case .close:
-            if d > 0 { selected = .scrub }
-        case .scrub:
-            selected = d < 0 ? .close : lastButton
-        default:                                   // a button-row control
-            if d < 0 { selected = .scrub }
+        case .close: row = .close
+        case .timeLabel: row = .timeLabel
+        case .scrub: row = .scrub
+        default: row = .buttons
+        }
+        switch PlayerTVBarRow.vertical(from: row, direction: d, live: isCurrentLiveStream,
+                                       labelShown: timeLabelShown) {
+        case .close: selected = .close
+        case .timeLabel: selected = .timeLabel
+        case .scrub: selected = .scrub
+        case .buttons: if row != .buttons { selected = lastButton }
         }
         flashControls()
+    }
+
+    /// The time label has a value to show: not live, and the duration is known.
+    private var timeLabelShown: Bool { !isCurrentLiveStream && duration.isFinite && duration > 0 }
+
+    private var timeLabelMode: PlayerTimeLabelCore.Mode { PlayerTimeLabelCore.parseTimeLabelMode(timeLabelModeRaw) }
+
+    /// The label's credits input: the resolved skip segments (only credits count).
+    private var timeLabelSegments: [PlayerTimeLabelCore.Segment] {
+        skipSegments.map { PlayerTimeLabelCore.Segment(kind: $0.kind.rawValue, start: $0.start) }
     }
 
     private func activate(_ c: Control) {
         switch c {
         case .close:   saveProgress(at: currentTime); leavePlayback()
+        case .timeLabel: if timeLabelShown { PlayerTimeChrome.cycleMode() }; flashControls()
         case .scrub:   scrubbing ? commitScrub() : toggle()
         case .restart: restart()
         case .back:    seek(-seekStepSeconds)
@@ -3624,6 +3758,9 @@ struct TVPlayerView: View {
                 ctrlButton(.close, "chevron.left")
                 Spacer(minLength: Theme.Space.lg)
                 VStack(alignment: .trailing, spacing: 6) {
+                    if showPlayerClock {
+                        TVPlayerClock()
+                    }
                     if !curTitle.isEmpty {
                         Text(displayTitle).font(Theme.Typography.sectionTitle)
                             .foregroundStyle(Theme.Palette.textPrimary).lineLimit(1)
@@ -3849,7 +3986,7 @@ struct TVPlayerView: View {
                               label: String(localized: "Audio preset · this session"), isHeader: true)]
         for preset in PlayerSessionAudioPreset.allCases {
             let unavailable = engine?.sessionAudioPresetUnavailableReason(for: preset)
-                ?? (engine == nil ? PlayerSessionAudioPresetState.avPlayerUnavailable : nil)
+                ?? (engine == nil ? PlayerSessionAudioPresetState.unavailableNote(on: isAetherEngineActive ? .aetherEngine : (isAVPlayerActive ? .avPlayer : .vortxPlayer)) : nil)
             rows.append(OptionRow(
                 accessibilityID: "audio.preset.\(preset.rawValue)",
                 label: Self.l10n(preset.label),
@@ -3898,7 +4035,7 @@ struct TVPlayerView: View {
         case .audioSettings:
             // AVPlayer exposes no equivalent preset DSP or manual sync/output route.
             if isAVPlayerActive {
-                return [OptionRow(label: String(localized: "Audio sync isn't available on the Dolby Vision player"), isHeader: true)] + audioPresetRows
+                return [OptionRow(label: String(localized: "Audio sync isn't available on AVPlayer"), isHeader: true)] + audioPresetRows
             }
             let now = String(format: "%+.1fs", audioDelay)
             var rows = [OptionRow(label: String(localized: "Sync"), isHeader: true),
@@ -5629,8 +5766,14 @@ struct TVPlayerView: View {
                     let pause: @MainActor () -> Void = { toggleForLineTool() }
                     let pick: @MainActor (Int) -> Void = { pickTimingLine($0) }
                     let reveal: @MainActor (Bool) -> Void = { subtitleTiming.revealLines(earlier: $0) }
+                    let hint = SubtitleLinePickerRemote.searchHint(picker)
                     SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal)
-                        .padding(.horizontal, Theme.Space.xl).padding(.vertical, Theme.Space.xl)
+                        .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl)
+                        .padding(.bottom, hint == nil ? Theme.Space.xl : Theme.Space.sm)
+                    if let hint {
+                        lineSearchHint(hint)
+                            .padding(.horizontal, Theme.Space.xl).padding(.bottom, Theme.Space.xl)
+                    }
                 } else {
                     Text(panelTitle)
                         .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
@@ -5911,8 +6054,9 @@ struct TVPlayerView: View {
                 case .retain:
                     break
                 case let .selectEmbedded(id):
-                    coordinator.player?.setSubtitleTrack(id)
+                    // The timing is reset to the track's own before it is selected, as for a viewer's pick.
                     noteEmbeddedSubtitleTiming(id)
+                    coordinator.player?.setSubtitleTrack(id)
                     DiagnosticsLog.log("subs", "re-applied explicit embedded pick across engine switch")
                     pendingSubtitleReapply = nil
                 case .applyImmediately:
@@ -5925,9 +6069,10 @@ struct TVPlayerView: View {
             // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
             // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
             // track selected and only switches visibility, so a later On never reselects a demuxer stream.
+            // A shown track's timing is reset before it is selected, so its first cue never carries an older delay.
             let decision = subtitleLoadDecision(preferences)
-            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
             if decision.visible { noteEmbeddedSubtitleTiming(decision.track) }
+            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
             let s = decision.visible ? decision.track : -1
             let lang = s < 0 ? "off" : (subtitleTracks.first { $0.id == s }.map { langName($0.lang) } ?? "\(s)")
             VXProbe.event("subs", "subs selected \(lang) (auto)")
@@ -6024,12 +6169,13 @@ struct TVPlayerView: View {
 
     /// Re-apply a captured subtitle choice on the NEW engine after a switch. Track id spaces differ per engine,
     /// so an embedded pick matches by lang/title (Off if it can't be found, never a different auto pick), and
-    /// an external / pooled pick is re-added by URL / pool id (both engines auto-select the added track).
+    /// an external / pooled pick is re-added by URL / pool id (both engines auto-select the added track). Off and
+    /// an embedded pick reach the timing coordinator before the player selects, as a viewer's pick does.
     private func reapplySubtitleChoice(_ choice: SubtitleChoice) {
         switch choice {
         case .off:
-            coordinator.player?.setSubtitleTrack(-1)
             noteEmbeddedSubtitleTiming(-1)
+            coordinator.player?.setSubtitleTrack(-1)
         case let .embedded(lang, title):
             let l = lang.lowercased(), t = title.lowercased()
             let match = subtitleTracks.first {
@@ -6040,8 +6186,8 @@ struct TVPlayerView: View {
                 $0.isSelectable && $0.lang.lowercased() == l
             }
             let id = match?.id ?? -1
-            coordinator.player?.setSubtitleTrack(id)
             noteEmbeddedSubtitleTiming(id)
+            coordinator.player?.setSubtitleTrack(id)
         case let .external(urlStr, _, _):
             // Re-enter the installed-source guarded-byte route, so the timing coordinator mounts it again.
             if let source = addonSubs.first(where: { $0.url == urlStr }) {
@@ -9486,18 +9632,66 @@ struct TVPlayerView: View {
     }
 
     /// Up and Down move through the lines, Select picks the one in focus (or pauses while the picker waits for
-    /// a pause), Back returns to the Timing page with no change.
+    /// a pause), Left types a search on the system keyboard once the lines are listed, and Back clears a search
+    /// before it returns to the Timing page with no change (`SubtitleLinePickerRemote`).
     private func handleLinePickerPress(_ type: UIPress.PressType) {
-        guard let picker = timingLinePicker else { return }
+        guard let picker = timingLinePicker, let press = linePickerPress(type) else { return }
+        performLinePickerAction(SubtitleLinePickerRemote.action(for: press, in: picker))
+    }
+
+    private func linePickerPress(_ type: UIPress.PressType) -> SubtitleLinePickerRemote.Press? {
         switch type {
-        case .menu: subtitleTiming.closeTool(.line)
-        case .upArrow: subtitleTiming.moveLineFocus(-1)
-        case .downArrow: subtitleTiming.moveLineFocus(1)
-        case .playPause: toggleForLineTool()
-        case .select:
-            if picker.waitsForPause { toggleForLineTool() } else if let focus = picker.focus { pickTimingLine(focus) }
-        default: break
+        case .upArrow: return .up
+        case .downArrow: return .down
+        case .leftArrow: return .left
+        case .rightArrow: return .right
+        case .select: return .select
+        case .playPause: return .playPause
+        case .menu: return .back
+        default: return nil
         }
+    }
+
+    /// One line picker action, from the remote or from VoiceOver.
+    private func performLinePickerAction(_ action: SubtitleLinePickerRemote.Action) {
+        switch action {
+        case .none: break
+        case .moveFocus(let step): subtitleTiming.moveLineFocus(step)
+        case .playPause: toggleForLineTool()
+        case .pick(let index): pickTimingLine(index)
+        case .openSearch(let words):
+            lineSearchEntry = RemoteCatcher.TextEntry(id: UUID(), text: words,
+                                                      prompt: SubtitleLinePickerRemote.searchPrompt)
+        case .clearSearch: subtitleTiming.searchLines("")
+        case .close:
+            lineSearchEntry = nil
+            subtitleTiming.closeTool(.line)
+        }
+    }
+
+    /// The words typed so far: the picker lists the lines holding them and keeps the viewer's line while it
+    /// matches. Words for a picker that closed meanwhile are dropped.
+    private func lineSearchTyped(_ words: String) {
+        guard timingLinePicker != nil else { return }
+        subtitleTiming.searchLines(words)
+    }
+
+    /// The keyboard went away (done, cancelled, or never opened): the next Left opens a new one.
+    private func lineSearchEnded(_ id: UUID) {
+        if lineSearchEntry?.id == id { lineSearchEntry = nil }
+        noteInteraction()
+    }
+
+    /// The remote's way into the line search, under the lines: Left opens the keyboard. VoiceOver reads the
+    /// search control in the picker's own list instead.
+    private func lineSearchHint(_ text: String) -> some View {
+        HStack(spacing: Theme.Space.xs) {
+            Image(systemName: "chevron.left")
+            Text(text)
+        }
+        .font(Theme.Typography.label)
+        .foregroundStyle(Theme.Palette.textTertiary)
+        .accessibilityHidden(true)
     }
 
     /// One control: Select marks, twice, then answers "Which came first?" with Left and Right choosing. Back
@@ -10970,14 +11164,6 @@ struct TVPlayerView: View {
         return "E\(e.episodeNumber) · \(e.episodeTitle)"
     }
 
-    /// Wall-clock time the title will finish ("Ends 10:45 PM"), from the remaining runtime. Tracks the
-    /// scrub position while scrubbing. nil for live / before the duration is known.
-    private var endsAtClock: String? {
-        guard duration > 0 else { return nil }
-        let remaining = max(0, duration - (scrubbing ? scrubTarget : currentTime))
-        return "Ends \(Date().addingTimeInterval(remaining).formatted(date: .omitted, time: .shortened))"
-    }
-
     /// Auto-advance when an episode ends: next episode if there is one, otherwise leave the player.
     /// Only the hand-off to playNext opens an armed libmpv prefetch; every other way out of an episode's end
     /// removes the appended entry before keep-open goes off (BingePrefetchHandoff.swift).
@@ -11341,7 +11527,14 @@ struct TVPlayerView: View {
         // A ranked hash is not a prepared torrent. Its tracker-bearing lease and measured warm
         // must both still belong to this target before the preparation is suspended for adoption.
         let preparedEpisode: PreloadedEpisode?
+        // A value older than thirty minutes (a long pause, a sleeping box) is never consumed: the advance
+        // resolves cold, as on iPhone, instead of opening a link that may have expired.
+        if let pre = preloaded, pre.episodeID == v.id,
+           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()) {
+            DiagnosticsLog.log("binge", "next prepare stale at advance target=\(VXProbeRedaction.identityToken(v.id)); resolving cold")
+        }
         if let pre = preloaded, pre.episodeID == v.id, preloaded?.choice == choice,
+           PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()),
            pre.generation == preloadGeneration, preloadedSourceOwner?.isCurrent == true,
            !pre.isRawTorrent || (choice?.keepsInstantSource != true && pre.torrentWarmed
                 && preloadTorrentLease?.target == NextEpisodePreloadPolicy.Target(episodeID: v.id, generation: pre.generation)
@@ -11364,7 +11557,7 @@ struct TVPlayerView: View {
         if preparedEpisode != nil {
             suspendNextEpisodePreparationForAdmission(reason: "episode switch")
         } else {
-            invalidateNextEpisodePreparation(reason: "episode switch")
+            invalidateNextEpisodePreparation(reason: "episode switch", keepPersistedPick: true)
         }
         if let pending = pendingAdvance, pending.issued {
             supersededAdvance = SupersededEpisodeAdvance(
@@ -11850,6 +12043,9 @@ struct TVPlayerView: View {
         var isRawTorrent: Bool { debridRef == nil && stream.isTorrent }
         let choice: SeriesSourceSticky.Snapshot?
         var preparedRemux: VortXPreparedRemuxAttachment?
+        /// Wall-clock time the value became ready. Past thirty minutes it is never consumed
+        /// (`PreparedEpisodeAttemptPolicy.preparedValueIsFresh`): uptime stops while the box sleeps.
+        let preparedAt: Date
         /// A raw torrent whose head warm was admitted (fast and complete enough to keep).
         var torrentWarmed = false
         /// Its one near-credits keep warm has been issued.
@@ -11902,6 +12098,15 @@ struct TVPlayerView: View {
             invalidateNextEpisodePreparation(reason: "next episode changed")
             preloadTarget = .init(episodeID: next.id, generation: preloadGeneration)
         }
+        // A value older than thirty minutes (a long pause, a sleeping box) is dropped here and prepared again
+        // once in the credits window. Its Up next pick stays: a debrid pick can still be re-minted at the press.
+        if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation,
+           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: Date()),
+           preloadPolicy.preparedValueExpired(for: preloadTarget) {
+            let age = Int(Date().timeIntervalSince(held.preparedAt))
+            DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(next.id)) age=\(age)s; preparing again in the credits window")
+            discardPreparedEpisode(held, reason: "prepared value older than thirty minutes", keepPersistedPick: true)
+        }
         guard let attempt = preloadPolicy.evaluate(
             target: preloadTarget,
             position: currentTime,
@@ -11922,6 +12127,9 @@ struct TVPlayerView: View {
         let nextSeason = next.season
         let nextEpisode = next.episodeNumber
         let currentMeta = curMeta ?? meta
+        // The Kids content guard runs inside the ranking below; the Up next pick records which guard it passed.
+        let kidsAtRank = ProfileStore.activeIsKids()
+        let nextTitle = currentMeta.map { "\($0.name) · S\(next.season ?? 0)E\(next.episodeNumber) · \(next.episodeTitle)" }
         let identityRoles = SourceIndexIdentity.Roles(
             catalogID: currentMeta?.libraryId,
             defaultVideoID: nil,
@@ -12078,9 +12286,14 @@ struct TVPlayerView: View {
                     addon: selected.addon,
                     alternatives: selected.alternatives,
                     choice: choice,
-                    preparedRemux: nil
+                    preparedRemux: nil,
+                    preparedAt: Date()
                 )
                 preloadedSourceOwner = sourceOwner
+                if let ready = preloaded {
+                    persistPreparedPick(ready, meta: preparedMeta, originVideoID: currentMeta?.videoId,
+                                        title: nextTitle, kidsAtRank: kidsAtRank)
+                }
                 plog.info("preload ready: \(StreamRanking.qualityLabel(best), privacy: .public) for \(episodeToken, privacy: .public)")
             } else {
                 plog.info("preload found nothing for \(episodeToken, privacy: .public); state=\(String(describing: completion), privacy: .public)")
@@ -12304,10 +12517,54 @@ struct TVPlayerView: View {
         }
     }
 
+    /// Keep the ready next episode for Continue Watching "Up next" once this player exits, the same record the
+    /// iPhone player keeps, so Home starts this exact source instead of resolving the episode cold. Written only
+    /// by the player that still owns its profile, for the watched series, under one Kids setting for the whole
+    /// ranking, and never for a link that closes with this player. It is metadata only: no transport, engine or
+    /// remux outlives the player, so a kept pick costs no memory on Apple TV.
+    private func persistPreparedPick(_ ready: PreloadedEpisode, meta: PlaybackMeta?, originVideoID: String?,
+                                     title: String?, kidsAtRank: Bool) {
+        guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let meta, let originVideoID, originVideoID != meta.videoId,
+              let choice = ready.choice, choice.seriesKey == meta.libraryId,
+              kidsAtRank == ProfileStore.activeIsKids(),
+              PreparedEpisodePickPolicy.isPersistable(
+                  url: ready.url, processOwnedLink: ready.debridRef?.nativeUsenetLease != nil
+              ) else { return }
+        let ref = ready.debridRef
+        let rawTorrent = ready.isRawTorrent
+        PreparedEpisodePickStore.record(PreparedEpisodePick(
+            seriesID: meta.libraryId, originVideoID: originVideoID,
+            videoID: meta.videoId, url: ready.url.absoluteString, title: title ?? meta.name,
+            name: meta.name, type: meta.type,
+            season: meta.season, episode: meta.episode, poster: meta.poster,
+            qualityText: ready.signature, bingeGroup: ready.bingeGroup,
+            headers: ready.stream.requestHeaders, torrent: rawTorrent,
+            infoHash: rawTorrent ? ready.stream.infoHash : ref?.infoHash,
+            fileIdx: rawTorrent ? ready.stream.fileIdx : ref?.fileIdx,
+            debridService: ref?.service.rawValue, debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
+            preparedAt: ready.preparedAt,
+            stickyAddon: choice.addon, stickyBingeGroup: choice.bingeGroup,
+            stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution,
+            supplyingAddon: ready.addon, watchedClass: choice.watchedClass?.rawValue,
+            preparedForKids: kidsAtRank
+        ), profileID: ProfileStore.shared.activeID)
+    }
+
+    /// Retire this series' Up next pick, only under the profile that wrote it and only while this player is up.
+    private func removePersistedPreparedPick() {
+        guard let key = seriesStickyKey, !leftPlayback,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        PreparedEpisodePickStore.remove(seriesID: key, profileID: ProfileStore.shared.activeID)
+    }
+
     /// Retire every async owner behind the prepared episode. Generation invalidation makes a completion that
     /// was already queued on the main actor harmless. A separately primed torrent is closed when it is no
     /// longer useful; a season-pack hash shared with the playing episode remains alive.
-    private func invalidateNextEpisodePreparation(reason: String) {
+    /// Every in-session reason (source, audio, continuity, owner or engine change) also retires the Up next pick.
+    /// Leaving the player and a cold advance keep it, as on iPhone: Home decides at the press whether it still fits.
+    private func invalidateNextEpisodePreparation(reason: String, keepPersistedPick: Bool = false) {
+        if !keepPersistedPick { removePersistedPreparedPick() }
         preloadGeneration &+= 1
         preloadTask?.cancel()
         preloadTask = nil
@@ -12347,6 +12604,8 @@ struct TVPlayerView: View {
         preloadTorrentLease = nil
         preloaded = nil
         warmedID = nil
+        // Consumed in session: Up next must never start it a second time, so a failed advance resolves cold.
+        removePersistedPreparedPick()
         // `engine=` names the TORRENT-ENGINE lease only, and a lease exists only for a RAW torrent preload
         // (`warmNextIfReady`'s `requiresTorrentPreparation` gate). A debrid or plain-URL preload never creates
         // one, so the old blanket "not-prepared" made every perfectly good debrid preload read as a failure -
@@ -12363,9 +12622,10 @@ struct TVPlayerView: View {
         return adopted
     }
 
-    private func discardPreparedEpisode(_ episode: PreloadedEpisode, reason: String) {
+    private func discardPreparedEpisode(_ episode: PreloadedEpisode, reason: String, keepPersistedPick: Bool = false) {
         guard preloaded?.episodeID == episode.episodeID,
               preloaded?.generation == episode.generation else { return }
+        if !keepPersistedPick { removePersistedPreparedPick() }
         abandonPreparedTorrentEngine(fallback: episode)
         episode.preparedRemux?.abandon(reason: reason)
         preloadTorrentLease = nil
@@ -12972,7 +13232,7 @@ struct TVPlayerView: View {
         subtitleTiming.endPlayback()   // writes a debounced hand timing at once and removes the load's subtitle files
         invalidateEpisodeResolution()
         eofFrozenAtTerminal = false; terminalAdvanceDeadlineTask?.cancel(); terminalAdvanceDeadlineTask = nil
-        invalidateNextEpisodePreparation(reason: "playback exit")
+        invalidateNextEpisodePreparation(reason: "playback exit", keepPersistedPick: true)
         avToMPVHandoffTask?.cancel()
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
@@ -13700,8 +13960,8 @@ struct TVPlayerView: View {
     private var trickplayControls: some View {
         let shown = scrubbing ? scrubTarget : currentTime
         let frac = duration > 0 ? min(1, max(0, shown / duration)) : 0
-        // Wide enough for the longest side label, the "Ends 10:45 PM" wall-clock line, at tvOS caption
-        // size. The earlier 130 fit "1:23:45" but clipped the ends-at clock to its first digits (#71).
+        // Wide enough for the longest side label, "Ends 10:45 PM" in its focused pill. The earlier 130 fit
+        // "1:23:45" but clipped the ends-at clock to its first digits (#71).
         let sideWidth: CGFloat = 210
         let spacing = Theme.Space.md
         let bubbleWidth: CGFloat = 480
@@ -13738,17 +13998,9 @@ struct TVPlayerView: View {
                         .vortxPlayerTimeLabelProtection()
                         .frame(width: sideWidth, alignment: .leading)
                     scrubber
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(timeString(duration)).font(.callout.monospacedDigit())
-                            .foregroundStyle(.white)
-                            .vortxPlayerTimeLabelProtection()
-                        if let ends = endsAtClock {
-                            Text(ends).font(.caption.monospacedDigit())
-                                .foregroundStyle(.white)
-                                .vortxPlayerTimeLabelProtection()
-                        }
-                    }
-                    .frame(width: sideWidth, alignment: .trailing)
+                    TVPlayerTimeLabel(mode: timeLabelMode, position: shown, duration: duration, rate: playSpeed,
+                                      segments: timeLabelSegments, focused: selected == .timeLabel)
+                        .frame(width: sideWidth, alignment: .trailing)
                 }
                 .frame(maxHeight: .infinity, alignment: .bottom)
             }
@@ -13805,14 +14057,18 @@ struct TVPlayerView: View {
         hideDeadline = Date().addingTimeInterval(Self.controlsAutoHideSeconds)
     }
 
-    /// The one hide loop. Polls twice a second; hides the bar once the deadline passes
-    /// and no options panel is open. Cancelled in onDisappear.
+    /// The one hide loop. Polls twice a second; hides the bar once the deadline passes and no options panel is
+    /// open. The bar stays while paused, so the paused picture keeps its time, clock and controls, and while
+    /// VoiceOver runs, so a control never vanishes while it is spoken; Back still hides it. Play restarts the
+    /// wait through showControls. Cancelled in onDisappear.
     private func startHideLoop() {
         hideTask?.cancel()
         hideTask = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
-                if showInfo, !showOptions, !loadFailed, Date() >= hideDeadline {
+                if PlayerBarAutoHide.hides(shown: showInfo, optionsOpen: showOptions, loadFailed: loadFailed,
+                                           deadlinePassed: Date() >= hideDeadline, paused: isPaused,
+                                           voiceOverRunning: PlayerAssistiveTechnology.voiceOverRunning) {
                     withAnimation { showInfo = false }
                 }
                 maybePromptStillWatching()   // "Still watching?" idle guard rides the same 2/s poll
@@ -14014,6 +14270,11 @@ struct TVPlayerView: View {
             ]
         }
 
+        if showOptions, let picker = timingLinePicker {
+            // "Match a line I heard" covers the Timing page: VoiceOver reads the picker, not the rows behind it.
+            return SubtitleLinePickerRemote.elements(picker).map(lineAccessibilityItem)
+        }
+
         if showOptions {
             var items: [RemoteCatcher.AccessibilityItem] = [
                 .init(id: "panel.heading.\(panelTitle)", label: panelTitle, traits: .header, isEnabled: false)
@@ -14064,16 +14325,28 @@ struct TVPlayerView: View {
 
         if showInfo {
             var controls: [Control] = [.close]
+            if timeLabelShown { controls.append(.timeLabel) }
             if !isCurrentLiveStream { controls.append(.scrub) }
             controls.append(contentsOf: buttonRow)
-            return controls.map { control in
+            // The clock is read, never selected: it leads the list so VoiceOver can say the time first.
+            let clock: [RemoteCatcher.AccessibilityItem] = showPlayerClock
+                ? [.init(id: "status.clock", label: PlayerTimeChrome.deviceClock(now: Date()).accessibility,
+                         traits: .staticText, isEnabled: false)]
+                : []
+            return clock + controls.map { control in
                 var traits: UIAccessibilityTraits = control == .scrub ? .adjustable : .button
                 if selected == control { traits.insert(.selected) }
+                let hint: String?
+                switch control {
+                case .scrub: hint = "Swipe up or down to seek"
+                case .timeLabel: hint = PlayerTimeLabelCore.copy["LABEL_HINT"]
+                default: hint = nil
+                }
                 return .init(
                     id: "control.\(controlAccessibilityID(control))",
                     label: controlAccessibilityLabel(control),
                     value: control == .scrub ? "\(timeString(scrubbing ? scrubTarget : currentTime)) of \(timeString(duration))" : nil,
-                    hint: control == .scrub ? "Swipe up or down to seek" : nil,
+                    hint: hint,
                     traits: traits,
                     isAdjustable: control == .scrub
                 )
@@ -14086,9 +14359,25 @@ struct TVPlayerView: View {
         ]
     }
 
+    /// One element of the line picker as VoiceOver reads it. Read-only lines are not actions.
+    private func lineAccessibilityItem(_ element: SubtitleLinePickerRemote.Element) -> RemoteCatcher.AccessibilityItem {
+        var traits: UIAccessibilityTraits
+        switch element.role {
+        case .heading: traits = .header
+        case .text: traits = .staticText
+        case .button, .line: traits = .button
+        case .search: traits = .searchField
+        }
+        if element.selected { traits.insert(.selected) }
+        let acts = element.role != .heading && element.role != .text
+        return .init(id: element.id, label: element.label, value: element.value,
+                     hint: element.role == .search ? "Opens the keyboard" : nil, traits: traits, isEnabled: acts)
+    }
+
     private var remoteAccessibilityFocusedID: String? {
         if stillWatching { return stillWatchingWantsStop ? "still-watching.stop" : "still-watching.continue" }
         if showStreamQR { return "stream-qr.close" }
+        if showOptions, let picker = timingLinePicker { return SubtitleLinePickerRemote.focusedElement(picker) }
         if showOptions, panelRows.indices.contains(optionRow) {
             return "option.\(panelRows[optionRow].accessibilityID)"
         }
@@ -14117,6 +14406,7 @@ struct TVPlayerView: View {
     private func controlAccessibilityID(_ control: Control) -> String {
         switch control {
         case .close: return "close"
+        case .timeLabel: return "time-label"
         case .scrub: return "scrub"
         case .restart: return "restart"
         case .back: return "seek-back"
@@ -14140,6 +14430,7 @@ struct TVPlayerView: View {
     private func controlAccessibilityLabel(_ control: Control) -> String {
         switch control {
         case .close: return "Close player"
+        case .timeLabel: return timeLabelAccessibility
         case .scrub: return "Playback position"
         case .restart: return "Restart from beginning"
         case .back: return "Skip back \(seekStep) seconds"
@@ -14165,6 +14456,11 @@ struct TVPlayerView: View {
         // Delayed accessibility callbacks cannot regain controls hidden by a newer overlay.
         guard remoteAccessibilityItems.contains(where: { $0.id == identity && $0.isEnabled }) else { return }
         if showStreamQR && !stillWatching { return } // The sole QR target is already highlighted.
+        if showOptions, let picker = timingLinePicker {
+            // VoiceOver on a line moves the remote's focus there, through a search's matches only.
+            performLinePickerAction(SubtitleLinePickerRemote.focus(identity, in: picker))
+            return
+        }
         if identity.hasPrefix("option."),
            let index = panelRows.firstIndex(where: { "option.\($0.accessibilityID)" == identity }),
            !panelRows[index].isHeader, panelRows[index].isEnabled {
@@ -14181,11 +14477,11 @@ struct TVPlayerView: View {
             }
             return
         }
-        if let control = ([Control.close] + buttonRow + [.scrub]).first(where: {
+        if let control = ([Control.close, .timeLabel] + buttonRow + [.scrub]).first(where: {
             "control.\(controlAccessibilityID($0))" == identity
         }) {
             selected = control
-            if control != .close && control != .scrub { lastButton = control }
+            if ![.close, .timeLabel, .scrub].contains(control) { lastButton = control }
         }
         if identity == "still-watching.continue" { stillWatchingWantsStop = false }
         if identity == "still-watching.stop" { stillWatchingWantsStop = true }
@@ -14199,6 +14495,10 @@ struct TVPlayerView: View {
         noteInteraction()
         if showStreamQR && !stillWatching {
             if identity == "stream-qr.close" { showStreamQR = false }
+            return
+        }
+        if showOptions, let picker = timingLinePicker {
+            performLinePickerAction(SubtitleLinePickerRemote.activate(identity, in: picker))
             return
         }
         if identity.hasPrefix("option."),
@@ -14216,7 +14516,7 @@ struct TVPlayerView: View {
             cancelAutomaticSkip(segment)
             return
         }
-        if let control = ([Control.close] + buttonRow + [.scrub]).first(where: {
+        if let control = ([Control.close, .timeLabel] + buttonRow + [.scrub]).first(where: {
             "control.\(controlAccessibilityID($0))" == identity
         }) {
             selected = control
@@ -14246,6 +14546,16 @@ struct TVPlayerView: View {
         guard identity == "control.scrub" else { return }
         selected = .scrub
         scrubBy(direction)
+    }
+
+    /// What VoiceOver reads for the time label: the label as spoken text, then the credits time when it shows.
+    private var timeLabelAccessibility: String {
+        guard let label = PlayerTimeChrome.deviceLabel(mode: timeLabelMode, position: scrubbing ? scrubTarget : currentTime,
+                                                       duration: duration, rate: playSpeed,
+                                                       segments: timeLabelSegments, now: Date()) else {
+            return PlayerTimeLabelCore.copy["MODE_TOTAL"] ?? "Total"
+        }
+        return [label.accessibility, label.creditsAccessibility].compactMap { $0 }.joined(separator: ", ")
     }
 
     private func timeString(_ t: Double) -> String {
@@ -14335,6 +14645,17 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
     var onAccessibilityActivate: (String) -> Void
     var onAccessibilityAdjust: (String, Int) -> Void
     var onAccessibilityEscape: () -> Void
+    /// A line the viewer types on the system keyboard over the player; nil when none is wanted.
+    var textEntry: TextEntry? = nil
+    var onTextEntryChange: (String) -> Void = { _ in }
+    var onTextEntryEnd: (UUID) -> Void = { _ in }
+
+    /// One keyboard: a new id opens a new one, holding `text` and asking with `prompt`.
+    struct TextEntry: Equatable {
+        let id: UUID
+        let text: String
+        let prompt: String
+    }
 
     func makeUIViewController(context: Context) -> CatchVC {
         let vc = CatchVC()
@@ -14358,6 +14679,9 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         vc.onAccessibilityActivate = onAccessibilityActivate
         vc.onAccessibilityAdjust = onAccessibilityAdjust
         vc.onAccessibilityEscape = onAccessibilityEscape
+        vc.onTextEntryChange = onTextEntryChange
+        vc.onTextEntryEnd = onTextEntryEnd
+        vc.updateTextEntry(textEntry)
         vc.updateAccessibility(
             items: accessibilityItems,
             focusedID: accessibilityFocusedID,
@@ -14409,7 +14733,7 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
     /// Owns the remote. Its root view is the only focusable; `preferredFocusEnvironments` points at it, so
     /// the focus system always has an explicit target to keep, or pull, focus onto the catcher, even when
     /// a directional press would otherwise move focus to nothing (which left the player deaf to the remote).
-    final class CatchVC: UIViewController {
+    final class CatchVC: UIViewController, UITextFieldDelegate {
         var onPress: ((UIPress.PressType) -> Void)?
         var onKeyboardAction: ((PlayerKeyboardAction, Bool) -> Bool)?
         var onSwipe: (() -> Void)?
@@ -14421,6 +14745,13 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         private var accessibilityControls: [ActionAccessibilityElement] = []
         private var requestedAccessibilityFocusID: String?
         private var lastAccessibilityAnnouncement: String?
+        var onTextEntryChange: ((String) -> Void)?
+        var onTextEntryEnd: ((UUID) -> Void)?
+        private var textEntryField: UITextField?
+        private var textEntryID: UUID?
+        private var textEntryOpen = false
+        /// True only while the system keyboard is up: focus may then leave the catcher for the keyboard.
+        private var yieldsFocusToTextEntry = false
 
         override func loadView() { view = FocusableView() }
 
@@ -14543,14 +14874,102 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             onAccessibilityActivate = nil
             onAccessibilityAdjust = nil
             onAccessibilityEscape = nil
+            closeTextEntry()
+            onTextEntryChange = nil
+            onTextEntryEnd = nil
+        }
+
+        // MARK: Text entry
+
+        /// Opens the system keyboard for a new entry and takes down one that is no longer wanted. Runs on every
+        /// SwiftUI update, so only a change of entry does anything.
+        func updateTextEntry(_ entry: RemoteCatcher.TextEntry?) {
+            guard entry?.id != textEntryID else { return }
+            closeTextEntry()
+            textEntryID = entry?.id
+            guard let entry else { return }
+            // The press that asked for the keyboard must not repeat: its release goes to the keyboard, never here.
+            textEntryOpen = true
+            stopRepeat()
+            // Present once this SwiftUI update has finished.
+            DispatchQueue.main.async { [weak self] in self?.beginTextEntry(entry) }
+        }
+
+        private func beginTextEntry(_ entry: RemoteCatcher.TextEntry) {
+            guard textEntryOpen, textEntryID == entry.id else { return }   // replaced or closed meanwhile
+            guard isViewLoaded, view.window != nil else { finishTextEntry(entry.id, words: nil); return }
+            let field = textEntryField ?? makeTextEntryField()
+            field.text = entry.text
+            field.placeholder = entry.prompt
+            field.accessibilityLabel = entry.prompt
+            yieldsFocusToTextEntry = true
+            if !field.becomeFirstResponder() {
+                finishTextEntry(entry.id, words: nil)
+            }
+        }
+
+        private func closeTextEntry() {
+            guard let id = textEntryID else { return }
+            finishTextEntry(id, words: nil)
+        }
+
+        /// The entry is over (done, cancelled, replaced, or never opened). The last words go first; the end is
+        /// reported once, from the run loop, since this can run inside a SwiftUI update. Focus returns to the
+        /// catcher.
+        private func finishTextEntry(_ id: UUID, words: String?) {
+            guard textEntryOpen, textEntryID == id else { return }
+            textEntryOpen = false
+            yieldsFocusToTextEntry = false
+            let change = onTextEntryChange
+            let end = onTextEntryEnd
+            if let words { change?(words) }
+            if textEntryField?.isFirstResponder == true { textEntryField?.resignFirstResponder() }
+            DispatchQueue.main.async { [weak self] in
+                end?(id)
+                self?.setNeedsFocusUpdate()
+                self?.updateFocusIfNeeded()
+            }
+        }
+
+        /// A near-clear field of the catcher's own: the system keyboard edits it. Words are compared as typed.
+        private func makeTextEntryField() -> UITextField {
+            let field = UITextField(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+            field.alpha = 0.01   // a hidden field cannot take the keyboard
+            field.isAccessibilityElement = false
+            field.autocorrectionType = .no
+            field.autocapitalizationType = .none
+            field.spellCheckingType = .no
+            field.returnKeyType = .search
+            field.delegate = self
+            field.addTarget(self, action: #selector(textEntryChanged(_:)), for: .editingChanged)
+            field.addTarget(self, action: #selector(textEntryEnded(_:)), for: .editingDidEnd)
+            view.addSubview(field)
+            textEntryField = field
+            return field
+        }
+
+        @objc private func textEntryChanged(_ field: UITextField) {
+            guard textEntryOpen else { return }
+            onTextEntryChange?(field.text ?? "")
+        }
+
+        @objc private func textEntryEnded(_ field: UITextField) {
+            guard let id = textEntryID else { return }
+            finishTextEntry(id, words: field.text ?? "")
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            textField.resignFirstResponder()
+            return true
         }
 
         /// Lock focus on the catcher. It is the ONLY focusable while playing and it handles every remote
         /// input itself (hidden state, control-bar navigation, AND the audio/subtitle panel), so it never
         /// needs to yield focus. Without this, a directional press knocks focus to nil and the controls
-        /// stop responding until an async re-grab catches up, a race the input never wins under load.
+        /// stop responding until an async re-grab catches up, a race the input never wins under load. The one
+        /// exception is the system keyboard the catcher itself opened, for as long as it is up.
         override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {
-            if isViewLoaded, view.window != nil, context.nextFocusedItem !== view {
+            if isViewLoaded, view.window != nil, !yieldsFocusToTextEntry, context.nextFocusedItem !== view {
                 return false
             }
             return super.shouldUpdateFocus(in: context)
@@ -14732,13 +15151,76 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             // Keep focus on the catcher: if it drifts off (e.g. a directional press moves focus to nil),
             // re-request. preferredFocusEnvironments gives the system an explicit target (our view), so
             // focus returns reliably with no competitor to fight.
-            if isViewLoaded, view.window != nil, (context.nextFocusedItem as? UIView) !== view {
+            // The system keyboard the catcher opened keeps focus for as long as it is up.
+            if isViewLoaded, view.window != nil, !yieldsFocusToTextEntry, (context.nextFocusedItem as? UIView) !== view {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.isViewLoaded, self.view.window != nil, !self.view.isFocused else { return }
+                    guard let self, self.isViewLoaded, self.view.window != nil,
+                          !self.yieldsFocusToTextEntry, !self.view.isFocused else { return }
                     self.setNeedsFocusUpdate()
                     self.updateFocusIfNeeded()
                 }
             }
+        }
+    }
+}
+
+/// The time beside the Apple TV progress bar: Total, Time left or Ends at at the current playback rate, with the
+/// credits time under Ends at when a credits segment lies ahead (PlayerTimeLabelCore). The remote selects it like
+/// a button, Up from the bar, so Left and Right on the bar keep seeking, and Select moves it to the next mode. It
+/// redraws once a second only while it shows a time of day, so Ends at keeps moving while the picture is paused.
+private struct TVPlayerTimeLabel: View {
+    let mode: PlayerTimeLabelCore.Mode
+    let position: Double
+    let duration: Double
+    let rate: Double
+    let segments: [PlayerTimeLabelCore.Segment]
+    let focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if PlayerTimeChrome.needsWallClockTick(mode: mode, showClock: false) {
+            TimelineView(.periodic(from: .now, by: 1)) { context in readout(now: context.date) }
+        } else {
+            readout(now: Date())
+        }
+    }
+
+    @ViewBuilder private func readout(now: Date) -> some View {
+        if let label = PlayerTimeChrome.deviceLabel(mode: mode, position: position, duration: duration, rate: rate,
+                                                    segments: segments, now: now) {
+            VStack(alignment: .trailing, spacing: 2) {
+                // The selected label wears the same solid accent pill as a selected transport disc, the 10-foot
+                // focus mark; at rest it keeps the time label protection over bright pictures.
+                Text(label.text).font(.callout.monospacedDigit())
+                    .foregroundStyle(focused
+                        ? (Theme.Palette.playerGlassUsesCrimson ? Color.white : Theme.Palette.canvas)
+                        : Color.white)
+                    .padding(.horizontal, focused ? 14 : 0).padding(.vertical, focused ? 4 : 0)
+                    .background {
+                        if focused { Capsule().fill(Theme.Palette.playerGlassAccent) }
+                    }
+                    .vortxPlayerTimeLabelProtection()
+                    .scaleEffect(reduceMotion || !focused ? 1 : 1.08, anchor: .trailing)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)
+                if let credits = label.credits {
+                    Text(credits).font(.caption.monospacedDigit())
+                        .foregroundStyle(.white)
+                        .vortxPlayerTimeLabelProtection()
+                }
+            }
+        }
+    }
+}
+
+/// The time of day on the Apple TV bar when Settings > Show clock is on, in the device's 12 or 24 hour style.
+/// The bar stays up while paused, so the paused picture shows it too. Redraws at each new minute.
+private struct TVPlayerClock: View {
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let clock = PlayerTimeChrome.deviceClock(now: context.date)
+            Text(clock.text).font(.title3.monospacedDigit().weight(.semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .accessibilityLabel(clock.accessibility)
         }
     }
 }
