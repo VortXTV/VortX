@@ -157,8 +157,11 @@ class DebridPlaybackProvenanceTest {
         val coordinator = flat("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
         assertTrue("the permission is off unless a caller grants it",
             coordinator.contains("permitsUsenetFallbackCreate: Boolean = false, ): DebridPlaybackRef? = try {"))
+        assertTrue("a skipped local route cannot turn a partial provider set into a complete one", coordinator.contains(
+            "val allLocalRoutes = (routes.addon || candidate.orderedUsenetServers.isEmpty()) && " +
+                "(routes.saved || (providerRead != null && NativeNzbInputs.cloudOnly(providerRead, emptyList())))"))
         assertTrue("no incomplete or unavailable provider set can create a fallback job", coordinator.contains(
-            "val fullSet = loginBlock == null && NativeNzbInputs.eligibleServers(addon) == addon && " +
+            "val fullSet = allLocalRoutes && loginBlock == null && NativeNzbInputs.eligibleServers(addon) == addon && " +
                 "NativeNzbInputs.eligibleServers(saved) == saved && " +
                 "candidate.source?.usenetServers.orEmpty().let { it.isEmpty() || it == addon }"))
         assertTrue("the complete set and explicit permission must both precede the one-use claim", coordinator.contains(

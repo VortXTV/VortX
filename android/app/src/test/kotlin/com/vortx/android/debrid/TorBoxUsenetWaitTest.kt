@@ -2,6 +2,14 @@ package com.vortx.android.debrid
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamSource
+import com.vortx.android.usenet.AddonUsenetStore
+import com.vortx.android.usenet.AddonUsenetRoutes
+import com.vortx.android.usenet.UsenetProviderRead
+import com.vortx.android.usenet.UsenetProviderServer
+import com.vortx.android.usenet.UsenetProviderServerList
+import com.vortx.android.usenet.UsenetPlaybackProviders
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.UsenetFallbackCreates
@@ -253,6 +261,116 @@ class TorBoxUsenetWaitTest {
         onCreateAcknowledged: () -> Unit = {},
     ) = withProviderPlay({ true }) {
         resolveUsenet(nzb, hash, allowCreate = allowCreate, wait = wait, onCreateAcknowledged = onCreateAcknowledged)
+    }
+
+    private fun installedCandidate(servers: List<String> = emptyList()) = DebridCoordinator.DebridCandidate(
+        nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash,
+        source = StreamSource("row", "Same", "Movie", nzbUrl = fixture.nzb, usenetServers = servers,
+            sourceInstallation = SourceInstallation("slot")),
+    )
+
+    private val savedProviders = object : UsenetPlaybackProviders {
+        override fun snapshot(owner: DebridOwnerToken?) = UsenetProviderRead.Available(requireNotNull(owner),
+            UsenetProviderServerList(servers = listOf(UsenetProviderServer(name = "Primary", host = "own.invalid",
+                port = 563, username = "fixture", password = "fixture", maxConnections = 2, useSSL = true))), 1L)
+        override fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long) = expectedRevision == 1L
+    }
+
+    @Test fun disabledRoutesCannotProbeFallbackOrCreateEvenWithACacheHint() = runBlocking {
+        for (mask in 0..7) for (cached in listOf(true, false)) {
+            fixture.reset()
+            val routes = AddonUsenetRoutes(mask and 1 != 0, mask and 2 != 0, mask and 4 != 0)
+            val store = AddonUsenetStore({ routes.encode() }, { _, _ -> false })
+            val localAttempts = AtomicInteger()
+            val transport = NativeNzbTransport(serverBase = { localAttempts.incrementAndGet(); null })
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, usenetProviderStore = savedProviders,
+                nzbTransport = transport, protectedRuntime = null, addonRoutes = store)
+            val candidate = installedCandidate(listOf("nntps://addon.invalid:563/4"))
+            val result = runCatching {
+                withProviderPlay({ true }) {
+                    coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = if (cached) setOf(fixture.nzb) else null,
+                        permitsUsenetFallbackCreate = true)
+                }
+            }.getOrNull()
+            assertNull(result)
+            assertEquals(listOf(routes.addon, routes.saved).count { it }, localAttempts.get())
+            assertEquals(routes.torBox, fixture.paths.isNotEmpty())
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
+    @Test fun legacyCloudAndNormalRenewalNeverBypassDisabledOrReplacedRoutes() = runBlocking {
+        for (native in listOf(true, false)) {
+            fixture.reset()
+            fixture.listed = true
+            fixture.readyAt = 0
+            var setting = AddonUsenetRoutes().encode()
+            val store = AddonUsenetStore({ setting }) { _, value -> setting = value; true }
+            val resolver = fixture.resolver()
+            val coordinator = DebridCoordinator(resolver, fixture.keys, nativeUsenetEnabled = native,
+                protectedRuntime = null, addonRoutes = store)
+            val (ref, proof) = withProviderSource({ true }, "profile") {
+                val result = requireNotNull(coordinator.resolvePlaybackRef(installedCandidate()))
+                result to requireNotNull(kotlinx.coroutines.currentCoroutineContext()[ProviderSource]?.renewal)
+            }
+            fixture.paths.clear()
+            withProviderSource({ true }, "profile") {
+                assertTrue(runCatching {
+                    resolver.renewPlaying(proof, true, listOf(fixture.hash), null, null, null, "other")
+                }.isFailure)
+            }
+            assertTrue(store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes(torBox = false)))
+            assertTrue(coordinator.resumePlaybackURL(ref, ref.url, null).url.isEmpty())
+            assertNull(runCatching { coordinator.resolvePlaybackRef(installedCandidate()) }.getOrNull())
+            assertTrue(store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes()))
+            withProviderSource({ true }, "profile") {
+                assertTrue(runCatching {
+                    resolver.renewPlaying(proof, true, listOf(fixture.hash), null, null, null, "slot")
+                }.isFailure)
+            }
+            assertTrue(fixture.paths.isEmpty())
+            ref.progressiveSession?.close()
+        }
+    }
+
+    @Test fun anOldTapCannotInheritAnEnabledCloudRouteOrReviveAfterTheSettingReturns() = runBlocking {
+        for (native in listOf(true, false)) {
+            fixture.reset()
+            var setting = "110"
+            val store = AddonUsenetStore({ setting }) { _, value -> setting = value; true }
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native,
+                protectedRuntime = null, addonRoutes = store)
+            val disabledTap = requireNotNull(store.capture("slot"))
+            assertTrue(store.save(disabledTap, AddonUsenetRoutes()))
+            val oldEnabled = requireNotNull(store.capture("slot"))
+            assertTrue(store.save(oldEnabled, disabledTap.routes))
+            assertTrue(store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes()))
+            val other = requireNotNull(store.capture("another"))
+            for (tap in listOf(disabledTap, oldEnabled, other)) {
+                kotlinx.coroutines.withContext(tap) {
+                    withProviderPlay({ true }) {
+                        assertNull(runCatching { coordinator.resolvePlaybackRef(installedCandidate(),
+                            permitsUsenetFallbackCreate = true) }.getOrNull())
+                    }
+                }
+            }
+            assertTrue(fixture.paths.isEmpty())
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
+    @Test fun changedRulesDuringCloudReadCannotIssueTheNextRequest() = runBlocking {
+        fixture.listed = true
+        fixture.readyAt = 0
+        var value = "111"
+        val store = AddonUsenetStore({ value }) { _, next -> value = next; true }
+        val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, protectedRuntime = null, addonRoutes = store)
+        fixture.beforeResponse = {
+            store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes(torBox = false))
+        }
+        assertNull(runCatching { coordinator.resolvePlaybackRef(installedCandidate()) }.getOrNull())
+        assertEquals(1, fixture.paths.size)
+        assertFalse(fixture.paths.any { it.startsWith("requestdl") || it.startsWith("create") })
     }
 
     @Test fun blockedAddonLoginCannotTurnExplicitPlayOrACacheHintIntoANewJob() = runBlocking {
@@ -724,6 +842,7 @@ class TorBoxUsenetWaitTest {
         val looks = AtomicInteger()
         val creates = AtomicInteger()
         val paths = CopyOnWriteArrayList<String>()
+        @Volatile var beforeResponse: () -> Unit = {}
         val keys = DebridKeys(InMemoryStore(), DebridAccountOwnerBinding().apply {
             bind { DebridAccountOwnerState.Account("account-a", generation = ownerGeneration) }
         }).also { check(it.setKey(DebridService.TOR_BOX, "fixture-key")) }
@@ -757,6 +876,7 @@ class TorBoxUsenetWaitTest {
             val path = exchange.requestURI.path.substringAfterLast("/")
             val query = exchange.requestURI.rawQuery.orEmpty()
             paths += "$path?$query"
+            beforeResponse()
             when (path) {
                 "createusenetdownload" -> {
                     exchange.requestBody.readBytes()

@@ -136,7 +136,8 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 val renewed = if (source.isUsenet) {
                     val target = source.usenetResolveTarget(episode)
                     val hashes = target.knownHash?.let(::listOf) ?: target.nzbUrls.map(resolver::usenetIdentifier)
-                    resolver.renewPlaying(retry, true, hashes, target.episode, target.fileIdx, target.fileMustInclude)
+                    resolver.renewPlaying(retry, true, hashes, target.episode, target.fileIdx, target.fileMustInclude,
+                        source.sourceInstallation?.usenetRouteSlot)
                 } else {
                     check(source.isTorrent)
                     val target = source.debridResolveTarget(source.id.substringBefore('#'), episode)
@@ -151,7 +152,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 val tappedWait = if (permitsUsenetFallbackCreate) currentCoroutineContext()[TorBoxUsenetWaitElement]?.wait else null
                 val result = try {
                     coordinator.resolvePlaybackRef(DebridCoordinator.DebridCandidate(nzbUrl = target.nzbUrl,
-                        nzbUrls = target.nzbUrls, usenetServers = target.servers,
+                        nzbUrls = target.nzbUrls, usenetServers = target.servers, source = source,
                         usenetKnownHash = target.knownHash, fileMustInclude = target.fileMustInclude, fileIdx = target.fileIdx), target.episode,
                         playbackIsCurrent = {
                             isCurrent() && (guarded == null || (epoch != null && PlaybackOwnerEpoch.isCurrent(epoch)))
