@@ -221,6 +221,11 @@ struct TorBoxUsenetWait: Sendable {
         return false
     }
 
+    /// Every release `owner` has a row for, so a page can announce each new stage.
+    func statuses(owner: String) -> [String: Status] {
+        statuses.filter { owners[$0.key] == owner }
+    }
+
     /// True while `token` is the wait the board holds for `key`: a replaced or forgotten wait is not.
     func holds(_ key: String, token: TorBoxUsenetWaitToken) -> Bool { tokens[key] === token }
 

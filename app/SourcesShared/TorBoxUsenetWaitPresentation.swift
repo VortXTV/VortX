@@ -128,6 +128,13 @@ enum TorBoxUsenetWaitPresentation {
         return TorBoxUsenetWait.key(nzbURL: first, knownHash: hash)
     }
 
+    /// True when a failed explicit play's message is one its waiting row already says (stopped, or still preparing
+    /// at the limit), so the screen shows the row instead of an error. A play that never waited has no row.
+    static func rowCarries(_ message: String, waited: Bool) -> Bool {
+        waited && [TorBoxUsenetWait.stoppedMessage, TorBoxUsenetWait.stoppedBeforeJobMessage,
+                   TorBoxUsenetWait.stillPreparingMessage].contains(message)
+    }
+
     // MARK: Words
 
     static func word(_ id: String) -> String { copy[id] ?? "" }
@@ -218,5 +225,42 @@ enum TorBoxUsenetWaitPresentation {
     func played() {
         guard board.holds(key, token: wait.token) else { return }
         board.clear(key, owner: owner)
+    }
+
+    func isSame(as other: TorBoxUsenetWaitTicket?) -> Bool { other?.wait.token === wait.token }
+}
+
+/// The TorBox waits one detail page began, so leaving that page stops exactly those and no other page's.
+@MainActor struct TorBoxUsenetWaitPage {
+    private(set) var tickets: [String: TorBoxUsenetWaitTicket] = [:]
+
+    init() {}
+
+    /// An explicit NZB play: begins its wait when the account has TorBox, else returns nil and the play keeps the
+    /// short bounded check.
+    mutating func begin(key: String?, owner: String, torBoxConfigured: Bool,
+                        board: TorBoxUsenetWaitBoard = .shared) -> TorBoxUsenetWaitTicket? {
+        guard let ticket = TorBoxUsenetWaitTicket.begin(key: key, owner: owner, torBoxConfigured: torBoxConfigured,
+                                                        board: board) else { return nil }
+        tickets[ticket.key] = ticket
+        return ticket
+    }
+
+    /// True while this page's play for the release is still resolving: the row shows the wait, so a second tap on
+    /// it adds nothing.
+    func isWaiting(key: String?) -> Bool {
+        key.map { tickets[$0] != nil } ?? false
+    }
+
+    /// The play's resolve returned: this page no longer needs to stop it. A final word stays on the row.
+    mutating func finished(_ ticket: TorBoxUsenetWaitTicket?) {
+        guard let ticket, ticket.isSame(as: tickets[ticket.key]) else { return }
+        tickets[ticket.key] = nil
+    }
+
+    /// Back, or any other way off the page: stop every wait this page began. TorBox keeps the jobs.
+    mutating func leave() {
+        tickets.values.forEach { $0.leavePage() }
+        tickets = [:]
     }
 }
