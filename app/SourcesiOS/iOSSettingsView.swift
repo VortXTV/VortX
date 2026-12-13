@@ -188,6 +188,7 @@ struct iOSSettingsView: View {
     /// guard and the binge-boundary guard in PlayerScreen (and TVPlayerView, same key), so playback never
     /// pauses to ask and auto-advance always proceeds straight through.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
+    @AppStorage(BadSourceAutoRetrySetting.key) private var badSourceAutoRetry = BadSourceAutoRetrySetting.defaultEnabled
     /// Time label, Show clock and Hold to speed up: kept on this device under the same keys as Apple TV, Android
     /// and the web (PlayerTimeLabel.swift).
     @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
@@ -990,6 +991,10 @@ struct iOSSettingsView: View {
             // account library). A manual removal is remembered so a title is not force-re-added on replay.
             Toggle("Auto-add watched to Library", isOn: $autoAddLibrary)
                 .tint(Theme.Palette.accent)
+            Toggle("Automatically retry failed sources", isOn: $badSourceAutoRetry)
+                .tint(Theme.Palette.accent)
+            Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
+                .font(.caption).foregroundStyle(.secondary)
             Toggle("Still watching prompt", isOn: $stillWatchingPromptEnabled)
                 .tint(Theme.Palette.accent)
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")
@@ -2458,7 +2463,7 @@ private enum SettingsSearchSection: CaseIterable {
                                 "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
                                 "trickplay", "autoplay trailers", "trailer language", "default volume",
-                                "auto-add watched", "landscape", "background playback", "keep playing", "play in",
+                                "auto-add watched", "automatically retry failed sources", "landscape", "background playback", "keep playing", "play in",
                                 "external player", "still watching", "idle", "time label", "time left", "ends at",
                                 "clock", "hold to speed up", "hold speed"] + PlayerControllerCopy.searchTerms
         case .downloads:

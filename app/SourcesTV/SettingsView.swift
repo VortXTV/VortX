@@ -134,6 +134,7 @@ struct SettingsView: View {
     /// guard and the binge-boundary guard in TVPlayerView (and PlayerScreen, same key), so playback never
     /// pauses to ask and auto-advance always proceeds straight through. SAME key iOS/Mac binds.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
+    @AppStorage(BadSourceAutoRetrySetting.key) private var badSourceAutoRetry = BadSourceAutoRetrySetting.defaultEnabled
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
     /// Time label and Show clock: the time beside the progress bar (Total, Time left or Ends at) and the time of
     /// day on the player bar. Kept on this device under the same keys as iPhone, iPad, Mac, Android and the web
@@ -715,6 +716,10 @@ struct SettingsView: View {
             choiceRow(String(localized: "Auto-add watched to Library"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { autoAddLibrary ? "1" : "0" }, set: { autoAddLibrary = ($0 == "1") }))
             Text("Adds a title to your Library once about a minute of it has played, so it is easy to find again.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            choiceRow(String(localized: "Automatically retry failed sources"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { badSourceAutoRetry ? "1" : "0" }, set: { badSourceAutoRetry = ($0 == "1") }))
+            Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             choiceRow(String(localized: "Still watching prompt"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { stillWatchingPromptEnabled ? "1" : "0" }, set: { stillWatchingPromptEnabled = ($0 == "1") }))

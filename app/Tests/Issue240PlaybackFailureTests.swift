@@ -63,6 +63,84 @@ enum Issue240PlaybackFailureTests {
                 && PlayerEngineRouter.dvRemuxEnabled(dvDisplayCapable: true))
 
         let player = try source("Sources/PlayerScreen.swift")
+        let tv = try source("SourcesTV/TVPlayerView.swift")
+        let suite = "source-retry-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let retryKey = "vortx.player.badSourceAutoRetry"
+        check("retry defaults to on without writing the preference",
+              BadSourceAutoRetrySetting.key == retryKey && BadSourceAutoRetrySetting.defaultEnabled
+                && BadSourceAutoRetrySetting.isEnabled(in: defaults) && defaults.object(forKey: retryKey) == nil)
+        for enabled in [false, true, false] {
+            defaults.set(enabled, forKey: retryKey)
+            check("retry sees the current stored choice \(enabled), including changes during recovery",
+                  BadSourceAutoRetrySetting.isEnabled(in: defaults) == enabled)
+        }
+        defaults.removeObject(forKey: retryKey)
+        check("clearing the stored choice restores automatic retry", BadSourceAutoRetrySetting.isEnabled(in: defaults))
+        let touchSettings = try source("SourcesiOS/iOSSettingsView.swift")
+        let tvSettings = try source("SourcesTV/SettingsView.swift")
+        for settings in [touchSettings, tvSettings] {
+            check("both playback settings bind the same default-on preference",
+                  settings.contains("@AppStorage(BadSourceAutoRetrySetting.key) private var badSourceAutoRetry = BadSourceAutoRetrySetting.defaultEnabled")
+                    && settings.contains("Automatically retry failed sources"))
+        }
+        check("the touch and Mac toggle and both TV builds write the shared choice",
+              touchSettings.contains("isOn: $badSourceAutoRetry")
+                && tvSettings.contains("badSourceAutoRetry = ($0 == \"1\")"))
+        check("searching for retry or failed sources shows Playback",
+              section(touchSettings, from: "case .playback: return [", to: "case .downloads:")
+                .contains("automatically retry failed sources"))
+        for (name, surface) in [("touch/Mac", player), ("TV", tv)] {
+            func method(_ name: String) -> String {
+                section(surface, from: "private func " + name + "(", to: "\n    }")
+            }
+            let failed = method("handleLoadFailure")
+            let reconnect = name == "TV" ? failed : method("scheduleReconnect")
+            let timed = section(reconnect, from: "Task.sleep(for: .seconds(", to: "retryLoad(resetAutoRetries: false)")
+            let exhausted = section(failed, from: "guard autoRetryCount < maxAutoRetries, BadSourceAutoRetrySetting.isEnabled() else {",
+                                    to: "autoRetryCount += 1")
+            check("\(name) opting out skips backoff but still offers same-file renewal and manual recovery",
+                  exhausted.contains("recoverCurrentNativeDebridLink(") && exhausted.contains("presentTerminalLoadFailure()")
+                    && timed.contains("BadSourceAutoRetrySetting.isEnabled()") && timed.contains("handleLoadFailure(")
+                    && method("handleStartTimeout").contains("if bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled()"))
+            check("\(name) a disabled retry cannot wait for late alternatives or spend a source hop",
+                  exhausted.contains("!awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled()")
+                    && exhausted.contains("guard BadSourceAutoRetrySetting.isEnabled() else { break }")
+                    && method("nextUntriedStream").contains("guard BadSourceAutoRetrySetting.isEnabled() else { return nil }")
+                    && section(method("hopToNextSource"), from: "ProviderHealth.noteFailure(", to: "guard switchStream(")
+                        .contains("nextUntriedStream()"))
+            let audio = method("admitIncomingEpisodeAudio")
+            check("\(name) a rejected track still blocks commitment with automatic retry off",
+                  audio.contains("let automaticRetry = BadSourceAutoRetrySetting.isEnabled()")
+                    && audio.contains("let retry = automaticRetry && BingeAudioContinuityPolicy.shouldRetry(")
+                    && audio.contains("pendingAdvance?.terminal = true") && audio.contains("if retry,")
+                    && audio.contains("uncommittedIdentityBlocked = true") && audio.contains("presentTerminalLoadFailure()"))
+            let manual = method("retryPlaybackByUser")
+            let advance = name == "TV" ? method("play") : method("goToEpisode")
+            check("\(name) manual retry and normal episode changes remain independent of auto-retry",
+                  manual.contains("origin: .retry") && manual.contains("retryLoad()")
+                    && !manual.contains("BadSourceAutoRetrySetting") && advance.contains("WatchedRelease.isSuccessor(")
+                    && !advance.contains("BadSourceAutoRetrySetting"))
+            let transport = section(surface, from: "if finalTransportFallback.takeFallback(", to: "retryLoad(resetAutoRetries: false)")
+            check("\(name) the original transport may reopen after an expired final link",
+                  !transport.isEmpty && !transport.contains("BadSourceAutoRetrySetting"))
+        }
+        check("TV empty-source recovery honours Off and Re-find can still show the choices",
+              tv.contains("guard BadSourceAutoRetrySetting.isEnabled(), let owner = currentEmptySourceRecoveryOwner")
+                && tv.contains("hasHopBudget: BadSourceAutoRetrySetting.isEnabled() && sourceHops < maxSourceHops")
+                && tv.contains("if hasManualAlternative(in: groups) { openPanel(.sources) }"))
+        let avFailure = section(player, from: "if recoverCurrentNativeDebridLink(reason: \"AVPlayer failure\")",
+                                to: "demoteAVPlayerToMPV(silent: !hasStartedPlaying)")
+        let zeroPacket = section(avFailure, from: "if !hasStartedPlaying, RemuxFirstPacketFailure.isTerminalZeroPacket(avFailureMessage) {",
+                                 to: "if hopToNextSource(reason: \"remux terminal zero-packet source\")")
+        let optedOut = section(zeroPacket, from: "guard BadSourceAutoRetrySetting.isEnabled() else {", to: "\n                    }")
+        check("a proven empty stream stops before an engine retry when Off, after allowing same-file renewal",
+              optedOut.contains("presentTerminalLoadFailure()\n                        return")
+                && !optedOut.contains("demoteAVPlayerToMPV("))
+        check("ordinary AV failures retain the decoder fallback",
+              avFailure.contains("if hopToNextSource(reason: \"remux terminal zero-packet source\") { return }\n                }")
+                && avFailure.components(separatedBy: "BadSourceAutoRetrySetting").count == 2)
         let terminal = section(player, from: "private func presentTerminalLoadFailure()", to: "/// Fail (or hop)")
         for task in ["autoRetryTask", "loadTimeout", "recoveryDeadline"] {
             check("terminal presentation cancels \(task) before publication",
