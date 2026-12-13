@@ -52,6 +52,7 @@ import com.vortx.android.player.StartupSampleBudget
 import com.vortx.android.player.mpvStartupEvidence
 import com.vortx.android.player.settledStartupEvidence
 import com.vortx.android.player.withAdmittedStartupRead
+import com.vortx.android.player.PlaybackOverride
 import com.vortx.android.player.SessionAudioPreset
 import com.vortx.android.player.SessionAudioPresetAvailability
 import com.vortx.android.player.SessionAudioPresetSession
@@ -1678,6 +1679,21 @@ class MpvPlayer private constructor(
     }
 
     override fun setMuted(muted: Boolean) { mpv.setPropertyString(PROP_MUTE, if (muted) "yes" else "no") }
+
+    private val authoredCaptions = MpvCaptionOverride(
+        entry = {
+            if (released.get() || originalPlaybackOwner?.isActive != true) null
+            else metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID())
+        },
+        read = mpv::getPropertyString,
+        write = mpv::setPropertyString,
+    )
+
+    override fun captionOverride(): PlaybackOverride? =
+        synchronized(subtitleGenerationGate) { authoredCaptions.offer() }
+
+    override fun toggleCaptionOverride(shown: PlaybackOverride): Boolean =
+        synchronized(subtitleGenerationGate) { authoredCaptions.toggle(shown) }
 
     /// Re-apply the persisted subtitle appearance live (mpv `sub-*` properties). The same values are set as
     /// options pre-init; this overwrites them for a live Settings change. Mirrors Apple `applySubtitleStyle`.

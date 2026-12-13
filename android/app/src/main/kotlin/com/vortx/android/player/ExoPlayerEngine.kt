@@ -111,10 +111,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private val appContext = context.applicationContext
 
-    // Built once, survives the engine's lifetime. DefaultRenderersFactory carries the built-in DV codec
-    // fallback; we keep it (and the default track selector + per-load MediaSource wiring) untouched. When
-    // the buffer-tuning flag is on we additionally hand ExoPlayer a RAM-sized LoadControl and a seeded
-    // bandwidth meter (see [buildPlayer]); when off, this is the original stock player.
+    // The optional limiter belongs to this engine and its original owner, never to the device volume.
+    @Volatile private var originalPlaybackOwner: PlaybackOwnerToken? = null
+    private val gain = PlaybackGain { originalPlaybackOwner?.isActive == true }
     private val player: ExoPlayer = buildPlayer(appContext)
 
     /**
@@ -123,10 +122,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
      *   - [VortxExoLoadControl]: a deeper, RAM-tier-sized buffer so a 4K VBR peak is not starved.
      *   - A [DefaultBandwidthMeter] seeded with a high initial estimate so the very first chunk of a fast
      *     stream is not throttled by a cold, pessimistic default estimate.
-     * With the flag off, neither is set and this is the stock player (the pre-tuning behavior).
+     * With the flag off, neither is set and the stock buffer policy applies.
      */
     private fun buildPlayer(context: Context): ExoPlayer {
-        val builder = ExoPlayer.Builder(context, DefaultRenderersFactory(context))
+        val builder = ExoPlayer.Builder(context, Media3PlaybackGain(context, gain))
         if (BufferTuningSetting.isEnabled(context)) {
             // Adaptive plan = merged RAM tier + viewer buffer intent + freshest link sweep. At the default
             // BALANCED intent with no sweep it reproduces the merged RAM-tier LoadControl exactly.
@@ -148,7 +147,6 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private class PendingSidecar(val formatId: String, val original: PlayerSubtitleSelection)
     private var pendingSidecar: PendingSidecar? = null
     private var subtitleReleased = false
-    @Volatile private var originalPlaybackOwner: PlaybackOwnerToken? = null
 
     private var embeddedReference: Media3EmbeddedReferenceCapture? = null
     private var embeddedReferenceLoad: Any? = null
@@ -219,6 +217,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     }
     override val state: StateFlow<PlayerState> = _state.asStateFlow()
     override val audioOutputModeAvailable: Boolean = false
+    override fun volumeBoost(): PlaybackOverride? = gain.offer()
+    override fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = gain.toggle(shown)
+    override fun invalidateVolumeBoost() = gain.invalidate()
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -501,6 +502,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
+        gain.invalidate()
         val priorPresentation = _state.value.startupEvidence
         retireOwnedSubtitle()
         timingGate.reset()
@@ -1285,6 +1287,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     override suspend fun captureFrameJpeg(maxWidth: Int): ByteArray? = null
 
     override fun onEnterBackground() {
+        gain.invalidate()
         // Keep audio going when "keep playing in the background" is on (Apple's default); the detached
         // surface stops video output on its own, so nothing extra is needed for that. Off = pause as before.
         if (!KeepPlayingBackgroundSetting.isEnabled(appContext)) player.pause()
@@ -1292,6 +1295,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     override fun onEnterForeground() { /* resume is the chrome's choice; keep paused-on-return conservative */ }
 
     override fun release() {
+        gain.detach()
         retireOwnedSubtitle()
         embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
         alignmentScope.cancel()

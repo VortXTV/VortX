@@ -190,6 +190,7 @@ internal fun PlayerChrome(
     subtitleTimingTools: SubtitleTimingToolActions = SubtitleTimingToolActions(),
     subtitleStyle: SubtitleStyle,
     captionSettings: CaptionSettings,
+    adjustment: PlayerAdjustment? = null,
     onChangeSubtitleStyle: (SubtitleStyle) -> Unit,
     audioDelayAvailable: Boolean,
     soundFacts: SoundPanelFacts,
@@ -1044,6 +1045,7 @@ internal fun PlayerChrome(
                             else -> onTimingRow(row)
                         }
                     },
+                    overrideOption = adjustment?.takeIf { it.sheet == ControlSheet.SUBTITLE_SETTINGS }?.option(),
                     style = subtitleStyle,
                     onChangeStyle = onChangeSubtitleStyle,
                     copy = subtitleSettingsCopy,
@@ -1088,7 +1090,8 @@ internal fun PlayerChrome(
                     outputMode = audioOutputMode,
                     onAdjust = onAdjustAudioDelay,
                     onSelectOutput = onSelectAudioOutputMode,
-                ) + sessionAudioPresetOptions(sessionAudioPreset, onSelectSessionAudioPreset),
+                ) + listOfNotNull(adjustment?.takeIf { it.sheet == ControlSheet.AUDIO_SETTINGS }?.option()) +
+                    sessionAudioPresetOptions(sessionAudioPreset, onSelectSessionAudioPreset),
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
@@ -1710,6 +1713,21 @@ private val SLEEP_TIMER_MINUTES: List<Int> = listOf(15, 30, 45, 60, 90)
 /// The playback-speed presets offered in the speed sheet.
 internal val SPEED_PRESETS = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
+internal class PlayerAdjustment(val sheet: ControlSheet, val enabled: Boolean, val toggle: () -> Unit)
+
+@Composable
+private fun PlayerAdjustment.option(): SheetOption {
+    val caption = sheet == ControlSheet.SUBTITLE_SETTINGS
+    val label = if (caption) {
+        if (enabled) R.string.player_ass_restore else R.string.player_ass_override
+    } else {
+        if (enabled) R.string.player_gain_restore else R.string.player_gain_boost
+    }
+    return SheetOption(stringResource(label), enabled,
+        detail = stringResource(if (caption) R.string.player_ass_detail else R.string.player_gain_detail),
+        dismissOnPick = false, onPick = toggle)
+}
+
 private data class SheetOption(
     val label: String,
     val selected: Boolean,
@@ -1855,6 +1873,7 @@ private data class SubtitleSettingsCopy(
 /// The Timing page (design S1): the status line always says which timing is in effect, then the rows the
 /// timing machine offers for this subtitle. A track the player cannot move shows why and offers no rows.
 private fun subtitleSettingsOptions(
+    overrideOption: SheetOption?,
     timing: SubtitleTimingUi,
     strings: SubtitleTimingStrings,
     onTimingRow: (SubtitleTimingRow) -> Unit,
@@ -1878,6 +1897,7 @@ private fun subtitleSettingsOptions(
 
     add(SheetOption(copy.style, false, enabled = false, isHeader = true))
     add(SheetOption(limit, false, enabled = false, isStatus = true))
+    overrideOption?.let { add(it) }
     if (groups.isEmpty()) return@buildList
     SubtitleStyle.fonts.forEach { (id, label) ->
         add(
