@@ -1558,9 +1558,9 @@ struct TVPlayerView: View {
         // Quality buttons must appear when they do. `streamsEpoch` bumps ONLY when the engine's ready-stream
         // set actually changed, so this is the exact, cheap edge the cached counts need: no per-body-pass walk,
         // and no waiting for the viewer to open a panel before the buttons show up.
-        .onReceive(WatchPartyPendingInvite.shared.$invite) { invite in
-            // The strict shared holder validates the full fragment URL. Opening the panel never joins.
-            if invite != nil, !showWatchParty { openWatchPartyPanel() }
+        .onReceive(WatchPartyPendingInvite.shared.$revision) { _ in
+            // The panel consumes a viewer-bound invite for review only.
+            if WatchPartyPendingInvite.shared.hasInvite, !showWatchParty { openWatchPartyPanel() }
         }
         .onReceive(ProfileStore.shared.$activeID.dropFirst()) { _ in
             invalidateWatchParty()
@@ -1574,7 +1574,7 @@ struct TVPlayerView: View {
         .onChange(of: coordinator.player?.activeLoadToken) { invalidateWatchParty() }
         .onChange(of: playbackMutationTarget) { invalidateWatchParty() }
         .onChange(of: hasStartedPlaying) { _, ready in
-            if ready, WatchPartyPendingInvite.shared.invite != nil, !showWatchParty { openWatchPartyPanel() }
+            if ready, WatchPartyPendingInvite.shared.hasInvite, !showWatchParty { openWatchPartyPanel() }
         }
         .onChange(of: playbackSessionID) { invalidateWatchParty() }
         .onChange(of: curMeta?.videoId) { invalidateWatchParty() }
@@ -13933,6 +13933,7 @@ struct TVPlayerView: View {
     }
 
     private func openWatchPartyPanel() {
+        guard RemoteConfig.snapshot.isFeatureOn("watchParty", default: false) else { return }
         noteInteraction()
         if watchPartyModel == nil {
             watchPartyAuthWitness = VortXSyncManager.shared.captureWatchPartyAuth()
@@ -13954,6 +13955,11 @@ struct TVPlayerView: View {
                 performControl: { applyWatchPartyControl($0) },
                 currentAuth: { currentWatchPartyAuth() },
                 currentContext: { currentWatchPartyContext() },
+                inviteAllowed: WatchPartyPanelModel.inviteAdmission(),
+                localTitle: {
+                    guard let metadata = curMeta else { return nil }
+                    return WatchPartyInviteLink.localTitle(name: metadata.name, season: metadata.season, episode: metadata.episode)
+                },
                 currentPlaybackSnapshot: { currentWatchPartyPlaybackSnapshot() },
                 ownerGeneration: { owner.generation },
                 ownerWillReconnect: { owner.rotate() }
@@ -14847,12 +14853,15 @@ private struct TVWatchPartyRoomPresentation: View {
                     VStack(alignment: .leading, spacing: Theme.Space.lg) {
                         HStack {
                             Spacer()
-                            Button("Back to player", action: onClose)
-                                .buttonStyle(ChipButtonStyle())
+                            Button("Back to player") {
+                                if let preview = model.preview { model.decline(preview.id) }
+                                onClose()
+                            }
+                            .buttonStyle(ChipButtonStyle())
                         }
                         WatchPartyRoomPanel(model: model)
                             .frame(maxWidth: .infinity)
-                        if model.inviteURL != nil {
+                        if model.preview == nil, model.inviteURL != nil {
                             Button { showInviteQR = true } label: {
                                 Label("Show invite QR", systemImage: "qrcode")
                             }
@@ -14868,7 +14877,9 @@ private struct TVWatchPartyRoomPresentation: View {
         }
         .onChange(of: model.inviteURL) { _, invite in if invite == nil { showInviteQR = false } }
         .onExitCommand {
-            if showInviteQR { showInviteQR = false } else { onClose() }
+            if showInviteQR { showInviteQR = false }
+            else if let preview = model.preview { model.decline(preview.id) }
+            else { onClose() }
         }
     }
 }
