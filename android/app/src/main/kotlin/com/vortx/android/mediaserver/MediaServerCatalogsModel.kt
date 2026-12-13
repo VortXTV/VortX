@@ -248,6 +248,7 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
         buildList {
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
+                if (item.opt("Type") != include) continue
                 val imdb = item.optJSONObject("ProviderIds")?.keys()?.asSequence()
                     ?.firstOrNull { it.equals("imdb", ignoreCase = true) }
                     ?.let { item.optJSONObject("ProviderIds")?.optString(it) }
@@ -258,22 +259,25 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
         }
     }
 
-    private suspend fun fetchPlex(
+    internal suspend fun fetchPlex(
         config: MediaServerConfig,
         type: MediaType,
+        http: MediaServerHttp = MediaServerHttp(),
+        clientId: String? = null,
     ): Result<List<ExternalSeed>> = requestResult {
         val kind = if (type == MediaType.MOVIE) "1" else "2"
+        val expected = if (type == MediaType.MOVIE) "movie" else "show"
         val bases = config.urls.ifEmpty { listOf(config.baseUrl) }
             .mapNotNull(MediaServerResolve::normalizedBase)
         var lastStatus = 0
         for (base in bases) {
-            val response = MediaServerHttp().request(
+            val response = http.request(
                 method = "GET",
                 urlString = "$base/library/recentlyAdded?type=$kind&includeGuids=1",
                 headers = mapOf(
                     "X-Plex-Token" to config.apiKey,
                     "X-Plex-Product" to PlexClient.PRODUCT,
-                    "X-Plex-Client-Identifier" to MediaServerRepository.plexClientId,
+                    "X-Plex-Client-Identifier" to (clientId ?: MediaServerRepository.plexClientId),
                     "Accept" to "application/json",
                 ),
             )
@@ -287,6 +291,7 @@ internal object RepositoryMediaServerCatalogSource : MediaServerCatalogSource {
             return@requestResult buildList {
                 for (index in 0 until metadata.length()) {
                     val item = metadata.optJSONObject(index) ?: continue
+                    if (item.opt("type") != expected) continue
                     val imdb = plexImdb(item) ?: continue
                     add(ExternalSeed(imdb, type, item.optString("title").takeIf(String::isNotBlank) ?: imdb))
                     if (size == MAX_ITEMS) break

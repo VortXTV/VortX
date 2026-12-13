@@ -46,6 +46,7 @@ import com.vortx.android.mediaserver.MediaServerRecord
 import com.vortx.android.mediaserver.MediaServerRemovalResult
 import com.vortx.android.mediaserver.MediaServerRepository
 import com.vortx.android.mediaserver.MediaServerResolve
+import com.vortx.android.mediaserver.ServerLibrary
 import com.vortx.android.mediaserver.PlexClient
 import com.vortx.android.mediaserver.PlexServerCandidate
 import com.vortx.android.mediaserver.JellyfinClient
@@ -59,6 +60,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -69,8 +71,7 @@ import java.util.UUID
 /// navigates away from is simply cancelled with the composition scope; once a token is stored, reopening shows
 /// the server connected.
 ///
-/// DORMANT: with no server connected the app makes zero media-server network calls anywhere; this screen is
-/// the only surface that originates one (in an add flow).
+/// Browsing is on demand. Only a connected server can open a library.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
@@ -79,12 +80,24 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
     val roster = com.vortx.android.profile.ProfileStore.sharedOrNull()?.pickerRoster?.collectAsState()?.value
     val boundary by MediaServerRepository.configurationBoundary.collectAsState()
-    val current = remember(roster, boundary) { roster?.let { MediaServerRepository.viewer() } }
+    val current = roster?.let { MediaServerRepository.viewer() }
     val refused by MediaServerRepository.refused.collectAsState()
-    var servers by remember(current) { mutableStateOf(MediaServerRepository.servers(current)) }
+    var servers by remember(current, boundary) { mutableStateOf(MediaServerRepository.servers(current)) }
+    var browsing by remember(current, boundary) { mutableStateOf<Pair<String, ServerLibrary>?>(null) }
     var adding by remember(current) { mutableStateOf<MediaServerKind?>(null) }
     var mutationError by remember { mutableStateOf<String?>(null) }
     fun refresh() { servers = MediaServerRepository.servers(current) }
+
+    val selected = browsing
+    if (selected != null && current != null && selected.second.current()) {
+        // The owner can retire before a replacement roster is published. No library traffic here.
+        LaunchedEffect(current) {
+            while (current.isActive) delay(100L)
+            browsing = null
+        }
+        ServerLibraryScreen(selected.first, selected.second, onBack = { browsing = null }, modifier = modifier)
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -126,6 +139,14 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 ServerCard(
                     record = record,
                     refusal = refused[record.id],
+                    onBrowse = if (adding != null || record.needsReauth || record.id in refused) null else ({
+                        val library = ServerLibrary.open(record.id, current, boundary)
+                        if (library == null) mutationError = "This library changed. Reopen Media servers."
+                        else {
+                            mutationError = null
+                            browsing = record.name to library
+                        }
+                    }),
                     onRemove = {
                         if (MediaServerRepository.viewer() !== current) return@ServerCard false
                         mutationError = null
@@ -180,7 +201,7 @@ private fun AddSection(hasServers: Boolean, onPick: (MediaServerKind) -> Unit) {
 }
 
 @Composable
-private fun ServerCard(record: MediaServerRecord, refusal: Int?, onRemove: () -> Boolean) {
+private fun ServerCard(record: MediaServerRecord, refusal: Int?, onBrowse: (() -> Unit)?, onRemove: () -> Boolean) {
     val colors = VortXTheme.colors
     var confirmRemove by remember { mutableStateOf(false) }
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -218,7 +239,10 @@ private fun ServerCard(record: MediaServerRecord, refusal: Int?, onRemove: () ->
                     Chip(label = "Keep", selected = false, onClick = { confirmRemove = false })
                 }
             } else {
-                Chip(label = "Remove", selected = false, onClick = { confirmRemove = true })
+                Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                    if (onBrowse != null) Chip(label = "Browse library", selected = false, onClick = onBrowse)
+                    Chip(label = "Remove", selected = false, onClick = { confirmRemove = true })
+                }
             }
         }
     }
