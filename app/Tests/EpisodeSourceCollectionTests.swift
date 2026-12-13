@@ -341,6 +341,102 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
             precondition(tail != text && tail.contains(end)); return tail.components(separatedBy: end).first!
         }
         let ios = source("app/SourcesiOS/iOSDetailView.swift"), tv = source("app/SourcesTV/TVPlayerView.swift")
+        typealias Panel = TVSourcePanelPolicy
+        check([0, 1, 4].allSatisfy { Panel.canOpen(playable: $0, hasOnlineTitle: true) }
+            && !Panel.canOpen(playable: 0, hasOnlineTitle: false)
+            && !Panel.canOpen(playable: 1, hasOnlineTitle: false),
+            "TV Sources stays reachable across zero, one and many results for an online title")
+        check(Panel.status(playable: 0, pending: true) == "Finding sources…"
+            && Panel.status(playable: 1, pending: true) == "Finding more sources…"
+            && Panel.status(playable: 0, pending: false) == "No playable sources found."
+            && Panel.status(playable: 1, pending: false) == "One playable source"
+            && Panel.status(playable: 2, pending: false) == nil,
+            "TV distinguishes searching, partial, settled empty, one and many")
+        let e7 = Panel.Target(titleID: seriesID, videoID: "E7", sourceGeneration: 1, episodeGeneration: 1)
+        let e8 = Panel.Target(titleID: seriesID, videoID: "E8", sourceGeneration: 1, episodeGeneration: 2)
+        let selectedStream = CoreStream(id: "same", requestHeaders: ["X-Test": "a"])
+        let selectedOrigin = SourceOrigin(id: sources[0].base, addon: sources[0].name)
+        let selectedGroup = CoreStreamSourceGroup(id: selectedOrigin.id, addon: selectedOrigin.addon, streams: [selectedStream])
+        let otherGroup = CoreStreamSourceGroup(id: sources[1].base, addon: selectedOrigin.addon, streams: [selectedStream])
+        let changedGroup = CoreStreamSourceGroup(id: selectedOrigin.id, addon: selectedOrigin.addon,
+            streams: [.init(id: "same", requestHeaders: ["X-Test": "b"])])
+        CoreBridge.shared.registryData = registry(sources)
+        func displayedRow() -> Panel.Row {
+            Panel.Row(target: e8, owner: EpisodeSourceOwner(account: account), revision: 3,
+                      origin: selectedOrigin, stream: selectedStream)
+        }
+        let picked = displayedRow()
+        let claimed = Panel.Target(titleID: seriesID, videoID: "E8", sourceGeneration: 2, episodeGeneration: 2)
+        let otherTitle = Panel.Target(titleID: "different", videoID: "E8", sourceGeneration: 2, episodeGeneration: 2)
+        check(picked.admits(current: e8, revision: 3, groups: [otherGroup, selectedGroup])
+            && !picked.admits(current: e7, revision: 3, groups: [selectedGroup])
+            && !picked.admits(current: claimed, revision: 3, groups: [selectedGroup])
+            && !picked.admits(current: e8, revision: 4, groups: [selectedGroup])
+            && !picked.admits(current: e8, revision: 3, groups: [otherGroup])
+            && !picked.admits(current: e8, revision: 3, groups: [changedGroup])
+            && !picked.admits(current: e8, revision: 3, groups: [selectedGroup, selectedGroup]),
+            "TV displayed picks reject replaced links, credentials, origin and duplicate groups before resolving")
+        check(picked.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [selectedGroup])
+            && !picked.admits(current: otherTitle, revision: 3, claimedGeneration: 2, groups: [selectedGroup])
+            && !picked.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [changedGroup]),
+            "TV manual resolution claims just its own source generation and keeps the original title and full row")
+        CredentialScopeRegistry.shared.advance()
+        check(!picked.admits(current: e8, revision: 3, groups: [selectedGroup])
+            && !picked.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [selectedGroup]),
+            "TV same-title credential rotation blocks both pending dispatch and a late mount")
+        let oldRegistry = displayedRow()
+        CoreBridge.shared.generation = UUID()
+        CoreBridge.shared.registryData = registry(Array(sources.dropFirst()))
+        check(!oldRegistry.admits(current: e8, revision: 3, groups: [selectedGroup])
+            && !oldRegistry.admits(current: claimed, revision: 3, claimedGeneration: 2, groups: [selectedGroup])
+            && !displayedRow().admits(current: e8, revision: 3, groups: [selectedGroup]),
+            "TV removed providers cannot reuse a cached row or revive it from an old detail response")
+        CoreBridge.shared.registryData = registry(sources)
+        CoreBridge.shared.generation = UUID()
+        func missing(_ previous: Panel.Target?, registered: Int = 0, groups: Bool = false, advancing: Bool = false) -> Bool {
+            Panel.needsLookup(target: e8, requested: previous, hasGroups: groups,
+                              registered: registered, ownedByAdvance: advancing)
+        }
+        check(missing(nil) && missing(e7) && !missing(e8) && !missing(nil, registered: 1)
+            && !missing(nil, groups: true) && !missing(nil, advancing: true),
+            "TV requests a missing episode once without racing registered, retained or advancing sources")
+        check(tv.contains("if canOpenSources { c.append(.sources) }")
+            && tv.contains("if canOpenSources { ctrlButton(.sources,")
+            && tv.contains("hasOtherSources: canOpenSources"),
+            "TV remote, gamepad and visible Sources use the same pending-capable gate")
+        let opening = region(tv, "private func openPanel(", "private func closePanel()")
+        let sourceRows = region(tv, "private func sourceRows()", "private func audioLanguageFilterRows()")
+        check(opening.contains("if kind == .sources { requestMissingEpisodeSources() }")
+            && !sourceRows.contains("requestMissingEpisodeSources()") && !sourceRows.contains("core.loadMeta(")
+            && sourceRows.contains("TVSourcePanelPolicy.status(") && sourceRows.contains("sources.close")
+            && sourceRows.contains("resolveAndSwitchStream(row)"),
+            "TV opens missing sources once outside row rendering, offers an exit and uses the guarded switch")
+        let panelGroups = region(tv, "private var sourcePanelGroups:", "private func playableURL(")
+        let availability = region(tv, "private func sourcePanelProgress(", "private func requestMissingEpisodeSources()")
+        let lookup = region(tv, "private func requestMissingEpisodeSources()", "private var hasQualityOptions:")
+        check(availability.contains("owned.titleID == target.titleID")
+            && availability.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
+            && availability.contains("selectedMetaID == target.titleID")
+            && availability.contains("core.streamLoadProgress(forStreamId: target.videoID)")
+            && lookup.contains("sourcePanelProgress(for: target)") && sourceRows.contains("sourcePanelProgress(for: key)")
+            && !lookup.contains("core.streamLoadProgress(") && !sourceRows.contains("core.streamLoadProgress("),
+            "TV lookup and pending state ignore retained and resident progress for a covered title with the same video ID")
+        let qualityRows = region(tv, "case .quality:\n            // Best playable", "private func groupedTrackRows(")
+        let switching = region(tv, "private func resolveAndSwitchStream(", "private func resetRuntimeForIssuedSourceSwitch(")
+        let beforeClaim = switching.components(separatedBy: "sourceSwitchGeneration &+= 1").first!
+        let beforeDispatch = region(switching, "let resolutionTask = Task", "let ref = await resolvedEpisodeRef(")
+        let beforeMount = region(switching, "let ref = await resolvedEpisodeRef(", "if !switchStream(")
+        check(panelGroups.contains("selectedMetaID == target.titleID")
+            && panelGroups.contains("core.streamGroups(forStreamId: target.videoID)")
+            && !panelGroups.contains("core.streamGroups()") && panelGroups.contains("owned.titleID == target.titleID")
+            && qualityRows.contains("resolveAndSwitchStream(row)") && qualityRows.contains("sourcePanelGroups")
+            && sourceRows.contains("sourcePanelGroups")
+            && beforeClaim.contains("admitsSourcePanelRow(row)")
+            && beforeDispatch.contains("admitsSourcePanelRow(row, claimedGeneration: generation)")
+            && beforeMount.contains("admitsSourcePanelRow(row, claimedGeneration: generation)")
+            && beforeMount.contains("ref?.nativeUsenetLease?.close()")
+            && switching.contains("selectedBase: row.origin.id"),
+            "TV keeps source and quality scoped to one title, checks the displayed pick before paid dispatch and mount, and releases rejected leases")
         let routes = [region(ios, "func iOSResolveEpisodeStream(", "/// Resolve the frozen ordered list"),
             region(ios, "private func loadEpisodeStream(", "/// Builds a fresh fence"),
             region(tv, "private func play(episode", "/// FIRST-FRAME COMMIT"),

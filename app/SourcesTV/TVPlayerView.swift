@@ -1632,12 +1632,19 @@ struct TVPlayerView: View {
         .onChange(of: showOptions || loadFailed) { _, listsSources in engineChanges.followAll(listsSources) }
         .onChange(of: core.streamsEpoch) {
             refreshSourceOptionCounts()
+            refreshOpenSourcePanel()
             establishSubtitleTimingScopeIfAvailable()
+        }
+        .onChange(of: sourcePanelTarget) {
+            refreshSourceOptionCounts()
+            refreshOpenSourcePanel()
         }
         .onChange(of: account.streamSources) {
             // Account/profile changes replace the add-on and credential authority behind a preload. A source
             // resolved under the old account must never be published into the new one.
             invalidateNextEpisodePreparation(reason: "stream sources changed")
+            refreshSourceOptionCounts()
+            refreshOpenSourcePanel()
         }
         .onChange(of: allEpisodes.map(\.id)) {
             consumePendingManualEpisodeNavigationIfReady()
@@ -3397,7 +3404,7 @@ struct TVPlayerView: View {
     private func controllerPanel(_ target: PlayerControllerPanel) {
         guard acceptsPlayerCommand(withPanel: true), timingLinePicker == nil, subtitleTiming.earTool == nil else { return }
         switch PlayerControllerPanels.step(for: target, showing: controllerShowing,
-                                           hasAudioChoices: !audioTracks.isEmpty, hasOtherSources: hasAlternateSources) {
+                                           hasAudioChoices: !audioTracks.isEmpty, hasOtherSources: canOpenSources) {
         case .openSubtitles: openPanel(.subtitles)
         case .openAudio: openPanel(.audio)
         case .openSources: openPanel(.sources)
@@ -3593,7 +3600,7 @@ struct TVPlayerView: View {
         // visual order is what makes d-pad focus land where the eye expects.
         let episodeControls = episodeControlAvailability
         var c: [Control] = [.settings, .aspect, .playback]
-        if hasAlternateSources { c.append(.sources) }
+        if canOpenSources { c.append(.sources) }
         if hasQualityOptions { c.append(.quality) }
         c.append(.restart)
         c.append(.back)
@@ -3886,7 +3893,7 @@ struct TVPlayerView: View {
                         ctrlButton(.settings, "gearshape.fill")
                         ctrlButton(.aspect, "aspectratio")
                         ctrlButton(.playback, "speedometer")
-                        if hasAlternateSources { ctrlButton(.sources, "rectangle.2.swap") }
+                        if canOpenSources { ctrlButton(.sources, "rectangle.2.swap") }
                         if hasQualityOptions { ctrlButton(.quality, "4k.tv") }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -4324,12 +4331,23 @@ struct TVPlayerView: View {
         case .quality:
             // Best playable stream per distinct resolution (4K / 1080p / …), best-first, mirroring the
             // iOS in-player quality picker. Picking one switches the stream in place at the same spot.
-            let opts = StreamRanking.resolutionOptions(currentSourceGroups)
-            guard opts.count > 1 else { return [OptionRow(label: "Only one quality available", isHeader: true)] }
-            return opts.map { opt in
-                OptionRow(label: opt.label, detail: StreamRanking.sourceDetail(opt.stream).size ?? "",
-                          isSelected: playableURL(for: opt.stream) == curURL) {
-                    resolveAndSwitchStream(to: opt.stream, addon: addonName(for: opt.stream))
+            let groups = sourcePanelGroups
+            let opts = StreamRanking.resolutionOptions(groups)
+            guard let target = sourcePanelTarget, opts.count > 1 else {
+                return [OptionRow(label: opts.isEmpty ? "No quality available" : "Only one quality available", isHeader: true),
+                        OptionRow(accessibilityID: "quality.close", label: "Close") { closePanel() }]
+            }
+            let owner = EpisodeSourceOwner(core: core, account: account)
+            let revision = DebridKeys.shared.revision
+            return opts.compactMap { opt in
+                // Ranking keeps the first equal winner. Capture that exact origin before displaying it.
+                guard let group = groups.first(where: { $0.streams.contains(opt.stream) }) else { return nil }
+                let row = TVSourcePanelPolicy.Row(target: target, owner: owner, revision: revision,
+                    origin: SourceOrigin(id: group.id, addon: group.addon), stream: opt.stream)
+                return OptionRow(accessibilityID: "quality.\(opt.label)", label: opt.label,
+                    detail: StreamRanking.sourceDetail(opt.stream).size ?? "",
+                    isSelected: playableURL(for: opt.stream) == curURL) {
+                    resolveAndSwitchStream(row)
                 }
             }
         }
@@ -4526,18 +4544,21 @@ struct TVPlayerView: View {
     }
 
     private var sourceTargetMeta: PlaybackMeta? { pendingAdvance?.meta ?? curMeta }
-    @State private var isolatedEpisodeSources: [String: [CoreStreamSourceGroup]] = [:]
+    @State private var isolatedEpisodeSources: [String: (titleID: String, groups: [CoreStreamSourceGroup])] = [:]
     @State private var isolatedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var directResumeSourceTask: Task<Void, Never>?
     @State private var directResumeSourceGeneration = UUID()
+    @State private var sourcePanelRequest: TVSourcePanelPolicy.Target?
+    @State private var preparedSourceRequest: TVSourcePanelPolicy.Target?
 
-    private func retainEpisodeSources(_ groups: [CoreStreamSourceGroup], videoID: String, owner: EpisodeSourceOwner) {
+    private func retainEpisodeSources(_ groups: [CoreStreamSourceGroup], titleID: String, videoID: String, owner: EpisodeSourceOwner) {
         guard owner.isCurrent else { return }
         isolatedEpisodeSources = isolatedEpisodeSourceOwner?.isCurrent == true
             ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
-        isolatedEpisodeSources[videoID] = groups
+        isolatedEpisodeSources[videoID] = (titleID, groups)
         isolatedEpisodeSourceOwner = owner
         refreshSourceOptionCounts()
+        refreshOpenSourcePanel()
     }
 
     private func episodeHint(for meta: PlaybackMeta?) -> DebridEpisode? {
@@ -4551,7 +4572,7 @@ struct TVPlayerView: View {
     private var currentSourceGroups: [CoreStreamSourceGroup] {
         guard downloadedPlayback == nil else { return [] }
         if isEpisodePlaybackContext, let id = sourceTargetMeta?.videoId {
-            if let owned = isolatedEpisodeSources[id] { return isolatedEpisodeSourceOwner?.isCurrent == true ? owned : [] }
+            if let owned = isolatedEpisodeSources[id] { return isolatedEpisodeSourceOwner?.isCurrent == true ? owned.groups : [] }
             return core.streamGroups(forStreamId: id)
         }
         if let id = sourceTargetMeta?.videoId {
@@ -4559,6 +4580,18 @@ struct TVPlayerView: View {
             if !scoped.isEmpty { return scoped }
         }
         return core.streamGroups()
+    }
+
+    /// A covered detail page can still own the shared slot. Never offer its fallback rows
+    /// as manual choices for a different title, including when only one result exists.
+    private var sourcePanelGroups: [CoreStreamSourceGroup] {
+        guard downloadedPlayback == nil, let target = sourcePanelTarget else { return [] }
+        if isEpisodePlaybackContext, let owned = isolatedEpisodeSources[target.videoID] {
+            guard owned.titleID == target.titleID, isolatedEpisodeSourceOwner?.isCurrent == true else { return [] }
+            return owned.groups
+        }
+        guard core.metaDetails?.selectedMetaID == target.titleID else { return [] }
+        return core.streamGroups(forStreamId: target.videoID)
     }
 
     private func playableURL(for stream: CoreStream) -> URL? {
@@ -4614,21 +4647,53 @@ struct TVPlayerView: View {
         )
     }
 
-    /// True when more than one playable source is loaded for the current title / episode. Reads the CACHED
-    /// count (see `refreshSourceOptionCounts`): the underlying walk parses a URL per loaded stream, and a
-    /// field log had 3315 of them, twice per body pass at 4-12 passes a second.
-    private var hasAlternateSources: Bool { altSourceCount > 1 }
+    private var sourcePanelTarget: TVSourcePanelPolicy.Target? {
+        guard let target = sourceTargetMeta, !target.libraryId.isEmpty, !target.videoId.isEmpty else { return nil }
+        return .init(titleID: target.libraryId, videoID: target.videoId,
+                     sourceGeneration: sourceSwitchGeneration, episodeGeneration: episodeSwitchGeneration)
+    }
 
-    /// True when the loaded sources span more than one distinct resolution, so an in-player quality
-    /// picker (4K / 1080p / …) is worth showing. A single-resolution title hides the button. Cached for the
-    /// same reason as `hasAlternateSources`.
+    /// Drawing, the remote cursor and the gamepad must agree even before the first result.
+    private var canOpenSources: Bool {
+        TVSourcePanelPolicy.canOpen(playable: altSourceCount, hasOnlineTitle: sourcePanelTarget != nil
+            && downloadedPlayback == nil && !isTrailer && !isCurrentLiveStream && !(curURL ?? url).isFileURL)
+    }
+
+    private func refreshOpenSourcePanel() {
+        if showOptions && (panelKind == .sources || panelKind == .quality) {
+            refreshPanelRowsPreservingAccessibilityFocus()
+        }
+    }
+
+    private func sourcePanelProgress(for target: TVSourcePanelPolicy.Target) -> (retained: Bool, loaded: Int, total: Int) {
+        if isEpisodePlaybackContext, let owned = isolatedEpisodeSources[target.videoID],
+           owned.titleID == target.titleID, isolatedEpisodeSourceOwner?.isCurrent == true {
+            return (true, 0, 0)
+        }
+        guard core.metaDetails?.selectedMetaID == target.titleID else { return (false, 0, 0) }
+        let progress = core.streamLoadProgress(forStreamId: target.videoID)
+        return (false, progress.loaded, progress.total)
+    }
+
+    private func requestMissingEpisodeSources() {
+        guard isEpisodePlaybackContext, let current = sourceTargetMeta, let target = sourcePanelTarget,
+              !leftPlayback, !refinding, !loadFailed, downloadedPlayback == nil,
+              !isTrailer, !isCurrentLiveStream, !(curURL ?? url).isFileURL else { return }
+        let progress = sourcePanelProgress(for: target)
+        guard TVSourcePanelPolicy.needsLookup(target: target, requested: sourcePanelRequest,
+                  hasGroups: progress.retained || !sourcePanelGroups.isEmpty, registered: progress.total,
+                  ownedByAdvance: pendingAdvance != nil || preparedSourceRequest == target) else { return }
+        hydrateEpisodeSourcesForPlayerUI(current)
+    }
+
+    /// Read the cached resolution count. Computing it walks every loaded stream.
     private var hasQualityOptions: Bool { qualityOptionCount > 1 }
 
     /// Recompute the two source-derived button gates. Called only where the answer can actually change: play
     /// start, a stream-set change published by the engine, opening a panel, activating a row, and the panel's
     /// existing revision-gated 1 Hz loop. Mirrors this file's metadataPills / currentSkip caching.
     private func refreshSourceOptionCounts() {
-        let groups = currentSourceGroups
+        let groups = sourcePanelGroups
         altSourceCount = groups.reduce(0) { $0 + $1.streams.filter { playableURL(for: $0) != nil }.count }
         qualityOptionCount = StreamRanking.resolutionOptions(groups).count
     }
@@ -4648,13 +4713,26 @@ struct TVPlayerView: View {
         let perAddon = 5
         let maxInPlayerSources = 60
         var count = 0
-        let groups = currentSourceGroups
-        if groups.isEmpty {
-            return [OptionRow(label: "Loading sources…", isHeader: true)]
-        }
+        let target = sourcePanelTarget
+        let groups = sourcePanelGroups
         var rows: [OptionRow] = []
+        let pending = target.map { key in
+            if preparedSourceRequest == key || (sourcePanelRequest == key && directResumeSourceTask != nil) { return true }
+            let progress = sourcePanelProgress(for: key)
+            if progress.retained { return false }
+            return pendingAdvance != nil || progress.loaded < progress.total
+        } ?? false
+        if let status = TVSourcePanelPolicy.status(playable: altSourceCount, pending: pending) {
+            rows.append(OptionRow(accessibilityID: "sources.status", label: status, isHeader: true, isStatus: true))
+        }
+        guard let target, !groups.isEmpty, altSourceCount > 0 else {
+            rows.append(OptionRow(accessibilityID: "sources.close", label: "Close") { closePanel() })
+            return rows
+        }
+        let owner = EpisodeSourceOwner(core: core, account: account)
+        let revision = DebridKeys.shared.revision
         let qualityOptions = StreamRanking.resolutionOptions(groups)
-        if !qualityOptions.isEmpty {
+        if qualityOptions.count > 1 {
             rows.append(OptionRow(accessibilityID: "sources.quality", label: "Quality", detail: "›") {
                 openPanel(.quality)
             })
@@ -4692,13 +4770,15 @@ struct TVPlayerView: View {
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
                     let name = String(sourceLabel(stream).prefix(40))
+                    let row = TVSourcePanelPolicy.Row(target: target, owner: owner, revision: revision,
+                        origin: SourceOrigin(id: group.id, addon: group.addon), stream: stream)
                     rows.append(OptionRow(
                         accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",
                         label: "\(info.tags)   \(name)",
                         detail: info.size ?? "",
                         isSelected: playableURL(for: stream) == curURL
                     ) {
-                        resolveAndSwitchStream(to: stream, addon: group.addon, selectedBase: group.id)
+                        resolveAndSwitchStream(row)
                     })
                 }
             }
@@ -5127,22 +5207,22 @@ struct TVPlayerView: View {
         return issuedToken
     }
 
-    /// Switch the playing source in place: reload the picked stream's URL and resume at the current
-    /// position (via `resumeSeconds`), so a buffering or low-quality source can be swapped without
-    /// leaving the player. Resets the auto-recovery budget for the fresh source.
-    /// `addon` is the NAME of the add-on the viewer picked from, carried through so a MANUAL pick can be
-    /// remembered for the rest of the series (`SeriesSourceSticky`). The panels have it in hand already, so
-    /// threading it beats re-deriving it after the async resolve, where the groups may have moved on.
-    private func resolveAndSwitchStream(to stream: CoreStream, userInitiated: Bool = true,
-                                        addon: String? = nil, selectedBase: String? = nil) {
-        if userInitiated, loadFailed {
+    private func admitsSourcePanelRow(_ row: TVSourcePanelPolicy.Row, claimedGeneration: Int? = nil) -> Bool {
+        !leftPlayback && row.admits(current: sourcePanelTarget, revision: DebridKeys.shared.revision,
+            claimedGeneration: claimedGeneration, groups: sourcePanelGroups)
+    }
+
+    /// The same displayed row must authorise both the paid resolver request and the resulting mount.
+    private func resolveAndSwitchStream(_ row: TVSourcePanelPolicy.Row) {
+        guard admitsSourcePanelRow(row), let target = sourceTargetMeta else { return }
+        let stream = row.stream
+        if loadFailed {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         }
         sourceResolutionTask?.cancel()
         sourceResolutionTask = nil
         sourceSwitchGeneration &+= 1
         let generation = sourceSwitchGeneration
-        guard let target = sourceTargetMeta, !leftPlayback else { return }
         let replacementOwner: EpisodeResolutionOwner?
         if let pending = pendingAdvance, !pending.issued {
             let owner = EpisodeResolutionOwner(
@@ -5156,10 +5236,12 @@ struct TVPlayerView: View {
             replacementOwner = nil
         }
         let resolutionTask = Task { @MainActor in
-            let ref = await resolvedEpisodeRef(for: stream, userInitiated: userInitiated, meta: target)
-            guard !Task.isCancelled, !leftPlayback,
-                  generation == sourceSwitchGeneration,
-                  sourceTargetMeta?.videoId == target.videoId else { ref?.nativeUsenetLease?.close(); return }
+            guard !Task.isCancelled, admitsSourcePanelRow(row, claimedGeneration: generation) else { return }
+            let ref = await resolvedEpisodeRef(for: stream, userInitiated: true, meta: target)
+            guard !Task.isCancelled, admitsSourcePanelRow(row, claimedGeneration: generation) else {
+                ref?.nativeUsenetLease?.close()
+                return
+            }
             guard let newURL = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                 isUsenet: stream.isUsenet, resolvedURL: ref?.url,
                 fallbackURL: knownCachedHash(for: stream) == nil ? playableURL(for: stream) : nil
@@ -5174,8 +5256,8 @@ struct TVPlayerView: View {
             }
             if !switchStream(
                 to: stream, url: newURL, debridRef: ref,
-                targetMeta: target, userInitiated: userInitiated,
-                sourceGenerationAlreadyClaimed: true, addon: addon, selectedBase: selectedBase
+                targetMeta: target, userInitiated: true,
+                sourceGenerationAlreadyClaimed: true, addon: row.origin.addon, selectedBase: row.origin.id
             ) { ref?.nativeUsenetLease?.close() }
         }
         sourceResolutionTask = resolutionTask
@@ -5723,7 +5805,7 @@ struct TVPlayerView: View {
                     season: m.season, episode: m.episode, title: m.name,
                     providers: owner.providers(seriesID: m.libraryId, videoID: m.videoId), wantedAddon: choice.addon, deadline: deadline,
                     isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
-                retainEpisodeSources(groups, videoID: m.videoId, owner: owner)
+                retainEpisodeSources(groups, titleID: m.libraryId, videoID: m.videoId, owner: owner)
                 refinding = false
                 if !hopToNextSource(reason: "re-find fresh episode sources", allowBeyondFailureBudget: true) {
                     if hasManualAlternative(in: groups) { openPanel(.sources) }
@@ -6034,6 +6116,7 @@ struct TVPlayerView: View {
         // Explicit opening retries only failed installed sources; successful (including empty) and
         // in-flight source/key receipts remain latched. Newly installed sources join independently.
         if kind == .subtitles { fetchAddonSubtitles(retryFailures: true) }
+        if kind == .sources { requestMissingEpisodeSources() }
         panelRows = stabilizedOptionRows(optionRows, for: kind)
         // Single-choice panels open on the current selection; the mixed settings panel opens
         // at the top (its decoder radio would otherwise swallow the seed and skip "Play in").
@@ -10952,25 +11035,7 @@ struct TVPlayerView: View {
     private func hydrateDirectResumeMetadataForPlayerUI() {
         guard startedFromResume, let current = curMeta else { return }
         if isEpisodePlaybackContext {
-            directResumeSourceTask?.cancel()
-            let generation = UUID()
-            directResumeSourceGeneration = generation
-            let owner = EpisodeSourceOwner(core: core, account: account)
-            let mediaGeneration = sourceSwitchGeneration, episodeGeneration = episodeSwitchGeneration
-            let choice = SeriesSourceSticky.snapshot(for: current.libraryId)
-            let deadline = ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait
-            directResumeSourceTask = Task { @MainActor in
-                @MainActor func admitted() -> Bool {
-                    owner.isCurrent && !leftPlayback && directResumeSourceGeneration == generation
-                        && sourceSwitchGeneration == mediaGeneration && episodeSwitchGeneration == episodeGeneration
-                        && sourceTargetMeta?.videoId == current.videoId && SeriesSourceSticky.admits(choice)
-                }
-                guard let groups = await EpisodeSourceCollection.collect(seriesID: current.libraryId, videoID: current.videoId,
-                    season: current.season, episode: current.episode, title: current.name,
-                    providers: owner.providers(seriesID: current.libraryId, videoID: current.videoId), wantedAddon: choice.addon, deadline: deadline,
-                    isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
-                if !groups.isEmpty { retainEpisodeSources(groups, videoID: current.videoId, owner: owner) }
-            }
+            hydrateEpisodeSourcesForPlayerUI(current)
             return
         }
         // Movie source hydration is unchanged. Series inventory remains the separate request-owned
@@ -10979,6 +11044,36 @@ struct TVPlayerView: View {
             type: current.type, id: current.libraryId,
             streamType: current.type, streamId: current.videoId
         )
+    }
+
+    private func hydrateEpisodeSourcesForPlayerUI(_ current: PlaybackMeta) {
+        guard let target = sourcePanelTarget, target.videoID == current.videoId else { return }
+        sourcePanelRequest = target
+        directResumeSourceTask?.cancel()
+        let generation = UUID()
+        directResumeSourceGeneration = generation
+        let owner = EpisodeSourceOwner(core: core, account: account)
+        let mediaGeneration = sourceSwitchGeneration, episodeGeneration = episodeSwitchGeneration
+        let choice = SeriesSourceSticky.snapshot(for: current.libraryId)
+        let deadline = ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait
+        directResumeSourceTask = Task { @MainActor in
+            defer {
+                if directResumeSourceGeneration == generation {
+                    directResumeSourceTask = nil
+                    if !leftPlayback && sourcePanelTarget == target { refreshOpenSourcePanel() }
+                }
+            }
+            @MainActor func admitted() -> Bool {
+                owner.isCurrent && !leftPlayback && directResumeSourceGeneration == generation
+                    && sourceSwitchGeneration == mediaGeneration && episodeSwitchGeneration == episodeGeneration
+                    && sourceTargetMeta?.videoId == current.videoId && SeriesSourceSticky.admits(choice)
+            }
+            guard let groups = await EpisodeSourceCollection.collect(seriesID: current.libraryId, videoID: current.videoId,
+                season: current.season, episode: current.episode, title: current.name,
+                providers: owner.providers(seriesID: current.libraryId, videoID: current.videoId), wantedAddon: choice.addon, deadline: deadline,
+                isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
+            if !groups.isEmpty { retainEpisodeSources(groups, titleID: current.libraryId, videoID: current.videoId, owner: owner) }
+        }
     }
 
     private func hydrateDirectResumeSeriesInventory(force: Bool = false) {
@@ -11809,7 +11904,7 @@ struct TVPlayerView: View {
                 let winner = CoreStreamSourceGroup(id: baseID, addon: pre.addon ?? choice?.addon ?? "",
                                                    streams: [pre.stream] + siblings)
                 let preparedGroups = [winner] + pre.alternatives.filter { $0.id != baseID }
-                retainEpisodeSources(preparedGroups, videoID: v.id, owner: sourceOwner)
+                retainEpisodeSources(preparedGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 // The prepared source must issue immediately. Only device-local resume authorities are read
                 // here; optional two-way Stremio sync can perform a network fetch and must never put that fetch
                 // back in front of an already-warm player command.
@@ -11935,13 +12030,21 @@ struct TVPlayerView: View {
                         && episodeGeneration == episodeSwitchGeneration && sourceGeneration == sourceSwitchGeneration
                         && (pendingAdvance?.meta.videoId == v.id || curMeta?.videoId == v.id)
                 }
+                let preparedTarget = sourcePanelTarget
+                preparedSourceRequest = preparedTarget
+                defer {
+                    if preparedSourceRequest == preparedTarget {
+                        preparedSourceRequest = nil
+                        if !leftPlayback && sourcePanelTarget == preparedTarget { refreshOpenSourcePanel() }
+                    }
+                }
                 if let groups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
                     season: v.season, episode: v.episode, title: m.name,
                     providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: choice?.addon,
                     deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice?.addon, ordinary: SourceSettlementPolicy.maximumWait),
                     isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: preparedSourcesCurrent),
                    preparedSourcesCurrent(), !groups.isEmpty {
-                    retainEpisodeSources(groups, videoID: v.id, owner: sourceOwner)
+                    retainEpisodeSources(groups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 }
             }
             return
@@ -11966,7 +12069,7 @@ struct TVPlayerView: View {
                 providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: wantedAddon,
                 deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
                 isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
-            retainEpisodeSources(settledGroups, videoID: v.id, owner: sourceOwner)
+            retainEpisodeSources(settledGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
             let groups = sourceOwner.automaticGroups(settledGroups, choice: choice,
                                                      season: v.season, episode: v.episode,
                                                      cachedHashes: debridCachedHashes, directOnly: false)
