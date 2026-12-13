@@ -910,7 +910,7 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
         /** Runs once TorBox acknowledged a create, so a caller can spend the one fallback download it claimed. */
         onCreateAcknowledged: () -> Unit = {},
     ): String = withContext(Dispatchers.IO) {
-        if (wait?.token?.isStopped == true) throw DebridException.WaitStopped
+        if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         if (!keys.isCurrent(owner)) throw DebridException.OwnerChanged
         val apiKey = keys.key(DebridService.TOR_BOX, owner)

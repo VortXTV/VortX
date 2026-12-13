@@ -328,6 +328,8 @@ internal fun usenetPlaybackFailure(error: Throwable): Throwable = when (error) {
         "Stopped waiting. TorBox carries on preparing this NZB in your account, so select this source again later to play it.",
         error,
     )
+    // Back before the wait reached TorBox: no job may exist, so nothing is promised about one.
+    DebridResolver.DebridException.WaitStoppedBeforeJob -> IllegalStateException("Stopped waiting.", error)
     DebridResolver.DebridException.NotCached ->
         IllegalStateException("This Usenet source is not available in TorBox yet.", error)
     DebridResolver.DebridException.OwnerChanged ->
