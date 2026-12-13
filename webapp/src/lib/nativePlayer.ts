@@ -7,6 +7,7 @@ import {
   seekNative,
   setNativePaused,
   stopTorrent,
+  torrentFile,
   type NativeProgress,
 } from "./desktop";
 import type { Stream } from "./types";
@@ -332,6 +333,8 @@ function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => voi
 
 /** Play a torrent stream in native mpv inside the desktop shell. */
 export async function playNative(stream: Stream, title: string, options: NativePlayOptions = {}): Promise<void> {
+  const file = torrentFile(stream, options.onNextEpisode ? undefined : options.item);
+  if (!file) return;
   teardown();
   const mine = ++session;
   const host = el("player");
@@ -360,7 +363,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const resume = item ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
   try {
-    started = await playTorrent(stream, start !== undefined && Number.isFinite(start) && start > 0
+    started = await playTorrent(file, start !== undefined && Number.isFinite(start) && start > 0
       ? start : resume > 5 ? resume : 0);
   } catch {
     started = false;

@@ -38,8 +38,8 @@ function deferred(value = undefined) {
   gates.push(gate);
   return gate;
 }
-function request(stream = { infoHash: HASH }) {
-  const pending = desktop.playTorrent(stream);
+function request(stream = { infoHash: HASH }, context = { id: "tt5", type: "movie" }) {
+  const pending = desktop.playTorrent(stream, 0, context);
   requests.push(pending);
   void pending.catch(() => undefined);
   return pending;
@@ -85,9 +85,7 @@ function httpSourcePlayer(played) {
     activeProfile: () => ({ id: "fixture" }),
     sourceAnchor: () => null,
     admittedGroups: () => [],
-    isDesktop: () => false,
-    nativePlaybackOwned: desktop.nativePlaybackOwned,
-    nativePlaybackActive: desktop.nativePlaybackActive,
+    desktop: { ...desktop, isDesktop: () => false },
     releaseNative,
     rankedFiltered: () => [],
     continuityGroups: () => [],
@@ -117,6 +115,37 @@ after(() => {
   if (previousTauri === undefined) delete globalThis.__TAURI__;
   else globalThis.__TAURI__ = previousTauri;
   globalThis.fetch = previousFetch;
+});
+
+test("a rejected file cannot revoke a pending start or stop a running native session", async () => {
+  const creating = deferred({ ok: true });
+  prepare = () => creating.promise;
+  const pending = request();
+  await waitFor(() => creates.length === 1);
+  const rejected = request({ infoHash: HASH }, { id: "tt5", type: "series" });
+  creating.resolve();
+  assert.equal(await pending, true);
+  assert.equal(await rejected, false);
+  assert.equal(desktop.nativePlaybackActive(), true);
+  const before = calls.slice();
+  for (const stream of [{ infoHash: HASH, fileIdx: "0" }, { infoHash: [], fileIdx: 0 }, { infoHash: HASH, fileIdx: null }]) {
+    assert.equal(await request(stream), false);
+    assert.equal(desktop.nativePlaybackActive(), true);
+  }
+  assert.deepEqual(calls, before);
+  assert.equal(creates.length, 1);
+});
+
+test("queued playback uses the exact hash, index and trackers admitted before the first await", async () => {
+  const stream = { infoHash: HASH, fileIdx: 0, sources: ["tracker:https://first.invalid/announce"] };
+  const pending = request(stream);
+  stream.infoHash = "b".repeat(40);
+  stream.fileIdx = 17;
+  stream.sources[0] = "tracker:https://second.invalid/announce";
+  assert.equal(await pending, true);
+  assert.equal(calls.find(([command]) => command === "mpv_play")[1].url, `http://127.0.0.1:54321/${HASH}/0`);
+  assert.equal(creates[0][0], `http://127.0.0.1:54321/${HASH}/create`);
+  assert.equal(JSON.parse(creates[0][1].body).peerSearch.sources[0], "tracker:https://first.invalid/announce");
 });
 
 test("closing the actual player revokes deferred native preparation before mpv starts", async () => {
