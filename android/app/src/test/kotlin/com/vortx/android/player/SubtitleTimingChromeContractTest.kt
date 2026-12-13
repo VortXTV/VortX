@@ -106,7 +106,17 @@ class SubtitleTimingChromeContractTest {
         val sheet = chrome.substringAfter("private fun SubtitleLinePickerSheet(").substringBefore("\n}\n")
         assertTrue("the sheet keeps the TV focus trap", "tvOverlayFocusTrapModifier(isTvPlayer)" in sheet)
         assertTrue("a search box over the lines", "OutlinedTextField(" in sheet)
-        assertTrue("the lines come from the shared search", "SubtitleLineSearch.filter(" in sheet)
+        // The rows are the picker's own (SubtitleLinePickerRowsTest checks what they hold): the sheet draws them,
+        // marks and focuses the one they name, and says so when they find nothing.
+        assertTrue("the rows come from the picker's search", "picker.rows(query, selected)" in sheet)
+        assertTrue("the list draws those rows", "itemsIndexed(rows.shown," in sheet)
+        assertFalse("never every line under a search", "itemsIndexed(lines" in sheet)
+        assertTrue("the marked row is the one the rows name", "line.index == rows.focus" in sheet)
+        assertTrue("focus goes to that row", "position == rows.focusPosition" in sheet)
+        assertTrue("a search with no match is the rows' to say", "if (rows.findsNothing)" in sheet)
+        // A remote is one press from the search wherever its focus is: Left from any line.
+        assertTrue("the search box can take focus", "modifier = Modifier.fillMaxWidth().focusRequester(searchFocus)" in sheet)
+        assertTrue("Left from a line goes to the search box", "focusProperties { left = searchFocus }" in sheet)
         assertTrue("the box is named by its prompt", "strings.lineSearch" in sheet)
         assertTrue("the clear control is named for TalkBack", "contentDescription = strings.lineSearchClear" in sheet)
         assertTrue("a search with no match says so", "strings.lineNoMatch" in sheet)

@@ -119,7 +119,6 @@ import com.vortx.android.player.extras.StyledScrubber
 import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleFrameRatio
-import com.vortx.android.player.subtitles.SubtitleLineSearch
 import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.model.Episode
@@ -2013,25 +2012,19 @@ private fun SubtitleLinePickerSheet(
     // The viewer's own line: the nearest at the pause, then whichever line the remote last moved to. A search
     // that hides it focuses the match nearest to it, and clearing the search returns to it.
     var selected by remember(picker.focusIndex) { mutableStateOf(picker.focusIndex) }
-    val listing = remember(lines, query, selected) {
-        SubtitleLineSearch.filter(lines.map { SubtitleLineSearch.Line(it.index, it.text) }, query, selected)
-    }
-    val shown = remember(lines, listing) {
-        val kept = listing.lines.toHashSet()
-        lines.filter { it.index in kept }
-    }
-    val findsNothing = SubtitleLineSearch.searches(query) && shown.isEmpty()
-    val focusPosition = shown.indexOfFirst { it.index == listing.focus }.coerceAtLeast(0)
+    val rows = remember(picker, query, selected) { picker.rows(query, selected) }
     val focus = remember { FocusRequester() }
+    // Left from any line is the search box, so a remote is one press from it however long the list is.
+    val searchFocus = remember { FocusRequester() }
     val listState = rememberLazyListState()
     LaunchedEffect(waiting, lines.size, picker.focusIndex) {
-        if (!waiting && shown.isNotEmpty()) listState.scrollToItem(focusPosition)
+        if (!waiting && rows.shown.isNotEmpty()) listState.scrollToItem(rows.focusPosition)
         withFrameNanos { }
         runCatching { focus.requestFocus() }
     }
     // Each new search brings its best match into view.
     LaunchedEffect(query) {
-        if (shown.isNotEmpty()) listState.scrollToItem(focusPosition)
+        if (rows.shown.isNotEmpty()) listState.scrollToItem(rows.focusPosition)
     }
     Box(
         modifier = Modifier
@@ -2100,23 +2093,24 @@ private fun SubtitleLinePickerSheet(
                         unfocusedTrailingIconColor = Color.White.copy(alpha = 0.7f),
                         cursorColor = emberAccent,
                     ),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(searchFocus),
                 )
                 // Present while the lines are listed, so TalkBack says "No lines match your search" as it appears.
                 Box(modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }) {
-                    if (findsNothing) {
+                    if (rows.findsNothing) {
                         Text(text = strings.lineNoMatch, color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp,
                             modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp))
                     }
                 }
                 LazyColumn(state = listState, modifier = Modifier.fillMaxWidth()) {
-                    itemsIndexed(shown, key = { _, line -> line.index }) { position, line ->
-                        val best = line.index == listing.focus
+                    itemsIndexed(rows.shown, key = { _, line -> line.index }) { position, line ->
+                        val best = line.index == rows.focus
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
-                                .then(if (position == focusPosition) Modifier.focusRequester(focus) else Modifier)
+                                .then(if (position == rows.focusPosition) Modifier.focusRequester(focus) else Modifier)
+                                .focusProperties { left = searchFocus }
                                 .onFocusChanged { if (it.isFocused) selected = line.index }
                                 .semantics { this.selected = best }
                                 .clickable(role = Role.Button) { onPick(line.index) }
