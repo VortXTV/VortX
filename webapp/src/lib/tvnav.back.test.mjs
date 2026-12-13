@@ -37,8 +37,8 @@ globalThis.requestAnimationFrame = () => 0;
 const { initTvPlatform } = await import("./tvnav.ts");
 initTvPlatform();
 
-const back = (keyCode = 461) => {
-  const event = keydown("Unidentified", { keyCode });
+const back = (keyCode = 461, repeat = false) => {
+  const event = keydown("Unidentified", { keyCode, repeat });
   dom.document.body.dispatchEvent(event);
   return event;
 };
@@ -75,4 +75,16 @@ test("one BACK at a time: surface, then bar, then the player", () => {
   back();
   assert.equal(state.open, false);
   assert.deepEqual(state.calls, ["surface", "surface", "bar", "surface", "bar", "close"]);
+});
+
+test("holding BACK after dismissing an episode advance does not leave playback", () => {
+  for (const code of [461, 10009]) {
+    reset({ surface: true, bar: false });
+    back(code);
+    assert.equal(back(code, true).defaultPrevented, true);
+    assert.deepEqual(state.calls, ["surface"]);
+    assert.equal(state.open, true);
+    back(code);
+    assert.equal(state.open, false, "a fresh press still leaves");
+  }
 });

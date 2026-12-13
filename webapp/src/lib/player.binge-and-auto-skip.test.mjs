@@ -10,10 +10,10 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 // viewer sees and what the video is asked to do: the count of episodes that started by themselves, the dialog,
 // its two buttons and the idle poll; the countdown, its cancel button, a seek and a source fallback.
 
-const state = globalThis.__playerBingeAutoSkip = { host: null };
+const state = globalThis.__playerBingeAutoSkip = { host: null, viewer: "A", progress: [] };
 const mocks = {
   "./dom": "export const el = (id) => (id === 'player' ? globalThis.__playerBingeAutoSkip.host : null);",
-  "./store": "export const cwPosition = () => 0; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
+  "./store": "export const cwPosition = () => 0; const s = globalThis.__playerBingeAutoSkip; export const recordProgress = (item, position) => s.progress.push([item.resumeId, position]); export const captureProgressAdmission = () => { const viewer = s.viewer; return () => viewer === s.viewer; };",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
@@ -49,6 +49,7 @@ let nextTimer = 1;
 globalThis.window = Object.assign(new EventTarget(), {
   setTimeout(fn, ms) { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
   clearTimeout(id) { timers.delete(id); },
+  setInterval() { return nextTimer++; }, clearInterval() {}, // the stall watcher never fires in these cases
 });
 const waiting = (ms) => [...timers.values()].filter((t) => t.ms === ms).length;
 const fire = (ms) => {
@@ -107,12 +108,12 @@ const press = (key) => {
 };
 
 /** One episode, started the way Detail starts it. `next` stands in for Detail's playEpisodeById. */
-async function playEpisode(name, { next, segments, fallbacks, seriesId = "tt0000001" } = {}) {
+async function playEpisode(name, { next, segments, fallbacks, continuity, sourceFacts, seriesId = "tt0000001" } = {}) {
   await player.play(`https://media.test/${name}.mp4`, `Show · ${name}`, {
     item: { id: seriesId, type: "series", name: "Show", resumeId: name },
     onNextEpisode: next,
     skipSegments: segments,
-    fallbacks,
+    fallbacks, continuity, sourceFacts,
   });
   const v = video();
   v.currentTime = 600;
@@ -142,8 +143,233 @@ async function bingeRun(count, first = "E1") {
 beforeEach(() => {
   if (player.isPlayerOpen()) player.close();
   timers = new Map();
+  state.viewer = "A";
+  state.progress = [];
   still.resetBingeStreak();
   updateSettings({ stillWatchingPrompt: true, stillWatchingAfterEpisodes: 4, autoSkipDelaySeconds: 5 });
+});
+
+// ---- Stay here ----
+
+function atCredits(v = video(), seconds = 1499.8) {
+  v.currentTime = seconds;
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+}
+
+for (const action of ["Stay here", "Escape", "TV Back", "Back", "pointer before release"]) {
+  test(action + " in the final second keeps playing, records completion and leaves manual Next available", async () => {
+    let advances = 0;
+    const v = await playEpisode("E1", { next: () => advances++ });
+    v.paused = false;
+    assert.equal($("pl-stay").hidden, true);
+    atCredits(v);
+    const stay = $("pl-stay");
+    assert.equal(stay.hidden, false);
+    assert.equal(stay.textContent, "Stay here");
+    assert.equal(stay.getAttribute("aria-keyshortcuts"), "Escape");
+    assert.equal(host.querySelector(".pl-corner").classList.contains("up-next"), true);
+    const saved = [...store];
+    if (action === "Stay here") {
+      stay.focus();
+      stay.click();
+      assert.equal(document.activeElement, $("pl-stage"));
+    } else if (action === "Escape") {
+      press("Escape");
+      document.body.dispatchEvent(keydown("Escape", { repeat: true }));
+    } else if (action === "TV Back") assert.equal(player.dismissPlayerSurface(), true);
+    else if (action === "Back") host.querySelector(".pl-back").click();
+    else {
+      stay.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+      $("pl-stage").click(); // a release retargeted when the button disappeared must not pause the picture
+    }
+    assert.equal(player.isPlayerOpen(), true);
+    assert.equal(stay.hidden, true);
+    assert.equal(host.querySelector(".pl-corner").classList.contains("up-next"), false);
+    assert.equal(v.paused, false);
+    assert.equal(v.currentTime, 1499.8);
+    end(v);
+    if (action === "pointer before release") stay.click();
+    end(v);
+    assert.equal(advances, 0);
+    assert.equal(still.bingeStreak(), 0);
+    assert.deepEqual(state.progress.at(-1), ["E1", 1500]);
+    assert.deepEqual([...store], saved);
+    assert.equal($("pl-next").hidden, false);
+    $("pl-next").click();
+    end(v);
+    assert.equal(advances, 1);
+  });
+}
+
+test("a Back press that straddles the end dismisses once, then a separate Back still exits", async () => {
+  let advances = 0;
+  await playEpisode("E1", { next: () => advances++ });
+  atCredits();
+  const back = host.querySelector(".pl-back");
+  back.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+  end();
+  back.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+  assert.equal(advances, 0);
+  assert.equal(player.isPlayerOpen(), true);
+  back.click();
+  assert.equal(player.isPlayerOpen(), false);
+});
+
+test("a focused Space press cancels before its release, and credits arriving later play to the end", async () => {
+  let advances = 0;
+  const v = await playEpisode("E1", { next: () => advances++ });
+  v.paused = false;
+  atCredits(v, 1410);
+  $("pl-stay").focus();
+  press(" ");
+  assert.equal($("pl-stay").hidden, true);
+  player.setSkipSegments(player.currentPlayToken(), [{ kind: "credits", start: 1400, end: 1500 }]);
+  playFor(8);
+  assert.equal(v.currentTime, 1418);
+  assert.equal(v.paused, false);
+  end();
+  assert.equal(advances, 0);
+});
+
+test("menus dismiss first and cancelling just the credits skip leaves automatic Next intact", async () => {
+  let advances = 0;
+  const v = await playEpisode("E1", { next: () => advances++, segments: [{ kind: "credits", start: 1400, end: 1500 }] });
+  v.paused = false;
+  atCredits(v, 1450);
+  $("pl-settings-btn").click();
+  press("Escape");
+  assert.equal($("pl-stay").hidden, false);
+  $("pl-skipseg-cancel").click();
+  assert.equal($("pl-stay").hidden, false);
+  end();
+  assert.equal(advances, 1);
+});
+
+test("Stay here survives a pause, seek and source rebuild, and also stops the automatic credits seek", async () => {
+  const credits = { kind: "credits", start: 1300, end: 1480 };
+  let advances = 0;
+  const next = () => advances++;
+  const fallbacks = ["https://media.test/E1.mp4", "https://media.test/alt.mp4"];
+  const v = await playEpisode("E1", { next, segments: [credits], fallbacks,
+    sourceFacts: new Map(fallbacks.map(url => [url, { resolution: 1080, p2p: false }])),
+    continuity: { current: () => true, automatic: () => true, measured() {}, choose: () => assert.fail("unexpected chooser") },
+  });
+  const picture = { videoWidth: 1920, videoHeight: 1080, paused: false };
+  Object.assign(v, picture);
+  v.dispatchEvent(new FakeEvent("playing"));
+  atCredits(v, 1302);
+  assert.equal($("pl-stay").hidden, false, "known credits before the ordinary window");
+  assert.equal($("pl-skipseg-cancel").hidden, false);
+  v.pause();
+  press("Escape");
+  assert.equal(v.paused, true);
+  assert.equal($("pl-skipseg-cancel").hidden, true);
+  await v.play();
+  playFor(8);
+  assert.equal(v.currentTime, 1310);
+  v.dispatchEvent(new FakeEvent("seeking"));
+  atCredits(v, 600);
+  v.dispatchEvent(new FakeEvent("seeked"));
+  atCredits(v, 1340);
+  assert.equal($("pl-stay").hidden, true);
+  v.dispatchEvent(new FakeEvent("error"));
+  assert.notEqual(v, video());
+  Object.assign(video(), picture);
+  video().dispatchEvent(new FakeEvent("loadedmetadata"));
+  video().dispatchEvent(new FakeEvent("playing"));
+  assert.equal(video().currentTime, 1340);
+  atCredits(video(), 1401);
+  playFor(8);
+  assert.equal(video().currentTime, 1409);
+  assert.equal($("pl-stay").hidden, true);
+  end(v);
+  end();
+  assert.equal(advances, 0);
+  press("n");
+  assert.equal(advances, 1);
+  await playEpisode("E2", { next });
+  atCredits();
+  assert.equal($("pl-stay").hidden, false);
+  end();
+  end();
+  assert.equal(advances, 2, "the next episode has one normal automatic advance");
+});
+
+test("stale controls and end events cannot cancel or launch a fresh play, even the same episode", async () => {
+  let advances = 0;
+  const next = () => advances++;
+  const old = await playEpisode("E1", { next });
+  atCredits();
+  const oldStay = $("pl-stay"), oldNext = $("pl-next");
+  state.viewer = "B";
+  const current = await playEpisode("E1", { next });
+  atCredits();
+  oldStay.click();
+  oldNext.click();
+  end(old);
+  assert.equal(advances, 0);
+  assert.equal($("pl-stay").hidden, false);
+  end(current);
+  assert.equal(advances, 1);
+});
+
+test("episode or viewer changes withdraw Stay and Next authority from a mounted player", async () => {
+  let advances = 0;
+  for (const change of ["episode", "viewer"]) {
+    let selected = true;
+    const v = await playEpisode("E1", {
+      next: () => advances++, continuity: { current: () => selected, automatic: () => true, measured() {} },
+    });
+    atCredits(v);
+    assert.equal($("pl-stay").hidden, false);
+    if (change === "viewer") state.viewer = "B";
+    else selected = false;
+    $("pl-stay").click();
+    $("pl-next").click();
+    atCredits(v);
+    assert.equal($("pl-stay").hidden, true);
+    end(v);
+    assert.equal(advances, 0);
+  }
+});
+
+test("a delayed Still watching answer cannot advance a retired viewer", async () => {
+  updateSettings({ stillWatchingAfterEpisodes: 2 });
+  const asked = await bingeRun(2);
+  end();
+  assert.equal(dialog().hidden, false);
+  state.viewer = "B";
+  $("pl-still-go").click();
+  assert.equal(asked.count, 1);
+});
+
+test("retired Still watching buttons cannot act on a new episode", async () => {
+  updateSettings({ stillWatchingAfterEpisodes: 2 });
+  for (const id of ["pl-still-go", "pl-still-stop"]) {
+    const asked = await bingeRun(2);
+    end();
+    const button = $(id);
+    assert.equal(dialog().hidden, false);
+    await playEpisode("Chosen", { next: () => asked.count++ });
+    atCredits();
+    button.click();
+    assert.equal(asked.count, 1);
+    assert.equal(player.isPlayerOpen(), true);
+    assert.equal($("pl-stay").hidden, false);
+  }
+});
+
+test("manual Next in the final second and a late end cannot both advance", async () => {
+  let advances = 0;
+  await playEpisode("E1", { next: () => advances++ });
+  atCredits();
+  $("pl-next").click();
+  end();
+  assert.equal(advances, 1);
+  await playEpisode("Last");
+  atCredits();
+  assert.equal($("pl-stay"), null);
+  assert.equal(player.dismissPlayerSurface(), false);
 });
 
 // ---- Still watching? ----
@@ -364,6 +590,7 @@ test("a countdown keeps its corner on screen with the controls hidden, by a clas
   playFor(5, v);
   assert.equal(corner.classList.contains("counting"), false, "the class goes when the countdown ends");
   const css = readFileSync(new URL("../styles/app.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.match(css, /\.pl-stage\.pl-hidden \.pl-corner\.up-next[^{]*\{[^}]*opacity:\s*1/);
   assert.match(css, /\.pl-stage\.pl-hidden \.pl-corner\.counting\s*\{[^}]*opacity:\s*1/);
   assert.doesNotMatch(css, /:has\(/, "older TV browsers drop a whole rule that uses :has()");
 });
@@ -746,4 +973,64 @@ test("direct skip buttons remain immediate and a pending tap cannot add a second
   $("pl-ff").click();
   assert.deepEqual(writes, [610]);
   assert.equal(waiting(200), 0);
+});
+
+// Start the real TV key router after the browser-only cases. Both Back codes must reach the live controls.
+test("overlapping Stay and non-credit skips dismiss one action per Back or Escape press", async (t) => {
+  window.webOS = {};
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  const { initTvPlatform } = await import("./tvnav.ts");
+  initTvPlatform();
+  for (const [kind, key, keyCode] of [
+    ["intro", "Escape", 27], ["recap", "webOS", 461], ["preview", "Tizen", 10009],
+    ["preview", "Back button"], ["intro", "Back key"],
+  ]) {
+    await t.test(kind + " with " + key, async () => {
+      let advances = 0;
+      const v = await playEpisode("Short", { next: () => advances++, segments: [{ kind, start: 10, end: 55 }] });
+      v.duration = 90;
+      atCredits(v, 12);
+      const back = host.querySelector(".pl-back");
+      const dismiss = () => {
+        if (key === "Back button") {
+          back.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0 }));
+          back.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+        } else {
+          if (key === "Back key") back.focus();
+          for (const repeat of [false, true]) {
+            const event = keydown(key === "Escape" ? key : key === "Back key" ? "Enter" : "Unidentified", { keyCode, repeat });
+            document.activeElement.dispatchEvent(event);
+            if (key === "Back key" && !event.defaultPrevented && event.target === back) back.click();
+          }
+        }
+      };
+      assert.equal($("pl-skipseg-cancel").hidden, false);
+      assert.equal($("pl-stay").hidden, false);
+      dismiss();
+      assert.equal($("pl-skipseg-cancel").hidden, true);
+      assert.equal($("pl-stay").hidden, false, "a held or released press does not also cancel Next");
+      if (key === "Back key") assert.equal(document.activeElement, $("pl-stage"));
+      playFor(7);
+      assert.equal(v.currentTime, 19);
+      if (kind !== "recap") {
+        dismiss();
+        assert.equal($("pl-stay").hidden, true, "a fresh press cancels Next");
+      }
+      assert.equal(player.isPlayerOpen(), true);
+      end(v);
+      assert.equal(advances, kind === "recap" ? 1 : 0);
+    });
+  }
+});
+
+test("Stay itself cancels Next even with an overlapping preview countdown", async () => {
+  let advances = 0;
+  const v = await playEpisode("Short", { next: () => advances++, segments: [{ kind: "preview", start: 1400, end: 1480 }] });
+  atCredits(v, 1410);
+  $("pl-stay").click();
+  assert.equal($("pl-stay").hidden, true);
+  assert.equal($("pl-skipseg-cancel").hidden, false);
+  end(v);
+  assert.equal(advances, 0);
 });

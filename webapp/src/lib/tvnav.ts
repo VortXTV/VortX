@@ -277,7 +277,8 @@ function onKeydown(e: KeyboardEvent): void {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    back();
+    // One press dismisses one player surface, even when the remote repeats while held.
+    if (!e.repeat || !isPlayerOpen()) back();
     return;
   }
 

@@ -357,9 +357,10 @@ async function mountAndLoad(
   };
   const hasNext = sessionIndex < sessionFallbacks.length - 1;
   const nextEpisode = opts.onNextEpisode ? () => {
-    if (!ownsPlay()) return;
+    if (!ownsPlay() || episodeAdvance === "requested") return;
     if (guard && requiredHeight !== null && playedHeight === null) return guard.choose();
     if (guard?.language && !matchesAudio(vid, guard.language)) guard.audioChanged();
+    episodeAdvance = "requested";
     opts.onNextEpisode?.();
   } : undefined;
   controller = mountControls(host, vid, {
@@ -369,6 +370,12 @@ async function mountAndLoad(
     skipSegments: opts.skipSegments ?? [],
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: nextEpisode,
+    autoAdvance: opts.item && nextEpisode ? {
+      status: () => ownsPlay() ? episodeAdvance : null,
+      stay: () => {
+        if (ownsPlay() && episodeAdvance === "ready") episodeAdvance = "stay";
+      },
+    } : undefined,
     onTryNextSource: hasNext || guard ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
     onSelectSubtitle: selectSubtitle,
@@ -884,10 +891,13 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   // Playback ran to the end: force a final record at full duration so the title crosses the 95%
   // "finished" threshold and drops out of Continue Watching. The 5s-throttled timeupdate above can
   // miss the last seconds, which would otherwise leave a fully-watched title stuck in the rail.
+  let offered = false;
   video.addEventListener("ended", () => {
     if (!isCurrentSource() || !admitted() || !canRecord()) return;
     recordProgress(item, video.duration, video.duration, admitted);
-    // Auto-play the next episode of a series (the app's binge behavior), if the Detail surface supplied one.
+    // A completion write can retire this source. Offer at most one advance, even while a prompt is up.
+    if (offered || !isCurrentSource() || !admitted()) return;
+    offered = true;
     advanceAfterEnded();
   });
 }
@@ -896,8 +906,14 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
  *  play that follows is marked as this advance, so the count of episodes in a row carries on into it. */
 function advanceAfterEnded(): void {
   const next = sessionOptions.onNextEpisode;
-  if (!next) return;
+  const token = playToken, generation = sourceGen;
+  const current = () => token === playToken && generation === sourceGen && sessionProgressAdmission() &&
+    (sessionOptions.continuity?.current() ?? true) && episodeAdvance === "ready";
+  if (!next || !current()) return;
   const rollOn = (): void => {
+    // Continue may arrive after a viewer change, a fallback or an explicit Next.
+    if (!current()) return;
+    episodeAdvance = "requested";
     bingeAdvancePending = true;
     next();
   };
@@ -910,6 +926,8 @@ function advanceAfterEnded(): void {
 // leaving the player, begins a new run. Automatic skip remembers the segments the viewer cancelled or that were
 // skipped, so a replacement source never skips an intro the viewer chose to watch (the apps keep the same memory).
 let bingeAdvancePending = false;
+// Per play, including all its fallback sources. An explicit Next remains available after Stay here.
+let episodeAdvance: "ready" | "stay" | "requested" = "ready";
 let sessionAutoSkip: AutoSkipState = autoSkipState();
 const sessionAutoSkipMemory = {
   get: (): AutoSkipState => sessionAutoSkip,
@@ -921,6 +939,7 @@ const sessionAutoSkipMemory = {
 /** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
 function beginSessionMemory(item: CWItem | undefined): void {
   sessionAutoSkip = autoSkipState();
+  episodeAdvance = "ready";
   // An automatic request can fail before it opens the next episode. A different title
   // or a replay of the old episode must not inherit the unfinished request.
   const previous = sessionOptions.item;
@@ -933,6 +952,7 @@ function beginSessionMemory(item: CWItem | undefined): void {
  *  a new run, and this one's automatic skip memory goes. */
 function endSessionMemory(): void {
   sessionAutoSkip = autoSkipState();
+  episodeAdvance = "ready";
   bingeAdvancePending = false;
   resetBingeStreak();
 }

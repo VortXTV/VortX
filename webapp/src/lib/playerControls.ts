@@ -18,6 +18,7 @@ import {
   type AutoSkipState,
 } from "./autoSkip";
 import { skipLabel } from "./skip";
+import { nearCredits } from "./nextEpisodeTiming";
 import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
@@ -105,6 +106,8 @@ export interface PlayerControlsCtx {
   hasNextEpisode?: boolean;
   /** Play the next episode. */
   onNextEpisode?: () => void;
+  /** A single episode's automatic advance. A retired source has no authority. */
+  autoAdvance?: { status(): "ready" | "stay" | "requested" | null; stay(): void };
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
   /** The play session's automatic skip memory (player.ts), so a source fallback keeps the segments the viewer
@@ -233,6 +236,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-corner">
         <button class="pl-skipseg" id="pl-skipseg" hidden aria-keyshortcuts="S" title="Skip segment (S)"></button>
         <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" aria-keyshortcuts="Escape" hidden>${icon("close")}</button>
+        ${ctx.autoAdvance ? '<button class="pl-stay" id="pl-stay" aria-label="Stay here, cancel the next episode" aria-keyshortcuts="Escape" hidden>Stay here</button>' : ""}
         ${ctx.hasNextEpisode ? `<button class="pl-next" id="pl-next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">${icon("fast-forward") || "⟳"}<span>Next Episode</span></button>` : ""}
       </div>
 
@@ -543,6 +547,51 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- next episode ----
   $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
+  const stayBtn = $("pl-stay");
+  const backBtn = stage.querySelector<HTMLElement>(".pl-back");
+  let backConsumed = false;
+  const renderStay = () => {
+    if (!stayBtn || disposed) return;
+    const t = video.currentTime;
+    const visible = !video.ended && (nearCredits(t, video.duration) ||
+      skipSegments.some(s => s.kind === "credits" && t >= s.start && t < s.end)) &&
+      ctx.autoAdvance?.status() === "ready";
+    if (!stayBtn.hidden === visible) return;
+    stayBtn.hidden = !visible;
+    skipCorner?.classList.toggle("up-next", visible);
+  };
+  const dismissUpcoming = (action: "back" | "stay"): boolean => {
+    if (disposed || !stayBtn || stayBtn.hidden || stillWatching.isPrompting() || ctx.autoAdvance?.status() !== "ready") return false;
+    const focused = [stayBtn, backBtn, skipCancel].some(button => button === document.activeElement);
+    // Short episodes can offer Stay during an intro, recap or preview. Back cancels that countdown
+    // first. A direct Stay press always cancels the advance, and also keeps credits playing.
+    const cancelledSkip = action === "back" && activeSeg?.kind !== "credits" && cancelCountdown();
+    if (!cancelledSkip) {
+      ctx.autoAdvance.stay();
+      renderSkip();
+    }
+    if (focused) stage.focus({ preventScroll: true });
+    return true;
+  };
+  // A final-second press can start before ended and release after it. A keyboard or remote can also click directly.
+  stayBtn?.addEventListener("pointerdown", (e) => {
+    if (e.isPrimary && e.button === 0 && dismissUpcoming("stay")) e.preventDefault();
+  });
+  const stayKey = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || e.repeat || (e.key !== " " && e.key !== "Enter")) return;
+    if (dismissUpcoming(e.currentTarget === stayBtn ? "stay" : "back")) e.preventDefault();
+  };
+  stayBtn?.addEventListener("keydown", stayKey);
+  stayBtn?.addEventListener("click", () => dismissUpcoming("stay"));
+  backBtn?.addEventListener("keydown", stayKey);
+  backBtn?.addEventListener("pointerdown", (e) => {
+    backConsumed = e.isPrimary && e.button === 0 && dismissUpcoming("back");
+    if (backConsumed) e.preventDefault();
+  });
+  backBtn?.addEventListener("click", (e) => {
+    if ((backConsumed && e.detail > 0) || dismissUpcoming("back")) e.stopPropagation();
+    backConsumed = false;
+  });
 
   // ---- skip intro / outro ----
   // The button is shown only while playback is inside a known segment; clicking it jumps past the segment. With
@@ -563,6 +612,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let shownSkip = "";
   const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
+    renderStay();
     if (!skipBtn) return;
     const t = video.currentTime;
     activeSeg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
@@ -573,7 +623,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       duration: video.duration,
       playbackActive: playbackActive(),
       // Follow the actual segment on screen, but never auto-seek underneath the preview.
-      delaySeconds: previewTime === null ? getSettings().autoSkipDelaySeconds : 0,
+      delaySeconds: previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
+        ? 0 : getSettings().autoSkipDelaySeconds,
     });
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
@@ -648,7 +699,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     hide: () => {
       if (stillDialog) stillDialog.hidden = true;
     },
-    leave: () => host.querySelector<HTMLElement>(".pl-back")?.click(),
+    leave: () => {
+      if (stayBtn) stayBtn.hidden = true; // Stop watching always exits, even during the credits.
+      host.querySelector<HTMLElement>(".pl-back")?.click();
+    },
   });
   const noteStillHere = () => stillWatching.noteInteraction();
   host.addEventListener("pointerdown", noteStillHere);
@@ -662,11 +716,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stillPoll = window.setTimeout(pollStillWatching, STILL_WATCHING_POLL_MS);
   $("pl-still-go")?.addEventListener("click", (e) => {
     e.stopPropagation();
-    stillWatching.continueWatching();
+    if (!disposed) stillWatching.continueWatching();
   });
   $("pl-still-stop")?.addEventListener("click", (e) => {
     e.stopPropagation();
-    stillWatching.stop();
+    if (!disposed) stillWatching.stop();
   });
   // The dialog keeps focus on its two buttons: arrows and Tab move between Stop and Continue (keyboards and TV
   // remotes alike), and a click on the scrim neither moves focus nor reaches the picture's tap to pause.
@@ -838,11 +892,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
 
   // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
-  // the Subtitles menu, then a menu, then a running automatic skip countdown.
+  // the Subtitles menu, then a menu, then an upcoming episode or a running automatic skip countdown.
   const dismissSurface = (): boolean => {
     if (cancelSeek()) return true;
     if (timing.escape()) return true;
-    if (!openMenu) return cancelCountdown();
+    if (!openMenu) return dismissUpcoming("back") || cancelCountdown();
     closeMenus();
     return true;
   };
@@ -864,7 +918,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       }
       return;
     }
-    if (dismissSurface()) {
+    if (e.repeat || dismissSurface()) {
       e.preventDefault();
       e.stopImmediatePropagation();
     } else if (typingTarget) {
@@ -1028,7 +1082,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stage.addEventListener("click", (e) => {
     if (e.target !== stage) return; // only the bare backdrop, not a control
     if (suppressClick) {
-      // The click that ends a press and hold is not a tap.
+      // The click that ends a press and hold or dismisses Stay here is not a tap.
       suppressClick = false;
       return;
     }
@@ -1111,7 +1165,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     suppressClick = true;
   };
   const onHoldDown = (e: PointerEvent) => {
-    suppressClick = false;
+    // Hiding Stay here on press can retarget the release click to the bare picture.
+    suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
     if (e.target !== stage || e.button !== 0 || e.isPrimary === false) return;
     if (!Number.isFinite(video.duration) || video.paused || openMenu || timing.earOpen()) return;
     cancelHoldTimer();
@@ -1205,7 +1260,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   video.addEventListener("timeupdate", onTime);
   video.addEventListener("progress", renderProgress);
+  video.addEventListener("seeked", renderStay);
   video.addEventListener("durationchange", () => {
+    renderStay();
     renderProgress();
     renderTime();
   });
@@ -1274,6 +1331,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       showNotice(message);
     },
     atEpisodeEnd(next: () => void) {
+      renderStay();
       stillWatching.atEpisodeEnd(next);
     },
     setSkipSegments(segments: SkipSegment[]) {
