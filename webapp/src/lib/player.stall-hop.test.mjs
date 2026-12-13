@@ -25,7 +25,8 @@ const mocks = {
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
     const s = globalThis.__playerStallHop;
-    const control = { ctx, video, setHls() {}, dispose() {}, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {},
+    const control = { ctx, video, episodeEnds: 0, atEpisodeEnd(next) { this.episodeEnds++; next(); },
+      setHls() {}, dispose() {}, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {},
       consumeAutoMuted() { return false; }, toast(msg) { s.toasts.push(msg); }, timingNotice() {}, notice() {}, setSkipSegments() {},
       dismissSurface() { return false; } };
     s.controls.push(control); return control;
@@ -163,9 +164,13 @@ test("an ended event from a retired source cannot trigger the current episode's 
   const retired = current();
   playFor(60);
   stallFor(30);
+  const active = state.controls.at(-1);
+  assert.notEqual(active.video, retired);
   retired.dispatchEvent(new Event("ended"));
+  assert.equal(active.episodeEnds, 0);
   assert.equal(next, 0);
   current().dispatchEvent(new Event("ended"));
+  assert.equal(active.episodeEnds, 1);
   assert.equal(next, 1);
 }));
 
