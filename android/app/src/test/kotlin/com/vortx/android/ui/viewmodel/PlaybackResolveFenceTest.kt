@@ -3,11 +3,55 @@ package com.vortx.android.ui.viewmodel
 import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.model.Playable
 import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.cancel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackResolveFenceTest {
+    @Test fun aTransferredPlayerSurvivesVmClearAndAnUncollectedPlayerClosesOnce() {
+        var closed = 0
+        val ready = Playback.Ready(Playable("https://example.invalid/video", "Episode",
+            playbackLease = AutoCloseable { closed++ }))
+        val state = MutableStateFlow<Playback>(ready)
+        state.discardUntransferredReady()
+        state.discardUntransferredReady()
+        assertEquals(Playback.Idle, state.value)
+        assertEquals(1, closed)
+        state.value = ready.copy(playable = ready.playable.copy(playbackLease = AutoCloseable { closed++ }))
+        state.value = Playback.Idle
+        state.discardUntransferredReady()
+        assertEquals(1, closed)
+    }
+
+    @Test fun onlyAnActiveParentMayRetireItsChildCancellation() = runBlocking {
+        var retired = 0
+        assertNull(resolveOrRetireOnChildCancel<String>({ retired++ }) { throw CancellationException() })
+        assertEquals(1, retired)
+        val parent = launch {
+            resolveOrRetireOnChildCancel<String>({ retired++ }) {
+                cancel()
+                throw CancellationException()
+            }
+        }
+        parent.join()
+        assertTrue(parent.isCancelled)
+        assertEquals(1, retired)
+    }
+
+    @Test fun clearingTheViewModelMustRetireAStillOwnedReadyAndOnlyItsOwnResolve() {
+        val model = detailViewModelSource()
+        val clear = model.substringAfter("override fun onCleared()").substringBefore("super.onCleared()")
+        assertTrue(clear.contains("_playback.discardUntransferredReady()"))
+        assertTrue(model.contains("resolveOrRetireOnChildCancel({ retireRejectedPlaybackResolve(resolveLease) })"))
+    }
+
     @Test
     fun `play then re-find revokes old resolver before refreshed source generation begins`() {
         val sources = SourceRequestFence("profile-a")
@@ -167,7 +211,7 @@ class PlaybackResolveFenceTest {
             .find(body)?.range?.first ?: -1
         val launch = body.indexOf("playbackResolveJob = viewModelScope.launch")
         val publisher = detailViewModelSource()
-            .substringAfter("private fun publishPlaybackResolve(lease: PlaybackResolveFence.Lease, state: Playback): Boolean")
+            .substringAfter("private fun publishPlaybackResolve(lease: PlaybackResolveFence.Lease, state: Playback, source: StreamSource? = null): Boolean")
             .substringBefore("/// Re-find sources")
         val publicationGuard = publisher.indexOf("if (!canPublishPlaybackResolve(lease)) {")
         val publication = publisher.indexOf("_playback.value = if (state is Playback.Ready)")

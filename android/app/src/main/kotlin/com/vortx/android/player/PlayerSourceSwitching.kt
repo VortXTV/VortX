@@ -550,11 +550,13 @@ internal fun acceptedEpisodeReplacement(
     null
 }
 
-internal fun Playable.isBingeEpisode(): Boolean =
-    mediaRef?.isSeries == true || playbackContext?.type == "series" || bingeQualityFloor != null
+/** A label or a resolution by itself cannot prove which release the viewer watched. */
+internal fun StreamSource.sameAutomaticRelease(candidate: StreamSource): Boolean =
+    addon.isNotBlank() && addon == candidate.addon && !bingeGroup.isNullOrBlank() && bingeGroup == candidate.bingeGroup
 
 internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean {
     val current = currentSource ?: return false
+    if (!current.sameAutomaticRelease(candidate)) return false
     val preference = SeriesSourceSticky.Preference(
         current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
     )
@@ -580,7 +582,7 @@ internal fun completePlayerSourceSwitch(
     }
     return result.fold(
         onSuccess = { resolution ->
-            val incompatible = pending.automatic && state.playable.isBingeEpisode() && (
+            val incompatible = pending.automatic && (
                 (!state.playable.isTorrent && resolution.playable.isTorrent) ||
                     !state.admitsAutomaticSource(pending.source)
                 )
@@ -595,8 +597,13 @@ internal fun completePlayerSourceSwitch(
                 val replacement = resolution.playable
                     .atSourceSwitchPosition(latestPositionMs)
                     .copy(
-                        userForcedSource = !pending.automatic || resolution.playable.userForcedSource,
-                        bingeQualityFloor = if (pending.automatic) state.playable.bingeQualityFloor else null,
+                        userForcedSource = !pending.automatic,
+                        bingeQualityFloor = if (pending.automatic) {
+                            resolution.playable.bingeQualityFloor ?: state.playable.bingeQualityFloor
+                        } else null,
+                        bingeMeasuredHeight = if (pending.automatic) {
+                            resolution.playable.bingeMeasuredHeight ?: state.playable.bingeMeasuredHeight
+                        } else null,
                     )
                 PlayerSourceSwitchCompletion(
                     state = state.copy(
@@ -662,14 +669,15 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
     val resolutionContext = currentCoroutineContext()
     val result = try {
         val state = currentState()
-        val binge = pending.automatic && state.playable.isBingeEpisode()
+        val binge = pending.automatic
         if (binge && !state.admitsAutomaticSource(pending.source)) {
             Result.failure(IllegalStateException("Choose another source to continue."))
         } else {
             withBingeTransport(binge && !state.playable.isTorrent) { resolver(pending.source) }
         }
     } catch (cancelled: CancellationException) {
-        throw cancelled
+        resolutionContext.ensureActive()
+        Result.failure(IllegalStateException("Choose another source to continue."))
     } catch (error: Throwable) {
         Result.failure(error)
     }
@@ -722,7 +730,8 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
     val result = try {
         resolver(pending.episode)
     } catch (cancelled: CancellationException) {
-        throw cancelled
+        resolutionContext.ensureActive()
+        Result.failure(IllegalStateException("Choose another source to continue."))
     } catch (error: Throwable) {
         Result.failure(error)
     }

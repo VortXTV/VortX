@@ -85,6 +85,7 @@ internal fun preparedEpisodeHandoff(
     isCurrent: () -> Boolean,
     install: (List<StreamGroup>) -> Unit,
     rollback: () -> Unit,
+    onPublished: () -> Unit = {},
 ): PlayerSourceSwitchResolution {
     var adoption: com.vortx.android.data.SourcePreparationAdoption? = null
     return PlayerSourceSwitchResolution(playable.copy(startPositionMs = 0L), prepared.source, commitGate,
@@ -96,7 +97,7 @@ internal fun preparedEpisodeHandoff(
         commitRejected = {
             try { adoption?.rollback(); rollback() } finally { prepared.close() }
         },
-        commitPublished = { adoption?.commitPublished() })
+        commitPublished = { try { adoption?.commitPublished() } finally { onPublished() } })
 }
 
 /**

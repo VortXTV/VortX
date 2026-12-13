@@ -169,6 +169,7 @@ class PreparedEpisodeSlotTest {
             val claim = requireNotNull(slot.claim("episode-2"))
             assertNull(slot.claim("episode-2"))
             var installedGroups = emptyList<StreamGroup>()
+            var published = 0
             var history = 0
             var outgoingCloses = 0
             val coordinator = PlayerSourceSwitchCoordinator()
@@ -178,7 +179,8 @@ class PreparedEpisodeSlotTest {
                 Episode("episode-2", "Second", 1, 2), requireNotNull(coordinator.beginRequest(outer)), automatic)
             var host = pendingState
             val resolution = preparedEpisodeHandoff(claim.episode, commitGate = PlayerSourceSwitchCommitGate(),
-                isCurrent = { slot.accepts(ticket) }, install = { installedGroups = it }, rollback = {})
+                isCurrent = { slot.accepts(ticket) }, install = { installedGroups = it }, rollback = {},
+                onPublished = { published++ })
             resolveAndApplyPlayerEpisodeSwitch(coordinator, requireNotNull(host.pendingEpisodeSwitch),
                 resolver = { Result.success(resolution) }, currentState = { host }, publishState = { accepted, acknowledge ->
                     assertEquals("Outgoing intact for automatic=$automatic", 0, outgoingCloses)
@@ -193,6 +195,7 @@ class PreparedEpisodeSlotTest {
             assertEquals(listOf("https://fixture.invalid/subtitle.vtt"), host.playable.externalSubtitles)
             assertEquals(1, history)
             assertEquals(preparation.groups, installedGroups)
+            assertEquals(1, published)
             assertEquals(1, preparation.fetches)
             assertEquals(1, preparation.resolves)
             assertEquals(1, preparation.adoptions)
@@ -214,7 +217,8 @@ class PreparedEpisodeSlotTest {
         var history = 0
         var outgoingCloses = 0
         val resolution = preparedEpisodeHandoff(claim.episode, commitGate = PlayerSourceSwitchCommitGate(),
-            isCurrent = { slot.accepts(ticket) }, install = { installs++ }, rollback = {})
+            isCurrent = { slot.accepts(ticket) }, install = { installs++ }, rollback = {},
+            onPublished = { installs++ })
         val coordinator = PlayerSourceSwitchCoordinator()
         val outer = coordinator.replaceOuterSession()
         val outgoing = Playable("https://fixture.invalid/old", "Old", startPositionMs = 900,
@@ -248,7 +252,8 @@ class PreparedEpisodeSlotTest {
         val gate = PlayerSourceSwitchCommitGate().also { it.invalidate() }
         var installs = 0
         val resolution = preparedEpisodeHandoff(claim.episode, commitGate = gate, isCurrent = { slot.accepts(ticket) },
-            install = { installs++ }, rollback = {})
+            install = { installs++ }, rollback = {},
+            onPublished = { installs++ })
         assertFalse(resolution.commitIfCurrent { true })
         resolution.discard(); claim.episode.close(); slot.invalidate()
         assertEquals(0, installs)

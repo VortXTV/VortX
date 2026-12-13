@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.SourceInstallation
+
 import com.vortx.android.downloads.playableDownloadResumeMs
 import com.vortx.android.downloads.DownloadedPlaybackPolicy
 import com.vortx.android.downloads.DownloadedPolicyWitness
@@ -194,6 +196,9 @@ internal class NativeCatalogRepository(
                                     val items: List<MetaItem>, val count: Int)
     private data class Playing(val token: PlaybackSessionToken, val owner: VortxNativeOwner, val context: PlaybackContext)
     private var discoverPage: DiscoverPage? = null
+    // Scoped to the native owner revision. Registry edits retire this revision even on remove/reinstall.
+    private var installationOwner: VortxNativeOwner? = null
+    private val installations = mutableMapOf<String, SourceInstallation>()
     private data class HomePage(val owner: VortxNativeOwner, val spec: CatalogSpec, val catalog: Catalog, val count: Int)
     private val homePages = linkedMapOf<String, HomePage>()
     private val homePageChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -1036,7 +1041,7 @@ internal class NativeCatalogRepository(
         val metaRequest = VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id)
         val legs = addons.map { NativeProviderLeg(metaRequest, it) } + addons.map { NativeProviderLeg(stream, it) }
         val coroutine = currentCoroutineContext()
-        val tokens = mutableMapOf<Pair<String, String>, String>()
+        val tokens = mutableMapOf<List<Any?>, String>()
         var initializedBindings = false
         var lastUpdate = NativeProviderUpdate(emptyList(), 0, legs.size)
         var lastTicket: java.util.UUID? = null
@@ -1095,24 +1100,34 @@ internal class NativeCatalogRepository(
                     }
                     initializedBindings = true
                 }
-                groups.map { group -> group.copy(streams = group.streams.map { source ->
-                    // A later partial must not revoke the source token already being resolved.
-                    val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
-                        requireNotNull(pooled?.binding(source)) { "Unadmitted pooled source" } else null
-                    val tokenKey = if (poolBinding != null) "repository-pool" to source.id else source.addon to source.id
-                    val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
-                    val playbackContext = PlaybackContext(
-                        PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
-                        selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
-                        PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
-                    val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding) }
-                    if (poolBinding != null) context.poolTokens += token
-                    check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
-                    // Metadata may arrive after this stream. Enrich the stable binding, never replace its
-                    // admission identity or revoke a resolver that already captured that exact object.
-                    if (detail != null) binding.context = playbackContext
-                    source.copy(nativePlaybackToken = token)
-                }) }
+                if (installationOwner != read.owner) {
+                    installationOwner = read.owner
+                    installations.clear()
+                }
+                groups.map { group ->
+                    val installation = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
+                        ?.let { installations.getOrPut(it.id) { SourceInstallation() } }
+                    group.copy(streams = group.streams.map { source ->
+                        // A later partial must not revoke the source token already being resolved.
+                        val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
+                            requireNotNull(pooled?.binding(source)) { "Unadmitted pooled source" } else null
+                        val tokenKey = if (poolBinding != null) listOf("repository-pool", source.id)
+                        else listOf(installation, source.addon, source.id, source.fileIdx, source.fileMustInclude,
+                            source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash)
+                        val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
+                        val playbackContext = PlaybackContext(
+                            PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
+                            selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
+                            PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
+                        val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding) }
+                        if (poolBinding != null) context.poolTokens += token
+                        check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
+                        // Metadata may arrive after this stream. Enrich the stable binding, never replace its
+                        // admission identity or revoke a resolver that already captured that exact object.
+                        if (detail != null) binding.context = playbackContext
+                        source.copy(nativePlaybackToken = token, sourceInstallation = installation)
+                    })
+                }
             }
             val authorization = context.poolAdmission()
             synchronized(this@NativeCatalogRepository) {

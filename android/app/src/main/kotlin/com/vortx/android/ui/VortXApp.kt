@@ -1183,6 +1183,9 @@ fun VortXApp(
             var retryingSource by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
             var retryResumePositionMs by remember(playable) { mutableStateOf(playable.startPositionMs) }
+            val mountedVm = remember(playable) { advanceVm }
+            fun ownsReplacement(): Boolean = playing === playable && mountedVm === advanceVm &&
+                repo.continueWatchingOwner() == historyOwnerToken && advanceVm?.isRouteAdmissionCurrent() == true
             // Engine playback session: load the Player so progress attributes to the right library item,
             // then end it (final tick + unload + watched-near-end) when the player closes. A TRAILER is not
             // the feature (it must not write a resume position, mark watched, or attribute progress to any
@@ -1266,26 +1269,46 @@ fun VortXApp(
                     qualityOptions = playerQualityOptions,
                     episodeOptions = playerEpisodeOptions,
                     currentSource = advanceVm?.currentPlayerSource(),
-                    onSwitchSource = advanceVm?.let { vm ->
-                        { source, playAdmission ->
+                    automaticSwitches = { _ ->
+                        if (ownsReplacement() && !retryingSource && !manualSourcePick) {
+                            advanceVm?.admittedAutomaticSwitches().orEmpty()
+                        } else emptyList()
+                    },
+                    onEpisodeSources = { episodeId ->
+                        if (ownsReplacement() && !retryingSource && !manualSourcePick) {
+                            preloadTaskOwner.cancel()
+                            preloadPolicy.invalidate()
+                            pendingDirectResumeTarget = null
+                            pendingRandomTitlePlayRequest = null
+                            pendingQueueToken = null
+                            pendingQueueAccepted = false
+                            pendingQueueAutomatic = false
+                            quickWatchIdentity = null
+                            autoAdvanceStreak[0] = 0
+                            advanceVm?.showEpisodeSources(episodeId)
+                            playing = null
+                        }
+                    },
+                    onSwitchSource = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
+                        { source, playAdmission, automatic ->
                             // A new explicit source can teach a different release family. Retire warm
                             // scheduling before AND after resolution; the accepted VM commit also
                             // invalidates its published cache, while a failed pick leaves choice intact.
                             preloadTaskOwner.cancel()
                             preloadPolicy.invalidate()
-                            try { vm.resolveSourceSwitch(source, playAdmission) } finally {
+                            try { vm.resolveSourceSwitch(source, playAdmission, automatic) } finally {
                                 preloadTaskOwner.cancel()
                                 preloadPolicy.invalidate()
                             }
                         }
                     },
-                    onSwitchEpisode = advanceVm?.let { vm ->
-                        { episodeId, playAdmission ->
+                    onSwitchEpisode = advanceVm?.takeIf { it === mountedVm && !retryingSource && !manualSourcePick }?.let { vm ->
+                        { episodeId, playAdmission, automatic ->
                             // A manual episode target makes the current warm irrelevant immediately.
                             // The accepted transition re-keys the owner; a failed resolver may later
                             // re-admit a fresh warm through the policy instead of keeping hidden I/O alive.
                             preloadTaskOwner.cancel()
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission)
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)
                         }
                     },
                     episodeHandoffRequest = episodeHandoffRequest,
@@ -1295,7 +1318,7 @@ fun VortXApp(
                     onAudioIntentChanged = { intent ->
                         preloadTaskOwner.cancel()
                         preloadPolicy.invalidate()
-                        advanceVm?.notePlaybackAudioIntent(intent.language)
+                        if (ownsReplacement()) advanceVm?.notePlaybackAudioIntent(intent)
                     },
                     onEpisodeSwitched = { replacement, acceptedRevision, automatic ->
                         autoAdvanceStreak[0] = if (automatic) autoAdvanceStreak[0] + 1 else 0
@@ -1310,11 +1333,12 @@ fun VortXApp(
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
                     onBingeDimensions = { video, width, height ->
-                        if (playing === playable && repo.continueWatchingOwner() == historyOwnerToken) {
+                        if (ownsReplacement()) {
                             advanceVm?.recordBingeDimensions(video, width, height)
                         }
                     },
                     onWarmNext = onWarmNext@{ pos, dur ->
+                        if (!ownsReplacement() || retryingSource || manualSourcePick) return@onWarmNext null
                         val vm = advanceVm ?: return@onWarmNext null
                         val next = vm.nextEpisode() ?: return@onWarmNext null
                         val target = NextEpisodePreloadPolicy.Target(
@@ -1363,9 +1387,9 @@ fun VortXApp(
                     // Natural end of the stream: offer the next episode when the open series has one,
                     // otherwise keep the old exit back to the detail page.
                     onEnded = {
-                        val next = advanceVm?.nextEpisode()
-                        if (next != null) upNext = next else {
-                            advanceVm?.abandonPlaybackRoute()
+                        val next = if (ownsReplacement() && !retryingSource && !manualSourcePick) mountedVm?.nextEpisode() else null
+                        if (next != null) upNext = next else if (playing === playable) {
+                            mountedVm?.abandonPlaybackRoute()
                             playing = null
                         }
                     },
@@ -1378,7 +1402,8 @@ fun VortXApp(
                     // detail ViewModel exists (a local download / ad-hoc play) or the kill switch
                     // [BadSourceAutoRetrySetting] is off.
                     onSourceFailed = if (advanceVm != null && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                        { positionMs ->
+                        failed@{ positionMs ->
+                            if (!ownsReplacement() || retryingSource || manualSourcePick) return@failed
                             retryResumePositionMs = positionMs
                             // SAME-SOURCE TIER FIRST (audit 05.1): a fresh mount of the same source heals
                             // link-shaped failures without a quality/continuity downgrade; hop only after.
@@ -1463,8 +1488,9 @@ fun VortXApp(
                     )
                 }
                 val nextEp = upNext
-                if (nextEp != null && advanceVm != null) {
+                if (nextEp != null && advanceVm != null && ownsReplacement() && !retryingSource && !manualSourcePick) {
                     fun requestNext(automatic: Boolean) {
+                        if (!ownsReplacement() || retryingSource || manualSourcePick || upNext !== nextEp) return
                         upNext = null
                         episodeHandoffRequest = PlayerEpisodeHandoffRequest(++episodeHandoffSequence, nextEp, automatic)
                     }
@@ -1482,6 +1508,14 @@ fun VortXApp(
                             playing = null
                         },
                     )
+                } else if (nextEp != null) {
+                    LaunchedEffect(nextEp, advanceVm) {
+                        if (playing === playable && upNext === nextEp && !ownsReplacement()) {
+                            upNext = null
+                            mountedVm?.abandonPlaybackRoute()
+                            playing = null
+                        }
+                    }
                 }
                 // The bad-source ladder's surfaces + their resolution collector. This is the only
                 // [Playback] observer while its overlay is up (the
@@ -1492,7 +1526,7 @@ fun VortXApp(
                 // the ladder (the failed pick was recorded by retryNextSource's ledger via
                 // lastPlayedSource), falling through to manual pick when the ladder is done; a
                 // failure of the viewer's own manual pick stays on the picker for another choice.
-                if ((retryingSource || manualSourcePick) && advanceVm != null) {
+                if ((retryingSource || manualSourcePick) && advanceVm != null && advanceVm === mountedVm) {
                     val retryPlayback by advanceVm.playback.collectAsStateWithLifecycle()
                     LaunchedEffect(retryPlayback) {
                         when (val pb = retryPlayback) {
@@ -1500,29 +1534,38 @@ fun VortXApp(
                                 // An outgoing retry may already have sampled Ready when a queue action
                                 // retires the route; it still cannot remount over the newly chosen title.
                                 if (advanceVm.playback.value !== pb) return@LaunchedEffect
-                                if (playing !== playable || !advanceVm.isRouteAdmissionCurrent() || !pb.isAdmitted()) {
+                                if (!ownsReplacement() || !pb.isAdmitted()) {
                                     advanceVm.clearPlayback()
                                     retryingSource = false
                                     manualSourcePick = false
                                     pb.playable.playbackLease?.close()
                                     return@LaunchedEffect
                                 }
+                                advanceVm.acceptPlayerMount(pb.playable)
                                 advanceVm.clearPlayback()
                                 // A pick made on the MANUAL fallback is the viewer's own, warned
                                 // choice: mark it userForcedSource so the player lets it play
                                 // instead of condemning it again (the never-poison gates stay on).
                                 playing = if (manualSourcePick) {
-                                    pb.playable.copy(userForcedSource = true)
+                                    pb.playable.copy(userForcedSource = true, startPositionMs = retryResumePositionMs.coerceAtLeast(0L))
                                 } else {
                                     pb.playable
                                 }
                             }
                             is Playback.Failed -> {
                                 advanceVm.clearPlayback()
-                                if (!manualSourcePick && !advanceVm.retryNextSource(retryResumePositionMs)) {
+                                if (!ownsReplacement()) {
+                                    retryingSource = false
+                                    manualSourcePick = false
+                                } else if (!manualSourcePick && !advanceVm.retryNextSource(retryResumePositionMs)) {
                                     retryingSource = false
                                     manualSourcePick = true
                                 }
+                            }
+                            Playback.Idle -> if (retryingSource && advanceVm.playback.value === Playback.Idle) {
+                                // The VM withdrew an automatic resolution before publishing Ready.
+                                retryingSource = false
+                                manualSourcePick = ownsReplacement()
                             }
                             else -> Unit
                         }
@@ -1531,10 +1574,12 @@ fun VortXApp(
                         ManualSourcePickOverlay(
                             sources = advanceVm.manualSourceOptions(),
                             resolving = retryPlayback is Playback.Resolving,
-                            onPick = { advanceVm.play(it) },
+                            onPick = { if (ownsReplacement()) advanceVm.play(it) },
                             onRefind = {
-                                advanceVm.refreshSources()
-                                playing = null
+                                if (ownsReplacement()) {
+                                    advanceVm.refreshSources()
+                                    playing = null
+                                }
                             },
                             onClose = {
                                 advanceVm.abandonPlaybackRoute()
@@ -2088,6 +2133,7 @@ fun VortXApp(
                                 mpvAvailable = MpvEngineFactory.isBundled,
                             )
                             playingMeta = loadedMeta
+                            detailVm.acceptPlayerMount(playable)
                             playing = playable
                             autoAdvanceStreak[0] = if (firstQueueAcceptance && pendingQueueAutomatic) autoAdvanceStreak[0] + 1 else 0
                         } else playable.playbackLease?.close()
@@ -2685,7 +2731,7 @@ private fun RetryingSourceOverlay() {
 /// gives up; the only exits are a pick (which plays) or Back (to the detail page's full list). Rows are
 /// disabled while a pick is resolving so a double-tap cannot race two resolves.
 @Composable
-private fun ManualSourcePickOverlay(
+internal fun ManualSourcePickOverlay(
     sources: List<StreamSource>,
     resolving: Boolean,
     onPick: (StreamSource) -> Unit,

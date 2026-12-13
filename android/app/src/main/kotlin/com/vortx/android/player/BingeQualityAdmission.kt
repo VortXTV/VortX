@@ -10,23 +10,31 @@ import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SeriesSourceSticky
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-/**
- * The decoded-size check of an automatic binge pick at its first frame. A release label is only a claim (the
- * incident's "1080p" torrent decoded 640x480), so once the picture renders, an automatic pick whose decoded class
- * sits below the chosen resolution floor is rejected and the player hops once, through its
- * existing automatic source switch, to the first other ranked release that meets the floor. With a 1080 floor that
- * rejects 720 and below. Fail open: a manual pick, no floor, live, trailers and unknown
- * dimensions always pass. Mirrors Apple `EpisodicAssetSanityPolicy.qualityVerdict`.
- */
+/** The advertised quality class and the previous picture's measured height are independent lower bounds. */
 internal object BingeQualityAdmission {
     /** The error overlay's reason once a rejected pick has no qualifying hop left. */
-    const val BELOW_FLOOR_MESSAGE = "This stream plays below the previous episode's resolution. Pick another source to keep watching."
+    const val BELOW_FLOOR_MESSAGE = "The picture did not meet the previous quality or could not be verified. Pick another source to keep watching."
 
-    fun rejects(width: Int, height: Int, floor: Int?, automatic: Boolean, isLive: Boolean, isTrailer: Boolean): Boolean {
-        if (!automatic || floor == null || floor <= 0 || isLive || isTrailer || width <= 0 || height <= 0) return false
+    fun rejects(
+        width: Int,
+        height: Int,
+        floor: Int?,
+        automatic: Boolean,
+        isLive: Boolean,
+        isTrailer: Boolean,
+        measuredHeight: Int? = null,
+    ): Boolean {
+        if (!automatic || isLive || isTrailer) return false
+        if (measuredHeight != null && (measuredHeight <= 0 || width <= 0 || height < measuredHeight)) return true
+        if (floor == null || floor <= 0) return false
+        if (width <= 0 || height <= 0) return true
         val lines = decodedResolutionClass(width, height)
         // A few percent of crop (1916x796, 1276x534) still reaches its full rung.
         return lines.toLong() * 105 / 100 < (if (floor == 4000) 2160 else floor)
@@ -69,36 +77,38 @@ internal object BingeQualityAdmission {
         evidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME ||
             evidence == PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK
 
-    /**
-     * The hop target, by the binge rule: another row of the current add-on and release first, else the first other
-     * ranked source whose label meets the floor. A playback that is not peer to peer never hops onto a raw P2P
-     * torrent (the binge source-class rule). An unknown source cannot safely supply an automatic replacement; the
-     * player then offers manual selection.
-     */
+    /** A moving clock or EOF without picture evidence must not leave a recovery waiting forever.
+     * The regular playback watchdog still owns a stalled transport, and the engine owns errors. */
+    suspend fun missingPicture(engine: PlayerEngine, evidence: PlaybackStartupEvidence, timeoutMs: Long): Boolean {
+        val initial = engine.state.value.positionMs
+        fun settled(state: PlayerState) = state.hasEnded || state.hasError || state.startupEvidence != evidence
+        val state = withTimeoutOrNull(timeoutMs) { engine.state.first { settled(it) } }
+            ?: engine.state.first { settled(it) || (!it.isPaused && !it.isBuffering && it.positionMs != initial) }
+        return !state.hasError && state.startupEvidence == evidence
+    }
+
+    /** Recheck the release and transport within the host's already admitted installation and file set. */
     fun alternate(current: StreamSource?, options: List<StreamSource>, floor: Int, currentIsPeerToPeer: Boolean): StreamSource? {
         if (current == null) return null
         val preference = SeriesSourceSticky.Preference(current.addon, current.bingeGroup, floor)
-        val qualifying = options.filter { option ->
+        return options.firstOrNull { option ->
             !playerSourceIsCurrent(option, current) &&
+                current.sameAutomaticRelease(option) &&
                 StreamRanking.meetsQualityFloor(option, floor) &&
                 StreamRanking.admitsBingeSource(option, preference, keepInstantSource = !currentIsPeerToPeer)
         }
-        val watched = StreamRanking.signature(current)
-        return qualifying.firstOrNull {
-            StreamRanking.continuesWatchedRelease(it, it.addon, preference, current.bingeGroup, watched)
-        } ?: qualifying.firstOrNull()
     }
 }
 
-/** The decoded-size check reads the engine's size for up to 3 s after the first frame, then fails open. */
+/** Allow the engine three seconds to supply the size of the rendered frame. */
 private const val BINGE_QUALITY_SIZE_POLLS = 10
 private const val BINGE_QUALITY_SIZE_POLL_MS = 300L
+private const val BINGE_QUALITY_REFRESH_MS = 3_000L
 
-/**
- * Runs [BingeQualityAdmission] once per episode for an automatic pick that carries a floor. [hop] starts the
- * player's automatic source switch to a release meeting the floor and reports whether one began. Diagnostics
- * carry the decoded class and the floor only, never a release title, add-on or URL.
- */
+internal fun Playable.needsDecodedAdmission(): Boolean =
+    !userForcedSource && !isLive && !isTrailer && (bingeMeasuredHeight != null || (bingeQualityFloor ?: 0) > 0)
+
+/** Track changes on accepted movies and episodes. A rejected automatic pick may hop only once. */
 @Composable
 internal fun BingeQualityAdmissionEffect(
     sessionKey: Any,
@@ -117,28 +127,40 @@ internal fun BingeQualityAdmissionEffect(
     val rejected = rememberUpdatedState(onRejected)
     LaunchedEffect(sessionKey, engine, startupEvidence, exitRequested) {
         val floor = playable.bingeQualityFloor
-        if ((floor == null && playable.watchPartyVideoId == null) || playable.isLive || playable.isTrailer ||
-            exitRequested || !BingeQualityAdmission.rendersPicture(startupEvidence)) return@LaunchedEffect
-        // Either engine may publish the decoded size a moment after the first frame; unknown stays admitted.
-        var size: Pair<Int, Int>? = null
-        for (attempt in 0 until BINGE_QUALITY_SIZE_POLLS) {
-            size = BingeQualityAdmission.readDecodedSize(engine)
-            if (size != null) break
-            delay(BINGE_QUALITY_SIZE_POLL_MS)
+        val measured = playable.bingeMeasuredHeight
+        if (playable.isLive || playable.isTrailer || exitRequested) return@LaunchedEffect
+        val picture = BingeQualityAdmission.rendersPicture(startupEvidence)
+        if (!picture && !playable.needsDecodedAdmission()) return@LaunchedEffect
+        if ((startupEvidence == PlaybackStartupEvidence.AWAITING || startupEvidence == PlaybackStartupEvidence.UNAVAILABLE) &&
+            !BingeQualityAdmission.missingPicture(engine, startupEvidence, StartupCoverWindow.TIMEOUT_MS)) return@LaunchedEffect
+        val canMeasure = picture || startupEvidence == PlaybackStartupEvidence.SAME_MEDIA_REMOUNT
+        var lastAccepted: Pair<Int, Int>? = null
+        var attempts = 0
+        while (true) {
+            val size = if (canMeasure) BingeQualityAdmission.readDecodedSize(engine) else null
+            currentCoroutineContext().ensureActive()
+            val state = engine.state.value
+            if (state.hasError || state.startupEvidence != startupEvidence) return@LaunchedEffect
+            if (canMeasure && size == null && ++attempts < BINGE_QUALITY_SIZE_POLLS) {
+                delay(BINGE_QUALITY_SIZE_POLL_MS)
+                continue
+            }
+            val (width, height) = size ?: (0 to 0)
+            if (BingeQualityAdmission.rejects(width, height, floor, automatic = !playable.userForcedSource,
+                    isLive = playable.isLive, isTrailer = playable.isTrailer, measuredHeight = measured)) {
+                rejected.value()
+                if (latch.value) return@LaunchedEffect
+                latch.value = true
+                val hopped = currentHop.value(floor ?: measured ?: return@LaunchedEffect)
+                DiagnosticsLog.log("binge", "decoded size rejected height=$height floor=$floor hop=$hopped")
+                return@LaunchedEffect
+            }
+            if (size != null && size != lastAccepted) {
+                accepted.value(playable, width, height)
+                lastAccepted = size
+            }
+            attempts = 0
+            delay(BINGE_QUALITY_REFRESH_MS)
         }
-        val (width, height) = size ?: return@LaunchedEffect
-        val decodedClass = BingeQualityAdmission.decodedResolutionClass(width, height)
-        if (floor == null || !BingeQualityAdmission.rejects(width, height, floor, automatic = !playable.userForcedSource,
-                isLive = playable.isLive, isTrailer = playable.isTrailer)) {
-            accepted.value(playable, width, height)
-            if (floor == null) return@LaunchedEffect
-            DiagnosticsLog.log("binge", "decoded size admitted class=$decodedClass floor=$floor")
-            return@LaunchedEffect
-        }
-        rejected.value()
-        if (latch.value) return@LaunchedEffect
-        latch.value = true
-        val hopped = currentHop.value(floor)
-        DiagnosticsLog.log("binge", "decoded size rejected class=$decodedClass floor=$floor hop=$hopped")
     }
 }

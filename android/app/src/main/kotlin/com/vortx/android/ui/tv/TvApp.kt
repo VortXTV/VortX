@@ -48,6 +48,7 @@ import com.vortx.android.VortXApplication
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueToken
 import com.vortx.android.player.queue.PlaybackQueueAcceptedTarget
+import com.vortx.android.ui.ManualSourcePickOverlay
 import com.vortx.android.ui.components.PlaybackQueueSheet
 import com.vortx.android.ui.components.rememberPlaybackQueuePresentation
 import com.vortx.android.ui.screens.SavedPlaylistScreen
@@ -667,6 +668,10 @@ fun TvApp(
                 onDispose { cancelPreload() }
             }
             var retryingSource by remember(playable) { mutableStateOf(false) }
+            var manualSourcePick by remember(playable) { mutableStateOf(false) }
+            fun ownsReplacement(): Boolean = playing === playable && playerVm === launchedPlayerViewModel &&
+                launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken &&
+                playerVm?.isRouteAdmissionCurrent() == true
             var advancingEpisode by remember(playable) { mutableStateOf(false) }
             var episodeHandoffSequence by remember(playable) { mutableStateOf(0L) }
             var episodeResolveSequence by remember(playable) { mutableStateOf(0L) }
@@ -682,6 +687,7 @@ fun TvApp(
                 advancingEpisode = false
                 episodeHandoffRequest = null
                 retryingSource = false
+                manualSourcePick = false
                 autoAdvanceStreak[0] = 0
                 returnToBrowse()
             }
@@ -702,22 +708,31 @@ fun TvApp(
                 when (val state = retryPlayback) {
                     is Playback.Ready -> {
                         if (playerVm.playback.value !== state) return@LaunchedEffect
-                        if (playing !== playable || !playerVm.isRouteAdmissionCurrent() || !state.isAdmitted()) {
+                        if (!ownsReplacement() || !state.isAdmitted()) {
                             playerVm.clearPlayback()
                             retryingSource = false
+                            manualSourcePick = false
                             state.playable.playbackLease?.close()
                             return@LaunchedEffect
                         }
+                        playerVm.acceptPlayerMount(state.playable)
                         playerVm.clearPlayback()
                         retryingSource = false
-                        playing = state.playable
+                        playing = if (manualSourcePick) {
+                            state.playable.copy(userForcedSource = true, startPositionMs = retryResumePositionMs.coerceAtLeast(0L))
+                        } else state.playable
+                        manualSourcePick = false
                     }
                     is Playback.Failed -> {
                         playerVm.clearPlayback()
-                        // SAME-SOURCE TIER FIRST (audit 05.1), then the hop ladder (see VortXApp note).
-                        val healed = playerVm.retrySameSource(retryResumePositionMs) ||
-                            playerVm.retryNextSource(retryResumePositionMs)
-                        if (!healed) retryingSource = false
+                        if (!ownsReplacement()) {
+                            exitPlayer()
+                        } else if (!manualSourcePick && !playerVm.retryNextSource(retryResumePositionMs)) {
+                            manualSourcePick = true
+                        }
+                    }
+                    Playback.Idle -> if (!manualSourcePick && playerVm.playback.value === Playback.Idle) {
+                        if (ownsReplacement()) manualSourcePick = true else exitPlayer()
                     }
                     else -> Unit
                 }
@@ -774,24 +789,42 @@ fun TvApp(
                 qualityOptions = playerQualityOptions,
                 episodeOptions = playerEpisodeOptions,
                 currentSource = playerVm?.currentPlayerSource(),
+                automaticSwitches = { _ ->
+                    if (ownsReplacement() && !retryingSource && !advancingEpisode) {
+                        playerVm?.admittedAutomaticSwitches().orEmpty()
+                    } else emptyList()
+                },
+                onEpisodeSources = { episodeId ->
+                    if (ownsReplacement() && !retryingSource) {
+                        cancelPreload()
+                        pendingQueuePlay = null
+                        pendingQueueAccepted = false
+                        pendingQueueAutomatic = false
+                        pendingLibraryPlay = null
+                        pendingUpNextStart = null
+                        autoAdvanceStreak[0] = 0
+                        playerVm?.showEpisodeSources(episodeId)
+                        playing = null
+                    }
+                },
                 onSwitchSource = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { source, playAdmission ->
+                    { source, playAdmission, automatic ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         advancingEpisode = false
                         autoAdvanceStreak[0] = 0
-                        try { vm.resolveSourceSwitch(source, playAdmission) } finally { cancelPreload() }
+                        try { vm.resolveSourceSwitch(source, playAdmission, automatic) } finally { cancelPreload() }
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId, playAdmission ->
+                    { episodeId, playAdmission, automatic ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         val sequence = ++episodeResolveSequence
                         advancingEpisode = true
-                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission) } finally {
+                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic) } finally {
                             if (sequence == episodeResolveSequence) advancingEpisode = false
                         }
                     }
@@ -802,7 +835,7 @@ fun TvApp(
                 },
                 onAudioIntentChanged = { intent ->
                     cancelPreload()
-                    launchedPlayerViewModel?.notePlaybackAudioIntent(intent.language)
+                    if (ownsReplacement()) launchedPlayerViewModel?.notePlaybackAudioIntent(intent)
                 },
                 onEpisodeSwitched = { replacement, acceptedRevision, automatic ->
                     autoAdvanceStreak[0] = if (automatic) autoAdvanceStreak[0] + 1 else 0
@@ -872,14 +905,16 @@ fun TvApp(
                 },
                 onSourceFailed = if (playerVm != null && playerVm === launchedPlayerViewModel && !advancingEpisode && BadSourceAutoRetrySetting.isEnabled(appContext)) {
                     { positionMs ->
-                        if (launchedPlayerPrincipal != currentPlayerPrincipal) {
+                        if (!ownsReplacement()) {
                             exitPlayer()
-                        } else {
-                        cancelPreload()
-                        advancingEpisode = false
-                        retryResumePositionMs = positionMs
-                        // SAME-SOURCE TIER FIRST (audit 05.1), then the hop ladder (see VortXApp note).
-                        retryingSource = playerVm.retrySameSource(positionMs) || playerVm.retryNextSource(positionMs)
+                        } else if (!retryingSource) {
+                            cancelPreload()
+                            advancingEpisode = false
+                            retryResumePositionMs = positionMs
+                            retryingSource = true
+                            if (!playerVm.retrySameSource(positionMs) && !playerVm.retryNextSource(positionMs)) {
+                                manualSourcePick = true
+                            }
                         }
                     }
                 } else {
@@ -893,6 +928,25 @@ fun TvApp(
                 shareLink = tvStreamShareLink(playable),
                 isTvPlayer = true,
             )
+            if (manualSourcePick && playerVm != null && ownsReplacement()) {
+                androidx.compose.ui.window.Dialog(
+                    onDismissRequest = ::exitPlayer,
+                    properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+                ) {
+                    ManualSourcePickOverlay(
+                        sources = playerVm.manualSourceOptions(),
+                        resolving = retryPlayback is Playback.Resolving,
+                        onPick = { if (ownsReplacement()) playerVm.play(it) },
+                        onRefind = {
+                            if (ownsReplacement()) {
+                                playerVm.refreshSources()
+                                playing = null
+                            }
+                        },
+                        onClose = ::exitPlayer,
+                    )
+                }
+            }
             }
             return@VortXTheme
         }
@@ -1023,6 +1077,7 @@ fun TvApp(
                                     mpvAvailable = MpvEngineFactory.isBundled,
                                 )
                                 playingMeta = loadedMeta
+                                detailVm.acceptPlayerMount(resolved)
                                 playing = resolved
                                 // Keep the consumed Random request and original token live for lease
                                 // admission/retries. Later edits affect future entries, not this stream.
