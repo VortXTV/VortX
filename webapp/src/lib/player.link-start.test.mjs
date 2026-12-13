@@ -8,7 +8,7 @@ import { registerHooks } from "node:module";
 const state = globalThis.__playerLinkStart = { controls: [], saved: 0, progress: [] };
 const mocks = {
   "./dom": "export const el = () => globalThis.__playerLinkStart.host;",
-  "./store": "export const cwPosition = () => globalThis.__playerLinkStart.saved; export const recordProgress = (_item, time) => globalThis.__playerLinkStart.progress.push(time); export const captureProgressAdmission = () => () => true;",
+  "./store": "export const cwPosition = () => globalThis.__playerLinkStart.saved; export const recordProgress = (_item, time) => globalThis.__playerLinkStart.progress.push(time); export const captureProgressAdmission = () => () => globalThis.__playerLinkStart.allowed !== false;",
   "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
@@ -137,4 +137,126 @@ test("a late load from a play that was replaced cannot take the new play's time"
   loaded(current());
   assert.equal(current().currentTime, 30);
   player.close();
+});
+
+async function lowerPicture() {
+  state.saved = 42;
+  state.allowed = true;
+  state.progress = [];
+  const run = { current: true, choices: 0, credit: [], outcomes: [], prepared: 0 };
+  const continuity = {
+    current: () => run.current, automatic: () => true, minimumHeight: null, minimumFloor: 0,
+    measured: (...sizes) => run.credit.push(sizes), audioChanged() {}, choose() { run.choices++; },
+    requiredStart: 90, language: "en",
+  };
+  run.item = { ...ITEM, resumeId: "tt5:1:2" };
+  await player.play("https://media.test/lower.mp4", "Film", { item: run.item, continuity,
+    onPrepareNextEpisode: () => run.prepared++, onSourceOutcome: (_, out) => run.outcomes.push(out) });
+  run.video = current();
+  Object.assign(run.video, { videoWidth: 1280, videoHeight: 720 });
+  return run;
+}
+
+test("a lower picture must resume at the chosen time before it can earn credit", async () => {
+  const run = await lowerPicture();
+  const { video } = run;
+  try {
+    video.seeking = true;
+    loaded(video);
+    assert.equal(video.currentTime, 90);
+    video.dispatchEvent(new Event("timeupdate"));
+    assert.deepEqual(state.progress, []);
+    video.seeking = false;
+    video.dispatchEvent(new Event("seeked"));
+    video.dispatchEvent(new Event("playing"));
+    video.dispatchEvent(new Event("timeupdate"));
+    assert.deepEqual(run.credit, [[1280, 720]]);
+    assert.equal(run.outcomes.length, 1);
+    assert.deepEqual(state.progress, [90]);
+    assert.equal(run.choices, 0);
+  } finally { player.close(); }
+});
+
+test("a shorter cut or a failed seek returns to choices without a saved-place fallback or credit", async () => {
+  for (const reason of ["short", "end", "infinite", "unknown", "throw", "clamp", "late clamp"]) {
+    const run = await lowerPicture();
+    const { video } = run;
+    try {
+      if (reason === "short") video.duration = 85;
+      if (reason === "end") video.duration = 100;
+      if (reason === "infinite") video.duration = Infinity;
+      if (reason === "unknown") video.duration = NaN;
+      if (reason === "throw" || reason === "clamp") Object.defineProperty(video, "currentTime", {
+        get() { return 0; }, set() { if (reason === "throw") throw new Error("unseekable"); },
+      });
+      if (reason === "late clamp") video.seeking = true;
+      loaded(video);
+      if (reason === "late clamp") {
+        video.currentTime = 2; video.seeking = false;
+        video.dispatchEvent(new Event("seeked"));
+      }
+      assert.equal(run.choices, 1, reason);
+      assert.notEqual(video.currentTime, 42, reason);
+      video.dispatchEvent(new Event("playing"));
+      video.dispatchEvent(new Event("timeupdate"));
+      video.dispatchEvent(new Event("ended"));
+      assert.deepEqual([state.progress, run.credit, run.outcomes, run.prepared], [[], [], [], 0], reason);
+    } finally { player.close(); }
+  }
+});
+
+test("delayed lower-source metadata never seeks after item, selection or account retirement", async () => {
+  for (const reason of ["item", "episode", "owner", "admission", "closed", "newer"]) {
+    const run = await lowerPicture();
+    const { video } = run;
+    try {
+      if (reason === "item") run.item.id = "other";
+      if (reason === "episode") run.item.resumeId = "tt5:1:3";
+      if (reason === "owner") run.current = false;
+      if (reason === "admission") state.allowed = false;
+      if (reason === "closed") player.close();
+      if (reason === "newer") await player.play("https://media.test/newer.mp4", "New title", { item: ITEM });
+      loaded(video);
+      state.allowed = true; run.current = true;
+      assert.equal(video.currentTime, 0, reason);
+      video.dispatchEvent(new Event("playing"));
+      video.dispatchEvent(new Event("timeupdate"));
+      video.dispatchEvent(new Event("ended"));
+      assert.deepEqual([state.progress, run.credit, run.outcomes], [[], [], []], reason);
+      if (reason === "newer") {
+        loaded(current());
+        assert.equal(current().currentTime, 42);
+      }
+    } finally { state.allowed = true; player.close(); }
+  }
+});
+
+test("a conflicting enabled track on the confirmed source returns to choices before credit", async () => {
+  const run = await lowerPicture();
+  const { video } = run;
+  try {
+    video.audioTracks = [{ enabled: true, language: "fr" }];
+    loaded(video);
+    video.dispatchEvent(new Event("timeupdate"));
+    video.dispatchEvent(new Event("playing"));
+    video.dispatchEvent(new Event("ended"));
+    assert.equal(run.choices, 1);
+    assert.deepEqual([state.progress, run.credit, run.outcomes], [[], [], []]);
+  } finally { player.close(); }
+});
+
+test("a first playing event queued during the required seek is credited only on valid settlement", async () => {
+  const run = await lowerPicture();
+  const { video } = run;
+  try {
+    video.seeking = true;
+    loaded(video);
+    video.dispatchEvent(new Event("playing"));
+    assert.equal(run.outcomes.length, 0);
+    video.seeking = false;
+    video.dispatchEvent(new Event("seeked"));
+    video.dispatchEvent(new Event("timeupdate"));
+    assert.equal(run.outcomes.length, 1);
+    assert.deepEqual(state.progress, [90]);
+  } finally { player.close(); }
 });

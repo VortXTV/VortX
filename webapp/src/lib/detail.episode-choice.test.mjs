@@ -62,7 +62,7 @@ function setup(list = providers) {
     f.requests.push(id + pathname.replace("/key", ""));
     if (id === "sources") {
       if (f.stream) await f.stream;
-      return Response.json({ streams: [{ url: "https://video.invalid", name: "Film 1080p" }] });
+      return Response.json({ streams: f.rows ?? [{ url: "https://video.invalid", name: "Film 1080p" }] });
     }
     const meta = await f.answers[id];
     if (meta instanceof Error) throw meta;
@@ -542,4 +542,100 @@ test("complete series, movies and background recommendations need no additional 
   assert.equal(f.requests.at(-1), "sources/stream/movie/tt5.json");
   assert.ok(control("play-best"));
   assert.equal(f.requests.some(url => url.startsWith("second")), false);
+});
+
+test("stall review reads only this installed episode, keeps search, and retires if the installation is removed", async t => {
+  const previous = globalThis.sessionStorage;
+  globalThis.sessionStorage = { getItem: () => null };
+  t.after(() => { globalThis.sessionStorage = previous; });
+  const f = setup([providers[0], providers.at(-1)]);
+  f.answers.first = { ...title, videos: [episode] };
+  f.rows = [1080, 720].map(height => ({ name: height + "p WEB-DL English", url: "https://video.invalid/" + height,
+    behaviorHints: { bingeGroup: "release" } }));
+  await f.open();
+  await press(control("toggle-sources"));
+  const input = host.querySelector(".source-query");
+  const search = text => { input.value = text; input.dispatchEvent({ type: "input" }); };
+  search("1080p");
+  await press(control("play-stream"));
+  assert.equal(plays[0].url, f.rows[0].url);
+  const { url, options } = plays[0];
+  options.onSourceOutcome(url, { kind: "played", width: 1920, height: 1080 });
+  const before = [...f.requests];
+  assert.equal(options.continuity.reviewLower(url, 1080), null);
+  assert.equal(input.value, "1080p");
+  search("English");
+  const offer = options.continuity.reviewLower(url, 1080);
+  assert.equal(offer?.resolution, 720);
+  assert.equal(input.value, "English");
+  permit([providers[0]]);
+  offer.play(33);
+  assert.equal(plays.length, 1);
+  assert.deepEqual(f.requests, before);
+});
+
+test("an unplayable accepted switch keeps the visible search and offers the existing episode's choices", async t => {
+  const previous = globalThis.sessionStorage;
+  globalThis.sessionStorage = { getItem: () => null };
+  t.after(() => { globalThis.sessionStorage = previous; });
+  const f = setup([providers[0], providers.at(-1)]);
+  f.answers.first = { ...title, videos: [episode] };
+  f.rows = [1080, 720].map(height => ({ name: height + "p WEB-DL English", url: "https://video.invalid/" + height,
+    behaviorHints: { bingeGroup: "release" } }));
+  await f.open();
+  await press(control("toggle-sources"));
+  const input = host.querySelector(".source-query");
+  input.value = "English";
+  input.dispatchEvent({ type: "input" });
+  await press(control("play-stream"));
+  const { url, options } = plays[0];
+  options.onSourceOutcome(url, { kind: "played", width: 1920, height: 1080 });
+  const before = [...f.requests];
+  options.continuity.reviewLower(url, 1080).play(111);
+  const next = plays[1].options;
+  assert.equal(next.startSeconds, undefined);
+  assert.equal(next.continuity.requiredStart, 111);
+  assert.equal(next.continuity.automatic(), true);
+  next.continuity.choose();
+  assert.equal(host.querySelector(".source-query").value, "English");
+  assert.ok(control("play-stream"));
+  assert.deepEqual(f.requests, before);
+});
+
+async function playStallingEpisode(hint = {}) {
+  const list = [providers[0], providers.at(-1), addon("spare", ["stream"])];
+  const f = setup(list);
+  f.answers.first = { ...title, videos: [{ ...episode, ...hint }] };
+  f.rows = [1080, 720].map(height => ({ name: height + "p WEB-DL English", url: "https://video.invalid/" + height,
+    behaviorHints: { bingeGroup: "release" } }));
+  await f.open();
+  await press(control("play-best"));
+  const { url, options } = plays[0];
+  assert.equal(url, f.rows[0].url);
+  options.onSourceOutcome(url, { kind: "played", width: 1920, height: 1080 });
+  return { list, options, review: () => options.continuity.reviewLower?.(url, 1080) ?? null };
+}
+
+test("a live episode inside an ordinary series never offers a timed lower-resolution restart", async () => {
+  const { options, review } = await playStallingEpisode({ isLive: true });
+  assert.equal(options.live, true);
+  assert.equal(review(), null);
+});
+
+test("a stream priority edit retires an outstanding lower-resolution review without a provider removal", async () => {
+  const { addonOrder } = await import("./addonOrder.ts");
+  const { list, review } = await playStallingEpisode();
+  const offer = review();
+  assert.equal(offer?.resolution, 720);
+  const order = addonOrder(list, "stream");
+  assert.ok(order.save([list[2], list[1]]));
+  try {
+    assert.equal(order.current(), false);
+    offer.play(111);
+    assert.equal(plays.length, 1, "a retired offer cannot start a second player");
+    assert.equal(offer.current(), false);
+    assert.equal(review(), null);
+  } finally {
+    addonOrder(list, "stream").save(null);
+  }
 });

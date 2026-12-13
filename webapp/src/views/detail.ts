@@ -5,6 +5,8 @@ import { posterCard } from "./board";
 import {
   applyStreamFilters,
   automaticQualityAllowed,
+  continuityFacts,
+  sizeForSort,
   type UnknownEffects,
   hasOnlyUnplayable,
   isTorrent,
@@ -50,7 +52,7 @@ import { playNative, releaseNative } from "../lib/nativePlayer";
 import { captureProgressAdmission, installedUrls, cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
-import { sourcePreferences } from "../lib/sourcePreferences";
+import { captureSourceChecks, sourcePreferences } from "../lib/sourcePreferences";
 import { activeProfile } from "../lib/profiles";
 import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
 import { badgePainter, sourceBadgeRow } from "../lib/sourceBadges";
@@ -86,6 +88,7 @@ interface DetailState {
   id: string;
   meta: MetaItem | null;
   groups: StreamGroup[]; // streams for the current movie / open episode
+  listingCurrent?: () => boolean;
   streamsLoading: boolean;
   // A list opened for a held episode stays free of the chooser through the redraw that starts playback.
   sourceListMode: "viewer" | "held" | null;
@@ -510,6 +513,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   if (state !== owner || token !== streamReqToken || (owner.episodeChoice && !owner.episodeChoice.current())) return false;
   const accepted = current() && order.current();
   state.groups = accepted ? groups : [];
+  state.listingCurrent = accepted ? order.current : undefined;
   state.streamsLoading = false;
   render();
   return accepted;
@@ -1536,7 +1540,7 @@ function closeTrailer(): void {
 
 /** A deliberate play always opens the chosen row. Automatic recovery and next-episode
  *  selection need separate evidence of continuity (see bingePick). */
-async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null): Promise<void> {
+async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null, resumeAt?: number): Promise<void> {
   const owner = state;
   const movie = torrentMovie(owner);
   const torrent = desktop.isDesktop() && isTorrent(stream);
@@ -1605,7 +1609,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // below still starts inside the click's user-activation window).
   if (desktop.nativePlaybackOwned()) releaseNative();
   // A link's time is used by the first play of the video it lands on (no await: the gesture window stays open).
-  const startSeconds = useLinkOffer(episode?.id ?? state?.meta?.id);
+  const startSeconds = resumeAt === undefined ? useLinkOffer(episode?.id ?? state?.meta?.id) : undefined;
 
   const anchor = sourceAnchor(groupsAtPlay ?? [], stream, audio);
   let watched: WatchedSource | null = null;
@@ -1623,6 +1627,61 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url)) byUrl.set(candidate.url, candidate);
   }
   const fallbacks = [...byUrl.keys()];
+  const liveProgramme = (!!owner?.meta && isSchedule(owner.meta)) || (!!episode && !!owner?.liveEpisodes.has(episode));
+  const checksCurrent = anchor && !kids && !liveProgramme && !tvFocusOn() ? captureSourceChecks() : null;
+  const initialRules = checksCurrent ? sourceRules(getSettings()) : "";
+  const sameListing = () => checksCurrent?.() && !tvFocusOn() && owner?.sourcesCurrent?.() &&
+    owner.groups === groupsAtPlay && !!owner.listingCurrent?.() && !owner.streamsLoading && sourceRules(getSettings()) === initialRules;
+  // A viewer may choose a lower row from this exact episode. It never joins the
+  // automatic chain. Rebuild from the live filters, never from a rendered index.
+  function reviewLower(url: string, picture: number) {
+    const from = byUrl.get(url);
+    if (!owner || !owner.meta || !from || !anchor || !watched || !Number.isFinite(picture) ||
+        isSchedule(owner.meta) || (owner.type !== "movie" && !(owner.type === "series" && episode))) return null;
+    const valid = () => current() && token === currentPlayToken() && automatic() && sameListing();
+    const find = () => {
+      if (!valid()) return null;
+      const snapshot = releases();
+      const count = new Map<string, number>();
+      for (const group of owner.groups) for (const row of group.streams) {
+        if (row.url) count.set(row.url, (count.get(row.url) ?? 0) + 1);
+      }
+      if (count.get(url) !== 1 || from.url !== url) return null;
+      const max = Math.min(picture, resolutionOf(from) ?? 0);
+      const size = sizeForSort(from);
+      const visible = displayedGroups(snapshot, owner.sourceSearch)
+        .find(group => anchor.installedAt(group.base) && (!owner.sourceFilter || owner.sourceFilter === group.base));
+      if (!visible) return null;
+      const allowed = new Set(filteredGroups().flatMap(group => group.streams));
+      let best: Stream | null = null;
+      for (const row of visible.streams) {
+        const height = resolutionOf(row);
+        if (!height || height >= max || (best && height <= resolutionOf(best)!) ||
+            !row.url || row.url === url || anchor.sameMedia(row) || /\.m3u8(?:[?#]|$)/i.test(row.url) ||
+            count.get(row.url) !== 1 || !allowed.has(row) ||
+            row.behaviorHints?.bingeGroup !== anchor.release || !linkAvailability(row) ||
+            snapshot.verdict(row) === "dead" || !isWebReady(row) || !automaticQualityAllowed(row)) continue;
+        // This offered switch must not rely on a browser decoding a Dolby Digital alias.
+        const label = [row.name, row.title, row.description, row.behaviorHints?.filename, row.url].join(" ");
+        if (/(?<![a-z0-9])(?:e[ ._-]?)?ac[ ._-]?3(?![a-z])|(?<![a-z0-9])dd(?:p|\+)?(?![a-z])/i.test(label)) continue;
+        const facts = continuityFacts(row);
+        if (facts?.language !== anchor.language || facts.tier !== anchor.tier ||
+            (size && sizeForSort(row) >= size)) continue;
+        best = row;
+      }
+      return checksCurrent?.() ? best : null;
+    };
+    const row = find();
+    if (!row) return null;
+    const target = row.url, resolution = resolutionOf(row)!;
+    const live = () => row.url === target && resolutionOf(row) === resolution && find() === row;
+    return {
+      resolution, current: live,
+      play: (seconds: number) => {
+        if (Number.isFinite(seconds) && seconds > 0 && live()) void playStream(row, "viewer", null, seconds);
+      },
+    };
+  }
   // Every admitted mirror is the same episode. A later listing may repeat
   // its URL without repeating the file identity that let it into this chain.
   const identity = anchor && {
@@ -1636,7 +1695,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // play() (e.g. fetching skip segments) consumes the gesture, so the browser rejects unmuted autoplay and
   // the player falls back to a muted start - the "no sound" bug. So we launch play() with no pre-play await.
   const playing = play(stream.url, title, {
-    live: (!!meta && isSchedule(meta)) || (!!episode && !!owner?.liveEpisodes.has(episode)),
+    live: liveProgramme,
     item: meta
       ? {
           id: meta.id,
@@ -1655,14 +1714,25 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       return presentation(owner, selected, rowViewerLanguage(audio)).row;
     } : undefined,
     continuity: owner ? {
-      current, minimumHeight: minimum?.height ?? null, minimumFloor: minimum?.floor ?? null, automatic,
+      current, minimumHeight: minimum?.height ?? null, minimumFloor: minimum?.floor ?? null,
+      automatic: () => automatic() && (resumeAt === undefined || !!watched || !!sameListing()),
+      requiredStart: resumeAt,
+      reviewLower: resumeAt === undefined && checksCurrent ? reviewLower : undefined,
       language: anchor?.language,
       audioChanged: () => { audioChanged = true; },
       measured: (width, height) => {
         if (current() && token === currentPlayToken()) watched = reanchor(identity, width, height, watched);
       },
       choose: () => {
-        if (current() && token === currentPlayToken()) holdSources(owner);
+        if (!current() || token !== currentPlayToken()) return;
+        if (resumeAt === undefined || watched) return holdSources(owner);
+        // The alternate file could not resume. Keep the original search, filters and page.
+        closePlayer();
+        if (!current() || !owner.sourcesCurrent?.()) return;
+        owner.sourceListMode = "held";
+        renderFocusing({ action: "play-stream" });
+        if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
+        announceOnPage("That source could not resume here. Choose another source.");
       },
     } : undefined,
     onNextEpisode: owner && next ? () => {
@@ -1756,6 +1826,7 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
   if (!preparedFresh(ready.at, Date.now()) || !ready.orderCurrent()) return false;
   streamReqToken++; // an older lookup must not replace these
   owner.groups = ready.groups;
+  owner.listingCurrent = ready.orderCurrent;
   owner.streamsLoading = false;
   owner.sourcePage = 0;
   render();
@@ -1783,6 +1854,7 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   owner.prepared = null;
   if (!lookup.orderCurrent() || !groups?.some((group) => group.streams.length > 0)) return loadStreams(owner.type, episodeId, current);
   owner.groups = groups;
+  owner.listingCurrent = lookup.orderCurrent;
   owner.streamsLoading = false;
   render();
   return true;

@@ -25,7 +25,7 @@ const mocks = {
     export const cwResumeId=()=>null; export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
-  "../lib/sourcePreferences": "export const sourcePreferences=()=>globalThis.linkFixture.checks??{};",
+  "../lib/sourcePreferences": "export const sourcePreferences=()=>globalThis.linkFixture.checks??{}; export const captureSourceChecks=()=>()=>true;",
   "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en"};
     export const getSettings=()=>({...base}); export const updateSettings=()=>{};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null; export const userTrailerLang=()=>"en";`,

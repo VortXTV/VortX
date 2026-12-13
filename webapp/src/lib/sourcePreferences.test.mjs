@@ -174,3 +174,23 @@ test("a replacement native binding cannot inherit a read or a control from the s
   assert.equal(local.writes.length, writes);
   assert.deepEqual(open().values, stored);
 });
+
+test("a playback decision never uses default filters after a temporary read failure", async () => {
+  const { local, query, open } = await viewer();
+  const { captureSourceChecks } = await import("./sourcePreferences.ts" + query);
+  const check = captureSourceChecks();
+  const writes = local.writes.length;
+  assert.equal(check(), true);
+  local.fault = (op, key) => {
+    if (op === "get" && key.startsWith("vortx.source-checks.")) throw Error("unavailable");
+  };
+  assert.equal(check(), false);
+  const unavailable = captureSourceChecks();
+  local.fault = undefined;
+  assert.equal(check(), false);
+  assert.equal(unavailable(), false);
+  assert.equal(local.writes.length, writes);
+  const changed = captureSourceChecks();
+  open().toggle("guardAutoQuality");
+  assert.equal(changed(), false);
+});
