@@ -1,10 +1,13 @@
 package com.vortx.android.mediaserver
 
+import androidx.compose.runtime.mutableStateOf
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.player.ControlSheet
 import com.vortx.android.player.JellyfinProgressChoice
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlayerSourceSwitchCoordinator
 import com.vortx.android.player.PlayerState
+import com.vortx.android.player.jellyfinProgressPick
 import java.util.UUID
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
@@ -88,6 +91,39 @@ class JellyfinProgressTest {
     private suspend fun checkOnce(choice: JellyfinProgressChoice) = coroutineScope {
         assertTrue(choice.check(this))
         assertFalse(choice.check(this))
+    }
+
+    @Test fun queuedMorePickCannotReadProgressAfterBackOrAnotherSheetOpens() = runBlocking {
+        mount().use { lease ->
+            val menu = choice(lease)
+            val sheet = mutableStateOf(ControlSheet.MORE)
+            val opened = mutableListOf<ControlSheet>()
+            fun open(target: ControlSheet) {
+                opened.add(target)
+                sheet.value = target
+            }
+            coroutineScope {
+                val pick = jellyfinProgressPick(sheet, menu, this, ::open)
+                for (replacement in listOf(ControlSheet.NONE, ControlSheet.JELLYFIN_TEXT, ControlSheet.SOURCES)) {
+                    sheet.value = replacement
+                    pick()
+                    assertEquals(replacement, sheet.value)
+                    assertFalse(menu.loading)
+                }
+            }
+            assertTrue(opened.isEmpty())
+            assertTrue(requests.isEmpty())
+            sheet.value = ControlSheet.MORE
+            coroutineScope {
+                val pick = jellyfinProgressPick(sheet, menu, this, ::open)
+                pick()
+                pick()
+            }
+            assertEquals(listOf(ControlSheet.JELLYFIN_PROGRESS), opened)
+            assertEquals(1, requests.size)
+            assertNotNull(menu.preview())
+            menu.dismiss()
+        }
     }
 
     @Test fun oneExplicitReadAndSeparateSeekPreserveExistingStartChoices() = runBlocking {
