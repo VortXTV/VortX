@@ -233,10 +233,15 @@ class BingeQualityAdmissionTest {
         val retry = vm.substringAfter("fun retryNextSource(").substringBefore("fun playerSourceOptions(")
         assertTrue(retry.contains("keepInstantSource = keepsInstantSource(),"))
         assertTrue(retry.contains("automaticBinge = type == MediaType.SERIES,"))
-        // Prepared consume: the transport proved the hash, so only a raw swarm is refused.
+        // Prepared consume: the transport proved the hash, so only a raw swarm is refused. The prefetch arm reads
+        // the prepared value through the same rule, so it lives in one helper both call.
         val prepared = vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("val previousEpisode")
-        assertTrue(prepared.contains("(instantOnly && prepared.playable.isTorrent)"))
-        assertTrue(prepared.contains("StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)"))
+        assertTrue(prepared.contains("if (!admitsPreparedEpisode(prepared, preference)) {"))
+        val admits = vm.substringAfter("private fun admitsPreparedEpisode(").substringBefore("\n    }\n")
+        assertTrue(admits.contains("val instantOnly = preference?.keepsInstantSource == true"))
+        assertTrue(admits.contains("!(instantOnly && prepared.playable.isTorrent)"))
+        assertTrue(admits.contains("StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)"))
+        assertTrue(vm.substringAfter("fun preparedNextForPrefetch(").substringBefore("\n    }\n").contains("admitsPreparedEpisode("))
         // A synchronous player hop cannot resolve a hash, so it never takes one after an instant episode.
         assertTrue(source("player/BingeQualityAdmission.kt").contains(
             "StreamRanking.admitsBingeSource(option, preference, keepInstantSource = !currentIsPeerToPeer)\n"))
