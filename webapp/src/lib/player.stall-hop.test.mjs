@@ -234,6 +234,49 @@ test("a paused source and one still making progress are never left", withClock(a
   assert.equal(current(), first);
 }));
 
+test("an offline browser keeps its source, and a reconnect gets a fresh grace before any hand over", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  playFor(600);
+  navigator.onLine = false;
+  try {
+    stallFor(600);
+    await settle();
+    assert.equal(current(), first, "a dropped connection says nothing about the source, so it is kept");
+    assert.deepEqual(state.toasts, []);
+  } finally {
+    navigator.onLine = true;
+  }
+  stallFor(44);
+  await settle();
+  assert.equal(current(), first, "back online, the source gets a load's grace to pick up again");
+  stallFor(1);
+  await settle();
+  assert.equal(current().src, CHAIN[2], "a source still stuck after that hands over as usual");
+}));
+
+test("a stall in a source's last seconds keeps waiting rather than starting the episode again elsewhere", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  first.currentTime = 3480;
+  playFor(117); // three seconds left of an hour
+  stallFor(300);
+  await settle();
+  assert.equal(current(), first);
+  assert.deepEqual(state.toasts, []);
+
+  // Further from the end the hand over still happens, and the new source picks up at the same place.
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  current().currentTime = 3480;
+  playFor(109); // eleven seconds left
+  stallFor(30);
+  await settle();
+  const second = current();
+  assert.equal(second.src, CHAIN[2]);
+  second.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(second.currentTime, 3589);
+}));
+
 test("closing the player ends the watch", withClock(async () => {
   await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
   playFor(60);

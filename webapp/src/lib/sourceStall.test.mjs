@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  END_HOLD_SECONDS,
   LOAD_GRACE_SECONDS,
   STALL_HOP_SECONDS,
   decodedFloor,
@@ -15,7 +16,8 @@ import {
 // source is really playing, and which later source a stalled one may hand over to.
 
 const S = 1000;
-const sample = (now, currentTime, extra = {}) => ({ now, currentTime, paused: false, ended: false, readyState: 2, ...extra });
+const sample = (now, currentTime, extra = {}) =>
+  ({ now, currentTime, duration: Number.NaN, paused: false, ended: false, readyState: 2, online: true, ...extra });
 
 /** Feed samples once a second from `from` to `to` (inclusive) at a fixed position, returning the first due time. */
 function runStalled(clock, from, to, currentTime = 0, extra = {}) {
@@ -114,4 +116,26 @@ test("a seek starts a new load, with its own grace", () => {
   clock = startStallClock(301 * S); // the viewer seeked
   const { due } = runStalled(clock, 301 * S, 600 * S, 900);
   assert.equal(due, (301 + LOAD_GRACE_SECONDS) * S);
+});
+
+test("offline, a stall is never due, and each offline moment starts the load's grace again", () => {
+  let clock = startStallClock(0);
+  for (let t = 0; t <= 120 * S; t += S) clock = observeStall(clock, sample(t, t / S, { readyState: 4 })).clock;
+  const offline = runStalled(clock, 121 * S, 900 * S, 120, { online: false });
+  assert.equal(offline.due, null, "a dropped connection teaches nothing about the source");
+  const { due } = runStalled(offline.clock, 901 * S, 1200 * S, 120);
+  assert.equal(due, (900 + LOAD_GRACE_SECONDS) * S, "a reconnect is a new load, with its own grace");
+});
+
+test("a stall in a known length's last seconds is never due; one before them is, and an unknown length has none", () => {
+  const playedTo = (position, duration) => {
+    let clock = startStallClock(0);
+    for (let t = 0; t <= 120 * S; t += S) clock = observeStall(clock, sample(t, position, { readyState: 4, duration })).clock;
+    return runStalled(clock, 121 * S, 900 * S, position, { duration }).due;
+  };
+  assert.equal(playedTo(3600 - 3, 3600), null, "three seconds from the end");
+  assert.equal(playedTo(3600 - END_HOLD_SECONDS, 3600), null, "the hold's first second");
+  assert.equal(playedTo(3600 - END_HOLD_SECONDS - 1, 3600), (120 + STALL_HOP_SECONDS) * S);
+  assert.equal(playedTo(3597, Number.POSITIVE_INFINITY), (120 + STALL_HOP_SECONDS) * S, "a live stream has no end to hold for");
+  assert.ok(END_HOLD_SECONDS > 5, "longer than the player's own resume margin, so a hand over always resumes in place");
 });
