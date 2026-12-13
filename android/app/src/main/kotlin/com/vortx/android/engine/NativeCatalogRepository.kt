@@ -2294,10 +2294,29 @@ internal class NativeCatalogRepository(
                 val lifetime = NativePlaybackLifetime(sessionProvider, session, read.owner)
                 server.resolve(source, lifetime::retained)
             } else com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
-                playbackResolver.resolve(source, episode, isCurrent = sourceCurrent,
+                suspend fun resolve() = playbackResolver.resolve(source, episode, isCurrent = sourceCurrent,
                     // A handed-off lease outlives its resolve Job and subsequent source loads.
                     playbackIsCurrent = NativePlaybackLifetime(sessionProvider, session, read.owner),
                     permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
+                if (!download || !source.isTorrent) resolve() else {
+                    check(!com.vortx.android.debrid.providerPlayIsCurrent()) { "Choose Download again from Sources." }
+                    val adult = peerAdmission { !parental(read) }
+                    val selection = PeerDownloadSelection {
+                        synchronized(this@NativeCatalogRepository) {
+                            adult && context != null && binding != null && !context.closed && foregroundSources === context &&
+                                !context.prepared && !context.downloadOnly && binding.pooled == null &&
+                                revision.get() == sequence && context.bindings[sourceToken] === binding &&
+                                binding.context.videoId == (episode?.id ?: context.id) &&
+                                ((context.type == MediaType.MOVIE && episode == null) ||
+                                    (context.type == MediaType.SERIES && episode != null && episode.id.isNotBlank() &&
+                                        episode.season >= 0 && episode.episode > 0)) &&
+                                context.latestGroups.asSequence().flatMap { it.streams.asSequence() }
+                                    .singleOrNull { it.nativePlaybackToken == sourceToken }
+                                    ?.let { PeerDownloadSelection.declared(source, it) } == true
+                        }
+                    }
+                    withContext(selection) { resolve() }
+                }
             }
         } catch (cancelled: CancellationException) {
             // Resolver retirement is a handled stale selection, not cancellation of its caller.

@@ -12,7 +12,10 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.vortx.android.model.DownloadRecord
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.EOFException
@@ -37,10 +40,8 @@ import java.util.concurrent.TimeUnit
  * `If-Range` response may append, while a missing or changed validator restarts from zero. That survives process
  * death, app kill, and reboot without combining bytes from two representations.
  *
- * TRANSPORT: [HttpURLConnection], matching the house convention for network code in this module
- * (`library/PlayedLinkLibrary.kt` etc.) and adding no HTTP dependency. OkHttp is on the classpath only as Coil's
- * transitive image fetcher; depending on it from here would couple the download subsystem to an image library's
- * dependency graph.
+ * Ordinary downloads use [HttpURLConnection]. A confirmed peer transfer has a separate one-shot
+ * loopback reader. Its source address never enters WorkManager or the download index.
  */
 class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
@@ -100,6 +101,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val record = recordId?.let { DownloadStore.record(it) }?.takeUnless(ServerDownloads::scoped)
+            ?.takeUnless { it.remoteURL == PeerDownload.MARKER }
         return foregroundInfo(record?.displayTitle.orEmpty(), record?.fractionComplete ?: -1.0)
     }
 
@@ -117,6 +119,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
     }
 
     private var activity: DownloadActivity? = null
+    private var peer: PeerDownload? = null
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         // Defensive: a worker can be revived by WorkManager into a fresh process. Application.onCreate runs first and
@@ -138,11 +141,14 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         }
 
         val server = ServerDownloads.scoped(record)
-        val title = if (server) "Server download" else record.displayTitle
+        if (record.remoteURL == PeerDownload.MARKER) {
+            peer = DownloadManager.claimPeer(record, generation, viewer) ?: return@withContext Result.success()
+        }
+        val title = if (server) "Server download" else if (peer != null) "Peer download" else record.displayTitle
         runCatching { setForeground(foregroundInfo(title, record.fractionComplete)) }
             .onFailure { Log.w(TAG, "could not enter foreground for ${record.id}", it) }
 
-        if (!server) activity = DownloadActivity.begin(id, generation, viewer)
+        if (!server) activity = DownloadActivity.begin(id, generation, viewer, peer)
         try {
             if (server) {
                 val permit = checkNotNull(DownloadManager.takeServerPermit(record, generation))
@@ -180,6 +186,10 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             DownloadManager.handleTransferStopped(id, generation)
             throw cancellation
         } catch (error: Throwable) {
+            if (peer != null) {
+                DownloadManager.handleTransferStopped(id, generation)
+                return@withContext Result.success()
+            }
             if (server) {
                 // Never log a server exception or feed it to the automatic retry ladder.
                 DownloadManager.handleTransferStopped(id, generation,
@@ -201,6 +211,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 DownloadManager.FailureVerdict.IGNORED -> Result.success()
             }
         } finally {
+            peer?.retire()
             activity?.retire()
         }
     }
@@ -264,6 +275,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
      * park / self-heal ladder, the #132 path) rather than the network's.
      */
     private suspend fun transfer(record: DownloadRecord, generation: String): PreparedDownload {
+        if (record.remoteURL == PeerDownload.MARKER) return transferPeer(record, generation, checkNotNull(peer))
         val partFile = DownloadStore.partFileFor(record)
         val destination = DownloadStore.fileFor(record)
         ensureTransferAccess(record.id, generation)
@@ -413,7 +425,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
 
             activity?.waiting(android.os.SystemClock.elapsedRealtime())
             writeBody(
-                connection = activeConnection,
+                openBody = { activeConnection.inputStream },
                 record = record,
                 partFile = partFile,
                 startAt = startAt,
@@ -502,6 +514,46 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         val completedBytes: Long,
     )
 
+    /** The foreground confirmation owns this one GET. No Range reuse, redirects or provider retries. */
+    private suspend fun transferPeer(record: DownloadRecord, generation: String, permit: PeerDownload): PreparedDownload =
+        coroutineScope {
+            val job = currentCoroutineContext()
+            fun current() = job.isActive && !isStopped && permit.live() &&
+                DownloadManager.ownsTransfer(record.id, generation)
+            ensureTransferAccess(record.id, generation)
+            val part = DownloadStore.partFileFor(record)
+            val destination = DownloadStore.fileFor(record)
+            DownloadStore.ensureDownloadsDirectoryExists()
+            check(!part.exists() && !destination.exists() && current())
+            activity?.connecting()
+            // Cancel a blocked loopback read on viewer loss, even before another byte arrives.
+            val monitor = launch(Dispatchers.Default, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                try {
+                    while (current()) delay(500)
+                } finally {
+                    if (!current()) permit.retire()
+                }
+            }
+            try {
+                permit.transfer(applicationContext.cacheDir, ::current) { response ->
+                    val total = response.body.contentLength()
+                    check(total > 0 && current())
+                    val sized = checkNotNull(DownloadManager.handleTransferProgress(record.id, generation) {
+                        it.copy(bytesTotal = total)
+                    })
+                    // Until teardown both the isolated peer cache and the selected partial occupy disk.
+                    check(total <= Long.MAX_VALUE / 2 && !DownloadManager.storageShortfall(sized.copy(bytesTotal = total * 2)))
+                    activity?.waiting(android.os.SystemClock.elapsedRealtime())
+                    writeBody({ response.body.byteStream() }, record, part, 0L, total, null, generation)
+                    check(current() && part.length() == total)
+                    validateCompletedPartial(record.id, generation, part)
+                    PreparedDownload(part, destination, total)
+                }
+            } finally {
+                monitor.cancel()
+            }
+        }
+
     private fun openConnection(
         record: DownloadRecord,
         offset: Long,
@@ -528,7 +580,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
      * appending onto stale bytes.
      */
     private fun writeBody(
-        connection: HttpURLConnection,
+        openBody: () -> java.io.InputStream,
         record: DownloadRecord,
         partFile: File,
         startAt: Long,
@@ -567,7 +619,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                     out.setLength(startAt)
                     out.seek(startAt)
                 }.requireAccess()
-                connection.inputStream.use { input ->
+                openBody().use { input ->
                     val buffer = ByteArray(BUFFER_BYTES)
                     ensureTransferAccess(record.id, generation)
                     while (true) {
@@ -608,9 +660,11 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                             ) {
                                 it.copy(bytesDone = written, bytesTotal = if (total > 0) total else it.bytesTotal)
                             } ?: throw StaleTransferGenerationException()
+                            if (peer != null && DownloadManager.storageShortfall(record.copy(
+                                    bytesTotal = total, bytesDone = written))) throw java.io.IOException("Not enough free space.")
                             runCatching {
                                 val fraction = if (total > 0) written.toDouble() / total.toDouble() else -1.0
-                                setForegroundAsync(foregroundInfo(record.displayTitle, fraction))
+                                setForegroundAsync(foregroundInfo(if (peer != null) "Peer download" else record.displayTitle, fraction))
                             }
                         }
                     }

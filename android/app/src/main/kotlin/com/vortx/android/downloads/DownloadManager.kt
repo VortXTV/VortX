@@ -31,10 +31,8 @@ import java.util.concurrent.Executor
  *  * **Keeping the streaming server alive** (Apple's reason for the foreground session + `beginBackgroundTask`):
  *    a WorkManager worker runs IN the app process, and `setForeground` holds a foreground-service notification
  *    that keeps that process alive. So a torrent-to-disk transfer keeps the loopback server up for free.
- *    [DownloadRecord.isTorrent] is therefore retained for DISPLAY and provenance, but it does NOT branch the
- *    transport the way it does on Apple. Fail-soft is unchanged: if the streaming server is not up (e.g. WorkManager
- *    revived the worker into a process whose engine has not started its server), the loopback GET simply fails and
- *    the record parks resumable, exactly as Apple's torrent transfer does when its server dies.
+ *    Only an explicitly confirmed peer download receives a one-shot, isolated server. An interrupted
+ *    peer transfer requires a fresh selection. Torrent provenance by itself confers no authority.
  *
  * WHAT IS DELIBERATELY NOT PORTED (each fails honestly rather than silently doing nothing):
  *  * **HLS offline** (`.m3u8`). Apple downloads these on iOS ONLY, via `AVAssetDownloadTask` into a system-managed
@@ -67,9 +65,7 @@ object DownloadManager {
      * screen) is fully built AND now has a live CREATE entry point: the detail-screen source-row long-press
      * "Download" action resolves the chosen source through the same [com.vortx.android.data.CatalogRepository.resolve]
      * the player uses and calls [download] (see [com.vortx.android.ui.viewmodel.DetailViewModel.download]). So
-     * the row is shown: a tester can fill the screen. A raw torrent with no debrid key still cannot be turned
-     * into a direct URL (torrent-to-disk needs the not-yet-wired streaming server), so it surfaces the
-     * resolver's own message instead of enqueuing; direct / debrid / HTTP sources download for real.
+     * the row is shown. An indexed peer download requires its own confirmation and process-only transfer.
      */
     const val CREATE_PATH_WIRED = true
     private const val QUEUE_ORDER_KEY = "vortx.downloads.queueOrder"
@@ -131,6 +127,7 @@ object DownloadManager {
      */
     private val activeGenerations = mutableMapOf<String, String>()
     private val serverPermits = mutableMapOf<String, ServerDownloadPermit>()
+    private val peerTransfers = mutableMapOf<String, PeerDownload>()
 
     /**
      * A generation published to the local index but whose WorkManager enqueue operation has not completed yet.
@@ -200,6 +197,11 @@ object DownloadManager {
                 ?.split('\n')?.filter { it.isNotBlank() } ?: emptyList()
             awaitingUnlock.clear()
             awaitingUnlock.addAll(p.getStringSet(AWAITING_UNLOCK_KEY, emptySet()).orEmpty())
+            PeerDownloadServer.sweepInterruptedHomes(context.applicationContext.cacheDir)
+            // Only a live process holds the one-use consent. Never reserve or revive its old slot.
+            DownloadStore.records.value.filter { PeerDownload.requiresReselection(it) }.forEach { row ->
+                DownloadStore.updateIf(row.id, predicate = { it == row }) { PeerDownload.interrupted(it) }
+            }
             val persistedRecords = DownloadStore.records.value
             val startupReservedIds = DownloadQueuePolicy.startupReservedIds(persistedRecords)
             persistedRecords
@@ -250,14 +252,16 @@ object DownloadManager {
         debridOwnerIdentity: String? = null,
         debridOwnerGeneration: Long? = null,
     ): DownloadRecord = synchronized(lock) {
-        if (ServerDownloads.requiresConsent(stream) || ServerDownloads.reserved(resolvedUrl, requestHeaders)) {
+        if (resolvedUrl == PeerDownload.MARKER || ServerDownloads.requiresConsent(stream) ||
+            ServerDownloads.reserved(resolvedUrl, requestHeaders)) {
             // Reject before checking for duplicates. A playback selection cannot resume an older transfer.
             return@synchronized DownloadRecord(contentId = contentId, videoId = videoId, type = type, name = name,
                 remoteURL = ServerDownloads.MARKER, localFilename = "", state = DownloadState.FAILED,
                 errorText = ServerDownloads.UNAVAILABLE)
         }
         DownloadStore.records.value.firstOrNull {
-            !ServerDownloads.scoped(it) && it.videoId == videoId && it.state != DownloadState.FAILED
+            !ServerDownloads.scoped(it) && it.videoId == videoId && it.state != DownloadState.FAILED &&
+                !(it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED)
         }
             ?.let { existing ->
                 if (existing.state == DownloadState.COMPLETED) return@synchronized existing
@@ -439,7 +443,11 @@ object DownloadManager {
             cancelWork(id)
             releaseSlotReservation(id, record.transferGeneration)
             DownloadStore.update(id) { it.copy(state = pausedState, transferGeneration = null,
-                errorText = if (it.serverOriginal != null) ServerDownloads.RESELECT else it.errorText) }
+                errorText = when {
+                    it.serverOriginal != null -> ServerDownloads.RESELECT
+                    it.remoteURL == PeerDownload.MARKER -> PeerDownload.RESELECT
+                    else -> it.errorText
+                }) }
             afterSlotFreed()
         }
     }
@@ -456,9 +464,52 @@ object DownloadManager {
         }
     }
 
+    /** A peer permission can neither wait in a durable queue nor resume a previous partial file. */
+    internal fun startPeer(row: DownloadRecord, file: com.vortx.android.engine.PeerDownloadFile,
+                          selected: () -> Boolean): String = synchronized(lock) {
+        if (!restored || appContext == null || !selected() || !file.live()) return@synchronized PeerDownload.RESELECT
+        if (!hasFreeSlot()) return@synchronized "All download slots are busy. Try again when one is free."
+        if (DownloadStore.record(row.id) != null || DownloadStore.records.value.any {
+                !ServerDownloads.scoped(it) && it.videoId == row.videoId && it.state != DownloadState.FAILED &&
+                    !(it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED)
+            }) return@synchronized "This video is already in Downloads."
+        val generation = newTransferGeneration()
+        val active = row.copy(state = DownloadState.DOWNLOADING, transferGeneration = generation)
+        val transfer = PeerDownload.bind(active, file) ?: return@synchronized PeerDownload.RESELECT
+        if (!selected() || !transfer.live()) return@synchronized PeerDownload.RESELECT
+        DownloadStore.upsert(active)
+        peerTransfers[generation] = transfer
+        if (startTransfer(active) != DownloadTransferStartResult.STARTED) {
+            peerTransfers.remove(generation)?.retire()
+            return@synchronized DownloadStore.record(row.id)?.errorText ?: PeerDownload.RESELECT
+        }
+        "Starting peer download…"
+    }
+
+    internal fun claimPeer(row: DownloadRecord, generation: String,
+                           viewer: com.vortx.android.player.PlaybackOwnerToken?): PeerDownload? = synchronized(lock) {
+        val current = DownloadStore.record(row.id) ?: return@synchronized null
+        if (current.remoteURL != PeerDownload.MARKER || !ownsTransferLocked(current, generation)) return@synchronized null
+        val transfer = peerTransfers[generation]
+        if (transfer == null || !transfer.accepts(viewer) || !transfer.matches(current) || !transfer.matches(row)) {
+            stopPeerLocked(current, generation)
+            return@synchronized null
+        }
+        transfer.takeIf { it.claim(row, viewer) }
+    }
+
+    private fun stopPeerLocked(row: DownloadRecord, generation: String) {
+        if (!ownsTransferLocked(row, generation)) return
+        releaseActive(row.id, generation)
+        DownloadStore.updateIf(row.id, predicate = { it.transferGeneration == generation }) {
+            PeerDownload.interrupted(it)
+        }
+        afterSlotFreed()
+    }
+
     /** A failed unsupported playlist must never be restarted as a single media file. */
     internal fun supportsRowRetry(record: DownloadRecord): Boolean =
-        !ServerDownloads.scoped(record) && DownloadTransferStatePolicy.mayResume(record.state) &&
+        record.remoteURL != PeerDownload.MARKER && !ServerDownloads.scoped(record) && DownloadTransferStatePolicy.mayResume(record.state) &&
             (record.isTorrent || !isHLSPlaylistURL(record.remoteURL))
 
     internal fun canReplaceFailed(row: DownloadRecord): Boolean = synchronized(lock) {
@@ -499,7 +550,7 @@ object DownloadManager {
     }
 
     private fun resumeLocked(record: DownloadRecord, owner: DownloadDebridOwnerPolicy.Status) {
-        if (ServerDownloads.scoped(record)) return
+        if (ServerDownloads.scoped(record) || record.remoteURL == PeerDownload.MARKER) return
         val id = record.id
         when (owner) {
             DownloadDebridOwnerPolicy.Status.UNAVAILABLE -> {
@@ -750,6 +801,7 @@ object DownloadManager {
     private fun releaseActive(id: String, generation: String?): Boolean {
         if (generation == null) return false
         serverPermits.remove(generation)
+        peerTransfers.remove(generation)?.retire()
         if (pendingEnqueueGenerations[id] == generation) pendingEnqueueGenerations.remove(id)
         if (activeGenerations[id] != generation) return false
         activeGenerations.remove(id)
@@ -963,6 +1015,11 @@ object DownloadManager {
 
     private fun checkTransferAccessLocked(record: DownloadRecord, generation: String): DownloadTransferAdmission {
         if (!ownsTransferLocked(record, generation)) return DownloadTransferAdmission.REJECTED
+        if ((record.remoteURL == PeerDownload.MARKER || generation in peerTransfers) &&
+            peerTransfers[generation]?.matches(record) != true) {
+            stopPeerLocked(record, generation)
+            return DownloadTransferAdmission.REJECTED
+        }
         return when (debridOwnerStatus(record)) {
             DownloadDebridOwnerPolicy.Status.CURRENT -> DownloadTransferAdmission.AUTHORIZED
             DownloadDebridOwnerPolicy.Status.CHANGED -> rejectChangedOwnerLocked(record)
@@ -1004,6 +1061,8 @@ object DownloadManager {
         synchronized(lock) {
             val record = DownloadStore.record(id)
             if (!ownsTransferLocked(record, generation)) return null
+            if (record != null && (record.remoteURL == PeerDownload.MARKER || generation in peerTransfers) &&
+                checkTransferAccessLocked(record, generation) != DownloadTransferAdmission.AUTHORIZED) return null
             return DownloadStore.updateIf(
                 id = id,
                 persistIndex = persistIndex,
@@ -1074,6 +1133,7 @@ object DownloadManager {
         synchronized(lock) {
             val current = DownloadStore.record(id) ?: return
             if (checkTransferAccessLocked(current, generation) != DownloadTransferAdmission.AUTHORIZED) return
+            if (current.remoteURL == PeerDownload.MARKER) return stopPeerLocked(current, generation)
             releaseActive(id, generation)
             DownloadStore.updateIf(
                 id = id,

@@ -179,6 +179,32 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 else {
                     // A "cached" marker is only a hint. Never create a P2P route on an automatic cache miss.
                     requirePeerFallbackAllowed()
+                    currentCoroutineContext()[PeerDownloadSelection]?.let { selection ->
+                        val lifetime = playbackIsCurrent as? NativePlaybackLifetime
+                        fun embedded() = !VortxServer.protectedTrial && VortxServer.protectedRuntime == null &&
+                            VortxServer.streamingEnabled(context) &&
+                            StreamingServerSelectionStore.instance(context).capture() == null
+                        val profiles = com.vortx.android.profile.ProfileStore.sharedOrNull()
+                        val access = profiles?.preparedPlaybackAccess
+                        val account = keys.ownerToken()
+                        val revision = DebridKeys.credentialRevision.value
+                        val services = account?.let(keys::torrentServices)
+                        if (epoch == null || selectedServer != null || guarded != null || lifetime == null ||
+                            account == null || services == null || profiles == null || access == null ||
+                            !PeerDownloadSelection.noProvider(services, services.first)) {
+                            throw IllegalStateException("Choose a direct file or an indexed torrent on the built-in server.")
+                        }
+                        fun retained() = lifetime.retained() && embedded() && profiles.preparedPlaybackAccess === access &&
+                            profiles.active?.isKids == false && revision == DebridKeys.credentialRevision.value
+                        fun permitted() = peerAdmission {
+                            retained() && PeerDownloadSelection.noProvider(keys.torrentServices(account), services.first)
+                        }
+                        if (!isCurrent() || !peerAdmission { retained() && selection.selected() }) {
+                            throw IllegalStateException("Choose Download again from Sources.")
+                        }
+                        throw PeerDownloadOffer(epoch, target.infoHash.lowercase(), checkNotNull(target.fileIdx),
+                            selection, ::retained, ::permitted)
+                    }
                     if (!isCurrent() || !com.vortx.android.debrid.claimProviderPlay())
                         throw DebridResolver.DebridException.NotCached
                     val fallbackFileIdx = checkNotNull(nativeTorrentFallbackFileIndex(target.fileIdx, episode != null)) {

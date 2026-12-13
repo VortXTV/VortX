@@ -438,6 +438,7 @@ private fun TvDetailContent(
     val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()
     val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
+    com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
 
     // View-local Person overlay + TMDB cast enrichment, mirroring the phone [DetailScreen] (held in the view,
     // not the shared ViewModel -- the credits fetch is view-local on iOS/tvOS too). Credits come from VortX's
