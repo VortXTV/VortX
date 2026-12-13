@@ -228,7 +228,8 @@ private func pressContract(_ tv: String) -> Bool {
 }
 
 /// The catcher opens the system keyboard from a text field of its own, lets focus leave only while that keyboard
-/// is up, reports every entry's end once (even one that never opened), and takes the keyboard down with it.
+/// is up (and does not pull it back meanwhile), stops a held arrow from repeating into the keyboard it opened,
+/// reports every entry's end once (even one that never opened), and takes the keyboard down with it.
 private func keyboardContract(_ tv: String) -> Bool {
     let lock = section(tv, "override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {",
                        next: "\n        }\n")
@@ -237,9 +238,12 @@ private func keyboardContract(_ tv: String) -> Bool {
     let finish = section(tv, "private func finishTextEntry(", next: "\n        }\n")
     let retire = section(tv, "fileprivate func retireCallbacks() {", next: "\n        }\n")
     let field = section(tv, "private func makeTextEntryField() -> UITextField {", next: "\n        }\n")
+    let regrab = section(tv, "override func didUpdateFocus(in context: UIFocusUpdateContext,", next: "\n        }\n")
     return lock.contains("!yieldsFocusToTextEntry, context.nextFocusedItem !== view")
         && containsInOrder(update, ["guard entry?.id != textEntryID else { return }", "closeTextEntry()",
-                                    "textEntryID = entry?.id", "DispatchQueue.main.async"])
+                                    "textEntryID = entry?.id", "stopRepeat()", "DispatchQueue.main.async"])
+        && regrab.contains("!yieldsFocusToTextEntry, (context.nextFocusedItem as? UIView) !== view")
+        && regrab.contains("!self.yieldsFocusToTextEntry, !self.view.isFocused")
         && containsInOrder(begin, ["guard textEntryOpen, textEntryID == entry.id",
                                    "yieldsFocusToTextEntry = true", "becomeFirstResponder()",
                                    "finishTextEntry(entry.id, words: nil)"])
@@ -308,6 +312,10 @@ private func tvContract(_ tv: String) -> Bool {
     requireRejected("voiceover-reads-the-page-behind", tv,
                     "SubtitleLinePickerRemote.elements(picker)", "[]")
     requireRejected("keyboard-corrects-words", tv, ".autocorrectionType = .no", ".autocorrectionType = .yes")
+    requireRejected("held-left-repeats-into-the-keyboard", tv,
+                    "textEntryOpen = true\n            stopRepeat()\n", "textEntryOpen = true\n")
+    requireRejected("focus-pulled-back-from-the-keyboard", tv,
+                    "!self.yieldsFocusToTextEntry, !self.view.isFocused", "!self.view.isFocused")
 }
 
 @main
