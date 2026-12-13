@@ -2091,7 +2091,6 @@ class DetailViewModel(
                 decorateCached(raw, torrentServices.keys), torrentServices.keys, cacheDisplayRevision,
             )
             if (
-                decorated !== raw &&
                 episodeId == _selectedEpisodeId.value &&
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
                 cacheCheckGate.isCurrent(cacheGeneration) &&
@@ -2099,7 +2098,10 @@ class DetailViewModel(
                 debridKeys.currentCredentialRevision() == credentialRevision &&
                 DebridKeys.credentialRevision.value == cacheDisplayRevision
             ) {
-                sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, decorated))
+                if (decorated !== raw) {
+                    sourceModel.setRawGroups(sourcePublicationBridge.recordDecoration(request, decorated))
+                }
+                torbox.retireWaitingEvidence(contentId, request.generation, credentialRevision, torrentServices.keys)
             }
         }
     }

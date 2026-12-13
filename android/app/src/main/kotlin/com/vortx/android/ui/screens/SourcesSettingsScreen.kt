@@ -234,6 +234,8 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 // above (HDR / DV, AV1, Stated quality). They write the same store keys.
             }
 
+            SourceLimitSettings(store)
+
             SettingsSection(
                 title = "Availability",
                 footer = "Direct links start immediately. Instant-only, dead-torrent, and audio-language " +

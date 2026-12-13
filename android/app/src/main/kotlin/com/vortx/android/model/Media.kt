@@ -538,6 +538,7 @@ data class StreamSource(
      */
     @Transient val accountConfirmedCacheRevision: Long? = null,
     @Transient val sourceInstallation: SourceInstallation? = null,
+    @Transient val measurement: SourceMeasurement? = null,
 ) {
     override fun toString(): String =
         "StreamSource(id=${if (isUsenet) "<usenet>" else id}, addon=$addon, title=$title, url=${redactedTransportUrl(url)}, " +
@@ -605,6 +606,20 @@ class ExternalSubtitle(
 
     override fun toString(): String =
         "ExternalSubtitle(url=${redactedTransportUrl(url)}, language=$language, name=$name, headerCount=${headers.size})"
+}
+
+/** Evidence from the exact result that created this row. Never populated by the add-on decoder. */
+sealed class SourceMeasurement {
+    internal data class File(
+        val sourceId: String, val provider: String, val type: String, val height: Int, val bytes: Long,
+        val durationMs: Long?,
+    ) : SourceMeasurement()
+
+    internal data class Swarm(
+        val hash: String, val observedMs: Long, val seeders: Long?, val ageSeconds: Long?,
+    ) : SourceMeasurement()
+
+    final override fun toString() = "SourceMeasurement"
 }
 
 private fun redactedTransportUrl(raw: String?): String? {

@@ -9,6 +9,7 @@ import com.vortx.android.profile.UserProfile
 import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.integrations.CredentialStoreAccess
 import com.vortx.android.integrations.SecureTokenStore
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
@@ -507,7 +508,7 @@ object MediaServerRepository {
         val identity = if (hit.kind == MediaServerKind.PLEX && hit.editionId != null)
             "$legacyId\u0000${hit.editionId}\u0000${hit.partId}" else legacyId
         val quality = hit.resolution?.let { "${it}p" }
-        return StreamSource(
+        val source = StreamSource(
             id = "server-${hit.kind.wire}-" + UUID.nameUUIDFromBytes(
                 identity.toByteArray()
             ),
@@ -519,6 +520,14 @@ object MediaServerRepository {
             isMediaServer = true,
             vortxProvider = hit.serverId.toString(),
         )
+        // Only one identified server file has a meaningful full-file rate. Never use a quality tier,
+        // catalogue runtime, advertised bitrate or total bytes across multiple parts.
+        val height = hit.height?.takeIf { it > 0 } ?: return source
+        val bytes = hit.sizeBytes?.takeIf { it > 0L } ?: return source
+        if (hit.partCount != 1 || hit.editionId.isNullOrBlank() || hit.partId.isNullOrBlank()) return source
+        return source.copy(measurement = SourceMeasurement.File(
+            source.id, hit.serverId.toString(), hit.type, height, bytes, hit.durationMs?.takeIf { it > 0L },
+        ))
     }
 
     private fun byteSize(bytes: Long): String {
