@@ -56,11 +56,22 @@ export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
  *  Watch, the quality picker and the Streams filters read this text as it is; only the row facts leave out
  *  add-on template blobs (see rowText). */
 function qualityText(s: Stream): string {
-  return [s.name, s.title, s.description, s.behaviorHints?.filename]
+  return lowerText([s.name, s.title, s.description, s.behaviorHints?.filename]);
+}
+
+/** The given fields joined and lower-cased, the way qualityText reads a whole stream. */
+function lowerText(fields: readonly (string | undefined)[]): string {
+  return fields
     .filter(Boolean)
     .join(" ")
     .toLowerCase()
     .replace(/\uFE0F/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
+}
+
+/** A stream's add-on name, then the rest of its text (title, description, file name), each read as qualityText
+ *  reads the whole, so the two joined are qualityText. */
+function nameAndRest(s: Stream): readonly [string, string] {
+  return [lowerText([s.name]), lowerText([s.title, s.description, s.behaviorHints?.filename])];
 }
 
 /** A token matched only at delimiter boundaries (no alphanumeric either side). */
@@ -546,7 +557,12 @@ const CONTAINER_EXTENSION_RE = /\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])/g;
  *  TeleSync release. Row facts only: ranking and the filters keep reading qualityText, and the web-ready
  *  checks must still see ".mkv". Blobs come out innermost first, a few passes deep so nesting cannot loop. */
 function rowText(s: Stream): string {
-  let text = qualityText(s);
+  return withoutRowNoise(qualityText(s));
+}
+
+/** Text with the add-on template blobs and container extensions taken out (see rowText). */
+function withoutRowNoise(raw: string): string {
+  let text = raw;
   for (let pass = 0; pass < MAX_TEMPLATE_PASSES && text.includes("{"); pass++) {
     const next = text.replace(TEMPLATE_BLOB_RE, " ");
     if (next === text) break;
@@ -784,10 +800,23 @@ function technicalTags(t: string): string {
   return start === undefined ? t : t.slice(start);
 }
 
+/** The technical tags of a stream, its name and the rest first passed through `clean`: the one reading the
+ *  audio language filter and the row facts share. An add-on name often carries only the quality
+ *  ("Torrentio\n1080p") ahead of the release name, so when the rest has its own year or resolution the title
+ *  words between the two are skipped too, and "The.French.Dispatch.2021" claims no French. Tags in the name
+ *  after its quality still count. Otherwise it reads the joined text as technicalTags does. */
+function streamTechnicalTags(s: Stream, clean: (text: string) => string = (text) => text): string {
+  const [name, rest] = nameAndRest(s).map(clean);
+  const nameStart = TECHNICAL_TAGS_START_RE.exec(name)?.index;
+  const restStart = TECHNICAL_TAGS_START_RE.exec(rest)?.index;
+  if (nameStart !== undefined && restStart !== undefined) return `${name.slice(nameStart)} ${rest.slice(restStart)}`;
+  return technicalTags([name, rest].filter(Boolean).join(" "));
+}
+
 /** The audio language codes a row shows, sorted, read the way the apps read audio: only in the technical
- *  tags, so a title word ("The English Patient") is not a language, and without the subtitle tags. */
-function audioLanguageCodes(t: string): string[] {
-  const tags = technicalTags(t);
+ *  tags (see streamTechnicalTags), so a title word ("The English Patient") is not a language, and without the
+ *  subtitle tags. */
+function audioLanguageCodes(tags: string): string[] {
   return AUDIO_LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(tags))).map(([code]) => code);
 }
 
@@ -856,7 +885,7 @@ export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
 
   const size = sizeText(t);
   const seeders = isTorrent(s) ? displaySeedersIn(t) : null;
-  const languages = viewerLanguageFirst(audioLanguageCodes(t), viewerLang);
+  const languages = viewerLanguageFirst(audioLanguageCodes(streamTechnicalTags(s, withoutRowNoise)), viewerLang);
   const facts = [
     ...tags.filter((tag) => CLASS_TAGS.has(tag)),
     ...tags.filter((tag) => CODEC_TAGS.has(tag)),
@@ -968,11 +997,12 @@ function isMultiLanguage(t: string): boolean {
 
 /** The release clearly has one audio language that is not the viewer's (languageScore < 0 in the Apple app). A
  *  release naming the viewer's language, several languages or none is kept, and so is everything when the
- *  viewer's language is one the parser cannot read. Only the technical tags count, so a title word is no claim. */
-function singleForeignAudio(t: string, viewerLang: string): boolean {
+ *  viewer's language is one the parser cannot read. Only the technical tags count (streamTechnicalTags, as the
+ *  row facts read them), so a title word is no claim. */
+function singleForeignAudio(s: Stream, t: string, viewerLang: string): boolean {
   const viewer = ANY_LANGUAGE_MATCHERS.find(([code]) => code === viewerLang);
   if (!viewer || claimed(viewer[1], t) || isMultiLanguage(t)) return false;
-  const tags = technicalTags(t);
+  const tags = streamTechnicalTags(s);
   return AUDIO_LANGUAGE_MATCHERS.some(([code, matchers]) => code !== viewerLang && claimed(matchers, tags));
 }
 
@@ -1028,7 +1058,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
       if (r !== null && r < s.minResolution) return false; // a floor on stated quality; unstated is kept
     }
     if (s.hideUnknownResolution && resolutionOf(stream) === null) return false;
-    if (s.preferredAudioOnly && singleForeignAudio(t, viewerLang)) return false;
+    if (s.preferredAudioOnly && singleForeignAudio(stream, t, viewerLang)) return false;
     if (hide.length && hide.some((w) => t.includes(w))) return false;
     if (need.length && !need.every((w) => t.includes(w))) return false;
     if (hidePattern?.test(t)) return false;
