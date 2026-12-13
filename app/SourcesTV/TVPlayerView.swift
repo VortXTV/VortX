@@ -2165,7 +2165,7 @@ struct TVPlayerView: View {
         VortXSyncManager.shared.releasePlaybackProgressUploads(
             owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
-        invalidateNextEpisodePreparation(reason: "player view disappeared")
+        invalidateNextEpisodePreparation(reason: "player view disappeared", keepPersistedPick: true)
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()
         hideTask?.cancel(); loadTimeout?.cancel(); recoveryDeadline?.cancel(); autoRetryTask?.cancel(); skipFetchTask?.cancel(); stallWatchdog?.cancel(); avStartWatchdog?.cancel(); avPostReplacementFirstFrameDeadline?.cancel(); libmpvResumeWatchdog?.cancel(); clearPostFrameResumeSeekWatchdog(); avToMPVHandoffTask?.cancel(); engineNoteTask?.cancel(); trickplayCaptureTimer?.cancel(); sleepTask?.cancel(); terminalAdvanceDeadlineTask?.cancel()
@@ -11341,7 +11341,14 @@ struct TVPlayerView: View {
         // A ranked hash is not a prepared torrent. Its tracker-bearing lease and measured warm
         // must both still belong to this target before the preparation is suspended for adoption.
         let preparedEpisode: PreloadedEpisode?
+        // A value older than thirty minutes (a long pause, a sleeping box) is never consumed: the advance
+        // resolves cold, as on iPhone, instead of opening a link that may have expired.
+        if let pre = preloaded, pre.episodeID == v.id,
+           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()) {
+            DiagnosticsLog.log("binge", "next prepare stale at advance target=\(VXProbeRedaction.identityToken(v.id)); resolving cold")
+        }
         if let pre = preloaded, pre.episodeID == v.id, preloaded?.choice == choice,
+           PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: pre.preparedAt, now: Date()),
            pre.generation == preloadGeneration, preloadedSourceOwner?.isCurrent == true,
            !pre.isRawTorrent || (choice?.keepsInstantSource != true && pre.torrentWarmed
                 && preloadTorrentLease?.target == NextEpisodePreloadPolicy.Target(episodeID: v.id, generation: pre.generation)
@@ -11364,7 +11371,7 @@ struct TVPlayerView: View {
         if preparedEpisode != nil {
             suspendNextEpisodePreparationForAdmission(reason: "episode switch")
         } else {
-            invalidateNextEpisodePreparation(reason: "episode switch")
+            invalidateNextEpisodePreparation(reason: "episode switch", keepPersistedPick: true)
         }
         if let pending = pendingAdvance, pending.issued {
             supersededAdvance = SupersededEpisodeAdvance(
@@ -11850,6 +11857,9 @@ struct TVPlayerView: View {
         var isRawTorrent: Bool { debridRef == nil && stream.isTorrent }
         let choice: SeriesSourceSticky.Snapshot?
         var preparedRemux: VortXPreparedRemuxAttachment?
+        /// Wall-clock time the value became ready. Past thirty minutes it is never consumed
+        /// (`PreparedEpisodeAttemptPolicy.preparedValueIsFresh`): uptime stops while the box sleeps.
+        let preparedAt: Date
         /// A raw torrent whose head warm was admitted (fast and complete enough to keep).
         var torrentWarmed = false
         /// Its one near-credits keep warm has been issued.
@@ -11902,6 +11912,15 @@ struct TVPlayerView: View {
             invalidateNextEpisodePreparation(reason: "next episode changed")
             preloadTarget = .init(episodeID: next.id, generation: preloadGeneration)
         }
+        // A value older than thirty minutes (a long pause, a sleeping box) is dropped here and prepared again
+        // once in the credits window. Its Up next pick stays: a debrid pick can still be re-minted at the press.
+        if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation,
+           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: held.preparedAt, now: Date()),
+           preloadPolicy.preparedValueExpired(for: preloadTarget) {
+            let age = Int(Date().timeIntervalSince(held.preparedAt))
+            DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(next.id)) age=\(age)s; preparing again in the credits window")
+            discardPreparedEpisode(held, reason: "prepared value older than thirty minutes", keepPersistedPick: true)
+        }
         guard let attempt = preloadPolicy.evaluate(
             target: preloadTarget,
             position: currentTime,
@@ -11922,6 +11941,9 @@ struct TVPlayerView: View {
         let nextSeason = next.season
         let nextEpisode = next.episodeNumber
         let currentMeta = curMeta ?? meta
+        // The Kids content guard runs inside the ranking below; the Up next pick records which guard it passed.
+        let kidsAtRank = ProfileStore.activeIsKids()
+        let nextTitle = currentMeta.map { "\($0.name) · S\(next.season ?? 0)E\(next.episodeNumber) · \(next.episodeTitle)" }
         let identityRoles = SourceIndexIdentity.Roles(
             catalogID: currentMeta?.libraryId,
             defaultVideoID: nil,
@@ -12078,9 +12100,14 @@ struct TVPlayerView: View {
                     addon: selected.addon,
                     alternatives: selected.alternatives,
                     choice: choice,
-                    preparedRemux: nil
+                    preparedRemux: nil,
+                    preparedAt: Date()
                 )
                 preloadedSourceOwner = sourceOwner
+                if let ready = preloaded {
+                    persistPreparedPick(ready, meta: preparedMeta, originVideoID: currentMeta?.videoId,
+                                        title: nextTitle, kidsAtRank: kidsAtRank)
+                }
                 plog.info("preload ready: \(StreamRanking.qualityLabel(best), privacy: .public) for \(episodeToken, privacy: .public)")
             } else {
                 plog.info("preload found nothing for \(episodeToken, privacy: .public); state=\(String(describing: completion), privacy: .public)")
@@ -12304,10 +12331,54 @@ struct TVPlayerView: View {
         }
     }
 
+    /// Keep the ready next episode for Continue Watching "Up next" once this player exits, the same record the
+    /// iPhone player keeps, so Home starts this exact source instead of resolving the episode cold. Written only
+    /// by the player that still owns its profile, for the watched series, under one Kids setting for the whole
+    /// ranking, and never for a link that closes with this player. It is metadata only: no transport, engine or
+    /// remux outlives the player, so a kept pick costs no memory on Apple TV.
+    private func persistPreparedPick(_ ready: PreloadedEpisode, meta: PlaybackMeta?, originVideoID: String?,
+                                     title: String?, kidsAtRank: Bool) {
+        guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let meta, let originVideoID, originVideoID != meta.videoId,
+              let choice = ready.choice, choice.seriesKey == meta.libraryId,
+              kidsAtRank == ProfileStore.activeIsKids(),
+              PreparedEpisodePickPolicy.isPersistable(
+                  url: ready.url, processOwnedLink: ready.debridRef?.nativeUsenetLease != nil
+              ) else { return }
+        let ref = ready.debridRef
+        let rawTorrent = ready.isRawTorrent
+        PreparedEpisodePickStore.record(PreparedEpisodePick(
+            seriesID: meta.libraryId, originVideoID: originVideoID,
+            videoID: meta.videoId, url: ready.url.absoluteString, title: title ?? meta.name,
+            name: meta.name, type: meta.type,
+            season: meta.season, episode: meta.episode, poster: meta.poster,
+            qualityText: ready.signature, bingeGroup: ready.bingeGroup,
+            headers: ready.stream.requestHeaders, torrent: rawTorrent,
+            infoHash: rawTorrent ? ready.stream.infoHash : ref?.infoHash,
+            fileIdx: rawTorrent ? ready.stream.fileIdx : ref?.fileIdx,
+            debridService: ref?.service.rawValue, debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
+            preparedAt: ready.preparedAt,
+            stickyAddon: choice.addon, stickyBingeGroup: choice.bingeGroup,
+            stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution,
+            supplyingAddon: ready.addon, watchedClass: choice.watchedClass?.rawValue,
+            preparedForKids: kidsAtRank
+        ), profileID: ProfileStore.shared.activeID)
+    }
+
+    /// Retire this series' Up next pick, only under the profile that wrote it and only while this player is up.
+    private func removePersistedPreparedPick() {
+        guard let key = seriesStickyKey, !leftPlayback,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        PreparedEpisodePickStore.remove(seriesID: key, profileID: ProfileStore.shared.activeID)
+    }
+
     /// Retire every async owner behind the prepared episode. Generation invalidation makes a completion that
     /// was already queued on the main actor harmless. A separately primed torrent is closed when it is no
     /// longer useful; a season-pack hash shared with the playing episode remains alive.
-    private func invalidateNextEpisodePreparation(reason: String) {
+    /// Every in-session reason (source, audio, continuity, owner or engine change) also retires the Up next pick.
+    /// Leaving the player and a cold advance keep it, as on iPhone: Home decides at the press whether it still fits.
+    private func invalidateNextEpisodePreparation(reason: String, keepPersistedPick: Bool = false) {
+        if !keepPersistedPick { removePersistedPreparedPick() }
         preloadGeneration &+= 1
         preloadTask?.cancel()
         preloadTask = nil
@@ -12347,6 +12418,8 @@ struct TVPlayerView: View {
         preloadTorrentLease = nil
         preloaded = nil
         warmedID = nil
+        // Consumed in session: Up next must never start it a second time, so a failed advance resolves cold.
+        removePersistedPreparedPick()
         // `engine=` names the TORRENT-ENGINE lease only, and a lease exists only for a RAW torrent preload
         // (`warmNextIfReady`'s `requiresTorrentPreparation` gate). A debrid or plain-URL preload never creates
         // one, so the old blanket "not-prepared" made every perfectly good debrid preload read as a failure -
@@ -12363,9 +12436,10 @@ struct TVPlayerView: View {
         return adopted
     }
 
-    private func discardPreparedEpisode(_ episode: PreloadedEpisode, reason: String) {
+    private func discardPreparedEpisode(_ episode: PreloadedEpisode, reason: String, keepPersistedPick: Bool = false) {
         guard preloaded?.episodeID == episode.episodeID,
               preloaded?.generation == episode.generation else { return }
+        if !keepPersistedPick { removePersistedPreparedPick() }
         abandonPreparedTorrentEngine(fallback: episode)
         episode.preparedRemux?.abandon(reason: reason)
         preloadTorrentLease = nil
@@ -12972,7 +13046,7 @@ struct TVPlayerView: View {
         subtitleTiming.endPlayback()   // writes a debounced hand timing at once and removes the load's subtitle files
         invalidateEpisodeResolution()
         eofFrozenAtTerminal = false; terminalAdvanceDeadlineTask?.cancel(); terminalAdvanceDeadlineTask = nil
-        invalidateNextEpisodePreparation(reason: "playback exit")
+        invalidateNextEpisodePreparation(reason: "playback exit", keepPersistedPick: true)
         avToMPVHandoffTask?.cancel()
         invalidateLocalTrickplayCapture()
         cancelAssetSanityObservationDeadline()

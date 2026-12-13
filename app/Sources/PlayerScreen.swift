@@ -9109,6 +9109,8 @@ struct PlayerScreen: View {
         nextEpisodeAttemptPolicy = evaluated
         guard let attempt else { return }
         let originID = curMeta?.videoId
+        // The Kids content guard runs inside the ranking; the Up next pick records which guard it passed.
+        let kidsAtRank = ProfileStore.activeIsKids()
         let generation = nextEpisodePreparationGeneration
         let mountIsOnDevice: Bool
         if case .onDevice = VortXExternalEngine.shared.mountPlan {
@@ -9243,7 +9245,7 @@ struct PlayerScreen: View {
             warmedEpisodeID = nextID
             preparedEpisode = result
             preparedEpisodeReadyAt = Date()
-            persistPreparedPick(result, originVideoID: originID, choice: choice)
+            persistPreparedPick(result, originVideoID: originID, choice: choice, kidsAtRank: kidsAtRank)
             preparedEpisodeSourceOwner = sourceOwner
             preparedEpisodeChoice = choice
             DiagnosticsLog.log("binge", "next prepare ready target=\(VXProbeRedaction.identityToken(nextID)) host=\(result.url.host ?? "-") generation=\(generation)")
@@ -9299,11 +9301,17 @@ struct PlayerScreen: View {
     private func persistPreparedPick(
         _ prepared: PlayerEpisodeStream,
         originVideoID: String?,
-        choice: SeriesSourceSticky.Snapshot?
+        choice: SeriesSourceSticky.Snapshot?,
+        kidsAtRank: Bool
     ) {
+        // Never a link that closes with this player (a native usenet lease), and only under one Kids setting
+        // for the whole ranking, so Up next can tell which content guard the pick passed.
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let originVideoID, let choice, choice.seriesKey == prepared.meta.libraryId,
-              !prepared.url.isFileURL else { return }
+              kidsAtRank == ProfileStore.activeIsKids(),
+              PreparedEpisodePickPolicy.isPersistable(
+                  url: prepared.url, processOwnedLink: prepared.debridRef?.nativeUsenetLease != nil
+              ) else { return }
         let ref = prepared.debridRef
         let rawTorrent = ref == nil && prepared.stream.isTorrent
         PreparedEpisodePickStore.record(PreparedEpisodePick(
@@ -9320,7 +9328,8 @@ struct PlayerScreen: View {
             preparedAt: Date(),
             stickyAddon: choice.addon, stickyBingeGroup: choice.bingeGroup,
             stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution,
-            supplyingAddon: prepared.supplyingAddon, watchedClass: choice.watchedClass?.rawValue
+            supplyingAddon: prepared.supplyingAddon, watchedClass: choice.watchedClass?.rawValue,
+            preparedForKids: kidsAtRank
         ), profileID: ProfileStore.shared.activeID)
     }
 
