@@ -144,12 +144,15 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         if (record.remoteURL == PeerDownload.MARKER) {
             peer = DownloadManager.claimPeer(record, generation, viewer) ?: return@withContext Result.success()
         }
-        val title = if (server) "Server download" else if (peer != null) "Peer download" else record.displayTitle
-        runCatching { setForeground(foregroundInfo(title, record.fractionComplete)) }
-            .onFailure { Log.w(TAG, "could not enter foreground for ${record.id}", it) }
-
-        if (!server) activity = DownloadActivity.begin(id, generation, viewer, peer)
         try {
+            val title = if (server) "Server download" else if (peer != null) "Peer download" else record.displayTitle
+            runCatching { setForeground(foregroundInfo(title, record.fractionComplete)) }
+                .onFailure {
+                    if (peer != null && it is kotlinx.coroutines.CancellationException) throw it
+                    Log.w(TAG, "could not enter foreground for ${record.id}", it)
+                }
+
+            if (!server) activity = DownloadActivity.begin(id, generation, viewer, peer)
             if (server) {
                 val permit = checkNotNull(DownloadManager.takeServerPermit(record, generation))
                 try {
