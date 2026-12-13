@@ -294,7 +294,7 @@ private func withoutSignature(_ wire: String) -> String? {
             }
         }
 
-        group("the guard forgets the oldest sender first but still remembers its nonces") {
+        group("the guard forgets the least recently heard sender first but still remembers its nonces") {
             var replayGuard = DeviceLinkReplayGuard()
             for (index, step) in file.guardFixture.steps.enumerated() {
                 let reason = replayGuard.admit(from: step.from, sequence: step.sequence, nonce: step.nonce, sentAtMs: step.sentAtMs,

@@ -252,7 +252,11 @@ def replay_vectors():
 
 
 def guard_vectors():
-    """Header-only steps for the memory limits: the oldest sender is forgotten first, its nonces are not."""
+    """Header-only steps for the memory limits: the least recently heard sender is forgotten first, its nonces are not.
+
+    Sender 0 is heard again before the guard fills, so a guard that forgot the first sender it ever saw (first in,
+    first out) would forget the sender still in use and fail these steps.
+    """
     window = r.DL["freshnessWindowMs"]
     steps = []
     guard = r.Guard()
@@ -263,17 +267,23 @@ def guard_vectors():
         steps.append({"from": sender, "sequence": sequence, "nonce": label, "sentAtMs": sent_at, "nowMs": now,
                       "outcome": outcome})
 
-    names = [r.device_id(r.test_bytes("guard sender %d" % i)) for i in range(r.DL["senderMemory"] + 1)]
-    for i, name in enumerate(names):
+    memory = r.DL["senderMemory"]
+    names = [r.device_id(r.test_bytes("guard sender %d" % i)) for i in range(memory + 1)]
+    for i, name in enumerate(names[:memory]):
         step(name, 10, o.b64url(nonce("guard %d" % i)), T0, T0, "opened")
-    step(names[0], 10, o.b64url(nonce("guard 0")), T0, T0 + 1, "replayed")
-    step(names[0], 9, o.b64url(nonce("guard 0 older")), T0, T0 + 2, "opened")
-    step(names[1], 10, o.b64url(nonce("guard 1")), T0, T0 + 3, "replayed")
-    step(names[1], 10, o.b64url(nonce("guard 1 again")), T0, T0 + 4, "opened")
-    step(names[2], 11, o.b64url(nonce("guard 2 later")), T0 + window + 5, T0 + window + 5, "opened")
-    step(names[3], 10, o.b64url(nonce("guard 3")), T0, T0 + window + 6, "stale")
-    step(names[3], 11, o.b64url(nonce("guard 3")), T0 + window + 6, T0 + window + 6, "opened")
-    return {"steps": steps, "highWaterAfter": dict(guard.high_water)}
+    step(names[0], 11, o.b64url(nonce("guard 0 again")), T0, T0, "opened")
+    step(names[memory], 10, o.b64url(nonce("guard %d" % memory)), T0, T0, "opened")
+    step(names[0], 11, o.b64url(nonce("guard 0 replay")), T0, T0 + 1, "replayed")
+    step(names[1], 10, o.b64url(nonce("guard 1")), T0, T0 + 2, "replayed")
+    step(names[1], 9, o.b64url(nonce("guard 1 older")), T0, T0 + 3, "opened")
+    step(names[2], 10, o.b64url(nonce("guard 2")), T0, T0 + 4, "replayed")
+    step(names[2], 10, o.b64url(nonce("guard 2 again")), T0, T0 + 5, "opened")
+    step(names[3], 11, o.b64url(nonce("guard 3 later")), T0 + window + 6, T0 + window + 6, "opened")
+    step(names[4], 10, o.b64url(nonce("guard 4")), T0, T0 + window + 7, "stale")
+    step(names[4], 11, o.b64url(nonce("guard 4")), T0 + window + 7, T0 + window + 7, "opened")
+    after = dict(guard.high_water)
+    assert names[0] in after and names[1] in after and names[5] not in after, "least recently heard goes first"
+    return {"steps": steps, "highWaterAfter": after}
 
 
 def sequence_vectors():

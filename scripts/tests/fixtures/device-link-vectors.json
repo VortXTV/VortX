@@ -1529,6 +1529,14 @@
     "outcome": "opened"
    },
    {
+    "from": "-5jCUFvwzTRsCfYuhXD2fg",
+    "sequence": 11,
+    "nonce": "8AYDiLSviBthgStB",
+    "sentAtMs": 1765432100000,
+    "nowMs": 1765432100000,
+    "outcome": "opened"
+   },
+   {
     "from": "ih-w5-tB6m1TYIlDyhoRoA",
     "sequence": 10,
     "nonce": "IDMmkLSI6Bv_to1W",
@@ -1538,63 +1546,71 @@
    },
    {
     "from": "-5jCUFvwzTRsCfYuhXD2fg",
-    "sequence": 10,
-    "nonce": "drZ3cy1R2hAvVfnz",
+    "sequence": 11,
+    "nonce": "WxuuBOB0kNBhh7cm",
     "sentAtMs": 1765432100000,
     "nowMs": 1765432100001,
     "outcome": "replayed"
-   },
-   {
-    "from": "-5jCUFvwzTRsCfYuhXD2fg",
-    "sequence": 9,
-    "nonce": "_Bv0Rc8Nds2R6SJH",
-    "sentAtMs": 1765432100000,
-    "nowMs": 1765432100002,
-    "outcome": "opened"
    },
    {
     "from": "3FCnpQDXnCQM6hI9MiISnA",
     "sequence": 10,
     "nonce": "PrfAASuS6MN65RM0",
     "sentAtMs": 1765432100000,
-    "nowMs": 1765432100003,
+    "nowMs": 1765432100002,
     "outcome": "replayed"
    },
    {
     "from": "3FCnpQDXnCQM6hI9MiISnA",
-    "sequence": 10,
-    "nonce": "okGsI7kYIqkz2W6Y",
+    "sequence": 9,
+    "nonce": "aAXmd2sm8KkDyQUt",
     "sentAtMs": 1765432100000,
-    "nowMs": 1765432100004,
+    "nowMs": 1765432100003,
     "outcome": "opened"
    },
    {
     "from": "pQLY1ly8XqSW4p-Dpu7lyg",
-    "sequence": 11,
-    "nonce": "fysTksfN0kqtgNK3",
-    "sentAtMs": 1765432220005,
-    "nowMs": 1765432220005,
+    "sequence": 10,
+    "nonce": "_oUE45k6TdewSJbV",
+    "sentAtMs": 1765432100000,
+    "nowMs": 1765432100004,
+    "outcome": "replayed"
+   },
+   {
+    "from": "pQLY1ly8XqSW4p-Dpu7lyg",
+    "sequence": 10,
+    "nonce": "pzDM0M3-kBNEAhvt",
+    "sentAtMs": 1765432100000,
+    "nowMs": 1765432100005,
     "outcome": "opened"
    },
    {
     "from": "dY7TSIC9Np9tQ5FPhBmv1g",
-    "sequence": 10,
-    "nonce": "TYj7x_UaebWP8EA-",
-    "sentAtMs": 1765432100000,
+    "sequence": 11,
+    "nonce": "52Ypx7lyMk5gDkPn",
+    "sentAtMs": 1765432220006,
     "nowMs": 1765432220006,
+    "outcome": "opened"
+   },
+   {
+    "from": "-yng1K2RUDD3HUrqCWdGWA",
+    "sequence": 10,
+    "nonce": "8UMw0jCKPQZoQIMb",
+    "sentAtMs": 1765432100000,
+    "nowMs": 1765432220007,
     "outcome": "stale"
    },
    {
-    "from": "dY7TSIC9Np9tQ5FPhBmv1g",
+    "from": "-yng1K2RUDD3HUrqCWdGWA",
     "sequence": 11,
-    "nonce": "TYj7x_UaebWP8EA-",
-    "sentAtMs": 1765432220006,
-    "nowMs": 1765432220006,
+    "nonce": "8UMw0jCKPQZoQIMb",
+    "sentAtMs": 1765432220007,
+    "nowMs": 1765432220007,
     "outcome": "opened"
    }
   ],
   "highWaterAfter": {
-   "38ybdsD58XWo8bi4-d3lfA": 10,
+   "-5jCUFvwzTRsCfYuhXD2fg": 11,
    "2GRS4sqzjgpgA54fhytEwQ": 10,
    "_ZocuBLZVCVQlrv7cEXMDw": 10,
    "goSmzhqcxx3T7YVSSGJ35Q": 10,
@@ -1654,10 +1670,10 @@
    "F3MZAo-oBvpW9243rkvWWA": 10,
    "Jn5XFMAwEP4OcaaTiMvvHw": 10,
    "ih-w5-tB6m1TYIlDyhoRoA": 10,
-   "-5jCUFvwzTRsCfYuhXD2fg": 9,
-   "3FCnpQDXnCQM6hI9MiISnA": 10,
-   "pQLY1ly8XqSW4p-Dpu7lyg": 11,
-   "dY7TSIC9Np9tQ5FPhBmv1g": 11
+   "3FCnpQDXnCQM6hI9MiISnA": 9,
+   "pQLY1ly8XqSW4p-Dpu7lyg": 10,
+   "dY7TSIC9Np9tQ5FPhBmv1g": 11,
+   "-yng1K2RUDD3HUrqCWdGWA": 11
   }
  }
 }

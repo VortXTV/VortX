@@ -182,7 +182,7 @@ test("replayed and stale commands are refused, in order, with the shared high wa
   }
 });
 
-test("the guard forgets the oldest sender first but still remembers its nonces", () => {
+test("the guard forgets the least recently heard sender first but still remembers its nonces", () => {
   const guard = new link.DeviceLinkReplayGuard();
   for (const [index, step] of vectors.guard.steps.entries()) {
     const reason = guard.admit({ from: step.from, sequence: step.sequence, nonce: step.nonce, sentAtMs: step.sentAtMs }, step.nowMs);

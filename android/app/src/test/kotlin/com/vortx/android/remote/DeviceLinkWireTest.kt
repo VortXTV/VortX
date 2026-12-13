@@ -225,7 +225,7 @@ class DeviceLinkWireTest {
         }
     }
 
-    @Test fun theGuardForgetsTheOldestSenderFirstButStillRemembersItsNonces() {
+    @Test fun theGuardForgetsTheLeastRecentlyHeardSenderFirstButStillRemembersItsNonces() {
         val guard = DeviceLinkReplayGuard()
         val shared = vectors.getJSONObject("guard")
         for ((index, step) in objects(shared.getJSONArray("steps")).withIndex()) {
