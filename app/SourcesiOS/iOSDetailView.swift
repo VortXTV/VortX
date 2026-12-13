@@ -2931,7 +2931,7 @@ struct iOSDetailView: View {
                 #endif
 
                 Button { scrollToSources() } label: {
-                    Label(sourceTotal > 0 ? "Sources · \(sourceTotal)" : "Sources",
+                    Label(sourceTotal > 0 ? String(localized: "Sources · \(sourceTotal)") : String(localized: "Sources"),
                           systemImage: "list.bullet")
                 }
                 .buttonStyle(ChipButtonStyle(profileTinted: true))
@@ -6336,8 +6336,8 @@ struct iOSEpisodeStreams: View {
             HStack(spacing: Theme.Space.sm) {
                 if loading || preparing { ProgressView().tint(Theme.Palette.onAccent) }
                 else { Image(systemName: "play.fill") }
-                Text(preparing ? "Preparing…" : loading ? "Finding sources…" :
-                     best.map { "Watch in \(StreamRanking.watchLabel($0))" } ?? "No sources available")
+                Text(preparing ? String(localized: "Preparing…") : loading ? String(localized: "Finding sources…") :
+                     best.map { String(localized: "Watch in \(StreamRanking.watchLabel($0))") } ?? String(localized: "No sources available"))
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
             }
@@ -7921,14 +7921,15 @@ struct iOSSourceList: View {
         let answeredEmpty = states.filter { $0.error == nil && !$0.loading }
         if !errored.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                iOSEmptyRow(text: "\(errored.count) add-on\(errored.count == 1 ? "" : "s") couldn't be reached for this title:")
-                ForEach(errored) { s in addonReasonRow(s.name, s.error ?? "error") }
+                iOSEmptyRow(text: String(localized: "\(errored.count) add-ons couldn't be reached for this title:"))
+                ForEach(errored) { s in addonReasonRow(s.name, s.error ?? String(localized: "error")) }
             }
         } else if !answeredEmpty.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                iOSEmptyRow(text: "Your stream add-ons returned no sources for this title:")
+                iOSEmptyRow(text: String(localized: "Your stream add-ons returned no sources for this title:"))
                 ForEach(answeredEmpty) { s in
-                    addonReasonRow(s.name, s.ready > 0 ? "\(s.ready) found, hidden by your filters" : "no results")
+                    addonReasonRow(s.name, s.ready > 0 ? String(localized: "\(s.ready) found, hidden by your filters") :
+                                   String(localized: "no results"))
                 }
                 Text("If this title should have sources, the add-on may be offline or its config expired. Try another stream add-on.")
                     .font(Theme.Typography.label)
@@ -7941,7 +7942,7 @@ struct iOSSourceList: View {
             // was even queried (only catalog/metadata add-ons are active). This is the real "no links"
             // cause: a stream add-on is missing, or the engine dropped it (e.g. lost after a force-quit).
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                iOSEmptyRow(text: "No stream add-ons responded for this title.")
+                iOSEmptyRow(text: String(localized: "No stream add-ons responded for this title."))
                 Text("Check Add-ons for one that lists \"Streams\" (not just Catalogs or Metadata). If you recently force-quit the app, reopen it so your add-ons reload, or re-add a stream add-on.")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
@@ -7976,11 +7977,11 @@ struct iOSSourceList: View {
         if !loading, !erroredAddons.isEmpty || !emptyAddons.isEmpty {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 if !erroredAddons.isEmpty {
-                    iOSEmptyRow(text: "\(erroredAddons.count) add-on\(erroredAddons.count == 1 ? "" : "s") couldn't be reached:")
-                    ForEach(erroredAddons) { addonReasonRow($0.name, $0.error ?? "couldn't be reached") }
+                    iOSEmptyRow(text: String(localized: "\(erroredAddons.count) add-ons couldn't be reached:"))
+                    ForEach(erroredAddons) { addonReasonRow($0.name, $0.error ?? String(localized: "couldn't be reached")) }
                 }
                 if !emptyAddons.isEmpty {
-                    Text("\(emptyAddons.count) other add-on\(emptyAddons.count == 1 ? "" : "s") returned no sources for this title.")
+                    Text(String(localized: "\(emptyAddons.count) other add-ons returned no sources for this title."))
                         .font(Theme.Typography.label)
                         .foregroundStyle(Theme.Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -8059,15 +8060,15 @@ struct iOSSourceList: View {
     @ViewBuilder private var sourceListBody: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             HStack(alignment: .bottom, spacing: Theme.Space.sm) {
-                iOSRailHeader(eyebrow: eyebrow, title: "Sources")
+                iOSRailHeader(eyebrow: eyebrow, title: String(localized: "Sources"))
                 if let refind { refindControl(refind) }
             }
 
             if groups.isEmpty {
                 if loading {
                     iOSLoadingRow(text: progress.total > 0
-                                  ? "Finding sources…  \(progress.loaded)/\(progress.total)"
-                                  : "Finding sources…")
+                                  ? String(localized: "Finding sources…  \(progress.loaded)/\(progress.total)")
+                                  : String(localized: "Finding sources…"))
                 } else {
                     emptyState
                     if let refind {
@@ -8160,7 +8161,8 @@ struct iOSSourceList: View {
                         if loading {
                             HStack(spacing: Theme.Space.sm) {
                                 ProgressView().tint(Theme.Palette.onAccent)
-                                Text(progress.total > 0 ? "Finding best…  \(progress.loaded)/\(progress.total)" : "Finding best…")
+                                Text(progress.total > 0 ? String(localized: "Finding best…  \(progress.loaded)/\(progress.total)") :
+                                     String(localized: "Finding best…"))
                             }
                         } else {
                             // Restored 0.3.13 copy: the button names the quality of the source it plays, so
@@ -8182,7 +8184,7 @@ struct iOSSourceList: View {
             }
             HStack(spacing: Theme.Space.sm) {
                 Button { withAnimation { showAllSources.toggle() } } label: {
-                    Label(showAllSources ? "Hide sources" : "All sources · \(streamCount)",
+                    Label(showAllSources ? String(localized: "Hide sources") : String(localized: "All sources · \(streamCount)"),
                           systemImage: showAllSources ? "chevron.up" : "list.bullet")
                 }
                 .buttonStyle(ChipButtonStyle(selected: showAllSources, profileTinted: true))
@@ -8278,7 +8280,7 @@ struct iOSSourceList: View {
                 sourceAddonScrollButton(forward: false, proxy: proxy)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: Theme.Space.sm) {
-                        sourceAddonTab(title: "All", count: streamCount, selected: selectedSourceAddon == nil) {
+                        sourceAddonTab(title: String(localized: "All"), count: streamCount, selected: selectedSourceAddon == nil) {
                             selectSourceAddon(nil)
                         }
                         .id(SourceAddonTabAnchor.all)
@@ -8348,19 +8350,20 @@ struct iOSSourceList: View {
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-        .accessibilityLabel(forward ? "Scroll add-ons forward" : "Scroll add-ons back")
+        .accessibilityLabel(forward ? String(localized: "Scroll add-ons forward") : String(localized: "Scroll add-ons back"))
     }
 
     @ViewBuilder
     private func sourceAddonTab(title: String, count: Int, selected: Bool,
                                 action: @escaping () -> Void) -> some View {
+        let sourceCount = String(localized: "\(count) sources")
         Button(action: action) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title.uppercased())
                     .font(Theme.Typography.eyebrow)
                     .tracking(1.1)
                     .lineLimit(1)
-                Text("\(count) source\(count == 1 ? "" : "s")")
+                Text(sourceCount)
                     .font(Theme.Typography.eyebrow)
                     .lineLimit(1)
             }
@@ -8383,7 +8386,7 @@ struct iOSSourceList: View {
             }
         }
         .vortxCardButton(radius: 28)
-        .accessibilityLabel("\(title), \(count) source\(count == 1 ? "" : "s")")
+        .accessibilityLabel(Text(verbatim: "\(title), \(sourceCount)"))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
@@ -8461,6 +8464,7 @@ struct iOSSourceList: View {
     /// a Theme surface card so the grouping reads as a clean, deliberate section like tvOS.
     private func sectionHeader(_ group: CoreStreamSourceGroup) -> some View {
         let isCollapsed = collapsed.contains(group.id)
+        let sourceCount = String(localized: "\(group.streams.count) sources")
         return Button {
             withAnimation(Theme.Motion.state) {
                 if isCollapsed { collapsed.remove(group.id) } else { collapsed.insert(group.id) }
@@ -8494,9 +8498,9 @@ struct iOSSourceList: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(group.addon) sources")
-        .accessibilityHint(isCollapsed ? "Double-tap to expand" : "Double-tap to collapse")
-        .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
+        .accessibilityLabel(Text(verbatim: "\(group.addon), \(sourceCount)"))
+        .accessibilityHint(isCollapsed ? String(localized: "Double-tap to expand") : String(localized: "Double-tap to collapse"))
+        .accessibilityValue(isCollapsed ? String(localized: "Collapsed") : String(localized: "Expanded"))
         .accessibilityAddTraits(.isHeader)
     }
 
@@ -8681,8 +8685,8 @@ struct iOSSourceList: View {
 
     private var eyebrow: String {
         let count = streamCount
-        if count == 0 { return loading ? "Searching" : "None found" }
-        return loading ? "\(count) so far" : "\(count) source\(count == 1 ? "" : "s")"
+        if count == 0 { return loading ? String(localized: "Searching") : String(localized: "None found") }
+        return loading ? String(localized: "\(count) so far") : String(localized: "\(count) sources")
     }
 }
 

@@ -138,11 +138,11 @@ struct iOSSignInView: View {
     private var introText: String {
         switch mode {
         case .vortx:
-            return "Sign in to your VortX account to sync your add-ons, library, and settings across devices."
+            return String(localized: "Sign in to your VortX account to sync your add-ons, library, and settings across devices.")
         case .stremioLink:
-            return "Scan the QR code, or enter the code at link.stremio.com on another device to sign in."
+            return String(localized: "Scan the QR code, or enter the code at link.stremio.com on another device to sign in.")
         case .stremioPassword:
-            return "Sign in to your Stremio account to pull in your add-ons and library."
+            return String(localized: "Sign in to your Stremio account to pull in your add-ons and library.")
         }
     }
 
@@ -226,7 +226,7 @@ struct iOSSignInView: View {
             } label: {
                 HStack(spacing: Theme.Space.xs) {
                     if busy { ProgressView().tint(Theme.Palette.onAccent) }
-                    Text(busy ? "Signing in…" : "Sign In")
+                    Text(busy ? String(localized: "Signing in…") : String(localized: "Sign In"))
                 }
                 .frame(maxWidth: .infinity)
             }
