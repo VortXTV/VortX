@@ -1,4 +1,5 @@
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.Base64
 import java.util.Properties
 import java.util.UUID
@@ -497,7 +498,7 @@ val vortxEngineCoreDir: File? = configuredEngineDir?.let(::File) ?: run {
     if (result.result.get().exitValue == 0) result.standardOutput.asText.get().trim().takeIf { it.isNotEmpty() }?.let(::File) else null
 }
 
-// Both target and cargo-jni are private. Stage with scripts/stage-contributor-android-engine.py.
+// Keep target, raw cargo-ndk output and the selected JNI copies private until relinking and disclosure checks.
 val contributorBuild = if (contributorRecipe) {
     layout.buildDirectory.dir("contributor-engine/recipe-1-${UUID.randomUUID()}").get()
 } else null
@@ -535,11 +536,48 @@ fun contributorCargoEnvironment(engine: File, target: File): Map<String, String>
     )
 }
 
+// Recipe 1 builds two libraries. Only the FFI library may enter the relinker's single-file inventory.
+fun stageContributorJni(raw: File, destination: File, abis: List<String>) {
+    val libraries = setOf("libvortx_engine.so", "libvortx_ffi.so")
+    fun checkRaw() {
+        require(raw.canonicalFile == raw.absoluteFile && raw.list()?.toSet() == abis.toSet()) {
+            "Unexpected recipe 1 raw ABI set"
+        }
+        for (abi in abis) {
+            val dir = File(raw, abi)
+            require(dir.canonicalFile == dir.absoluteFile && dir.list()?.toSet() == libraries) {
+                "Unexpected recipe 1 raw library set for $abi"
+            }
+            for (name in libraries) {
+                val file = File(dir, name).toPath()
+                require(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) > 0L) {
+                    "Invalid recipe 1 raw library for $abi"
+                }
+            }
+        }
+    }
+    checkRaw()
+    val output = destination.toPath()
+    require(Files.notExists(output, LinkOption.NOFOLLOW_LINKS)) { "Recipe 1 requires a fresh JNI directory" }
+    val selected = Files.createDirectory(output.resolveSibling(".cargo-jni"))
+    for (abi in abis) {
+        val source = File(raw, "$abi/libvortx_ffi.so").toPath()
+        val copy = Files.createDirectory(selected.resolve(abi)).resolve("libvortx_ffi.so")
+        Files.copy(source, copy, LinkOption.NOFOLLOW_LINKS)
+        require(Files.isRegularFile(copy, LinkOption.NOFOLLOW_LINKS) && Files.mismatch(source, copy) == -1L) {
+            "Recipe 1 JNI copy differs for $abi"
+        }
+    }
+    checkRaw()
+    Files.move(selected, output)
+}
+
 val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
     group = "rust"
     description = "Cross-compile the engine branch's vortx-ffi (jni,server,resource-host) to libvortx_ffi.so via cargo-ndk."
     workingDir = vortxEngineCoreDir ?: projectDir // placeholder wd when unset; onlyIf gates the run
 
+    val cargoOutput = contributorBuild?.dir("cargo-raw") ?: vortxJniLibsDir
     val targetFlags = androidAbis.flatMap { listOf("-t", it) }
     // --locked: the engine workspace tracks Cargo.lock, so a drifted dependency resolution FAILS the
     // build instead of silently linking a different graph than the CI-proven runs.
@@ -549,13 +587,13 @@ val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
             add("ndk")
             addAll(targetFlags)
             add("--platform"); add(nativeApiLevel.toString())
-            add("-o"); add(vortxJniLibsDir.asFile.absolutePath)
+            add("-o"); add(cargoOutput.asFile.absolutePath)
             add("build"); add("-p"); add("vortx-ffi")
             if (contributorRecipe) {
                 // Remove tracing callsite paths at compile time, before static linking.
                 add("-p"); add("vortx-streaming-server"); add("--lib")
                 add("--no-default-features"); add("--features")
-                add("vortx-ffi/jni,vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off")
+                add("vortx-ffi/jni,vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off,vortx-streaming-server/contributor")
             } else {
                 add("--no-default-features"); add("--features"); add("jni,server,resource-host")
             }
@@ -602,6 +640,7 @@ val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
     // ABI must have a non-empty libvortx_ffi.so staged for the jniLibs merge, or the build fails.
     doLast {
         if (engineRequired || contributorRecipe) {
+            if (isolated != null) stageContributorJni(cargoOutput.asFile, vortxJniLibsDir.asFile, androidAbis)
             androidAbis.forEach { abi ->
                 val so = vortxJniLibsDir.file("$abi/libvortx_ffi.so").asFile
                 if (!so.isFile || so.length() == 0L) {

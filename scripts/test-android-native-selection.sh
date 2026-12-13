@@ -81,7 +81,15 @@ if (($#)); then
     explicit=("VORTX_ENGINE_CORE_DIR=$fake_engine_dir" "CARGO_HOME=$test_dir/cargo" "RUSTUP_HOME=$test_dir/rustup")
     expected="$(CARGO_HOME="$test_dir/cargo" RUSTUP_HOME="$test_dir/rustup" vortx_engine_rustflags "$fake_engine_dir")"
     fixture_env=("${clean[@]}" "${explicit[@]}" "FIXTURE_EXPECTED_RUSTFLAGS=$expected")
-    accept contributor-recipe absent absent -Pvortx.engine.recipe=1
+    # Exercise the production file selector on synthetic pairs in the same offline Gradle invocation.
+    output_fixture="$test_dir/recipe-output.init.gradle.kts"
+    {
+        printf '%s\n' 'import java.nio.file.Files' 'import java.nio.file.LinkOption'
+        sed -n '/^fun stageContributorJni(/,/^}/p' app/build.gradle.kts
+        cat "$repo_root/scripts/fixtures/android-contributor-output.gradle.kts"
+    } > "$output_fixture"
+    accept contributor-recipe absent absent -Pvortx.engine.recipe=1 --init-script "$output_fixture"
+    grep -F 'native-selection: isolated cargo output checks passed' "$test_dir/contributor-recipe.log"
     reject invalid-recipe 'vortx.engine.recipe must be 0 or 1' absent absent -Pvortx.engine.recipe=2
     reject recipe-with-app 'Recipe 1 requires only :app:cargoNdkBuildVortxFfi' absent absent -Pvortx.engine.recipe=1 :app:assembleFullDebug
     fixture_env=("${clean[@]}" "VORTX_ENGINE_CORE_DIR=$fake_engine_dir"

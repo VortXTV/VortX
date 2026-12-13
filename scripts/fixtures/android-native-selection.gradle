@@ -17,7 +17,7 @@ gradle.projectsEvaluated {
         if (app.findProperty('vortx.engine.recipe') == '1') {
             assert cargo.count('-p') == 2 && cargo.count('--lib') == 1
             assert cargo[cargo.lastIndexOf('-p') + 1] == 'vortx-streaming-server'
-            assert features == 'vortx-ffi/jni,vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off'
+            assert features == 'vortx-ffi/jni,vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off,vortx-streaming-server/contributor'
         } else {
             assert features == 'jni,server,resource-host': "Cargo features mismatch: ${features}"
             assert cargo.count('-p') == 1 && !cargo.contains('--lib')
@@ -40,7 +40,7 @@ gradle.projectsEvaluated {
                 assert producer.environment['CARGO_NET_OFFLINE'] == 'true'
                 assert producer.environment['RUSTUP_AUTO_INSTALL'] == '0'
                 assert producer.environment['CARGO_BUILD_JOBS'] == '1'
-                assert output.name == 'cargo-jni'
+                assert output.name == 'cargo-raw'
                 assert output.parentFile.parentFile == app.layout.buildDirectory.dir('contributor-engine').get().asFile
                 assert producer.environment['CARGO_TARGET_DIR'] == new File(output.parentFile, 'target').absolutePath
                 assert producer.environment['RUSTFLAGS'] == expected + ' --remap-path-prefix=' +
