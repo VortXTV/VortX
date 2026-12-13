@@ -267,16 +267,48 @@ export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0):
 
 // ---- Meta --------------------------------------------------------------------------------------
 
+/** Only an open detail page may retain the remaining candidates for a later viewer action. */
+interface DetailRequest {
+  current(): boolean;
+  remaining?(addons: Addon[]): void;
+}
+
+function detailMeta(meta: MetaItem, type: string, id: string): MetaItem | null {
+  if (meta.type !== type || meta.id !== id || typeof meta.name !== "string" || !meta.name.trim()) return null;
+  const item = { ...meta };
+  for (const key of ["poster", "background", "logo", "description", "releaseInfo", "imdbRating", "runtime"] as const) {
+    if (typeof item[key] !== "string") delete item[key];
+  }
+  item.genres = Array.isArray(meta.genres) ? meta.genres.filter(g => typeof g === "string") : [];
+  item.links = Array.isArray(meta.links) ? meta.links.filter(l => typeof l?.name === "string" && typeof l.category === "string") : [];
+  item.trailerStreams = Array.isArray(meta.trailerStreams) ? meta.trailerStreams.filter(s => typeof s?.ytId === "string") : [];
+  return item;
+}
+
 /** Fetch a single title's full meta (description, videos/episodes, links) from the first add-on that
  *  serves `meta` for this id. Returns null when no add-on can resolve it. */
-export async function fetchMeta(addons: Addon[], type: string, id: string): Promise<MetaItem | null> {
-  const candidates = addons.filter((a) => supportsResource(a, "meta", type, id));
-  for (const addon of candidates) {
+export async function fetchMeta(addons: Addon[], type: string, id: string, detail?: DetailRequest): Promise<MetaItem | null> {
+  const seen = new Set<string>();
+  const candidates = addons.filter(addon => {
+    if (!supportsResource(addon, "meta", type, id)) return false;
+    if (!detail) return true;
     const base = addonBaseDir(addon.transportUrl);
-    const url = `${base}/meta/${encodeURIComponent(type)}/${encodeId(id)}.json`;
+    if (seen.has(base)) return false;
+    seen.add(base);
+    return true;
+  });
+  for (const [index, addon] of candidates.entries()) {
+    if (detail && !detail.current()) return null;
+    const base = addonBaseDir(addon.transportUrl);
     try {
+      const url = `${base}/meta/${encodeURIComponent(type)}/${encodeId(id)}.json`;
       const data = await fetchJson<MetaResponse>(url);
-      if (data.meta) return data.meta;
+      if (!data.meta) continue;
+      if (!detail) return data.meta;
+      if (!detail.current()) return null;
+      const meta = detailMeta(data.meta, type, id);
+      if (meta && type === "series") detail.remaining?.(candidates.slice(index + 1));
+      return meta;
     } catch {
       // Try the next add-on that claims to serve this meta.
     }

@@ -17,7 +17,8 @@ const mocks = {
     export const close=()=>{globalThis.detailFixture.token++;globalThis.detailFixture.closed+=1;}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
-  "../lib/store": `export const captureProgressAdmission=()=>{const scope=globalThis.detailFixture.account;return ()=>scope===globalThis.detailFixture.account};
+  "../lib/store": `export const installedUrls=()=>[];
+    export const captureProgressAdmission=()=>{const scope=globalThis.detailFixture.account;return ()=>scope===globalThis.detailFixture.account};
     export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;

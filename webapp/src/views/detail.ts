@@ -35,14 +35,14 @@ import {
   sourceTools,
   type QuickMenu,
 } from "./sourceListControls";
-import { defaultSeason, episodesForSeason, isSeries, seasonsOf, sortedVideos } from "../lib/series";
+import { defaultSeason, episodesForSeason, isSchedule, isSeries, matchesSeries, seasonsOf, seriesEpisodes, sortedVideos } from "../lib/series";
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
 import { browserOnline, countsAgainstLink, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
 import * as desktop from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
-import { captureProgressAdmission, cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
+import { captureProgressAdmission, installedUrls, cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
 import { activeProfile } from "../lib/profiles";
@@ -85,6 +85,8 @@ interface DetailState {
   pickerTier: string | null;
   selectedSeason: number | null;
   openEpisode: Video | null;
+  incompleteEpisodes?: boolean;
+  episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null };
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
   similar: MetaItem[]; // "More Like This" - keyless Cinemeta genre catalog, fetched async
   trailerUrl: string | null; // resolved backend full-trailer mp4 url (trailer.vortx.tv), null until/if resolved
@@ -165,16 +167,39 @@ export async function openDetail(
   host.innerHTML = `<div class="detail"><div class="detail-loading">Loading…</div></div>`;
 
   const openedState = state;
-  const meta = await fetchMeta(addons, type, id);
-  if (state !== openedState) return; // a later title owns this surface now
-  state.meta = meta;
-  if (!meta) {
+  const transports = installed.map(addon => addon.transportUrl);
+  const admitted = captureProgressAdmission();
+  const { id: profileId, nativeBinding, badgeAccount, kids } = activeProfile();
+  const sameOwner = () => {
+    if (state !== openedState || host.isConnected === false || !admitted()) return false;
+    const profile = activeProfile();
+    return profile.id === profileId && profile.nativeBinding === nativeBinding &&
+      profile.badgeAccount === badgeAccount && !!profile.kids === !!kids;
+  };
+  const current = () => {
+    if (!sameOwner() || activeProfile().restricted) return false;
+    const allowed = new Set(installedUrls().map(url => url.trim().replace(/^stremio:\/\//i, "https://")));
+    return installed.length === transports.length &&
+      transports.every((url, index) => installed[index].transportUrl === url && allowed.has(url));
+  };
+  let remaining: Addon[] = [];
+  const meta = await fetchMeta(addons, type, id, { current, remaining: list => { remaining = list; } });
+  if (!sameOwner()) return;
+  if (!meta || !current()) {
     host.innerHTML = `<div class="detail"><div class="detail-loading">Could not load this title.</div></div>`;
     return;
   }
 
-  const series = isSeries(type, meta);
-  if (link) landLink(state, meta, link, series);
+  const series = isSeries(type);
+  state.meta = meta;
+  if (series) {
+    const videos = listedEpisodes(state, meta, "original");
+    state.meta = { ...meta, videos };
+    if (!videos.length && !kids && remaining.length && !isSchedule(meta)) {
+      state.episodeChoice = { remaining, current, pending: null, link };
+    }
+  }
+  if (link) landLink(state, state.meta, link, series);
   // A movie loads its streams immediately; a series waits until an episode is opened (a link may have opened one).
   if (state.openEpisode) {
     void loadStreams(type, state.openEpisode.id);
@@ -185,6 +210,43 @@ export async function openDetail(
   void loadSimilar(meta); // "More Like This" rail; keyless, repaints when it lands
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
   render();
+}
+
+/** Losing rows can make two seasons look adjacent. Let the viewer choose what comes next. */
+function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" | "alternate"): Video[] {
+  const videos = seriesEpisodes(owner.id, meta.videos, source);
+  if (Array.isArray(meta.videos) && videos.length < meta.videos.length) owner.incompleteEpisodes = true;
+  return videos;
+}
+
+/** Ask just the next installed add-on, once per press. Keep the original title and its artwork. */
+async function findEpisodes(button: HTMLElement): Promise<boolean> {
+  const owner = state;
+  const choice = owner?.episodeChoice;
+  if (!owner?.meta || !choice || choice.pending || !choice.current() || !hostEl?.contains(button) ||
+      owner.meta.videos?.length || isPlayerOpen() || hostEl.querySelector(".trailer-overlay")) return true;
+  const next = choice.remaining.shift();
+  if (!next) return true;
+  choice.pending = next;
+  render();
+  const peer = await fetchMeta([next], owner.type, owner.id, { current: choice.current });
+  if (!choice.current() || choice.pending !== next) return true;
+  choice.pending = null;
+  const videos = peer && matchesSeries(owner.meta, peer) ? listedEpisodes(owner, peer, "alternate") : [];
+  if (!videos.length) {
+    render();
+    return true;
+  }
+  owner.meta = { ...owner.meta, videos };
+  choice.remaining = [];
+  if (choice.link) landLink(owner, owner.meta, choice.link, true);
+  if (owner.openEpisode) {
+    if (document.activeElement === hostEl?.querySelector('[data-action="find-episodes"]')) armLinkFocus();
+    await loadStreams(owner.type, owner.openEpisode.id);
+  } else {
+    renderFocusing({ action: "open-episode" });
+  }
+  return true;
 }
 
 /** Put a link's landing on the page: its episode opened (a link names it exactly, watched or not) and its offer
@@ -391,7 +453,7 @@ function rememberSourceOutcome(stream: Stream | undefined, outcome: SourceOutcom
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
 async function loadStreams(type: string, id: string, current: () => boolean = () => true): Promise<boolean> {
-  if (!state) return false;
+  if (!state || (isSeries(type) && !state.openEpisode) || (state.episodeChoice && !state.episodeChoice.current())) return false;
   const owner = state;
   const token = ++streamReqToken;
   state.streamsLoading = true;
@@ -399,7 +461,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   state.groups = [];
   render();
   const groups = await fetchStreams(addons, type, id);
-  if (state !== owner || token !== streamReqToken) return false;
+  if (state !== owner || token !== streamReqToken || (owner.episodeChoice && !owner.episodeChoice.current())) return false;
   const accepted = current();
   state.groups = accepted ? groups : [];
   state.streamsLoading = false;
@@ -431,11 +493,12 @@ export function closeDetail(): void {
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
-  if (!state) return false;
+  if (!state || (state.episodeChoice && !state.episodeChoice.current())) return false;
   const hit = actionOf(target);
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
   if (!hit || hit.action.startsWith("player-")) return false;
+  if (hit.action === "find-episodes") return findEpisodes(hit.node);
   disarmLinkFocus(); // the viewer chose a control, so a link no longer moves focus
   // A rejected play must leave the current player's Next action live.
   if (hit.action === "play-best") return playBest();
@@ -454,6 +517,10 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       return true;
     }
     case "play-trailer":
+      if (state.episodeChoice?.pending) {
+        state.episodeChoice.pending = null;
+        render();
+      }
       return playTrailer();
     case "close-trailer":
       closeTrailer();
@@ -562,17 +629,18 @@ function renderFocusing(...wishes: ControlData[]): void {
 }
 
 function render(): void {
-  if (!hostEl || !state?.meta) return;
+  if (!hostEl || !state?.meta || (state.episodeChoice && !state.episodeChoice.current())) return;
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
-  const tv = tvFocusOn();
-  const before = tv ? focusedControl(hostEl) : null;
+  const keepFocus = tvFocusOn() || (state.episodeChoice &&
+    document.activeElement === hostEl.querySelector('[data-action="find-episodes"]'));
+  const before = keepFocus ? focusedControl(hostEl) : null;
   const wishes = focusWishes;
   focusWishes = [];
   renderedReleases = releases();
   document.title = `${state.meta.name} · VortX`;
-  if (isSeries(state.type, state.meta)) renderSeries(hostEl, state.meta);
+  if (isSeries(state.type)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
-  if (tv) restoreControlFocus(hostEl, before, wishes);
+  if (keepFocus) restoreControlFocus(hostEl, before, wishes);
   if (!dismissBadges) landLinkFocus(hostEl);
   badgeSizes?.disconnect();
   if (state.sourceListMode) {
@@ -655,15 +723,20 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
   }
   const bg = httpUrl(meta.background) || httpUrl(meta.poster);
   const extra = `${hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${shareButton()}`;
+  const choice = state.episodeChoice;
+  const find = choice && (choice.pending || choice.remaining.length)
+    ? `<button class="btn-primary" data-action="find-episodes" aria-disabled="${!!choice.pending}">
+         <span>Try another add-on</span></button>` : "";
   host.innerHTML = detailShell(
     bg,
     "",
     `${titleBlock(meta, logo)}
-     <div class="hero-actions">${seriesPrimaryButton(videos)}${extra}</div>
+     ${videos.length ? "" : `<p class="desc t-body" role="status">${choice?.pending ? "Looking for episodes…" : "No episodes listed for this series."}</p>`}
+     <div class="hero-actions">${find || seriesPrimaryButton(videos)}${extra}</div>
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${creditsRow(meta)}
      ${seasonSelector(seasons)}
-     ${episodeList(videos, state.selectedSeason)}
+     ${videos.length ? episodeList(videos, state.selectedSeason) : ""}
      ${moreLikeThis()}`,
   );
 }
@@ -1253,7 +1326,8 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   const audio = getSettings().audioLang ?? "";
   const ownsProfile = () => {
     const now = activeProfile();
-    return admitted() && now.id === profileID && now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount &&
+    return admitted() && (!owner?.episodeChoice || owner.episodeChoice.current()) && now.id === profileID &&
+      now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount &&
       !now.restricted && !!now.kids === !!kids;
   };
   if (file) {
@@ -1367,6 +1441,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
 /** The episode that follows `current` in play order (next episode this season, else first of the next
  *  season), or null when it's the last one. Drives the player's Next Episode button + binge auto-advance. */
 function nextEpisode(current: Video): Video | "choose" | null {
+  if (state?.incompleteEpisodes) return "choose";
   const videos = state?.meta?.videos ?? [];
   const eps = videos.filter((v) => v.episode !== undefined || v.season !== undefined);
   // Drop season-0 specials from the binge chain so it never routes a special ahead of the real premiere
@@ -1441,7 +1516,7 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   owner.groups = [];
   render();
   const groups = await lookup;
-  if (state !== owner || token !== streamReqToken) return false;
+  if (state !== owner || token !== streamReqToken || (owner.episodeChoice && !owner.episodeChoice.current())) return false;
   if (!current()) {
     owner.prepared = null;
     owner.streamsLoading = false;
