@@ -1271,8 +1271,8 @@ fun TvApp(
                         // local file, not a previous title's badges.
                         onPlayLocal = { local ->
                             val downloaded = local.downloadedPlaybackAdmission != null
-                            if (!downloaded || (playing == null && detail == null && !fileRecoveryPausedNow() &&
-                                    isDownloadedPlaybackAdmissionCurrent(local))) {
+                            if (playing == null && detail == null && !fileRecoveryPausedNow() &&
+                                local.providerIsCurrent() && (!downloaded || isDownloadedPlaybackAdmissionCurrent(local))) {
                                 retireLibraryPlayRoute()
                                 autoAdvanceStreak[0] = 0
                                 playingEngineOverride = automaticEngineFor(local)

@@ -55,4 +55,6 @@
     <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
     <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
     <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
+    <exclude domain="sharedpref" path="vortx_network_shares.xml" />
+    <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />
 </full-backup-content>

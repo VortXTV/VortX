@@ -132,12 +132,25 @@ object NetworkSharePolicy {
     fun isInside(url: String, root: String): Boolean {
         val candidate = runCatching { URI(url) }.getOrNull() ?: return false
         val base = runCatching { URI(root) }.getOrNull() ?: return false
+        if (!safePath(candidate) || !safePath(base)) return false
         if (!candidate.scheme.equals(base.scheme, ignoreCase = true)) return false
         if (!candidate.host.equals(base.host, ignoreCase = true)) return false
         if (effectivePort(candidate) != effectivePort(base)) return false
         val path = decodedPath(candidate)
         if (path.split('/').contains("..")) return false
         return path.startsWith(decodedPath(base))
+    }
+
+    // A server or client decoding an extra time must not reinterpret a segment as a path or login.
+    private val encodedSeparator = Regex("(?i)%(2f|5c)")
+    private val nestedEscape = Regex("(?i)%[0-9a-f]{2}")
+
+    private fun safePath(uri: URI): Boolean {
+        if (uri.host.isNullOrEmpty() || uri.rawUserInfo != null || uri.rawFragment != null) return false
+        val path = uri.path ?: return false
+        if (encodedSeparator.containsMatchIn(uri.rawPath) || nestedEscape.containsMatchIn(path) ||
+            path.any { it == '\\' || it == '\uFFFD' || it.isISOControl() }) return false
+        return path.split('/').none { it.substringBefore(';').trim() in listOf(".", "..") }
     }
 
     /** "Basic ..." for a share with a login, null without one. */
@@ -210,6 +223,7 @@ object NetworkSharePolicy {
     /** [href] resolved against [directory], kept only when it is a direct child inside the share root. */
     private fun child(href: String, directory: String, root: String, isFolder: Boolean): String? {
         val parsed = runCatching { URI(href) }.getOrNull() ?: runCatching { URI(escape(href)) }.getOrNull() ?: return null
+        if (isFolder && (parsed.rawQuery != null || parsed.rawFragment != null)) return null
         var url = runCatching { URI(directory).resolve(parsed) }.getOrNull() ?: return null
         if (isFolder && !url.rawPath.orEmpty().endsWith("/")) {
             // String assembly, not the multi-argument URI constructor, which would re-quote existing %XX escapes.

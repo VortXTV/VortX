@@ -215,6 +215,7 @@ import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.sync.presentationKey
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
 import com.vortx.android.ui.theme.vortxGlassStrip
@@ -1767,17 +1768,20 @@ fun VortXApp(
             return@VortXTheme
         }
 
+        fun playShareFile(file: Playable) {
+            if (playing != null || !file.providerIsCurrent() || fileRecoveryPausedNow()) return
+            playingEngineOverride = automaticEngineFor(file)
+            playing = file
+            playingMeta = null
+            autoAdvanceStreak[0] = 0
+        }
+
         if (showNetworkShares) {
             // The screen's own BackHandler walks up folders first and calls onBack at the share list.
             com.vortx.android.ui.screens.NetworkSharesScreen(
                 onBack = { showNetworkShares = false },
                 // A share file carries no catalog meta, so it plays like a local download: no library identity.
-                onPlay = {
-                    playingEngineOverride = automaticEngineFor(it)
-                    playing = it
-                    playingMeta = null
-                    autoAdvanceStreak[0] = 0
-                },
+                onPlay = ::playShareFile,
             )
             return@VortXTheme
         }
@@ -2410,7 +2414,7 @@ fun VortXApp(
                     }
                     if (mergeHomeDiscover && homeMode == CinemaHomeMode.BROWSE) {
                         browseContent(Modifier.weight(1f))
-                    } else {
+                    } else HomeWithPinnedFolders(tv = false, onPlay = ::playShareFile) {
                         HomeScreen(
                             viewModel = viewModel<HomeViewModel>(factory = factory),
                             onItem = onItem,
