@@ -1,23 +1,31 @@
 package com.vortx.android.ui.screens
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 import com.vortx.android.R
 import com.vortx.android.nzb.NzbIndexerCapabilities
 import com.vortx.android.nzb.NzbIndexerRefusal
@@ -67,7 +75,8 @@ internal object NzbIndexerTestCopy {
 
 /**
  * What happened in plain words, which searches the indexer lists, and how long the test took. TalkBack reads it
- * as soon as it arrives (a polite live region over one merged node), and Android TV focus can land on it.
+ * as soon as it arrives (a polite live region over one merged node), and Android TV focus can land on it to read
+ * it again, with the same accent ring other settings actions show when focused.
  */
 @Composable
 internal fun NzbIndexerTestResult(report: NzbIndexerTestReport, modifier: Modifier = Modifier) {
@@ -76,11 +85,16 @@ internal fun NzbIndexerTestResult(report: NzbIndexerTestReport, modifier: Modifi
     val capabilities = outcome.capabilities?.let { stringResource(NzbIndexerTestCopy.capabilities(it)) }
     val timeTaken = report.elapsedMs?.let { stringResource(R.string.usenet_test_time_taken, nzbTestSeconds(it)) }
     val tint = if (outcome.isSuccess) VortXTheme.colors.accentBright else VortXTheme.colors.danger
+    var focused by remember { mutableStateOf(false) }
+    val focusColor = VortXTheme.colors.accentBright
     Row(
         modifier = modifier
             .fillMaxWidth()
             .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
-            .focusable(),
+            .onFocusChanged { focused = it.isFocused }
+            .then(if (focused) Modifier.border(3.dp, focusColor, VortXTheme.shapes.control) else Modifier)
+            .focusable()
+            .padding(VortXTheme.spacing.xs),
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         verticalAlignment = Alignment.Top,
     ) {

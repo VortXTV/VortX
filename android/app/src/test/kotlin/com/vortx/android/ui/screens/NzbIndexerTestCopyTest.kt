@@ -93,7 +93,8 @@ class NzbIndexerTestCopyTest {
     @Test fun theEditorKeepsTheResultInSightOnASmallTvScreen() {
         val editor = source("src/main/kotlin/com/vortx/android/ui/screens/NzbIndexerSettingsScreen.kt")
             .substringAfter("private fun NzbIndexerEditor(")
-        val firstColumn = editor.substringAfter("text = {").substringBefore(") {").trim()
+        val firstColumn = editor.substringAfter("text = {").lines().map(String::trim).filterNot { it.startsWith("//") }
+            .joinToString(" ").substringBefore(") {").trim()
         assertTrue("the editor's body is a scrolling column: $firstColumn",
             firstColumn.startsWith("Column(") && firstColumn.contains(".verticalScroll(rememberScrollState())"))
         val button = editor.indexOf("OutlinedButton(")

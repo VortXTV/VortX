@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -24,11 +26,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -170,12 +174,15 @@ private fun NzbIndexerEditor(
     // What a shown result was measured against; editing the address or key hides a result that no longer applies.
     // The key is kept only as its in-memory hash.
     var tested by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    val resultAnchor = remember { BringIntoViewRequester() }
     val draft = NzbIndexerConfig(id = initial.id, name = name, endpoint = endpoint, enabled = enabled)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isNew) "Add Newznab indexer" else "Edit Newznab indexer") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+            // The dialog gives its body a bounded box and never scrolls it; on a 960x540 TV screen the fields, the
+            // Test button and its result are taller than that, so the body scrolls itself.
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(endpoint, { endpoint = it }, label = { Text("HTTPS API endpoint") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(
@@ -210,8 +217,16 @@ private fun NzbIndexerEditor(
                         }
                         Text(buttonText)
                     }
+                    // Directly under the button, where the viewer is looking, and scrolled into view as it arrives
+                    // in case the button sat at the bottom edge of the dialog.
+                    report?.takeIf { tested == (endpoint to key.hashCode()) }?.let { shown ->
+                        NzbIndexerTestResult(shown, Modifier.bringIntoViewRequester(resultAnchor))
+                        LaunchedEffect(shown) {
+                            withFrameNanos { }
+                            resultAnchor.bringIntoView()
+                        }
+                    }
                     Text(stringResource(R.string.usenet_test_note), style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
-                    report?.takeIf { tested == (endpoint to key.hashCode()) }?.let { NzbIndexerTestResult(it) }
                 }
             }
         },
