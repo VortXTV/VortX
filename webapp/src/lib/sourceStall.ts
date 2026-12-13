@@ -137,3 +137,39 @@ export function observeStall(clock: StallClock, sample: StallSample): { readonly
     !inEndHold(position, sample.duration);
   return { clock: next, due };
 }
+
+/** Two six-second interruptions within two minutes, separated by actual playback.
+ *  Count each wait only once. A seek gets a fresh observer with the normal load grace. */
+export function repeatedStalls() {
+  let last: StallSample | undefined;
+  let moving = false;
+  let since: number | null = null;
+  let first = -Infinity;
+  return (sample: StallSample): boolean => {
+    const previous = last;
+    last = sample;
+    const { now, currentTime, duration, readyState } = sample;
+    if (!previous || now < previous.now || now - previous.now > STALL_POLL_MS * 2 ||
+        !Number.isFinite(duration) || !Number.isFinite(currentTime) || currentTime <= 0 ||
+        inEndHold(currentTime, duration) || duration <= 0 ||
+        sample.paused || sample.ended || !sample.online || currentTime < previous.currentTime) {
+      moving = false;
+      since = null;
+      first = -Infinity;
+      return false;
+    }
+    if (currentTime > previous.currentTime + PROGRESS_EPSILON_SECONDS || readyState >= HAVE_FUTURE_DATA) {
+      if (readyState >= HAVE_FUTURE_DATA && currentTime > previous.currentTime + PROGRESS_EPSILON_SECONDS) moving = true;
+      since = null;
+      return false;
+    }
+    if (!moving) return false;
+    since ??= now;
+    if (now - since < 6_000) return false;
+    moving = false;
+    since = null;
+    const repeated = now - first <= 120_000;
+    first = now;
+    return repeated;
+  };
+}

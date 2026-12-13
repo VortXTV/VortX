@@ -58,8 +58,8 @@ export function sourcePreferences(): SourcePreferences {
   return read()?.values ?? defaults;
 }
 
-/** A rendered switch cannot edit another viewer's settings, even after switching away and back. */
-export function sourcePreferenceEditor() {
+/** A decision belongs to the original viewer and exact stored settings. */
+function captureChecks() {
   const initial = read(true);
   if (!initial) return null;
   const { session, mode } = sessionOwner();
@@ -73,8 +73,22 @@ export function sourcePreferenceEditor() {
     retired = true;
     return null;
   };
+  return { id: initial.id, current };
+}
+
+/** A playback offer may inspect the original record but cannot write it. */
+export function captureSourceChecks(): () => boolean {
+  const snapshot = captureChecks();
+  return () => !!snapshot?.current();
+}
+
+/** A rendered switch cannot edit another viewer's settings, even after switching away and back. */
+export function sourcePreferenceEditor() {
+  const snapshot = captureChecks();
+  if (!snapshot) return null;
+  const { id, current } = snapshot;
   return {
-    id: initial.id,
+    id,
     get values() { return current()?.values ?? defaults; },
     toggle(field: keyof SourcePreferences): void {
       const now = current(true);

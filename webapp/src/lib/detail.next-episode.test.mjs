@@ -23,7 +23,7 @@ const mocks = {
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
-  "../lib/sourcePreferences": "export const sourcePreferences=()=>globalThis.detailLocal??{};",
+  "../lib/sourcePreferences": "export const sourcePreferences=()=>globalThis.detailLocal??{}; export const captureSourceChecks=()=>()=>!globalThis.detailFixture.checksRetired;",
   "../lib/settings": `const base={useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0};
     export const getSettings=()=>({...base,...(globalThis.detailSettings??{})});
     export const updateSettings=(patch)=>{globalThis.detailSettings={...(globalThis.detailSettings??{}),...patch};};`,
@@ -719,4 +719,112 @@ test("a quality button cannot play another row after a newly enabled filter rein
   assert.equal(f.played.length, 0, "a retired control cannot act on another draw");
   await handleDetailClick(fresh);
   assert.equal(f.played[0].url, after.url);
+});
+
+test("stall review binds the nearest compatible lower manual row and retains the played episode and time", async () => {
+  const first = row("one", "1080p WEB-DL 4 GB");
+  const lower = row("two", "720p WEB-DL 2 GB");
+  const group = addon("a", first, lower, row("four", "480p 1 GB"));
+  const f = fixture(() => [group]);
+  await watchEpisode(newHost(), 1);
+  firstFrame(f, 0, 1920, 1080);
+  const start = f.played[0];
+  assert.equal(start.url, first.url);
+  assert.deepEqual(start.options.fallbacks, [first.url]);
+  const offer = start.options.continuity.reviewLower(first.url, 1080);
+  assert.equal(offer.resolution, 720);
+  assert.equal(offer.current(), true);
+  assert.equal(f.played.length, 1);
+  assert.equal(f.calls("tt7:1:1"), 1);
+  offer.play(72);
+  assert.equal(f.played.length, 2);
+  assert.equal(f.played[1].url, lower.url);
+  assert.equal(f.played[1].options.item.resumeId, "tt7:1:1");
+  assert.equal(f.played[1].options.startSeconds, undefined);
+  assert.equal(f.played[1].options.continuity.requiredStart, 72);
+  assert.equal(f.played[1].options.continuity.minimumFloor, null);
+  assert.equal(f.calls("tt7:1:1"), 1);
+  assert.equal(offer.current(), false);
+  offer.play(76);
+  assert.equal(f.played.length, 2);
+  closeDetail();
+});
+
+test("a retired lower choice cannot follow a changed owner, listing, saved filter, language, run or episode", async () => {
+  for (const reason of ["owner", "closed", "profile", "filter", "checks", "language", "row", "episode"]) {
+    const first = row("one", "1080p WEB-DL");
+    const second = row("two", "720p WEB-DL");
+    const f = fixture(() => [addon("a", first, second)]);
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const pick = f.played[0].options.continuity.reviewLower(first.url, 1080);
+    assert.equal(pick.current(), true);
+    if (reason === "owner") f.account++;
+    if (reason === "closed") closePlayer();
+    const { activeProfile } = await import("./profiles.ts");
+    if (reason === "profile") activeProfile().kids = true;
+    if (reason === "checks") f.checksRetired = true;
+    if (reason === "filter") globalThis.detailSettings = { minResolution: 1080 };
+    if (reason === "language") globalThis.detailSettings = { audioLang: "it" };
+    if (reason === "row") second.url = first.url;
+    if (reason === "episode") await action("open-episode", { videoId: "tt7:1:2" });
+    assert.equal(pick.current(), false, reason);
+    pick.play(100);
+    if (reason === "profile") delete activeProfile().kids;
+    assert.equal(f.played.length, 1, reason);
+    delete globalThis.detailSettings;
+    closeDetail();
+  }
+});
+
+test("offer excludes ambiguous, unready, unknown, equally large and unrelated sources", async () => {
+  for (const reason of ["unknown", "larger", "duplicate", "codec", "other", "language", "torrent", "wrong release", "camera", "same file", "adaptive"]) {
+    const first = row("one", "1080p WEB-DL 2 GB");
+    const lower = row("two", reason === "unknown" ? "WEB-DL" : reason === "larger" ? "720p 4 GB" :
+      reason === "codec" ? "720p HEVC" : reason === "camera" ? "720p CAM" : "720p WEB-DL 1 GB");
+    if (reason === "language") lower.description = "Spanish";
+    if (reason === "torrent") { lower.infoHash = "a".repeat(40); delete lower.url; }
+    if (reason === "wrong release") lower.behaviorHints = { bingeGroup: "another" };
+    if (reason === "same file") {
+      for (const source of [first, lower]) Object.assign(source, { infoHash: "a".repeat(40), fileIdx: 1, name: source.name + " cached" });
+    }
+    if (reason === "adaptive") lower.url += ".m3u8?variant=auto";
+    const groups = reason === "other" ? [addon("a", first), addon("b", lower)] :
+      [addon("a", first, lower, ...(reason === "duplicate" ? [{ ...lower }] : []))];
+    const f = fixture(() => groups);
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const start = f.played[0];
+    assert.equal(start.options.continuity.reviewLower(start.url, 1080), null, reason);
+    closeDetail();
+  }
+});
+
+test("stall choices exclude contradictory cache claims and browser-incompatible audio aliases", async () => {
+  const positives = ["⚡ [RD+]", "[RD+] H.264 AAC"];
+  const negatives = ["⚡ [RD U]", "[RD+] unavailable", "⚡ Downloading", "[RD+] not available", "[RD+] 🎟",
+    "[RD+] H.264 AC-3", "[RD+] DD+ 5.1", "[RD+] DDP5.1", "[RD+] DD5.1", "[RD+] E-AC-3"];
+  const seen = [];
+  for (const name of [...positives, ...negatives]) {
+    const first = row("one", "[RD+] 1080p WEB-DL 2 GB");
+    const lower = row("two", name, { title: "720p WEB-DL 1 GB" });
+    const f = fixture(() => [addon("a", first, lower)]);
+    await watchEpisode(newHost(), 1);
+    firstFrame(f, 0, 1920, 1080);
+    const start = f.played[0];
+    if (start.options.continuity.reviewLower(start.url, 1080)) seen.push(name);
+    closeDetail();
+  }
+  assert.deepEqual(seen, positives);
+});
+
+test("TV remote mode retains ordinary recovery without a keyboard-only offer", async () => {
+  const first = row("one", "1080p WEB-DL 4 GB");
+  const lower = row("two", "720p WEB-DL 2 GB");
+  const f = fixture(() => [addon("a", first, lower)]);
+  document.documentElement.classList.add("tv");
+  try {
+    await watchEpisode(newHost(), 1);
+    assert.equal(f.played[0].options.continuity.reviewLower, undefined);
+  } finally { document.documentElement.classList.remove("tv"); closeDetail(); }
 });
