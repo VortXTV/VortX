@@ -1,11 +1,20 @@
 import Combine
 import Foundation
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 /// The viewer's own MDBList lists as Home rows, read with the API key they already saved for ratings.
 ///
 /// - Rows are LIVE and memory only: their titles are never written to preferences, a backup or the account.
 ///   Only the choice of which lists to show is kept, as `MDBListUserLists.shownListsKey` (device-local).
 /// - Nothing is fetched until the viewer picks a list, and nothing at all on a Kids profile.
+/// - The requests are the viewer's own small daily MDBList allowance, shared with ratings. Key edits settle for a
+///   moment before they count, syncs and profile switches that keep the same key read nothing
+///   (`MDBListUserLists.credentialChange`), and rows are read again by themselves only when the app comes back
+///   to the foreground, at most every half hour.
 /// - Every request goes to api.mdblist.com through `MDBListURLSessionTransport`, which refuses redirects.
 /// - A key change (typed, cleared, or a different account's key after a profile switch) drops every row at
 ///   once, and only lists the current key's `/lists/user` returns are ever read, so one account's list can
@@ -33,13 +42,16 @@ final class MDBListMyListsModel: ObservableObject {
     /// The last failure while reading a list's titles (the list rows keep what they had).
     @Published private(set) var rowFailure: MDBListFailure?
 
-    /// Rows are read again at most this often unless the viewer asks.
-    static let refreshInterval: TimeInterval = 30 * 60
+    /// A typed key counts once it has stopped changing for this long, so no request goes out with half a key.
+    static let keyEditSettle: DispatchQueue.SchedulerTimeType.Stride = .seconds(1)
 
     private let transport: any MDBListTransport
     private let defaults: UserDefaults
     private var keyFingerprint: String?
+    /// The last full read of the rows, or the last automatic attempt, so a failing service is not asked again
+    /// on every return to the app.
     private var lastRowsRefresh: Date?
+    private var pickerOpen = false
     private var work: Task<Void, Never>?
     private var generation = 0
     private var observers: Set<AnyCancellable> = []
@@ -58,8 +70,10 @@ final class MDBListMyListsModel: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        // The key field writes on every keystroke: wait until typing stops, so a half typed key is never sent.
         ApiKeys.shared.$mdblist
             .dropFirst()
+            .debounce(for: Self.keyEditSettle, scheduler: DispatchQueue.main)
             .removeDuplicates()
             .sink { [weak self] _ in
                 // `@Published` emits before the new key is stored; read it once the setter finishes.
@@ -73,11 +87,31 @@ final class MDBListMyListsModel: ObservableObject {
                 Task { @MainActor in self?.credentialsChanged() }
             }
             .store(in: &observers)
-        if !shownIDs.isEmpty { schedule(lists: true, rows: .all, throttled: true) }
+        NotificationCenter.default.publisher(for: Self.foregroundNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.appForegrounded() }
+            }
+            .store(in: &observers)
+        schedule(lists: true, rows: .all, throttled: true)
     }
 
+    #if os(macOS)
+    private static let foregroundNotification = NSApplication.didBecomeActiveNotification
+    #else
+    private static let foregroundNotification = UIApplication.willEnterForegroundNotification
+    #endif
+
     /// The picker opened: read the viewer's lists and any chosen row not yet on Home.
-    func loadForPicker() { schedule(lists: true, rows: .missing, throttled: false) }
+    func loadForPicker() {
+        pickerOpen = true
+        schedule(lists: true, rows: .missing, throttled: false)
+    }
+
+    /// The picker left the screen: a later key change with nothing chosen waits until it opens again.
+    func pickerClosed() { pickerOpen = false }
+
+    /// The app came back to the foreground: read the chosen rows again if the last read is half an hour old.
+    func appForegrounded() { schedule(lists: true, rows: .all, throttled: true) }
 
     /// The viewer asked for fresh lists and rows.
     func refreshNow() { schedule(lists: true, rows: .all, throttled: false) }
@@ -104,14 +138,25 @@ final class MDBListMyListsModel: ObservableObject {
 
     // MARK: - Work
 
+    /// A sync, key edit or profile switch. Only a real change of key reads anything
+    /// (see `MDBListUserLists.credentialChange`).
     private func credentialsChanged() {
-        let fingerprint = MDBListUserLists.usableKey(ApiKeys.mdblistKey()).map(MDBListUserLists.keyFingerprint)
-        let current = try? fingerprint.get()
-        if current != keyFingerprint || ProfileStore.activeIsKids() {
-            dropEverything()
-        }
+        let kids = ProfileStore.activeIsKids()
+        let current: String? = kids
+            ? nil
+            : try? MDBListUserLists.usableKey(ApiKeys.mdblistKey()).map(MDBListUserLists.keyFingerprint).get()
+        let change = MDBListUserLists.credentialChange(previous: keyFingerprint, current: current, isKids: kids,
+                                                       hasShownLists: !shownIDs.isEmpty, pickerOpen: pickerOpen)
+        if change.dropRows { dropEverything() }
+        // On Kids nothing is kept, so the first change back reads the chosen rows again.
         keyFingerprint = current
-        schedule(lists: true, rows: .all, throttled: false)
+        if kids {
+            phase = .kids
+        } else if change.reload {
+            schedule(lists: true, rows: .all, throttled: false)
+        } else if change.dropRows {
+            phase = .idle
+        }
     }
 
     private func dropEverything() {
@@ -127,7 +172,12 @@ final class MDBListMyListsModel: ObservableObject {
     }
 
     private func schedule(lists fetchLists: Bool, rows rowMode: RowMode, throttled: Bool) {
-        if throttled, let last = lastRowsRefresh, Date().timeIntervalSince(last) < Self.refreshInterval { return }
+        if throttled {
+            let now = Date()
+            guard MDBListUserLists.shouldAutoRefresh(lastRefresh: lastRowsRefresh, now: now,
+                                                     hasShownLists: !shownIDs.isEmpty) else { return }
+            lastRowsRefresh = now
+        }
         work?.cancel()
         generation += 1
         let ticket = generation

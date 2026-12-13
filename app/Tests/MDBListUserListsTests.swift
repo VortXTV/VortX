@@ -269,6 +269,30 @@ private enum MDBListUserListsTests {
             + [MDBListUserLists.kidsMessage, MDBListUserLists.noListsMessage]
         expect(!allCopy.contains { $0.contains("\u{2013}") || $0.contains("\u{2014}") }, "no em or en dashes in the copy")
 
+        // Key and profile changes: syncs and profile switches with the same key read nothing, only a real key
+        // change drops rows, and only something to show (a chosen list or the open picker) sends a request.
+        for vector in fx["credentialChanges"] as? [[String: Any]] ?? [] {
+            let name = vector["name"] as? String ?? "?"
+            let change = MDBListUserLists.credentialChange(
+                previous: vector["previous"] as? String, current: vector["current"] as? String,
+                isKids: vector["kids"] as? Bool ?? false, hasShownLists: vector["shownLists"] as? Bool ?? false,
+                pickerOpen: vector["pickerOpen"] as? Bool ?? false)
+            let dropRows = vector["dropRows"] as? Bool, reload = vector["reload"] as? Bool
+            expect(change.dropRows == dropRows, "\(name): drops rows is \(dropRows.map { String($0) } ?? "?")")
+            expect(change.reload == reload, "\(name): reloads is \(reload.map { String($0) } ?? "?")")
+        }
+
+        // Rows refresh by themselves at most every half hour, and only when a list is chosen.
+        expect(Int((MDBListUserLists.refreshInterval * 1000).rounded()) == optionalInt(fx["refreshIntervalMs"]),
+               "the automatic refresh interval matches every platform")
+        for vector in fx["autoRefresh"] as? [[String: Any]] ?? [] {
+            let last = optionalInt(vector["lastRefreshMs"]).map { Date(timeIntervalSince1970: Double($0) / 1000) }
+            let now = Date(timeIntervalSince1970: Double(optionalInt(vector["nowMs"]) ?? 0) / 1000)
+            let refresh = MDBListUserLists.shouldAutoRefresh(lastRefresh: last, now: now,
+                                                             hasShownLists: vector["shownLists"] as? Bool ?? false)
+            expect(refresh == vector["expected"] as? Bool, "automatic refresh: \(vector["name"] as? String ?? "?")")
+        }
+
         // The fingerprint names a key in memory without being the key.
         let fingerprint = MDBListUserLists.keyFingerprint("KEY")
         expect(fingerprint.count == 16 && !fingerprint.contains("KEY"), "the key fingerprint is short and not the key")

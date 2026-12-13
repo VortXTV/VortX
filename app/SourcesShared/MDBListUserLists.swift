@@ -107,6 +107,12 @@ protocol MDBListTransport: Sendable {
     func get(_ url: URL) async throws -> MDBListHTTPResponse
 }
 
+/// What a key or profile change does to the rows: drop them, and whether to read them again.
+struct MDBListCredentialChange: Equatable, Sendable {
+    let dropRows: Bool
+    let reload: Bool
+}
+
 struct MDBListMyLists: Equatable, Sendable {
     let lists: [MDBListUserList]
     let quota: MDBListQuota?
@@ -441,6 +447,30 @@ enum MDBListUserLists {
         if count == 1 { return "1 title" }
         if count > itemCap { return "\(count) titles, the first \(itemCap) show here" }
         return "\(count) titles"
+    }
+
+    // MARK: Refresh rules (shared with Android through the fixture)
+
+    /// Rows are read again by themselves at most this often. Refresh lists is never held back.
+    static let refreshInterval: TimeInterval = 30 * 60
+
+    /// What a key or profile change does. Syncs, key edits and profile switches fire often with the same key,
+    /// and the viewer's MDBList requests are a small daily allowance shared with ratings, so only a real change
+    /// of key (or a Kids profile) drops rows, and only a change with something to show (a chosen list or the
+    /// open picker) sends a request. `previous` and `current` are key fingerprints, nil without a usable key.
+    static func credentialChange(previous: String?, current: String?, isKids: Bool, hasShownLists: Bool,
+                                 pickerOpen: Bool) -> MDBListCredentialChange {
+        if isKids { return MDBListCredentialChange(dropRows: true, reload: false) }
+        let changed = previous != current
+        return MDBListCredentialChange(dropRows: changed, reload: changed && (hasShownLists || pickerOpen))
+    }
+
+    /// Whether chosen rows may be read again without the viewer asking. A clock moved backwards counts as stale.
+    static func shouldAutoRefresh(lastRefresh: Date?, now: Date, hasShownLists: Bool) -> Bool {
+        guard hasShownLists else { return false }
+        guard let lastRefresh else { return true }
+        let elapsed = now.timeIntervalSince(lastRefresh)
+        return elapsed < 0 || elapsed >= refreshInterval
     }
 
     // MARK: Key fingerprint (memory only)

@@ -27,7 +27,7 @@ struct MDBListMyListsView: View {
 
                 content
 
-                Text("Rows stay on this device and refresh about every half hour. Up to \(MDBListUserLists.maxShownLists) lists show at once, with the first \(MDBListUserLists.itemCap) titles of each.")
+                Text("Rows stay on this device. They refresh when you come back to VortX, at most every half hour, and whenever you tap Refresh lists. Up to \(MDBListUserLists.maxShownLists) lists show at once, with the first \(MDBListUserLists.itemCap) titles of each.")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
             }
@@ -40,6 +40,8 @@ struct MDBListMyListsView: View {
             MDBListMyListsModel.shared.start()
             MDBListMyListsModel.shared.loadForPicker()
         }
+        // While the picker is on screen a new key reads the lists again; once it closes, only chosen lists do.
+        .onDisappear { MDBListMyListsModel.shared.pickerClosed() }
     }
 
     @ViewBuilder private var content: some View {
