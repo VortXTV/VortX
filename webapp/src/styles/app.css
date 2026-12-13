@@ -2924,3 +2924,59 @@ video::cue {
   outline: 2px solid var(--accent-bright);
   outline-offset: 3px;
 }
+
+/* Discover previews use only catalogue text, leaving the poster link and grid position intact. */
+.discover-card { min-width: 0; }
+.discover-card .discover-preview-trigger {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+  margin-top: 0.55rem;
+  font-size: 0.85rem;
+}
+#discover-preview[open] {
+  position: fixed;
+  z-index: 19;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  display: grid;
+  padding: 5vh 6vw;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 0;
+  color: var(--text);
+  background: rgba(0, 0, 0, 0.74);
+}
+#discover-preview::backdrop { background: transparent; }
+.discover-preview-panel {
+  width: min(100%, 37rem);
+  min-width: 0;
+  margin: auto;
+  border-radius: var(--radius-card);
+  padding: clamp(1.1rem, 4vw, 2rem);
+  background: var(--surface);
+  box-shadow: var(--elev-focus);
+  overflow-wrap: anywhere;
+}
+.discover-preview-meta, .discover-preview-panel p { color: var(--muted); line-height: 1.55; }
+.discover-preview-panel p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 7;
+  overflow: hidden;
+}
+@media (max-height: 32rem) {
+  .discover-preview-panel p { -webkit-line-clamp: 3; }
+}
+.discover-preview-meta { font-size: 0.9rem; }
+.discover-preview-meta strong { color: var(--accent-bright); margin-right: 0.45rem; white-space: nowrap; }
+#discover-preview-title { margin-block: 0.45rem 0.8rem; font: 700 clamp(1.65rem, 4vw, 2.3rem)/1.12 var(--serif); }
+.discover-preview-actions { display: flex; flex-wrap: wrap; gap: 0.8rem; margin-top: 1.5rem; }
+.discover-preview-actions button { justify-content: center; min-height: 44px; }
+@media (max-width: 32rem) {
+  .discover-preview-actions button { width: 100%; }
+}

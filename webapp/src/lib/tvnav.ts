@@ -69,13 +69,15 @@ function isTextInput(node: EventTarget | null): boolean {
   return node.isContentEditable;
 }
 
-/** The focus scope for the current surface. Player open -> [] (yield entirely). Detail overlay active ->
+/** The focus scope for the current surface. Player open -> [] (yield entirely). A chooser, preview or Detail overlay ->
  *  just the overlay (so the D-pad can't wander onto the surface behind it). Otherwise the persistent
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
   if (isPlayerOpen()) return [];
   const chooser = el("source-badge-chooser");
   if (chooser) return [chooser];
+  const preview = el("discover-preview");
+  if (preview) return [preview];
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) return [detail];
   const roots: HTMLElement[] = [];
@@ -225,6 +227,8 @@ function back(canExit = true): boolean {
   }
   const keep = el("source-badge-chooser")?.querySelector<HTMLElement>('[data-choice="keep"]');
   if (keep) { keep.click(); return true; }
+  const previewBack = el("discover-preview")?.querySelector<HTMLElement>('[data-preview="back"]');
+  if (previewBack) { previewBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
     navigate({ name: "home" });

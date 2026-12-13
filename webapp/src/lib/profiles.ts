@@ -189,6 +189,23 @@ export function activeProfile(): Profile {
   return profiles().find((p) => p.id === id) ?? profiles()[0];
 }
 
+/** A second tab may have restricted or removed this profile while our roster is cached.
+ *  Discover previews require agreement without changing the active profile or its cache. */
+export function canPreviewDiscover(profile: Profile): boolean {
+  if (profile.kids || profile.restricted) return false;
+  if (nativeScope || nativeRoster) return nativeRoster?.includes(profile) ?? false;
+  try {
+    const rows: unknown = JSON.parse(localStorage.getItem(KEY) ?? "null");
+    if (!Array.isArray(rows) || rows[0]?.badgeAccount !== cache?.[0]?.badgeAccount) return false;
+    const matches = rows.filter(row => row?.id === profile.id);
+    const [saved] = matches;
+    return matches.length === 1 && typeof saved.name === "string" && !saved.kids && !saved.restricted &&
+      saved.badgeAccount === profile.badgeAccount;
+  } catch {
+    return false;
+  }
+}
+
 /** Storage scope for per-profile data: "" for the owner (base keys), else the profile id. Consumed by
  *  store.ts to namespace library / continue-watching / recent searches per profile. */
 export function activeScope(): string {

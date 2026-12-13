@@ -3,6 +3,7 @@ import { catalogRefs, fetchCatalog, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { mountFeatured, posterCard } from "./board";
+import { dismissDiscoverPreview, previewAccess, showDiscoverPreview } from "./discoverPreview";
 
 // Discover: browse ONE catalog at a time, matching the app. A featured hero, a content-type switch, the
 // catalogs of that type as selectable chips, then the selected catalog's poster grid with Load more.
@@ -49,11 +50,13 @@ interface CatState {
   lastFirstId?: string;
   seen: Set<string>;
   token: number;
+  canPreview: () => boolean;
 }
 let cat: CatState | null = null;
 
 /** Render the Discover shell: featured hero + type chips + catalog chips + an empty grid. */
 export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: string): void {
+  dismissDiscoverPreview();
   curAddons = addons;
   curType = type;
   const refs = catalogsForType(addons, type);
@@ -86,6 +89,7 @@ export function renderDiscoverShell(host: HTMLElement, addons: Addon[], type: st
       ${catChips ? `<div class="catalog-switch" aria-label="Catalogs">${catChips}</div>` : ""}
       <div class="grid" id="discover-grid" role="list">${gridSkeleton()}</div>
       <div class="discover-more-wrap" id="discover-more-wrap"></div>
+      <div id="discover-preview-slot"></div>
     </div>`;
 }
 
@@ -100,6 +104,7 @@ export async function loadDiscover(addons: Addon[], type: string): Promise<void>
 
 /** Fetch the selected catalog's first page into the grid (+ featured hero + Load more). */
 async function loadSelectedCatalog(): Promise<void> {
+  dismissDiscoverPreview();
   const token = ++reqToken;
   const refs = catalogsForType(curAddons, curType);
   const ref = refs.find((r) => catalogKey(r) === curKey) ?? refs[0];
@@ -110,7 +115,10 @@ async function loadSelectedCatalog(): Promise<void> {
     if (wrap) wrap.innerHTML = "";
     return;
   }
-  const state: CatState = { ref, skip: 0, done: false, loading: false, seen: new Set<string>(), token };
+  const state: CatState = {
+    ref, skip: 0, done: false, loading: false, seen: new Set<string>(), token,
+    canPreview: previewAccess(ref.addon.transportUrl),
+  };
   cat = state;
   const metas = await fetchCatalog(ref, 0);
   if (token !== reqToken || !grid || document.getElementById("discover-grid") !== grid) return; // the owned surface may have been replaced
@@ -123,7 +131,8 @@ async function loadSelectedCatalog(): Promise<void> {
     if (wrap) wrap.innerHTML = "";
     return;
   }
-  grid.innerHTML = fresh.map((m) => posterCard(m)).join("");
+  grid.innerHTML = "";
+  appendCards(grid, fresh, state);
   if (wrap) wrap.innerHTML = state.done ? "" : moreButton();
   mountFeatured(fresh.filter((m) => Boolean(httpUrl(m.background) || httpUrl(m.poster))).slice(0, 5));
 }
@@ -160,9 +169,33 @@ export async function loadMoreDiscover(): Promise<void> {
   state.skip += metas.length;
   const fresh = dedupe(metas, state);
   const grid = document.getElementById("discover-grid");
-  if (grid && fresh.length) grid.insertAdjacentHTML("beforeend", fresh.map((m) => posterCard(m)).join(""));
+  if (grid && fresh.length) appendCards(grid, fresh, state);
   const wrap = document.getElementById("discover-more-wrap");
   if (wrap) wrap.innerHTML = state.done ? "" : moreButton();
+}
+
+/** Keep the ordinary poster link and the optional preview as sibling controls. */
+function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): void {
+  const allowed = () => state === cat && state.token === reqToken && state.canPreview();
+  const offer = allowed();
+  for (const item of items) {
+    const card = document.createElement("div");
+    card.className = "discover-card";
+    card.setAttribute("role", "listitem");
+    card.innerHTML = posterCard(item);
+    card.querySelector("a.poster")?.removeAttribute("role");
+    if (offer && (item.type === "movie" || item.type === "series") && item.name?.trim() && item.id.trim()) {
+      const button = document.createElement("button");
+      button.className = "chip discover-preview-trigger";
+      button.type = "button";
+      button.setAttribute("aria-haspopup", "dialog");
+      button.setAttribute("aria-label", `Preview ${item.name}`);
+      button.textContent = "Preview";
+      button.addEventListener("click", () => showDiscoverPreview(button, item, allowed));
+      card.appendChild(button);
+    }
+    grid.appendChild(card);
+  }
 }
 
 /** Keep only items not already shown for this catalog. */
