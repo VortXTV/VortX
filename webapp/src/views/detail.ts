@@ -102,6 +102,7 @@ interface DetailState {
   pickerTier: string | null;
   selectedSeason: number | null;
   openEpisode: Video | null;
+  liveEpisodes: WeakSet<Video>;
   incompleteEpisodes?: boolean;
   episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null };
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
@@ -174,6 +175,7 @@ export async function openDetail(
     pickerTier: null,
     selectedSeason: null,
     openEpisode: null,
+    liveEpisodes: new WeakSet(),
     ratings: null,
     similar: [],
     trailerUrl: null,
@@ -234,7 +236,7 @@ export async function openDetail(
 
 /** Losing rows can make two seasons look adjacent. Let the viewer choose what comes next. */
 function listedEpisodes(owner: DetailState, meta: MetaItem, source: "original" | "alternate"): Video[] {
-  const videos = seriesEpisodes(owner.id, meta.videos, source);
+  const videos = seriesEpisodes(owner.id, meta.videos, source, owner.liveEpisodes);
   if (Array.isArray(meta.videos) && videos.length < meta.videos.length) owner.incompleteEpisodes = true;
   return videos;
 }
@@ -1591,6 +1593,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // play() (e.g. fetching skip segments) consumes the gesture, so the browser rejects unmuted autoplay and
   // the player falls back to a muted start - the "no sound" bug. So we launch play() with no pre-play await.
   const playing = play(stream.url, title, {
+    live: (!!meta && isSchedule(meta)) || (!!episode && !!owner?.liveEpisodes.has(episode)),
     item: meta
       ? {
           id: meta.id,

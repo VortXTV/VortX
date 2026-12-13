@@ -27,7 +27,8 @@ export function matchesSeries(original: MetaItem, other: MetaItem): boolean {
 }
 
 /** Project just the episode identity and display fields. A second listing is never a source of streams. */
-export function seriesEpisodes(seriesId: string, videos: unknown, source: "original" | "alternate"): Video[] {
+export function seriesEpisodes(seriesId: string, videos: unknown, source: "original" | "alternate",
+  liveEpisodes?: WeakSet<Video>): Video[] {
   if (!Array.isArray(videos)) return [];
   const episodes: Video[] = [];
   const ids = new Map<string, number>(), numbers = new Map<string, number>();
@@ -52,6 +53,8 @@ export function seriesEpisodes(seriesId: string, videos: unknown, source: "origi
       if (isSchedule(row) || (typeof row.released === "string" && Date.parse(row.released) > Date.now())) continue;
     }
     const video: Video = { id, season, episode };
+    // Keep a live marker on this exact projected episode without adding fields to saved metadata.
+    if (source === "original" && isSchedule(row)) liveEpisodes?.add(video);
     for (const key of ["title", "name", "released", "overview", "description"] as const) {
       if (typeof row[key] === "string") video[key] = row[key];
     }

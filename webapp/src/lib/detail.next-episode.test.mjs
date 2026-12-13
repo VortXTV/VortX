@@ -720,3 +720,32 @@ test("a quality button cannot play another row after a newly enabled filter rein
   await handleDetailClick(fresh);
   assert.equal(f.played[0].url, after.url);
 });
+
+test("Detail forwards live and schedule hints separately from episode progress", async () => {
+  for (const hint of [{ isLive: true }, { live: true }, { behaviorHints: { isLive: true } },
+    { behaviorHints: { hasScheduledVideos: true } }, {}]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    f.meta = async () => ({ ...series, ...hint });
+    await watchEpisode(newHost(), 1);
+    const { live, item } = f.played[0].options;
+    assert.equal(live, Object.keys(hint).length > 0);
+    assert.deepEqual(item, { id: "tt7", type: "series", name: "Harbour", poster: undefined, resumeId: "tt7:1:1" });
+    closeDetail();
+  }
+});
+
+test("a live marker on one original episode leaves its adjacent VOD episodes at their usual speed", async () => {
+  for (const hint of [{ isLive: true }, { live: true }, { behaviorHints: { isLive: true } },
+    { behaviorHints: { hasScheduledVideos: true } }, { type: "channel" }]) {
+    const f = fixture(id => [addon("a", row(id, "A 1080p WEB-DL"))]);
+    f.meta = async () => ({ ...series, videos: series.videos.map(v => v.episode === 2 ? { ...v, ...hint } : v) });
+    await watchEpisode(newHost(), 1);
+    for (const n of [2, 3]) {
+      await action("open-episode", { videoId: "tt7:1:" + n }); await flush();
+      await action("play-best");
+    }
+    assert.deepEqual(f.played.map(play => play.options.live), [false, true, false]);
+    assert.deepEqual(f.played[1].options.item, { id: "tt7", type: "series", name: "Harbour", poster: undefined, resumeId: "tt7:1:2" });
+    closeDetail();
+  }
+});
