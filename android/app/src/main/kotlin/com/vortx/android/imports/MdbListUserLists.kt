@@ -209,10 +209,12 @@ internal object MdbListUserLists {
         in 200..299 -> null
         401 -> MdbListFailure.INVALID_KEY
         403 -> MdbListFailure.FORBIDDEN
+        // The daily and five minute limits share a status. The error text tells them apart, and the daily
+        // quota header reads 0 only when the day is used up; the reset header rides on every answer.
         429 -> {
             val text = errorText(response.body).orEmpty().lowercase()
-            if (text.contains("daily") || response.header("X-RateLimit-Reset") != null) MdbListFailure.DAILY_LIMIT
-            else MdbListFailure.RATE_LIMITED
+            val dailyQuotaSpent = response.header("X-RateLimit-Remaining")?.let(::headerLong) == 0L
+            if (text.contains("daily") || dailyQuotaSpent) MdbListFailure.DAILY_LIMIT else MdbListFailure.RATE_LIMITED
         }
         else -> MdbListFailure.UNAVAILABLE
     }
