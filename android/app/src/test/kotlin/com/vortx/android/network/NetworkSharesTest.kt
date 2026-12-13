@@ -154,6 +154,14 @@ class NetworkSharesTest {
             assertEquals(200, head.first); assertEquals("700000", head.second["content-length"]); assertEquals(0, head.third.size)
             val beyond = relayRequest(address, range = "bytes=900000-")
             assertEquals(416, beyond.first); assertEquals("bytes */700000", beyond.second["content-range"])
+            val live = java.util.concurrent.atomic.AtomicBoolean(true)
+            val watched = relay.address(SmbTarget(location, NetworkShareClient.Login(user, password), "Up.mkv",
+                current = live::get))!!
+            assertEquals(200, relayRequest(watched, "HEAD").first)
+            live.set(false)
+            val previouslyOpened = opened.size
+            assertEquals(404, relayRequest(watched, "HEAD").first)
+            assertEquals(previouslyOpened, opened.size)
             assertEquals(405, relayRequest(address, "POST").first)
             assertEquals(404, relayRequest(address.replaceAfterLast(":", address.substringAfterLast(":").substringBefore('/') + "/" + "0".repeat(32) + "/x.mkv")).first)
             Thread.sleep(50)

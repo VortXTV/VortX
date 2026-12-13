@@ -53,6 +53,7 @@ import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.DebridLibraryScreen
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 import com.vortx.android.ui.viewmodel.AddonStoreViewModel
 import com.vortx.android.ui.viewmodel.AddonsViewModel
@@ -258,7 +259,7 @@ fun TvShell(
                     }
                     if (mergeHomeDiscover && homeBrowseSelected && !hiddenTabs.hideDiscover) {
                         TvDiscoverScreen(viewModel<DiscoverViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), signedIn = signedIn, reselectSignal = reselectSignal)
-                    } else {
+                    } else HomeWithPinnedFolders(tv = true, onPlay = onPlayDownloaded) {
                         TvHomeScreen(viewModel<HomeViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), reselectSignal = reselectSignal,
                             onImportedCollections = onImportedCollections?.let { open -> { open(true) } },
                             importedReturnSignal = if (importedFromHome) importedReturnSignal else 0,
@@ -312,7 +313,7 @@ fun TvShell(
                             onItem = onItem,
                         )
                         TvLibraryRoute.SMART_COLLECTIONS -> TvSmartCollectionsScreen(onBack = ::closeLibraryRoute, onItem = onItem)
-                        TvLibraryRoute.NETWORK_SHARES -> TvNetworkSharesScreen(onBack = ::closeLibraryRoute, onPlay = onPlayLocal)
+                        TvLibraryRoute.NETWORK_SHARES -> TvNetworkSharesScreen(onBack = ::closeLibraryRoute, onPlay = onPlayDownloaded)
                     }
                     }
                 }

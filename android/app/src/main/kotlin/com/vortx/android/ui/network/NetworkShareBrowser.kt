@@ -1,6 +1,7 @@
 package com.vortx.android.ui.network
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -9,6 +10,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.vortx.android.model.Playable
+import com.vortx.android.network.NetworkFolderPin
+import com.vortx.android.network.NetworkFolderViewer
 import com.vortx.android.network.NetworkShare
 import com.vortx.android.network.NetworkShareEntry
 import com.vortx.android.network.NetworkShareException
@@ -16,6 +19,7 @@ import com.vortx.android.network.NetworkShareStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -23,7 +27,11 @@ import kotlinx.coroutines.launch
  * folder's contents, and the Playable for a video (carrying the share's login only for files inside it).
  */
 @Stable
-class NetworkShareBrowserState internal constructor(val store: NetworkShareStore, private val scope: CoroutineScope) {
+class NetworkShareBrowserState internal constructor(
+    val store: NetworkShareStore,
+    private val scope: CoroutineScope,
+    internal val viewer: NetworkFolderViewer?,
+) {
     data class Level(val share: NetworkShare, val folder: String?, val title: String)
 
     var stack by mutableStateOf<List<Level>>(emptyList())
@@ -36,39 +44,77 @@ class NetworkShareBrowserState internal constructor(val store: NetworkShareStore
     var playError by mutableStateOf<String?>(null)
         private set
     private var job: Job? = null
+    private var playJob: Job? = null
+    private var fromHome = false
+    @Volatile private var retired = false
 
     val current: Level? get() = stack.lastOrNull()
 
-    fun open(share: NetworkShare) = push(Level(share, null, share.name))
+    fun open(share: NetworkShare) {
+        if (!retired && !fromHome && viewer?.current?.invoke() == true && store.contains(share))
+            push(Level(share, null, share.name))
+    }
+
+    internal fun remove(share: NetworkShare): Boolean {
+        val owner = viewer ?: return false
+        return !retired && !fromHome && stack.isEmpty() && store.remove(share, owner)
+    }
+
+    internal fun openPinned(pin: NetworkFolderPin): Boolean {
+        val owner = viewer ?: return false
+        if (retired || stack.isNotEmpty() || !store.pins.permits(owner, pin)) return false
+        fromHome = true
+        push(Level(pin.share, pin.url, pin.label))
+        return true
+    }
 
     fun enter(entry: NetworkShareEntry) {
         val level = current ?: return
+        if (!entry.isFolder || entries?.none { it === entry } != false || !admitted(level)) return
         push(Level(level.share, entry.url, entry.name))
     }
 
     /** Up one folder; false at the share list, so the caller leaves the screen. */
     fun back(): Boolean {
-        if (stack.isEmpty()) return false
+        if (stack.isEmpty() || (fromHome && stack.size == 1)) {
+            retire()
+            return false
+        }
         stack = stack.dropLast(1)
         reload()
         return true
     }
 
-    fun reload() {
+    internal fun retire() {
+        retired = true
+        cancel()
+    }
+
+    private fun cancel() {
         job?.cancel()
+        playJob?.cancel()
+    }
+
+    internal fun admitted(level: Level) = !retired && current === level && store.contains(level.share) &&
+        viewer?.current?.invoke() == true
+
+    fun reload() {
+        cancel()
         entries = null
         error = null
         playError = null
         val level = current ?: return
+        if (!admitted(level)) return
         job = scope.launch {
             try {
-                entries = store.list(level.share, level.folder)
+                val rows = store.list(level.share, level.folder) { isActive && admitted(level) }
+                if (admitted(level)) entries = rows
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: NetworkShareException) {
-                error = failure.reason.message
+                if (admitted(level)) error = failure.reason.message
             } catch (_: Exception) {
-                error = NetworkShareException.Reason.UNREACHABLE.message
+                if (admitted(level)) error = NetworkShareException.Reason.UNREACHABLE.message
             }
         }
     }
@@ -79,17 +125,28 @@ class NetworkShareBrowserState internal constructor(val store: NetworkShareStore
      */
     fun play(entry: NetworkShareEntry, onPlay: (Playable) -> Unit) {
         val level = current ?: return
+        if (!entry.isVideo || entries?.none { it === entry } != false || !admitted(level)) return
+        // The relay/player can outlive this browser. Keep only the original viewer and saved share.
+        val source = level.share
+        val shares = store
+        val owner = viewer ?: return
+        val access = { shares.contains(source) && owner.retained() }
+        val openFile = { shares.contains(source) && owner.current() }
+        playJob?.cancel()
         playError = null
-        scope.launch {
+        playJob = scope.launch {
+            val selected = { isActive && admitted(level) && entries?.any { it === entry } == true }
             try {
-                val (url, headers) = store.playbackTarget(level.share, entry.url)
-                onPlay(Playable(url = url, title = entry.name, headers = headers))
+                val (url, headers) = store.playbackTarget(source, entry.url, current = selected, retained = access, openFile = openFile)
+                if (selected()) {
+                    onPlay(Playable(url = url, title = entry.name, headers = headers, providerAdmission = access))
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: NetworkShareException) {
-                playError = failure.reason.message
+                if (selected()) playError = failure.reason.message
             } catch (_: Exception) {
-                playError = NetworkShareException.Reason.UNREACHABLE.message
+                if (selected()) playError = NetworkShareException.Reason.UNREACHABLE.message
             }
         }
     }
@@ -104,7 +161,10 @@ class NetworkShareBrowserState internal constructor(val store: NetworkShareStore
 fun rememberNetworkShareBrowser(): NetworkShareBrowserState {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    return remember { NetworkShareBrowserState(NetworkShareStore.shared(context), scope) }
+    val viewer = rememberNetworkFolderViewer()
+    val browser = remember(viewer) { NetworkShareBrowserState(NetworkShareStore.shared(context), scope, viewer) }
+    DisposableEffect(browser) { onDispose { browser.retire() } }
+    return browser
 }
 
 /** Adds a share and reports the viewer-facing failure, or null on success. */
