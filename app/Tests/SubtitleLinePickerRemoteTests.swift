@@ -210,8 +210,8 @@ private func pressContract(_ tv: String) -> Bool {
     let perform = section(tv, "private func performLinePickerAction(")
     let typed = section(tv, "private func lineSearchTyped(")
     let ended = section(tv, "private func lineSearchEnded(")
-    return containsInOrder(handler, ["guard let picker = timingLinePicker", "SubtitleLinePickerRemote.action(for:",
-                                     "performLinePickerAction("])
+    return containsInOrder(handler, ["guard let picker = timingLinePicker",
+                                     "performLinePickerAction(SubtitleLinePickerRemote.action(for: press, in: picker))"])
         && !handler.contains("closeTool(") && !handler.contains("case .menu")
         && containsInOrder(perform, ["case .moveFocus(let step): subtitleTiming.moveLineFocus(step)",
                                      "case .playPause: toggleForLineTool()",
@@ -274,8 +274,8 @@ private func voiceOverContract(_ tv: String) -> Bool {
 private func hintContract(_ tv: String) -> Bool {
     let panel = section(tv, "private var optionsPanel: some View {")
     let hint = section(tv, "private func lineSearchHint(")
-    return containsInOrder(panel, ["SubtitleLinePickerView(", "SubtitleLinePickerRemote.searchHint(picker)",
-                                   "lineSearchHint("])
+    return containsInOrder(panel, ["let hint = SubtitleLinePickerRemote.searchHint(picker)", "SubtitleLinePickerView(",
+                                   "if let hint {", "lineSearchHint(hint)"])
         && containsInOrder(hint, ["Image(systemName: \"chevron.left\")", ".accessibilityHidden(true)"])
 }
 

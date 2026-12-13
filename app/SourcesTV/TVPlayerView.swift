@@ -551,6 +551,8 @@ struct TVPlayerView: View {
         candidates: SubtitleCandidateCheck(diagnose: SubtitleTimingGates.diagnose))
     /// The automatic attempt the player runs for the timing coordinator, so the next pick can cancel it.
     @State private var subtitleTimingAttemptRequest: UInt64?
+    /// The line picker's search, typed on the system keyboard: Apple TV has no search box to focus (design S3).
+    @State private var lineSearchEntry: RemoteCatcher.TextEntry?
     @State private var subFingerprint: String?
     @State private var subFingerprintKey = ""
     @State private var showOptions = false             // options panel (audio / subtitles / aspect / episodes)
@@ -1254,7 +1256,10 @@ struct TVPlayerView: View {
                 onAccessibilityFocus: remoteAccessibilityFocus,
                 onAccessibilityActivate: remoteAccessibilityActivate,
                 onAccessibilityAdjust: remoteAccessibilityAdjust,
-                onAccessibilityEscape: { handlePress(.menu) }
+                onAccessibilityEscape: { handlePress(.menu) },
+                textEntry: timingLinePicker == nil ? nil : lineSearchEntry,
+                onTextEntryChange: { lineSearchTyped($0) },
+                onTextEntryEnd: { lineSearchEnded($0) }
             )
             }
 
@@ -5650,8 +5655,14 @@ struct TVPlayerView: View {
                     let pause: @MainActor () -> Void = { toggleForLineTool() }
                     let pick: @MainActor (Int) -> Void = { pickTimingLine($0) }
                     let reveal: @MainActor (Bool) -> Void = { subtitleTiming.revealLines(earlier: $0) }
+                    let hint = SubtitleLinePickerRemote.searchHint(picker)
                     SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal)
-                        .padding(.horizontal, Theme.Space.xl).padding(.vertical, Theme.Space.xl)
+                        .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl)
+                        .padding(.bottom, hint == nil ? Theme.Space.xl : Theme.Space.sm)
+                    if let hint {
+                        lineSearchHint(hint)
+                            .padding(.horizontal, Theme.Space.xl).padding(.bottom, Theme.Space.xl)
+                    }
                 } else {
                     Text(panelTitle)
                         .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
@@ -9510,18 +9521,66 @@ struct TVPlayerView: View {
     }
 
     /// Up and Down move through the lines, Select picks the one in focus (or pauses while the picker waits for
-    /// a pause), Back returns to the Timing page with no change.
+    /// a pause), Left types a search on the system keyboard once the lines are listed, and Back clears a search
+    /// before it returns to the Timing page with no change (`SubtitleLinePickerRemote`).
     private func handleLinePickerPress(_ type: UIPress.PressType) {
-        guard let picker = timingLinePicker else { return }
+        guard let picker = timingLinePicker, let press = linePickerPress(type) else { return }
+        performLinePickerAction(SubtitleLinePickerRemote.action(for: press, in: picker))
+    }
+
+    private func linePickerPress(_ type: UIPress.PressType) -> SubtitleLinePickerRemote.Press? {
         switch type {
-        case .menu: subtitleTiming.closeTool(.line)
-        case .upArrow: subtitleTiming.moveLineFocus(-1)
-        case .downArrow: subtitleTiming.moveLineFocus(1)
-        case .playPause: toggleForLineTool()
-        case .select:
-            if picker.waitsForPause { toggleForLineTool() } else if let focus = picker.focus { pickTimingLine(focus) }
-        default: break
+        case .upArrow: return .up
+        case .downArrow: return .down
+        case .leftArrow: return .left
+        case .rightArrow: return .right
+        case .select: return .select
+        case .playPause: return .playPause
+        case .menu: return .back
+        default: return nil
         }
+    }
+
+    /// One line picker action, from the remote or from VoiceOver.
+    private func performLinePickerAction(_ action: SubtitleLinePickerRemote.Action) {
+        switch action {
+        case .none: break
+        case .moveFocus(let step): subtitleTiming.moveLineFocus(step)
+        case .playPause: toggleForLineTool()
+        case .pick(let index): pickTimingLine(index)
+        case .openSearch(let words):
+            lineSearchEntry = RemoteCatcher.TextEntry(id: UUID(), text: words,
+                                                      prompt: SubtitleLinePickerRemote.searchPrompt)
+        case .clearSearch: subtitleTiming.searchLines("")
+        case .close:
+            lineSearchEntry = nil
+            subtitleTiming.closeTool(.line)
+        }
+    }
+
+    /// The words typed so far: the picker lists the lines holding them and keeps the viewer's line while it
+    /// matches. Words for a picker that closed meanwhile are dropped.
+    private func lineSearchTyped(_ words: String) {
+        guard timingLinePicker != nil else { return }
+        subtitleTiming.searchLines(words)
+    }
+
+    /// The keyboard went away (done, cancelled, or never opened): the next Left opens a new one.
+    private func lineSearchEnded(_ id: UUID) {
+        if lineSearchEntry?.id == id { lineSearchEntry = nil }
+        noteInteraction()
+    }
+
+    /// The remote's way into the line search, under the lines: Left opens the keyboard. VoiceOver reads the
+    /// search control in the picker's own list instead.
+    private func lineSearchHint(_ text: String) -> some View {
+        HStack(spacing: Theme.Space.xs) {
+            Image(systemName: "chevron.left")
+            Text(text)
+        }
+        .font(Theme.Typography.label)
+        .foregroundStyle(Theme.Palette.textTertiary)
+        .accessibilityHidden(true)
     }
 
     /// One control: Select marks, twice, then answers "Which came first?" with Left and Right choosing. Back
@@ -14100,6 +14159,11 @@ struct TVPlayerView: View {
             ]
         }
 
+        if showOptions, let picker = timingLinePicker {
+            // "Match a line I heard" covers the Timing page: VoiceOver reads the picker, not the rows behind it.
+            return SubtitleLinePickerRemote.elements(picker).map(lineAccessibilityItem)
+        }
+
         if showOptions {
             var items: [RemoteCatcher.AccessibilityItem] = [
                 .init(id: "panel.heading.\(panelTitle)", label: panelTitle, traits: .header, isEnabled: false)
@@ -14184,9 +14248,25 @@ struct TVPlayerView: View {
         ]
     }
 
+    /// One element of the line picker as VoiceOver reads it. Read-only lines are not actions.
+    private func lineAccessibilityItem(_ element: SubtitleLinePickerRemote.Element) -> RemoteCatcher.AccessibilityItem {
+        var traits: UIAccessibilityTraits
+        switch element.role {
+        case .heading: traits = .header
+        case .text: traits = .staticText
+        case .button, .line: traits = .button
+        case .search: traits = .searchField
+        }
+        if element.selected { traits.insert(.selected) }
+        let acts = element.role != .heading && element.role != .text
+        return .init(id: element.id, label: element.label, value: element.value,
+                     hint: element.role == .search ? "Opens the keyboard" : nil, traits: traits, isEnabled: acts)
+    }
+
     private var remoteAccessibilityFocusedID: String? {
         if stillWatching { return stillWatchingWantsStop ? "still-watching.stop" : "still-watching.continue" }
         if showStreamQR { return "stream-qr.close" }
+        if showOptions, let picker = timingLinePicker { return SubtitleLinePickerRemote.focusedElement(picker) }
         if showOptions, panelRows.indices.contains(optionRow) {
             return "option.\(panelRows[optionRow].accessibilityID)"
         }
@@ -14265,6 +14345,11 @@ struct TVPlayerView: View {
         // Delayed accessibility callbacks cannot regain controls hidden by a newer overlay.
         guard remoteAccessibilityItems.contains(where: { $0.id == identity && $0.isEnabled }) else { return }
         if showStreamQR && !stillWatching { return } // The sole QR target is already highlighted.
+        if showOptions, let picker = timingLinePicker {
+            // VoiceOver on a line moves the remote's focus there, through a search's matches only.
+            performLinePickerAction(SubtitleLinePickerRemote.focus(identity, in: picker))
+            return
+        }
         if identity.hasPrefix("option."),
            let index = panelRows.firstIndex(where: { "option.\($0.accessibilityID)" == identity }),
            !panelRows[index].isHeader, panelRows[index].isEnabled {
@@ -14299,6 +14384,10 @@ struct TVPlayerView: View {
         noteInteraction()
         if showStreamQR && !stillWatching {
             if identity == "stream-qr.close" { showStreamQR = false }
+            return
+        }
+        if showOptions, let picker = timingLinePicker {
+            performLinePickerAction(SubtitleLinePickerRemote.activate(identity, in: picker))
             return
         }
         if identity.hasPrefix("option."),
@@ -14445,6 +14534,17 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
     var onAccessibilityActivate: (String) -> Void
     var onAccessibilityAdjust: (String, Int) -> Void
     var onAccessibilityEscape: () -> Void
+    /// A line the viewer types on the system keyboard over the player; nil when none is wanted.
+    var textEntry: TextEntry? = nil
+    var onTextEntryChange: (String) -> Void = { _ in }
+    var onTextEntryEnd: (UUID) -> Void = { _ in }
+
+    /// One keyboard: a new id opens a new one, holding `text` and asking with `prompt`.
+    struct TextEntry: Equatable {
+        let id: UUID
+        let text: String
+        let prompt: String
+    }
 
     func makeUIViewController(context: Context) -> CatchVC {
         let vc = CatchVC()
@@ -14468,6 +14568,9 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         vc.onAccessibilityActivate = onAccessibilityActivate
         vc.onAccessibilityAdjust = onAccessibilityAdjust
         vc.onAccessibilityEscape = onAccessibilityEscape
+        vc.onTextEntryChange = onTextEntryChange
+        vc.onTextEntryEnd = onTextEntryEnd
+        vc.updateTextEntry(textEntry)
         vc.updateAccessibility(
             items: accessibilityItems,
             focusedID: accessibilityFocusedID,
@@ -14519,7 +14622,7 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
     /// Owns the remote. Its root view is the only focusable; `preferredFocusEnvironments` points at it, so
     /// the focus system always has an explicit target to keep, or pull, focus onto the catcher, even when
     /// a directional press would otherwise move focus to nothing (which left the player deaf to the remote).
-    final class CatchVC: UIViewController {
+    final class CatchVC: UIViewController, UITextFieldDelegate {
         var onPress: ((UIPress.PressType) -> Void)?
         var onKeyboardAction: ((PlayerKeyboardAction, Bool) -> Bool)?
         var onSwipe: (() -> Void)?
@@ -14531,6 +14634,13 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
         private var accessibilityControls: [ActionAccessibilityElement] = []
         private var requestedAccessibilityFocusID: String?
         private var lastAccessibilityAnnouncement: String?
+        var onTextEntryChange: ((String) -> Void)?
+        var onTextEntryEnd: ((UUID) -> Void)?
+        private var textEntryField: UITextField?
+        private var textEntryID: UUID?
+        private var textEntryOpen = false
+        /// True only while the system keyboard is up: focus may then leave the catcher for the keyboard.
+        private var yieldsFocusToTextEntry = false
 
         override func loadView() { view = FocusableView() }
 
@@ -14653,14 +14763,100 @@ private struct RemoteCatcher: UIViewControllerRepresentable {
             onAccessibilityActivate = nil
             onAccessibilityAdjust = nil
             onAccessibilityEscape = nil
+            closeTextEntry()
+            onTextEntryChange = nil
+            onTextEntryEnd = nil
+        }
+
+        // MARK: Text entry
+
+        /// Opens the system keyboard for a new entry and takes down one that is no longer wanted. Runs on every
+        /// SwiftUI update, so only a change of entry does anything.
+        func updateTextEntry(_ entry: RemoteCatcher.TextEntry?) {
+            guard entry?.id != textEntryID else { return }
+            closeTextEntry()
+            textEntryID = entry?.id
+            guard let entry else { return }
+            textEntryOpen = true
+            // Present once this SwiftUI update has finished.
+            DispatchQueue.main.async { [weak self] in self?.beginTextEntry(entry) }
+        }
+
+        private func beginTextEntry(_ entry: RemoteCatcher.TextEntry) {
+            guard textEntryOpen, textEntryID == entry.id else { return }   // replaced or closed meanwhile
+            guard isViewLoaded, view.window != nil else { finishTextEntry(entry.id, words: nil); return }
+            let field = textEntryField ?? makeTextEntryField()
+            field.text = entry.text
+            field.placeholder = entry.prompt
+            field.accessibilityLabel = entry.prompt
+            yieldsFocusToTextEntry = true
+            if !field.becomeFirstResponder() {
+                finishTextEntry(entry.id, words: nil)
+            }
+        }
+
+        private func closeTextEntry() {
+            guard let id = textEntryID else { return }
+            finishTextEntry(id, words: nil)
+        }
+
+        /// The entry is over (done, cancelled, replaced, or never opened). The last words go first; the end is
+        /// reported once, from the run loop, since this can run inside a SwiftUI update. Focus returns to the
+        /// catcher.
+        private func finishTextEntry(_ id: UUID, words: String?) {
+            guard textEntryOpen, textEntryID == id else { return }
+            textEntryOpen = false
+            yieldsFocusToTextEntry = false
+            let change = onTextEntryChange
+            let end = onTextEntryEnd
+            if let words { change?(words) }
+            if textEntryField?.isFirstResponder == true { textEntryField?.resignFirstResponder() }
+            DispatchQueue.main.async { [weak self] in
+                end?(id)
+                self?.setNeedsFocusUpdate()
+                self?.updateFocusIfNeeded()
+            }
+        }
+
+        /// A near-clear field of the catcher's own: the system keyboard edits it. Words are compared as typed.
+        private func makeTextEntryField() -> UITextField {
+            let field = UITextField(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+            field.alpha = 0.01   // a hidden field cannot take the keyboard
+            field.isAccessibilityElement = false
+            field.autocorrectionType = .no
+            field.autocapitalizationType = .none
+            field.spellCheckingType = .no
+            field.returnKeyType = .search
+            field.delegate = self
+            field.addTarget(self, action: #selector(textEntryChanged(_:)), for: .editingChanged)
+            field.addTarget(self, action: #selector(textEntryEnded(_:)), for: .editingDidEnd)
+            view.addSubview(field)
+            textEntryField = field
+            return field
+        }
+
+        @objc private func textEntryChanged(_ field: UITextField) {
+            guard textEntryOpen else { return }
+            onTextEntryChange?(field.text ?? "")
+        }
+
+        @objc private func textEntryEnded(_ field: UITextField) {
+            guard let id = textEntryID else { return }
+            finishTextEntry(id, words: field.text ?? "")
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            textField.resignFirstResponder()
+            return true
         }
 
         /// Lock focus on the catcher. It is the ONLY focusable while playing and it handles every remote
         /// input itself (hidden state, control-bar navigation, AND the audio/subtitle panel), so it never
         /// needs to yield focus. Without this, a directional press knocks focus to nil and the controls
-        /// stop responding until an async re-grab catches up, a race the input never wins under load.
+        /// stop responding until an async re-grab catches up, a race the input never wins under load. The one
+        /// exception is the system keyboard the catcher itself opened, for as long as it is up.
         override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {
-            if isViewLoaded, view.window != nil, context.nextFocusedItem !== view {
+            if isViewLoaded, view.window != nil, !yieldsFocusToTextEntry, context.nextFocusedItem !== view {
                 return false
             }
             return super.shouldUpdateFocus(in: context)

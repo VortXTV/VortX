@@ -51,8 +51,9 @@ REQUIRED_CALLS = {
     "perform", "flush", "endPlayback",
 }
 HANDLER = "private func subtitleTimingPort("
-# The remote moves the line picker's focus; touch and pointer pick a line directly.
-TV_REMOTE_ONLY = {"moveLineFocus"}
+# The remote moves the line picker's focus and types its search into the picker, so the line in focus is kept;
+# touch and pointer pick a line directly and keep their search in the view.
+TV_REMOTE_ONLY = {"moveLineFocus", "searchLines"}
 # Own-file notices (design S6): tvOS has no file picker, so only iPhone, iPad and Mac show them.
 IOS_ONLY = {"viewerFileNotice"}
 IOS_LIST = ('            var rs: [Row] = [Row(label: String(localized: "Subtitle Settings")',
