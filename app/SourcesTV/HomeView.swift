@@ -341,11 +341,10 @@ struct HomeView: View {
     /// Second pass: the release-calendar / meta-source triggers and the focus-settled hero trailer.
     private var homeChangeHandlers: some View {
         homeSeedHandlers
-        // Rebuild "Upcoming Episodes" when the library changes (a new follow) or the meta add-ons hydrate,
-        // the same two inputs the model sweeps over. The bases come from `account.addons`, which loads
-        // async after sign-in, so key on its count too (matching the notification sweep's input set).
-        .onChange(of: core.library?.catalog.count ?? 0) { refreshReleaseCalendar() }
-        .onChange(of: account.addons.count) { refreshReleaseCalendar() }
+        // A profile change or a same-size replacement can invalidate the entire release schedule.
+        .onValueChange(of: ReleaseCalendarModel.scope(core, account, profiles)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onChange(of: account.isSignedIn) { refreshTopPicks() }
         .onChange(of: becauseYouWatchedOwnerKey) { refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
@@ -482,22 +481,8 @@ struct HomeView: View {
         }
     }
 
-    /// Recompute "Upcoming Episodes" from the series library + the installed meta add-on bases, derived
-    /// EXACTLY like the new-episode notification sweep (series-typed library ids + names, `providesMeta`
-    /// add-on base URLs). The model no-ops when the series set is unchanged, so this is cheap to re-call.
     private func refreshReleaseCalendar() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        // Fold the local watchlist into both Upcoming rails (refreshUpcoming) so a bookmarked-but-not-in-library
-        // title still surfaces its next air / release date; library ids win on name / poster.
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
     /// The hero enrichment asks the user's own meta add-ons, so every id scheme resolves.
@@ -639,12 +624,12 @@ struct HomeView: View {
             }
         case .upcomingEpisodes:
             // "Upcoming Episodes": next-airing episode of each library series within 45 days, soonest first.
-            if !releaseCalendar.upcoming.isEmpty {
-                UpcomingEpisodesRow(items: releaseCalendar.upcoming, focusModel: focusModel)
+            if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
+                UpcomingEpisodesRow(items: releaseCalendar.upcoming, calendar: releaseCalendar, focusModel: focusModel)
             }
         case .upcomingMovies:
             // "Upcoming Movies": library movies with a future release date in the next 45 days.
-            if !releaseCalendar.upcomingMovies.isEmpty {
+            if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
@@ -662,14 +647,22 @@ struct HomeView: View {
     /// "Upcoming Movies" rail (extracted from the body so the section switch stays small).
     private var upcomingMoviesSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Movies"))
+            HStack {
+                RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Movies"))
+                Spacer()
+                UpcomingCalendarLink(model: releaseCalendar).padding(.trailing, Theme.Space.screenEdge)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(releaseCalendar.upcomingMovies) { m in
-                        PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
-                                   onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
-                                                                           backdrop: m.poster, metaLine: m.releaseDateLabel,
-                                                                           overview: nil, genreLine: nil)) })
+                        VStack(alignment: .leading, spacing: 6) {
+                            PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
+                                       onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
+                                                                               backdrop: m.poster, metaLine: m.releaseDateLabel,
+                                                                               overview: nil, genreLine: nil)) })
+                            Text(m.releaseDateLabel).font(Theme.Typography.label)
+                                .foregroundStyle(Theme.Palette.textSecondary)
+                        }
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge).padding(.vertical, Theme.Space.lg)
@@ -1767,6 +1760,7 @@ struct StreamingRow: View {
 /// poster through `PosterArtwork`), with a small "S2E5 · Jun 30" caption under it. Series-only.
 struct UpcomingEpisodesRow: View {
     let items: [ReleaseCalendarModel.UpcomingEpisode]
+    let calendar: ReleaseCalendarModel
     var focusModel: FocusedItemModel? = nil
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
@@ -1780,7 +1774,11 @@ struct UpcomingEpisodesRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Episodes"))
+            HStack {
+                RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Episodes"))
+                Spacer()
+                UpcomingCalendarLink(model: calendar).padding(.trailing, Theme.Space.screenEdge)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(items) { item in
