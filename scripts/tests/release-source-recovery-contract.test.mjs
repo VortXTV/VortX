@@ -12,7 +12,7 @@ const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const androidWorkflow = readFileSync(new URL('../../.github/workflows/android-release.yml', import.meta.url), 'utf8');
 const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
-const normalNative = 'aec13c1ba9097b1b941c8d0bcc1d1b851b995318';
+const normalNative = 'e398eb352b9396ae02e86557a9edd191d51065e9';
 const beta058FirstNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
 // Desktop is outside the seven mobile/Apple release assets; adoption remains a separate gate. f08bb89b9 adopted
 // vortx-core 7b79b45d6 (archive and constant-time dependency updates) for Desktop alone.

@@ -1361,7 +1361,7 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
              "v0.5.8-beta.2-candidate.1": "44375796520459fee7cdf55e4715fa81d0177f0a"}
     frozen_source = None
     build = "304"
-    engine = "aec13c1ba9097b1b941c8d0bcc1d1b851b995318"
+    engine = "e398eb352b9396ae02e86557a9edd191d51065e9"
     jni_totals = (119, 64)
     preflight_mode = "beta058-2-candidate-preflight"
     rejected_candidates = ("1", "3", "4", "9")
