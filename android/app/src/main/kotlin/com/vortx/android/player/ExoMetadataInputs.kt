@@ -5,6 +5,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig
 import androidx.media3.exoplayer.source.MediaSource.MediaPeriodId
 
 /** Application-looper-owned, bounded input facts. A URL, READY state or display cannot admit facts. */
@@ -13,6 +14,8 @@ internal class ExoMetadataInputs {
     class Load internal constructor()
     data class Context(val load: Load, val period: MediaPeriodId)
     private data class Input(val context: Context, val format: Format)
+    private data class Output(val context: Context, val atMs: Long, val device: Int?, val config: AudioTrackConfig)
+    private var output: Output? = null
     private var load: Load? = null
     private var current: Context? = null
     private var video: Input? = null
@@ -26,13 +29,14 @@ internal class ExoMetadataInputs {
         if (!isReleased) load = next
         return next
     }
-    fun fail() { load = null; current = null; video = null; audio = null }
+    fun fail() { load = null; current = null; video = null; audio = null; output = null }
     fun release() { isReleased = true; fail() }
     private fun accepts(context: Context?): Boolean =
         !isReleased && load != null && context != null && context.load === load &&
             !context.period.isAd && context.period.windowSequenceNumber >= 0L
 
     fun observeCurrent(context: Context?) {
+        if (context != current) output = null
         if (context == null) current = null
         else if (accepts(context)) current = context
     }
@@ -48,7 +52,35 @@ internal class ExoMetadataInputs {
         if (context == null || accepts(context)) video = null
     }
     fun disableAudio(context: Context?) {
-        if (context == null || accepts(context)) audio = null
+        if (context == null || accepts(context)) {
+            audio = null
+            output = null
+        }
+    }
+    // Track teardown is asynchronous. Media3 reconstructs a config on release, so compare the
+    // fields rather than object identity. An indistinguishable release retires the measurement.
+    fun clearOutput(context: Context?, released: AudioTrackConfig? = null) {
+        val observed = output ?: return
+        if (context != null && context != observed.context) return
+        val active = observed.config
+        if (released != null && (active.encoding != released.encoding || active.sampleRate != released.sampleRate ||
+                active.channelConfig != released.channelConfig || active.tunneling != released.tunneling ||
+                active.offload != released.offload || active.bufferSize != released.bufferSize)) return
+        output = null
+    }
+    fun output(context: Context?, atMs: Long, device: Int?, config: AudioTrackConfig) {
+        if (context == null || context != current || !accepts(context)) return
+        if (atMs < (output?.atMs ?: 0L)) return
+        output = Output(context, atMs, device, config)
+    }
+    fun audioOutput(actualTag: Any?, period: Any?, routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? {
+        val observed = output ?: return null
+        if (observed.atMs <= routeChangedAtMs || observed.device != mediaDeviceId ||
+            !acceptsPresentation(observed.context, current, actualTag, period)) {
+            output = null
+            return null
+        }
+        return media3AudioReading(observed.config.encoding, observed.config.channelConfig)
     }
     /** Event, playing period and actual tagged item must all identify this exact physical load. */
     fun acceptsPresentation(event: Context?, playing: Context?, actualTag: Any?, actualPeriodUID: Any?): Boolean =

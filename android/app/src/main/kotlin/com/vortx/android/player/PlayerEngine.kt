@@ -77,6 +77,9 @@ interface PlayerEngine {
     /** True only when this engine can shift audio presentation time while playback is live. */
     val audioDelayAvailable: Boolean get() = false
 
+    /** Currently configured output only. Ignore earlier device events and do not infer a receiver format. */
+    suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? = null
+
     /** True only when this engine can force a live audio output policy. */
     val audioOutputModeAvailable: Boolean get() = false
 

@@ -194,6 +194,7 @@ internal fun PlayerChrome(
     captionSettings: CaptionSettings,
     onChangeSubtitleStyle: (SubtitleStyle) -> Unit,
     audioDelayAvailable: Boolean,
+    soundFacts: SoundPanelFacts,
     audioDelaySeconds: Double,
     audioOutputModeAvailable: Boolean,
     audioOutputMode: AudioOutputMode,
@@ -1084,6 +1085,7 @@ internal fun PlayerChrome(
                 title = "Audio Settings",
                 options = audioSyncOptions(
                     available = audioDelayAvailable,
+                    facts = soundFacts,
                     delaySeconds = audioDelaySeconds,
                     outputAvailable = audioOutputModeAvailable,
                     outputMode = audioOutputMode,
@@ -2023,6 +2025,7 @@ private fun sessionAudioPresetOptions(
 
 private fun audioSyncOptions(
     available: Boolean,
+    facts: SoundPanelFacts,
     delaySeconds: Double,
     outputAvailable: Boolean,
     outputMode: AudioOutputMode,
@@ -2030,8 +2033,9 @@ private fun audioSyncOptions(
     onSelectOutput: (AudioOutputMode) -> Unit,
 ): List<SheetOption> = buildList {
     if (available) {
-        val now = formatDelay(delaySeconds)
+        val now = "Requested ${formatDelay(delaySeconds)}"
         add(SheetOption("Sync", false, enabled = false, isHeader = true))
+        add(SheetOption("Player delay · ${facts.delayLabel}", false, enabled = false, isStatus = true))
         add(SheetOption("Earlier  -0.1s", false, detail = now, dismissOnPick = false) { onAdjust(-0.1) })
         add(SheetOption("Later  +0.1s", false, detail = now, dismissOnPick = false) { onAdjust(0.1) })
         if (delaySeconds != 0.0) {
@@ -2040,7 +2044,7 @@ private fun audioSyncOptions(
     } else {
         add(
             SheetOption(
-                label = "Audio sync isn't available on the Dolby Vision player",
+                label = "Audio delay is unavailable on Media3",
                 selected = false,
                 enabled = false,
                 isHeader = true,
@@ -2048,15 +2052,23 @@ private fun audioSyncOptions(
         )
     }
     val outputModes = visibleAudioOutputModes(outputAvailable)
+    add(SheetOption(facts.requestLabel(outputAvailable, outputMode), false, enabled = false, isHeader = true,
+        detail = if (outputAvailable) "" else "Saved preference · ${outputMode.label}"))
+    add(SheetOption("Player output · ${facts.outputLabel}", false, enabled = false, isStatus = true))
+    add(SheetOption("Expected Android route · ${facts.routeLabel}", false, enabled = false, isStatus = true))
     if (outputModes.isNotEmpty()) {
-        add(SheetOption("Output", false, enabled = false, isHeader = true))
         outputModes.forEach { mode ->
             add(
                 SheetOption(
                     label = mode.label,
                     selected = mode == outputMode,
                     onPick = { onSelectOutput(mode) },
-                    detail = mode.detail,
+                    detail = when (mode) {
+                        AudioOutputMode.AUTO -> "Let the player choose for this device."
+                        AudioOutputMode.STEREO -> "Request a stereo downmix."
+                        AudioOutputMode.SURROUND -> "Request multichannel PCM where supported."
+                        AudioOutputMode.PASSTHROUGH -> "Request encoded audio on compatible devices."
+                    },
                     isChoice = true,
                     dismissOnPick = false,
                 ),

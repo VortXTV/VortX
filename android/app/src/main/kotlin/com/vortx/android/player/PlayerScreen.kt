@@ -79,6 +79,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.vortx.android.party.WatchPartyButton
@@ -107,6 +108,7 @@ import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.moat.MoatConsent
+import com.vortx.android.player.audio.AudioRoute
 import com.vortx.android.player.audio.AudioRouteMonitor
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
 import com.vortx.android.player.subtitles.ReferenceOutcome
@@ -1048,8 +1050,11 @@ fun PlayerScreen(
     // explicit picks only, so plugging in or dropping BT/WiFi/headphones kept the stale output mode until
     // the next manual action. The monitor coalesces device add/remove + BECOMING_NOISY bursts into one
     // callback; we re-run the same engine seam the picker uses, which re-reads the current route.
+    var routeChangedAtMs by remember(engine) { mutableStateOf(0L) }
     DisposableEffect(lifecycleOwner, engine) {
-        val routeMonitor = AudioRouteMonitor(context) {
+        val routeMonitor = AudioRouteMonitor(context, onRouteInvalidated = {
+            routeChangedAtMs = SystemClock.elapsedRealtime()
+        }) {
             if (engine.audioOutputModeAvailable) {
                 engine.setAudioOutputMode(audioOutputMode)
             }
@@ -2992,6 +2997,40 @@ fun PlayerScreen(
         return true
     }
 
+    fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS &&
+        !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
+        sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
+        builtEngine === engine && engineHolder.get() === engine &&
+        !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
+
+    // Keep the last sample only inside this open sheet and this physical mount. Recheck Android's
+    // route around the asynchronous read as a route can change without a device being disconnected.
+    val soundFacts = if (soundPanelActive()) {
+        val selected = playerState.audioTracks.singleOrNull { it.selected }?.id
+        val changedAt = routeChangedAtMs
+        key(engine, playbackSessionKey, sourceSwitchState.revision, changedAt, selected, audioOutputMode, audioDelaySeconds) {
+            var observed by remember { mutableStateOf(SoundPanelFacts()) }
+            LaunchedEffect(lifecycleOwner) {
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    try {
+                        while (isActive && soundPanelActive()) {
+                            observed = sampleSoundPanel(
+                                active = { soundPanelActive() && routeChangedAtMs == changedAt &&
+                                    engine.state.value.audioTracks.singleOrNull { it.selected }?.id == selected },
+                                route = { withContext(Dispatchers.IO) { AudioRoute.reportedMediaDevice(context) } },
+                                read = { id -> if (selected != null) engine.readAudioOutput(changedAt, id) else null },
+                            )
+                            delay(1000L)
+                        }
+                    } finally {
+                        observed = SoundPanelFacts()
+                    }
+                }
+            }
+            observed
+        }
+    } else SoundPanelFacts()
+
     fun gamepadContext(): GamepadContext {
         val state = engine.state.value
         fun hasEpisode(next: Boolean) = !isLocalSession && currentOnSwitchEpisode != null &&
@@ -3381,22 +3420,26 @@ fun PlayerScreen(
                 }
             },
             audioDelayAvailable = engine.audioDelayAvailable,
+            soundFacts = soundFacts,
             audioDelaySeconds = audioDelaySeconds,
             audioOutputModeAvailable = engine.audioOutputModeAvailable,
             audioOutputMode = audioOutputMode,
             sessionAudioPreset = playerState.sessionAudioPreset,
             onSelectSessionAudioPreset = { preset ->
                 showControls()
-                engine.setSessionAudioPreset(preset)
+                if (soundPanelActive() && engine.state.value.sessionAudioPreset.canSelect(preset)) {
+                    engine.setSessionAudioPreset(preset)
+                }
             },
-            onAdjustAudioDelay = { delta ->
+            onAdjustAudioDelay = adjust@{ delta ->
+                if (!soundPanelActive() || !engine.audioDelayAvailable) return@adjust
                 showControls()
                 audioDelaySeconds = adjustedPlayerDelay(audioDelaySeconds, delta)
                 engine.setAudioDelay(audioDelaySeconds)
             },
             onSelectAudioOutputMode = { mode ->
                 showControls()
-                if (engine.trySetAudioOutputMode(mode)) {
+                if (soundPanelActive() && engine.audioOutputModeAvailable && engine.trySetAudioOutputMode(mode)) {
                     audioOutputMode = mode
                     AudioOutputMode.setCurrent(context, mode)
                 }
