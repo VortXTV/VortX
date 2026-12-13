@@ -351,10 +351,21 @@ class LiveTVPreferences(
     @Synchronized
     fun recordOpened(key: String) {
         val state = owned() ?: return
+        recordOpenedFor(state, key)
+    }
+
+    private fun recordOpenedFor(state: State, key: String) {
         val recents = LiveTVLibraryPolicy.opened(key, state.recents)
         if (recents == state.recents) return
         writeList(RECENTS_KEY, state.profileId, recents)
         mutableState.value = state.copy(recents = recents)
+    }
+
+    @Synchronized
+    internal fun recordOpened(expected: State, key: String): Boolean {
+        if (!isCurrent(expected)) return false
+        recordOpenedFor(mutableState.value, key)
+        return isCurrent(expected)
     }
 
     fun hasReminder(channelKey: String, startMs: Long): Boolean =

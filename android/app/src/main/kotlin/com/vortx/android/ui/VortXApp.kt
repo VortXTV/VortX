@@ -1,5 +1,7 @@
 package com.vortx.android.ui
 
+import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.ui.components.playerChannelSteps
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -453,6 +455,7 @@ fun VortXApp(
             true
         }
         var detailGeneration by remember { mutableStateOf(0L) }
+        var liveVisit by remember(activeProfile) { mutableStateOf<LiveChannelVisit?>(null) }
         var playing by remember { mutableStateOf<Playable?>(null) }
         val openDirectResume: (MetaItem) -> Unit = resume@{ item ->
             if (!openDetail(item)) return@resume
@@ -566,6 +569,11 @@ fun VortXApp(
         val onItem: (MetaItem) -> Unit = {
             detailGeneration += 1
             openDetail(it)
+        }
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+            if (fileRecoveryPausedNow()) return
+            onItem(item)
+            liveVisit = vm.channelVisit(item, detailGeneration)
         }
         val onRandomLibraryPlay: (MetaItem, () -> Boolean) -> Unit = randomPlay@{ item, gesture ->
             if (fileRecoveryPausedNow()) return@randomPlay
@@ -1269,6 +1277,13 @@ fun VortXApp(
                     engineOverride = playingEngineOverride,
                     onResourcesReleased = onWatchedDownloadResourcesReleased,
                     queueCount = visibleQueueState?.entries?.size ?: 0,
+                    liveChannels = playerChannelSteps(
+                        liveVisit, detail, playable, historyOwnerToken, profileStore,
+                        onRoute = { detailGeneration == it && tab == Tab.LIVE && !hiddenTabs.hideLive && !fileRecoveryPausedNow() },
+                        ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && upNext == null &&
+                            episodeHandoffRequest == null && !showPlaybackQueue },
+                        open = ::openLiveItem,
+                    ),
                     onShowQueue = queueOwner?.let { owner -> { if (queueOwnerIsSelected(owner)) showPlaybackQueue = true } },
                     onQueueNaturalEnd = {
                         val next = historyOwnerToken?.let { owner ->
@@ -2439,7 +2454,10 @@ fun VortXApp(
                     }
                 }
                 Tab.DISCOVER -> browseContent(content)
-                Tab.LIVE -> LiveScreen(viewModel<LiveViewModel>(factory = factory), onItem, content)
+                Tab.LIVE -> {
+                    val vm = viewModel<LiveViewModel>(factory = factory)
+                    LiveScreen(vm, { openLiveItem(vm, it) }, content)
+                }
                 Tab.LIBRARY -> LibraryScreen(
                     viewModel = viewModel<LibraryViewModel>(factory = factory),
                     landingViewModel = viewModel<LibraryLandingViewModel>(key = "library-history", factory = factory),

@@ -212,7 +212,8 @@ private fun GuideRow(
             if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(14.dp))
         }
         val cell: @Composable (String, String?, Dp, Boolean, LiveGuideProgramme?) -> Unit = { title, detail, width, onAir, programme ->
-            GuideCell(channel, title, detail, width, onAir, programme, state, live, now, onOpen)
+            GuideCell(channel, title, detail, width, onAir, programme, state, live, now,
+                (schedule as? LiveGuideLoader.Schedule.Loaded)?.programmes, onOpen)
         }
         Box(modifier = Modifier.width(trackWidth).height(ROW_HEIGHT), contentAlignment = Alignment.CenterStart) {
             when (schedule) {
@@ -252,6 +253,7 @@ private fun GuideCell(
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     now: Long,
+    schedule: List<LiveGuideProgramme>?,
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
@@ -274,7 +276,9 @@ private fun GuideCell(
             .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now, onWatch = onClick)
+        LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now,
+            preview = if (menuOpen && schedule != null) LiveGuidePolicy.preview(channel, schedule, now) else null,
+            onWatch = onClick)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             if (reminded) Icon(Icons.Filled.Notifications, contentDescription = null, tint = colors.accentBright, modifier = Modifier.size(12.dp))
             Text(title, style = VortXTheme.type.label, maxLines = 1)

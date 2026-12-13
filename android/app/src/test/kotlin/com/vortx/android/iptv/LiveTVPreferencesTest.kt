@@ -29,6 +29,18 @@ class LiveTVPreferencesTest {
     private fun prefs(storage: LiveTVStorage, profile: String, nowMs: Long) =
         LiveTVPreferences(storage, profile, nowMs, owner = { "account-a" })
 
+    @Test fun `a queued player step cannot file a recent after a profile was switched away and back`() {
+        val live = prefs(MemoryStorage(), "one", 100)
+        val original = live.state.value
+        assertTrue(live.recordOpened(original, "tv|first"))
+        live.bind("two")
+        assertFalse(live.recordOpened(original, "tv|second"))
+        assertTrue(live.state.value.recents.isEmpty())
+        live.bind("one")
+        assertFalse(live.recordOpened(original, "tv|second"))
+        assertEquals(listOf("tv|first"), live.state.value.recents)
+    }
+
     @Test fun `favourites keep their order, toggle off and stay bounded`() {
         assertEquals("tv|1", channel("1", "One").key)
         assertEquals("channel|x", LiveChannelKey.make("channel", "x"))

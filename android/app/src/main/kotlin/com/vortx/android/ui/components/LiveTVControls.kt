@@ -39,7 +39,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
+import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.iptv.LiveChannelKey
+import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.iptv.LivePlayerChannel
+import com.vortx.android.iptv.LiveViewModel
+import com.vortx.android.iptv.isGuideChannel
+import com.vortx.android.iptv.liveNeighbours
+import com.vortx.android.model.Playable
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.iptv.LiveChannelKeys
 import com.vortx.android.iptv.LiveChannelNumberEntry
 import com.vortx.android.iptv.LiveChannelNumbers
@@ -77,6 +85,41 @@ fun rememberLiveTVPreferences(): LiveTVPreferences {
     // Read again on every Live screen: the device owner may have changed (another account, or a sign-out) since
     // the memory was read, and another owner's lists must not show.
     return remember { LiveTVPreferences.shared(context).also { it.refresh() } }
+}
+
+/** Keep the mounted player's original owner and line-up. Never fetch a channel to populate the menu. */
+@Composable
+internal fun playerChannelSteps(
+    visit: LiveChannelVisit?,
+    detail: MetaItem?,
+    playable: Playable,
+    owner: ContinueWatchingOwner?,
+    profiles: ProfileStore?,
+    onRoute: (Long) -> Boolean,
+    ownsMount: () -> Boolean,
+    open: (LiveViewModel, MetaItem) -> Unit,
+): List<LivePlayerChannel> {
+    if (visit == null || detail == null || profiles == null || !playable.isGuideChannel(detail) ||
+        visit.owner != owner || visit.item.id != detail.id || visit.item.type != detail.type) return emptyList()
+    val board by visit.vm.state.collectAsStateWithLifecycle()
+    if (board !== visit.board) return emptyList()
+    val live = rememberLiveTVPreferences()
+    val original = live.state.collectAsStateWithLifecycle().value
+    val profile = profiles.active ?: return emptyList()
+    val access = profiles.preparedPlaybackAccess ?: return emptyList()
+    fun eligible() = profiles.preparedPlaybackAccess === access && !profile.isKids && profiles.active == profile &&
+        profile.id == visit.owner.profileId && original.profileId == profile.id && live.isCurrent(original) &&
+        onRoute(visit.generation)
+    if (!eligible()) return emptyList()
+    val neighbours = remember(visit) { liveNeighbours(visit.board.data, visit.item) }
+    return neighbours.map { (forward, item) ->
+        LivePlayerChannel(forward, item.name, visit.item) { exit ->
+            if (eligible() && ownsMount() && visit.vm.admitsChannel(visit, item) && eligible() && ownsMount()) {
+                exit()
+                if (eligible() && visit.current() && live.recordOpened(original, item.liveKey) && eligible()) open(visit.vm, item)
+            }
+        }
+    }
 }
 
 /** Retire outstanding schedule reads with the station list or viewer that issued them. */
@@ -253,12 +296,25 @@ fun LiveChannelMenu(
     live: LiveTVPreferences,
     programme: LiveGuideProgramme? = null,
     nowMs: Long = System.currentTimeMillis(),
+    preview: Pair<LiveGuideProgramme?, LiveGuideProgramme?>? = null,
     onWatch: (() -> Unit)? = null,
 ) {
     val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
     val reminded = remindable != null && state.reminded(key, remindable)
     val favourite = key in state.favourites
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        if (preview != null && live.isCurrent(state)) {
+            val time = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
+            preview.first?.let { current ->
+                Text(stringResource(R.string.live_guide_now, current.title), modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = VortXTheme.type.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            preview.second?.let { next ->
+                Text(stringResource(R.string.live_guide_next, time.format(Date(next.startMs)), next.title),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                    style = VortXTheme.type.label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
         onWatch?.let { watch ->
             DropdownMenuItem(text = { Text(stringResource(R.string.live_watch_now)) }, onClick = { onDismiss(); watch() })
         }

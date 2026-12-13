@@ -1,5 +1,8 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.iptv.LiveViewModel
+import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.ui.components.playerChannelSteps
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -258,6 +261,7 @@ fun TvApp(
                 confirmButton = { androidx.compose.material3.TextButton(onClick = { unavailableContinueWatching = null }) { androidx.compose.material3.Text("OK") } })
         }
         var detailGeneration by remember { mutableStateOf(0L) }
+        var liveVisit by remember(activeProfile) { mutableStateOf<LiveChannelVisit?>(null) }
         var importedCollectionsEntry by rememberSaveable { mutableStateOf<String?>(null) }
         var importedFromHome by rememberSaveable { mutableStateOf(true) }
         var importedReturnSignal by remember { mutableStateOf(0) }
@@ -347,6 +351,11 @@ fun TvApp(
                         ?.let { PreparedUpNextRequest(it, detailGeneration, item.type, item.id) }
                 }
             }
+        }
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+            if (fileRecoveryPausedNow()) return
+            openDetail(item)
+            liveVisit = vm.channelVisit(item, detailGeneration)
         }
         fun openLibraryPlay(item: MetaItem, randomPlay: Boolean = false, providerGesture: (() -> Boolean)? = null) {
             if (fileRecoveryPausedNow()) return
@@ -786,6 +795,13 @@ fun TvApp(
                     playing = next
                     true
                 },
+                liveChannels = playerChannelSteps(
+                    liveVisit, playerDetail, playable, historyOwnerToken, profileStore,
+                    onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && !fileRecoveryPausedNow() },
+                    ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && !advancingEpisode &&
+                        episodeHandoffRequest == null && showingPlaybackQueueFor == null },
+                    open = ::openLiveItem,
+                ),
                 queueCount = visibleQueueState?.entries?.size ?: 0,
                 onShowQueue = visibleQueueState?.let { {
                     if (queueOwnerIsSelected(currentQueueOwner)) showingPlaybackQueueFor = currentQueueOwner
@@ -1243,6 +1259,7 @@ fun TvApp(
                     onResume = ::openAmbientResume,
                 ) {
                     TvShell(
+                        onLiveItem = ::openLiveItem,
                         onOpenProfilePickerTools = if (shellDestination == TvDestination.SETTINGS)
                             pickerRestoreStatusEntryAction(syncManager, pickerToolsModel.controller.restoreAvailable,
                                 fileRecoveryPausedNow, pickerToolsModel::openRestoreStatus)
