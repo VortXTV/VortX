@@ -2850,7 +2850,8 @@ private fun StreamRowWithPinMenu(
                 },
                 onClick = { onDismissMenu(); onDownload(source) },
             )
-            if (com.vortx.android.engine.VortxServer.protectedRuntime != null &&
+            val repair = com.vortx.android.usenet.RepairOptIn.local.state.collectAsStateWithLifecycle().value
+            if (com.vortx.android.usenet.RepairOptIn.local.current(repair) &&
                 source.isUsenet && !source.isTorrent && !source.communityJsTransport &&
                 source.sourceInstallation?.usenetRouteSlot != null && source.usenetServers.isEmpty() &&
                 source.usenetUrls.singleOrNull()?.startsWith("https://") == true &&

@@ -175,54 +175,6 @@ internal class ProtectedNzbRuntime(
         fun mediaCurrent() = published === this && valid()
         fun readable() = !quarantined && forgetting == null && mediaCurrent()
 
-        @Volatile private var recoveryEpoch = Any()
-        fun recoveryWitness(): () -> Boolean {
-            val stamp = recoveryEpoch
-            return { recoveryEpoch === stamp && owner.launch.downloadRecovery && owner.launch.selectedGapBytes &&
-                readable() && admitted() && recoveryEpoch === stamp }
-        }
-
-        /** One strict selection on the complete saved, unmetered TLS list. No cloud,
-         * add-on provider, alternate mirror, pattern retry or playback fallback. */
-        suspend fun recover(
-            url: String, selection: NativeNzbTransport.Selection, input: RecoveryInput,
-            current: () -> Boolean,
-            publish: (ByteArray, String, () -> Boolean) -> Boolean,
-        ): Boolean {
-            val job = currentCoroutineContext()
-            val witness = recoveryWitness()
-            fun allowed() = job.isActive && witness() && current()
-            if (!allowed() || !input.valid() || selection.fileIdx == null && selection.fileMustInclude.isNullOrBlank() &&
-                selection.episode == null) return false
-            val servers = authority.saved()
-            if (servers.isEmpty() || servers.any { !it.startsWith("nntps://") } ||
-                NativeNzbInputs.eligibleServers(servers) != servers) return false
-            val link = java.net.URI(NativeNzbInputs.mirrors(url, emptyList()).single())
-            if (link.scheme != "https" || !NativeNzbInputs.permittedHost(link.host)) return false
-            val payload = selection.appendTo(JSONObject().put("servers", JSONArray(servers))
-                .put("nzbUrl", url).put("segmentHealth", true)).toString().toByteArray()
-            val operation = Operation(::allowed)
-            var bound = false
-            try {
-                val bytes = commands.recover(owner, payload, input, authority.disk, {
-                    operation.bind(it)
-                    bound = true
-                }, ::allowed) ?: return false
-                try {
-                    fun live() = operation.open() && allowed()
-                    if (!live()) return false
-                    val container = input.verifiedContainer(bytes) ?: return false
-                    return live() && publish(bytes, container, ::live)
-                } finally {
-                    bytes.fill(0)
-                }
-            } finally {
-                payload.fill(0)
-                if (!bound) operation.bind(null)
-                operation.close()
-            }
-        }
-
         fun observe() {
             scope.launch {
                 while (isActive && published === this@Session) {
@@ -383,7 +335,6 @@ internal class ProtectedNzbRuntime(
             val token = Any()
             synchronized(state) {
                 forgetting = token
-                recoveryEpoch = token
             }
             return {
                 if (forgetting === token && admitted() && commands.forgetMemory(owner) { forgetting === token }) {

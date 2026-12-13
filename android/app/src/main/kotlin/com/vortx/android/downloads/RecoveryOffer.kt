@@ -22,7 +22,7 @@ internal class RecoveryOffer(
     private val viewer: String,
     val url: String,
     val file: NativeNzbTransport.Selection,
-    val session: ProtectedNzbRuntime.Session,
+    val authority: ProtectedNzbRuntime.Authority,
     val selection: NativeCatalogRepository.RecoverySelection,
     val current: () -> Boolean,
 ) {
@@ -51,23 +51,29 @@ internal class RecoveryOffer(
                 it.createInputStream().use { stream -> RecoveryInput.read(stream, length) { job.isActive && current() } }
             }
         }
-        return DownloadDiscovery.run("debrid", isCurrent = { job.isActive && current() }) {
-            DownloadManager.recoverCopy(this) {
-                // Two bounded inputs, one returned buffer and room for the local index.
-                val vm = Runtime.getRuntime()
-                check(vm.maxMemory() - (vm.totalMemory() - vm.freeMemory()) >= 4L * RecoveryInput.LIMIT)
-                val raw = read(original)
-                try {
-                    RecoveryInput(raw, read(parity), digest)
-                } catch (failure: Throwable) {
-                    raw.fill(0)
-                    throw failure
+        if (!confirming.compareAndSet(false, true)) return false
+        return try {
+            DownloadDiscovery.run("debrid", isCurrent = { job.isActive && current() }) {
+                DownloadManager.recoverCopy(this) {
+                    // Two bounded inputs, one returned buffer and room for the local index.
+                    val vm = Runtime.getRuntime()
+                    check(vm.maxMemory() - (vm.totalMemory() - vm.freeMemory()) >= 4L * RecoveryInput.LIMIT)
+                    val raw = read(original)
+                    try {
+                        RecoveryInput(raw, read(parity), digest)
+                    } catch (failure: Throwable) {
+                        raw.fill(0)
+                        throw failure
+                    }
                 }
-            }
-        } == true
+            } == true
+        } finally {
+            confirming.set(false)
+        }
     }
 
     companion object {
+        private val confirming = AtomicBoolean()
         private val localProviders = setOf("com.android.externalstorage.documents", "com.android.providers.downloads.documents")
     }
 }

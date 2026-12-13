@@ -1827,7 +1827,7 @@ fun VortXApp(
 
         if (showUsenetServers) {
             BackHandler { showUsenetServers = false }
-            ConfiguredUsenetServersSettingsScreen(onBack = { showUsenetServers = false })
+            ConfiguredUsenetServersSettingsScreen(onBack = { showUsenetServers = false }, showDownloadRepair = true)
             return@VortXTheme
         }
 

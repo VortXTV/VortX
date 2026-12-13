@@ -251,6 +251,7 @@ class UsenetReleaseMemory(
 
     /** The viewer's "Forget remembered releases". */
     fun forgetAll() = synchronized(lock) {
+        RepairOptIn.local.revoke()
         mutate { current, _ -> State(owner = current.owner) }
         changeEngine { Engine(generation = it.generation + 1) }
     }

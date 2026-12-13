@@ -54,9 +54,11 @@ internal fun ConfiguredNzbIndexerSettingsScreen(onBack: () -> Unit, modifier: Mo
 }
 
 @Composable
-internal fun ConfiguredUsenetServersSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ConfiguredUsenetServersSettingsScreen(
+    onBack: () -> Unit, modifier: Modifier = Modifier, showDownloadRepair: Boolean = false,
+) {
     val context = LocalContext.current.applicationContext
     val keys = remember(context) { DebridKeys(context) }
     val store = remember(keys) { UsenetProviderStore(context, keys::readDownloadOwner, keys::mutateCurrentUsenetOwner) }
-    UsenetServersSettingsScreen(store = store, onBack = onBack, modifier = modifier)
+    UsenetServersSettingsScreen(store = store, onBack = onBack, modifier = modifier, showDownloadRepair = showDownloadRepair)
 }

@@ -363,12 +363,12 @@ object DownloadManager {
             activeGenerations[id] = generation
         }
         return try {
-            readInput().use { input ->
-                offer.session.recover(offer.url, offer.file, input, offer.current) { bytes, extension, live ->
-                    val row = offer.row(id, extension, bytes.size.toLong(), input.digest)
-                    publishRecovery(row, bytes, offer.selection.admit) {
-                        live() && synchronized(lock) { activeGenerations[id] == generation }
-                    }
+            com.vortx.android.usenet.DownloadRecoveryRuntime.local.repair(
+                offer.authority, offer.url, offer.file, readInput, offer.current,
+            ) { bytes, extension, digest, live ->
+                val row = offer.row(id, extension, bytes.size.toLong(), digest)
+                publishRecovery(row, bytes, offer.selection.admit) {
+                    live() && synchronized(lock) { activeGenerations[id] == generation }
                 }
             }
         } finally {

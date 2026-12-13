@@ -126,6 +126,7 @@ internal class UsenetProviderStore(
                     val saved = store.set(mapOf(storageKey(owner) to next.toJson().toString()))
                     if (saved) {
                         bump(owner)
+                        RepairOptIn.local.revoke()
                         com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
                         // A new or edited provider may carry a release the old ones were missing.
                         if (UsenetReleaseMemory.providersAddedOrChanged(releaseIdentities(previous), releaseIdentities(next.servers))) {
@@ -181,7 +182,7 @@ internal class UsenetProviderStore(
     private fun storageKey(owner: DebridOwnerToken): String = UsenetCredentialOwnerPolicy.storageKey(PREFIX, owner)
     private fun releaseIdentities(servers: List<UsenetProviderServer>): List<String> = servers.filter { it.enabled }
         .map { UsenetReleaseMemory.providerIdentity(it.host, it.port, it.username, it.useSSL) }
-    internal fun revision(owner: DebridOwnerToken): Long = revisions.getOrPut(storageKey(owner)) { AtomicLong() }.get()
+    internal fun revision(owner: DebridOwnerToken): Long = currentRevision(owner)
     private fun bump(owner: DebridOwnerToken) { revisions.getOrPut(storageKey(owner)) { AtomicLong() }.incrementAndGet() }
 
     companion object {
@@ -190,6 +191,9 @@ internal class UsenetProviderStore(
         const val PLAIN_FALLBACK_FILE = "${ENCRYPTED_FILE}_plain"
         const val PREFIX = "vortx.usenet.provider."
         private val revisions = ConcurrentHashMap<String, AtomicLong>()
+        /** A revision check must not open or recover encrypted credentials. */
+        internal fun currentRevision(owner: DebridOwnerToken): Long =
+            revisions[UsenetCredentialOwnerPolicy.storageKey(PREFIX, owner)]?.get() ?: 0L
         private val locks = ConcurrentHashMap<String, Any>()
         private fun lock(owner: DebridOwnerToken): Any = locks.getOrPut("$PREFIX${owner.scope.storageSuffix}") { Any() }
     }

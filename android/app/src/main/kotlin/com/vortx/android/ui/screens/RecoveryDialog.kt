@@ -14,6 +14,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +22,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.downloads.RecoveryOffer
 import com.vortx.android.usenet.RecoveryInput
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +42,19 @@ internal fun RecoveryDialog(
     var parity by remember { mutableStateOf<Uri?>(null) }
     var hash by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // The document picker can pause this screen before confirmation. Afterwards any
+    // foreground loss is terminal, even if the same screen immediately resumes.
+    DisposableEffect(offer, lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (busy && (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP)) dismiss()
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            if (busy) dismiss()
+        }
+    }
     var error by remember { mutableStateOf<String?>(null) }
     val chooseRaw = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == Activity.RESULT_OK && !busy) raw = it.data?.data
@@ -96,7 +113,7 @@ internal fun RecoveryDialog(
                 onClick = {
                     val video = raw ?: return@TextButton
                     val packets = parity ?: return@TextButton
-                    if (!busy) {
+                    if (!busy && lifecycle.currentState == Lifecycle.State.RESUMED) {
                         busy = true
                         scope.launch { confirm(video, packets, hash) }
                     }
