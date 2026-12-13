@@ -400,6 +400,7 @@ async function refreshStreams(): Promise<boolean> {
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
   disarmLinkFocus();
+  removePageStatus();
   trailerAbort?.abort();
   trailerAbort = null;
   state = null;
@@ -745,7 +746,7 @@ function refreshPrimaryWords(): void {
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
   if (state.bingeHeld && !state.streamsLoading) {
-    return `<p class="stream-note" role="status">${BINGE_HELD_NOTE}</p>`;
+    return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
   }
   const settings = getSettings();
   const top = best(groups, settings.sourceOrder, shownReleases(), settings.preferKeywords);
@@ -1161,7 +1162,7 @@ function closeTrailer(): void {
 async function playStream(stream: Stream, how: PlayHow = "viewer"): Promise<void> {
   const owner = state;
   if (owner?.bingeHeld) {
-    owner.bingeHeld = false;
+    liftBingeHold(owner);
     render();
   }
   const groupsAtPlay = owner?.groups;
@@ -1352,8 +1353,8 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string): Promis
 }
 
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
- *  watched, nothing starts: the player gives way to the episode's sources and a note, and on the TV the remote
- *  lands on the first source. With no sources at all the page shows that as usual. */
+ *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
+ *  lands on the first source, and the note is read out once. With no sources at all the page shows that as usual. */
 async function playNextPick(owner: DetailState): Promise<void> {
   if (state !== owner) return;
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
@@ -1365,6 +1366,65 @@ async function playNextPick(owner: DetailState): Promise<void> {
   owner.bingeHeld = true;
   owner.showAllSources = true;
   renderFocusing({ action: "play-stream" });
+  // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
+  if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
+  announceOnPage(BINGE_HELD_NOTE);
+}
+
+/** The next episode is no longer held: its note leaves the page, and the read-out a screen reader could still
+ *  find goes with it. */
+function liftBingeHold(s: DetailState): void {
+  if (!s.bingeHeld) return;
+  s.bingeHeld = false;
+  clearPageStatus();
+}
+
+// A polite status region kept outside the page's markup, which every draw replaces: a note set here is read out once,
+// as a change (a region that arrives with its text already in it is commonly skipped), and never again on a redraw.
+let pageStatus: HTMLElement | null = null;
+let pageStatusTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** How long after the region is emptied its text is set, so even the same note twice is read as a change. */
+const PAGE_STATUS_DELAY_MS = 100;
+
+/** Read `message` out through the page's status region. */
+function announceOnPage(message: string): void {
+  clearPageStatus();
+  const region = pageStatus?.isConnected ? pageStatus : addPageStatus();
+  pageStatusTimer = setTimeout(() => {
+    pageStatusTimer = null;
+    region.textContent = message;
+  }, PAGE_STATUS_DELAY_MS);
+}
+
+function addPageStatus(): HTMLElement {
+  const region = document.createElement("div");
+  region.setAttribute("role", "status");
+  region.setAttribute("aria-live", "polite");
+  Object.assign(region.style, {
+    position: "absolute",
+    width: "1px",
+    height: "1px",
+    overflow: "hidden",
+    clipPath: "inset(50%)",
+    whiteSpace: "nowrap",
+  });
+  document.body.appendChild(region);
+  pageStatus = region;
+  return region;
+}
+
+/** Empty the page's status region, and drop a read-out still waiting for its beat. */
+function clearPageStatus(): void {
+  if (pageStatusTimer !== null) clearTimeout(pageStatusTimer);
+  pageStatusTimer = null;
+  if (pageStatus) pageStatus.textContent = "";
+}
+
+function removePageStatus(): void {
+  clearPageStatus();
+  pageStatus?.remove();
+  pageStatus = null;
 }
 
 /** Open an episode by id and play it on its own (the player's Next Episode action and its end of episode). Mirrors
@@ -1381,7 +1441,7 @@ async function playEpisodeById(videoId: string): Promise<void> {
   owner.sourceFilter = null;
   owner.pickerOpen = false;
   owner.pickerTier = null;
-  owner.bingeHeld = false;
+  liftBingeHold(owner);
   resetListSession(owner);
   if (!usePreparedStreams(owner, episode.id)) {
     render();
@@ -1458,7 +1518,7 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   state.sourceFilter = null;
   state.pickerOpen = false;
   state.pickerTier = null;
-  state.bingeHeld = false;
+  liftBingeHold(state);
   resetListSession(state);
   render();
   await loadStreams(state.type, episode.id);
@@ -1471,7 +1531,7 @@ async function closeEpisode(): Promise<boolean> {
   state.openEpisode = null;
   state.groups = [];
   state.streamsLoading = false;
-  state.bingeHeld = false;
+  liftBingeHold(state);
   state.sourcePage = 0;
   state.showAllSources = false;
   state.sourceFilter = null;
