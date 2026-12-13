@@ -143,6 +143,10 @@ test("channel numbers are list positions and typing is ready as soon as it can b
   assert.equal(entry.digits, "2");
   assert.equal(LiveNumberEntry.type(entry, 1, NOW + 400, 25).ready, 21);
   assert.equal(LiveNumberEntry.type(LiveNumberEntry.empty, 3, NOW, 25).ready, 3);
+  const twenty = LiveNumberEntry.type(LiveNumberEntry.empty, 2, NOW, 20);
+  assert.equal(twenty.ready, null, "with exactly 20 channels a 2 waits, because 20 is still a channel");
+  assert.equal(LiveNumberEntry.type(twenty.entry, 0, NOW + 400, 20).ready, 20, "and the 0 that makes 20 is ready at once");
+  assert.equal(LiveNumberEntry.type(LiveNumberEntry.empty, 3, NOW, 20).ready, 3);
 
   entry = LiveNumberEntry.type(LiveNumberEntry.empty, 1, NOW, 250).entry;
   assert.equal(LiveNumberEntry.isDue(entry, NOW + 1_000), false);
@@ -247,6 +251,33 @@ test("the store keeps each profile's channels under its own keys", () => {
   stop();
   prefs.toggleFavourite("tv|3");
   assert.equal(changes, 8, "no calls after unsubscribing (three edits, two profile switches, a recent, a reminder set and dismissed)");
+});
+
+test("taking out the last favourite or the last reminder leaves no key behind", () => {
+  const storage = new MemoryStorage();
+  const prefs = new LivePrefs(storage, "A", NOW);
+  prefs.toggleFavourite("tv|1");
+  assert.equal(storage.values.get("vortx.live.favorites.A"), '["tv|1"]');
+  prefs.toggleFavourite("tv|1");
+  assert.deepEqual(prefs.favourites, []);
+  assert.equal(storage.values.has("vortx.live.favorites.A"), false);
+  const reminder = { channelKey: "tv|1", channelName: "One", title: "News", start: NOW + 10 * MINUTE, end: NOW + 70 * MINUTE };
+  prefs.toggleReminder(reminder, NOW);
+  prefs.toggleReminder(reminder, NOW);
+  assert.equal(storage.values.has("vortx.live.reminders.A"), false, "toggling the last reminder off leaves no key");
+});
+
+test("a reminder's Watch opens the channel first and only then uses the reminder up", () => {
+  const storage = new MemoryStorage();
+  const prefs = new LivePrefs(storage, "A", NOW);
+  const reminder = { channelKey: "tv|1", channelName: "One", title: "News", start: NOW + 10 * MINUTE, end: NOW + 70 * MINUTE };
+  prefs.toggleReminder(reminder, NOW);
+  assert.equal(prefs.watchReminder(reminder, () => undefined), null, "a channel that is not listed right now opens nothing");
+  assert.equal(prefs.hasReminder("tv|1", reminder.start), true, "and the reminder is kept");
+  const one = channel("1", "One");
+  assert.equal(prefs.watchReminder(reminder, (key) => (key === "tv|1" ? one : undefined)), one, "a listed channel opens");
+  assert.equal(prefs.hasReminder("tv|1", reminder.start), false, "and the reminder is done");
+  assert.equal(storage.values.has("vortx.live.reminders.A"), false);
 });
 
 test("a storage that throws (private mode, full quota) never breaks Live TV", () => {
