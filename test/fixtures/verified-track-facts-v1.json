@@ -23,6 +23,7 @@
     { "raw": "eng", "canonical": "en" },
     { "raw": "en", "canonical": "en" },
     { "raw": "en-US", "canonical": "en" },
+    { "raw": "zh-Hant-TW", "canonical": "zh" },
     { "raw": "pt_BR", "canonical": "pt" },
     { "raw": " ES ", "canonical": "es" },
     { "raw": "fre", "canonical": "fr" },
@@ -34,6 +35,12 @@
     { "raw": "unknown", "canonical": null },
     { "raw": "mul", "canonical": null },
     { "raw": "zxx", "canonical": null },
+    { "raw": "german", "canonical": null },
+    { "raw": "Spanish", "canonical": null },
+    { "raw": "chinese", "canonical": null },
+    { "raw": "Undetermined", "canonical": null },
+    { "raw": "english-US", "canonical": null },
+    { "raw": "e1", "canonical": null },
     { "raw": "", "canonical": null },
     { "raw": "   ", "canonical": null },
     { "raw": null, "canonical": null }
@@ -361,7 +368,8 @@
     }
   ],
   "eviction": {
-    "id": "the least recently played file goes first, and a reading with nothing usable changes nothing",
+    "id": "the least recently played file goes first, equal times keep the lower key, and a reading with nothing usable changes nothing",
+    "about": "At 900 the two oldest files were both played at 700, so the lower key (bt:0123...:1) stays and the higher key (nzb:...) goes. The empty reading comes last so a file it wrongly put back would show in kept.",
     "capacity": 3,
     "reading": { "audio": [{ "language": "eng", "channels": 2, "immersive": null }], "subtitles": [], "dolbyVisionProfile": null },
     "empty": { "audio": [], "subtitles": ["und"], "dolbyVisionProfile": null },
@@ -371,12 +379,16 @@
       { "key": "nzb:d41d8cd98f00b204e9800998ecf8427e", "at": 300 },
       { "key": "bt:0123456789abcdef0123456789abcdef01234567:1", "at": 400 },
       { "key": "bt:fedcba9876543210fedcba9876543210fedcba98:0", "at": 500 },
-      { "key": "bt:0123456789abcdef0123456789abcdef01234567:2", "at": 600, "empty": true }
+      { "key": "bt:0123456789abcdef0123456789abcdef01234567:1", "at": 700 },
+      { "key": "nzb:d41d8cd98f00b204e9800998ecf8427e", "at": 700 },
+      { "key": "bt:fedcba9876543210fedcba9876543210fedcba98:1", "at": 800 },
+      { "key": "bt:fedcba9876543210fedcba9876543210fedcba98:0", "at": 900 },
+      { "key": "bt:0123456789abcdef0123456789abcdef01234567:2", "at": 1000, "empty": true }
     ],
     "kept": [
       "bt:0123456789abcdef0123456789abcdef01234567:1",
       "bt:fedcba9876543210fedcba9876543210fedcba98:0",
-      "nzb:d41d8cd98f00b204e9800998ecf8427e"
+      "bt:fedcba9876543210fedcba9876543210fedcba98:1"
     ]
   },
   "saved": {
