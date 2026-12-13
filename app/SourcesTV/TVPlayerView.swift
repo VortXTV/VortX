@@ -626,8 +626,8 @@ struct TVPlayerView: View {
     @State private var skipEditStart: Double = 0       // segment start, seconds; Left/Right adjust, Select = playhead
     @State private var skipEditEnd: Double = 30        // segment end, seconds
     @State private var skipEditSubmitting = false
-    @State private var skipEditDone = false            // true once the current segment posted (shows the success row)
-    @State private var skipEditError: String?          // last submit failure message, shown inline
+    @State private var skipEditor: SkipDBClient.Editor?
+    @State private var skipEditReport: SkipDBClient.Report?
     @State private var skipEditSubmittedKeys: Set<String> = []   // imdb:S:E:type already submitted this session
     // Time-row adjust acceleration, mirroring the scrubber's press-repeat ramp (10s → 75s on a hold).
     @State private var skipEditStep = 10.0
@@ -3697,8 +3697,10 @@ struct TVPlayerView: View {
         skipEditStart = max(0, snapped)
         skipEditEnd = min(snapped + 30, duration > 0 ? duration : snapped + 60)
         skipEditType = .intro
-        skipEditDone = false
-        skipEditError = nil
+        guard let load = coordinator.player?.activeLoadToken, let meta = curMeta else { return }
+        skipEditor = .init(meta: meta, load: load, session: playbackSessionID,
+                           sourceGeneration: sourceSwitchGeneration, episodeGeneration: episodeSwitchGeneration)
+        skipEditReport = nil
         skipEditSubmitting = false
         skipEditStep = 10
         openPanel(.skipEditor)
@@ -4400,42 +4402,55 @@ struct TVPlayerView: View {
     /// (Left/Right adjust, Select snaps to the playhead), then a Submit row that reflects in-flight /
     /// success / error / already-submitted state. A previously-submitted type shows a check in its row.
     private func skipEditorRows() -> [OptionRow] {
-        guard let m = curMeta else { return [OptionRow(label: "Unavailable for this title", isHeader: true)] }
+        guard let m = curMeta, let editor = skipEditor, ownsSkipEditor(editor) else {
+            return [OptionRow(label: "Reopen the editor for this source.", isHeader: true, isStatus: true),
+                    OptionRow(label: "Close") { closePanel() }]
+        }
+        let edit = skipSubmission(m)
         let key = skipSubmitKey(m, type: skipEditType)
         let already = skipEditSubmittedKeys.contains(key)
         let segLen = max(0, skipEditEnd - skipEditStart)
 
         var rows: [OptionRow] = [OptionRow(label: "Type", isHeader: true)]
-        for t in SkipDBSubmitView.SegmentType.allCases {
+        for t in SkipDBSubmitView.SegmentType.available(in: m.type) {
             let tKey = skipSubmitKey(m, type: t)
             rows.append(OptionRow(label: t.label, detail: skipEditSubmittedKeys.contains(tKey) ? "submitted" : "",
-                                  isSelected: skipEditType == t) {
-                guard skipEditType != t else { return }
+                                  isSelected: skipEditType == t, isEnabled: !skipEditSubmitting) {
+                guard !skipEditSubmitting, skipEditType != t else { return }
                 skipEditType = t
-                skipEditDone = false
-                skipEditError = nil
+                skipEditReport = nil
             })
         }
 
         rows.append(OptionRow(label: "Times", isHeader: true))
-        rows.append(OptionRow(label: "Start", detail: timeString(skipEditStart),
-                              skipField: .start) { skipEditStart = max(0, (currentTime * 2).rounded() / 2) })
-        rows.append(OptionRow(label: "End", detail: timeString(skipEditEnd),
-                              skipField: .end) { skipEditEnd = max((currentTime * 2).rounded() / 2, skipEditStart + 0.5) })
+        rows.append(OptionRow(label: "Start", detail: timeString(skipEditStart), isEnabled: !skipEditSubmitting,
+                              skipField: .start) {
+            guard !skipEditSubmitting else { return }
+            skipEditStart = max(0, (currentTime * 2).rounded() / 2)
+            skipEditReport = nil
+        })
+        rows.append(OptionRow(label: "End", detail: timeString(skipEditEnd), isEnabled: !skipEditSubmitting,
+                              skipField: .end) {
+            guard !skipEditSubmitting else { return }
+            skipEditEnd = max((currentTime * 2).rounded() / 2, skipEditStart + 0.5)
+            skipEditReport = nil
+        })
         rows.append(OptionRow(label: "Length", detail: String(format: "%.1fs", segLen), isHeader: true))
 
-        rows.append(OptionRow(label: "Submit", isHeader: true))
-        if skipEditSubmitting {
-            rows.append(OptionRow(label: "Submitting…"))
-        } else if skipEditDone {
-            rows.append(OptionRow(label: "Submitted. Thank you", isSelected: true))
-        } else if already {
-            rows.append(OptionRow(label: "Resubmit this \(skipEditType.label.lowercased())") { submitSkipEditor(meta: m) })
+        if let report = skipEditReport {
+            for receipt in report.receipts {
+                rows.append(OptionRow(label: receipt.line, isHeader: true, isStatus: true))
+            }
+            rows.append(OptionRow(accessibilityID: "skip.confirm", label: "Done") { closePanel() })
+        } else if let issue = edit.issue {
+            rows.append(OptionRow(label: issue, isHeader: true, isStatus: true))
         } else {
-            rows.append(OptionRow(label: "Submit \(skipEditType.label.lowercased())") { submitSkipEditor(meta: m) })
-        }
-        if let err = skipEditError {
-            rows.append(OptionRow(label: err, isHeader: true))
+            rows.append(OptionRow(label: editor.destinations.summary(for: edit), isHeader: true, isStatus: true))
+            let action = already ? "Resubmit" : "Submit"
+            let label = skipEditSubmitting ? "Submitting…" : "\(action) \(skipEditType.label.lowercased())"
+            rows.append(OptionRow(accessibilityID: "skip.confirm", label: label) {
+                submitSkipEditor(meta: m, editor: editor)
+            })
         }
         return rows
     }
@@ -4449,6 +4464,7 @@ struct TVPlayerView: View {
     /// (fine 10s taps, growing to 75s on a hold) so crossing a long film takes a few presses, not dozens.
     /// Clamped so Start stays >= 0 and End stays > Start; both within the file duration when it is known.
     private func adjustSkipTime(_ field: SkipField, _ dir: Int) {
+        guard !skipEditSubmitting, let editor = skipEditor, ownsSkipEditor(editor) else { return }
         let now = Date().timeIntervalSinceReferenceDate
         if now - skipEditLastAdjustAt < 0.4, dir == skipEditLastDir {
             skipEditStep = min(skipEditStep + 6, 75)
@@ -4465,8 +4481,7 @@ struct TVPlayerView: View {
         case .end:
             skipEditEnd = min(max(skipEditStart + 0.5, skipEditEnd + delta), upper)
         }
-        skipEditDone = false
-        skipEditError = nil
+        skipEditReport = nil
         // Preview the new boundary under the playhead so the user sees where it lands, like the scrubber.
         let target = field == .start ? skipEditStart : skipEditEnd
         cancelPendingLibmpvResumeForUserSeek()
@@ -4476,41 +4491,44 @@ struct TVPlayerView: View {
         scheduleHide()
     }
 
-    /// Submit the edited segment. Reuses SkipDBClient.submit (keyless skip.vortx.tv, plus skipdb.tv /
-    /// custom provider when keyed) exactly like the iOS editor; on success it invalidates the cache and
-    /// re-fetches so the new span shows on the scrubber. The panel stays open to show the result.
-    private func submitSkipEditor(meta: PlaybackMeta) {
-        guard !skipEditSubmitting else { return }
-        skipEditSubmitting = true
-        skipEditError = nil
-        skipEditDone = false
-        if showOptions { refreshPanelRowsPreservingAccessibilityFocus() }
-        let req = SkipDBClient.SubmitRequest(
-            imdb_id: meta.libraryId,
-            season: meta.season,
-            episode: meta.episode,
-            segment_type: skipEditType.rawValue,
-            start_ms: Int(skipEditStart * 1000),
-            end_ms: Int(skipEditEnd * 1000),
-            duration_ms: SkipEditPolicy.submissionDurationMs(
-                playerDurationSeconds: duration,
-                fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds)
-        )
+    private func ownsSkipEditor(_ editor: SkipDBClient.Editor) -> Bool {
+        skipEditor?.id == editor.id && !leftPlayback && !isCurrentLiveStream && !isTrailer
+            && !hasUncommittedIssuedMedia && !persistenceBlockedForExit && pendingAdvance == nil && supersededAdvance == nil
+            && assetSanityAttempt.isAccepted(owner: editor.load)
+            && curMeta == editor.meta && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            && editor.owns(load: coordinator.player?.activeLoadToken, session: playbackSessionID,
+                           sourceGeneration: sourceSwitchGeneration, episodeGeneration: episodeSwitchGeneration)
+    }
+
+    private func skipSubmission(_ meta: PlaybackMeta) -> SkipEditPolicy.Submission {
+        .init(mediaType: meta.type, imdbId: meta.libraryId, season: meta.season, episode: meta.episode,
+              kind: skipEditType.rawValue, startSeconds: skipEditStart, endSeconds: skipEditEnd,
+              durationMs: SkipEditPolicy.submissionDurationMs(playerDurationSeconds: duration,
+                  fallbackRuntimeSeconds: skipSubmissionFallbackRuntimeSeconds))
+    }
+
+    private func submitSkipEditor(meta: PlaybackMeta, editor: SkipDBClient.Editor) {
+        let current: @MainActor () -> Bool = { showOptions && panelKind == .skipEditor && ownsSkipEditor(editor) }
+        let edit = skipSubmission(meta)
+        guard !skipEditSubmitting, skipEditReport == nil, current(), edit.issue == nil else { return }
+        let cut = duration
         let key = skipSubmitKey(meta, type: skipEditType)
+        skipEditSubmitting = true
+        refreshPanelRowsPreservingAccessibilityFocus()
         Task { @MainActor in
-            do {
-                try await SkipDBClient.submit(req)
+            let report = await SkipDBClient.submit(edit, to: editor.destinations, current: current)
+            guard current() else { return }
+            if report.stored {
                 await SkipDBClient.invalidateCache(imdbId: meta.libraryId, season: meta.season,
-                                                   episode: meta.episode, durationSeconds: duration)
+                                                   episode: meta.episode, durationSeconds: cut)
+                guard current() else { return }
                 skipEditSubmittedKeys.insert(key)
-                skipEditDone = true
-                invalidateSkipLookup()        // force a re-fetch so the submitted span resolves onto the bar
+                invalidateSkipLookup()
                 fetchSkipTimestamps()
-            } catch {
-                skipEditError = error.localizedDescription
             }
+            skipEditReport = report
             skipEditSubmitting = false
-            if showOptions { refreshPanelRowsPreservingAccessibilityFocus() }
+            refreshPanelRowsPreservingAccessibilityFocus()
         }
     }
 

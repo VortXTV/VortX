@@ -9,7 +9,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -24,9 +26,28 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vortx.android.model.Playable
 import com.vortx.android.player.formatTime
 import com.vortx.android.skip.SkipDBClient
 import kotlinx.coroutines.launch
+
+/**
+ * The external scrobble ref drops season zero. Recover a special only when the mounted video ID proves
+ * that exact title and episode. A zero in catalog metadata alone may be a default for a missing season.
+ */
+internal fun skipSubmissionSeason(playable: Playable): Int? {
+    val ref = playable.mediaRef ?: return null
+    if (!ref.isSeries || ref.season != null) return ref.season
+    val imdb = ref.imdb ?: return null
+    val episode = ref.episode ?: return null
+    val special = "$imdb:0:$episode"
+    val context = playable.playbackContext
+    if ((playable.watchPartyVideoId ?: context?.videoId) != special) return null
+    if (context != null && (context.type != "series" || context.contentId != imdb || context.videoId != special ||
+            (context.season != null && context.season != 0) || (context.episode != null && context.episode != episode))
+    ) return null
+    return 0
+}
 
 /**
  * The in-player "contribute a skip time" editor, the Android analogue of Apple `SkipDBSubmitView`. Captures
@@ -39,52 +60,46 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun SkipSubmitEditor(
+    isSeries: Boolean,
     imdbId: String,
     season: Int?,
     episode: Int?,
     currentPositionMs: Long,
     durationMs: Long,
     emberAccent: Color,
+    current: () -> Boolean,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val upper = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+    val upper = if (durationMs > 0L) minOf(durationMs, Int.MAX_VALUE.toLong()) else Int.MAX_VALUE.toLong()
+    val destinations = remember { SkipDBClient.Destinations.configured() }
 
     var kind by remember { mutableStateOf(SkipKind.INTRO) }
     var startMs by remember { mutableStateOf(currentPositionMs.coerceIn(0L, upper)) }
-    var endMs by remember { mutableStateOf((currentPositionMs + DEFAULT_SPAN_MS).coerceIn(0L, upper)) }
+    var endMs by remember { mutableStateOf((startMs + DEFAULT_SPAN_MS).coerceAtMost(upper)) }
     var submitting by remember { mutableStateOf(false) }
-    var errorText by remember { mutableStateOf<String?>(null) }
-    var done by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf<SkipDBClient.Report?>(null) }
 
     fun nudge(target: Boolean, deltaMs: Long) {
         if (target) startMs = (startMs + deltaMs).coerceIn(0L, upper)
         else endMs = (endMs + deltaMs).coerceIn(0L, upper)
     }
 
-    val valid = endMs > startMs && !submitting
+    val edit = SkipEditPolicy.Submission(isSeries, imdbId, season, episode, kind.wire, startMs, endMs, durationMs.takeIf { it > 0 })
+    val issue = edit.issue
 
     fun submit() {
-        errorText = null
+        if (submitting || report != null || issue != null || !current()) return
         submitting = true
         scope.launch {
-            val durationMsInt = SkipEditPolicy.submissionDurationMs(durationMs / 1000.0, null)
-            val result = runCatching {
-                SkipDBClient.submit(
-                    SkipDBClient.SubmitRequest(
-                        imdbId = imdbId,
-                        season = season,
-                        episode = episode,
-                        segmentType = kind.wire,
-                        startMs = startMs.toInt(),
-                        endMs = endMs.toInt(),
-                        durationMs = durationMsInt,
-                    ),
-                )
+            val result = SkipDBClient.submit(edit, destinations, current)
+            if (!current()) return@launch
+            if (result.stored) {
                 SkipDBClient.invalidateCache(imdbId, season, episode, durationMs / 1000.0)
+                if (!current()) return@launch
             }
+            report = result
             submitting = false
-            result.onSuccess { done = true }.onFailure { errorText = it.message ?: "Submission failed." }
         }
     }
 
@@ -100,6 +115,7 @@ fun SkipSubmitEditor(
                 .fillMaxWidth(0.92f)
                 .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF15171B))
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp)
                 // Swallow taps so a click inside the panel does not dismiss via the scrim.
                 .clickable(enabled = false, onClick = {}),
@@ -107,16 +123,21 @@ fun SkipSubmitEditor(
         ) {
             Text("Contribute a skip time", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
 
-            if (done) {
-                Text("Thanks. Your skip time was submitted.", color = Color.White, fontSize = 14.sp)
+            report?.let {
+                Text(it.message, color = Color.White, fontSize = 14.sp)
                 PanelButton("Done", emberAccent, filled = true) { onDismiss() }
+                return@Column
+            }
+            if (submitting) {
+                Text("Submitting…", color = Color.White, fontSize = 14.sp)
+                PanelButton("Close", emberAccent, filled = false) { onDismiss() }
                 return@Column
             }
 
             // Segment kind picker.
             Text("Segment", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SkipKind.entries.forEach { candidate ->
+                SkipKind.entries.filter { isSeries || it != SkipKind.RECAP }.forEach { candidate ->
                     val selected = kind == candidate
                     Text(
                         text = candidate.label,
@@ -135,14 +156,15 @@ fun SkipSubmitEditor(
             TimeRow("Start", startMs, emberAccent, onNudge = { nudge(true, it) }, onNow = { startMs = currentPositionMs.coerceIn(0L, upper) })
             TimeRow("End", endMs, emberAccent, onNudge = { nudge(false, it) }, onNow = { endMs = currentPositionMs.coerceIn(0L, upper) })
 
-            errorText?.let { Text(it, color = Color(0xFFE0803F), fontSize = 13.sp) }
-            if (endMs <= startMs) {
-                Text("End must be after start.", color = Color(0xFFE0803F), fontSize = 12.sp)
+            if (issue != null) {
+                Text(issue, color = Color(0xFFE0803F), fontSize = 13.sp)
+            } else {
+                Text(destinations.summary(edit), color = Color.White, fontSize = 13.sp)
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 PanelButton("Cancel", emberAccent, filled = false, modifier = Modifier) { onDismiss() }
-                PanelButton(if (submitting) "Submitting..." else "Submit", emberAccent, filled = true, enabled = valid) { submit() }
+                PanelButton("Submit", emberAccent, filled = true, enabled = issue == null) { submit() }
             }
         }
     }

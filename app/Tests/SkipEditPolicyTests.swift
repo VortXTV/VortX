@@ -89,6 +89,31 @@ check("dur: no duration and a non-positive fallback yields nil",
 check("dur: no duration and a non-finite fallback yields nil",
       SkipEditPolicy.submissionDurationMs(playerDurationSeconds: 0, fallbackRuntimeSeconds: .nan) == nil)
 
+func edit(_ type: String = "movie", _ season: Int? = nil, _ episode: Int? = nil, _ kind: String = "intro",
+          _ start: Double = 0, _ end: Double = 15, _ duration: Int? = nil) -> SkipEditPolicy.Submission {
+    .init(mediaType: type, imdbId: "tt1234567", season: season, episode: episode, kind: kind,
+          startSeconds: start, endSeconds: end, durationMs: duration)
+}
+check("film and unknown runtime", edit().issue == nil)
+check("season zero is episodic", edit("series", 0, 1, "recap").issue == nil)
+check("movie recap", edit("movie", nil, nil, "recap").issue != nil)
+check("unknown media", edit("unknown").issue != nil)
+check("incomplete episode", edit("series", 1).issue != nil && edit("series").issue != nil)
+check("film with episode coordinates", edit("movie", 0, 1).issue != nil)
+check("out of range episode", edit("series", -1, 2).issue != nil && edit("series", 0, 0).issue != nil)
+check("finite and ordered times", [Double.nan, .infinity, -.infinity, -2, 15, 1e200].allSatisfy {
+    edit("movie", nil, nil, "intro", $0).issue != nil
+})
+check("honour cut end", edit("movie", nil, nil, "outro", 0, 15.001, 15000).issue != nil)
+check("compatible bounds", !edit("movie", nil, nil, "intro", 0, 4.999).compatible &&
+      edit("movie", nil, nil, "intro", 0, 5).compatible &&
+      edit("movie", nil, nil, "intro", 0, 300).compatible &&
+      !edit("movie", nil, nil, "intro", 0, 300.001).compatible &&
+      edit("movie", nil, nil, "outro", 0, 900).compatible &&
+      !edit("movie", nil, nil, "preview", 0, 900.001).compatible)
+check("no unrepresentable runtime", SkipEditPolicy.submissionDurationMs(playerDurationSeconds: 1e200, fallbackRuntimeSeconds: nil) == nil)
+check("strict identifier", !SkipEditPolicy.isSubmittableContentId("tt1234567\n") && !SkipEditPolicy.isSubmittableContentId("tt१२३४५६७"))
+
 // MARK: - captured skip time is SOURCE-relative on a resumed remux mount
 
 // A skip time captured on the AVPlayer/DV lane comes from the chrome's currentTime, which the engine reports
