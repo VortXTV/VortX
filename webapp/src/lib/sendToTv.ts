@@ -28,8 +28,10 @@ import {
   isPrintableAscii,
   isSafeInteger,
   ok,
+  ownMembers,
   randomBytes,
   refuse,
+  setMember,
   unb64url,
   utf8,
   type CanonicalValue,
@@ -132,9 +134,10 @@ function isUrl(value: unknown, schemes: readonly string[]): boolean {
 const isAsciiKey = (value: unknown, maximum: number): boolean =>
   typeof value === "string" && value.length >= 1 && value.length <= maximum && isPrintableAscii(value);
 
-function isValidItem(item: CanonicalValue): boolean {
-  if (!isPlainObject(item) || typeof item.type !== "string"
-    || !Object.prototype.hasOwnProperty.call(SEND_TO_TV_ITEM_FIELDS, item.type)) return false;
+function isValidItem(value: CanonicalValue): boolean {
+  if (!isPlainObject(value)) return false;
+  const item = ownMembers(value);
+  if (typeof item.type !== "string" || !Object.prototype.hasOwnProperty.call(SEND_TO_TV_ITEM_FIELDS, item.type)) return false;
   const shape = SEND_TO_TV_ITEM_FIELDS[item.type as ItemType];
   const present = Object.keys(item).filter((key) => key !== "type");
   if (!shape.required.every((key) => present.includes(key))) return false;
@@ -195,7 +198,7 @@ function toCanonicalItem(item: SendToTvItem): CanonicalValue | undefined {
       if (!isSubtitle || key !== "data") return undefined;
       plain.data = b64url(value);
     } else {
-      plain[key] = value as CanonicalValue;
+      setMember(plain, key, value as CanonicalValue);
     }
   }
   return plain;

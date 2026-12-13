@@ -89,6 +89,16 @@ export function isPlainObject(value: unknown): value is { [key: string]: Canonic
   return typeof value === "object" && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
 }
 
+/** Sets an own member, so a key named "__proto__" stays an ordinary member as it does on every other platform. */
+export function setMember<T>(target: { [key: string]: T }, key: string, value: T): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** A copy of the own enumerable members with no prototype, so a check never reads an inherited field. */
+export function ownMembers<T>(value: { [key: string]: T }): { [key: string]: T | undefined } {
+  return Object.assign(Object.create(null) as { [key: string]: T | undefined }, value);
+}
+
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
   let offset = 0;
@@ -242,7 +252,7 @@ class CanonicalParser {
       this.position += 1;
       const member = this.value(depth);
       if (member === undefined) return undefined;
-      out[key] = member;
+      setMember(out, key, member);
       const next = this.bytes[this.position];
       this.position += 1;
       if (next === 0x7d) return out;

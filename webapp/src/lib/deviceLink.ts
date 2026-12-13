@@ -27,6 +27,7 @@ import {
   isSafeInteger,
   MAX_SAFE_INTEGER,
   ok,
+  ownMembers,
   randomBytes,
   refuse,
   sha256,
@@ -189,7 +190,8 @@ export function nextSequence(previous: number, nowMs: number): number | null {
 const isToken = (value: unknown, maximum: number): value is string =>
   isBoundedText(value, 1, maximum) && isPrintableAscii(value) && !value.includes('"') && !value.includes("\\");
 
-function isValidCommand(command: { [key: string]: CanonicalValue | undefined }): boolean {
+function isValidCommand(input: { [key: string]: CanonicalValue | undefined }): boolean {
+  const command = ownMembers(input);
   const type = command.type;
   if (typeof type !== "string" || !Object.prototype.hasOwnProperty.call(DEVICE_LINK_COMMAND_FIELDS, type)) return false;
   const shape = DEVICE_LINK_COMMAND_FIELDS[type as CommandType];
