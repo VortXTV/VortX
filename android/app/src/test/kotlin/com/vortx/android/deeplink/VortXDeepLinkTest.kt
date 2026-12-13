@@ -48,6 +48,52 @@ class VortXDeepLinkTest {
     }
 
     @Test
+    fun `scheme and host compare without regard to case like every other twin`() {
+        // The manifest filter still only admits the lowercase form; another app's explicit Intent may not.
+        assertEquals(VortXDeepLink(MediaType.MOVIE, "tt1"), VortXDeepLinks.parse("VORTX://open?type=movie&id=tt1"))
+        assertEquals(VortXDeepLink(MediaType.MOVIE, "tt1"), VortXDeepLinks.parse("vortx://OPEN?type=movie&id=tt1"))
+    }
+
+    @Test
+    fun `an episode time and play request survive recreation but a bad one is discarded`() {
+        val raw = "vortx://open?type=series&id=tt1&season=2&episode=3&t=90&play=1"
+        val original = DeepLinkDeliveryState()
+        val a = checkNotNull(original.consume("delivery-a", raw))
+        assertEquals(VortXDeepLink(MediaType.SERIES, "tt1", season = 2, episode = 3, startSeconds = 90, play = true), a.target)
+
+        val recreated = DeepLinkDeliveryState("delivery-a", "series", "tt1", a.sequence,
+            restoredPendingSeason = 2, restoredPendingEpisode = 3, restoredPendingSeconds = 90, restoredPendingPlay = true)
+        assertEquals(a, recreated.pendingEvent)
+        // Half an episode, or a time on a series without one, is never restored.
+        assertNull(DeepLinkDeliveryState("delivery-a", "series", "tt1", 1L, restoredPendingSeason = 2).pendingEvent)
+        assertNull(DeepLinkDeliveryState("delivery-a", "series", "tt1", 1L, restoredPendingSeconds = 90).pendingEvent)
+        assertNull(DeepLinkDeliveryState("delivery-a", "movie", "tt1", 1L,
+            restoredPendingSeason = 1, restoredPendingEpisode = 1).pendingEvent)
+    }
+
+    @Test
+    fun `a link to another episode of the same title is not a replay of the first`() {
+        val first = "vortx://open?type=series&id=tt1&season=1&episode=1"
+        val second = "vortx://open?type=series&id=tt1&season=1&episode=2"
+        val original = DeepLinkDeliveryState()
+        assertTrue(original.route("delivery-a", first, coldLaunch = true) is DeepLinkDeliveryState.IntentAdmission.Accepted)
+        val recreated = DeepLinkDeliveryState(original.consumedDeliveryId, null, null, 0L,
+            original.launchFingerprint, original.latestFingerprint)
+        assertEquals(DeepLinkDeliveryState.IntentAdmission.Replay, recreated.route("unmarked", first, coldLaunch = true))
+        assertTrue(recreated.route("unmarked-2", second, coldLaunch = true) is DeepLinkDeliveryState.IntentAdmission.Accepted)
+        // A plain title keeps the fingerprint earlier versions saved, so an update never replays a handled link.
+        val plain = DeepLinkDeliveryState()
+        plain.route("delivery-p", "vortx://open?type=movie&id=tt9", coldLaunch = true)
+        assertEquals("type:id", plainFingerprintShape(plain.launchFingerprint, "movie", "tt9"))
+    }
+
+    private fun plainFingerprintShape(fingerprint: String?, type: String, id: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest("$type:$id".toByteArray())
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        return if (digest == fingerprint) "type:id" else "changed"
+    }
+
+    @Test
     fun `first duplicate query value wins`() {
         assertEquals(
             VortXDeepLink(MediaType.MOVIE, "first"),
@@ -61,8 +107,6 @@ class VortXDeepLinkTest {
         listOf(
             null,
             "",
-            "VORTX://open?type=movie&id=tt1",
-            "vortx://OPEN?type=movie&id=tt1",
             "vortx://open?type=Movie&id=tt1",
             "https://open?type=movie&id=tt1",
             "vortx://closed?type=movie&id=tt1",
@@ -121,7 +165,8 @@ class VortXDeepLinkTest {
         val savedKeys = Regex("""outState\.put\w+\((STATE_[A-Z_]+),""").findAll(saved)
             .map { it.groupValues[1] }.toList()
         assertEquals(listOf("STATE_DELIVERY_ID", "STATE_LAUNCH_FINGERPRINT", "STATE_LATEST_FINGERPRINT",
-            "STATE_TITLE_TYPE", "STATE_TITLE_ID", "STATE_TITLE_SEQUENCE"), savedKeys)
+            "STATE_TITLE_TYPE", "STATE_TITLE_ID", "STATE_TITLE_SEQUENCE", "STATE_TITLE_SEASON", "STATE_TITLE_EPISODE",
+            "STATE_TITLE_SECONDS", "STATE_TITLE_PLAY"), savedKeys)
     }
 
     @Test
