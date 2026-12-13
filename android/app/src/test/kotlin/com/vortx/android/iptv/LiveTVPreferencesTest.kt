@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** Live TV memory, the same cases as Apple `LiveTVPreferencesTests` and the web `liveGuide.test.mjs`. */
 class LiveTVPreferencesTest {
@@ -21,7 +22,12 @@ class LiveTVPreferencesTest {
         override fun write(key: String, value: String?) {
             if (value == null) values.remove(key) else values[key] = value
         }
+        override fun clear() = values.clear()
     }
+
+    /** The store for one account that the session manager confirmed as the device owner. */
+    private fun prefs(storage: LiveTVStorage, profile: String, nowMs: Long) =
+        LiveTVPreferences(storage, profile, nowMs, owner = { "account-a" })
 
     @Test fun `favourites keep their order, toggle off and stay bounded`() {
         assertEquals("tv|1", channel("1", "One").key)
@@ -73,6 +79,12 @@ class LiveTVPreferencesTest {
         val second = entry.type(1, start + 400, 25)
         assertEquals(LiveChannelNumberEntry.Step.Ready(21), second.second)
         assertEquals(LiveChannelNumberEntry.Step.Ready(3), LiveChannelNumberEntry().type(3, start, 25).second)
+        val twenty = LiveChannelNumberEntry().type(2, start, 20)
+        assertEquals("with exactly 20 channels a 2 waits, because 20 is still a channel",
+            LiveChannelNumberEntry.Step.Waiting, twenty.second)
+        assertEquals("and the 0 that makes 20 is ready at once",
+            LiveChannelNumberEntry.Step.Ready(20), twenty.first.type(0, start, 20).second)
+        assertEquals(LiveChannelNumberEntry.Step.Ready(3), LiveChannelNumberEntry().type(3, start, 20).second)
 
         entry = LiveChannelNumberEntry().type(1, start, 250).first
         assertFalse(entry.isDue(start + 1_000))
@@ -151,13 +163,14 @@ class LiveTVPreferencesTest {
     @Test fun `the store keeps each profile's channels under its own keys`() {
         val storage = MemoryStorage()
         val now = 1_800_000_000_000L
-        val prefs = LiveTVPreferences(storage, "A", now)
+        val prefs = prefs(storage, "A", now)
         prefs.toggleFavourite("tv|1")
         prefs.recordOpened("tv|1")
         prefs.recordOpened("tv|2")
         assertTrue(prefs.isFavourite("tv|1"))
         assertEquals("tv|1", prefs.state.value.previousKey)
-        assertEquals(listOf("vortx.live.favorites.A", "vortx.live.recents.A"), storage.values.keys.sorted())
+        assertEquals(listOf("vortx.live.favorites.A", "vortx.live.recents.A"),
+            storage.values.keys.filter { it != LiveTVPreferences.OWNER_KEY }.sorted())
         assertEquals(listOf("tv|2", "tv|1"), JSONArray(storage.values["vortx.live.recents.A"]).let { a -> (0 until a.length()).map { a.getString(it) } })
 
         prefs.bind("B", now)
@@ -177,10 +190,44 @@ class LiveTVPreferencesTest {
         prefs.dismissReminder(reminder)
         assertTrue(prefs.state.value.reminders.isEmpty())
         assertNull("an empty list leaves no key behind", storage.values["vortx.live.reminders.A"])
+        prefs.toggleFavourite("tv|1")
+        assertTrue(prefs.state.value.favourites.isEmpty())
+        assertNull("taking out the last favourite leaves no key behind", storage.values["vortx.live.favorites.A"])
 
         storage.values["vortx.live.reminders.A"] = LiveReminderPolicy.encode(listOf(reminder))
-        assertTrue("a finished programme's reminder is dropped on load", LiveTVPreferences(storage, "A", now + 5_000_000).state.value.reminders.isEmpty())
+        assertTrue("a finished programme's reminder is dropped on load", prefs(storage, "A", now + 5_000_000).state.value.reminders.isEmpty())
         storage.values["vortx.live.favorites.A"] = "{broken"
-        assertTrue(LiveTVPreferences(storage, "A", now).state.value.favourites.isEmpty())
+        assertTrue(prefs(storage, "A", now).state.value.favourites.isEmpty())
+    }
+
+    @Test fun `a reminder's Watch opens the channel first and only then uses the reminder up`() {
+        val storage = MemoryStorage()
+        val now = 1_800_000_000_000L
+        val prefs = prefs(storage, "A", now)
+        val reminder = LiveReminder("tv|1", "One", "News", now + 600_000, now + 4_200_000)
+        prefs.toggleReminder(reminder, now)
+        val unlisted: String? = prefs.watchReminder(reminder) { null }
+        assertNull("a channel that is not listed right now opens nothing", unlisted)
+        assertTrue("and the reminder is kept", prefs.hasReminder("tv|1", reminder.startMs))
+        assertEquals("a listed channel opens", "One", prefs.watchReminder(reminder) { key -> "One".takeIf { key == "tv|1" } })
+        assertFalse("and the reminder is done", prefs.hasReminder("tv|1", reminder.startMs))
+        assertNull(storage.values["vortx.live.reminders.A"])
+    }
+
+    private fun read(relative: String): String = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
+        .first(File::isFile).readText()
+
+    @Test fun `every Live screen finds the reminder's channel before Watch uses the reminder up`() {
+        val dismiss = "R.string.live_dismiss"
+        val forgetsFirst = Regex("""dismissReminder\(reminder\)\s*\n\s*\S+\.let\(""")
+        for (file in listOf("ui/screens/LiveScreen.kt", "ui/screens/LiveGuideScreen.kt", "ui/tv/TvLiveScreen.kt", "ui/tv/TvLiveGuideScreen.kt")) {
+            val source = read("src/main/kotlin/com/vortx/android/$file")
+            val from = source.indexOf("LiveReminderBanner(reminder")
+            assertTrue("$file shows the reminder banner", from >= 0)
+            val banner = source.substring(from, source.indexOf(dismiss, from) + dismiss.length)
+            assertTrue("$file tells the banner whether the channel is listed", "available = " in banner)
+            assertTrue("$file opens the channel before the reminder is used up", "live.watchReminder(reminder)" in banner)
+            assertFalse("$file never forgets the reminder before its channel opens", forgetsFirst.containsMatchIn(banner))
+        }
     }
 }
