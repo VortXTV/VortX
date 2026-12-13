@@ -8,17 +8,26 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import java.util.UUID
 
 /** Shelves are actions created from the signed-in server's reply. No server path, item key,
  *  playback token or external metadata identifier is passed to navigation or saved state. */
-internal class ServerShelf(val label: String, val page: suspend (Int) -> ServerPage)
-internal class ServerPage(val rows: List<ServerRow>, val next: Int?)
+internal class ServerShelf(val label: String, val television: Boolean = false, val page: suspend (Int) -> ServerPage)
+internal class ServerPage(
+    val rows: List<ServerRow>,
+    val next: Int?,
+    val emptyMessage: String = "No available titles or folders on this page.",
+)
 internal class ServerRow(
     val title: String,
     val detail: String,
     val summary: String? = null,
     val shelves: List<ServerShelf> = emptyList(),
+    val endsAt: Instant? = null,
 )
 
 internal class ServerLibrary(
@@ -27,9 +36,11 @@ internal class ServerLibrary(
     private val admitted: () -> Boolean,
     private val refused: (Int) -> Unit,
     private val http: MediaServerHttp = MediaServerHttp(),
+    private val now: () -> Instant = { Instant.now() },
 ) {
     companion object {
         const val PAGE_SIZE = 24
+        private val guid = Regex("[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
         fun open(id: UUID, viewer: PlaybackOwnerToken, boundary: Long): ServerLibrary? {
             val snapshot = MediaServerRepository.catalogSnapshot()
@@ -58,28 +69,35 @@ internal class ServerLibrary(
 
     val shelves = when (config.kind) {
         MediaServerKind.PLEX -> listOf(shelf("Libraries") { offset -> plexSections(offset) })
-        MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> listOf(
-            shelf("Movies") { offset -> items(offset, "Movie") },
-            shelf("Series") { offset -> items(offset, "Series") },
-        )
-    }
-
-    private fun shelf(label: String, read: suspend (Int) -> ServerPage) = ServerShelf(label) { offset ->
-        withContext(Dispatchers.IO) {
-            require(offset in 0..(Int.MAX_VALUE - PAGE_SIZE))
-            check(current() && validServerField(config.apiKey))
-            val result = read(offset)
-            currentCoroutineContext().ensureActive()
-            check(current())
-            result
+        MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> buildList {
+            add(shelf("Movies") { offset -> items(offset, "Movie") })
+            add(shelf("Series") { offset -> items(offset, "Series") })
+            if (config.kind == MediaServerKind.JELLYFIN) {
+                add(tvShelf("TV guide", ::channels))
+                add(tvShelf("Recordings", ::recordings))
+            }
         }
     }
 
-    private suspend fun get(path: String, headers: Map<String, String>): JSONObject {
+    private fun shelf(label: String, television: Boolean = false, read: suspend (Int) -> ServerPage) =
+        ServerShelf(label, television) { offset ->
+            withContext(Dispatchers.IO) {
+                require(offset in 0..(Int.MAX_VALUE - PAGE_SIZE))
+                check(current() && validServerField(config.apiKey))
+                val result = read(offset)
+                currentCoroutineContext().ensureActive()
+                check(current())
+                result
+            }
+        }
+
+    private suspend fun get(path: String, headers: Map<String, String>, television: Boolean = false): JSONObject {
         val base = checkNotNull(MediaServerResolve.normalizedBase(config.baseUrl))
         val response = http.request("GET", base + path, headers, libraryCurrent = ::current)
         currentCoroutineContext().ensureActive()
         check(current())
+        // A feature-specific refusal does not revoke the connection's ordinary library access.
+        if (television && response.status == 403) throw MediaServerProviderException.Denied
         if (response.status == 401 || response.status == 403) {
             retired = true
             refused(response.status)
@@ -103,6 +121,117 @@ internal class ServerLibrary(
         }
         return ServerPage(rows, next)
     }
+
+    private fun id(value: Any?): String? = (value as? String)?.takeIf(guid::matches)
+        ?.replace("-", "")?.lowercase()?.takeUnless { it.all { c -> c == '0' } }
+
+    private suspend fun tvGet(path: String) = get(path, config.accessHeaders(), television = true)
+
+    private fun permitsDevice(policy: JSONObject): Boolean {
+        if (!policy.has("EnableAllDevices")) return !policy.has("EnabledDevices")
+        val unrestricted = policy.opt("EnableAllDevices") as? Boolean ?: return false
+        if (!policy.has("EnabledDevices")) return unrestricted
+        val devices = policy.optJSONArray("EnabledDevices") ?: return false
+        val device = config.deviceId?.takeIf(::validServerField)
+        var matched = false
+        for (index in 0 until devices.length()) {
+            val allowed = devices.opt(index) as? String ?: return false
+            if (allowed.isBlank()) return false
+            if (device == allowed) matched = true
+        }
+        return unrestricted || matched
+    }
+
+    // Verify the actual token owner and configured TV service for every explicit page, including
+    // a channel held across a permission change. Nothing is fetched when opening Movies or Series.
+    private fun tvShelf(label: String, read: suspend (Int) -> ServerPage): ServerShelf =
+        shelf(label, television = true) { offset ->
+            val denied = ServerPage(emptyList(), null, "Live TV access is unavailable for this account.")
+            val user = id(config.userId) ?: return@shelf denied
+            try {
+                val me = tvGet("/Users/Me")
+                val policy = me.optJSONObject("Policy")
+                if (id(me.opt("Id")) != user || policy == null || policy.opt("IsDisabled") != false ||
+                    policy.opt("EnableLiveTvAccess") != true || !permitsDevice(policy)) return@shelf denied
+                val info = tvGet("/LiveTv/Info")
+                val enabled = info.optJSONArray("EnabledUsers")
+                if (info.opt("IsEnabled") != true || enabled == null ||
+                    (0 until enabled.length()).none { id(enabled.opt(it)) == user }) {
+                    return@shelf ServerPage(emptyList(), null, "This server has no Live TV service available to you.")
+                }
+                read(offset)
+            } catch (_: MediaServerProviderException.Denied) {
+                denied
+            }
+        }
+
+    private suspend fun tvPage(
+        path: String,
+        offset: Int,
+        empty: String,
+        filters: String = "",
+        row: (JSONObject, String, String) -> ServerRow?,
+    ): ServerPage {
+        val user = checkNotNull(id(config.userId))
+        val data = tvGet("/LiveTv/$path?UserId=$user&StartIndex=$offset&Limit=$PAGE_SIZE" +
+            "&EnableImages=false&EnableUserData=false$filters")
+        val items = data.getJSONArray("Items")
+        val next = nextOffset(items, offset, data, "StartIndex", "TotalRecordCount")
+        val seen = mutableSetOf<String>()
+        val rows = entries(items) { item ->
+            val key = id(item.opt("Id")) ?: return@entries null
+            val title = text(item, "Name") ?: return@entries null
+            if (title.startsWith('/') || '\\' in title || title.contains("X-Emby-Token", ignoreCase = true) ||
+                title.contains("Authorization:", ignoreCase = true)) return@entries null
+            row(item, key, title)?.takeIf { seen.add(key) }
+        }
+        return ServerPage(rows, next, empty)
+    }
+
+    private suspend fun channels(offset: Int): ServerPage {
+        // Keep the query window fixed while paging so a programme ending does not move the next offset.
+        val from = Instant.ofEpochSecond(now().epochSecond)
+        return tvPage("Channels", offset, "No TV channels on this page.", "&AddCurrentProgram=false") { item, key, title ->
+            if (item.opt("Type") != "TvChannel") return@tvPage null
+            val schedule = tvShelf("Programmes") { page -> programmes(page, key, from) }
+            ServerRow(title, "Programme guide", shelves = listOf(schedule))
+        }
+    }
+
+    private suspend fun programmes(offset: Int, channel: String, from: Instant): ServerPage {
+        val until = from.plusSeconds(86_400)
+        if (now() >= until) return ServerPage(emptyList(), null, "Guide window ended. Go back and reopen this channel.")
+        val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT).withZone(ZoneId.systemDefault())
+        return tvPage("Programs", offset, "No current or upcoming programmes on this page.",
+            "&ChannelIds=$channel&MinEndDate=$from&MaxStartDate=$until") { item, _, title ->
+            if (item.opt("Type") != "Program" || id(item.opt("ChannelId")) != channel) return@tvPage null
+            val start = instant(item, "StartDate") ?: return@tvPage null
+            val end = instant(item, "EndDate") ?: return@tvPage null
+            if (end <= start || end <= now() || end <= from || start >= until) return@tvPage null
+            ServerRow(title, "${format.format(start)} to ${format.format(end)}", endsAt = end)
+        }
+    }
+
+    private fun instant(item: JSONObject, key: String): Instant? =
+        (item.opt(key) as? String)?.takeIf { it.length in 20..40 && it[4] == '-' }
+            ?.let { runCatching { Instant.parse(it) }.getOrNull() }
+
+    private suspend fun recordings(offset: Int) =
+        tvPage("Recordings", offset, "No recordings on this page.") { item, _, title ->
+            // Active captures can appear as Recording, while saved files retain their library type.
+            when (item.opt("Type")) {
+                "Recording", "Video", "Movie", "Episode" -> Unit
+                else -> return@tvPage null
+            }
+            val state = when (item.opt("Status")) {
+                "InProgress" -> "Recording in progress"
+                "Completed" -> "Completed recording"
+                "Error" -> "Recording failed"
+                "Cancelled" -> "Recording cancelled"
+                else -> "Recording · Status unavailable"
+            }
+            ServerRow(title, state)
+        }
 
     private suspend fun plex(path: String, offset: Int): JSONObject {
         check(validServerField(plexClientId))
