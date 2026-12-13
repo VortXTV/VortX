@@ -64,7 +64,7 @@ class NativeNzbSourcesTest {
             scopeCurrent = { it == scope() },
             searchReleases = { config, key, search, current ->
                 calls.incrementAndGet()
-                client?.search(config, key, search, current) ?: this.search(config, key, search)
+                client?.searchReport(config, key, search, current) ?: NzbSearchReport(this.search(config, key, search))
             },
         )
     }

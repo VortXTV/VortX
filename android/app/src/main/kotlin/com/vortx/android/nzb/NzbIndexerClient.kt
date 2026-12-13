@@ -18,19 +18,35 @@ import java.util.Locale
 import javax.xml.parsers.SAXParserFactory
 import kotlin.coroutines.coroutineContext
 
+internal fun NzbIndexerConfig.hasSupportedId(search: NzbSearch): Boolean {
+    val support = searchPlan?.support ?: return false
+    return if (search.isEpisode) support.episodeId && NzbSearch.imdbDigits(search.seriesImdbId) != null
+    else support.movieId && NzbSearch.imdbDigits(search.movieImdbId) != null
+}
+
+// A download quota (501), unsupported search type (203), timeout or empty result cannot pause searches.
+private fun Throwable?.refusesSearch() = this === NzbFailure.HttpRefused ||
+    this is NzbFailure.Api && code in setOf(100, 101, 102, 500, 910)
+
+/** BOTH can return a useful ID result and an explicit refusal on its title leg. */
+internal class NzbSearchReport(val result: Result<List<NzbRelease>>,
+    val refused: Boolean = result.exceptionOrNull().refusesSearch())
+
 /** Small, bounded Newznab RSS client. Request URLs with the API key are never returned or logged. */
 internal class NzbIndexerClient(
     private val transport: NzbTransport = UrlConnectionNzbTransport,
 ) {
     suspend fun search(
         config: NzbIndexerConfig, apiKey: String, search: NzbSearch, isCurrent: () -> Boolean = { true },
-    ): Result<List<NzbRelease>> = try {
+    ): Result<List<NzbRelease>> = searchReport(config, apiKey, search, isCurrent).result
+
+    suspend fun searchReport(
+        config: NzbIndexerConfig, apiKey: String, search: NzbSearch, isCurrent: () -> Boolean,
+    ): NzbSearchReport = try {
         require(config.isValidMetadata() && apiKey.isNotBlank() && search.isValid())
         val endpoint = NzbIndexerEndpointPolicy.validate(config.endpoint).getOrThrow()
         val mode = config.searchPlan?.mode ?: NzbSearchMode.AUTO
-        val support = config.searchPlan?.support ?: NzbSearchSupport()
-        val hasId = if (search.isEpisode) support.episodeId && NzbSearch.imdbDigits(search.seriesImdbId) != null
-            else support.movieId && NzbSearch.imdbDigits(search.movieImdbId) != null
+        val hasId = config.hasSupportedId(search)
         val auto = mode == NzbSearchMode.AUTO
         fun matching(rows: List<NzbRelease>) = if (!search.isEpisode) rows else rows.filter {
             episodeTokenMatches(it.title, requireNotNull(search.season), requireNotNull(search.episode))
@@ -41,6 +57,7 @@ internal class NzbIndexerClient(
             return decodeResponse(transport.fetch(target, TIMEOUT_MS))
         }
         var releases = emptyList<NzbRelease>()
+        var refused = false
         var useTitle = mode == NzbSearchMode.TITLE || mode == NzbSearchMode.BOTH
         if (auto || (mode != NzbSearchMode.TITLE && hasId)) {
             val typed = request(endpoint, apiKey, search, fallback = false, idOnly = !auto)
@@ -67,13 +84,14 @@ internal class NzbIndexerClient(
                 throw cancelled
             } catch (error: Exception) {
                 if (releases.isEmpty()) throw error
+                refused = error.refusesSearch()
             }
         }
-        Result.success(releases.take(MAX_RESULTS))
+        NzbSearchReport(Result.success(releases.take(MAX_RESULTS)), refused)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Throwable) {
-        Result.failure(error)
+        NzbSearchReport(Result.failure(error))
     }
 
     internal fun request(endpoint: URI, apiKey: String, search: NzbSearch, fallback: Boolean, idOnly: Boolean = false): URI {
@@ -121,6 +139,7 @@ internal class NzbIndexerClient(
     }
 
     private suspend fun decodeResponse(response: NzbHttpResponse): Response {
+        if (response.code == 401 || response.code == 403 || response.code == 429) throw NzbFailure.HttpRefused
         if (response.code !in 200..299) throw NzbFailure.Transport
         if (response.body.size > MAX_RESPONSE_BYTES) throw NzbFailure.TooLarge
         return parse(response.body)
@@ -186,9 +205,16 @@ internal class NzbIndexerClient(
 
         override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes) {
             val name = (localName?.takeIf(String::isNotEmpty) ?: qName.orEmpty()).substringAfter(':').lowercase()
-            if (!rootSeen) { rootSeen = true; validRoot = name == "rss" || name == "error" }
+            if (!rootSeen) {
+                rootSeen = true
+                validRoot = name == "rss" || name == "error"
+                if (name == "error") {
+                    val code = attributes.getValue("code") ?: throw NzbFailure.Malformed
+                    if (qName != "error" || code.length != 3 || code.any { it !in '0'..'9' }) throw NzbFailure.Malformed
+                    errorCode = code.toInt()
+                }
+            } else if (name == "error" || errorCode != null) throw NzbFailure.Malformed
             if (!validRoot) throw NzbFailure.Malformed
-            if (name == "error") errorCode = attributes.getValue("code")?.toIntOrNull() ?: throw NzbFailure.Malformed
             if (name == "item") { inItem = true; title = attributes.getValue("title")?.take(MAX_TITLE_BYTES)?.let(::StringBuilder); enclosure = null; size = null }
             if (inItem && name == "title" && title == null) { title = StringBuilder(); readingTitle = true }
             if (inItem && name == "enclosure") {
@@ -270,7 +296,13 @@ internal class NzbIndexerClient(
 
 private fun ByteArray.hasPrefix(first: Byte, second: Byte): Boolean = size >= 2 && this[0] == first && this[1] == second
 
-internal sealed class NzbFailure(message: String) : Exception(message) { data object Transport : NzbFailure("transport"); data object TooLarge : NzbFailure("too large"); data object Malformed : NzbFailure("malformed"); data class Api(val code: Int) : NzbFailure("api $code") }
+internal sealed class NzbFailure(message: String) : Exception(message) {
+    data object Transport : NzbFailure("transport")
+    data object HttpRefused : NzbFailure("http refusal")
+    data object TooLarge : NzbFailure("too large")
+    data object Malformed : NzbFailure("malformed")
+    data class Api(val code: Int) : NzbFailure("api $code")
+}
 internal data class NzbHttpResponse(val code: Int, val body: ByteArray)
 internal fun interface NzbTransport { suspend fun fetch(url: URI, timeoutMs: Int): NzbHttpResponse }
 
@@ -281,14 +313,16 @@ internal object UrlConnectionNzbTransport : NzbTransport {
         try {
             connection = (URL(url.toASCIIString()).openConnection() as HttpURLConnection).apply { connectTimeout = timeoutMs; readTimeout = timeoutMs; instanceFollowRedirects = false; requestMethod = "GET" }
             val code = connection.responseCode
-            val stream = (if (code in 200..299) connection.inputStream else connection.errorStream) ?: ByteArrayInputStream(ByteArray(0))
-            NzbHttpResponse(code, stream.use { input ->
+            // An error page may stall or exceed the body cap. The status already settles a search.
+            if (code !in 200..299) return@withContext NzbHttpResponse(code, ByteArray(0))
+            NzbHttpResponse(code, connection.inputStream.use { input ->
                 ByteArrayOutputStream().use { out ->
                     val buffer = ByteArray(8_192); var total = 0
                     while (true) { coroutineContext.ensureActive(); val count = input.read(buffer); if (count < 0) break; total += count; if (total > NzbIndexerClient.MAX_RESPONSE_BYTES) throw NzbFailure.TooLarge; out.write(buffer, 0, count) }
                     out.toByteArray()
                 }
             })
+        } catch (cancelled: CancellationException) { throw cancelled
         } catch (failure: NzbFailure) { throw failure
         } catch (_: Exception) { throw NzbFailure.Transport
         } finally { connection?.disconnect() }
