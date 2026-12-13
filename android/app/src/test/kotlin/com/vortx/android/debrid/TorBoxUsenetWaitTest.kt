@@ -7,6 +7,7 @@ import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.UsenetFallbackCreates
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -82,35 +83,90 @@ class TorBoxUsenetWaitTest {
     @Test
     fun boardShowsProgressThenReadyAndIgnoresStaleWaits() {
         val board = TorBoxUsenetWaitBoard()
+        val owner = "owner-a"
         val key = TorBoxUsenetWait.key("https://indexer.invalid/get/1", "Fixture-Hash")
         assertEquals("fixture-hash", key)
         val md5 = java.security.MessageDigest.getInstance("MD5").digest("https://indexer.invalid/get/1".toByteArray())
             .joinToString("") { "%02x".format(it) }
         assertEquals("keyed like TorBox's own usenet hash", md5, TorBoxUsenetWait.key("https://indexer.invalid/get/1", null))
-        val first = board.begin(key)
-        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status(key))
+        val first = board.begin(key, owner)
+        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status(key, owner))
         val progress = TorBoxUsenetProgress.observe("downloading", 0.4, 60.0, false)
         first.onUpdate(TorBoxUsenetWait.Update.Progress(progress))
-        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(progress), board.statuses.value[key])
-        assertTrue(board.isWaiting(key))
+        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(progress), board.status(key, owner))
+        assertTrue(board.isWaiting(key, owner))
         first.onUpdate(TorBoxUsenetWait.Update.Ready)
-        assertEquals(TorBoxUsenetWaitBoard.Status.Ready, board.status(key))
+        assertEquals(TorBoxUsenetWaitBoard.Status.Ready, board.status(key, owner))
         first.onUpdate(TorBoxUsenetWait.Update.Progress(progress))
-        assertEquals("a late progress line never takes the offer away", TorBoxUsenetWaitBoard.Status.Ready, board.status(key))
+        assertEquals("a late progress line never takes the offer away", TorBoxUsenetWaitBoard.Status.Ready, board.status(key, owner))
+        first.onUpdate(TorBoxUsenetWait.Update.Ended)
+        assertEquals("an ended wait keeps its final word", TorBoxUsenetWaitBoard.Status.Ready, board.status(key, owner))
+        board.stop(key, owner)
+        assertEquals("Back after ready keeps the offer to play", TorBoxUsenetWaitBoard.Status.Ready, board.status(key, owner))
 
-        val second = board.begin(key)
+        val second = board.begin(key, owner)
         assertTrue("a new wait for the same release replaces the old one", first.token.isStopped)
         first.onUpdate(TorBoxUsenetWait.Update.Failed)
-        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status(key))
-        board.stop(key)
+        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status(key, owner))
+        board.stop(key, owner)
         assertTrue(second.token.isStopped)
-        assertEquals(TorBoxUsenetWaitBoard.Status.Stopped, board.status(key))
+        assertEquals(TorBoxUsenetWaitBoard.Status.Stopped, board.status(key, owner))
         second.onUpdate(TorBoxUsenetWait.Update.Ready)
-        assertEquals("a stopped wait cannot publish", TorBoxUsenetWaitBoard.Status.Stopped, board.status(key))
-        board.begin(key)
-        board.clear(key)
-        assertNull(board.status(key))
-        assertFalse(board.isWaiting(key))
+        assertEquals("a stopped wait cannot publish", TorBoxUsenetWaitBoard.Status.Stopped, board.status(key, owner))
+        board.begin(key, owner)
+        board.clear(key, owner)
+        assertNull(board.status(key, owner))
+        assertFalse(board.isWaiting(key, owner))
+    }
+
+    @Test
+    fun boardKeepsEveryFinalWordThroughBackAndForgetsAWaitThatEndedWithoutOne() {
+        val board = TorBoxUsenetWaitBoard()
+        val owner = "owner-a"
+        val last = TorBoxUsenetProgress.observe("downloading", 0.3, null, false)
+        for ((update, status) in listOf(
+            TorBoxUsenetWait.Update.StillPreparing(last) to TorBoxUsenetWaitBoard.Status.StillPreparing(last),
+            TorBoxUsenetWait.Update.Failed to TorBoxUsenetWaitBoard.Status.Failed,
+        )) {
+            val wait = board.begin("release", owner)
+            wait.onUpdate(update)
+            board.stop("release", owner)
+            assertEquals("Back keeps $status", status, board.status("release", owner))
+            wait.onUpdate(TorBoxUsenetWait.Update.Ended)
+            assertEquals("an end keeps $status", status, board.status("release", owner))
+        }
+        val ended = board.begin("release", owner)
+        ended.onUpdate(TorBoxUsenetWait.Update.Ended)
+        assertNull("a wait that ended without a word from TorBox is forgotten", board.status("release", owner))
+    }
+
+    @Test
+    fun boardNeverShowsOneAccountsWaitToAnother() = runBlocking {
+        val board = TorBoxUsenetWaitBoard()
+        val a = "owner-a"
+        val b = "owner-b"
+        val first = board.begin("release", a)
+        assertNull(board.status("release", b))
+        assertFalse(board.isWaiting("release", b))
+        board.stop("release", b)
+        board.clear("release", b)
+        assertFalse("another account can neither stop nor clear it", first.token.isStopped)
+        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status("release", a))
+        assertEquals(emptyMap<String, TorBoxUsenetWaitBoard.Status>(), board.statuses(b).first())
+        assertEquals(mapOf("release" to TorBoxUsenetWaitBoard.Status.Waiting(null)), board.statuses(a).first())
+
+        val other = board.begin("another", b)
+        assertTrue("a wait under another account forgets the earlier account's waits", first.token.isStopped)
+        assertNull(board.status("release", a))
+        first.onUpdate(TorBoxUsenetWait.Update.Ready)
+        assertNull(board.status("release", a))
+        assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status("another", b))
+        board.clearAll()
+        assertTrue(other.token.isStopped)
+        assertNull(board.status("another", b))
+
+        val owner = DebridOwnerToken(DebridOwnerScope.Account("account-a"), generation = 3)
+        assertEquals("account:account-a#3", TorBoxUsenetWaitBoard.ownerTag(owner))
     }
 
     // ---- resolver ----
@@ -223,18 +279,35 @@ class TorBoxUsenetWaitTest {
     }
 
     @Test
-    fun aWaitRidesOutBriefBlipsButNotARunOrARefusedKey() = runBlocking {
-        fixture.readyAt = 6
-        fixture.blips = setOf(2, 3)
-        val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-        fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates))
-        assertEquals(TorBoxUsenetWait.Update.Ready, updates.last())
+    fun aWaitRidesOutASpellOfflineEndsALongOneAsStillPreparingAndEndsAtOnceOnARefusedKey() = runBlocking {
+        for (status in listOf(0, 503)) {
+            fixture.reset()
+            fixture.readyAt = 11
+            // A dropped connection may be retried once by the HTTP stack, so eight unanswered requests are at
+            // least four failed looks in a row either way.
+            fixture.blips = (2..9).toSet()
+            fixture.blipStatus = status
+            val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
+            fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates))
+            assertEquals("a run of failed looks ($status) does not end a wait", TorBoxUsenetWait.Update.Ready, updates.last())
+        }
 
         fixture.reset()
-        fixture.blips = setOf(2, 3, 4)
-        val outage = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait()) }
-        assertEquals("provider error: HTTP 503", outage.exceptionOrNull()?.message)
-        assertEquals(4, fixture.looks.get())
+        fixture.progress = 0.3
+        fixture.blips = (2..10_000).toSet()
+        fixture.blipStatus = 0
+        val offline = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
+        val outage = runCatching {
+            fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash,
+                wait = TorBoxUsenetWait(schedule = TorBoxUsenetWait.Schedule(5, 10, 5, offlineGraceMs = 80)) { offline += it })
+        }
+        assertTrue("a long spell offline ends as still preparing", outage.exceptionOrNull() === DebridResolver.DebridException.NotReady)
+        assertEquals(30, (offline.last() as TorBoxUsenetWait.Update.StillPreparing).last?.percent)
+        assertFalse("a spell offline is never TorBox's failure", offline.contains(TorBoxUsenetWait.Update.Failed))
+        fixture.blips = emptySet()
+        fixture.readyAt = 0
+        fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash)
+        assertTrue("the next play continues the same job", fixture.paths.last().contains("usenet_id=42"))
 
         fixture.reset()
         fixture.blips = setOf(2)
@@ -244,6 +317,34 @@ class TorBoxUsenetWaitTest {
         assertTrue(refused.exceptionOrNull() === DebridResolver.DebridException.InvalidKey)
         assertEquals(2, fixture.looks.get())
         assertEquals(TorBoxUsenetWait.Update.Failed, refusedUpdates.last())
+    }
+
+    @Test
+    fun onlyTorBoxsOwnVerdictReportsAFailure() = runBlocking {
+        for (status in listOf(0, 503)) {
+            fixture.reset()
+            fixture.createStatus = status
+            val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
+            val result = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
+            assertTrue(result.isFailure)
+            assertEquals("a create that never reached TorBox ($status) just ends", listOf(TorBoxUsenetWait.Update.Ended), updates.toList())
+        }
+        fixture.reset()
+        fixture.createSuccess = false
+        val refused = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
+        runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(refused)) }
+        assertEquals(listOf(TorBoxUsenetWait.Update.Failed), refused.toList())
+    }
+
+    @Test
+    fun anAccountChangeEndsTheWaitWithoutATorBoxVerdict() = runBlocking {
+        fixture.progress = 0.2
+        fixture.retireOwnerAtLook = 2
+        val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
+        val result = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
+        assertTrue(result.exceptionOrNull() === DebridResolver.DebridException.OwnerChanged)
+        assertEquals(TorBoxUsenetWait.Update.Ended, updates.last())
+        assertFalse(updates.contains(TorBoxUsenetWait.Update.Failed))
     }
 
     @Test
@@ -277,13 +378,43 @@ class TorBoxUsenetWaitTest {
     }
 
     @Test
+    fun aTorBoxKeyChangeForgetsEveryWait() {
+        val board = TorBoxUsenetWaitBoard.shared
+        board.clearAll()
+        val tag = TorBoxUsenetWaitBoard.ownerTag(fixture.keys.ownerToken()!!)
+        val wait = board.begin("release", tag)
+        assertTrue(fixture.keys.setKey(DebridService.REAL_DEBRID, "another-service"))
+        assertTrue("another service's key leaves TorBox waits alone", board.isWaiting("release", tag))
+        assertTrue(fixture.keys.setKey(DebridService.TOR_BOX, " fixture-key "))
+        assertTrue("saving the same TorBox key again leaves its waits alone", board.isWaiting("release", tag))
+        assertTrue(fixture.keys.setKey(DebridService.TOR_BOX, "another-torbox-account"))
+        assertTrue(wait.token.isStopped)
+        assertNull("another TorBox key is another TorBox account", board.status("release", tag))
+    }
+
+    @Test
+    fun anAccountChangeForgetsEveryWait() {
+        val board = TorBoxUsenetWaitBoard.shared
+        val tag = TorBoxUsenetWaitBoard.ownerTag(fixture.keys.ownerToken()!!)
+        val wait = board.begin("release", tag)
+        wait.onUpdate(TorBoxUsenetWait.Update.Ready)
+        fixture.keys.ownerToken()
+        assertEquals("the same account keeps its waits", TorBoxUsenetWaitBoard.Status.Ready, board.status("release", tag))
+        fixture.retireOwner()
+        fixture.keys.ownerToken()
+        assertNull("no wait outlives the account that began it", board.status("release", tag))
+        wait.onUpdate(TorBoxUsenetWait.Update.Ready)
+        assertNull("nothing a retired account's wait sends reaches the board", board.status("release", tag))
+    }
+
+    @Test
     fun aWaitTorBoxWasNeverAskedAboutReportsNoTorBoxFailure() = runBlocking {
         val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
         val result = runCatching {
             fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, allowCreate = false, wait = quickWait(updates))
         }
         assertTrue(result.exceptionOrNull() === DebridResolver.DebridException.NotCached)
-        assertTrue(updates.isEmpty())
+        assertEquals("the wait just ends", listOf(TorBoxUsenetWait.Update.Ended), updates.toList())
         assertEquals(0, fixture.creates.get())
     }
 
@@ -309,6 +440,26 @@ class TorBoxUsenetWaitTest {
         var refusedAcknowledged = 0
         runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, onCreateAcknowledged = { refusedAcknowledged++ }) }
         assertEquals(0, refusedAcknowledged)
+    }
+
+    @Test
+    fun theCoordinatorEndsEveryWaitItIsGiven() = runBlocking {
+        val board = TorBoxUsenetWaitBoard()
+        val owner = fixture.keys.ownerToken()!!
+        val tag = TorBoxUsenetWaitBoard.ownerTag(owner)
+        val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys)
+        val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash)
+        fixture.readyAt = 2
+        val wait = board.begin(fixture.hash, tag, schedule = TorBoxUsenetWait.Schedule(0, 10, 0))
+        val ref = coordinator.resolvePlaybackRef(candidate, usenetWait = wait, permitsUsenetFallbackCreate = true)
+        assertEquals("https://cdn.fixture.invalid/video.mkv", ref?.url)
+        assertEquals("the ready offer stays", TorBoxUsenetWaitBoard.Status.Ready, board.status(fixture.hash, tag))
+
+        val unasked = board.begin("unasked", tag)
+        val stale = DebridOwnerToken(owner.scope, owner.generation + 1)
+        assertNull(coordinator.resolvePlaybackRef(candidate, expectedOwner = stale, usenetWait = unasked))
+        assertNull("a play that never reached TorBox leaves no row waiting", board.status("unasked", tag))
+        assertEquals(TorBoxUsenetWaitBoard.Status.Ready, board.status(fixture.hash, tag))
     }
 
     // ---- the one fallback download ----
@@ -387,12 +538,18 @@ class TorBoxUsenetWaitTest {
         @Volatile var createSuccess = true
         @Volatile var listed = false
         @Volatile var blips: Set<Int> = emptySet()
+        /** The HTTP status of a failed look; 0 drops the connection without a reply. */
         @Volatile var blipStatus = 503
+        /** The create's HTTP status; 0 drops the connection without a reply. */
+        @Volatile var createStatus = 200
+        /** The look that signs the account out and back in, retiring the owner a resolve began under. */
+        @Volatile var retireOwnerAtLook = Int.MAX_VALUE
+        @Volatile private var ownerGeneration = 1L
         val looks = AtomicInteger()
         val creates = AtomicInteger()
         val paths = CopyOnWriteArrayList<String>()
-        private val keys = DebridKeys(InMemoryStore(), DebridAccountOwnerBinding().apply {
-            bind { DebridAccountOwnerState.Account("account-a", generation = 1) }
+        val keys = DebridKeys(InMemoryStore(), DebridAccountOwnerBinding().apply {
+            bind { DebridAccountOwnerState.Account("account-a", generation = ownerGeneration) }
         }).also { check(it.setKey(DebridService.TOR_BOX, "fixture-key")) }
 
         init {
@@ -401,6 +558,9 @@ class TorBoxUsenetWaitTest {
             server.start()
         }
 
+        /** Signs the account out and back in: every resolve begun before now belongs to a retired owner. */
+        fun retireOwner() { ownerGeneration = 2 }
+
         fun resolver() = DebridResolver(keys, usenetBase = "http://127.0.0.1:${server.address.port}/v1/api/usenet")
 
         private fun freshHash() = UUID.randomUUID().toString().replace("-", "")
@@ -408,7 +568,7 @@ class TorBoxUsenetWaitTest {
         fun reset() {
             hash = freshHash()
             readyAt = Int.MAX_VALUE; jobState = null; progress = null; eta = null; createSuccess = true
-            listed = false; blips = emptySet(); blipStatus = 503
+            listed = false; blips = emptySet(); blipStatus = 503; createStatus = 200; retireOwnerAtLook = Int.MAX_VALUE
             looks.set(0); creates.set(0); paths.clear()
         }
 
@@ -424,6 +584,8 @@ class TorBoxUsenetWaitTest {
             when (path) {
                 "createusenetdownload" -> {
                     exchange.requestBody.readBytes()
+                    if (createStatus == 0) return
+                    if (createStatus != 200) { reply(exchange, createStatus, JSONObject()); return }
                     if (!createSuccess) {
                         reply(exchange, 200, JSONObject().put("success", false).put("error", "fixture refusal").put("data", JSONObject.NULL))
                     } else {
@@ -438,7 +600,11 @@ class TorBoxUsenetWaitTest {
                         return
                     }
                     val look = looks.incrementAndGet()
-                    if (look in blips) { reply(exchange, blipStatus, JSONObject()); return }
+                    if (look >= retireOwnerAtLook) ownerGeneration = 2
+                    if (look in blips) {
+                        if (blipStatus != 0) reply(exchange, blipStatus, JSONObject())
+                        return
+                    }
                     reply(exchange, 200, JSONObject().put("success", true).put("data", item(look)))
                 }
                 "requestdl" -> reply(exchange, 200, JSONObject().put("success", true).put("data", "https://cdn.fixture.invalid/video.mkv"))

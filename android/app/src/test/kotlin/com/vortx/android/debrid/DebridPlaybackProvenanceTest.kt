@@ -149,7 +149,7 @@ class DebridPlaybackProvenanceTest {
         // preparation. Only a tap may spend the one TorBox download an account gets per NZB.
         val coordinator = flat("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
         assertTrue("the permission is off unless a caller grants it",
-            coordinator.contains("permitsUsenetFallbackCreate: Boolean = false, ): DebridPlaybackRef? {"))
+            coordinator.contains("permitsUsenetFallbackCreate: Boolean = false, ): DebridPlaybackRef? = try {"))
         assertTrue("without the permission the claim is never attempted", coordinator.contains(
             "claimFallbackCreate = { url -> permitsUsenetFallbackCreate && UsenetFallbackCreates.claim("))
         assertFalse("the coordinator never grants the permission itself",

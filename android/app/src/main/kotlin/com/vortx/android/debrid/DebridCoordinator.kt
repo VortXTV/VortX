@@ -364,6 +364,25 @@ internal class DebridCoordinator(
         /** A viewer waiting on TorBox for this tapped NZB, with live progress (TorBoxUsenetWaitBoard.begin). */
         usenetWait: TorBoxUsenetWait? = null,
         permitsUsenetFallbackCreate: Boolean = false,
+    ): DebridPlaybackRef? = try {
+        resolvePlaybackRefOnce(candidate, episode, confirmedCachedHashes, confirmedUsenetURLs, expectedOwner,
+            playbackIsCurrent, playbackLifetimeIsCurrent, usenetWait, permitsUsenetFallbackCreate)
+    } finally {
+        // Every way out ends the wait, so no row keeps showing it: the viewer's own providers played it, TorBox was
+        // never asked, the account changed or the play was cancelled. The board keeps a final word TorBox already gave.
+        usenetWait?.onUpdate(TorBoxUsenetWait.Update.Ended)
+    }
+
+    private suspend fun resolvePlaybackRefOnce(
+        candidate: DebridCandidate,
+        episode: DebridResolver.Episode?,
+        confirmedCachedHashes: Set<String>?,
+        confirmedUsenetURLs: Set<String>?,
+        expectedOwner: DebridOwnerToken?,
+        playbackIsCurrent: () -> Boolean,
+        playbackLifetimeIsCurrent: () -> Boolean,
+        usenetWait: TorBoxUsenetWait?,
+        permitsUsenetFallbackCreate: Boolean,
     ): DebridPlaybackRef? {
         val owner = expectedOwner ?: keys.ownerToken() ?: return null
         if (!keys.isCurrent(owner)) return null

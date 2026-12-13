@@ -97,7 +97,7 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
         object WaitStopped : DebridException("stopped waiting for TorBox; the job carries on")
         /** The viewer stopped waiting before the wait reached TorBox, so nothing is said about a TorBox job. */
         object WaitStoppedBeforeJob : DebridException("stopped waiting before TorBox was asked")
-        class Provider(detail: String, cause: Throwable? = null) : DebridException("provider error: $detail", cause)
+        class Provider(val detail: String, cause: Throwable? = null) : DebridException("provider error: $detail", cause)
     }
 
     /// One file inside a debrid torrent. [id] is the provider's file id used to request the stream link.
@@ -976,7 +976,12 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
-            if (wait != null && isTorBoxFailure(error)) wait.onUpdate(TorBoxUsenetWait.Update.Failed)
+            // Still preparing has had its word, and Back is the board's own. Failed is TorBox's verdict only: an
+            // owner change, a dropped connection, a busy TorBox or no matching file just ends the wait.
+            if (wait != null && error !== DebridException.NotReady && error !== DebridException.WaitStopped) {
+                val ending = if (isTorBoxVerdict(error)) TorBoxUsenetWait.Update.Failed else TorBoxUsenetWait.Update.Ended
+                wait.onUpdate(ending)
+            }
             throw error
         }
     }
@@ -1041,7 +1046,7 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
         var id = startId
         var looks = if (seen != null) 1 else 0
         var missing = 0
-        var blips = 0
+        var offlineSince: Long? = null
         var last = seen
         while (true) {
             if (looks > 0) {
@@ -1050,13 +1055,22 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
                 delayForOwner(owner, minOf(wait.schedule.pauseAfter(looks), remainingMs))
             }
             val item = try {
-                usenetJob(base, apiKey, id, hash, owner).also { blips = 0 }
+                usenetJob(base, apiKey, id, hash, owner).also { offlineSince = null }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
                 looks++
-                if (!isBlip(error) || ++blips >= BLIPS_BEFORE_GIVING_UP) throw error
-                Log.d(TAG, "usenet wait look $looks blip $blips")
+                if (!isBlip(error)) throw error
+                // However many looks go unanswered, the wait rides them out for its offline grace, then stops looking
+                // and keeps the job: the next play continues it.
+                val since = offlineSince ?: System.nanoTime().also { offlineSince = it }
+                val offlineMs = (System.nanoTime() - since) / 1_000_000
+                Log.d(TAG, "usenet wait look $looks unanswered for ${offlineMs}ms")
+                if (offlineMs >= wait.schedule.offlineGraceMs) {
+                    Log.d(TAG, "usenet wait unanswered past its grace after $looks looks; job kept")
+                    wait.onUpdate(TorBoxUsenetWait.Update.StillPreparing(last))
+                    throw DebridException.NotReady
+                }
                 continue
             }
             looks++
@@ -1098,10 +1112,17 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
         else -> false
     }
 
-    /** Whether an error means TorBox itself could not deliver, not that it was never asked or the wait ended. */
-    private fun isTorBoxFailure(error: Exception): Boolean = error !== DebridException.NoKey &&
-        error !== DebridException.NotCached && error !== DebridException.OwnerChanged &&
-        error !== DebridException.NotReady && error !== DebridException.WaitStopped
+    /**
+     * TorBox's own verdict on this play: it refused the key or the request, or the job failed or vanished. Anything
+     * else (never asked, no connection, a busy or failing TorBox, an owner change, no matching file) is not TorBox
+     * saying no, so a viewer is never told it failed. Mirrors the Apple `isTorBoxVerdict`.
+     */
+    private fun isTorBoxVerdict(error: Exception): Boolean = when (error) {
+        DebridException.InvalidKey -> true
+        is DebridException.Provider -> error.detail == JOB_FAILED || error.detail == JOB_MISSING ||
+            error.detail == CREATE_REFUSED || httpStatus(error)?.let { it in 400..499 && it != 429 } == true
+        else -> false
+    }
 
     /// File pick with the usenet-specific [mustInclude] regex applied FIRST (when present + it matches a
     /// video), then the shared provider-array policy. The raw [fileIdx] is provenance only and is never used
@@ -1782,9 +1803,9 @@ internal class DebridResolver(private val keys: DebridKeys, private val usenetBa
         const val POLL_ATTEMPTS = 10
         const val POLL_INTERVAL_MS = 3_000L
 
-        // A viewer's TorBox usenet wait (TorBoxUsenetWait): brief blips ridden out in a row, and looks a job
-        // may be missing from the list before the wait gives up on it (about half a minute at the quick pace).
-        const val BLIPS_BEFORE_GIVING_UP = 3
+        // A viewer's TorBox usenet wait (TorBoxUsenetWait): looks a job may be missing from the list before the wait
+        // gives up on it (about half a minute at the quick pace). Unanswered looks are ridden out by time instead
+        // (TorBoxUsenetWait.Schedule.offlineGraceMs).
         const val MISSING_LOOKS_BEFORE_GIVING_UP = 10
         const val CREATE_REFUSED = "TorBox rejected the Usenet create request"
         const val JOB_FAILED = "TorBox Usenet job failed"

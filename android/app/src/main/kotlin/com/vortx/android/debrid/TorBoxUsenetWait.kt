@@ -1,8 +1,9 @@
 package com.vortx.android.debrid
 
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.floor
@@ -137,7 +138,13 @@ internal class TorBoxUsenetWait(
      * Quick looks first, so a job that is nearly done plays at once, then TorBox's own update pace (it refreshes live
      * usenet jobs every five seconds).
      */
-    data class Schedule(val earlyMs: Long, val earlyCount: Int, val laterMs: Long) {
+    data class Schedule(
+        val earlyMs: Long,
+        val earlyCount: Int,
+        val laterMs: Long,
+        /** How long a wait rides out failed looks (no connection, a busy or failing TorBox) before it stops looking. */
+        val offlineGraceMs: Long = 60_000,
+    ) {
         /** The pause before the next look, after [observations] looks. */
         fun pauseAfter(observations: Int): Long = if (observations < earlyCount.coerceAtLeast(1)) earlyMs else laterMs
 
@@ -158,6 +165,12 @@ internal class TorBoxUsenetWait(
 
         /** TorBox could not finish the download. */
         data object Failed : Update
+
+        /**
+         * The wait ended without a verdict from TorBox: it was never asked, the connection failed before TorBox held
+         * a job, the account changed, or the play was cancelled. A screen forgets a wait still showing.
+         */
+        data object Ended : Update
     }
 
     companion object {
@@ -175,9 +188,13 @@ internal class TorBoxUsenetWait(
 }
 
 /**
- * Live TorBox usenet waits for the detail screens, by release. A source row shows the progress, and offers to play
- * once the job is ready, even after the viewer left the page and came back. Process memory only: never persisted,
- * synced or logged. Mirrors the Apple `TorBoxUsenetWaitBoard`.
+ * Live TorBox usenet waits for the detail screens, by account and release. A source row shows the progress while the
+ * viewer waits, then the wait's final word: ready to play, still preparing, stopped or failed. A final word stays until
+ * the row plays or clears it, so a viewer who comes back to the page still sees it. Back stops the looks, so a job that
+ * finishes after Back is not announced here; selecting the source again finds it ready on TorBox and plays at once.
+ * Each wait belongs to the account that began it ([ownerTag]): no other account sees it, and an account change, a
+ * wait under another account or a TorBox key change forgets the rest. Process memory only: never persisted, synced or
+ * logged. Mirrors the Apple `TorBoxUsenetWaitBoard`.
  */
 internal class TorBoxUsenetWaitBoard {
     sealed interface Status {
@@ -197,71 +214,102 @@ internal class TorBoxUsenetWaitBoard {
         data object Failed : Status
     }
 
+    private class Entry(val owner: String, val token: TorBoxUsenetWaitToken, val status: Status)
+
     private val lock = Any()
-    private val tokens = HashMap<String, TorBoxUsenetWaitToken>()
-    private val state = MutableStateFlow<Map<String, Status>>(emptyMap())
+    private val state = MutableStateFlow<Map<String, Entry>>(emptyMap())
 
-    /** Every live release's status, for a screen to collect. */
-    val statuses: StateFlow<Map<String, Status>> = state.asStateFlow()
+    /** Every release's status for [owner], for a screen to collect. */
+    fun statuses(owner: String): Flow<Map<String, Status>> = state
+        .map { entries -> entries.filterValues { it.owner == owner }.mapValues { it.value.status } }
+        .distinctUntilChanged()
 
-    fun status(key: String): Status? = state.value[key]
+    /** The release's status for [owner], null when that account has no wait for it. */
+    fun status(key: String, owner: String): Status? = state.value[key]?.takeIf { it.owner == owner }?.status
 
-    fun isWaiting(key: String): Boolean = status(key) is Status.Waiting
+    fun isWaiting(key: String, owner: String): Boolean = status(key, owner) is Status.Waiting
 
     /**
-     * Starts waiting for one release and returns the wait to hand to the resolver. A wait already running for the
-     * same release is replaced: one wait per release on this device.
+     * Starts waiting for one release on [owner]'s behalf and returns the wait to hand to the resolver. A wait already
+     * running for the same release is replaced: one wait per release on this device. One account uses a device at a
+     * time, so a wait under another account forgets the earlier account's waits.
      */
     fun begin(
         key: String,
+        owner: String,
         limitMs: Long = TorBoxUsenetWait.STANDARD_LIMIT_MS,
         schedule: TorBoxUsenetWait.Schedule = TorBoxUsenetWait.Schedule.STANDARD,
     ): TorBoxUsenetWait {
         val token = TorBoxUsenetWaitToken()
-        val earlier = synchronized(lock) {
-            tokens.put(key, token).also { publish(key, Status.Waiting(null)) }
+        val forgotten = synchronized(lock) {
+            val current = state.value
+            val dropped = current.filter { (release, entry) -> release == key || entry.owner != owner }
+            state.value = current - dropped.keys + (key to Entry(owner, token, Status.Waiting(null)))
+            dropped.values.map { it.token }
         }
-        earlier?.stop()
+        forgotten.forEach { it.stop() }
         return TorBoxUsenetWait(token, limitMs, schedule) { update -> apply(update, key, token) }
     }
 
-    /** Back: stop waiting for this release. TorBox keeps the job. */
-    fun stop(key: String) {
+    /**
+     * Back: stop waiting for this release. TorBox keeps the job. Only a wait still running stops: a final word such as
+     * ready stays.
+     */
+    fun stop(key: String, owner: String) {
         val token = synchronized(lock) {
-            tokens[key]?.also { publish(key, Status.Stopped) }
-        } ?: return
+            val entry = state.value[key]?.takeIf { it.owner == owner && it.status is Status.Waiting } ?: return
+            state.value = state.value + (key to Entry(owner, entry.token, Status.Stopped))
+            entry.token
+        }
         token.stop()
     }
 
     /** Forget a release once it played or the viewer dismissed its offer. A running wait is stopped first. */
-    fun clear(key: String) {
+    fun clear(key: String, owner: String) {
         val token = synchronized(lock) {
-            tokens.remove(key).also { publish(key, null) }
+            val entry = state.value[key]?.takeIf { it.owner == owner } ?: return
+            state.value = state.value - key
+            entry.token
         }
-        token?.stop()
+        token.stop()
     }
 
+    /** A TorBox key change: stop and forget every wait. */
+    fun clearAll() = forgetAll().forEach { it.stop() }
+
+    /**
+     * An account change: forget every wait without stopping it here. The resolver fences each look by account, so a
+     * wait under the old account ends at its next look, and nothing it sends afterwards reaches the board. Returns the
+     * forgotten waits' tokens.
+     */
+    fun forgetAll(): List<TorBoxUsenetWaitToken> = synchronized(lock) {
+        state.value.values.map { it.token }.also { state.value = emptyMap() }
+    }
+
+    /**
+     * Applies one update from the current, unstopped wait for [key]. Only a waiting row moves on: a final word stays,
+     * and a wait that ended without one is forgotten.
+     */
     private fun apply(update: TorBoxUsenetWait.Update, key: String, token: TorBoxUsenetWaitToken) {
         synchronized(lock) {
-            if (tokens[key] !== token || token.isStopped) return
+            val entry = state.value[key]
+            if (entry == null || entry.token !== token || token.isStopped || entry.status !is Status.Waiting) return
             val next = when (update) {
-                is TorBoxUsenetWait.Update.Progress ->
-                    // A ready offer is final for this wait: no later line takes it away.
-                    if (status(key) == Status.Ready) return else Status.Waiting(update.progress)
+                is TorBoxUsenetWait.Update.Progress -> Status.Waiting(update.progress)
                 TorBoxUsenetWait.Update.Ready -> Status.Ready
                 is TorBoxUsenetWait.Update.StillPreparing -> Status.StillPreparing(update.last)
                 TorBoxUsenetWait.Update.Failed -> Status.Failed
+                TorBoxUsenetWait.Update.Ended -> null
             }
-            publish(key, next)
+            state.value = if (next == null) state.value - key
+            else state.value + (key to Entry(entry.owner, token, next))
         }
-    }
-
-    private fun publish(key: String, status: Status?) {
-        val current = state.value
-        state.value = if (status == null) current - key else current + (key to status)
     }
 
     companion object {
         val shared = TorBoxUsenetWaitBoard()
+
+        /** The owner a wait belongs to: the account, and its current sign-in, that the debrid keys are bound to. */
+        fun ownerTag(owner: DebridOwnerToken): String = "${owner.identity}#${owner.generation}"
     }
 }
