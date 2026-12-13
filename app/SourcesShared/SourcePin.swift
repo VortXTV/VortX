@@ -10,7 +10,8 @@ import Combine
 /// source the moment it goes dead: a pin is a *preference* expressed as a large ranking bonus, never a
 /// hard lock. See `StreamRanking.pinBonus` and `PlayerScreen.hopToNextSource`.
 struct SourcePin: Codable, Equatable, Sendable {
-    /// The source group's add-on name (e.g. "Torrentio"). The only field a `global` (provider) pin needs.
+    /// A display name is only a legacy lookup key. Never persist the configured group URL.
+    var installation: String? = nil
     var addon: String
     /// Resolution label as `StreamRanking.qualityLabel` prints it: "4K" / "1080p" / "720p" / "Best".
     var quality: String
@@ -37,6 +38,7 @@ enum SourcePinScope: String, Codable, CaseIterable, Sendable { case entry, globa
 struct ResolvedPin: Equatable, Sendable {
     let pin: SourcePin
     let scope: SourcePinScope
+    var profile: String = ""
 }
 
 /// The minimal title context a stream list needs to offer pinning: the meta id (the movie or the show)
@@ -123,8 +125,16 @@ final class SourcePinStore: ObservableObject {
 
     // MARK: Mutations
 
-    func pin(_ stream: CoreStream, addon: String, scope: SourcePinScope, context: SourcePinContext) {
-        let p = Self.makePin(addon: addon, stream: stream)
+    func canPin(_ origin: SourceOrigin) -> Bool {
+        loadedProfile == Self.activeProfileKey
+            && PlaybackInstallation.pinToken(for: origin.id, profile: Self.activeProfileKey) != nil
+    }
+
+    func pin(_ stream: CoreStream, origin: SourceOrigin, scope: SourcePinScope, context: SourcePinContext) {
+        guard loadedProfile == Self.activeProfileKey,
+              let token = PlaybackInstallation.pinToken(for: origin.id, profile: Self.activeProfileKey) else { return }
+        var p = Self.makePin(addon: origin.addon, stream: stream)
+        p.installation = token
         switch scope {
         case .entry:  entry[context.metaId] = p
         case .global: global = p
@@ -152,23 +162,33 @@ final class SourcePinStore: ObservableObject {
     /// The pin that applies to a title, most-specific first: an `entry` pin for this meta id wins over the
     /// `global` one. `nil` when nothing is pinned for this context.
     func effectivePin(_ context: SourcePinContext?) -> ResolvedPin? {
-        if let context, let p = entry[context.metaId] { return ResolvedPin(pin: p, scope: .entry) }
-        if let g = global { return ResolvedPin(pin: g, scope: .global) }
-        return nil
+        guard loadedProfile == Self.activeProfileKey else { return nil }
+        let scoped = context.flatMap { entry[$0.metaId] }
+        guard var pin = scoped ?? global else { return nil }
+        let profile = Self.activeProfileKey
+        if pin.installation == nil {
+            let owner = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true })
+            let matches = owner.installed.filter { $0.name.caseInsensitiveCompare(pin.addon) == .orderedSame }
+            guard owner.isCurrent, matches.count == 1, let match = matches.first,
+                  let token = PlaybackInstallation.pinToken(for: match.base, profile: profile) else { return nil }
+            pin.installation = token
+        }
+        return ResolvedPin(pin: pin, scope: scoped == nil ? .global : .entry, profile: profile)
     }
 
     func entryPin(_ context: SourcePinContext) -> SourcePin? { entry[context.metaId] }
 
     /// Whether `stream` (from `addon`) matches a resolved pin. Used by both the ranker bonus and the row
     /// badge, so the badge marks exactly the streams the pin would float to the top.
-    nonisolated static func matches(_ stream: CoreStream, addon: String, pin: ResolvedPin) -> Bool {
-        let addonEqual = addon.caseInsensitiveCompare(pin.pin.addon) == .orderedSame
+    nonisolated static func matches(_ stream: CoreStream, addon: String, groupID: String, pin: ResolvedPin) -> Bool {
+        guard let expected = pin.pin.installation,
+              PlaybackInstallation.pinToken(for: groupID, profile: pin.profile) == expected else { return false }
         switch pin.scope {
         case .global:
-            return addonEqual
+            return true
         case .entry:
-            if let bg = pin.pin.bingeGroup, !bg.isEmpty, stream.behaviorHints?.bingeGroup == bg { return true }
-            return addonEqual && StreamRanking.qualityLabel(stream) == pin.pin.quality
+            if let bg = pin.pin.bingeGroup, !bg.isEmpty { return stream.behaviorHints?.bingeGroup == bg }
+            return StreamRanking.qualityLabel(stream) == pin.pin.quality
         }
     }
 }

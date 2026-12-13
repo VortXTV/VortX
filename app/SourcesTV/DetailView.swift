@@ -4907,6 +4907,7 @@ struct CoreStreamList: View {
                                                 debridRef: ref,
                                                 sourceStream: stream,
                                                 sourceAddon: sourceOrigin?.addon,
+                                                sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID, wasExplicitPick: explicit,
                                             startFromZero: fromStart,
@@ -4948,6 +4949,7 @@ struct CoreStreamList: View {
                                             initialEnginePreference: enginePreference ?? launchEnginePreference,
                                             sourceStream: stream,
                                             sourceAddon: sourceOrigin?.addon,
+                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID,
                                             wasExplicitPick: explicit,
@@ -4989,13 +4991,13 @@ struct CoreStreamList: View {
         let addon = origin.addon
         if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(addon, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
+                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
                     .buttonStyle(RowFocusStyle())
                     .accessibilityHint("Press to play. Long-press for player options and source actions.")
                     .contextMenu {
                         sourcePlayerMenu(stream, origin: origin)
                         Divider()
-                        pinMenu(addon, stream)
+                        pinMenu(origin, stream)
                     }
                 // An NZB the viewer chose to wait for: progress, then Play now, under its own row.
                 if stream.isUsenet {
@@ -5070,9 +5072,9 @@ struct CoreStreamList: View {
     }
 
     /// True when this stream matches the effective pin - drives the row's pin badge.
-    private func isPinned(_ addon: String, _ stream: CoreStream) -> Bool {
+    private func isPinned(_ origin: SourceOrigin, _ stream: CoreStream) -> Bool {
         guard let pin = sourcePin else { return false }
-        return SourcePinStore.matches(stream, addon: addon, pin: pin)
+        return SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin)
     }
 
     /// The source this title/episode last PLAYED (per profile), so its row can carry a "Played" mark and the
@@ -5106,16 +5108,18 @@ struct CoreStreamList: View {
 
     /// Long-press menu: pin this source for the show/movie or for everything, or unpin. A pin floats its
     /// source to the top of the list + the one-press Watch pick, but failover still hops off it if dead.
-    @ViewBuilder private func pinMenu(_ addon: String, _ stream: CoreStream) -> some View {
+    @ViewBuilder private func pinMenu(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         if let ctx = pinContext {
-            Button {
-                randomPlayIntent?.revoke()
-                pinStore.pin(stream, addon: addon, scope: .entry, context: ctx)
-            } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
-            Button {
-                randomPlayIntent?.revoke()
-                pinStore.pin(stream, addon: addon, scope: .global, context: ctx)
-            } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            if pinStore.canPin(origin) {
+                Button {
+                    randomPlayIntent?.revoke()
+                    pinStore.pin(stream, origin: origin, scope: .entry, context: ctx)
+                } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
+                Button {
+                    randomPlayIntent?.revoke()
+                    pinStore.pin(stream, origin: origin, scope: .global, context: ctx)
+                } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            }
             if pinStore.entryPin(ctx) != nil {
                 Button(role: .destructive) {
                     randomPlayIntent?.revoke()

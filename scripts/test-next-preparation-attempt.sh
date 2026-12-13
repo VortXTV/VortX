@@ -57,6 +57,7 @@ fi
 printf '%s\n' 'PASS baseline fails the ownership regression as expected'
 
 printf '%s\n' '--- current production implementation ---'
-compile "$test_dir/current" "$owner_source" "$current_source" app/SourcesShared/EpisodePreparationSelection.swift "${shared_sources[@]}" "$test_source"
+sed '/^\/\/ MARK: - Watched release/,$d' app/SourcesShared/EpisodePreparationSelection.swift >"$test_dir/EpisodePreparationSelection.swift"
+compile "$test_dir/current" "$owner_source" "$current_source" "$test_dir/EpisodePreparationSelection.swift" "${shared_sources[@]}" "$test_source"
 run_test "$test_dir/current"
 printf 'Receipts: %s\n' "$test_dir"
