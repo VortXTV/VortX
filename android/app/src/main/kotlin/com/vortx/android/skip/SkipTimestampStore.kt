@@ -48,10 +48,7 @@ class SkipTimestampStore(private val file: File) {
         persist()
     }
 
-    suspend fun introEstimate(key: String): Int? = mutex.withLock {
-        loadIfNeeded()
-        entries?.get(key)?.introEstimateMs
-    }
+    suspend fun introEstimate(key: String): Int? = entry(key)?.introEstimateMs
 
     suspend fun invalidate(key: String) = mutex.withLock {
         loadIfNeeded()

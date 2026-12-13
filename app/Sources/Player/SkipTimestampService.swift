@@ -59,7 +59,7 @@ enum SkipTimestampService {
         guard imdbId.range(of: #"^tt\d{7,8}$"#, options: .regularExpression) != nil else { return [] }
         let key = vortxCacheKey(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
         if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            log.info("cache hit \(key, privacy: .public): \(cached.spans.count, privacy: .public) spans")
+            log.info("VortX cache hit: \(cached.spans.count, privacy: .public) spans")
             return candidates(from: cached.spans, duration: durationSeconds, confidence: 0.95)
         }
 
@@ -79,17 +79,17 @@ enum SkipTimestampService {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                log.info("\(key, privacy: .public): VortX skip non-200")
+                log.info("VortX skip non-200")
                 return []
             }
             let media = try JSONDecoder().decode(VortXSkipResponse.self, from: data)
-            log.info("\(key, privacy: .public): \(media.spans.count, privacy: .public) spans from VortX")
+            log.info("\(media.spans.count, privacy: .public) spans from VortX")
             // A miss returns {"segments": {}} 200; store it so a missing title costs one ask per day.
             let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans, introEstimateMs: nil)
             await SkipTimestampStore.shared.store(entry, for: key)
             return candidates(from: media.spans, duration: durationSeconds, confidence: 0.95)
         } catch {
-            log.info("\(key, privacy: .public): VortX skip failed, \(String(describing: error), privacy: .public)")
+            log.info("VortX skip transport or response failure")
             return []
         }
     }
@@ -101,7 +101,7 @@ enum SkipTimestampService {
                                               durationSeconds: durationSeconds) else { return [] }
         let key = lookup.cacheKey
         if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            log.info("cache hit \(key, privacy: .public): \(cached.spans.count, privacy: .public) spans")
+            log.info("TheIntroDB cache hit: \(cached.spans.count, privacy: .public) spans")
             return candidates(from: cached.spans, duration: durationSeconds)
         }
 
@@ -463,7 +463,7 @@ enum AniSkipService {
         do {
             res = try JSONDecoder().decode(Response.self, from: data)
         } catch {
-            log.info("aniskip mal \(mal, privacy: .public) ep \(episode, privacy: .public): decode failed, \(String(describing: error), privacy: .public)")
+            log.info("AniSkip decode failed")
             return []
         }
         guard res.found else { return [] }
