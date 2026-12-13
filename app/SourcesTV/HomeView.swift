@@ -323,7 +323,9 @@ struct HomeView: View {
             HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles)
             traktContinueWatchingRevision &+= 1; seed()
         }
-        .onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)) { _ in
+        // SIMKL sign-out clears the shadow on the SIMKLAuth actor, which posts there. Main-actor action: hop first.
+        .onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)
+            .receive(on: DispatchQueue.main)) { _ in
             traktContinueWatchingRevision &+= 1; seed()
         }
         .onReceive(NotificationCenter.default.publisher(for: TraktHomeNextEpisodeProducer.changedNote)) { _ in

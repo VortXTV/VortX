@@ -1,0 +1,155 @@
+// The source list reacting to a usenet release memory change made off the main thread (the 0.5.8 build 303
+// Mac crash). The memory posts `didChange` on whichever thread changed it; a background lookup that takes
+// the engine's answers posts it from the cooperative pool. SourceListModel is @MainActor, so a closure
+// formed in its bind() is main-actor isolated and checks its executor before it runs: reached synchronously
+// from a pool thread, that check traps the process.
+//
+// The runner splices the actual production `bind(...)` from app/SourcesShared/SourceListModel.swift in place
+// of the PRODUCTION_BIND marker below, so the checked subscription is the shipped one. The per-screen sources
+// are stand-ins that only offer the publishers bind() reads. The memory is the real one, on a defaults suite of
+// its own that the check removes again. No app, network, engine or saved app data.
+// Run from repository root: bash scripts/test-usenet-release-memory.sh
+
+import Combine
+import Foundation
+
+@MainActor final class SourceIndexLifecycleScope {
+    static let shared = SourceIndexLifecycleScope()
+    func register(_ participant: SourceListModel) {}
+}
+
+@MainActor final class CoreBridge {
+    @Published var addons: [String] = []
+    private let streamsEpoch = CurrentValueSubject<Int, Never>(0)
+    var streamsEpochPublisher: AnyPublisher<Int, Never> { streamsEpoch.eraseToAnyPublisher() }
+}
+
+@MainActor final class TorBoxSearchSource {
+    @Published var streams: [String] = []
+    @Published var settlementEpoch = 0
+}
+
+@MainActor final class SourceIndexServeSource {
+    @Published var streams: [String] = []
+    @Published var settlementEpoch = 0
+}
+
+@MainActor final class MediaServerSource {
+    @Published var groups: [String] = []
+    @Published var settlementEpoch = 0
+}
+
+@MainActor final class DebridCacheAwareness {
+    @Published var cachedHashes: Set<String> = []
+    @Published var cachedUsenetURLs: Set<String> = []
+}
+
+@MainActor final class JSProviderSource {
+    @Published var groups: [String] = []
+    @Published var settlementEpoch = 0
+}
+
+@MainActor final class SourceListModel {
+    private weak var core: CoreBridge?
+    private weak var torbox: TorBoxSearchSource?
+    private weak var singularity: SourceIndexServeSource?
+    private weak var mediaServers: MediaServerSource?
+    private weak var debridCache: DebridCacheAwareness?
+    private weak var jsProvider: JSProviderSource?
+    private var subscriptions: Set<AnyCancellable> = []
+    private let trigger = PassthroughSubject<Void, Never>()
+    private static let coalesceMs = 250
+
+    private(set) var rebuilds = 0
+    private(set) var rebuildsOffMain = 0
+
+    private func rebuild() {
+        rebuilds += 1
+        if pthread_main_np() == 0 { rebuildsOffMain += 1 }
+    }
+
+    private func projectQuickFilters() {}
+
+    // PRODUCTION_BIND
+}
+
+@main @MainActor
+private enum SourceListUsenetChangeTests {
+    static var failures = 0
+    static func check(_ condition: Bool, _ name: String) {
+        if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
+    }
+
+    static func main() async {
+        let suite = "usenet-release-memory-tests.source-list"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let core = CoreBridge(), torbox = TorBoxSearchSource(), singularity = SourceIndexServeSource()
+        let mediaServers = MediaServerSource(), debridCache = DebridCacheAwareness(), jsProvider = JSProviderSource()
+        let model = SourceListModel()
+        model.bind(core: core, torbox: torbox, singularity: singularity, mediaServers: mediaServers,
+                   debridCache: debridCache, jsProvider: jsProvider)
+        // The publishers' current values pass the coalescer first.
+        await waitForCoalescer()
+        let link = "https://indexer.example/api?t=get&id=source-list&apikey=KEY"
+
+        // The crash path: a background task takes the engine's answers (UsenetReleaseLookups.ask), and the
+        // memory posts didChange on that pool thread from changeEngine.
+        var settled = model.rebuilds
+        let now = Date().timeIntervalSince1970
+        let answer = UsenetReleaseMemory.EngineAnswer(nzbURL: link, postHash: nil, verdict: .dead, at: now,
+                                                      expires: now + 3_600)
+        let answeredOffMain = await Task.detached(priority: .utility) { () -> Bool in
+            memory.applyEngineAnswers([answer])
+            return pthread_main_np() == 0
+        }.value
+        check(answeredOffMain, "the engine's answers were taken on a background thread")
+        check(await rebuilt(model, after: settled),
+              "engine answers taken off the main thread rebuild the source list")
+
+        // A change of this device's own marks posts from mutate, here on a plain background thread.
+        settled = model.rebuilds
+        let markedOffMain = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                memory.recordPlayed(nzbURLs: [link], postHash: nil)
+                done.resume(returning: pthread_main_np() == 0)
+            }
+        }
+        check(markedOffMain, "the played mark was recorded on a background thread")
+        check(await rebuilt(model, after: settled),
+              "a mark recorded off the main thread rebuilds the source list")
+
+        // The same change made on the main thread still rebuilds once the coalescer runs.
+        settled = model.rebuilds
+        memory.forgetAll()
+        check(await rebuilt(model, after: settled), "a change made on the main thread rebuilds the source list")
+        check(model.rebuildsOffMain == 0, "every rebuild ran on the main thread")
+
+        // Suspending lets the main queue run what the saves posted, so they finish before the suite goes.
+        await memory.savesWritten()
+        defaults.removePersistentDomain(forName: suite)
+        withExtendedLifetime((core, torbox, singularity, mediaServers, debridCache, jsProvider)) {}
+        if failures > 0 {
+            print("\(failures) source list usenet change check(s) failed")
+            exit(1)
+        }
+        print("Source list usenet change checks passed")
+    }
+
+    /// Waits past the 250 ms coalescing window, so the next change starts a fresh window.
+    static func waitForCoalescer() async {
+        try? await Task.sleep(for: .milliseconds(600))
+    }
+
+    /// Whether the list rebuilt after `settled` within five seconds, then lets the coalescer settle.
+    static func rebuilt(_ model: SourceListModel, after settled: Int) async -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while model.rebuilds == settled, Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        let moved = model.rebuilds > settled
+        await waitForCoalescer()
+        return moved
+    }
+}

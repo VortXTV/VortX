@@ -36,7 +36,13 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// The newest owed token an engine confirmed forgetting. A separate key, so a confirmation saved late never
     /// erases a newer boundary's debt: at worst the next launch asks the engine to forget once more.
     static let engineForgetPaidKey = "vortx.usenetReleaseMemory.engineForgetPaid"
-    /// Posted after every change, from the thread that made it.
+    /// Posted after every change, synchronously on the thread that made it, which is often not main: a background
+    /// lookup taking the engine's answers (`UsenetReleaseOutcomes.ask`), the engine forget, a resolver recording an
+    /// outcome. A subscriber that touches main-actor state must hop to main before its first closure runs, for
+    /// example `.receive(on: DispatchQueue.main)` ahead of `map` or `sink`. A closure formed in a @MainActor type is
+    /// main-actor isolated and traps when reached off main (the 0.5.8 build 303 crash in `SourceListModel.bind`), and
+    /// a throttle or debounce further down the chain does not prevent that. Delivery stays on the changing thread so
+    /// a change never waits on, or queues behind, the main thread.
     static let didChange = Notification.Name("vortx.usenetReleaseMemory.didChange")
     static let deadLifetime: TimeInterval = 30 * 86_400
     static let playedLifetime: TimeInterval = 14 * 86_400
@@ -287,7 +293,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         // Outside `lock` (see `scheduleSave`). A quit before this line owes the forget once more at the next launch.
         defaults.set(owed, forKey: Self.engineForgetPaidKey)
         // The lists rebuild, and a lookup that found the forget owed asks again.
-        NotificationCenter.default.post(name: Self.didChange, object: nil)
+        NotificationCenter.default.post(name: Self.didChange, object: nil)   // on this thread; see `didChange`
         return true
     }
 
@@ -400,7 +406,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             return true
         }
         guard changed else { return }
-        NotificationCenter.default.post(name: Self.didChange, object: nil)
+        NotificationCenter.default.post(name: Self.didChange, object: nil)   // on this thread; see `didChange`
     }
 
     /// Returns once every change made before the call is saved. It suspends instead of blocking a thread, so it
@@ -553,7 +559,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         }
         guard changed else { return }
         scheduleSave()
-        NotificationCenter.default.post(name: Self.didChange, object: nil)
+        NotificationCenter.default.post(name: Self.didChange, object: nil)   // on this thread; see `didChange`
     }
 
     /// CRITICAL (the Beta 10 Apple TV launch freeze, Keychain.swift): a UserDefaults write posts

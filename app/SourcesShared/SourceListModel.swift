@@ -321,10 +321,13 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             mediaServers.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(),
             debridCache.$cachedHashes.map { _ in () }.eraseToAnyPublisher(), // cache awareness re-ranks
             trigger.eraseToAnyPublisher(),                                 // context change / manual nudge
-            // A usenet release remembered dead or played re-orders and re-labels rows. Posted from any thread;
-            // the throttle below delivers on main.
+            // A usenet release remembered dead or played re-orders and re-labels rows. The memory posts on the
+            // thread that changed it, often a background lookup. Every closure formed here is main-actor
+            // isolated and traps when called off main (the 0.5.8 build 303 crash), so hop BEFORE the map; the
+            // throttle below sitting downstream does not protect it.
             NotificationCenter.default.publisher(for: UsenetReleaseMemory.didChange)
-                .map { _ in () }.eraseToAnyPublisher(),
+                .receive(on: DispatchQueue.main)
+                .map { (_: Notification) -> Void in () }.eraseToAnyPublisher(),
         ]
         if let jsProvider {
             events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced

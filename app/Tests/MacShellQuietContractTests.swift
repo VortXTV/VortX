@@ -134,7 +134,7 @@ private func homeContracts(_ root: String) throws {
         ".onValueChange(of: homeHistoryKey) { _ in",
         ".onValueChange(of: core.lastAcceptedHistoryReceipt?.revision) { _ in",
         ".onReceive(profiles.$watch) { watch in",
-        ".onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)) { _ in",
+        ".onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)\n            .receive(on: DispatchQueue.main)) { _ in",
         ".onReceive(NotificationCenter.default.publisher(for: TraktHomeNextEpisodeProducer.changedNote)) { _ in",
         ".onReceive(NotificationCenter.default.publisher(for: TraktPlaybackShadow.changedNote)) { _ in",
         ".onValueChange(of: core.library?.catalog.count ?? 0) { _ in",

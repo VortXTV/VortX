@@ -99,7 +99,9 @@ if (supportsAlignment) {
   }
   const fallback = once(source, '        let freshItem = AVPlayerItem(asset: AVURLAsset(url: fallbackURL))');
   if (!source.slice(fallback - 90, fallback).trimEnd().endsWith(alignmentRetirement)) throw Error('HDR fallback must retire previous preparation');
-  const notification = method(source, '    @objc private func mediaSelectionDidChange(');
+  // The handler behind the nonisolated selector entry; snapshots before that split name the selector itself.
+  const notification = method(source, source.includes('    private func handleMediaSelectionDidChange(')
+    ? '    private func handleMediaSelectionDidChange(' : '    @objc private func mediaSelectionDidChange(');
   const admission = '              owns(changedItem, loadToken: loadToken) else { return }';
   const afterGuard = withoutComments(notification.slice(once(notification, admission) + admission.length));
   if (automaticRequests) {

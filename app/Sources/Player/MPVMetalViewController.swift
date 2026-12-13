@@ -2122,12 +2122,17 @@ final class MPVMetalViewController: PlatformViewController {
         mpvLog.log("audio reapplied: channels=\(next.0, privacy: .public) samplerate=\(next.1 > 0 ? String(next.1) : "content", privacy: .public) (route \(self.outputChannels) ch @ \(Int(self.outputSampleRate)) Hz)")
     }
 
-    @objc private func audioRouteChanged(_ note: Notification) {
+    // The system posts route changes on a secondary thread, and NotificationCenter calls this selector there.
+    // This controller is main-actor isolated, so the selector is nonisolated: a main-actor @objc thunk would
+    // trap on that thread before this body ran. `startMuted` is lock-backed and nonisolated.
+    @objc private nonisolated func audioRouteChanged(_ note: Notification) {
         guard !startMuted else { return }
-        // Hop to the main actor: the notification can arrive on an arbitrary thread and we touch
-        // the mpv handle. (mpv option-set is thread-safe, but keep the AVAudioSession read + log
-        // ordering deterministic.)
-        DispatchQueue.main.async { [weak self] in self?.applyChannelPolicy() }
+        // Hop to the main actor: we touch the mpv handle. (mpv option-set is thread-safe, but keep the
+        // AVAudioSession read + log ordering deterministic.)
+        DispatchQueue.main.async { [weak self] () -> Void in
+            guard let self else { return }
+            MainActor.assumeIsolated { () -> Void in self.applyChannelPolicy() }
+        }
     }
     #endif   // canImport(UIKit): audio-session + lifecycle observers are iOS/tvOS only
 

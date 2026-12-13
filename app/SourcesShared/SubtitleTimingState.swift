@@ -310,7 +310,11 @@ struct SubtitleTimingMachine: Sendable {
 
     /// The effect list whose zero write `delayResetFailed` still answers, counted from 1 per machine. A player
     /// that confirms a reset later than the next event arrives fails only this list; an older list is stale.
-    var openResetList: Int? { openReset?.list }
+    var openResetList: Int? {
+        // Swift 6.3.3's optimized copy propagation can extend the OpenReset borrow past the
+        // mutation in resetFailed(). Keep the borrow here so the caller sees only the list ID.
+        @inline(never) get { openReset?.list }
+    }
 
     mutating func apply(_ event: SubtitleTimingEvent) -> [SubtitleTimingEffect] {
         if event == .delayResetFailed { return delayResetFailed() }
