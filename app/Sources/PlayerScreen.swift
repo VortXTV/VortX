@@ -5079,6 +5079,24 @@ struct PlayerScreen: View {
     /// one-tap resume this stream and reopening the title auto-picks the same quality - the iOS/Mac twin
     // MARK: - Local trickplay capture
 
+    private func showScrubPreview(at time: Double) {
+        scrubThumbnails.showPreview(time: time) {
+            guard HostedPreviewConsent.shared.grant != nil,
+                  !playbackExited, !effectivelyLive, !castOwnsPlayback, !skipEditActive,
+                  !loadFailed, !reconnecting, !switchingEpisode, hasStartedPlaying, !isTrailer,
+                  downloadedPlayback == nil, !(curURL ?? url).isFileURL, curSourceStream?.mediaServerPlaybackURL == nil,
+                  !hasUncommittedIssuedMedia, !persistenceBlockedForExit, pendingAdvance == nil, supersededAdvance == nil,
+                  let metadata = curMeta, let load = coordinator.player?.activeLoadToken,
+                  callbackBelongsToCommittedMedia(load), assetSanityAttempt.isAccepted(owner: load),
+                  audioAllowsEffects(load), let source = TrickplayCaptureSource(player: coordinator.player, loadToken: load),
+                  let duration = automaticHistoryDuration(owner: load),
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+            return HostedScrubClaim(target: playbackMutationTarget, metadata: metadata, source: source, duration: duration,
+                                    playbackSessionID: playbackSessionID, sourceGeneration: sourceSwitchGeneration,
+                                    episodeGeneration: episodeSwitchGeneration)
+        }
+    }
+
     private var trickplayLocalCacheKey: String {
         if let m = curMeta { return "v:\(m.libraryId):\(m.videoId)" }
         return "u:\((curURL ?? url).absoluteString)"
@@ -5255,6 +5273,7 @@ struct PlayerScreen: View {
     }
 
     private func invalidateLocalTrickplayCapture() {
+        scrubThumbnails.retireHostedPreview()
         trickplayRuntimeTask?.cancel()
         trickplayRuntimeTask = nil
         trickplayRuntimeGate.cancel()
@@ -11129,7 +11148,7 @@ struct PlayerScreen: View {
                 skipEditEnd: skipEditorTimelineValues.end,
                 hover: seekHoverPreview,
                 thumbnails: scrubThumbnails,
-                onScrubChanged: { scrubThumbnails.show(time: $0) },
+                onScrubChanged: { showScrubPreview(at: $0) },
                 onEditingChanged: { editing in
                     if editing { watchedDwell.reset() }
                     scrubbing = editing
@@ -11150,7 +11169,7 @@ struct PlayerScreen: View {
                     hoverPreviewRatio = ratio.map { CGFloat($0) }
                     hoverPreviewTime = ratio.map { $0 * max(duration, 0) }
                     if let time = hoverPreviewTime {
-                        scrubThumbnails.show(time: time)
+                        showScrubPreview(at: time)
                     } else {
                         scrubThumbnails.clear()
                     }

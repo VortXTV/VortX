@@ -73,6 +73,7 @@ struct PlayerScreen {
     }()
     let effects = ProbeEffects()
     let scrubThumbnails = ProbeThumbnails()
+    func showScrubPreview(at time: Double) { scrubThumbnails.show(time: time) }
     var coordinator: ProbeCoordinator { ProbeCoordinator(player: effects) }
     @ProbeValue var hideTask: Task<Void, Never>? = nil
     @ProbeValue var isLive = false

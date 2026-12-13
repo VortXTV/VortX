@@ -960,6 +960,7 @@ struct iOSSettingsView: View {
             }
             PushLink("Skip database key") { SkipKeysView() }
             PushLink("Seek bar style") { SeekBarStylePicker() }
+            PushLink("Your preview server") { HostedPreviewSettings() }
             Toggle("Community scrub previews", isOn: $communityTrickplay)
                 .tint(Theme.Palette.accent)
             Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
@@ -2455,7 +2456,7 @@ private enum SettingsSearchSection: CaseIterable {
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
                                 "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
-                                "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
+                                "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
                                 "trickplay", "autoplay trailers", "trailer language", "default volume",
                                 "auto-add watched", "landscape", "background playback", "keep playing", "play in",
                                 "external player", "still watching", "idle", "time label", "time left", "ends at",
