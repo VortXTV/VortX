@@ -273,6 +273,28 @@ internal fun setStreamVolumeFraction(audioManager: AudioManager?, fraction: Floa
     }
 }
 
+/// The hidden-chrome D-pad seek pill: a small floating time chip at top-centre showing the jump [targetMs], without
+/// raising the whole transport bar; nothing while [targetMs] is null. Its own composable because PlayerScreen's
+/// generated method is at the JVM method size limit.
+@Composable
+internal fun BoxScope.SeekNudgePill(targetMs: Long?, durationMs: Long, emberAccent: Color) {
+    val target = targetMs ?: return
+    Box(
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .padding(top = 24.dp)
+            .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+    ) {
+        Text(
+            text = if (durationMs > 0L) "${formatTime(target)} / ${formatTime(durationMs)}" else formatTime(target),
+            color = Color.White,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 14.sp,
+        )
+    }
+}
+
 /// The centered glass HUD a live drag shows: seek target ("+35s / 12:41"), or a brightness/volume
 /// icon over a level bar. Same glass + type treatment as the player's other pills (unlock, skip).
 @Composable

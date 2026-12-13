@@ -3491,26 +3491,8 @@ fun PlayerScreen(
 
         // The hidden-chrome D-pad seek pill: a small floating time chip at top-centre showing the jump
         // target, without raising the whole transport bar. Withheld in PiP (video-only).
-        seekNudgeTargetMs?.takeIf { !pip.isInPip }?.let { target ->
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 24.dp)
-                    .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            ) {
-                Text(
-                    text = if (playerState.durationMs > 0L) {
-                        "${formatTime(target)} / ${formatTime(playerState.durationMs)}"
-                    } else {
-                        formatTime(target)
-                    },
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                )
-            }
-        }
+        SeekNudgePill(targetMs = seekNudgeTargetMs?.takeIf { !pip.isInPip }, durationMs = playerState.durationMs,
+            emberAccent = emberAccent)
 
         // STILL WATCHING modal: pauses playback and asks after a long idle stretch or a binge boundary.
         // Drawn near-last so it sits above the chrome; the tap/drag layers stand down while it is up.
