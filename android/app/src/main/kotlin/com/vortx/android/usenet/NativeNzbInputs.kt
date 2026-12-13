@@ -91,6 +91,7 @@ internal object NativeNzbInputs {
         is UsenetProviderRead.UnavailableOrCorrupt -> UsenetLoginBlock.STORE_UNAVAILABLE
         is UsenetProviderRead.Available -> when {
             read.servers.enabledServers.any { !it.useSSL } -> UsenetLoginBlock.TLS_REQUIRED
+            read.servers.enabledServers.any { it.restricted } -> UsenetLoginBlock.RESTRICTED
             read.servers.enabledServers.any { savedEndpoint(it) == null } -> UsenetLoginBlock.STORE_UNAVAILABLE
             else -> null
         }
@@ -100,11 +101,26 @@ internal object NativeNzbInputs {
     fun saved(values: List<UsenetProviderServer>): List<String> {
         val enabled = values.filter { it.enabled }
         require(enabled.size <= MAX_SERVERS && enabled.all { it.isReadable }) { "Invalid saved NNTP server" }
+        if (enabled.any { it.restricted }) return emptyList()
         return enabled.mapNotNull(::savedEndpoint)
     }
 
+    /** Only a negotiated saved create can carry this complete, ordered set. Never prune or deduplicate it. */
+    class RestrictedSaved private constructor(val servers: List<String>, val usage: List<UsenetAutomaticUse>) {
+        companion object {
+            fun from(rows: List<UsenetProviderServer>): RestrictedSaved? {
+                val enabled = rows.filter { it.enabled }
+                if (enabled.size !in 1..MAX_SERVERS || enabled.none { it.restricted } || enabled.all { it.restricted }) return null
+                return RestrictedSaved(enabled.map { endpoint(it) ?: return null }, enabled.map { it.automaticUse })
+            }
+        }
+    }
+
+    fun savedEndpoint(server: UsenetProviderServer): String? =
+        if (server.automaticUse == UsenetAutomaticUse.UNMETERED) endpoint(server) else null
+
     /** A readable saved login may still exceed the wire limits. Reject only that attempt. */
-    fun savedEndpoint(server: UsenetProviderServer): String? {
+    private fun endpoint(server: UsenetProviderServer): String? {
         if (!server.isValid || !permittedHost(server.host) || server.username.length > 1024 ||
             server.password.length > 1024) return null
         return runCatching {

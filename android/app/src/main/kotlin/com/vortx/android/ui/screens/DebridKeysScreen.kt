@@ -56,6 +56,7 @@ internal const val DEBRID_STORAGE_UNAVAILABLE_STATUS = "Secure storage unavailab
 internal fun UsenetProviderRead.editorStatus(): String = when (this) {
     is UsenetProviderRead.Available -> when {
         servers.enabledServers.any { !it.useSSL } -> "Configured. Edit unencrypted entries in Usenet servers to use TLS."
+        servers.enabledServers.any { it.restricted } -> "Configured. Review automatic use in Usenet servers."
         servers.firstEnabledCredentials != null -> "Configured (credentials redacted)"
         else -> "Not configured"
     }

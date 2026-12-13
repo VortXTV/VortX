@@ -23,6 +23,35 @@ class NativeNzbRoutingTest {
 
     private fun withExplicitPlay(action: suspend () -> Unit) = runBlocking { withProviderPlay({ true }, action) }
 
+    @Test fun restrictedAccountsNeverProveAbsenceOrConsentToAPaidFallback() = withExplicitPlay {
+        val owner = DebridOwnerToken(DebridOwnerScope.SignedOutLocal, 1)
+        val normal = UsenetProviderServer("one", "One", "news.example", 563, "name", "pass", 4, true)
+        for (mode in listOf(UsenetAutomaticUse.METERED, UsenetAutomaticUse.BLOCKED)) {
+            val withheld = normal.copy(id = "two", automaticUse = mode)
+            for (rows in listOf(listOf(withheld), listOf(normal, withheld), listOf(withheld, normal.copy(useSSL = false)),
+                listOf(normal.copy(password = "x".repeat(1025)), withheld))) {
+                val read = UsenetProviderRead.Available(owner, UsenetProviderServerList(servers = rows), 1)
+                val restricted = NativeNzbInputs.RestrictedSaved.from(rows)
+                assertEquals(normal in rows, restricted != null)
+                for (cached in listOf(null, setOf(mirrors.first()))) for (reuse in listOf(false, true)) {
+                    val result = runCatching {
+                        NativeNzbRouting.resolve(mirrors, addon, restricted?.servers.orEmpty(), cached, true,
+                            isCurrent = { true }, savedLoginBlock = NativeNzbInputs.savedLoginBlock(read), protectedLocal = true,
+                            local = { _, _ -> throw engineFailure() },
+                            claimFallbackCreate = { fail("A restricted account leaves coverage incomplete"); true },
+                            torBox = { _, create -> assertFalse(create); "existing".takeIf { reuse } })
+                    }
+                    if (reuse) assertEquals("existing", result.getOrThrow()?.url)
+                    else {
+                        val failure = result.exceptionOrNull() as NativeNzbTransport.Unavailable
+                        assertNull(failure.coveredPost)
+                        assertTrue(UsenetFailureMessages.forFailure(failure)?.contains("Settings") == true)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun `an exhausted blocked route explains the next action without exposing a login`() = withExplicitPlay {
         val owner = DebridOwnerToken(DebridOwnerScope.SignedOutLocal, 1)
         val row = UsenetProviderServer("old", "Old", "plain.example", 119, "login", "password", 2, false)

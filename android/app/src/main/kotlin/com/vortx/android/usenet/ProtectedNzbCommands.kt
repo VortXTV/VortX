@@ -31,18 +31,21 @@ internal class ProtectedNzbCommands(
 ) {
     enum class Route(internal val wire: String) { SAVED("saved"), ADDON("addon") }
 
+    class Launch(val runtime: String, val port: Int, val savedEligibility: Boolean, val selectedGapBytes: Boolean)
+
     class Owner internal constructor(
-        internal val runtime: String,
+        internal val launch: Launch,
         internal val token: String,
-        val port: Int,
         internal val isCurrent: () -> Boolean,
     ) {
+        internal val runtime get() = launch.runtime
+        val port get() = launch.port
         internal val stopIdentity = Any()
         internal val slots = Semaphore(8)
         internal val tickets = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     }
 
-    class Reply internal constructor(val status: Int, val body: ByteArray, val lease: Lease?)
+    class Reply internal constructor(val status: Int, val body: ByteArray, val lease: Lease?, val selectedGapBytes: Long? = null)
     class Lease internal constructor(private val finish: suspend (Boolean) -> Boolean) {
         suspend fun cancel(): Boolean = finish(false)
         suspend fun remove(): Boolean = finish(true)
@@ -95,17 +98,20 @@ internal class ProtectedNzbCommands(
         require(bound in 1L..65535L && (port == 0 || bound == port.toLong()))
         val operations = receipt.strings("operations")
         require(operations.size == OPERATIONS.size && operations.toSet() == OPERATIONS)
-        verifyCapabilities(receipt.obj("capabilities"))
-        runtime to bound.toInt()
+        val caps = receipt.obj("capabilities")
+        verifyCapabilities(caps)
+        Launch(runtime, bound.toInt(),
+            attempt { caps.integer("savedProviderEligibility") } == 1L,
+            attempt { caps.integer("selectedGapBytes") } == 1L)
     }
 
     suspend fun attach(after: Owner, isCurrent: () -> Boolean): Owner? =
-        acquire(after, isCurrent) { after.runtime to after.port }
+        acquire(after, isCurrent) { after.launch }
 
     private suspend fun acquire(
         after: Owner?,
         isCurrent: () -> Boolean,
-        verifiedRuntime: () -> Pair<String, Int>,
+        verifiedRuntime: () -> Launch,
     ): Owner? {
         var acquired: Owner? = null
         var delivered = false
@@ -115,7 +121,8 @@ internal class ProtectedNzbCommands(
                     gate.withLock {
                         require(!stopped && active == null && retired === after && isCurrent())
                         currentCoroutineContext().ensureActive()
-                        val (runtime, port) = verifiedRuntime()
+                        val launch = verifiedRuntime()
+                        val runtime = launch.runtime
                         // Only a fully verified launch receipt can authorise a compensating stop.
                         try {
                             require(isCurrent())
@@ -125,7 +132,7 @@ internal class ProtectedNzbCommands(
                             require(ack.keys == setOf("kind", "owner") && ack.text("kind") == "attached")
                             val token = ack.identifier("owner", 16)
                             require(generations.add(token) && isCurrent())
-                            Owner(runtime, token, port, isCurrent).also {
+                            Owner(launch, token, isCurrent).also {
                                 acquired = it
                                 active = it
                                 retired = null
@@ -207,6 +214,7 @@ internal class ProtectedNzbCommands(
         requestedBytes: Long? = null,
         freeBytes: () -> Long? = { null },
         disk: (() -> Pair<Long?, Long?>)? = null,
+        restricted: NativeNzbInputs.RestrictedSaved? = null,
         isCurrent: () -> Boolean = { true },
     ): Reply? {
         if (body.size > MAX_BODY || !owner.slots.tryAcquire()) return null
@@ -221,6 +229,13 @@ internal class ProtectedNzbCommands(
                     withContext(Dispatchers.IO) {
                         val create = Obj(input)
                         require(create.keys.all { it in CREATE_FIELDS } && "servers" in create.keys)
+                        if (restricted != null) {
+                            require(route == Route.SAVED && owner.launch.savedEligibility &&
+                                create.strings("servers") == restricted.servers && restricted.servers.size == restricted.usage.size)
+                            val policy = Obj().number("version", 1)
+                                .set("byOrdinal", OHJson.array(restricted.usage.map { OHJson.quote(it.wire) }))
+                            create.set("savedProviderEligibility", policy.encoded())
+                        }
                         val payload = create.field("operationId", operation.id).encoded()
                         var response = gate.withLock {
                             require(admitted() && payload.size <= MAX_BODY)
@@ -263,7 +278,13 @@ internal class ProtectedNzbCommands(
                             operation.key = result.text("key").also { require(KEY.matches(it)) }
                             Lease { remove -> finish(operation, remove) }
                         } else null
-                        Reply(status, result.encoded(), lease)
+                        // Keep optional numbers out of platform JSON. Even an overflowing exponent
+                        // must leave the key and structural report usable.
+                        val gap = if (lease != null && restricted == null && owner.launch.selectedGapBytes &&
+                            "segmentHealth" in create.keys && create.enabled("segmentHealth")) {
+                            attempt { result.integer("selectedGapBytes") }?.takeIf { it > 0 }
+                        } else null
+                        Reply(status, result.remove("selectedGapBytes").encoded(), lease, gap)
                     }
                 }
             } ?: return null

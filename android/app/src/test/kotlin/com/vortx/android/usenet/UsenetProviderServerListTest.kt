@@ -13,6 +13,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UsenetProviderServerListTest {
+    private fun documentWithUsage(value: Any, enabled: Boolean = true): UsenetProviderServerList? {
+        val document = UsenetProviderServerList(servers = listOf(server("first", enabled = enabled), server("second"))).toJson()
+        document.getJSONArray("servers").getJSONObject(0).put("automaticUse", value)
+        return UsenetProviderServerList.decode(document.toString())
+    }
+
+    @Test fun restrictedMembershipNeverBecomesAnUnprotectedOrLookupRequest() = runTest {
+        for (mode in listOf("blocked", "metered")) {
+            val list = requireNotNull(documentWithUsage(mode))
+            val read = UsenetProviderRead.Available(DebridOwnerToken(DebridOwnerScope.Account("fixture"), 1), list, 2)
+            assertEquals(2, list.enabledServers.size)
+            assertFalse(NativeNzbInputs.cloudOnly(read, emptyList()))
+            assertTrue(NativeNzbInputs.saved(list.servers).isEmpty())
+            assertTrue(NativeNzbInputs.lookupServers(list.servers).isEmpty())
+            assertEquals(null, list.firstEnabledCredentials)
+            assertTrue(NativeNzbInputs.savedLoginBlock(read)?.message?.contains("Settings") == true)
+            var attempts = 0
+            val error = runCatching { UsenetProviderFallbackPolicy.firstReady(list.servers, { true }) { attempts++ } }.exceptionOrNull()
+            assertTrue(error is UsenetProviderFallbackPolicy.NoEnabledProviders)
+            assertEquals(0, attempts)
+            val off = requireNotNull(documentWithUsage(mode, enabled = false))
+            assertEquals("second.example", off.firstEnabledCredentials?.host)
+            assertEquals(1, NativeNzbInputs.lookupServers(off.servers).size)
+        }
+    }
+
+    @Test fun invalidSavedUsageCannotSilentlyEnableAnAccount() {
+        for (bad in listOf(org.json.JSONObject.NULL, "", "METERED", "unknown", false, 1, org.json.JSONArray()))
+            assertEquals(null, documentWithUsage(bad))
+    }
+
+    @Test fun encryptedUsageFollowsTheAccountThroughEditingAndReordering() {
+        for (mode in listOf("blocked", "metered")) {
+            val list = requireNotNull(documentWithUsage(mode))
+            val row = list.servers.first()
+            val edited = row.editedForTls("Updated", row.host, row.port, "", "", row.maxConnections)
+            val saved = list.copy(servers = listOf(list.servers.last(), edited))
+            val json = saved.toJson()
+            val rows = json.getJSONArray("servers")
+            assertFalse(rows.getJSONObject(0).has("automaticUse"))
+            assertEquals(mode, rows.getJSONObject(1).opt("automaticUse"))
+            assertEquals(saved, UsenetProviderServerList.decode(json.toString()))
+        }
+    }
+
     @Test fun repairablePlainRowsPreserveOrderWithoutHidingTheFirstEligibleLogin() {
         val blocked = server("old").copy(port = 119, useSSL = false)
         val off = server("off", enabled = false)

@@ -17,6 +17,16 @@ internal sealed interface UsenetProviderRead {
     data class UnavailableOrCorrupt(override val owner: DebridOwnerToken?, override val revision: Long) : UsenetProviderRead
 }
 
+/** Playback may read a revision and check that it is still current. It cannot edit the list. */
+internal interface UsenetPlaybackProviders {
+    fun snapshot(owner: DebridOwnerToken?): UsenetProviderRead
+    fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long): Boolean
+
+    // A saved account awaiting repair is still configured. It cannot imply cloud consent.
+    fun isConfigured(owner: DebridOwnerToken?): Boolean =
+        (snapshot(owner) as? UsenetProviderRead.Available)?.servers?.enabledServers?.isNotEmpty() == true
+}
+
 /**
  * Coordinates the two locks that protect a saved-server document.  The credential-owner transaction is
  * always outermost: it fences an account transition for the entire document operation, and prevents a
@@ -51,10 +61,12 @@ internal class UsenetProviderStore(
     private val mutateCurrentOwner: (DebridOwnerToken, () -> Boolean) -> Boolean = { owner, mutation ->
         if (UsenetCredentialOwnerPolicy.permits(owner, currentOwner())) mutation() else false
     },
-) {
+) : UsenetPlaybackProviders {
     private val store = FailClosedCredentialStore(context, ENCRYPTED_FILE, PLAIN_FALLBACK_FILE, TAG)
 
-    fun snapshot(owner: DebridOwnerToken? = currentOwner()): UsenetProviderRead {
+    fun snapshot() = snapshot(currentOwner())
+
+    override fun snapshot(owner: DebridOwnerToken?): UsenetProviderRead {
         owner ?: return UsenetProviderRead.UnavailableOrCorrupt(null, 0)
         return UsenetProviderOwnerTransaction.run(
             owner = owner,
@@ -81,9 +93,7 @@ internal class UsenetProviderStore(
     fun load(owner: DebridOwnerToken? = currentOwner()): UsenetProviderCredentials? =
         (snapshot(owner) as? UsenetProviderRead.Available)?.servers?.firstEnabledCredentials
 
-    // A saved account awaiting TLS repair is still configured. It cannot imply cloud consent.
-    fun isConfigured(owner: DebridOwnerToken? = currentOwner()): Boolean =
-        (snapshot(owner) as? UsenetProviderRead.Available)?.servers?.enabledServers?.isNotEmpty() == true
+    fun isConfigured() = isConfigured(currentOwner())
 
     /**
      * Save a complete list only if based on [expectedRevision]. A corrupt non-empty encrypted value returns
@@ -146,6 +156,7 @@ internal class UsenetProviderStore(
             host = credentials.host, port = credentials.port, username = credentials.username,
             password = credentials.password, maxConnections = credentials.maxConnections, useSSL = credentials.useSSL,
             enabled = first?.enabled ?: true,
+            automaticUse = first?.automaticUse ?: UsenetAutomaticUse.UNMETERED,
         )
         return saveServers(
             if (first == null) listOf(replacement) else old.map { if (it.id == first.id) replacement else it },
@@ -164,7 +175,7 @@ internal class UsenetProviderStore(
         return saveServers(emptyList(), revision, owner)
     }
 
-    fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long): Boolean =
+    override fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long): Boolean =
         UsenetCredentialOwnerPolicy.permits(owner, currentOwner()) && revision(owner) == expectedRevision
 
     private fun storageKey(owner: DebridOwnerToken): String = UsenetCredentialOwnerPolicy.storageKey(PREFIX, owner)

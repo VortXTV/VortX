@@ -29,6 +29,8 @@ internal class ProtectedNzbRuntime(
     private val enabled: () -> Boolean,
     private val capture: () -> Authority?,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val healthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
+    private val logHealth: (String) -> Unit = { com.vortx.android.diagnostics.DiagnosticsLog.log("usenet", it) },
     private val factory: () -> ProtectedNzbCommands = { ProtectedNzbCommands() },
 ) {
     class Authority(
@@ -238,10 +240,15 @@ internal class ProtectedNzbRuntime(
             route: ProtectedNzbCommands.Route, mirrors: List<String>, providers: List<String>,
             selection: NativeNzbTransport.Selection, lifetime: () -> Boolean,
             report: (NativeNzbTransport.ReleaseReport) -> Unit, current: () -> Boolean, timeoutMs: Long,
+            restricted: NativeNzbInputs.RestrictedSaved? = null,
+            completeSet: Boolean = true,
         ): NativeNzbPlayback {
+            if (restricted != null && (!owner.launch.savedEligibility || route != ProtectedNzbCommands.Route.SAVED ||
+                    restricted.servers != providers)) throw NativeNzbTransport.Unavailable(UsenetLoginBlock.RESTRICTED.reason)
             val allowed = { admitted() && current() && lifetime() }
             val operation = Operation(lifetime)
             var missingParts: Int? = null
+            var gapBytes: Long? = null
             var received = false
             var delivered = false
             try {
@@ -252,30 +259,32 @@ internal class ProtectedNzbRuntime(
                     val urls = NativeNzbInputs.mirrors(null, mirrors)
                     require(servers.isNotEmpty() && servers.size == providers.size && urls.isNotEmpty())
                     val payload = selection.appendTo(JSONObject().put("servers", JSONArray(servers)).put("nzbUrls", JSONArray(urls)))
-                    val health = RemoteConfig.isFeatureOn("usenetSegmentHealth", false)
+                    val health = healthEnabled()
                     if (health) payload.put("segmentHealth", true)
                     val response = commands.submit(owner, route, payload.toString().toByteArray(),
-                        disk = authority.disk, isCurrent = allowed) ?: throw NativeNzbRouting.ControlUnavailable()
+                        disk = authority.disk, restricted = restricted, isCurrent = allowed) ?: throw NativeNzbRouting.ControlUnavailable()
                     operation.bind(response.lease)
                     received = true
                     if (!allowed()) throw NativeNzbRouting.ControlUnavailable()
                     val raw = response.body.toString(Charsets.UTF_8)
                     val result = JSONObject(raw)
-                    val covered = readable() && (route != ProtectedNzbCommands.Route.SAVED ||
+                    val covered = restricted == null && readable() && (route != ProtectedNzbCommands.Route.SAVED ||
                         runCatching(authority.saved).getOrNull() == servers) && allowed()
                     if (covered) report(NativeNzbTransport.releaseReport(response.status, raw))
                     if (response.status == 422 && result.opt("error") == "selection_unmatched")
                         throw NativeNzbTransport.SelectionUnmatched()
                     if (response.status != 200) throw NativeNzbTransport.engineFailure(response.status, result, covered)
                     if (health) missingParts = NativeNzbTransport.selectedMissingParts(raw)
+                    if (missingParts != null && completeSet && covered) gapBytes = response.selectedGapBytes
                     checkNotNull(response.lease)
                     NativeNzbPlayback("$origin/nzb/stream?key=${result.getString("key")}", operation,
                         localAdmission = { mediaCurrent() && operation.open() })
                 }
                 if (!allowed() || !operation.open()) throw NativeNzbRouting.ControlUnavailable()
                 currentCoroutineContext().ensureActive()
-                if (missingParts != null && RemoteConfig.isFeatureOn("usenetSegmentHealth", false)) {
-                    com.vortx.android.diagnostics.DiagnosticsLog.log("usenet", "selected_media missingParts=$missingParts")
+                if (missingParts != null && healthEnabled() && allowed() && operation.open()) {
+                    val bytes = gapBytes?.takeIf { readable() }?.let { " selectedGapBytes=$it" }.orEmpty()
+                    logHealth("selected_media missingParts=$missingParts$bytes")
                 }
                 delivered = true
                 return playback

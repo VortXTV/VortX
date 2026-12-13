@@ -105,9 +105,12 @@ class ProtectedNzbCommandsTest {
         @Volatile var known = true
         @Volatile var revision = 0L
         @Volatile var free = 10_000L
+        var health = false
+        val diagnostics = mutableListOf<String>()
 
         fun runtime(factory: () -> ProtectedNzbCommands) = ProtectedNzbRuntime(
             home = { "/fixture/private" }, enabled = { enabled }, scope = scope,
+            healthEnabled = { health }, logHealth = { diagnostics += it },
             capture = {
                 val epoch = PlaybackOwnerEpoch.capture()
                 val version = revision
@@ -116,6 +119,196 @@ class ProtectedNzbCommandsTest {
                     { servers }, { UsenetDiskAllowance.bytes(-1L, free) to free })
             }, factory = factory,
         )
+    }
+
+    @Test fun optionalGapNumberNeverReachesThePlatformJsonParser() = runBlocking {
+        for (advertised in listOf(false, true)) {
+            val f = Fake()
+            if (advertised) f.launch = { it.replace("\"raw\":true", "\"raw\":true,\"selectedGapBytes\":1") }
+            val adapter = f.adapter()
+            val owner = requireNotNull(adapter.open())
+            val request = OHJson.Obj(body).set("segmentHealth", OHJson.literal("true")).encoded()
+            f.command = {
+                """{"kind":"reply","status":200,"body":{"key":"$key","segmentHealth":{"missingParts":3},"selectedGapBytes":1e999}}"""
+            }
+            val reply = requireNotNull(adapter.submit(owner, Route.SAVED, request))
+            val platformBody = OHJson.Obj(reply.body)
+            assertFalse("selectedGapBytes" in platformBody.keys)
+            assertEquals(key, platformBody.text("key"))
+            assertEquals(3L, OHJson.integer(platformBody.obj("segmentHealth").raw("missingParts")))
+            assertTrue(requireNotNull(reply.lease).remove())
+            assertTrue(adapter.stop(owner))
+        }
+    }
+
+    @Test fun protectedGapBytesRequireNegotiationPositiveIntegersAndCurrentCompleteHealth() = runBlocking {
+        val positive = """{"missingParts":3}"""
+        suspend fun checkReply(version: String?, bytes: String?, expected: String?, report: String = positive,
+            modes: List<String> = listOf("legacy"), optedIn: Boolean = true, revoke: Boolean = false, stale: Boolean = false) {
+            val trial = Trial().apply { health = optedIn }
+            val f = Fake()
+            val caps = version?.let { ""","selectedGapBytes":$it""" }.orEmpty()
+            f.launch = { it.replace("\"raw\":true", """"raw":true,"savedProviderEligibility":1$caps""") }
+            val control = trial.runtime { f.adapter() }
+            try {
+                f.command = {
+                    val payload = OHJson.Obj(f.payloads.last())
+                    assertEquals(optedIn, "segmentHealth" in payload.keys)
+                    assertFalse("selectedGapBytes" in payload.keys)
+                    if (revoke) trial.health = false
+                    if (stale) trial.revision++
+                    val field = bytes?.let { ""","selectedGapBytes":$it""" }.orEmpty()
+                    """{"kind":"reply","status":200,"body":{"key":"$key","segmentHealth":$report$field}}"""
+                }
+                val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls)
+                val result = runCatching { trial.coordinator(modes, control).resolvePlaybackRef(source) }
+                if (stale) assertTrue(result.isFailure) else requireNotNull(result.getOrThrow()).progressiveSession?.close()
+                assertEquals(listOfNotNull(expected), trial.diagnostics)
+            } finally { control.stop(); control.settle(); trial.scope.cancel() }
+        }
+        val count = "selected_media missingParts=3"
+        for (version in listOf(null, "true", "false", "2", "1.0", "\"1\"", "1e0", "null"))
+            checkReply(version, "7", count)
+        for (bytes in listOf(null, "true", "null", "\"7\"", "0", "-1", "2.0", "1e1", "1e999", "9223372036854775808"))
+            checkReply("1", bytes, count)
+        checkReply("1", "7", null, report = """{"missingParts":0}""")
+        checkReply("1", "7", null, report = """{"missingParts":3,"selectedGapBytes":7}""")
+        checkReply("1", "7", null, optedIn = false)
+        checkReply("1", "7", null, revoke = true)
+        checkReply("1", "7", null, stale = true)
+        checkReply("1", "7", count, modes = listOf("metered", "legacy"))
+        checkReply("1", "7", "$count selectedGapBytes=7")
+        checkReply("1", "9223372036854775807", "$count selectedGapBytes=9223372036854775807")
+    }
+
+    private fun Trial.coordinator(
+        modes: List<String>, control: ProtectedNzbRuntime?, native: Boolean = true,
+    ): DebridCoordinator {
+        val keys = DebridKeys(object : DebridKeyValueStore {
+            override fun snapshot(vararg keys: String) = DebridStorageSnapshot(DebridStorageAvailability.AVAILABLE,
+                keys.associateWith { null })
+            override fun write(values: Map<String, String?>) = true
+            override fun legacyOwnerReservation() = LegacyOwnerReservation.Missing
+            override fun claimLegacyOwner(owner: String) = true
+        }, DebridAccountOwnerBinding().apply { bind { DebridAccountOwnerState.Account("fixture", 1) } })
+        val rows = modes.mapIndexed { i, mode ->
+            val row = UsenetProviderServer("row-$i", "Saved", "news.invalid", 563, "user", "password", 4, true)
+            val json = row.toJson()
+            if (mode != "legacy") json.put("automaticUse", mode)
+            requireNotNull(UsenetProviderServer.fromJson(json))
+        }
+        val store = object : UsenetPlaybackProviders {
+            override fun snapshot(owner: DebridOwnerToken?): UsenetProviderRead =
+                UsenetProviderRead.Available(requireNotNull(owner), UsenetProviderServerList(servers = rows), revision)
+            override fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long) =
+                account == owner && revision == expectedRevision
+        }
+        return DebridCoordinator(DebridResolver(keys), keys, usenetProviderStore = store,
+            protectedRuntime = control, nativeUsenetEnabled = native,
+            nzbTransport = NativeNzbTransport({ fail("No public control probes"); null }))
+    }
+
+    @Test fun unsupportedRoutesNeverReceiveRestrictedSavedCredentials() = runBlocking {
+        for (version in listOf(null, "false", "true", "null", "0", "2", "1.0", "1e0", "\"1\"", "{}", "[]")) {
+            val trial = Trial()
+            val f = Fake()
+            if (version != null) f.launch = { it.replace("\"raw\":true", "\"raw\":true,\"savedProviderEligibility\":$version") }
+            val control = trial.runtime { f.adapter() }
+            try {
+                val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, nzbUrl = trial.urls.single())
+                for (mode in listOf("blocked", "metered")) {
+                    val modes = listOf(mode, "legacy")
+                    for (coordinator in listOf(trial.coordinator(modes, control),
+                        trial.coordinator(modes, null), trial.coordinator(modes, null, native = false))) {
+                        val error = runCatching { coordinator.resolvePlaybackRef(source) }.exceptionOrNull()
+                        assertTrue(error is NativeNzbTransport.Unavailable)
+                        assertTrue(UsenetFailureMessages.forFailure(error as NativeNzbTransport.Unavailable)?.contains("Settings") == true)
+                        assertFalse("submit" in f.ops)
+                    }
+                }
+                val old = requireNotNull(trial.coordinator(listOf("legacy"), control).resolvePlaybackRef(source))
+                assertEquals(1, f.ops.count { it == "submit" })
+                assertFalse("savedProviderEligibility" in OHJson.Obj(f.payloads.last()).keys)
+                old.progressiveSession?.close()
+            } finally { control.stop(); control.settle(); trial.scope.cancel() }
+        }
+    }
+
+    @Test fun negotiatedSavedPolicyRetainsOriginalDuplicateOrdinalsAcrossRetriesAndReattachment() = runBlocking {
+        val trial = Trial()
+        val f = Fake().apply { launch = { it.replace("\"raw\":true", "\"raw\":true,\"savedProviderEligibility\":1") } }
+        val commands = f.adapter()
+        val control = trial.runtime { commands }
+        try {
+            val source = DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, fileIdx = 4, fileMustInclude = "episode")
+            for (modes in listOf(listOf("blocked", "unmetered", "metered"), listOf("unmetered", "blocked"))) {
+                var count = 0
+                f.command = {
+                    assertEquals("submit", it)
+                    if (++count == 1) """{"kind":"reply","status":422,"body":{"error":"selection_unmatched"}}""" else opened
+                }
+                val ready = requireNotNull(trial.coordinator(modes, control).resolvePlaybackRef(source))
+                assertEquals(2, count)
+                for (body in f.payloads.takeLast(2).map { OHJson.Obj(it) }) {
+                    assertEquals(List(modes.size) { trial.servers.single() }, OHJson.array(body.raw("servers")).map(OHJson::text))
+                    val policy = body.obj("savedProviderEligibility")
+                    assertEquals(1L, OHJson.integer(policy.raw("version")))
+                    assertEquals(modes, OHJson.array(policy.raw("byOrdinal")).map(OHJson::text))
+                }
+                ready.progressiveSession?.close()
+                control.settle()
+                if (trial.revision == 0L) {
+                    trial.revision++
+                    control.invalidate()
+                    control.settle()
+                    f.generation = second
+                }
+            }
+            assertEquals(1, f.ops.count { it == "start" })
+            assertEquals(2, f.ops.count { it == "attach" })
+            assertFalse("forgetMemory" in f.ops)
+        } finally { control.stop(); control.settle(); trial.scope.cancel() }
+    }
+
+    @Test fun restrictedSavedPolicyCannotBeInjectedIntoAnotherRouteOrAReorderedPayload() = runBlocking {
+        val row = UsenetProviderServer("one", "One", "one.invalid", 563, "name", "pass", 4, true)
+        val policy = requireNotNull(NativeNzbInputs.RestrictedSaved.from(listOf(
+            row.copy(id = "disabled", enabled = false, automaticUse = UsenetAutomaticUse.METERED),
+            row, row.copy(id = "two", host = "two.invalid", automaticUse = UsenetAutomaticUse.BLOCKED))))
+        assertEquals(2, policy.servers.size)
+        val f = Fake().apply { launch = { it.replace("\"raw\":true", "\"raw\":true,\"savedProviderEligibility\":1") } }
+        val adapter = f.adapter()
+        val owner = requireNotNull(adapter.open())
+        fun input(values: List<String>) = OHJson.Obj(body).set("servers", OHJson.array(values.map(OHJson::quote))).encoded()
+        assertNull(adapter.submit(owner, Route.ADDON, input(policy.servers), restricted = policy))
+        assertNull(adapter.submit(owner, Route.SAVED, input(policy.servers.reversed()), restricted = policy))
+        assertNull(adapter.submit(owner, Route.SAVED, input(policy.servers.drop(1)), restricted = policy))
+        assertNull(adapter.submit(owner, Route.SAVED, OHJson.Obj(body).set("savedProviderEligibility",
+            """{"version":1,"byOrdinal":["unmetered"]}""".toByteArray()).encoded()))
+        assertFalse("submit" in f.ops)
+        assertTrue(adapter.stop(owner))
+    }
+
+    @Test fun noEligibleSavedServerStillAllowsAnIndependentAddonWithoutSendingAPolicy() = runBlocking {
+        val trial = Trial()
+        val f = Fake().apply { launch = { it.replace("\"raw\":true", "\"raw\":true,\"savedProviderEligibility\":1") } }
+        val control = trial.runtime { f.adapter() }
+        try {
+            val coordinator = trial.coordinator(listOf("metered", "blocked"), control)
+            val error = runCatching { coordinator.resolvePlaybackRef(DebridCoordinator.DebridCandidate(nzbUrls = trial.urls)) }
+                .exceptionOrNull() as NativeNzbTransport.Unavailable
+            assertTrue(UsenetFailureMessages.forFailure(error)?.contains("Settings") == true)
+            assertTrue(f.ops.isEmpty())
+            val addon = listOf("nntps://addon.invalid:563/4")
+            val ready = requireNotNull(coordinator.resolvePlaybackRef(
+                DebridCoordinator.DebridCandidate(nzbUrls = trial.urls, usenetServers = addon)))
+            assertEquals("addon", f.controls.last().text("route"))
+            val sent = OHJson.Obj(f.payloads.last())
+            assertFalse("savedProviderEligibility" in sent.keys)
+            assertEquals(addon, OHJson.array(sent.raw("servers")).map(OHJson::text))
+            ready.progressiveSession?.close()
+            Unit
+        } finally { control.stop(); control.settle(); trial.scope.cancel() }
     }
 
     @Test fun guardedRouteNeverUsesCloudOrPublicControlsWhenProofIsUnavailable() = runBlocking {

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usenet_usage_intro">VortX tries eligible servers from top to bottom. TLS logins stay encrypted on this device and are never displayed.</string>
+    <string name="usenet_usage_title">Automatic use on this device</string>
+    <string name="usenet_usage_unmetered">Unmetered</string>
+    <string name="usenet_usage_metered">Metered</string>
+    <string name="usenet_usage_excluded">Excluded</string>
+    <string name="usenet_usage_saved">%1$s · %2$s</string>
+    <string name="usenet_usage_hint">Only unmetered servers can be used automatically. If this player cannot enforce these limits, turn off metered and excluded entries to use the other saved servers.</string>
+</resources>

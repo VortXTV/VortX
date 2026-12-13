@@ -10,10 +10,12 @@ import com.vortx.android.usenet.UsenetProviderCredentials
 import com.vortx.android.usenet.UsenetProviderFallbackPolicy
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderStore
+import com.vortx.android.usenet.UsenetPlaybackProviders
 import com.vortx.android.usenet.NativeNzbInputs
 import com.vortx.android.usenet.NativeNzbPlayback
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.usenet.ProtectedNzbRuntime
+import com.vortx.android.usenet.ProtectedNzbCommands
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.UsenetFallbackCreates
@@ -67,7 +69,7 @@ internal class DebridCoordinator(
     private val resolver: DebridResolver,
     private val keys: DebridKeys,
     private val appContext: android.content.Context? = null,
-    private val usenetProviderStore: UsenetProviderStore? = null,
+    private val usenetProviderStore: UsenetPlaybackProviders? = null,
     private val nativeUsenetEnabled: Boolean = true,
     nzbTransport: NativeNzbTransport? = null,
     private val protectedRuntime: ProtectedNzbRuntime? = VortxServer.protectedRuntime,
@@ -415,7 +417,9 @@ internal class DebridCoordinator(
             val memoryGeneration = releaseMemory?.engineGeneration
             val releaseAttempts = UsenetReleaseMemory.Attempts()
             val addon = candidate.orderedUsenetServers
-            val saved = NativeNzbInputs.saved((providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty())
+            val rows = (providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
+            val restricted = protectedRuntime?.let { NativeNzbInputs.RestrictedSaved.from(rows) }
+            val saved = restricted?.servers ?: NativeNzbInputs.saved(rows)
             val loginBlock = NativeNzbInputs.savedLoginBlock(providerRead)
             val fullSet = loginBlock == null && NativeNzbInputs.eligibleServers(addon) == addon &&
                 NativeNzbInputs.eligibleServers(saved) == saved &&
@@ -462,7 +466,8 @@ internal class DebridCoordinator(
                             pinned.set(session)
                             val elapsed = (System.nanoTime() - started) / 1_000_000L
                             return session.create(route, urls, providers, selection, playbackCurrent, hearRelease, current,
-                                timeoutMs = 35_000L - elapsed)
+                                timeoutMs = 35_000L - elapsed,
+                                restricted = restricted.takeIf { route == ProtectedNzbCommands.Route.SAVED }, completeSet = fullSet)
                         }
                         try {
                             attempt(strict)
