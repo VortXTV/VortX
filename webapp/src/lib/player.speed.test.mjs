@@ -515,3 +515,70 @@ test("a playing source drops its applied rate before a delayed storage event", a
   assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
   assert.ok(ui.button("remember").disabled);
 });
+
+test("H holds the configured speed only for an active picture and never saves the temporary rate", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const saved = rateKeys();
+  const press = (init = {}, target = ui.find("#pl-stage")) => {
+    const event = keydown("h", init);
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  const release = (key, code) => document.body.dispatchEvent(new FakeEvent("keyup", { key, code, bubbles: true }));
+  assert.equal(press(), false, "open menu");
+  ui.closeMenu();
+  for (const flag of ["repeat", "isComposing", "metaKey", "altKey", "ctrlKey", "shiftKey"]) {
+    assert.equal(press({ [flag]: true }), false, flag);
+  }
+  for (const target of [ui.find("#pl-play"), ui.find("#pl-vol"), ui.find("#pl-subfile")]) {
+    assert.ok(target);
+    assert.equal(press({}, target), false);
+  }
+  assert.equal(press(), true);
+  assert.equal(video.playbackRate, 2);
+  assert.equal(ui.find("#pl-rate").hidden, false);
+  press({ repeat: true });
+  release("x");
+  assert.equal(video.playbackRate, 2);
+  release("H");
+  assert.equal(video.playbackRate, 1.25);
+  assert.equal(ui.find("#pl-rate").hidden, true);
+  assert.deepEqual(rateKeys(), saved);
+  assert.equal(press({ code: "KeyJ" }), true);
+  release("d", "KeyH");
+  release("h", "KeyK");
+  assert.equal(video.playbackRate, 2, "unrelated physical keys cannot release a remapped H");
+  release("j", "KeyJ");
+  assert.equal(video.playbackRate, 1.25, "the original key releases even after a layout change");
+  assert.equal(press({ code: "" }), true);
+  release("x", "KeyH");
+  assert.equal(video.playbackRate, 2);
+  release("H", "KeyJ");
+  assert.equal(video.playbackRate, 1.25, "missing physical identity falls back to the logical key");
+  for (const interrupt of [
+    () => window.dispatchEvent(new Event("blur")),
+    () => window.dispatchEvent(new Event("pagehide")),
+    () => document.dispatchEvent(new FakeEvent("visibilitychange")),
+    () => video.dispatchEvent(new FakeEvent("pause")),
+    () => video.dispatchEvent(new FakeEvent("emptied")),
+    () => ui.find("#pl-subs-btn").click(),
+  ]) {
+    assert.equal(press(), true);
+    interrupt();
+    assert.equal(video.playbackRate, 1.25);
+    assert.equal(press({ repeat: true }), false);
+  }
+  ui.find("#pl-subs-btn").click();
+  video.paused = true;
+  assert.equal(press(), false);
+  video.paused = false;
+  assert.equal(press(), true);
+  const live = await ui.play("E2", 120, { live: true });
+  assert.equal(video.playbackRate, 1.25);
+  assert.equal(press(), false);
+  assert.equal(live.playbackRate, 1);
+  assert.deepEqual(rateKeys(), saved);
+});

@@ -107,6 +107,7 @@ export interface Settings extends BadgeSettings {
   // playback parser rejects keys it does not know. The apps keep the same values under vortx.player.*.
   timeLabelMode: TimeLabelMode; // the time beside the progress bar: total, time left or the time it ends
   showClock: boolean; // the time of day in the player controls
+  verticalSwipes: boolean; // browser only, right-side touch volume
   holdSpeed: number; // the speed a press and hold on the picture plays at (1.5 | 2 | 2.5 | 3)
   // Source list (the Apple and Android key names). Device-local: never in the account sync lists, because the
   // account's playback parser rejects keys it does not know. Every one starts off.
@@ -214,6 +215,7 @@ const DEFAULTS: Settings = {
   subOnlyPreferred: false,
   timeLabelMode: DEFAULT_TIME_LABEL_MODE,
   showClock: DEFAULT_SHOW_CLOCK,
+  verticalSwipes: false,
   holdSpeed: DEFAULT_HOLD_SPEED,
   keywordsAreRegex: false,
   preferKeywords: "",
@@ -314,6 +316,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     subOnlyPreferred: canonBool(s.subOnlyPreferred, DEFAULTS.subOnlyPreferred),
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
     showClock: parseShowClock(s.showClock),
+    verticalSwipes: canonBool(s.verticalSwipes, DEFAULTS.verticalSwipes),
     holdSpeed: parseHoldSpeed(s.holdSpeed),
     keywordsAreRegex: canonBool(s.keywordsAreRegex, DEFAULTS.keywordsAreRegex),
     preferKeywords: typeof s.preferKeywords === "string" ? s.preferKeywords : DEFAULTS.preferKeywords,

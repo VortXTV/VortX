@@ -1296,7 +1296,7 @@ function playerPopupOpen(host: HTMLElement): boolean {
 
 /** Global keyboard shortcuts while the player overlay is open (the native <video> controls only respond
  *  when the element is focused): Space/K play-pause, J/L fixed ten-second seek, Left/Right seek by the
- *  Skip-step setting, Up/Down volume, [ / ] playback speed, M mute, F fullscreen, P picture-in-picture,
+ *  Skip-step setting, Up/Down volume, H temporary speed, [ / ] playback speed, M mute, F fullscreen, P picture-in-picture,
  *  C toggle preferred subtitles, T subtitles menu, S skip the active segment, I playback settings, and N
  *  next episode when the current session supplies one. Escape is reserved for the control chrome's menu
  *  dismissal and the app-level player close handler. Playback shortcuts are suspended while a player menu
@@ -1332,6 +1332,10 @@ function wireKeyboard(
         (!isEscape && isPlayerControlTarget(e.target)) || (e.repeat && discreteKeys.has(shortcut))) return;
     let handled = true;
     switch (shortcut) {
+      case "KeyH":
+      case "h":
+        handled = !e.repeat && (controller?.holdKey(e) ?? false);
+        break;
       case "Space":
       case "k":
       case "KeyK":
