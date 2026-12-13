@@ -24,6 +24,11 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -parse-as-library \
   "$source" app/Tests/VortXLinkTests.swift -o "$dir/core"
 "$dir/core" "$vectors"
 
+# A linked episode is exact: the title page opens on it rather than moving on to the next unwatched one.
+nice -n 15 xcrun swiftc -j 1 -num-threads 1 -parse-as-library -swift-version 6 -module-cache-path "$dir/mc" \
+  app/SourcesShared/AppleCWSeasonRolloverPolicy.swift app/Tests/DetailEpisodeTargetPolicyTests.swift -o "$dir/target"
+"$dir/target"
+
 # The app targets compile the parser on every Apple platform; Lite builds it with the embedded server off.
 check() {
   local sdk=$1 target=$2

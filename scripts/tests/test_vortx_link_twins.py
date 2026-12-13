@@ -263,7 +263,7 @@ class TwinTests(unittest.TestCase):
             text = read(test)
             self.assertIn("vortx-link-vectors.json", read(RUNNER) if test == SWIFT_TEST else text)
             for group in ("parse", "build", "episode"):
-                self.assertRegex(text, r'["\(]%s["\)]' % group, "%s replays %s" % (test.name, group))
+                self.assertRegex(text, r'(\.|")%s\b' % group, "%s replays %s" % (test.name, group))
 
     def test_twins_share_the_limits(self):
         limits = vectors()["limits"]
@@ -280,11 +280,11 @@ class RoutingTests(unittest.TestCase):
     def test_iphone_ipad_and_mac_route_links_after_the_infuse_return(self):
         app = read(IOS_APP)
         handler = app[app.index(".onOpenURL { url in"):]
-        handler = handler[:handler.index("}\n") + 2]
+        handler = handler[:handler.index("\n        }\n")]
         self.assertIn("InfuseReturnCoordinator.handle(url", handler)
         self.assertIn("VortXLinkInbox.shared.receive(url)", handler)
         self.assertLess(handler.index("InfuseReturnCoordinator.handle"), handler.index("VortXLinkInbox.shared.receive"))
-        self.assertIn(".modifier(iOSDeepLinkHost())", read(IOS_ROOT))
+        self.assertIn(".modifier(iOSDeepLinkHost(pickerOwed: pickerOwed))", read(IOS_ROOT))
         host = read(IOS_HOST)
         self.assertIn("VortXLink.parse(", host)
         self.assertIn("TopShelfPlan.linkDecision(", host)
@@ -295,9 +295,10 @@ class RoutingTests(unittest.TestCase):
     def test_apple_tv_routes_through_the_shared_parser_and_keeps_the_trailer(self):
         router = read(TV_ROUTER)
         self.assertIn("VortXLink.parse(", router)
-        self.assertIn("case .trailer", router)
+        self.assertIn("case let .trailer(", router)
         root = read(TV_ROOT)
-        cover = root[root.index("case .deepLink(let target, let action):"):]
+        cover = root[root.index(".fullScreenCover(item: shellCoverBinding"):]
+        cover = cover[cover.index("case .deepLink(let target, let action):"):]
         cover = cover[:cover.index("case .queueDetail")]
         self.assertIn("linkEpisode: target.episode", cover)
         self.assertNotIn("autoPlayOnAppear", cover)
