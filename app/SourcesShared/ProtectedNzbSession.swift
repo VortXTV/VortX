@@ -26,11 +26,11 @@ final class ProtectedNzbSession: @unchecked Sendable {
         func isCurrent() -> Bool { admission.current() && owner.isCurrent() }
 
         func create(route: Control.Route, body: Data, requested: Int64?, free: Int64?,
-                    savedEligibility: [String]? = nil) async throws -> Control.Created {
+                    savedEligibility: [String]? = nil, routeDeadline: ContinuousClock.Instant? = nil) async throws -> Control.Created {
             guard isCurrent() else { throw CancellationError() }
             return try await control.create(owner, route: route, request: body, requestedBytes: requested,
                                             freeBytes: free, savedEligibility: savedEligibility,
-                                            retainLease: true, isCurrent: admission.current)
+                                            routeDeadline: routeDeadline, retainLease: true, isCurrent: admission.current)
         }
 
         func cancel(_ operation: UUID) async {

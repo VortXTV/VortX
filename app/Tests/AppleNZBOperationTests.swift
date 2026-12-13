@@ -286,7 +286,60 @@ extension UsenetNodeClient {
               && mappedCreates[1]["episode"] == nil && mappedCreates[1]["fileIdx"] == nil
               && mappedCreates[1]["fileMustInclude"] as? String == "/Naruto - 088/i" && mapped.nativeLease != nil,
               "strict episode mismatch retries once with only the add-on's file pattern")
+        check(mappedCreates.allSatisfy { $0["preparationBudgetMs"] == nil }, "legacy create has no negotiated body fields")
         mapped.nativeLease?.close()
+        let memorySuite = "test.late-ready.\(UUID().uuidString)"
+        let memoryDefaults = UserDefaults(suiteName: memorySuite)!
+        defer { memoryDefaults.removePersistentDomain(forName: memorySuite) }
+        let lateMemory = UsenetReleaseMemory(defaults: memoryDefaults)
+        let lateURLs = ["https://fixture.invalid/ready-memory"]
+        for stallInValidation in [false, true] {
+            let marker = CloseCounter()
+            let before = try await creates().count
+            do {
+                _ = try await UsenetLocalResolver.resolveRouted(
+                    nzbURLs: lateURLs, servers: routedServers,
+                    onAttempt: { _, reason, _ in
+                        guard reason == "ready" else { return }
+                        marker.increment()
+                        if !stallInValidation { Thread.sleep(forTimeInterval: 0.55) }
+                    }, routeTimeout: 0.5, releaseMemory: lateMemory,
+                    ownerIsCurrent: {
+                        if stallInValidation && marker.count > 0 { try? await Task.sleep(for: .milliseconds(550)) }
+                        return true
+                    })
+                check(false, "a late ready callback or owner validation cannot return a key")
+            } catch UsenetLocalResolver.ResolveError.attemptsFailed(let reason, let complete) {
+                check(reason == "network_-1001" && !complete, "expired ready cannot establish absence")
+            } catch let timeout as URLError where timeout.code == .timedOut {
+                check(stallInValidation, "the response expired at final validation")
+            }
+            let received = try await creates()
+            let operation = received.last?["operationId"] as? String ?? ""
+            let closed = await eventually { await cancelled(operation) }
+            check(received.count == before + 1 && marker.count == 1 && closed &&
+                  lateMemory.knownPostHashes(forNZBURLs: lateURLs) == [nil],
+                  "late success closes the operation without remembering or handing off its post")
+        }
+        let timely = try await UsenetLocalResolver.resolveRouted(nzbURLs: lateURLs, servers: routedServers,
+            releaseMemory: lateMemory, ownerIsCurrent: { true })
+        check(timely != nil && lateMemory.knownPostHashes(forNZBURLs: lateURLs) == [String(repeating: "d", count: 64)],
+              "a timely reply still teaches the release memory")
+        timely?.nativeLease?.close()
+        let expiredBefore = try await creates().count
+        do {
+            _ = try await UsenetLocalResolver.resolveRouted(
+                nzbURLs: ["https://fixture.invalid/mapped"], servers: ["nntps://fixture:one@one.invalid:563/2"],
+                selection: .init(fileIdx: 3, fileMustInclude: "/Naruto - 088/i", episode: .init(season: 2, episode: 53)),
+                onAttempt: { _, reason, _ in
+                    if reason.contains("retry") { Thread.sleep(forTimeInterval: 0.55) }
+                }, routeTimeout: 0.5, ownerIsCurrent: { true })
+            check(false, "an expired selector retry cannot open a stream")
+        } catch UsenetLocalResolver.ResolveError.attemptsFailed(let reason, let complete) {
+            check(reason == "network_-1001" && !complete && !UsenetLocalFailure.cloudCanRecover(reason),
+                  "a route timeout cannot establish absence or grant cloud creation")
+        }
+        check(try await creates().count == expiredBefore + 1, "only the first legacy selector was submitted")
         let silentBefore = try await creates().count
         do {
             _ = try await UsenetLocalResolver.resolveRouted(
