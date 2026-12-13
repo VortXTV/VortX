@@ -6,8 +6,8 @@ import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 
 // Exercise the real settings and detail views. The player and add-on boundary stay offline.
 const mocks = {
-  "../lib/addon": 'export const fetchMeta=async()=>({type:"movie",id:"fixture",name:"Film"}), fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
-  "../lib/player": 'export const play=async()=>{globalThis.plays++}, close=()=>{},isPlayerOpen=()=>globalThis.playing,currentPlayToken=()=>0,setSkipSegments=()=>{};',
+  "../lib/addon": 'export const fetchMeta=async()=>globalThis.seriesFixture??{type:"movie",id:"fixture",name:"Film"}, fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
+  "../lib/player": 'export const play=async(url,title,options)=>{globalThis.plays++;globalThis.lastPlay={url,options}}, close=()=>{globalThis.playing=false},isPlayerOpen=()=>globalThis.playing,currentPlayToken=()=>0,setSkipSegments=()=>{};',
   "../lib/nativePlayer": 'export const playNative=async()=>{},releaseNative=()=>{};',
   "../lib/trailer": 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"en";',
   "../lib/skip": 'export const fetchSkipSegments=async()=>[];',
@@ -117,6 +117,47 @@ test("the chooser defers for Kids, playback and other overlays, then Escape keep
   deleteProfile(profile.id);
 });
 
+test("a held episode keeps focus on its sources and saves the first badge offer for a deliberate list opening", async () => {
+  const previous = groups;
+  globalThis.seriesFixture = { id:"tt7", type:"series", name:"Harbour", videos:[1,2].map(episode =>
+    ({ id:`tt7:1:${episode}`, season:1, episode, title:`Episode ${episode}` })) };
+  document.documentElement.classList.add("tv");
+  updateSettings(BADGE_DEFAULTS);
+  try {
+    await openDetail(host, [], "series", "tt7");
+    await handleDetailClick(host.querySelector('[data-action="open-episode"]'));
+    await handleDetailClick(host.querySelector('[data-action="play-best"]'));
+    const { url, options } = lastPlay;
+    options.onSourceOutcome(url, { kind:"played", width:3840, height:2160 });
+    globalThis.playing = true;
+    globalThis.groups = [{ ...previous[0], streams:[{url:"https://media.invalid/next",name:"Episode 720p"}] }];
+    options.onNextEpisode();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(host.innerHTML,/did not start on its own/);
+    const focused = document.activeElement.dataset;
+    assert.equal(focused.action ?? focused.choice,"play-stream","the first source keeps TV focus");
+    assert.equal(chooser(),null);
+    assert.equal(getSettings()[SEEN],false);
+
+    await handleDetailClick(document.activeElement);
+    assert.equal(lastPlay.url,"https://media.invalid/next");
+    assert.ok(!chooser(),"choosing a source must go straight to playback");
+    assert.equal(getSettings()[SEEN],false);
+    await toggle(); await toggle();
+    assert.equal(document.activeElement.dataset.choice,"plain");
+    document.activeElement.dispatchEvent(keydown("Escape"));
+    assert.equal(getSettings()[SEEN],true);
+    assert.equal(document.activeElement.dataset.action,"toggle-sources");
+  } finally {
+    closeDetail();
+    document.documentElement.classList.remove("tv");
+    globalThis.groups = previous;
+    globalThis.playing = false;
+    delete globalThis.seriesFixture;
+    delete globalThis.lastPlay;
+  }
+});
+
 test("settings repaint preserves the style choice, row previews and per-category overrides", () => {
   updateSettings(BADGE_DEFAULTS);
   renderSettings(host);
@@ -174,4 +215,25 @@ test("a held remote OK cannot choose Plain or play a source on the next key repe
   enter(false);
   assert.equal(playClicks,1,"a fresh, deliberate press still selects a source");
   closeDetail();
+
+  updateSettings({...BADGE_DEFAULTS, hideWords:"episode"});
+  try {
+    await open();
+    assert.equal(host.querySelector('[data-action="toggle-sources"]'),null);
+    host.querySelector('[data-action="show-filtered"]').focus();
+    enter(false);
+    assert.equal(document.activeElement.dataset.choice,"plain");
+    enter(false);
+    assert.equal(chooser(),null);
+    assert.equal(document.activeElement.dataset.action,"show-filtered","return to the filtered list control");
+    assert.ok(host.contains(document.activeElement));
+    enter(true);
+    assert.equal(sourceIds().length,2,"repeating the choice must not hide the revealed rows");
+    enter(false);
+    assert.equal(sourceIds().length,0,"a fresh press still hides the filtered rows");
+    assert.equal(playClicks,1);
+  } finally {
+    closeDetail();
+    updateSettings({hideWords:""});
+  }
 });

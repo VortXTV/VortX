@@ -300,7 +300,10 @@ function onKeydown(e: KeyboardEvent): void {
       e.stopPropagation();
       // A held OK can outlive a redraw. Never let opening the chooser also pick
       // a style, or let picking a style activate the returned Sources control.
-      if (e.repeat && (el("source-badge-chooser") || (document.activeElement as HTMLElement | null)?.dataset?.action === "toggle-sources")) return;
+      if (e.repeat) {
+        const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
+        if (el("source-badge-chooser") || action === "toggle-sources" || action === "show-filtered") return;
+      }
       (document.activeElement as HTMLElement | null)?.click();
       return;
     default:

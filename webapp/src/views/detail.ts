@@ -72,7 +72,8 @@ interface DetailState {
   meta: MetaItem | null;
   groups: StreamGroup[]; // streams for the current movie / open episode
   streamsLoading: boolean;
-  showAllSources: boolean;
+  // A list opened for a held episode stays free of the chooser through the redraw that starts playback.
+  sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
   sourcePage: number;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
@@ -142,7 +143,7 @@ export async function openDetail(
     meta: null,
     groups: [],
     streamsLoading: false,
-    showAllSources: false,
+    sourceListMode: null,
     sourceFilter: null,
     sourcePage: 0,
     quickFilters: NO_QUICK_FILTERS,
@@ -450,7 +451,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       closeTrailer();
       return true;
     case "toggle-sources":
-      state.showAllSources = !state.showAllSources;
+      state.sourceListMode = state.sourceListMode ? null : state.bingeHeld ? "held" : "viewer";
       render();
       return true;
     case "toggle-picker":
@@ -514,8 +515,8 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       state.showFiltered = !state.showFiltered;
       // Show anyway opens the list it reveals. Hiding them again closes it when the filters leave nothing to
       // list, so no empty list stays open beside the note's own Show anyway.
-      if (state.showFiltered) state.showAllSources = true;
-      else if (streamCount(rankedFiltered(shownReleases())) === 0) state.showAllSources = false;
+      if (state.showFiltered) state.sourceListMode = state.bingeHeld ? "held" : "viewer";
+      else if (streamCount(rankedFiltered(shownReleases())) === 0) state.sourceListMode = null;
       state.sourcePage = 0;
       render();
       return true;
@@ -566,9 +567,9 @@ function render(): void {
   if (tv) restoreControlFocus(hostEl, before, wishes);
   if (!dismissBadges) landLinkFocus(hostEl);
   badgeSizes?.disconnect();
-  if (state.showAllSources) {
+  if (state.sourceListMode) {
     badgeSizes = fitBadges(hostEl);
-    offerBadges(hostEl);
+    if (state.sourceListMode === "viewer") offerBadges(hostEl);
   }
 }
 
@@ -592,7 +593,7 @@ function offerBadges(host: HTMLElement): void {
         now.kids || now.restricted || getSettings()[SEEN]) return;
     updateSettings(chooseBadgeStyle(choice));
     render();
-    const opener = host.querySelector<HTMLElement>('[data-action="toggle-sources"]');
+    const opener = host.querySelector<HTMLElement>('[data-action="toggle-sources"], [data-action="show-filtered"]');
     opener?.addEventListener("keydown", blockHeldActivation);
     opener?.focus({ preventScroll: true });
   });
@@ -753,8 +754,8 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
   return `<div class="hero-actions">
     <button class="btn-primary" data-action="play-best"${spoken}>${icon("play")}<span>${escapeHtml(words.text)}</span></button>
     <button class="chip" data-action="toggle-picker" aria-expanded="${state.pickerOpen}">${icon("quality")}<span>Quality</span></button>
-    <button class="chip${state.showAllSources ? " selected" : ""}" data-action="toggle-sources">${icon("sources")}<span>${
-      state.showAllSources ? "Hide sources" : `Sources · ${shownCount}`
+    <button class="chip${state.sourceListMode ? " selected" : ""}" data-action="toggle-sources">${icon("sources")}<span>${
+      state.sourceListMode ? "Hide sources" : `Sources · ${shownCount}`
     }</span></button>
     <button class="chip" data-action="refresh-sources" ${state.streamsLoading ? "disabled" : ""}>Refresh sources</button>
     ${extraActions}</div>`;
@@ -815,9 +816,9 @@ const BINGE_HELD_NOTE =
 
 /** The elevated panel holding the quality picker + the all-sources list, shown only when toggled open. */
 function streamPanel(groups: RankedGroup[]): string {
-  if (!state || !(state.pickerOpen || state.showAllSources)) return "";
+  if (!state || !(state.pickerOpen || state.sourceListMode)) return "";
   return `<div class="surface-card stream-panel">${qualityPicker(groups)}${
-    state.showAllSources ? sourceList(shownReleases()) : ""
+    state.sourceListMode ? sourceList(shownReleases()) : ""
   }</div>`;
 }
 
@@ -1414,7 +1415,7 @@ async function playNextPick(owner: DetailState): Promise<void> {
   if (!owner.watched || streamCount(ranked) === 0) return;
   closePlayer();
   owner.bingeHeld = true;
-  owner.showAllSources = true;
+  owner.sourceListMode = "held";
   renderFocusing({ action: "play-stream" });
   // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
   if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
@@ -1486,7 +1487,7 @@ async function playEpisodeById(videoId: string, owner = state, token = currentPl
   // Rolling on is not a press of Play: reaching the linked episode this way spends its offer without the time.
   useLinkOffer(episode.id);
   owner.openEpisode = episode;
-  owner.showAllSources = false;
+  owner.sourceListMode = null;
   owner.sourceFilter = null;
   owner.pickerOpen = false;
   owner.pickerTier = null;
@@ -1565,7 +1566,7 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   const episode = state.meta.videos?.find((v) => v.id === videoId);
   if (!episode) return true;
   state.openEpisode = episode;
-  state.showAllSources = false;
+  state.sourceListMode = null;
   state.sourceFilter = null;
   state.pickerOpen = false;
   state.pickerTier = null;
@@ -1584,7 +1585,7 @@ async function closeEpisode(): Promise<boolean> {
   state.streamsLoading = false;
   liftBingeHold(state);
   state.sourcePage = 0;
-  state.showAllSources = false;
+  state.sourceListMode = null;
   state.sourceFilter = null;
   state.pickerOpen = false;
   state.pickerTier = null;
