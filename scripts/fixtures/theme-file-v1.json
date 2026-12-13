@@ -1431,6 +1431,51 @@
    }
   },
   {
+   "name": "shortened at a space",
+   "about": "When the 40th character is a space, it goes too, so a shortened name or creator's name never ends in a space.",
+   "input": {
+    "format": "vortx-theme",
+    "version": 1,
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b",
+    "author": "ccccccccccccccccccccccccccccccccccccccc d",
+    "colors": {
+     "accent": "#D97706"
+    }
+   },
+   "expect": {
+    "theme": {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "author": "ccccccccccccccccccccccccccccccccccccccc",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#D97706",
+      "accentBright": "#E4A051",
+      "onAccent": "#1A1A1C",
+      "canvas": "#16120E",
+      "surface1": "#211C16",
+      "surface2": "#2D261D",
+      "surface3": "#393026",
+      "hairline": "#42382C",
+      "focusRing": "#E4A051",
+      "playerAccent": "#D97706"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "nameShortened",
+      "field": null
+     },
+     {
+      "code": "authorShortened",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
    "name": "empty author",
    "about": "An empty creator's name is dropped quietly.",
    "input": {
@@ -2105,6 +2150,46 @@
    }
   },
   {
+   "name": "object nesting at the limit",
+   "about": "Sixteen levels of objects are fine too (the extra field is just unused).",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Deep objects\",\"colors\":{\"accent\":\"#4C90E2\"},\"x\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{}}}}}}}}}}}}}}}}",
+   "expect": {
+    "theme": {
+     "name": "Deep objects",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "notUsed",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "object nesting over the limit",
+   "about": "Seventeen levels of objects are refused, the same as arrays.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Deeper objects\",\"colors\":{\"accent\":\"#4C90E2\"},\"x\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{\"y\":{}}}}}}}}}}}}}}}}}",
+   "expect": {
+    "refused": "unreadable"
+   }
+  },
+  {
    "name": "file over the cap",
    "about": "A file over 64 KB is refused before it is read.",
    "input": {
@@ -2765,6 +2850,12 @@
     ]
    },
    {
+    "name": "comment between two words leaves a space",
+    "input": "a/**/b{color:red}",
+    "output": "a b{color:red}",
+    "notes": []
+   },
+   {
     "name": "removed rule between url and bracket",
     "input": "url@foo;(https://example.invalid/a.png)",
     "output": "url (https://example.invalid/a.png)",
@@ -2797,6 +2888,12 @@
     "name": "unterminated string is closed",
     "input": ".a::after{content:\"open\n.b{color:red}",
     "output": ".a::after{content:\"open\"\n.b{color:red}",
+    "notes": []
+   },
+   {
+    "name": "backslash at the very end of a string",
+    "input": ".a::after{content:\"abc\\",
+    "output": ".a::after{content:\"abc\"",
     "notes": []
    },
    {
