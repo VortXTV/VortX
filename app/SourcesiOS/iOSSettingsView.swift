@@ -2838,51 +2838,10 @@ enum NewEpisodeNotifications {
     }
 }
 
-/// One tapped Upcoming row, routed to its detail page. `id` is the meta (series / movie) catalog id.
-private struct iOSUpcomingSelection: Identifiable {
-    let metaId: String
-    let type: String
-    var id: String { metaId + "|" + type }
-}
-
-/// The Settings "Upcoming" entry: a self-contained calendar of the next air / release dates of the user's
-/// library AND watchlisted titles. Owns its own `ReleaseCalendarModel` (so it is reachable without visiting
-/// Home) and refreshes it via `refreshUpcoming`, which folds the local watchlist (`LibraryAutoAdd`) in beside
-/// the library. A tapped row opens that title's `iOSDetailView` as a sheet (the pushed calendar keeps its own
-/// context, so no dependency on the Settings navigation stack's path).
 private struct iOSUpcomingScreen: View {
-    @EnvironmentObject private var core: CoreBridge
-    @EnvironmentObject private var account: StremioAccount
     @StateObject private var releaseCalendar = ReleaseCalendarModel()
-    @State private var selected: iOSUpcomingSelection?
 
     var body: some View {
-        UpcomingView(model: releaseCalendar) { id, type in
-            selected = iOSUpcomingSelection(metaId: id, type: type)
-        }
-        .navigationTitle("Upcoming")
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        .onAppear { refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: LibraryAutoAdd.watchlistChangedNote)) { _ in refresh() }
-        .onValueChange(of: core.library?.catalog.count ?? 0) { _ in refresh() }
-        .onValueChange(of: account.addons.count) { _ in refresh() }
-        .sheet(item: $selected) { sel in
-            NavigationStack { iOSDetailView(id: sel.metaId, type: sel.type, title: "") }
-        }
-    }
-
-    /// Derived exactly like the Home `refreshReleaseCalendar`: series / movie library ids + names / posters and
-    /// the `providesMeta` add-on bases, handed to `refreshUpcoming` (which adds the watchlisted-not-in-library titles).
-    private func refresh() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        UpcomingView(model: releaseCalendar)
     }
 }

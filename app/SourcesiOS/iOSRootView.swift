@@ -1930,7 +1930,9 @@ struct iOSHomeView: View {
         }
         // The Upcoming Episodes bases come from `account.addons`, which loads async after sign-in; rebuild
         // once they arrive (same input set as the notification sweep).
-        .onValueChange(of: account.addons.count) { _ in refreshReleaseCalendar() }
+        .onValueChange(of: ReleaseCalendarModel.scope(core, account, profiles)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onValueChange(of: account.isSignedIn) { _ in refreshTopPicks() }
         .onValueChange(of: becauseYouWatchedOwnerKey) { _ in refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
@@ -2211,7 +2213,7 @@ struct iOSHomeView: View {
     private var upcomingEpisodesHomeRail: some View {
         // "Upcoming Episodes": the next-airing episode of each series in the library within the next 45
         // days, soonest first. Each card is the SERIES with an "S2E5 · Jun 30" caption. Empty renders nothing.
-        if !releaseCalendar.upcoming.isEmpty {
+        if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
             homeRail(PosterRail(title: String(localized: "Upcoming Episodes"),
                                 eyebrow: String(localized: "Coming soon"),
                                 items: releaseCalendar.upcoming.map {
@@ -2219,7 +2221,7 @@ struct iOSHomeView: View {
                                              poster: $0.video.thumbnail, progress: 0,
                                              caption: "\($0.episodeLabel) · \($0.airDateLabel)")
                                 },
-                                onTap: handleTap))
+                                onTap: handleTap, upcomingCalendar: releaseCalendar))
         }
     }
 
@@ -2227,14 +2229,14 @@ struct iOSHomeView: View {
     private var upcomingMoviesHomeRail: some View {
         // "Upcoming Movies": library movies with a future release date in the next 45 days, soonest first;
         // hidden when nothing is upcoming. Each card routes to the movie detail like any card.
-        if !releaseCalendar.upcomingMovies.isEmpty {
+        if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
             homeRail(PosterRail(title: String(localized: "Upcoming Movies"),
                                 eyebrow: String(localized: "Coming soon"),
                                 items: releaseCalendar.upcomingMovies.map {
                                     RailItem(id: $0.id, type: "movie", name: $0.name,
                                              poster: $0.poster, progress: 0, caption: $0.releaseDateLabel)
                                 },
-                                onTap: handleTap))
+                                onTap: handleTap, upcomingCalendar: releaseCalendar))
         }
     }
 
@@ -2307,7 +2309,7 @@ struct iOSHomeView: View {
     /// the `@ViewBuilder` parents see a plain View, not a `()` from a mutating statement.
     private func homeRail(_ rail: PosterRail) -> PosterRail {
         var configured = rail
-        configured.onWatch = watchFromQuickView
+        if rail.upcomingCalendar == nil { configured.onWatch = watchFromQuickView }
         #if os(macOS)
         configured.macFocus = $macFocus
         #endif
@@ -2442,22 +2444,8 @@ struct iOSHomeView: View {
         }
     }
 
-    /// Recompute "Upcoming Episodes" from the series library + the installed meta add-on bases, derived
-    /// EXACTLY like the new-episode notification sweep (series-typed library ids + names, `providesMeta`
-    /// add-on base URLs). The model no-ops when the series set is unchanged, so this is cheap to re-call.
     private func refreshReleaseCalendar() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        // Fold the local watchlist into both Upcoming rails (refreshUpcoming) so a bookmarked-but-not-in-library
-        // title still surfaces its next air / release date; library ids win on name / poster.
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
     /// Continue-Watching one-tap direct resume (#11): play the exact last-played stream straight away
@@ -6212,6 +6200,7 @@ private struct PosterRailBody: View {
     /// A catalog shelf can expose the same live row as a full, paginated grid. Nil keeps personal and
     /// editorial rails compact (and avoids presenting an action that cannot represent their source).
     var onSeeAll: (() -> Void)? = nil
+    var upcomingCalendar: ReleaseCalendarModel? = nil
     /// Which long-press context menu each card shows on this surface (#14).
     var menu: iOSPosterMenu = .none
     /// Opens a card's detail page (used by the Continue Watching menu's Details item, since a CW tap resumes).
@@ -6264,7 +6253,9 @@ private struct PosterRailBody: View {
                     Text(title).sectionTitleStyle()
                 }
                 Spacer(minLength: Theme.Space.sm)
-                if let onSeeAll {
+                if let upcomingCalendar {
+                    UpcomingCalendarLink(model: upcomingCalendar)
+                } else if let onSeeAll {
                     Button(action: onSeeAll) {
                         Label("See all", systemImage: "chevron.right")
                             .font(Theme.Typography.label.weight(.semibold))
@@ -6317,7 +6308,8 @@ private struct PosterRailBody: View {
             // Continue Watching carries a concrete resumed source and must never be interposed by a
             // generic preview. Catalog and Library cards can use the quick view, which routes back to
             // this exact `onTap` closure for the existing detail path.
-            if shouldPresentQuickView(for: item) {
+            let isUpcoming = upcomingCalendar != nil
+            if !isUpcoming && shouldPresentQuickView(for: item) {
                 if let quickViewPresenter {
                     quickViewPresenter.present(item, onWatch: {
                         if let onWatch { onWatch(item) } else { onTap(item) }
@@ -6424,6 +6416,7 @@ struct PosterRail: View {
     let onTap: (RailItem) -> Void
     var onWatch: ((RailItem) -> Void)? = nil
     var onSeeAll: (() -> Void)? = nil
+    var upcomingCalendar: ReleaseCalendarModel? = nil
     var menu: iOSPosterMenu = .none
     var onDetails: ((RailItem) -> Void)? = nil
     var accessibilityProvenance: String? = nil
@@ -6437,14 +6430,14 @@ struct PosterRail: View {
     var body: some View {
         #if os(macOS)
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
-                       onSeeAll: onSeeAll, menu: menu, onDetails: onDetails,
+                       onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance,
                        showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd, macFocus: macFocus
         )
         #else
         PosterRailBody(title: title, eyebrow: eyebrow, items: items, onTap: onTap, onWatch: onWatch,
-                       onSeeAll: onSeeAll, menu: menu, onDetails: onDetails,
+                       onSeeAll: onSeeAll, upcomingCalendar: upcomingCalendar, menu: menu, onDetails: onDetails,
                        accessibilityProvenance: accessibilityProvenance,
                        showWatchedBadges: showWatchedBadges, watchedIDs: watchedIndex.ids,
                        onReachEnd: onReachEnd)
