@@ -19,6 +19,8 @@ import com.vortx.android.engine.PublicAddressPolicy
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.player.AudioOutputMode
+import com.vortx.android.player.AudioOutputReading
+import com.vortx.android.player.mpvAudioReading
 import com.vortx.android.player.BingeHandoffMark
 import com.vortx.android.player.BingeHandoffTrace
 import com.vortx.android.player.BingePrefetchArmGate
@@ -1645,6 +1647,29 @@ class MpvPlayer private constructor(
     override fun setHardwareDecoding(hardware: Boolean) {
         mpv.setPropertyString(PROP_HWDEC, if (hardware) MpvConfig.HWDEC else "no")
     }
+
+    // Read the open AO itself, never the audio-spdif option or decoded input. A route may have
+    // fallen back to stereo without changing either the saved mode or the selected audio track.
+    override suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? =
+        withContext(Dispatchers.IO) {
+            synchronized(subtitleGenerationGate) {
+                if (released.get() || originalPlaybackOwner?.isActive != true) return@synchronized null
+                val generation = subtitleLoadGeneration.get()
+                val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID()) ?: return@synchronized null
+                val aid = mpv.getPropertyString(PROP_AID)?.toIntOrNull() ?: return@synchronized null
+                if (aid != _state.value.audioTracks.singleOrNull { it.selected }?.id) return@synchronized null
+                val ao = mpv.getPropertyString(PROP_CURRENT_AO)
+                val format = mpv.getPropertyString("audio-out-params/format")
+                val channels = mpv.getPropertyInt(PROP_AUDIO_OUTPUT_CHANNEL_COUNT)
+                val delay = mpv.getPropertyDouble(PROP_AUDIO_DELAY)
+                if (!audioOutputCheckActive(generation) || originalPlaybackOwner?.isActive != true ||
+                    !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID()) ||
+                    aid != mpv.getPropertyString(PROP_AID)?.toIntOrNull() || ao != mpv.getPropertyString(PROP_CURRENT_AO) ||
+                    format != mpv.getPropertyString("audio-out-params/format") ||
+                    channels != mpv.getPropertyInt(PROP_AUDIO_OUTPUT_CHANNEL_COUNT)) return@synchronized null
+                mpvAudioReading(ao, format, channels, delay)
+            }
+        }
 
     override fun setAudioDelay(seconds: Double) { mpv.setPropertyString(PROP_AUDIO_DELAY, seconds.toString()) }
 

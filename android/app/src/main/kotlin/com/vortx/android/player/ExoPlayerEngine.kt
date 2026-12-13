@@ -35,6 +35,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import com.vortx.android.player.audio.AudioRoute
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -309,6 +311,17 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             metadataInputs.observeCurrent(exoMetadataCurrentContext(eventTime))
             metadataInputs.disableVideo(exoMetadataEventContext(eventTime))
             publish()
+        }
+        override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+            if (!acceptsStartupEvent(eventTime)) return
+            metadataInputs.output(exoMetadataEventContext(eventTime), eventTime.realtimeMs,
+                AudioRoute.reportedMediaDevice(appContext)?.first, audioTrackConfig)
+        }
+        override fun onAudioTrackReleased(eventTime: AnalyticsListener.EventTime, audioTrackConfig: AudioSink.AudioTrackConfig) {
+            metadataInputs.clearOutput(exoMetadataEventContext(eventTime), audioTrackConfig)
+        }
+        override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+            metadataInputs.clearOutput(exoMetadataEventContext(eventTime))
         }
         override fun onAudioDisabled(eventTime: AnalyticsListener.EventTime, decoderCounters: DecoderCounters) {
             metadataInputs.observeCurrent(exoMetadataCurrentContext(eventTime))
@@ -1104,6 +1117,17 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val owned = ownedSubtitle ?: return
         owned.delayWritten = true
         redrawOwnedSubtitle()
+    }
+
+    override suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? {
+        if (subtitleReleased || originalPlaybackOwner?.isActive != true || Looper.myLooper() !== player.applicationLooper) return null
+        val timeline = player.currentTimeline
+        val index = player.currentPeriodIndex
+        if (player.isPlayingAd || index !in 0 until timeline.periodCount) return null
+        val period = timeline.getPeriod(index, Timeline.Period(), true)
+        if (period.windowIndex !in 0 until timeline.windowCount) return null
+        val tag = timeline.getWindow(period.windowIndex, Timeline.Window()).mediaItem.localConfiguration?.tag
+        return metadataInputs.audioOutput(tag, period.uid, routeChangedAtMs, mediaDeviceId)
     }
 
     // Documented no-op: ExoPlayer exposes no live audio-delay (audio/video sync is the renderer's job),
