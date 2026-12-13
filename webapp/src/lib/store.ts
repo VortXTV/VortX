@@ -1,5 +1,5 @@
 import type { Addon, MetaItem } from "./types";
-import { CINEMETA_URL, loadAddon } from "./addon";
+import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
 import * as profileStore from "./profiles";
 import { BADGE_KEYS } from "./sourceBadgeSettings";
 import { nativeAddonIdentity, type NativeSyncProjection } from "./nativeSyncProjection";
@@ -179,20 +179,26 @@ function rememberNativeAddonEdit(url: string, added: boolean): void {
 }
 
 /** Persist the transport URL list (keeping Cinemeta pinned first). */
-function persist(urls: string[]): void {
+function persist(urls: string[]): boolean {
   const deduped = Array.from(new Set(urls));
   try {
     localStorage.setItem(nativeProjection ? nativeKey(STORAGE_KEY) : STORAGE_KEY, JSON.stringify(deduped));
+    return true;
   } catch {
-    // Private-mode / quota: the in-memory list still works for this session.
+    return false;
   }
 }
 
+// Keep the verified response through the immediate reload without writing approval into sync data.
+const reviewed = new WeakSet<Addon>();
+export function isReviewedCommunityAddon(addon: Addon): boolean { return reviewed.has(addon); }
+
 /** Resolve every installed add-on's manifest, in parallel. Cinemeta failing is non-fatal (Home will
  *  show its own error); a user add-on failing is dropped from this session's list. */
-export async function loadInstalledAddons(): Promise<Addon[]> {
+export async function loadInstalledAddons(checked?: Addon): Promise<Addon[]> {
   const urls = installedUrls();
-  const results = await Promise.allSettled(urls.map((u) => loadAddon(u)));
+  const results = await Promise.allSettled(urls.map(url =>
+    checked?.transportUrl === url && reviewed.has(checked) ? checked : loadAddon(url)));
   const addons: Addon[] = [];
   for (const r of results) {
     if (r.status === "fulfilled") addons.push(r.value);
@@ -243,15 +249,40 @@ function captureAddonEdit(isCurrent: () => boolean): () => void {
   };
 }
 
+/** Keep a private draft across a temporary recovery block only for the same unrestricted viewer. */
+export function addonEditorKey(): string | null {
+  const selected = profileStore.savedPosterProfile(nativeProjection?.scope ?? "");
+  if (!selected) return null;
+  if (!nativeProjection) return selected.id;
+  const profile = nativeProfile();
+  if (!profile || profile.binding !== selected.binding || profile.pending || profile.locked || profile.kids) return null;
+  return nativeProfileKey(STORAGE_KEY, nativeProjection.scope, selected.id, profile.binding);
+}
+
+/** Disabled entries are omitted from installedUrls but must never look available for installation. */
+export function communityExclusions(): Set<string> {
+  const disabled = nativeProfile()?.settings.disabledAddons as string[] | undefined;
+  const exclusions = new Set<string>();
+  for (const url of [...installedUrls(), ...(disabled ?? [])]) {
+    try { exclusions.add(new URL(url).href); } catch { /* Ignore malformed legacy entries. */ }
+  }
+  return exclusions;
+}
+
 /** Add a stream/catalog add-on by transport URL. Validates the manifest before persisting; returns
  *  the resolved Addon so the caller can refresh the UI. Throws if the URL is not a valid add-on. */
-export async function addAddon(transportUrl: string, isCurrent: () => boolean = () => true): Promise<Addon> {
-  const assertCurrent = captureAddonEdit(isCurrent);
+export async function addAddon(transportUrl: string, isCurrent: () => boolean = () => true, review?: CommunityReview): Promise<Addon> {
+  const assertCurrent = captureAddonEdit(() => isCurrent() &&
+    (!review || (!review.signal.aborted && !communityExclusions().has(transportUrl))));
   assertCurrent();
-  const addon = await loadAddon(transportUrl.trim()); // validates scheme (https-only) + normalizes
+  const addon = await loadAddon(transportUrl.trim(), review); // validates scheme (https-only) + normalizes
   assertCurrent();
   rememberNativeAddonEdit(addon.transportUrl, true);
-  persist([...installedUrls(), addon.transportUrl]); // store exactly the normalized URL that loaded
+  const saved = persist([...installedUrls(), addon.transportUrl]);
+  if (review) {
+    if (!nativeProjection && !saved) throw new Error("Cannot save add-on");
+    reviewed.add(addon);
+  }
   addonsSyncPusher?.({ added: addon.transportUrl, descriptor: addon });
   return addon;
 }
