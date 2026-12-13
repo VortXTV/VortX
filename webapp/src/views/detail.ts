@@ -46,6 +46,8 @@ import { cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNative
 import { getSettings, updateSettings } from "../lib/settings";
 import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
+import { parseRoute, replaceRoute, type Route } from "../lib/router";
+import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
 
 // The Detail page: a full-bleed backdrop with a gradient scrim, a logo/title hero, a meta row
 // (rating, year, runtime, genres), a primary Watch button that plays the best ranked source, a
@@ -77,6 +79,9 @@ interface DetailState {
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
   similar: MetaItem[]; // "More Like This" - keyless Cinemeta genre catalog, fetched async
   trailerUrl: string | null; // resolved backend full-trailer mp4 url (trailer.vortx.tv), null until/if resolved
+  // A VortX link's offer on this page: the video it lands on (the film, or an episode) and its time, until Play is
+  // first pressed for that video. Null for a plain open, an episode the title does not list, or once used.
+  link: { videoId: string; startSeconds: number | null; from: DetailLink } | null;
 }
 
 // Aborts the in-flight backend-trailer probe when the user navigates to another title.
@@ -90,11 +95,21 @@ let hostEl: HTMLElement | null = null;
 // open episode's streams - so "Watch" would play the wrong episode's source. Latest request wins.
 let streamReqToken = 0;
 
-/** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. */
-export async function openDetail(host: HTMLElement, installed: Addon[], type: string, id: string): Promise<void> {
+/** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. A VortX link in the
+ *  route (`link`, read from the address by default) opens its episode with Play ready and offers its time on Play;
+ *  it never starts playback. It is the same open as any other, for the same profile. */
+export async function openDetail(
+  host: HTMLElement,
+  installed: Addon[],
+  type: string,
+  id: string,
+  link: DetailLink | null = detailLinkOf(parseRoute(), type, id),
+): Promise<void> {
   addons = installed;
   hostEl = host;
   streamReqToken++; // navigating to a new title invalidates any prior in-flight stream fetch
+  if (link) armLinkFocus();
+  else disarmLinkFocus();
   state = {
     type,
     id,
@@ -114,6 +129,7 @@ export async function openDetail(host: HTMLElement, installed: Addon[], type: st
     ratings: null,
     similar: [],
     trailerUrl: null,
+    link: null,
   };
   host.innerHTML = `<div class="detail"><div class="detail-loading">Loading…</div></div>`;
 
@@ -126,14 +142,90 @@ export async function openDetail(host: HTMLElement, installed: Addon[], type: st
     return;
   }
 
-  // A movie loads its streams immediately; a series waits until an episode is opened.
-  if (!isSeries(type, meta)) {
+  const series = isSeries(type, meta);
+  if (link) landLink(state, meta, link, series);
+  // A movie loads its streams immediately; a series waits until an episode is opened (a link may have opened one).
+  if (state.openEpisode) {
+    void loadStreams(type, state.openEpisode.id);
+  } else if (!series) {
     void loadStreams(type, id);
   }
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
   void loadSimilar(meta); // "More Like This" rail; keyless, repaints when it lands
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
   render();
+}
+
+/** Put a link's landing on the page: its episode opened (a link names it exactly, watched or not) and its offer
+ *  kept for the video it lands on. An episode the title does not list leaves the page as it opens, with no time. */
+function landLink(s: DetailState, meta: MetaItem, link: DetailLink, series: boolean): void {
+  const landing = linkLanding(link, series, meta.videos ?? []);
+  if (landing.episode) {
+    s.selectedSeason = landing.episode.season ?? null;
+    s.openEpisode = landing.episode;
+  }
+  const videoId = landing.episode?.id ?? (series ? null : meta.id);
+  s.link = videoId ? { videoId, startSeconds: landing.startSeconds, from: link } : null;
+}
+
+/** The link's time still offered for `videoId`, or null. */
+function linkStartFor(videoId: string | undefined): number | null {
+  const link = state?.link;
+  return link && videoId === link.videoId ? link.startSeconds : null;
+}
+
+/** Spend the link's offer when Play is pressed for its video, and return its time. The address drops the time so a
+ *  refresh or a redraw does not offer it again, and Play gets its usual words back. Undefined for any other video. */
+function useLinkOffer(videoId: string | undefined): number | undefined {
+  const s = state;
+  const link = s?.link;
+  if (!s || !link || videoId !== link.videoId) return undefined;
+  s.link = null;
+  if (link.from.startSeconds !== null || link.from.play) forgetLinkTime(s, link.from);
+  refreshPrimaryWords();
+  return link.startSeconds ?? undefined;
+}
+
+/** Replace the address with the title route the link leaves behind: its episode, without the time or play request.
+ *  Only while the address is still this title's. */
+function forgetLinkTime(s: DetailState, from: DetailLink): void {
+  const current = parseRoute();
+  if (current.name !== "detail" || current.type !== s.type || current.id !== s.id) return;
+  const route: Route = from.season !== null && from.episode !== null
+    ? { name: "detail", type: s.type, id: s.id, season: from.season, episode: from.episode }
+    : { name: "detail", type: s.type, id: s.id };
+  replaceRoute(route);
+}
+
+// A link's page lands on its Play (the page's primary action) once it can play, unless the viewer presses a key,
+// points or presses a control first: their own place stands. Nothing is armed for a plain open.
+let releaseLinkFocus: (() => void) | null = null;
+
+function armLinkFocus(): void {
+  disarmLinkFocus();
+  const viewerActed = (): void => disarmLinkFocus();
+  document.addEventListener("keydown", viewerActed, true);
+  document.addEventListener("pointerdown", viewerActed, true);
+  releaseLinkFocus = () => {
+    document.removeEventListener("keydown", viewerActed, true);
+    document.removeEventListener("pointerdown", viewerActed, true);
+  };
+}
+
+function disarmLinkFocus(): void {
+  const release = releaseLinkFocus;
+  releaseLinkFocus = null;
+  release?.();
+}
+
+/** Focus the page's Play once it is on screen and enabled, for a link still waiting to land. Never under the player. */
+function landLinkFocus(host: HTMLElement): void {
+  if (!releaseLinkFocus || isPlayerOpen()) return;
+  const primary = host.querySelector<HTMLElement>(".btn-primary:not([disabled])");
+  if (!primary) return;
+  disarmLinkFocus();
+  primary.focus({ preventScroll: true });
+  primary.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 /** Resolve the FULL trailer for this title from the VortX trailer backend (the same /yt resolver the native
@@ -278,6 +370,7 @@ async function refreshStreams(): Promise<boolean> {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  disarmLinkFocus();
   trailerAbort?.abort();
   trailerAbort = null;
   state = null;
@@ -290,6 +383,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (!state) return false;
   const hit = actionOf(target);
   if (!hit) return false;
+  disarmLinkFocus(); // the viewer chose a control, so a link no longer moves focus
 
   switch (hit.action) {
     case "play-best":
@@ -428,6 +522,7 @@ function render(): void {
   if (isSeries(state.type, state.meta)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
   if (tv) restoreControlFocus(hostEl, before, wishes);
+  landLinkFocus(hostEl);
 }
 
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
@@ -580,19 +675,41 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
       ${extraActions}</div>`;
   }
 
-  // Saved resume position -> the primary reads "Resume · 12:34" (playback already seeks to it).
-  const resumeId = state.openEpisode?.id ?? state.meta?.id;
-  const resumePos = resumeId ? cwPosition(resumeId) : 0;
-  const watchText =
-    resumePos > 0 ? `Resume · ${formatTime(resumePos)}` : `Watch · ${escapeHtml(watchLabel(top))}`;
+  const words = primaryWords(top);
+  const spoken = words.spoken ? ` aria-label="${escapeHtml(words.spoken)}"` : "";
   return `<div class="hero-actions">
-    <button class="btn-primary" data-action="play-best">${icon("play")}<span>${watchText}</span></button>
+    <button class="btn-primary" data-action="play-best"${spoken}>${icon("play")}<span>${escapeHtml(words.text)}</span></button>
     <button class="chip" data-action="toggle-picker" aria-expanded="${state.pickerOpen}">${icon("quality")}<span>Quality</span></button>
     <button class="chip${state.showAllSources ? " selected" : ""}" data-action="toggle-sources">${icon("sources")}<span>${
       state.showAllSources ? "Hide sources" : `Sources · ${shownCount}`
     }</span></button>
     <button class="chip" data-action="refresh-sources" ${state.streamsLoading ? "disabled" : ""}>Refresh sources</button>
     ${extraActions}</div>`;
+}
+
+/** Play's words for the source `top`: a link's time ("Play from 1:30", with a fuller spoken form), else the saved
+ *  place ("Resume · 12:34", playback seeks there), else the source's quality. */
+function primaryWords(top: Stream): { text: string; spoken: string | null } {
+  const shownId = state?.openEpisode?.id ?? state?.meta?.id;
+  const linked = linkStartFor(shownId);
+  if (linked !== null) return playFromWords(linked);
+  const resumePos = shownId ? cwPosition(shownId) : 0;
+  return { text: resumePos > 0 ? `Resume · ${formatTime(resumePos)}` : `Watch · ${watchLabel(top)}`, spoken: null };
+}
+
+/** Put Play's words right in place after its offer changed, without drawing the page again (which would move
+ *  focus off the pressed button in the browser). */
+function refreshPrimaryWords(): void {
+  const button = hostEl?.querySelector<HTMLElement>('[data-action="play-best"]');
+  const label = button?.querySelector<HTMLElement>("span");
+  if (!button || !label) return;
+  const settings = getSettings();
+  const top = best(rankedFiltered(shownReleases()), settings.sourceOrder, shownReleases(), settings.preferKeywords);
+  if (!top) return;
+  const words = primaryWords(top);
+  label.textContent = words.text;
+  if (words.spoken) button.setAttribute("aria-label", words.spoken);
+  else button.removeAttribute("aria-label");
 }
 
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
@@ -776,6 +893,14 @@ function seriesPrimaryButton(videos: Video[]): string {
 function seriesPrimaryEpisode(videos: Video[]): { video: Video; label: string } | null {
   const eps = videos.filter((v) => v.episode !== undefined || v.season !== undefined);
   if (!eps.length) return null;
+  // A link's episode stays the one to play, with its time, until Play is first pressed for it.
+  const link = state?.link;
+  const linked = link ? eps.find((e) => e.id === link.videoId) : undefined;
+  if (link && linked) {
+    const code = `S${linked.season ?? 0}E${linked.episode ?? 0}`;
+    const from = link.startSeconds !== null ? ` from ${formatTime(link.startSeconds)}` : "";
+    return { video: linked, label: `Play ${code}${from}` };
+  }
   const rid = state?.meta ? cwResumeId(state.meta.id) : null;
   if (rid) {
     const v = eps.find((e) => e.id === rid);
@@ -1022,6 +1147,8 @@ async function playStream(stream: Stream): Promise<void> {
   // One player at a time: an in-page source revokes an active or pending native request (synchronously, so play()
   // below still starts inside the click's user-activation window).
   if (nativePlaybackOwned()) releaseNative();
+  // A link's time is used by the first play of the video it lands on (no await: the gesture window stays open).
+  const startSeconds = useLinkOffer(episode?.id ?? state?.meta?.id);
 
   // Fallback chain: the chosen url first, then the decodable-audio-preferred pool (deduped). So an
   // undecodable-audio pick still starts where the user asked but can auto-advance to a source with sound.
@@ -1054,6 +1181,7 @@ async function playStream(stream: Stream): Promise<void> {
     fallbacks,
     onNextEpisode: next ? () => void playEpisodeById(next.id) : undefined,
     onSourceOutcome: (url, outcome) => rememberSourceOutcome(byUrl.get(url), outcome),
+    startSeconds,
   });
 
   // Skip segments are a playback nicety that only matters minutes in, so they're fetched OFF the gesture path
@@ -1089,6 +1217,8 @@ async function playEpisodeById(videoId: string): Promise<void> {
   if (!state?.meta) return;
   const episode = state.meta.videos?.find((v) => v.id === videoId);
   if (!episode) return;
+  // Rolling on is not a press of Play: reaching the linked episode this way spends its offer without the time.
+  useLinkOffer(episode.id);
   state.openEpisode = episode;
   state.showAllSources = false;
   state.sourceFilter = null;
