@@ -35,6 +35,10 @@ export type SubtitleFont = "modern" | "classic";
 export type SubtitleColor = "white" | "yellow" | "soft" | "grey";
 export type SubtitleEdge = "outline" | "shaded" | "box";
 export type SourceType = "debrid" | "usenet" | "torrent" | "direct";
+/** The order a title's source list starts in: the ranked order, largest file or most seeders first. */
+export type SourceSort = "best" | "size" | "seeders";
+/** The lowest quality a source may state (0 = off), the apps' Off / 720p / 1080p / 4K choices. */
+export type MinResolution = 0 | 720 | 1080 | 2160;
 
 export interface Settings {
   accentID: string;
@@ -82,6 +86,15 @@ export interface Settings {
   timeLabelMode: TimeLabelMode; // the time beside the progress bar: total, time left or the time it ends
   showClock: boolean; // the time of day in the player controls
   holdSpeed: number; // the speed a press and hold on the picture plays at (1.5 | 2 | 2.5 | 3)
+  // Source list (the Apple and Android key names). Device-local: never in the account sync lists, because the
+  // account's playback parser rejects keys it does not know. Every one starts off.
+  keywordsAreRegex: boolean; // read Hide words and Require words as one pattern each, not comma separated words
+  preferKeywords: string; // comma separated words that lift a source within its type; never hides one
+  minResolution: MinResolution; // hide a source that states a lower quality (0 = off); unstated quality is kept
+  hideUnknownResolution: boolean; // hide a source that states no quality at all
+  preferredAudioOnly: boolean; // hide a release that clearly has one audio language other than yours
+  defaultSourceSort: SourceSort; // the order a title's source list starts in
+  compactLabels: boolean; // source rows show their pills and facts line, not the full release name
 }
 
 /** The accent palette, ported 1:1 from ThemeManager.accents (the app's source of truth). base/bright are
@@ -166,6 +179,13 @@ const DEFAULTS: Settings = {
   timeLabelMode: DEFAULT_TIME_LABEL_MODE,
   showClock: DEFAULT_SHOW_CLOCK,
   holdSpeed: DEFAULT_HOLD_SPEED,
+  keywordsAreRegex: false,
+  preferKeywords: "",
+  minResolution: 0,
+  hideUnknownResolution: false,
+  preferredAudioOnly: false,
+  defaultSourceSort: "best",
+  compactLabels: false,
 };
 
 // SubtitleStyle.sizeScaleRange (0.60...1.80). The webapp's floor used to be 0.7, so the web slider could
@@ -182,6 +202,15 @@ export const SAFETY_IDS: readonly SafetyFilter[] = ["off", "balanced", "strict"]
 export const SUB_FONT_IDS: readonly SubtitleFont[] = ["modern", "classic"];
 export const SUB_COLOR_IDS: readonly SubtitleColor[] = ["white", "yellow", "soft", "grey"];
 export const SUB_EDGE_IDS: readonly SubtitleEdge[] = ["outline", "shaded", "box"];
+export const SOURCE_SORT_IDS: readonly SourceSort[] = ["best", "size", "seeders"];
+export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160];
+
+/** A boolean setting as stored, or its default for anything that is not a real true or false. */
+const canonBool = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
+export const canonSourceSort = (v: unknown): SourceSort =>
+  (SOURCE_SORT_IDS as readonly unknown[]).includes(v) ? (v as SourceSort) : DEFAULTS.defaultSourceSort;
+export const canonMinResolution = (v: unknown): MinResolution =>
+  (MIN_RESOLUTION_IDS as readonly unknown[]).includes(v) ? (v as MinResolution) : DEFAULTS.minResolution;
 
 /** LEGACY SHIM: the webapp's old private spellings -> the app's vocabulary. Real accounts already hold these
  *  values (written by every shipped webapp build to date), in localStorage AND in the synced doc, so reading
@@ -231,6 +260,13 @@ export function canonicalizeSettings(s: Settings): Settings {
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
     showClock: parseShowClock(s.showClock),
     holdSpeed: parseHoldSpeed(s.holdSpeed),
+    keywordsAreRegex: canonBool(s.keywordsAreRegex, DEFAULTS.keywordsAreRegex),
+    preferKeywords: typeof s.preferKeywords === "string" ? s.preferKeywords : DEFAULTS.preferKeywords,
+    minResolution: canonMinResolution(s.minResolution),
+    hideUnknownResolution: canonBool(s.hideUnknownResolution, DEFAULTS.hideUnknownResolution),
+    preferredAudioOnly: canonBool(s.preferredAudioOnly, DEFAULTS.preferredAudioOnly),
+    defaultSourceSort: canonSourceSort(s.defaultSourceSort),
+    compactLabels: canonBool(s.compactLabels, DEFAULTS.compactLabels),
   };
 }
 

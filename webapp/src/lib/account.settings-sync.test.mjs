@@ -856,3 +856,54 @@ test("the automatic subtitle timing switch stays on this device: no account writ
   assert.equal(getSettings().subtitleAutoTiming, false, "an account change keeps this device's choice");
   updateSettings({ subtitleAutoTiming: true });
 });
+
+test("signed in, Match words as patterns follows the account: read down, shown as the account's, never written up", async () => {
+  const accountSession = makeAccountSession("acct-keyword-patterns");
+  const other = makeAccountSession("acct-keyword-patterns-other");
+  const playback = { audioLang: "en", subtitleLang: "en", safetyMode: "off" };
+  const remote = settingsDoc({ playback: { ...playback, excludeKeywords: "cam|telesync", keywordsAreRegex: true } });
+
+  await adoptSession(accountSession);
+  applySyncDoc(remote);
+  assert.equal(getSettings().hideWords, "cam|telesync");
+  assert.equal(getSettings().keywordsAreRegex, true, "the words read as the account's other devices read them");
+
+  // The Settings screen shows the account's choice and keeps it: the switch is there but cannot be changed here.
+  class ScreenElement {
+    innerHTML = "";
+    dataset;
+    constructor(dataset = {}) { this.dataset = dataset; }
+    closest() { return this; }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+  }
+  globalThis.HTMLElement ??= ScreenElement;
+  const { renderSettings, handleSettingsClick } = await import("../views/settings.ts");
+  const host = new globalThis.HTMLElement();
+  host.querySelectorAll ??= () => [];
+  renderSettings(host);
+  const patterns = host.innerHTML.slice(host.innerHTML.indexOf("<span>Match words as patterns</span>"));
+  const row = patterns.slice(0, patterns.indexOf('<div class="settings-row">'));
+  assert.match(row, /role="switch" aria-checked="true" data-action="toggle-keyword-patterns" disabled/);
+  assert.match(row, /Follows your VortX account, so your words mean the same on every device\. Change it in the VortX app\./);
+  const press = new globalThis.HTMLElement();
+  press.dataset = { action: "toggle-keyword-patterns" };
+  assert.equal(handleSettingsClick(press), true);
+  assert.equal(getSettings().keywordsAreRegex, true, "a press while signed in changes nothing");
+
+  // A web edit to the words writes them up and keeps the account's switch beside them.
+  const server = await installSyncServer(accountSession, remote);
+  updateSettings({ requireWords: "2160p|4k" });
+  await waitUntil(() => server.puts.length === 1, "the words are written up");
+  const written = (await server.readDoc()).profileEdits.roster.find((r) => r.id === "remote-owner").settings.playback;
+  assert.equal(written.includeKeywords, "2160p|4k");
+  assert.equal(written.keywordsAreRegex, true, "the account's switch is kept, never replaced by this browser");
+
+  applySyncDoc(settingsDoc({ playback: { ...playback, excludeKeywords: "cam, ts" } }));
+  assert.equal(getSettings().keywordsAreRegex, false, "an account profile without the switch reads as off, as in the apps");
+
+  applySyncDoc(settingsDoc({ playback: { ...playback, keywordsAreRegex: true } }));
+  assert.equal(getSettings().keywordsAreRegex, true);
+  await adoptSession(other);
+  assert.equal(getSettings().keywordsAreRegex, false, "another account starts from off, like its words");
+});

@@ -845,6 +845,48 @@ input:focus-visible {
   color: var(--muted-2);
   font-variant-numeric: tabular-nums;
 }
+/* The source list's order and list filters (sourceListControls.ts): Best / Size / Seeders beside the Range and
+   Codec chips, wrapping under each other on a narrow screen. The open choices reuse .source-filter. */
+.source-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.9rem;
+  margin: 0.25rem 0 0.6rem;
+}
+.source-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+.quick-options {
+  margin-top: 0.15rem;
+}
+/* What the list filters mean, the count of sources the Streams settings hide, and the empty result: one quiet
+   line each, so the rows stay the focus. */
+.source-help {
+  margin: 0 0 0.6rem;
+  max-width: 640px;
+  line-height: 1.45;
+}
+.source-hidden {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0 0 0.75rem;
+}
+.source-empty {
+  margin: 0.25rem 0 0.75rem;
+}
+/* Compact rows (Settings > Compact source rows): pills and facts only, so a tighter row with the icon centred. */
+.stream-compact {
+  align-items: center;
+  padding-block: 0.5rem;
+}
+.stream-compact .stream-meta {
+  gap: 0.35rem;
+}
 
 /* ---- Series ---- */
 
@@ -1726,6 +1768,11 @@ input:focus-visible {
 .switch.on {
   background: var(--accent);
 }
+/* A switch the account decides (its row says so): its state still reads, dimmed and not pressable. */
+.switch:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 .switch-knob {
   position: absolute;
   top: 3px;
@@ -2019,6 +2066,12 @@ video::cue {
 }
 .qtag-played {
   color: var(--muted);
+}
+/* A source the Streams settings would hide, listed because the viewer chose Show them. Muted and on a lower
+   surface, with no edge, so it reads as set aside rather than as a quality. */
+.qtag-filtered {
+  color: var(--muted-2);
+  background: var(--surface-2);
 }
 
 /* Home rail hide control (board.ts): a subtle x on each rail header, revealed on hover; plus the

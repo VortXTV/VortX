@@ -1,6 +1,6 @@
 import type { Stream } from "./types";
 import type { StreamGroup } from "./addon";
-import type { Settings, SourceType } from "./settings";
+import type { Settings, SourceSort, SourceType } from "./settings";
 import { torrentsAvailable } from "./desktop";
 import { EMPTY_RELEASES, type ReleaseSnapshot } from "./usenetReleaseMemory";
 
@@ -56,11 +56,22 @@ export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
  *  Watch, the quality picker and the Streams filters read this text as it is; only the row facts leave out
  *  add-on template blobs (see rowText). */
 function qualityText(s: Stream): string {
-  return [s.name, s.title, s.description, s.behaviorHints?.filename]
+  return lowerText([s.name, s.title, s.description, s.behaviorHints?.filename]);
+}
+
+/** The given fields joined and lower-cased, the way qualityText reads a whole stream. */
+function lowerText(fields: readonly (string | undefined)[]): string {
+  return fields
     .filter(Boolean)
     .join(" ")
     .toLowerCase()
     .replace(/\uFE0F/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
+}
+
+/** A stream's add-on name, then the rest of its text (title, description, file name), each read as qualityText
+ *  reads the whole, so the two joined are qualityText. */
+function nameAndRest(s: Stream): readonly [string, string] {
+  return [lowerText([s.name]), lowerText([s.title, s.description, s.behaviorHints?.filename])];
 }
 
 /** A token matched only at delimiter boundaries (no alphanumeric either side). */
@@ -103,6 +114,11 @@ export function qualityLabel(s: Stream): string {
 
 function sizeGB(t: string): number {
   const m = t.match(/(\d+(?:\.\d+)?)\s*g(i)?b/);
+  return m ? parseFloat(m[1]) : 0;
+}
+
+function sizeMB(t: string): number {
+  const m = t.match(/(\d+(?:\.\d+)?)\s*m(i)?b/);
   return m ? parseFloat(m[1]) : 0;
 }
 
@@ -195,9 +211,13 @@ function classify(s: Stream, t: string): SourceType {
   return "direct";
 }
 
-// The 15,000-point step between types is larger than the whole quality spread of score() (about
-// 13,000 with the cache bonus), so the saved order always decides first and quality ranks within a type.
-const TIER_WEIGHTS: readonly number[] = [45_000, 30_000, 15_000, 0];
+// The 20,000-point step between types is larger than the whole quality spread of score() (about 13,100 with
+// the cache bonus) plus the Prefer lift, so the saved order always decides first and quality, then the Prefer
+// words, rank within a type. A preferred, cached, top quality source never jumps its type.
+const TIER_WEIGHTS: readonly number[] = [60_000, 40_000, 20_000, 0];
+
+/** The Prefer words' lift within a type: the Apple and Android rankers' +2,500. It reorders, never hides. */
+const PREFER_LIFT = 2_500;
 
 /** The weight of a stream's type under the saved order, highest first. Entries this client does not
  *  know are skipped; a type the order leaves out ranks with the last listed one. No order means no
@@ -210,9 +230,20 @@ function tierWeight(type: SourceType, sourceOrder?: readonly unknown[]): number 
   return TIER_WEIGHTS[index >= 0 ? index : order.length - 1] ?? 0;
 }
 
-/** The ranking score: the saved source-type order first, then quality. */
-export function rankScore(s: Stream, sourceOrder?: readonly unknown[]): number {
-  return score(s) + tierWeight(sourceTypeOf(s), sourceOrder);
+/** The Prefer words setting as plain lower case words (never a pattern, as in the apps). */
+function preferWords(raw: unknown): string[] {
+  return typeof raw === "string" ? csvWords(raw) : [];
+}
+
+function preferLift(s: Stream, prefer: readonly string[]): number {
+  if (!prefer.length) return 0;
+  const t = qualityText(s);
+  return prefer.some((word) => t.includes(word)) ? PREFER_LIFT : 0;
+}
+
+/** The ranking score: the saved source-type order first, then quality plus the Prefer lift. */
+export function rankScore(s: Stream, sourceOrder?: readonly unknown[], prefer: readonly string[] = []): number {
+  return score(s) + preferLift(s, prefer) + tierWeight(sourceTypeOf(s), sourceOrder);
 }
 
 // ---- Remembered usenet releases ----------------------------------------------------------------
@@ -251,14 +282,16 @@ export function releaseLabel(s: Stream, releases: ReleaseSnapshot = EMPTY_RELEAS
 
 /** Group the add-on stream responses into playable, per-add-on, best-first ranked groups. When
  *  `keepAddonOrder` is set (the "Use add-on ranking order" setting), the add-on's own order is preserved
- *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first. Known-dead
- *  usenet links go last either way. */
+ *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first, then quality
+ *  and the Prefer words (`preferKeywords`, the raw setting). Known-dead usenet links go last either way. */
 export function rankedGroups(
   groups: StreamGroup[],
   keepAddonOrder = false,
   sourceOrder?: readonly unknown[],
   releases: ReleaseSnapshot = EMPTY_RELEASES,
+  preferKeywords = "",
 ): RankedGroup[] {
+  const prefer = preferWords(preferKeywords);
   const ranked: RankedGroup[] = [];
   for (const group of groups) {
     const playable = group.streams.filter(isPlayable);
@@ -266,7 +299,7 @@ export function rankedGroups(
     const scored = playable.map((stream, index) => ({
       stream,
       index,
-      s: keepAddonOrder ? 0 : rankScore(stream, sourceOrder),
+      s: keepAddonOrder ? 0 : rankScore(stream, sourceOrder, prefer),
     }));
     scored.sort((a, b) => (a.s !== b.s ? b.s - a.s : a.index - b.index));
     ranked.push({
@@ -359,10 +392,12 @@ export function playbackFallbacks(
   groups: RankedGroup[],
   sourceOrder?: readonly unknown[],
   releases: ReleaseSnapshot = EMPTY_RELEASES,
+  preferKeywords = "",
 ): Stream[] {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return [];
-  const byScore = (a: Stream, b: Stream): number => rankScore(b, sourceOrder) - rankScore(a, sourceOrder);
+  const prefer = preferWords(preferKeywords);
+  const byScore = (a: Stream, b: Stream): number => rankScore(b, sourceOrder, prefer) - rankScore(a, sourceOrder, prefer);
   const decodable = all.filter(hasDecodableAudio).sort(byScore);
   const undecodable = all.filter((s) => !hasDecodableAudio(s)).sort(byScore);
   // On mobile, float the mobile-friendly decodable sources to the very front (they also avoid MKV/HEVC),
@@ -383,14 +418,15 @@ export function best(
   groups: RankedGroup[],
   sourceOrder?: readonly unknown[],
   releases: ReleaseSnapshot = EMPTY_RELEASES,
+  preferKeywords = "",
 ): Stream | undefined {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return undefined;
-  return highest(webReadyPool(preferNotDead(all, releases)), sourceOrder);
+  return highest(webReadyPool(preferNotDead(all, releases)), sourceOrder, preferWords(preferKeywords));
 }
 
-function highest(pool: Stream[], sourceOrder?: readonly unknown[]): Stream {
-  return pool.reduce((b, s) => (rankScore(s, sourceOrder) > rankScore(b, sourceOrder) ? s : b));
+function highest(pool: Stream[], sourceOrder?: readonly unknown[], prefer: readonly string[] = []): Stream {
+  return pool.reduce((b, s) => (rankScore(s, sourceOrder, prefer) > rankScore(b, sourceOrder, prefer) ? s : b));
 }
 
 /** A stream's resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare one. */
@@ -409,15 +445,16 @@ export function pickPreferred(
   maxRes: number,
   sourceOrder?: readonly unknown[],
   releases: ReleaseSnapshot = EMPTY_RELEASES,
+  preferKeywords = "",
 ): Stream | undefined {
-  if (!maxRes) return best(groups, sourceOrder, releases);
+  if (!maxRes) return best(groups, sourceOrder, releases, preferKeywords);
   const all = preferNotDead(groups.flatMap((g) => g.streams).filter(isPlayable), releases);
   if (!all.length) return undefined;
   const eligible = all.filter((s) => {
     const r = resolutionOf(s);
     return r === null || r <= maxRes;
   });
-  return highest(webReadyPool(eligible.length ? eligible : all), sourceOrder);
+  return highest(webReadyPool(eligible.length ? eligible : all), sourceOrder, preferWords(preferKeywords));
 }
 
 /** Enriched label for the Watch button, from the EXACT stream best() plays ("4K - HDR - Remux"). The
@@ -466,10 +503,14 @@ export function variantOptions(
   groups: RankedGroup[],
   wanted: string,
   releases: ReleaseSnapshot = EMPTY_RELEASES,
+  preferKeywords = "",
 ): QualityOption[] {
   const playable = groups.flatMap((g) => g.streams).filter((s) => tierOf(s) === wanted);
-  // A known-dead usenet link only stands for its flavor when no other source of that flavor exists.
-  const rank = (s: Stream): number => score(s) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
+  const prefer = preferWords(preferKeywords);
+  // A known-dead usenet link only stands for its flavor when no other source of that flavor exists; a release
+  // with a Prefer word stands for its flavor over a plainer one.
+  const rank = (s: Stream): number =>
+    score(s) + preferLift(s, prefer) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
   const bestByKey: Record<string, { score: number; stream: Stream }> = {};
   for (const s of playable) {
     const t = qualityText(s);
@@ -516,7 +557,12 @@ const CONTAINER_EXTENSION_RE = /\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])/g;
  *  TeleSync release. Row facts only: ranking and the filters keep reading qualityText, and the web-ready
  *  checks must still see ".mkv". Blobs come out innermost first, a few passes deep so nesting cannot loop. */
 function rowText(s: Stream): string {
-  let text = qualityText(s);
+  return withoutRowNoise(qualityText(s));
+}
+
+/** Text with the add-on template blobs and container extensions taken out (see rowText). */
+function withoutRowNoise(raw: string): string {
+  let text = raw;
   for (let pass = 0; pass < MAX_TEMPLATE_PASSES && text.includes("{"); pass++) {
     const next = text.replace(TEMPLATE_BLOB_RE, " ");
     if (next === text) break;
@@ -665,6 +711,36 @@ export function displaySeeders(s: Stream): number | null {
   return displaySeedersIn(rowText(s));
 }
 
+// ---- Source list sort (Best / Size / Seeders) -----------------------------------------------------
+
+/** Even a whole season pack is a few terabytes at most; a bigger number in provider text is not a file size. */
+const SIZE_SORT_CEILING_GB = 10_000;
+
+/** The file size a Size sort orders by, in GB: the stated GB, else MB, else 0 so an unknown size sorts last. A
+ *  number no file could be is read as unknown too, so junk never jumps to the top. */
+export function sizeForSort(s: Stream): number {
+  const t = qualityText(s);
+  const gb = sizeGB(t);
+  const size = gb > 0 ? gb : sizeMB(t) / 1024;
+  return size > SIZE_SORT_CEILING_GB ? 0 : size;
+}
+
+/** The seeder count a Seeders sort orders by: the count the row shows, else -1 so an unknown count sorts last. */
+export function seedersForSort(s: Stream): number {
+  return displaySeeders(s) ?? -1;
+}
+
+/** The rows in the chosen order: Best keeps the ranked order; Size and Seeders sort largest first, keeping the
+ *  ranked order between equals. Returns a new array, so each row keeps its own add-on and index. */
+export function sortedSourceRows<T extends { stream: Stream }>(rows: readonly T[], sort: SourceSort | string): T[] {
+  const key = sort === "size" ? sizeForSort : sort === "seeders" ? seedersForSort : null;
+  if (!key) return [...rows];
+  return rows
+    .map((row, index) => ({ row, index, value: key(row.stream) }))
+    .sort((a, b) => b.value - a.value || a.index - b.index)
+    .map(({ row }) => row);
+}
+
 /** "1 seeder", "1,402 seeders": grouped the same way on every platform, whatever the browser's locale. */
 export function seedersText(n: number): string {
   if (n === 1) return "1 seeder";
@@ -696,17 +772,23 @@ function escapeRegExp(text: string): string {
 // them when they read audio (claimsAudioLanguage there), so the row does too.
 const SUBTITLE_CONTEXT_TOKENS: ReadonlySet<string> = new Set(["korsub", "vostfr", "legendado"]);
 
-const AUDIO_LANGUAGE_MATCHERS: ReadonlyArray<readonly [string, ReadonlyArray<(t: string) => boolean>]> =
-  LANGUAGE_TOKENS.map(([code, tokens]) => [
+type LanguageMatchers = ReadonlyArray<readonly [string, ReadonlyArray<(t: string) => boolean>]>;
+
+/** Whole words by substring, short tokens (up to three characters) at boundaries, as the app rankers read them. */
+function languageMatchers(keep: (token: string) => boolean): LanguageMatchers {
+  return LANGUAGE_TOKENS.map(([code, tokens]) => [
     code,
-    tokens
-      .filter((token) => !SUBTITLE_CONTEXT_TOKENS.has(token))
-      .map((token) => {
-        if (Array.from(token).length > 3) return (t: string) => t.includes(token);
-        const re = boundedPattern(escapeRegExp(token));
-        return (t: string) => re.test(t);
-      }),
+    tokens.filter(keep).map((token) => {
+      if (Array.from(token).length > 3) return (t: string) => t.includes(token);
+      const re = boundedPattern(escapeRegExp(token));
+      return (t: string) => re.test(t);
+    }),
   ]);
+}
+
+const AUDIO_LANGUAGE_MATCHERS = languageMatchers((token) => !SUBTITLE_CONTEXT_TOKENS.has(token));
+// Every token, subtitle tags included: "names this language at all" (claimsLanguage in the apps).
+const ANY_LANGUAGE_MATCHERS = languageMatchers(() => true);
 
 // The first year or resolution in a release name. The title comes before it, the technical tags after.
 const TECHNICAL_TAGS_START_RE = /(?:19|20)\d{2}|2160p?|1080p?|720p?|480p?/;
@@ -718,10 +800,23 @@ function technicalTags(t: string): string {
   return start === undefined ? t : t.slice(start);
 }
 
+/** The technical tags of a stream, its name and the rest first passed through `clean`: the one reading the
+ *  audio language filter and the row facts share. An add-on name often carries only the quality
+ *  ("Torrentio\n1080p") ahead of the release name, so when the rest has its own year or resolution the title
+ *  words between the two are skipped too, and "The.French.Dispatch.2021" claims no French. Tags in the name
+ *  after its quality still count. Otherwise it reads the joined text as technicalTags does. */
+function streamTechnicalTags(s: Stream, clean: (text: string) => string = (text) => text): string {
+  const [name, rest] = nameAndRest(s).map(clean);
+  const nameStart = TECHNICAL_TAGS_START_RE.exec(name)?.index;
+  const restStart = TECHNICAL_TAGS_START_RE.exec(rest)?.index;
+  if (nameStart !== undefined && restStart !== undefined) return `${name.slice(nameStart)} ${rest.slice(restStart)}`;
+  return technicalTags([name, rest].filter(Boolean).join(" "));
+}
+
 /** The audio language codes a row shows, sorted, read the way the apps read audio: only in the technical
- *  tags, so a title word ("The English Patient") is not a language, and without the subtitle tags. */
-function audioLanguageCodes(t: string): string[] {
-  const tags = technicalTags(t);
+ *  tags (see streamTechnicalTags), so a title word ("The English Patient") is not a language, and without the
+ *  subtitle tags. */
+function audioLanguageCodes(tags: string): string[] {
   return AUDIO_LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(tags))).map(([code]) => code);
 }
 
@@ -790,7 +885,7 @@ export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
 
   const size = sizeText(t);
   const seeders = isTorrent(s) ? displaySeedersIn(t) : null;
-  const languages = viewerLanguageFirst(audioLanguageCodes(t), viewerLang);
+  const languages = viewerLanguageFirst(audioLanguageCodes(streamTechnicalTags(s, withoutRowNoise)), viewerLang);
   const facts = [
     ...tags.filter((tag) => CLASS_TAGS.has(tag)),
     ...tags.filter((tag) => CODEC_TAGS.has(tag)),
@@ -881,6 +976,48 @@ function isDeadTorrent(s: Stream, t: string): boolean {
   return /(?<![a-z0-9])0\s*(?:seed|seeds|seeders|peers)(?![a-z0-9])/.test(t) || /👤\s*0(?![0-9])/.test(t);
 }
 
+const claimed = (matchers: ReadonlyArray<(t: string) => boolean>, t: string): boolean => matchers.some((claims) => claims(t));
+
+/** Country flags in the text: a flag is a pair of regional indicator symbols, whatever the country. */
+function flagCount(t: string): number {
+  let symbols = 0;
+  for (const char of t) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code >= 0x1f1e6 && code <= 0x1f1ff) symbols++;
+  }
+  return Math.floor(symbols / 2);
+}
+
+/** A release naming several audio languages: multi or dual, two languages, or two flags. */
+function isMultiLanguage(t: string): boolean {
+  if (t.includes("multi") || t.includes("dual")) return true;
+  if (ANY_LANGUAGE_MATCHERS.filter(([, matchers]) => claimed(matchers, t)).length >= 2) return true;
+  return flagCount(t) >= 2;
+}
+
+/** The release clearly has one audio language that is not the viewer's (languageScore < 0 in the Apple app). A
+ *  release naming the viewer's language, several languages or none is kept, and so is everything when the
+ *  viewer's language is one the parser cannot read. Only the technical tags count (streamTechnicalTags, as the
+ *  row facts read them), so a title word is no claim. */
+function singleForeignAudio(s: Stream, t: string, viewerLang: string): boolean {
+  const viewer = ANY_LANGUAGE_MATCHERS.find(([code]) => code === viewerLang);
+  if (!viewer || claimed(viewer[1], t) || isMultiLanguage(t)) return false;
+  const tags = streamTechnicalTags(s);
+  return AUDIO_LANGUAGE_MATCHERS.some(([code, matchers]) => code !== viewerLang && claimed(matchers, tags));
+}
+
+/** The Hide or Require field as one case-insensitive pattern, or null when it is empty or does not compile (a
+ *  broken pattern filters nothing, as in the apps). */
+function userPattern(raw: unknown): RegExp | null {
+  const pattern = typeof raw === "string" ? raw.trim() : "";
+  if (!pattern) return null;
+  try {
+    return new RegExp(pattern, "i");
+  } catch {
+    return null;
+  }
+}
+
 function csvWords(raw: string): string[] {
   return raw
     .split(",")
@@ -892,8 +1029,13 @@ function csvWords(raw: string): string[] {
  *  Returns groups with the same shape but pruned `streams`. Filters that only make sense for torrents
  *  (dead-torrent, direct-links-only) still run so the surfaced/greyed torrent list honours them too. */
 export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGroup[] {
-  const hide = csvWords(s.hideWords);
-  const need = csvWords(s.requireWords);
+  // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words.
+  const patterns = s.keywordsAreRegex === true;
+  const hide = patterns ? [] : csvWords(s.hideWords);
+  const need = patterns ? [] : csvWords(s.requireWords);
+  const hidePattern = patterns ? userPattern(s.hideWords) : null;
+  const needPattern = patterns ? userPattern(s.requireWords) : null;
+  const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
   const filterOne = (stream: Stream): boolean => {
     const t = qualityText(stream);
     if (s.directLinksOnly && isTorrent(stream)) return false;
@@ -911,8 +1053,16 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
       const gb = sizeGB(t);
       if (gb > 0 && gb > s.maxFileSizeGB) return false;
     }
+    if (s.minResolution) {
+      const r = resolutionOf(stream);
+      if (r !== null && r < s.minResolution) return false; // a floor on stated quality; unstated is kept
+    }
+    if (s.hideUnknownResolution && resolutionOf(stream) === null) return false;
+    if (s.preferredAudioOnly && singleForeignAudio(stream, t, viewerLang)) return false;
     if (hide.length && hide.some((w) => t.includes(w))) return false;
     if (need.length && !need.every((w) => t.includes(w))) return false;
+    if (hidePattern?.test(t)) return false;
+    if (needPattern && !needPattern.test(t)) return false;
     return true;
   };
   return groups.map((g) => ({ ...g, streams: g.streams.filter(filterOne) }));

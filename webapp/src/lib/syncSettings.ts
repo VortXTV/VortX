@@ -129,6 +129,11 @@ export function settingsPatchFromDoc(doc: Obj): Partial<Settings> {
   if (exc !== undefined) out.hideWords = exc;
   const inc = str(p.includeKeywords);
   if (inc !== undefined) out.requireWords = inc;
+  // Match words as patterns is read down but never written up (the account's playback parser does not take it
+  // from the web yet). It says how the synced Hide and Require words read, so this browser follows the account
+  // and the words mean the same on every device. The apps read an unset switch as off when they apply a
+  // profile, so an account profile without it reads as off here too.
+  if (mainProfileId(doc)) out.keywordsAreRegex = bool(p.keywordsAreRegex) ?? false;
   const maxRes = num(p.maxResolution);
   if (maxRes !== undefined) out.maxQuality = maxRes;
   const maxGb = num(p.maxFileSizeGB);
