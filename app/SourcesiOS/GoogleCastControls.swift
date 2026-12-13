@@ -63,6 +63,20 @@ struct GoogleCastPlaybackOverlay: View {
                             Image(systemName: "goforward.10").font(.largeTitle).frame(width: 60, height: 60)
                         }.accessibilityLabel("Skip forward 10 seconds")
                     }
+                    switch manager.state.caption {
+                    case .off:
+                        EmptyView()
+                    case .unavailable:
+                        Text("These captions stay on this device. Choose a subtitle track on the receiver if available.")
+                    case .active:
+                        Text("Matching captions are on.")
+                    case .offer(let owner, let ids):
+                        Button(manager.state.choosingCaption ? "Checking captions…" : "Use matching captions") {
+                            manager.useSelectedCaption(.offer(owner: owner, ids: ids))
+                        }
+                        .disabled(manager.state.choosingCaption)
+                        .frame(minHeight: 44)
+                    }
                     if manager.state.duration > 0 {
                         Slider(value: Binding(get: { scrubbing ? seekTarget : manager.state.position }, set: { seekTarget = $0 }),
                                in: 0...max(1, manager.state.duration), onEditingChanged: { editing in

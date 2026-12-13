@@ -3482,7 +3482,7 @@ struct PlayerScreen: View {
                     if launched {
                         onClose()
                     } else {
-                        externalLinkDead = true
+                        showEngineNotice(ExternalPlayer.launchFailure)
                     }
                 }
             }
@@ -3646,8 +3646,14 @@ struct PlayerScreen: View {
                     let externalHandoffURL = curURL ?? url
                     let externalHandoffSessionID = playbackSessionID
                     let externalHandoffEpisodeGeneration = episodeSwitchGeneration
-                    guard let externalHandoffLoadToken = coordinator.player?.activeLoadToken else {
-                        externalLinkDead = true
+                    let sourceGeneration = sourceSwitchGeneration, viewer = playbackMutationTarget
+                    guard let externalHandoffLoadToken = coordinator.player?.activeLoadToken,
+                          viewer.stillOwnsCurrentContext(core: core), downloadedPlayback == nil,
+                          externalHandoffURL.user == nil, externalHandoffURL.password == nil,
+                          SourcePlayerChoicePolicy.canHandOffExternally(url: externalHandoffURL,
+                              isTorrent: curIsTorrent, isUsenet: curDebridRef?.nativeUsenetLease != nil,
+                              requestHeaders: curHeaders, selectedServerURL: StremioServer.isCustom ? URL(string: StremioServer.base) : nil) else {
+                        showEngineNotice(ExternalPlayer.localOnly)
                         return
                     }
                     let externalHandoff = ExternalPlayer.HandoffIdentity(
@@ -3656,42 +3662,30 @@ struct PlayerScreen: View {
                         episodeGeneration: externalHandoffEpisodeGeneration,
                         loadToken: externalHandoffLoadToken
                     )
+                    let current: @MainActor @Sendable () -> Bool = {
+                        !playbackExited && sourceGeneration == sourceSwitchGeneration &&
+                            viewer == playbackMutationTarget && viewer.stillOwnsCurrentContext(core: core) &&
+                            externalHandoff.matches(url: curURL ?? url, sessionID: playbackSessionID,
+                                episodeGeneration: episodeSwitchGeneration, loadToken: coordinator.player?.activeLoadToken)
+                    }
                     // Pre-flight the link before handing off, so a dead debrid / CDN URL is caught here
                     // (we keep playing in the built-in player and say so) instead of bouncing the user
                     // into Infuse / VLC's own load error. Loopback torrents probe as alive instantly.
                     Task { @MainActor in
-                        guard !playbackExited,
-                              externalHandoff.matches(
-                                  url: curURL ?? url,
-                                  sessionID: playbackSessionID,
-                                  episodeGeneration: episodeSwitchGeneration,
-                                  loadToken: coordinator.player?.activeLoadToken
-                              ) else { return }
+                        guard current() else { return }
                         let probeSucceeded = await ExternalPlayer.probeAlive(externalHandoff.url)
-                        guard !playbackExited,
-                              externalHandoff.matches(
-                                  url: curURL ?? url,
-                                  sessionID: playbackSessionID,
-                                  episodeGeneration: episodeSwitchGeneration,
-                                  loadToken: coordinator.player?.activeLoadToken
-                              ) else { return }
+                        guard current() else { return }
                         guard probeSucceeded else { externalLinkDead = true; return }
                         // Handed off, stop local playback so the stream isn't decoded twice.
                         // An explicit zero disables Infuse return tracking without losing display metadata.
                         let historyDuration = automaticHistoryDuration(owner: externalHandoff.loadToken) ?? 0
                         ExternalPlayer.open(target, stream: externalHandoff.url, metadata: curMeta, startSeconds: currentTime,
-                                           durationSeconds: historyDuration) { launched in
-                            guard !playbackExited,
-                                  externalHandoff.matches(
-                                      url: curURL ?? url,
-                                      sessionID: playbackSessionID,
-                                      episodeGeneration: episodeSwitchGeneration,
-                                      loadToken: coordinator.player?.activeLoadToken
-                                  ) else { return }
+                                           durationSeconds: historyDuration, isCurrent: current) { launched in
+                            guard current() else { return }
                             if launched, !isPaused {
                                 viewerPause()
                             } else if !launched {
-                                externalLinkDead = true
+                                showEngineNotice(ExternalPlayer.launchFailure)
                             }
                         }
                     }
@@ -5074,7 +5068,11 @@ struct PlayerScreen: View {
         if names.isEmpty {
             return "Send this stream elsewhere. Install Infuse or VLC to play directly from here."
         }
-        return "Send this stream to \(names.joined(separator: " or ")), or share it elsewhere."
+        let message = "Send this stream to \(names.joined(separator: " or ")), or share it elsewhere."
+        if names.contains("Infuse"), let notice = InfuseDeepLink.captionNotice(selected: captureSubtitleChoice() != .off) {
+            return message + " " + notice
+        }
+        return message
     }
 
     /// Persist the exact link that just started playing into LastStreamStore, so Continue-Watching can
@@ -10622,6 +10620,23 @@ struct PlayerScreen: View {
 
 
     #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+    /// Only the one visible, unambiguous in-band track can match a receiver's own track.
+    /// A language guess from an add-on, pooled source or secondary selection is insufficient.
+    private var castCaptionSelection: GoogleCastCaptionPolicy.Selection {
+        guard let player = coordinator.player else { return .off }
+        guard subtitleLoadingURL == nil, pendingSubtitleReapply == nil,
+              selectedAetherExternalSubtitle == nil, player.alignedExternalSubtitle == nil,
+              player.secondarySubtitleID < 0 else { return .localOnly }
+        let tracks = player.tracks(ofType: "sub")
+        let selected = tracks.filter { $0.selected && $0.isSelectable }
+        guard let track = selected.first else { return .off }
+        guard selected.count == 1, !track.forced, !track.lang.isEmpty,
+              addedSubURLs.isEmpty, addedPooledIDs.isEmpty,
+              tracks.filter({ $0.lang.lowercased() == track.lang.lowercased() && $0.title == track.title }).count == 1,
+              let revision = player.subtitleAlignmentRevision else { return .localOnly }
+        return .primary(id: track.id, revision: revision, language: track.lang, title: track.title)
+    }
+
     /// Capture the exact accepted physical source, episode and account before any asynchronous preflight.
     private func beginGoogleCast() {
         touchOptionsVisible = false
@@ -10663,6 +10678,7 @@ struct PlayerScreen: View {
         googleCast.cast(.init(owner: UUID(), url: sourceURL, title: curTitle,
             position: currentTime, duration: duration, paused: isPaused || playbackDeadlineClock.isPaused, torrent: curIsTorrent,
             selectedServer: selectedServer, nativeBase: nativeBase, isCurrent: isCurrent,
+            caption: castCaptionSelection, currentCaption: { castCaptionSelection },
             takeOver: {
                 guard isCurrent() else { return }
                 if trackerResume != nil { trackerAttempt.cancel() }

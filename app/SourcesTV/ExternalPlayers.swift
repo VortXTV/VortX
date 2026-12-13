@@ -93,19 +93,35 @@ enum ExternalPlayers {
     @MainActor @discardableResult
     static func open(_ streamURL: URL, in player: Player, metadata: PlaybackMeta? = nil,
                      startSeconds: Double? = nil, durationSeconds: Double? = nil,
-                     subtitle: ExternalSubtitle? = nil) -> Bool {
+                     subtitle: ExternalSubtitle? = nil,
+                     isCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
+                     completion: @escaping @MainActor @Sendable (Bool) -> Void = { _ in }) -> Bool {
+        guard isCurrent() else { return false }
         if player.scheme == "infuse" {
+            let viewer = InfuseReturnCoordinator.captureViewer()
             Task { @MainActor in
-                guard let url = await InfuseReturnCoordinator.launchURL(
+                guard viewer(), isCurrent() else { return }
+                guard let prepared = await InfuseReturnCoordinator.launchURL(
                     stream: streamURL, meta: metadata, startSeconds: startSeconds, durationSeconds: durationSeconds,
-                    subtitle: subtitle) else { return }
-                // Inside a Task this resolves to the async open(_:options:); the Bool is not needed.
-                _ = await UIApplication.shared.open(url)
+                    subtitle: subtitle) else {
+                    if viewer(), isCurrent() { completion(false) }
+                    return
+                }
+                guard viewer(), isCurrent() else {
+                    InfuseReturnCoordinator.abandon(prepared)
+                    return
+                }
+                let launched = await UIApplication.shared.open(prepared.url)
+                if !launched { InfuseReturnCoordinator.abandon(prepared) }
+                guard viewer(), isCurrent() else { return }
+                completion(launched)
             }
             return true
         }
-        guard let url = player.launch(streamURL, metadata) else { return false }
-        UIApplication.shared.open(url)
+        guard let url = player.launch(streamURL, metadata) else { completion(false); return false }
+        UIApplication.shared.open(url, options: [:]) { launched in
+            Task { @MainActor in completion(launched) }
+        }
         return true
     }
 

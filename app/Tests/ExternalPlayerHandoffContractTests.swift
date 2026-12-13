@@ -39,10 +39,13 @@ enum SourcePlayerChoicePolicy {
 // only needs the link it returns.
 @MainActor
 enum InfuseReturnCoordinator {
+    static func captureViewer() -> @MainActor @Sendable () -> Bool { { true } }
     static func launchURL(stream: URL, meta: PlaybackMeta?, startSeconds: Double?, durationSeconds: Double?,
-                          subtitle: ExternalSubtitle? = nil) async -> URL? {
+                          subtitle: ExternalSubtitle? = nil) async -> InfuseLaunch? {
         InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds, subtitle: subtitle)
+            .map { InfuseLaunch(url: $0, registration: nil) }
     }
+    static func abandon(_ launch: InfuseLaunch) {}
 }
 
 @MainActor private var failures = 0
@@ -175,7 +178,7 @@ private enum ExternalPlayerHandoffContractTests {
         check("default route closes only after confirmed launch",
               ordered(["if launched", "onClose()"], in: defaultRoute))
         check("default route keeps local playback on failed launch",
-              defaultRoute.contains("externalLinkDead = true"))
+              defaultRoute.contains("showEngineNotice(ExternalPlayer.launchFailure)"))
 
         check("tvOS default route keeps trailers in the built-in player",
               tvDefaultRouteKeepsTrailersNative(tvPlayerView))
@@ -190,6 +193,12 @@ private enum ExternalPlayerHandoffContractTests {
         )
         check("explicit chooser still probes before handoff",
               ordered(["probeAlive", "ExternalPlayer.open"], in: explicitChooser))
+        check("local restrictions, unreachable URLs and rejected launches have separate guidance",
+              ordered(["SourcePlayerChoicePolicy.canHandOffExternally(", "showEngineNotice(ExternalPlayer.localOnly)",
+                       "guard probeSucceeded else { externalLinkDead = true", "else if !launched",
+                       "showEngineNotice(ExternalPlayer.launchFailure)"], in: explicitChooser) &&
+              explicitChooser.components(separatedBy: "externalLinkDead = true").count == 2 &&
+              ExternalPlayer.localOnly != ExternalPlayer.launchFailure)
         check("explicit chooser still pauses only after a confirmed handoff",
               ordered(["if launched, !isPaused", "viewerPause()", "else if !launched"],
                       in: explicitChooser))
@@ -203,9 +212,20 @@ private enum ExternalPlayerHandoffContractTests {
               explicitChooser.contains("ExternalPlayer.HandoffIdentity")
                   && explicitChooser.contains("guard let externalHandoffLoadToken"))
         check("explicit chooser revalidates before and after probing",
-              explicitChooser.components(separatedBy: ".matches(").count >= 3)
+              ordered(["let current:", "sourceGeneration == sourceSwitchGeneration",
+                       "viewer.stillOwnsCurrentContext(core: core)", "externalHandoff.matches(",
+                       "url: curURL ?? url", "sessionID: playbackSessionID", "episodeGeneration: episodeSwitchGeneration",
+                       "loadToken: coordinator.player?.activeLoadToken", "guard current()", "await ExternalPlayer.probeAlive",
+                       "guard current()", "ExternalPlayer.open", "isCurrent: current"], in: explicitChooser))
         check("explicit completion revalidates before pausing or alerting",
-              ordered(["ExternalPlayer.open", "externalHandoff.matches", "if launched"], in: explicitChooser))
+              ordered(["ExternalPlayer.open", "launched in", "guard current()", "if launched"], in: explicitChooser))
+        check("Infuse binds the viewer before scheduling and checks it at dispatch and completion",
+              ordered(["let viewer = InfuseReturnCoordinator.captureViewer()", "Task { @MainActor in",
+                       "guard viewer(), isCurrent()", "await InfuseReturnCoordinator.launchURL(",
+                       "if viewer(), isCurrent() { completion(false) }", "guard viewer(), isCurrent()",
+                       "InfuseReturnCoordinator.abandon(prepared)", "launch(prepared.url)",
+                       "if !launched { InfuseReturnCoordinator.abandon(prepared) }",
+                       "guard viewer(), isCurrent()", "completion(launched)"], in: externalPlayer))
 
         check("iOS and macOS player handoffs forward the current media identity",
               playerScreen.contains("routeToDefaultIfSet(url, isTorrent: recordIsTorrent, metadata: curMeta, startSeconds: resumeSeconds,")
@@ -225,6 +245,63 @@ private enum ExternalPlayerHandoffContractTests {
         check("Infuse launches on every Apple platform register the return callback",
               externalPlayer.contains("await InfuseReturnCoordinator.launchURL(")
                   && tvExternalPlayers.contains("await InfuseReturnCoordinator.launchURL("))
+
+        check("both in-player menus explain the caption limitation before opening Infuse",
+              playerScreen.contains("InfuseDeepLink.captionNotice(")
+                  && tvPlayerView.contains("InfuseDeepLink.captionNotice("))
+        let tvChooser = section(in: tvPlayerView, from: "let players = ExternalPlayers.menu()", to: "// Decoder toggle")
+        check("neither player hands a private subtitle URL to another app",
+              !explicitChooser.contains("subtitle:") && !tvChooser.contains("subtitle:"))
+        check("TV keeps local playback until the current external launch succeeds",
+              ordered(["ExternalPlayers.open(", "guard current()", "guard launched", "viewerPause()"], in: tvChooser)
+                  && !tvChooser.contains("coordinator.player?.pause()"))
+        check("TV checks the original viewer before registration, dispatch and completion",
+              ordered(["let viewer = InfuseReturnCoordinator.captureViewer()", "Task { @MainActor in",
+                       "guard viewer(), isCurrent()", "await InfuseReturnCoordinator.launchURL(",
+                       "if viewer(), isCurrent() { completion(false) }", "guard viewer(), isCurrent()",
+                       "InfuseReturnCoordinator.abandon(prepared)", "await UIApplication.shared.open(prepared.url)",
+                       "if !launched { InfuseReturnCoordinator.abandon(prepared) }",
+                       "guard viewer(), isCurrent()", "completion(launched)"], in: tvExternalPlayers))
+        let coordinator = source(at: "app/SourcesShared/InfuseReturnCoordinator.swift", root: root)
+        let viewerGuard = section(in: coordinator, from: "static func captureViewer()", to: "static func launchURL(")
+        check("the pre-task fence binds the account epoch and optional profile even without metadata",
+              ordered(["CredentialScopeRegistry.shared.ownerMark()", "ProfileStore.shared.activeID",
+                       "LegacyWatchOwnership.captureApplicationEpoch()", "return {", "isSameOwner(owner)",
+                       "ProfileStore.shared.activeID == profile", "LegacyWatchOwnership.applicationEpochIsCurrent(epoch)"],
+                      in: viewerGuard))
+        check("resume cannot hand media to a replacement viewer, even after a profile round trip",
+              ordered(["let owner = CredentialScopeRegistry.shared.ownerMark()", "LegacyWatchOwnership.captureApplicationEpoch()",
+                       "await CoreBridge.shared.nativeResumeSeconds", "guard CredentialScopeRegistry.shared.isSameOwner(owner)",
+                       "ProfileStore.shared.activeID == profile", "LegacyWatchOwnership.applicationEpochIsCurrent(epoch)",
+                       "else { return nil }", "let success = InfuseReturnPolicy.callbackURL", "save(InfuseReturnPolicy.pruned("],
+                      in: coordinator))
+        check("only an exact pending registration is removed on launch failure",
+              ordered(["static func abandon(", "InfuseReturnPolicy.removingFailed(", "save(remaining)"], in: coordinator))
+
+        let manager = source(at: "app/SourcesiOS/GoogleCastManager.swift", root: root)
+        let controls = source(at: "app/SourcesiOS/GoogleCastControls.swift", root: root)
+        let media = section(in: manager, from: "private func loadExplicitItem()", to: "func togglePause()")
+        let commands = section(in: manager, from: "func useSelectedCaption(", to: "private func clearCaptionRequest")
+        let receiver = section(in: manager, from: "private func observeStatus(", to: "private func finish(resumeLocal:")
+        check("Cast sends no separate caption URL and selection requires an explicit action",
+              !media.isEmpty && !media.contains("mediaTracks") && !media.contains("activeTrackIDs") &&
+              controls.contains("manager.useSelectedCaption(") &&
+              manager.components(separatedBy: "setActiveTrackIDs(").count == 2 &&
+              ordered(["owner == item.owner", "currentCommandClient()", "let current = item.currentCaption()",
+                       "GoogleCastCaptionPolicy.permits(", "current: current", "client.setActiveTrackIDs("], in: commands))
+        check("Cast checks the current media and receiver before pausing or reporting progress",
+              ordered(["item.isCurrent()", "session === GCKCastContext.sharedInstance()", "session.remoteMediaClient === client",
+                       "item.owner.uuidString", "GoogleCastStartPolicy.canTransfer(", "item.takeOver()", "item.progress("], in: receiver))
+        check("private subtitle sources and secondary tracks cannot become Cast candidates",
+              ordered(["selectedAetherExternalSubtitle == nil", "player.alignedExternalSubtitle == nil",
+                       "player.secondarySubtitleID < 0", "addedSubURLs.isEmpty", "addedPooledIDs.isEmpty",
+                       "player.subtitleAlignmentRevision", "return .primary("], in: playerScreen))
+        check("published Cast caption status and late session errors check the current owner",
+              receiver.contains("captionAction(item, status: status, current: item.currentCaption())") &&
+              ordered(["didEnd session:", "session === boundSession", "guard item?.isCurrent() == true",
+                       "finish(resumeLocal: true"], in: manager))
+        check("a caption request failure leaves video playback alone",
+              manager.contains("if captionRequest === request { clearCaptionRequest(failed: true); return }"))
 
         infuseMetadataChecks()
 
