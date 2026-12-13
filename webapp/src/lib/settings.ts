@@ -66,7 +66,7 @@ export interface Settings {
   sourceOrder: SourceType[]; // source-type priority, highest first
   safetyFilter: SafetyFilter; // hide CAM / fake-quality sources
   hideWords: string; // comma-separated words; a source whose label contains any is hidden
-  requireWords: string; // comma-separated words; a source must contain all to be shown
+  requireWords: string; // comma-separated words; a source that contains any one of them is kept
   instantOnly: boolean; // only cached / instantly-playable sources
   hideDeadTorrents: boolean; // hide torrent sources with no seeders (limited effect on web)
   hdrOnly: boolean; // only HDR / Dolby Vision sources
