@@ -1056,7 +1056,9 @@ function csvWords(raw: string): string[] {
  *  Returns groups with the same shape but pruned `streams`. Filters that only make sense for torrents
  *  (dead-torrent, direct-links-only) still run so the surfaced/greyed torrent list honours them too. */
 export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGroup[] {
-  // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words.
+  // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words. Any one
+  // Hide word hides a source and any one Require word keeps it, as the Apple and Android apps read the same
+  // synced words (the Require field is "Only words" there).
   const patterns = s.keywordsAreRegex === true;
   const hide = patterns ? [] : csvWords(s.hideWords);
   const need = patterns ? [] : csvWords(s.requireWords);
@@ -1087,7 +1089,7 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
     if (s.hideUnknownResolution && resolutionOf(stream) === null) return false;
     if (s.preferredAudioOnly && singleForeignAudio(stream, t, viewerLang)) return false;
     if (hide.length && hide.some((w) => t.includes(w))) return false;
-    if (need.length && !need.every((w) => t.includes(w))) return false;
+    if (need.length && !need.some((w) => t.includes(w))) return false;
     if (hidePattern?.test(t)) return false;
     if (needPattern && !needPattern.test(t)) return false;
     return true;
