@@ -51,6 +51,7 @@ import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.player.AutoAddLibrarySetting
+import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
@@ -142,6 +143,9 @@ fun PlaybackSettingsScreen(
     var trailerLanguageDialog by remember { mutableStateOf(false) }
     var autoSkipDelaySeconds by remember {
         mutableStateOf(PlaybackBehaviorSettings.autoSkipDelaySeconds(appContext))
+    }
+    var autoRetry by remember(appContext) {
+        mutableStateOf(BadSourceAutoRetrySetting.isEnabled(appContext))
     }
     var autoAddLibrary by remember { mutableStateOf(AutoAddLibrarySetting.isEnabled(appContext)) }
     var seekStep by remember { mutableStateOf(SeekStepSetting.current(appContext)) }
@@ -311,6 +315,15 @@ fun PlaybackSettingsScreen(
                 title = "Player controls",
                 footer = stringResource(R.string.seek_controls_detail),
             ) {
+                ToggleRow(
+                    label = stringResource(R.string.player_auto_retry),
+                    detail = stringResource(R.string.player_auto_retry_detail),
+                    checked = autoRetry,
+                    onCheckedChange = { next ->
+                        BadSourceAutoRetrySetting.setEnabled(appContext, next)
+                        autoRetry = BadSourceAutoRetrySetting.isEnabled(appContext)
+                    },
+                )
                 PickerRow(
                     label = "Skip step",
                     options = SeekStepSetting.choices,

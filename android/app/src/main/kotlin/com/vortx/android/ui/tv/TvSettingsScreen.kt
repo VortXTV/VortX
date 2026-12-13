@@ -104,6 +104,7 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.VideoUpscaling
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.player.AutoAddLibrarySetting
+import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
@@ -187,6 +188,10 @@ fun TvSettingsScreen(
     // UI and the engine in step, exactly as the phone Playback screen does.
     var audioMode by remember { mutableStateOf(AudioOutputMode.current(appContext)) }
     var performance by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
+    // All playback settings also edits this preference. Refresh the TV row on return.
+    var autoRetry by remember(appContext, route) {
+        mutableStateOf(BadSourceAutoRetrySetting.isEnabled(appContext))
+    }
     var autoAdd by remember { mutableStateOf(AutoAddLibrarySetting.isEnabled(appContext)) }
     val captions = rememberCaptionSettings()
     val subtitleStyle = captions.style
@@ -523,6 +528,7 @@ fun TvSettingsScreen(
     // A section renders when the search field is blank, or when the query matches any of the section's terms
     // (its title plus the labels a viewer might type). Case-insensitive substring; trimmed. Keeps the couch
     // search dumb-simple and never hides a section the query names.
+    val autoRetryLabel = stringResource(R.string.player_auto_retry)
     val trimmedQuery = settingsQuery.trim()
     fun show(vararg terms: String): Boolean =
         trimmedQuery.isEmpty() || terms.any { it.contains(trimmedQuery, ignoreCase = true) }
@@ -749,6 +755,7 @@ fun TvSettingsScreen(
 
             if (show(
                     "playback", "player", "still watching", "seek", "volume", "default volume",
+                    autoRetryLabel, "auto retry", "auto-retry", "automatic retry", "failed stream",
                     "gamepad", "game controller", "skip forward", "skip back", "chapter",
                     "audio description", "hearing", "sdh", "forced", "track priorities", "subtitle language",
                     "match frame rate", "afr", "refresh rate", "24p", "community scrub previews",
@@ -760,6 +767,16 @@ fun TvSettingsScreen(
                         label = "All playback settings",
                         detail = "Still watching, seek step, default volume, subtitles, and more.",
                         onClick = { route = TvSettingsRoute.PLAYBACK },
+                    )
+                    TvToggleRow(
+                        label = autoRetryLabel,
+                        detail = stringResource(R.string.player_auto_retry_detail),
+                        checked = autoRetry,
+                        onToggle = {
+                            val next = !autoRetry
+                            BadSourceAutoRetrySetting.setEnabled(appContext, next)
+                            autoRetry = BadSourceAutoRetrySetting.isEnabled(appContext)
+                        },
                     )
                     // Match Frame Rate: the toggle that was missing. Its controller reads the same key per
                     // play; this is its first writer. A no-op on panels that expose no matching mode.

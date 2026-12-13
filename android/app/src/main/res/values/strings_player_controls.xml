@@ -46,6 +46,9 @@
         <item quantity="other">Forward %1$d seconds</item>
     </plurals>
 
+    <string name="player_auto_retry">Retry failed sources automatically</string>
+    <string name="player_auto_retry_detail">Retry the stream first, then try another matching source. Turn off to choose manually.</string>
+
     <string name="player_sleep_timer">Sleep Timer</string>
     <string name="player_sleep_off">Off</string>
     <string name="player_sleep_episode_end">End of episode</string>
