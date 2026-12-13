@@ -524,6 +524,10 @@ class ProducerReceiptTests(unittest.TestCase):
         self.assertEqual(provider.SOURCE_TREE, "b2183f7cc3d62918ad43b346835a2dab7d2ad875")
         self.assertEqual(provider.PATCHED_TREE, "3c3f66c2c0cc22c031e12826877c76cf9e321043")
         self.assertEqual(provider.PATCH_SHA256, "50355317552dc0c33ac696988b62e593d7a558dd7fa2c3e187fdcfbcd65e5fec")
+        self.assertEqual(provider.LOCK, "5c9f344b8a49f684e409af8304e4e175618098c9b24ed8acafc5f1a469088814")
+        self.assertEqual(provider.HEADER, "9ef6271409d990cf7d4253435bb429e13f704e212a761dd5af8fb0ffe43e24e6")
+        self.assertEqual(provider.ARM, "dffba6fc6b535617a765d6371d2abc28b031633d909d048273a71bbb28f9688b")
+        self.assertEqual(provider.API_ROSTER, 25)
 
     def test_api_roster_is_the_25_functions_of_libdovi_2_2_0(self):
         names = [f"dovi_fixture_{index}" for index in range(24)] + ["dovi_rpu_set_polynomial_mapping"]
@@ -632,6 +636,7 @@ class RosterAndReceiptWiringTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "C API roster changed"):
                 provider.link_probe(self.package, self.provider, Path("/usr/bin/clang"), Path("/sdk"))
             compile_and_link.assert_not_called()
+            self.assertFalse((self.provider / "probe.c").exists())
 
 
 if __name__ == "__main__":

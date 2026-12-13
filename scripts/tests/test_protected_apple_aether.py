@@ -521,6 +521,88 @@ class FailClosedReleaseRefs(unittest.TestCase):
                 self.assertEqual(self.mode(ref), "unprotected")
 
 
+class MetalFXBundleTests(unittest.TestCase):
+    """Run the real release scan on synthetic files, including failures after one valid binary."""
+
+    @classmethod
+    def setUpClass(cls):
+        workflow = (ROOT / ".github/workflows/release-tvos.yml").read_text()
+        step = step_block(workflow, "Verify tvOS device artifact metadata (fail closed)")
+        shell = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      #", 1)[0])
+        start = shell.index("assert_metalfx_weak_only()")
+        end = shell.index("\nassert_tvos_build_version ", start)
+        cls.scan = shell[start:end].replace("/usr/bin/file", "classify").replace("/usr/bin/awk", "parse")
+        if not shell.startswith("set -euo pipefail\n"):
+            raise AssertionError("the bundle scan requires strict shell errors")
+
+    def scan_bundle(self, scenario):
+        fixtures = r"""
+        find() {
+            [ "$2 $3" = "-type f" ] && [ "$4" = -print0 ] || return 3
+            printf 'first\0'
+            if [ "$scenario" = find ]; then return 2; fi
+            if [ "$scenario" = truncated ]; then printf 'second'; return; fi
+            printf 'second file\nwith spaces\0'
+        }
+        classify() {
+            [ "$1" = -bE ] || return 3
+            if [ "$scenario" = zero ]; then echo "ASCII text"; return; fi
+            if [ "$2" != first ]; then
+                case "$scenario" in
+                    file) echo "cannot read"; return 2 ;;
+                    empty-file) return 0 ;;
+                    resource) echo "ASCII text"; return ;;
+                esac
+            fi
+            echo "Mach-O 64-bit executable arm64"
+        }
+        otool() {
+            [ "$1" = -l ] || return 3
+            if [ "$2" != first ] && [ "$scenario" = empty-otool ]; then return 0; fi
+            echo 'Load command 0'
+            echo '      cmd LC_LOAD_WEAK_DYLIB'
+            if [ "$scenario" = unrelated ]; then echo '     name /usr/lib/libSystem.B.dylib (offset 24)'; return; fi
+            echo '     name /System/Library/Frameworks/MetalFX.framework/MetalFX (offset 24)'
+            [ "$2" != first ] || return 0
+            case "$scenario" in
+                otool) return 2 ;;
+                mixed|unknown|missing)
+                    echo 'Load command 1'
+                    [ "$scenario" != mixed ] || echo '      cmd LC_LOAD_DYLIB'
+                    [ "$scenario" != unknown ] || echo '      cmd LC_REEXPORT_DYLIB'
+                    echo '     name @rpath/MetalFX.framework/MetalFX (offset 24)' ;;
+            esac
+        }
+        parse() {
+            if [ "$scenario" = awk ] && [ "$file" != first ]; then echo LC_LOAD_WEAK_DYLIB; return 2; fi
+            /usr/bin/awk "$@"
+        }
+        grep() {
+            if [ "$scenario" = grep ] && [ "$file" != first ]; then return 2; fi
+            command grep "$@"
+        }
+        """
+        script = "set -euo pipefail\n" + fixtures + self.scan + '\nassert_metalfx_weak_only "fixture" .'
+        with tempfile.TemporaryDirectory() as folder:
+            return subprocess.run(["bash", "-c", script], cwd=folder, capture_output=True, text=True,
+                                  env={"PATH": "/usr/bin:/bin", "scenario": scenario}, timeout=10)
+
+    def test_weak_and_absent_loads_pass(self):
+        for case, counts in (("weak", "2 of 2"), ("unrelated", "0 of 2"), ("resource", "1 of 1")):
+            with self.subTest(case=case):
+                result = self.scan_bundle(case)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIn(counts + " Mach-O files", result.stdout)
+
+    def test_strong_unknown_malformed_and_incomplete_scans_fail(self):
+        for case in ("mixed", "unknown", "missing", "zero", "find", "truncated", "file", "empty-file", "otool",
+                     "empty-otool", "awk", "grep"):
+            with self.subTest(case=case):
+                result = self.scan_bundle(case)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("::error::", result.stdout + result.stderr)
+
+
 class MacSigningFailsClosed(unittest.TestCase):
     """Runs the macOS signing step's own shell with codesign replaced by a recorder.
 

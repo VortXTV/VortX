@@ -1584,39 +1584,68 @@ jobs:
           # weak-links MetalFX itself (@_weakLinked at both import sites), whatever the SDK. This check stays
           # as the guard for every Mach-O in a shipped tvOS bundle (app, extensions and embedded frameworks
           # such as VortXAetherKit): each may load MetalFX only as LC_LOAD_WEAK_DYLIB.
-          assert_metalfx_weak_only() {
+          assert_metalfx_weak_only() (
             label="$1"
             bundle="$2"
             if [ ! -d "$bundle" ]; then
               echo "::error::$label bundle is missing at $bundle"
               return 1
             fi
+            # Check traversal before trusting even the first result. Process substitution hides find errors.
+            files="$(mktemp "${TMPDIR:-/tmp}/metalfx.XXXXXXXX")" || return 1
+            trap 'rm -f "$files"' EXIT
+            if ! find "$bundle" -type f -print0 > "$files" || ! printf '\0' >> "$files"; then
+              echo "::error::$label could not enumerate every file in $bundle"
+              return 1
+            fi
             machos=0
             weak=0
+            complete=0
             while IFS= read -r -d '' file; do
-              case "$(/usr/bin/file -b "$file")" in *Mach-O*) ;; *) continue ;; esac
+              # Only the extra NUL after a complete list can yield an empty path.
+              if [ -z "$file" ]; then complete=1; break; fi
+              if ! kind="$(/usr/bin/file -bE "$file")" || [ -z "$kind" ]; then
+                echo "::error::$label could not classify ${file#"$bundle"/}"
+                return 1
+              fi
+              case "$kind" in *Mach-O*) ;; *) continue ;; esac
               machos=$((machos + 1))
               if ! load_commands="$(otool -l "$file" 2>&1)"; then
                 echo "::error::$label ${file#"$bundle"/} is not a readable Mach-O: $load_commands"
                 return 1
               fi
-              metalfx="$(printf '%s\n' "$load_commands" | /usr/bin/awk '
-                $1 == "cmd" { cmd = $2; next }
-                $1 == "name" && $2 ~ /\/MetalFX\.framework\// { print cmd }
-              ')"
+              if ! metalfx="$(/usr/bin/awk '
+                $1 == "Load" && $2 == "command" { cmd = ""; next }
+                $1 == "cmd" && $2 ~ /^LC_/ { cmd = $2; seen = 1; next }
+                $1 == "name" && $2 ~ /\/MetalFX\.framework\// {
+                  if (!cmd) exit 1
+                  print cmd
+                }
+                END { if (!seen) exit 1 }
+              ' <<<"$load_commands")"; then
+                echo "::error::$label could not parse load commands in ${file#"$bundle"/}"
+                return 1
+              fi
               [ -n "$metalfx" ] || continue
               if grep -qvx 'LC_LOAD_WEAK_DYLIB' <<<"$metalfx"; then
                 echo "::error::$label ${file#"$bundle"/} loads MetalFX strongly ($(tr '\n' ' ' <<<"$metalfx"))"
                 return 1
+              elif [ "$?" -ne 1 ]; then
+                echo "::error::$label could not check the MetalFX load in ${file#"$bundle"/}"
+                return 1
               fi
               weak=$((weak + 1))
-            done < <(find "$bundle" -type f -print0)
+            done < "$files"
+            if [ "$complete" -ne 1 ]; then
+              echo "::error::$label file list was truncated"
+              return 1
+            fi
             if [ "$machos" -eq 0 ]; then
               echo "::error::$label has no Mach-O files under $bundle"
               return 1
             fi
             echo "$label MetalFX: $weak of $machos Mach-O files load it, all weakly"
-          }
+          )
 
           assert_tvos_build_version \
             "VortXTV" \
