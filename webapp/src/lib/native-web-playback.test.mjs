@@ -15,7 +15,8 @@ const mocks = {
     export const play=async(url,title,options)=>{f.token++;f.web.push({url,options});f.player.classList.remove("hidden");
       f.player.innerHTML="<div>Web playback</div>";};`,
   "../lib/profiles": `export const activeProfile=()=>f.profile;`,
-  "../lib/store": `export const cwPosition=()=>f.resume; export const cwProgress=()=>0;export const cwResumeId=()=>null;
+  "../lib/store": `export const captureProgressAdmission=()=>()=>true;
+    export const cwPosition=()=>f.resume; export const cwProgress=()=>0;export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
   "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
@@ -163,6 +164,8 @@ test("another episode keeps the offer and natural rollover discards its time",as
   await press('[data-action="open-episode"][data-video-id="tt9:1:1"]');
   await press();assert.deepEqual(f.starts,[75]);assert.deepEqual(f.addresses,[]);
   await finish();await complete();
+  assert.deepEqual(f.starts, [75], "the shell gave no measured height");
+  await press('[data-action="play-stream"]');
   assert.deepEqual(f.starts,[75,75]);
   assert.deepEqual(f.addresses,["#/watch/series/tt9?s=1&e=2"]);
 });
@@ -263,6 +266,8 @@ test("the current manual Next still advances exactly one episode",async()=>{
   f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
   await flush();await flush();
   assert.deepEqual(f.requests,["tt9:1:1","tt9:1:2"]);
+  assert.deepEqual(f.starts, [75], "no unverified torrent opens automatically");
+  await press('[data-action="play-stream"]');
   assert.deepEqual(f.starts,[75,75]);
 });
 
@@ -287,7 +292,13 @@ for (const action of ["finish", "close", "replace"]) {
       assert.deepEqual(f.starts, [75, null]);
       assert.match(f.player.textContent, /Replacement/);
     } else {
-      assert.deepEqual(f.starts, action === "finish" ? [75, 75] : [75]);
+      assert.deepEqual(f.starts, [75]);
+      if (action === "finish") {
+        await press('[data-action="play-stream"]');
+        assert.deepEqual(f.starts, [75, 75], "the one lookup supplies the viewer's choice");
+      } else {
+        assert.equal(f.detail.querySelector('[data-action="play-stream"]'), null);
+      }
     }
   });
 }
@@ -366,6 +377,27 @@ test("retiring Detail cancels a pending next-episode lookup", async () => {
   await flush();
   assert.deepEqual(f.starts, [75]);
 });
+
+for (const source of [torrent, direct]) {
+  test("an existing Kids session omits inactive Next controls for " + (source === torrent ? "native" : "browser") + " playback", async () => {
+    const f = await setup();
+    f.profile = { ...f.profile, kids: true };
+    f.rows = async () => rows(source);
+    await open();
+    await press();
+    if (source === torrent) {
+      assert.deepEqual(f.starts, [75], "authorised manual playback is preserved");
+      assert.equal(f.player.querySelector('[data-native-action="next"]'), null);
+      await finish();
+      await complete();
+    } else {
+      assert.equal(f.web.length, 1);
+      assert.equal(f.web[0].options.onNextEpisode, undefined);
+      assert.equal(f.web[0].options.onPrepareNextEpisode, undefined);
+    }
+    assert.equal(f.requests.includes("tt9:1:2"), false);
+  });
+}
 
 test("a Kids transition cancels a delayed completion", async () => {
   const f = await setup();

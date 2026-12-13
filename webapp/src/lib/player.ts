@@ -32,7 +32,7 @@ import {
 } from "./subtitleTiming";
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput } from "./subtitleFile";
-import { STALL_POLL_MS, hopTargetIndex, observeStall, playingFloor, startStallClock, type HopFacts } from "./sourceStall";
+import { STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { browserOnline } from "./usenetReleaseMemory";
 
@@ -79,6 +79,17 @@ export interface PlayOptions {
    *  that stops loading hands over, once per play, to a later source at or above the picture playing that is
    *  not P2P (see sourceStall). Without it a stall never moves the play. */
   sourceFacts?: ReadonlyMap<string, HopFacts>;
+  /** Detail supplies a pre-filtered chain and the owner of this one selection. */
+  continuity?: {
+    minimumHeight: number | null;
+    minimumFloor: number | null;
+    language?: string;
+    audioChanged: () => void;
+    current: () => boolean;
+    automatic: () => boolean;
+    measured: (width: number, height: number) => void;
+    choose: () => void;
+  };
 }
 
 /** Seconds before the end inside which a start or a saved place is not used, so playback never opens on the
@@ -188,6 +199,10 @@ let sessionProgressAdmission: () => boolean = () => true;
 let sessionStartSeconds: number | null = null;
 // The floor retained after this play's one stall hop. Null until a hop succeeds.
 let sessionStallFloor: number | null = null;
+let requiredHeight: number | null = null;
+let requiredFloor = 0;
+let playedHeight: number | null = null;
+let playedFloor = 0;
 // Whether this play has asked for the next episode to be prepared: at forty percent, and near the credits.
 let sessionPrepareAsked = false;
 let sessionCreditsAsked = false;
@@ -230,6 +245,8 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
   sessionStallFloor = null;
+  requiredHeight = opts.continuity?.minimumHeight ?? null;
+  requiredFloor = opts.continuity?.minimumFloor ?? 0;
   sessionPrepareAsked = false;
   sessionCreditsAsked = false;
 
@@ -272,6 +289,42 @@ async function mountAndLoad(
   // the source now playing. See sourceGen.
   const myGen = ++sourceGen;
   const isCurrentSource = () => myToken === playToken && myGen === sourceGen;
+  const guard = opts.continuity;
+  const ownsPlay = () => isCurrentSource() && sessionProgressAdmission() && (!guard || guard.current());
+  playedHeight = null;
+  playedFloor = 0;
+  const acceptPicture = (playing: boolean): boolean => {
+    if (!guard) return true;
+    if (!ownsPlay()) {
+      if (isCurrentSource()) vid.pause();
+      return false;
+    }
+    const height = vid.videoHeight;
+    const measured = Number.isSafeInteger(height) && height > 0 && Number.isSafeInteger(vid.videoWidth) && vid.videoWidth > 0;
+    const floor = measured ? Math.max(decodedFloor(vid.videoWidth, height) ?? 0, height) : 0;
+    if (guard.language && playing && !matchesAudio(vid, guard.language)) {
+      if (requiredHeight !== null) {
+        guard.choose();
+        return false;
+      }
+      guard.audioChanged(); // a manual play stays on the viewer's chosen track
+    }
+    if (requiredHeight !== null && ((measured ? height < requiredHeight || floor < requiredFloor : playing) ||
+      (playedHeight === null && !guard.automatic()))) {
+      guard.choose();
+      return false;
+    }
+    if (playing && measured && (height > (playedHeight ?? 0) || floor > playedFloor)) {
+      guard.measured(vid.videoWidth, height);
+      playedHeight = Math.max(playedHeight ?? 0, height);
+      playedFloor = Math.max(playedFloor, floor);
+    }
+    return true;
+  };
+  if (guard) {
+    vid.addEventListener("loadedmetadata", () => acceptPicture(false));
+    vid.addEventListener("resize", () => acceptPicture(playedHeight !== null));
+  }
   let subtitleSelectionMade = false;
   // What the play session showed on the source before this one (a fallback): that file is shown again here
   // instead of the language policy's pick, and the session's timing is applied to it.
@@ -289,13 +342,19 @@ async function mountAndLoad(
     controller?.refreshSubtitles();
   };
   const hasNext = sessionIndex < sessionFallbacks.length - 1;
+  const nextEpisode = opts.onNextEpisode ? () => {
+    if (!ownsPlay()) return;
+    if (guard && requiredHeight !== null && playedHeight === null) return guard.choose();
+    if (guard?.language && !matchesAudio(vid, guard.language)) guard.audioChanged();
+    opts.onNextEpisode?.();
+  } : undefined;
   controller = mountControls(host, vid, {
     title,
     skipStep: getSettings().skipStep,
     skipSegments: opts.skipSegments ?? [],
     hasNextEpisode: !!opts.onNextEpisode,
-    onNextEpisode: opts.onNextEpisode,
-    onTryNextSource: hasNext ? () => advanceSource(host, "manual") : undefined,
+    onNextEpisode: nextEpisode,
+    onTryNextSource: hasNext || guard ? () => { if (ownsPlay()) advanceSource(host, "manual"); } : undefined,
     autoSkipMemory: sessionAutoSkipMemory,
     onSelectSubtitle: selectSubtitle,
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
@@ -311,9 +370,10 @@ async function mountAndLoad(
   if (opts.item) {
     const admitted = sessionProgressAdmission;
     // A replaced video may still deliver an ended event to this session's new controls.
-    wireProgress(vid, opts.item, () => isCurrentSource() && admitted());
+    wireProgress(vid, opts.item, () => isCurrentSource() && admitted(),
+      () => !guard || (playedHeight === null ? requiredHeight === null && ownsPlay() : acceptPicture(true)));
   }
-  wireKeyboard(host, vid, selectSubtitle, isCurrentSource);
+  wireKeyboard(host, vid, selectSubtitle, isCurrentSource, nextEpisode);
   wireMobileAudio(vid);
   wireAudioFailure(host, vid, myGen);
   wireNextEpisodePreparation(vid, opts, isCurrentSource);
@@ -333,7 +393,9 @@ async function mountAndLoad(
       // An observer must never break playback.
     }
   };
-  vid.addEventListener("playing", () => reportOutcome(playedOutcome(vid, url)), { once: true });
+  vid.addEventListener("playing", () => {
+    if (acceptPicture(true)) reportOutcome(playedOutcome(vid, url));
+  }, { once: true });
   vid.addEventListener("error", () => {
     if (myGen !== sourceGen) return; // a newer source already replaced this one; ignore the stale error
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
@@ -406,7 +468,11 @@ async function mountAndLoad(
     !!vid.canPlayType("application/vnd.apple.mpegurl");
   if (!preferNative) {
     const mod = await import("hls.js");
-    if (!isCurrentSource()) return; // closed or source fallback while the lazy import was pending
+    if (!ownsPlay()) return; // closed or replaced while the lazy import was pending
+    if (guard && requiredHeight !== null && !guard.automatic()) {
+      guard.choose();
+      return;
+    }
     const HlsCtor = mod.default;
     if (HlsCtor.isSupported()) {
       const instance = new HlsCtor({ enableWorker: true, lowLatencyMode: false });
@@ -415,10 +481,14 @@ async function mountAndLoad(
       instance.attachMedia(vid);
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
       instance.on(HlsCtor.Events.MEDIA_ATTACHED, () => {
-        if (isCurrentSource() && hls === instance) startPlayback(vid);
+        if (ownsPlay() && hls === instance) startPlayback(vid);
       });
       instance.on(HlsCtor.Events.ERROR, (_evt: unknown, data: ErrorData) => {
-        if (!isCurrentSource() || hls !== instance || !data.fatal) return;
+        if (!ownsPlay() || hls !== instance || !data.fatal) return;
+        if (guard && (!guard.language || !playedHeight || !guard.automatic())) {
+          guard.choose();
+          return;
+        }
         switch (data.type) {
           case mod.ErrorTypes.NETWORK_ERROR:
             instance.startLoad();
@@ -539,19 +609,35 @@ function showAudioUndecodable(): void {
  *  false (and does nothing) when the chain is exhausted, so the caller can show its terminal error. `reason`
  *  drives an honest toast so the user understands WHY the source changed. */
 function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall"): boolean {
-  if (sessionIndex >= sessionFallbacks.length - 1) return false;
+  const guard = sessionOptions.continuity;
+  const choose = () => {
+    if (!guard) return false;
+    if (sessionProgressAdmission() && guard.current()) guard.choose();
+    return true;
+  };
+  if (guard && (!sessionProgressAdmission() || !guard.current())) return false;
+  if (guard && (reason === "manual" || !playedHeight || !guard.automatic())) return choose();
+  if (sessionIndex >= sessionFallbacks.length - 1) return choose();
   const old = host.querySelector<HTMLVideoElement>("video");
-  if (reason === "stall" || (reason !== "manual" && sessionStallFloor !== null)) {
+  if (guard && (!old || !Number.isFinite(old.currentTime) || old.currentTime < 0 ||
+    !Number.isFinite(old.duration) || old.currentTime >= old.duration - 5 ||
+    (guard.language && !matchesAudio(old, guard.language)))) return choose();
+  if (guard || reason === "stall" || (reason !== "manual" && sessionStallFloor !== null)) {
     // A failed hop target must not send a later automatic retry to a source the hop rejected. Keep
     // those sources in order for the viewer's Try Next Source button.
     const facts = sessionOptions.sourceFacts;
-    if (!facts || !old) return false;
+    if (!facts || !old) return choose();
     const label = facts.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
     const picture = playingFloor(label, old.videoWidth, old.videoHeight);
-    const floor = sessionStallFloor === null ? picture : Math.max(sessionStallFloor, picture ?? 0);
+    const floor = guard ? Math.max(playedFloor, picture ?? 0) :
+      sessionStallFloor === null ? picture : Math.max(sessionStallFloor, picture ?? 0);
     const target = hopTargetIndex(sessionFallbacks, sessionIndex, floor, (url) => facts.get(url));
-    if (target < 0) return false;
-    sessionStallFloor = floor;
+    if (target < 0) return choose();
+    if (guard) {
+      requiredHeight = playedHeight;
+      requiredFloor = playedFloor;
+    }
+    if (reason === "stall" || sessionStallFloor !== null) sessionStallFloor = floor;
     const [chosen] = sessionFallbacks.splice(target, 1);
     sessionFallbacks.splice(sessionIndex + 1, 0, chosen);
   }
@@ -567,16 +653,20 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   subAbort = new AbortController();
   host.innerHTML = "";
   const vid = video(host);
-  if (resumeAt > 1) {
+  if (guard || resumeAt > 1) {
     vid.addEventListener(
       "loadedmetadata",
       () => {
+        if (myToken !== playToken || host.querySelector("video") !== vid) return;
+        if (guard && (!guard.current() || !sessionProgressAdmission())) return;
         if (isFinite(vid.duration) && resumeAt < vid.duration - 5) vid.currentTime = resumeAt;
+        else guard?.choose();
       },
       { once: true },
     );
   }
   void mountAndLoad(host, vid, nextUrl, sessionTitle, sessionOptions, myToken).then(() => {
+    if (myToken !== playToken || host.querySelector("video") !== vid) return;
     if (reason === "silent")
       controller?.toast("This source's audio can't be decoded in the browser. Switched to another source.");
     else if (reason === "decode") controller?.toast("That source failed to play. Switched to another source.");
@@ -690,14 +780,16 @@ function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
 
 /** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
  *  Throttled to once every 5s; passing 95% drops it from Continue Watching (treated as finished). */
-function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionProgressAdmission): void {
+function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionProgressAdmission,
+  canRecord: () => boolean = () => true): void {
   const token = playToken;
   const generation = sourceGen;
+  const retry = !!sessionOptions.continuity && sessionIndex > 0;
   const isCurrentSource = () => token === playToken && generation === sourceGen;
   video.addEventListener(
     "loadedmetadata",
     () => {
-      if (!isCurrentSource() || startAtLinkTime(video, token)) return;
+      if (!isCurrentSource() || retry || startAtLinkTime(video, token)) return;
       // A fallback may already have resumed at this play's actual position, ahead of any saved place.
       if (video.currentTime > 1 || !admitted()) return;
       const pos = cwPosition(item.resumeId ?? item.id);
@@ -709,7 +801,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   video.addEventListener("timeupdate", () => {
     if (!isCurrentSource()) return;
     const now = Date.now();
-    if (now - last < 5000) return;
+    if (now - last < 5000 || !canRecord()) return;
     last = now;
     recordProgress(item, video.currentTime, video.duration, admitted);
   });
@@ -717,7 +809,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   // "finished" threshold and drops out of Continue Watching. The 5s-throttled timeupdate above can
   // miss the last seconds, which would otherwise leave a fully-watched title stuck in the rail.
   video.addEventListener("ended", () => {
-    if (!isCurrentSource() || !admitted()) return;
+    if (!isCurrentSource() || !admitted() || !canRecord()) return;
     recordProgress(item, video.duration, video.duration, admitted);
     // Auto-play the next episode of a series (the app's binge behavior), if the Detail surface supplied one.
     advanceAfterEnded();
@@ -812,6 +904,7 @@ function wireKeyboard(
   video: HTMLVideoElement,
   selectSubtitle: (track: TextTrack | null) => void,
   isCurrentSource: () => boolean,
+  nextEpisode?: () => void,
 ): void {
   if (keyHandler) document.removeEventListener("keydown", keyHandler);
   const clickControl = (id: string): boolean => {
@@ -901,8 +994,8 @@ function wireKeyboard(
       case "KeyN":
       case "n":
         // Next episode (series only; a no-op for movies / the last episode).
-        if (sessionOptions.onNextEpisode) {
-          if (!clickControl("pl-next")) sessionOptions.onNextEpisode();
+        if (nextEpisode) {
+          if (!clickControl("pl-next")) nextEpisode();
         }
         else handled = false;
         break;
@@ -946,6 +1039,18 @@ function subtitleLanguage(value: string): string {
 
 function primaryLanguage(tag: string): string {
   return tag.split("-", 1)[0] ?? "";
+}
+
+/** A browser or HLS track can contradict a single advertised language. Browsers
+ *  without a track API have only the installation's unambiguous audio tag. */
+function matchesAudio(video: HTMLVideoElement, expected: string): boolean {
+  const tracks = (video as HTMLVideoElement & {
+    audioTracks?: ArrayLike<{ enabled: boolean; language?: string }>;
+  }).audioTracks;
+  const enabled = tracks ? Array.from(tracks).filter(track => track.enabled) : [];
+  const matches = (language?: string) => !!language && primaryLanguage(subtitleLanguage(language)) === expected;
+  if (tracks?.length && (enabled.length !== 1 || !matches(enabled[0].language))) return false;
+  return !hls?.audioTracks?.length || matches(hls.audioTracks[hls.audioTrack]?.lang);
 }
 
 function preferredSubtitleTrack<T extends SelectableSubtitleTrack>(tracks: T[], language: string): T | undefined {
@@ -1455,6 +1560,7 @@ function showError(host: HTMLElement, message: string): void {
 export function close(): void {
   if (nativePlaybackOwned()) releaseNative();
   playToken++; // invalidate any play() still awaiting its hls.js import
+  sourceGen++; // a retired video can still emit errors or finish a silent-audio probe
   sessionFallbacks = [];
   sessionIndex = 0;
   sessionOptions = {};

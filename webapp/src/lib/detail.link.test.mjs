@@ -18,7 +18,8 @@ const mocks = {
     export const close=()=>{}; export const isPlayerOpen=()=>globalThis.linkFixture.playerOpen===true;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
-  "../lib/store": `export const cwPosition=(id)=>globalThis.linkFixture.saved[id]??0; export const cwProgress=()=>0;
+  "../lib/store": `export const captureProgressAdmission=()=>()=>true;
+    export const cwPosition=(id)=>globalThis.linkFixture.saved[id]??0; export const cwProgress=()=>0;
     export const cwResumeId=()=>null; export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -51,7 +52,7 @@ const { detailLinkOf } = await import("../views/detailLink.ts");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 
-const sourcesFor = (id) => [{ transportUrl: "a", addonName: "a", streams: [{ url: `https://media.invalid/${id}`, name: "Film 1080p" }] }];
+const sourcesFor = (id) => [{ transportUrl: "a", addonName: "a", streams: [{ url: `https://media.invalid/${id}`, name: "Film 1080p English", behaviorHints: { bingeGroup: "edition" } }] }];
 const SHOW = { id: "tt9", type: "series", name: "Show", videos: [[1, 1], [1, 2], [2, 1], [2, 2], [2, 3], [2, 4]]
   .map(([season, episode]) => ({ id: `tt9:${season}:${episode}`, season, episode, title: `Episode ${season}.${episode}` })) };
 const film = (id) => ({ id, type: "movie", name: `Film ${id}` });
@@ -217,6 +218,7 @@ test("rolling on into the linked episode from the one before is not a press of P
     await press(host, '[data-action="open-episode"][data-video-id="tt9:2:2"]');
     await press(host, '[data-action="play-best"]');
     assert.equal(f.played[0].options.startSeconds, undefined);
+    f.played[0].options.onSourceOutcome(f.played[0].url, { kind: "played", width: 1920, height: 1080 });
     f.played[0].options.onNextEpisode();
     await flush();
     assert.equal(f.played[1].url, "https://media.invalid/tt9:2:3");

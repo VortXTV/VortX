@@ -23,7 +23,7 @@ const hlsMock = `
 const mocks = {
   "hls.js": hlsMock,
   "./dom": "export const el = () => globalThis.__playerSourceFence.host;",
-  "./store": "export const cwPosition = () => 0; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
+  "./store": "export const cwPosition = () => 0; export const recordProgress = (...args) => globalThis.__playerSourceFence.recorded?.push(args); export const captureProgressAdmission = () => () => true;",
   "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
@@ -462,3 +462,227 @@ test("the Timing menu reads and changes timing only through the current source",
   player.close();
   assert.equal(current.ctx.timing(), null, "a closed player has no timing");
 });
+
+test("automatic playback refuses a false height label before accepting progress or a source", async () => {
+  let choices = 0;
+  const outcomes = [];
+  state.recorded = [];
+  await player.play("https://media.invalid/next", "Next", {
+    item: { id: "fixture", resumeId: "e2", name: "Fixture", type: "series" },
+    continuity: { measured: () => {}, audioChanged: () => {}, minimumHeight: 1080, automatic: () => true, current: () => true, choose: () => { choices++; player.close(); } },
+    onSourceOutcome: (_url, outcome) => outcomes.push(outcome),
+  });
+  const video = state.controls.at(-1).video;
+  Object.assign(video, { videoWidth: 1920, videoHeight: 800 });
+  for (const kind of ["loadedmetadata", "playing", "timeupdate", "error", "ended"]) video.dispatchEvent(new Event(kind));
+  assert.equal(choices, 1);
+  assert.deepEqual(outcomes, []);
+  assert.deepEqual(state.recorded, []);
+  player.close();
+});
+
+test("a failed first frame cannot automatically try a different source or follow stale controls", async () => {
+  let choices = 0;
+  const original = "https://media.invalid/before", alternate = "https://media.invalid/other";
+  await player.play(original, "Before", {
+    fallbacks: [original, alternate],
+    continuity: { measured: () => {}, audioChanged: () => {}, minimumHeight: null, automatic: () => true, current: () => true, choose: () => { choices++; player.close(); } },
+  });
+  const first = state.controls.at(-1);
+  first.video.dispatchEvent(new Event("error"));
+  first.video.dispatchEvent(new Event("error"));
+  assert.equal(choices, 1);
+  assert.equal(state.controls.at(-1), first);
+  player.close();
+});
+
+test("automatic retry keeps the accepted position and rejects a late duplicate error", async () => {
+  const first = "https://media.invalid/one", second = "https://media.invalid/two";
+  let choices = 0;
+  const facts = new Map([first, second].map(url => [url, { resolution: 1080, p2p: false }]));
+  window.setInterval = setInterval;
+  window.clearInterval = clearInterval;
+  try {
+    await player.play(first, "First", {
+      item: { id: "fixture", name: "Fixture", type: "movie" },
+      fallbacks: [first, second],
+      sourceFacts: facts,
+      continuity: { measured: () => {}, audioChanged: () => {}, minimumHeight: null, automatic: () => true, current: () => true, choose: () => { choices++; player.close(); } },
+    });
+    const before = state.controls.at(-1).video;
+    Object.assign(before, { videoWidth: 1920, videoHeight: 1080, currentTime: 42 });
+    before.dispatchEvent(new Event("playing"));
+    before.dispatchEvent(new Event("error"));
+    const after = state.controls.at(-1).video;
+    assert.equal(after.src, second);
+    Object.assign(after, { videoWidth: 1920, videoHeight: 1080 });
+    after.dispatchEvent(new Event("loadedmetadata"));
+    after.dispatchEvent(new Event("playing"));
+    before.dispatchEvent(new Event("error"));
+    assert.equal(after.currentTime, 42);
+    assert.equal(state.controls.at(-1).video, after);
+    assert.equal(choices, 0);
+    after.videoHeight = 720;
+    after.dispatchEvent(new Event("resize"));
+    assert.equal(choices, 1, "a later decoded drop stops automatic playback");
+  } finally {
+    player.close();
+    delete window.setInterval;
+    delete window.clearInterval;
+  }
+});
+
+test("a conflicting selected audio track returns an automatic episode to the chooser", async () => {
+  let choices = 0;
+  await player.play("https://media.invalid/audio", "Audio", {
+    continuity: {
+      minimumHeight: 1080, language: "en", current: () => true, automatic: () => true,
+      choose: () => { choices++; player.close(); },
+    },
+  });
+  const video = state.controls.at(-1).video;
+  Object.assign(video, { videoWidth: 1920, videoHeight: 1080, audioTracks: [{ enabled: true, language: "hin" }] });
+  video.dispatchEvent(new Event("playing"));
+  assert.equal(choices, 1);
+  player.close();
+});
+
+test("a guarded HLS play retains the highest measured height despite a lower starting rung", async () => {
+  state.gate.resolve();
+  const measured = [];
+  await player.play("https://media.invalid/fixture.m3u8", "Fixture", {
+    continuity: {
+      minimumHeight: null, language: "en", current: () => true, automatic: () => true,
+      measured: (_width, height) => measured.push(height), choose: () => assert.fail("unexpected chooser"),
+    },
+  });
+  const video = state.controls.at(-1).video;
+  Object.assign(video, { videoWidth: 1280, videoHeight: 720 });
+  video.dispatchEvent(new Event("playing"));
+  Object.assign(video, { videoWidth: 1920, videoHeight: 1080 });
+  video.dispatchEvent(new Event("resize"));
+  Object.assign(video, { videoWidth: 1280, videoHeight: 720 });
+  video.dispatchEvent(new Event("resize"));
+  assert.deepEqual(measured, [720, 1080]);
+  player.close();
+});
+
+for (const [width, height, floor, narrower] of [[1920, 800, 1080, 1280], [3840, 1600, 2160, 1920]]) {
+  for (const path of ["next", "retry", "resize"]) {
+    test(path + " rejects a lower decoded class at the same cropped height " + height, async () => {
+      const first = "https://media.invalid/first", alternate = "https://media.invalid/mirror";
+      const facts = new Map([first, alternate].map(url => [url, { resolution: floor, p2p: false }]));
+      let choices = 0;
+      window.setInterval = setInterval;
+      window.clearInterval = clearInterval;
+      try {
+        await player.play(first, "Fixture", {
+          item: { id: "fixture", name: "Fixture", type: "movie" },
+          fallbacks: [first, alternate],
+          sourceFacts: facts,
+          continuity: {
+            minimumHeight: path === "retry" ? null : height,
+            minimumFloor: path === "retry" ? null : floor,
+            automatic: () => true, current: () => true, measured: () => {},
+            choose: () => { choices++; player.close(); },
+          },
+        });
+        const source = state.controls.at(-1).video;
+        if (path !== "next") {
+          Object.assign(source, { videoWidth: width, videoHeight: height });
+          source.dispatchEvent(new Event("playing"));
+          assert.equal(choices, 0, "equal class and crop is admitted");
+        }
+        if (path === "retry") source.dispatchEvent(new Event("error"));
+        const lower = state.controls.at(-1).video;
+        if (path === "retry") assert.equal(lower.src, alternate);
+        state.recorded = [];
+        Object.assign(lower, { videoWidth: narrower, videoHeight: height });
+        lower.dispatchEvent(new Event(path === "resize" ? "resize" : "loadedmetadata"));
+        lower.dispatchEvent(new Event("playing"));
+        lower.dispatchEvent(new Event("timeupdate"));
+        assert.equal(choices, 1);
+        assert.deepEqual(state.recorded, []);
+      } finally {
+        player.close();
+        delete window.setInterval;
+        delete window.clearInterval;
+      }
+    });
+  }
+}
+
+for (const via of ["button", "key", "retry", "unknown language"]) {
+  test("an HLS track change is checked immediately before " + via, async () => {
+    state.gate.resolve();
+    const first = "https://media.invalid/episode.m3u8", alternate = "https://media.invalid/another";
+    let changed = false, choices = 0, starts = 0;
+    const decide = () => { if (changed) choices++; else starts++; };
+    const facts = new Map([first, alternate].map(url => [url, { resolution: 1080, p2p: false }]));
+    window.setInterval = setInterval;
+    window.clearInterval = clearInterval;
+    try {
+      await player.play(first, "Fixture", {
+        fallbacks: [first, alternate], sourceFacts: facts, onNextEpisode: decide,
+        continuity: {
+          language: "en", minimumHeight: null, minimumFloor: null, measured: () => {}, current: () => true,
+          automatic: () => !changed, audioChanged: () => { changed = true; },
+          choose: () => { choices++; player.close(); },
+        },
+      });
+      const hls = state.instances.at(-1);
+      hls.audioTracks = [{ lang: "eng" }, via === "unknown language" ? {} : { lang: "hi" }];
+      hls.audioTrack = 0;
+      Object.assign(hls.video, { videoWidth: 1920, videoHeight: 1080 });
+      hls.video.dispatchEvent(new Event("playing"));
+      hls.audioTrack = 1;
+      if (via === "key") pressKey("KeyN", { key: "n" });
+      else if (via === "retry") hls.video.dispatchEvent(new Event("error"));
+      else state.controls.at(-1).ctx.onNextEpisode();
+      assert.equal(starts, 0);
+      assert.equal(choices, 1);
+      assert.equal(state.controls.at(-1).video, hls.video);
+    } finally {
+      player.close();
+      delete window.setInterval;
+      delete window.clearInterval;
+    }
+  });
+}
+
+for (const reason of ["final seconds", "unknown duration", "different length", "pending frame"]) {
+  test("a guarded retry holds for choice if it cannot resume: " + reason, async () => {
+    const first = "https://media.invalid/first", alternate = "https://media.invalid/mirror";
+    const facts = new Map([first, alternate].map(url => [url, { resolution: 1080, p2p: false }]));
+    let choices = 0, advances = 0;
+    window.setInterval = setInterval;
+    window.clearInterval = clearInterval;
+    try {
+      await player.play(first, "Fixture", {
+        item: { id: "fixture", name: "Fixture", type: "movie" },
+        fallbacks: [first, alternate], sourceFacts: facts, onNextEpisode: () => { advances++; },
+        continuity: {
+          minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true, measured: () => {},
+          choose: () => { choices++; player.close(); },
+        },
+      });
+      const before = state.controls.at(-1).video;
+      Object.assign(before, { videoWidth: 1920, videoHeight: 1080, currentTime: reason === "final seconds" ? 98 : 42 });
+      before.dispatchEvent(new Event("playing"));
+      before.dispatchEvent(new Event("error"));
+      const retry = state.controls.at(-1);
+      if (reason === "final seconds") assert.equal(retry.video, before, "avoid opening a mirror in the last five seconds");
+      else if (reason === "pending frame") retry.ctx.onNextEpisode();
+      else {
+        retry.video.duration = reason === "unknown duration" ? NaN : 41;
+        retry.video.dispatchEvent(new Event("loadedmetadata"));
+      }
+      assert.equal(choices, 1);
+      assert.equal(advances, 0);
+    } finally {
+      player.close();
+      delete window.setInterval;
+      delete window.clearInterval;
+    }
+  });
+}

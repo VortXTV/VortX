@@ -15,131 +15,116 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { admittedGroups, bingePick, reanchor } = await import("./bingePick.ts");
+const { admittedGroups, bingePick, reanchor, sourceAnchor } = await import("./bingePick.ts");
 const { pickPreferred } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
 
-const row = (name, extra = {}) => ({ url: `https://media.invalid/${encodeURIComponent(name)}`, name, ...extra });
-const release = (name, group) => row(name, { behaviorHints: { bingeGroup: group } });
-const torrent = (name) => ({ infoHash: "0000000000000000000000000000000000000001", fileIdx: 0, name });
-const group = (base, ...streams) => ({ base, addon: base.toUpperCase(), streams });
-const watched = (over = {}) => ({ base: "a", release: null, p2p: false, floor: 1080, ...over });
-const pick = (groups, w, maxRes = 0, releases = EMPTY_RELEASES) => bingePick(groups, w, maxRes, undefined, releases, "")?.name;
+const row = (name, extra = {}) => ({
+  url: `https://media.invalid/${encodeURIComponent(name)}`, name, description: "English",
+  behaviorHints: { bingeGroup: "edition" }, ...extra,
+});
+const group = (base, ...streams) => ({ base, addon: "Same name", streams });
+const proof = (stream, preference = "en") =>
+  sourceAnchor([{ transportUrl: "a", addonName: "Same name", streams: [stream] }], stream, preference);
+const watched = (width = 1920, height = 1080) => reanchor(proof(row("1080p")), width, height);
+const pick = (groups, w = watched(), maxRes = 0, releases = EMPTY_RELEASES) =>
+  bingePick(groups, w, maxRes, undefined, releases, "")?.name;
 
-test("the next episode keeps the watched add-on's release even when another source ranks higher", () => {
+test("the watched installation and release are checked before the highest score", () => {
   const groups = [
     group("b", row("B 2160p REMUX")),
-    group("a", row("A 1080p BluRay"), release("A 1080p WEB-DL", "a|1080|web")),
+    group("a", row("A 2160p BluRay", { behaviorHints: { bingeGroup: "another" } }), row("A 1080p WEB-DL")),
   ];
-  assert.equal(pick(groups, watched({ release: "a|1080|web" })), "A 1080p WEB-DL");
+  assert.equal(pick(groups), "A 1080p WEB-DL");
 });
 
-test("without the watched release it stays with the watched add-on, at or above the picture watched", () => {
-  const groups = [
-    group("b", row("B 2160p REMUX")),
-    group("a", row("A 720p BluRay"), release("A 1080p WEB-DL", "a|other")),
-  ];
-  assert.equal(pick(groups, watched({ release: "a|gone" })), "A 1080p WEB-DL");
+test("a different release on the same installation is manual only", () => {
+  assert.equal(pick([group("a", row("A 2160p", { behaviorHints: { bingeGroup: "another" } }))]), undefined);
 });
 
-test("when the watched add-on has nothing at the picture watched, another add-on's source that is takes over", () => {
-  const groups = [
-    group("a", row("A 720p WEB-DL")),
-    group("b", row("B 480p WEB-DL"), row("B 2160p WEB-DL")),
-  ];
-  assert.equal(pick(groups, watched()), "B 2160p WEB-DL");
+test("same name and same release on another installation cannot take over", () => {
+  assert.equal(pick([group("a", row("A 720p")), group("b", row("B 2160p REMUX"))]), undefined);
 });
 
-test("a source labelled below the picture watched is never picked, so with only those nothing starts on its own", () => {
-  const groups = [group("a", row("A 720p WEB-DL")), group("b", row("B 480p WEB-DL"))];
-  assert.equal(pick(groups, watched()), undefined);
-  assert.deepEqual(admittedGroups(groups, watched()), [], "every row and every emptied add-on goes");
+test("below-floor alternatives do not enter an automatic chain", () => {
+  const rows = [group("a", row("A 720p WEB-DL")), group("b", row("B 480p WEB-DL"))];
+  assert.equal(pick(rows), undefined);
+  assert.deepEqual(admittedGroups(rows, watched(), EMPTY_RELEASES), []);
 });
 
-test("an unlabelled source cannot prove its picture, so it is picked only as the watched release itself", () => {
-  const groups = [group("a", release("A WEB-DL", "a|r1")), group("b", row("B WEB-DL"))];
-  assert.equal(pick(groups, watched({ release: "a|r1" })), "A WEB-DL");
-  assert.equal(pick(groups, watched({ release: "a|other" })), undefined);
-  assert.equal(pick(groups, watched({ release: "a|other", floor: null })), "A WEB-DL", "with no floor every row qualifies");
+test("an unlabelled source from the watched release still needs a choice", () => {
+  assert.equal(pick([group("a", row("A WEB-DL"))]), undefined);
 });
 
-test("after an instant source the next episode never starts on a P2P torrent; after a torrent it may", async () => {
-  // Torrent rows are playable only once the desktop shell's streaming server is known.
+test("raw torrents cannot follow an instant source even when the desktop server is available", async () => {
   globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
   const desktop = await import("./desktop.ts");
   assert.equal(await desktop.primeTorrentServer(), true);
   delete globalThis.__TAURI__;
-  const groups = [group("a", torrent("A 2160p WEB-DL")), group("b", row("B 1080p WEB-DL"))];
-  assert.equal(pick(groups, watched()), "B 1080p WEB-DL");
-  assert.equal(pick(groups, watched({ p2p: true })), "A 2160p WEB-DL");
+  const raw = row("A 2160p WEB-DL", { url: undefined, infoHash: "a".repeat(40), fileIdx: 0 });
+  const groups = [group("a", raw)];
+  assert.equal(pickPreferred(groups, 0, undefined, EMPTY_RELEASES, ""), raw, "still available to the viewer");
+  assert.equal(pick(groups), undefined);
+  assert.equal(proof(raw), null);
 });
 
-test("with nothing watched yet the pick is the usual one", () => {
-  const groups = [group("a", row("A 720p WEB-DL")), group("b", row("B 2160p WEB-DL"), row("B 1080p WEB-DL"))];
-  for (const cap of [0, 1080, 480]) {
-    assert.equal(bingePick(groups, null, cap, undefined, EMPTY_RELEASES, ""), pickPreferred(groups, cap, undefined, EMPTY_RELEASES, ""));
+test("a label is not a measurement and an absent anchor never auto-plays", () => {
+  const groups = [group("a", row("A 2160p REMUX"))];
+  assert.equal(pick(groups, null), undefined);
+  assert.equal(pick(groups, proof(groups[0].streams[0])), undefined);
+});
+
+test("the quality cap can be lifted to the measured floor", () => {
+  const groups = [group("a", row("A 720p WEB-DL"), row("A 1080p WEB-DL"), row("A 2160p WEB-DL"))];
+  assert.equal(pick(groups, watched(), 720), "A 1080p WEB-DL");
+  assert.equal(pick(groups, watched(1280, 720), 720), "A 720p WEB-DL");
+  assert.equal(pick(groups, watched(3840, 2160), 1080), "A 2160p WEB-DL");
+});
+
+test("a dead link never grants permission for a different installation", () => {
+  const dead = { isEmpty: false, verdict: s => s.name.includes("dead") ? "dead" : null };
+  const groups = [group("a", row("A 1080p WEB-DL dead")), group("b", row("B 1080p WEB-DL"))];
+  assert.equal(pick(groups, watched(), 0, dead), undefined);
+  assert.equal(pick([groups[0]], watched(), 0, dead), undefined);
+});
+
+test("retain the exact cropped height as well as its quality class", () => {
+  const seen = watched(1920, 800);
+  assert.equal(seen.floor, 1080);
+  assert.equal(seen.height, 800);
+  assert.equal(watched(1280, 720).height, 720, "a manual pick starts its own floor");
+  assert.equal(watched(3840, 2160).height, 2160);
+});
+
+test("invalid decoded dimensions never become proof", () => {
+  for (const bad of [0, -1, null, NaN, Infinity, 1.5]) {
+    assert.equal(watched(bad, 1080), null);
+    assert.equal(watched(1920, bad), null);
   }
 });
 
-test("a preferred quality cap below the picture watched is lifted to it, and honoured at or above it", () => {
-  const groups = [group("a", row("A 720p WEB-DL"), row("A 1080p WEB-DL"), row("A 2160p WEB-DL"))];
-  assert.equal(pick(groups, watched(), 720), "A 1080p WEB-DL");
-  assert.equal(pick(groups, watched({ floor: 720 }), 720), "A 720p WEB-DL");
-  assert.equal(pick(groups, watched({ floor: 4000 }), 1080), "A 2160p WEB-DL", "a 4K floor is 2160 lines");
+test("missing, malformed and conflicting audio proof requires a manual choice", () => {
+  for (const description of ["", "Hindi", "Hindi English", "English subtitles", "English dual audio"]) {
+    assert.equal(proof(row("A 1080p", { description })), null);
+  }
+  assert.equal(proof(row("A 1080p"), "en-GB").language, "en");
+  assert.equal(proof(row("A 1080p"), "hi"), null);
 });
 
-test("a part of the order whose links are all known dead gives way to a live one, but is still better than nothing", () => {
-  const dead = { isEmpty: false, verdict: (s) => (s.url?.includes("dead") ? "dead" : null) };
-  const groups = [group("a", release("A 1080p WEB-DL dead", "a|r")), group("b", row("B 1080p WEB-DL"))];
-  assert.equal(pick(groups, watched({ release: "a|r" }), 0, dead), "B 1080p WEB-DL");
-  assert.equal(pick([groups[0]], watched({ release: "a|r" }), 0, dead), "A 1080p WEB-DL dead");
+test("blank and non-string release evidence never anchors the next episode", () => {
+  for (const bingeGroup of [null, "", "   ", 5, {}]) {
+    assert.equal(proof(row("A 1080p", { behaviorHints: { bingeGroup } })), null);
+  }
 });
 
-test("a viewer's pick anchors its add-on, release and class, with its decoded picture (else its label) as the floor", () => {
-  const seen = { base: "a", release: "r", p2p: false, label: 1080, decoded: 720 };
-  assert.deepEqual(reanchor(null, seen, true), { base: "a", release: "r", p2p: false, floor: 720 });
-  assert.deepEqual(reanchor(null, { ...seen, decoded: null, label: 2160 }, true), { base: "a", release: "r", p2p: false, floor: 2160 });
-});
-
-test("another add-on or release can take over automatically without lowering the watched floor", () => {
-  const prev = { base: "a", release: "r", p2p: false, floor: 2160 };
-  const other = { base: "b", release: null, p2p: false, label: 1080, decoded: 1080 };
-  assert.deepEqual(reanchor(prev, other, false), { base: "b", release: null, p2p: false, floor: 2160 });
-  assert.equal(reanchor(prev, { ...other, decoded: null }, false).floor, 2160, "an automatic lower label cannot lower it");
-  assert.equal(reanchor(prev, { ...other, base: "a", release: "r2", label: 2160 }, false).floor, 2160,
-    "the same add-on's new release played a lower picture than it promised");
-  assert.equal(reanchor(prev, other, true).floor, 1080, "a viewer's own choice resets the floor");
-  assert.equal(reanchor({ ...prev, floor: 1080 }, { ...other, decoded: null, label: null }, false).floor, 1080,
-    "an unknown picture keeps the watched floor");
-  assert.equal(reanchor(null, { ...other, decoded: null, label: 720 }, false).floor, 720, "a first anchor takes its label");
-  assert.equal(reanchor(prev, { ...other, base: "a", release: "r2" }, false).release, "r2", "another release re-anchors too");
-});
-
-test("on the anchored source an automatic episode may raise the floor up to its label but never lower it", () => {
-  const prev = { base: "a", release: "r", p2p: false, floor: 1080 };
-  const same = { base: "a", release: "r", p2p: false, label: 2160, decoded: 2160 };
-  assert.equal(reanchor(prev, same, false).floor, 2160);
-  assert.equal(reanchor(prev, { ...same, decoded: 720 }, false).floor, 1080);
-  assert.equal(reanchor(prev, { ...same, decoded: 720 }, true).floor, 720, "a viewer's own pick sets it outright");
-  assert.equal(reanchor(prev, { ...same, decoded: null, label: 720 }, true).floor, 720, "a viewer can pick a lower labelled source");
-  assert.equal(reanchor({ ...prev, release: null }, { ...same, release: "r9" }, false).release, "r9",
-    "an anchor with no release learns its own add-on's release");
-});
-
-test("an automatic pick never turns an instant series into a P2P one; only the viewer's own pick can", () => {
-  const prev = { base: "a", release: "r", p2p: false, floor: 1080 };
-  const p2p = { base: "a", release: "r", p2p: true, label: 1080, decoded: null };
-  assert.equal(reanchor(prev, p2p, false).p2p, false);
-  assert.equal(reanchor(prev, { ...p2p, base: "b" }, false).p2p, false);
-  assert.equal(reanchor(prev, p2p, true).p2p, true);
-});
-
-test("a source with no known add-on keeps the anchor; only the viewer's own pick moves its floor", () => {
-  const prev = { base: "a", release: "r", p2p: false, floor: 1080 };
-  const loose = { base: null, release: null, p2p: false, label: 720, decoded: 720 };
-  assert.deepEqual(reanchor(prev, loose, false), prev);
-  assert.deepEqual(reanchor(prev, loose, true), { ...prev, floor: 720 });
+test("a copied row and ambiguous installations never inherit source identity", () => {
+  const stream = row("A 1080p");
+  const entry = { transportUrl: "a", addonName: "Fixture", streams: [stream] };
+  assert.equal(sourceAnchor([entry], { ...stream }, "en"), null);
+  assert.equal(sourceAnchor([entry, entry], stream, "en"), null);
+  assert.equal(sourceAnchor([entry, { ...entry, transportUrl: "b" }], stream, "en"), null);
+  assert.equal(pick([group("a", stream), group("a", row("A 2160p"))]), undefined);
 });
 
 test("the next episode is prepared at forty percent, or ninety seconds into a stream with no length", () => {
@@ -165,4 +150,41 @@ test("a prepared next episode is used for thirty minutes, and never when the clo
   assert.equal(timing.preparedFresh(0, 30 * minutes - 1), true);
   assert.equal(timing.preparedFresh(0, 30 * minutes), false);
   assert.equal(timing.preparedFresh(10 * minutes, 5 * minutes), false);
+});
+
+test("conflicting height, cache tier or incomplete cached identity cannot be ranked automatically", () => {
+  const selected = watched();
+  const streams = [
+    row("2160p 720p"),
+    row("1080p 1280x720"),
+    row("1080p_720p"),
+    row("1080p + 360p"),
+    row("1080p 480i"),
+    row("2160p cached"),
+    row("2160p cached", { infoHash: "bad", fileIdx: 0 }),
+    row("2160p instant", { infoHash: "a".repeat(40) }),
+  ];
+  assert.equal(pick([group("a", ...streams)], selected), undefined);
+  for (const stream of streams.slice(-2)) assert.equal(proof(stream), null);
+});
+
+test("negative or ambiguous evidence wins over an apparent cache or audio tag", () => {
+  for (const text of ["not cached", "not instant", "not-yet-cached", "uncached ⚡", "cache miss", "noncached", "non-cached", "cached ❌", "cached Tamil Dubbed"]) {
+    const candidate = row("1080p English " + text, { infoHash: "a".repeat(40), fileIdx: 0 });
+    assert.equal(proof(candidate), null, text);
+  }
+});
+
+for (const name of ["1080p English subbed", "1080p English hardsubs", "1080p English + HIN",
+  "1080p English + JPN", "Hindi Dubbed 1080p English", "1080p English cached [false]", "1080p English cached (false)"]) {
+  test("automatic admission rejects ambiguous evidence in " + name, () => {
+    const candidate = row(name, { description: "" });
+    assert.equal(proof(candidate), null);
+    assert.equal(pick([group("a", candidate)]), undefined);
+  });
+}
+
+test("matching English and ENG declarations remain eligible", () => {
+  const candidate = row("1080p English + ENG", { description: "" });
+  assert.equal(pick([group("a", candidate)]), candidate.name);
 });

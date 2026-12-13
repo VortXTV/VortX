@@ -14,7 +14,8 @@ const mocks = {
     export const close=()=>{}; export const isPlayerOpen=()=>false;`,
   "../lib/desktop": `export const isDesktop=()=>false; export const nativePlaybackOwned=()=>false;`,
   "../lib/nativePlayer": `export const playNative=async()=>{}; export const releaseNative=()=>{};`,
-  "../lib/store": `export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
+  "../lib/store": `export const captureProgressAdmission=()=>()=>true;
+    export const cwPosition=()=>0; export const cwProgress=()=>0; export const cwResumeId=()=>null;
     export const inLibrary=()=>false; export const toggleLibrary=()=>{};
     export const hasNativeAccountProjection=()=>false; export const canEditAccountWatchlist=()=>false;
     export const inAccountWatchlist=()=>false; export const setAccountWatchlist=()=>false;`,
@@ -175,18 +176,22 @@ test("a usenet link that failed twice before playing is remembered, labelled, li
     await action("play-best");
     assert.equal(f.played[0].url, missing);
     f.played[0].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
-    f.played[0].options.onSourceOutcome(works, { kind: "played" });
+    await action("toggle-sources");
+    await action("play-stream", { base: "nzb", index: "1" });
+    assert.equal(f.played[1].url, works);
+    f.played[1].options.onSourceOutcome(works, { kind: "played" });
+    await action("toggle-sources");
     await action("play-best");
-    assert.equal(f.played[1].url, missing, "one failure does not move the link");
-    f.played[1].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
+    assert.equal(f.played[2].url, missing, "one failure does not move the link");
+    f.played[2].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
     await action("toggle-sources");
     const rows = host.innerHTML.slice(host.innerHTML.indexOf('class="streams"'));
     assert.ok(rows.indexOf("Usenet 1080p") >= 0 && rows.indexOf("Usenet 1080p") < rows.indexOf("Usenet 2160p"), "the dead link is listed last");
     assert.match(rows, /qtag-dead">Unavailable</); assert.match(rows, /qtag-played">Played fine</);
     assert.doesNotMatch([...saved.values()].join(""), /media\.invalid|KEY/);
     await action("play-best");
-    assert.equal(f.played[2].url, works);
-    assert.equal(f.played[2].options.fallbacks.at(-1), missing);
+    assert.equal(f.played[3].url, works);
+    assert.deepEqual(f.played[3].options.fallbacks, [works], "dead rows remain manual only");
     closeDetail();
   } finally {
     delete globalThis.localStorage;
@@ -495,12 +500,18 @@ test("opening the next episode straight from an open one starts its list unfilte
 
 test("the episode the player moves on to starts its list unfiltered", async () => {
   await withSettings({ hideWords: "cam" }, async () => {
-    const f = fixture(() => series, async (id) => [titled("a", [`${id} 2160p DV`, `${id} 1080p`, `${id} 720p CAM`])]);
+    const f = fixture(() => series, async (id) => {
+      const group = titled("a", [`${id} 2160p DV English`, `${id} 1080p`, `${id} 720p CAM`]);
+      group.streams[0].url = `https://media.invalid/${id}`;
+      group.streams[0].behaviorHints = { bingeGroup: "edition" };
+      return [group];
+    });
     const host = new Element();
     await openDetail(host, [], "series", series.id);
     await action("open-episode", { videoId: "tt123:1:1" }); await flush();
     await narrowEpisodeList(host);
     await action("play-best");
+    f.played[0].options.onSourceOutcome(f.played[0].url, { kind: "played", width: 3840, height: 2160 });
     f.played.at(-1).options.onNextEpisode(); await flush();
     assert.deepEqual(f.played.map((p) => p.title), ["Series · S1E1", "Series · S1E2"], "the next episode plays");
     await action("toggle-sources");
