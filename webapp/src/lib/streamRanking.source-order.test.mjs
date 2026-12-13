@@ -162,6 +162,10 @@ test("size and seeder sort keys read what the row shows", () => {
   assert.equal(sizeForSort(titled("Film 4.4 GB")), 4.4);
   assert.equal(sizeForSort(titled("Film 700 MB")), 700 / 1024);
   assert.equal(sizeForSort(titled("Film")), 0);
+  assert.equal(sizeForSort(titled("Film Season Pack 2.4 TB 1200 GB")), 1200, "a large season pack is a real size");
+  for (const junk of ["Film 123456789 GB", `Film ${"9".repeat(400)} GB`]) {
+    assert.equal(sizeForSort(titled(junk)), 0, "a number no file could be sorts as unknown, not first");
+  }
   assert.equal(seedersForSort({ infoHash: "a", title: "Film Seeders: 33" }), 33);
   assert.equal(seedersForSort({ infoHash: "b", title: "Film 👤 212" }), 212);
   assert.equal(seedersForSort({ infoHash: "c", description: "Film\nSeeds 50 Peers 3" }), 50);
