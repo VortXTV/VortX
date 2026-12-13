@@ -20,12 +20,15 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -128,6 +131,7 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
                     WatchPartyClientSession.UiState.Phase.CLOSED -> "Party ended. You can start or join another."
                     WatchPartyClientSession.UiState.Phase.FAILED -> "The party could not connect or its permission expired. Check your connection and join again."
                 })
+                if (connected) PartyChatPanel(session)
                 Text("Invites include a private room key. Share them only with people you want to watch with. Leaving closes this party for everyone. Rooms last up to 20 minutes. Invite links expire within two minutes.")
                 if (unavailable) {
                     Text("Reopen Watch party while signed in and playing a video at 1×. Ask for a fresh invite if needed.")
@@ -192,6 +196,56 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
         },
         confirmButton = { TextButton(onClick = ::close) { Text("Done") } },
     )
+}
+
+@Composable
+private fun PartyChatPanel(session: WatchPartyClientSession) {
+    // Keep observing the erase on pause. Neither lines nor keyboard input belong in saved state.
+    val offered by session.chat.collectAsState()
+    val view = offered?.takeIf(session::chatVisible) ?: return
+    val phone = view.device == WatchPartyChat.Device.PHONE
+    when (view.mode) {
+        WatchPartyChat.Mode.OFF -> {
+            Text("Optional encrypted chat. Only people in this party who turn it on can see messages. " +
+                "Each device keeps up to eight messages for one minute.")
+            Button(onClick = { session.setChat(view.ticket, true) }) { Text("Turn on party chat") }
+        }
+        WatchPartyChat.Mode.ENABLING ->
+            TextButton(onClick = { session.setChat(view.ticket, false) }) { Text("Cancel chat request") }
+        WatchPartyChat.Mode.MUTING -> Text("Turning off chat…")
+        WatchPartyChat.Mode.ON -> {
+            TextButton(onClick = { session.setChat(view.ticket, false) }) { Text("Mute and clear chat") }
+            if (phone) {
+                CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                    var draft by remember(view.ticket) { mutableStateOf("") }
+                    var rejected by remember(view.ticket) { mutableStateOf(false) }
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = { text ->
+                            rejected = text.length > 240 || text.toByteArray().size > 240
+                            draft = if (rejected) "" else text
+                        },
+                        label = { Text("Short message") },
+                        singleLine = true,
+                        isError = rejected,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(onClick = {
+                        rejected = !session.sendChat(view.ticket, draft)
+                        if (!rejected) draft = ""
+                    }, enabled = draft.isNotBlank()) { Text("Send message") }
+                    if (rejected) Text("Use up to 240 bytes of plain text. Leave out links, invites and account details. Wait two seconds between messages.")
+                }
+            } else {
+                Text("Join this party on your phone to send messages.")
+            }
+            if (view.lines.isEmpty()) Text("New messages will appear here.")
+            for (line in view.lines.asReversed()) {
+                Text(if (line.mine) "You · ${line.text}" else "Member · ${line.text}")
+            }
+        }
+    }
 }
 
 @Composable

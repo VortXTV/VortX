@@ -21,12 +21,14 @@ import okio.ByteString
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal interface WatchPartySocket {
     val ready: Deferred<Unit>
     val frames: ReceiveChannel<String>
+    fun consumed(text: String) = Unit
     fun send(value: JSONObject)
     fun close()
     fun isActive(): Boolean
@@ -92,7 +94,7 @@ internal class WatchPartyTransport : WatchPartyServiceTransport {
                 socket.ready.complete(Unit)
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text.length > 12_000 || text.toByteArray(Charsets.UTF_8).size > 12_000 || !socket.frames.trySend(text).isSuccess) socket.close()
+                socket.receive(text)
             }
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) { socket.close() }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { socket.close() }
@@ -108,7 +110,33 @@ internal class WatchPartyTransport : WatchPartyServiceTransport {
         Regex("/[A-Za-z0-9_-]{22,128}/(join|ticket|snapshot|leave|renew|revoke-invite)").matches(path)
     internal class Socket : WatchPartySocket {
         override val ready = CompletableDeferred<Unit>()
-        override val frames = Channel<String>(24)
+        // Keep socket order and all 24 original reliable slots. The service serializes kind first.
+        // At most an opt-in and its cancellation can be awaiting acknowledgement simultaneously.
+        override val frames = Channel<String>(24 + 8 + 2)
+        private val control = AtomicInteger()
+        private val messages = AtomicInteger()
+        private val consent = AtomicInteger()
+        private fun queue(text: String) = when {
+            text.startsWith("{\"kind\":\"chat.message\",") -> messages
+            text.startsWith("{\"kind\":\"chat.state\",") -> consent
+            else -> control
+        }
+        fun receive(text: String) {
+            if (text.length > 12_000 || text.toByteArray(Charsets.UTF_8).size > 12_000) {
+                close()
+                return
+            }
+            val queue = queue(text)
+            val limit = when (queue) { messages -> 8; consent -> 2; else -> 24 }
+            if (queue.incrementAndGet() > limit) {
+                queue.decrementAndGet()
+                if (queue !== messages) close()
+            } else if (!frames.trySend(text).isSuccess) {
+                queue.decrementAndGet()
+                close()
+            }
+        }
+        override fun consumed(text: String) { queue(text).decrementAndGet() }
         private var ws: WebSocket? = null
         private var closed = false
         @Synchronized fun attach(value: WebSocket) { if (closed) value.cancel() else ws = value }
