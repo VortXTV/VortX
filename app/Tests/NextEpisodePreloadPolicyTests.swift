@@ -443,7 +443,7 @@ struct NextEpisodePreloadPolicyTests {
             return player.components(separatedBy: start).last!.components(separatedBy: end).first!
         }
         let advance = body("private func play(episode v: CoreVideo", "/// FIRST-FRAME COMMIT")
-        let invalidation = advance.range(of: "invalidateNextEpisodePreparation(reason: \"episode switch\")")
+        let invalidation = advance.range(of: "invalidateNextEpisodePreparation(reason: \"episode switch\"")
         let retention = advance.range(of: "holdRefusedPreparedTorrent(RefusedTorrentRetention.retainedHash(")
         expect(retention != nil && invalidation != nil && retention!.lowerBound < invalidation!.lowerBound,
                "a refused same-target raw torrent is held before the preparation is invalidated")
