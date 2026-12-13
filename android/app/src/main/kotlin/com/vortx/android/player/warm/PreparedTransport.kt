@@ -189,79 +189,59 @@ internal class PreparedTransportFallback<Owner : Any> {
         errorEnd && opensFinal && fileStarted && takeFallback(failedOwner, hasStartedPlaying)
 }
 
-/**
- * One bounded ranged GET of a prepared link with the player's own identity: the engine's user agent and a
- * Range, no cookies, no referrer, no caches. Redirects are followed by hand so every hop carries exactly that
- * identity and is recorded, and the answering URL is what the player itself would reach.
- */
+/** A bounded ranged GET. A redirect never authorizes the next destination. */
 internal object PreparedTransportProbe {
-    private const val MAX_REDIRECTS = 8
     private const val READ_BUFFER_BYTES = 64 * 1024
 
     fun probe(url: String, userAgent: String, limitBytes: Int, timeoutMs: Int): TransportReceipt {
         val started = System.nanoTime()
         fun elapsed() = (System.nanoTime() - started) / 1_000_000L
-        val hops = mutableListOf<TransportReceipt.Hop>()
-        var current = url
         var ttfb: Long? = null
         fun receipt(status: Int?, type: String?, total: Long?, bytes: Long, outcome: String, finalUrl: String?) =
-            TransportReceipt(status, hops.toList(), finalUrl, type, total, ttfb, elapsed(), bytes, outcome)
-        repeat(MAX_REDIRECTS + 1) {
-            if (elapsed() > timeoutMs) return receipt(null, null, null, 0L, "timeout", current)
-            val connection = try {
-                (URL(current).openConnection() as? HttpURLConnection)
-                    ?: return receipt(null, null, null, 0L, "scheme", null)
-            } catch (_: IOException) {
-                return receipt(null, null, null, 0L, "error", null)
-            } catch (_: IllegalArgumentException) {
-                return receipt(null, null, null, 0L, "error", null)
-            }
-            try {
-                connection.instanceFollowRedirects = false
-                connection.useCaches = false
-                connection.connectTimeout = timeoutMs
-                connection.readTimeout = timeoutMs
-                connection.setRequestProperty("User-Agent", userAgent)
-                connection.setRequestProperty("Range", "bytes=0-${limitBytes - 1}")
-                connection.setRequestProperty("Accept-Encoding", "identity")
-                val status = connection.responseCode
-                val fromHost = PlayerLoadDiagnostics.hostOf(current) ?: "-"
-                if (status in 300..399) {
-                    val location = connection.getHeaderField("Location")
-                        ?: return receipt(status, null, null, 0L, "redirect", current)
-                    val next = runCatching { URL(URL(current), location).toString() }.getOrNull()
-                        ?.takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) }
-                        ?: return receipt(status, null, null, 0L, "redirect", current)
-                    hops += TransportReceipt.Hop(status, fromHost, PlayerLoadDiagnostics.hostOf(next) ?: "-")
-                    current = next
-                    return@repeat
-                }
-                ttfb = elapsed()
-                val type = connection.contentType
-                val total = when (status) {
-                    206 -> connection.getHeaderField("Content-Range")?.substringAfterLast('/')?.trim()?.toLongOrNull()
-                    200 -> connection.contentLengthLong.takeIf { it > 0L }
-                    else -> null
-                }
-                if (status != 206) {
-                    return receipt(status, type, total, 0L, if (status == 200) "refused" else "status", current)
-                }
-                var read = 0L
-                val buffer = ByteArray(READ_BUFFER_BYTES)
-                connection.inputStream.use { input ->
-                    while (read < limitBytes && elapsed() <= timeoutMs) {
-                        val count = input.read(buffer, 0, minOf(buffer.size.toLong(), limitBytes - read).toInt())
-                        if (count < 0) break
-                        read += count
-                    }
-                }
-                return receipt(status, type, total, read, "ok", current)
-            } catch (_: IOException) {
-                return receipt(null, null, null, 0L, "error", current)
-            } finally {
-                connection.disconnect()
-            }
+            TransportReceipt(status, emptyList(), finalUrl, type, total, ttfb, elapsed(), bytes, outcome)
+        if (elapsed() > timeoutMs) return receipt(null, null, null, 0L, "timeout", url)
+        val connection = try {
+            (URL(url).openConnection() as? HttpURLConnection)
+                ?: return receipt(null, null, null, 0L, "scheme", null)
+        } catch (_: IOException) {
+            return receipt(null, null, null, 0L, "error", null)
+        } catch (_: IllegalArgumentException) {
+            return receipt(null, null, null, 0L, "error", null)
         }
-        return receipt(null, null, null, 0L, "redirects", current)
+        try {
+            connection.instanceFollowRedirects = false
+            connection.useCaches = false
+            connection.connectTimeout = timeoutMs
+            connection.readTimeout = timeoutMs
+            connection.setRequestProperty("User-Agent", userAgent)
+            connection.setRequestProperty("Range", "bytes=0-${limitBytes - 1}")
+            connection.setRequestProperty("Accept-Encoding", "identity")
+            val status = connection.responseCode
+            if (status in 300..399) return receipt(status, null, null, 0L, "redirect", url)
+            ttfb = elapsed()
+            val type = connection.contentType
+            val total = when (status) {
+                206 -> connection.getHeaderField("Content-Range")?.substringAfterLast('/')?.trim()?.toLongOrNull()
+                200 -> connection.contentLengthLong.takeIf { it > 0L }
+                else -> null
+            }
+            if (status != 206) {
+                return receipt(status, type, total, 0L, if (status == 200) "refused" else "status", url)
+            }
+            var read = 0L
+            val buffer = ByteArray(READ_BUFFER_BYTES)
+            connection.inputStream.use { input ->
+                while (read < limitBytes && elapsed() <= timeoutMs) {
+                    val count = input.read(buffer, 0, minOf(buffer.size.toLong(), limitBytes - read).toInt())
+                    if (count < 0) break
+                    read += count
+                }
+            }
+            return receipt(status, type, total, read, "ok", url)
+        } catch (_: IOException) {
+            return receipt(null, null, null, 0L, "error", url)
+        } finally {
+            connection.disconnect()
+        }
     }
 }

@@ -22,6 +22,14 @@ Notes:
   GPL code is compiled into the shipped binaries. This is a modification of
   libzvbi in the sense of LGPL section 2; the modification is published in
   `build.sh` (`patch_zvbi`).
+- FFmpeg n9.1 has three aarch64 files with a GPL-2.0-or-later header that
+  upstream compiles in without `--enable-gpl`. FFmpeg relicensed all three to
+  LGPL-2.1-or-later after n9.1 was tagged: `libavutil/aarch64/crc.S` on
+  2026-12-07, `libavcodec/aarch64/ac3dsp_init_aarch64.c` and `ac3dsp_neon.S`
+  on 2026-12-11. `build.sh` applies those header commits
+  (`patch_ffmpeg_crc_aarch64_lgpl`, `patch_ffmpeg_ac3dsp_aarch64_lgpl`).
+  Releases up to 4.1.0 contain all three under the GPL header, and 4.1.1
+  leaves the two ac3dsp files out (FFmpegBuild issue 16).
 - The FFmpeg sources also carry a small set of local patches, which modify
   FFmpeg in the same LGPL section 2 sense. Each one is listed and explained
   in the top-level [README](../README.md#local-ffmpeg-patches) and applied by

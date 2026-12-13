@@ -42,6 +42,7 @@ class VortxNativeSessionTest {
         var next = 0L
         var dispatched = 0
         fun profile(id: String, owner: Boolean) = JSONObject().put("id", id).put("name", id).put("owner", owner).put("deleted", false)
+            .put("account", JSONObject().put("kind", "local_only"))
             .put("addons", "share_primary").put("parental", JSONObject().put("kids", false)).put("settings", JSONObject().put("disabledAddons", JSONArray()))
         fun library() = JSONObject().put("items", JSONArray()).put("history", JSONArray()).put("resume", JSONObject()).put("watched", JSONObject()).put("cwBoard", JSONArray())
         override fun create(ownerId: String, ownerName: String): Long {
@@ -50,7 +51,8 @@ class VortxNativeSessionTest {
                 .put("activeProfileId", ownerId).put("libraries", JSONObject().put(ownerId, library()).put("guest", library())).toString())
         }
         override fun hydrate(snapshot: String): Long = (++next).also { values[it] = JSONObject(snapshot).toString() }
-        override fun state(handle: Long) = values[handle]
+        var stateReads = 0
+        override fun state(handle: Long) = values[handle].also { stateReads++ }
         override fun delta(handle: Long): String? = error("Session must checkpoint full state, not drain deltas")
         override fun resolve(handle: Long, request: String): String {
             val query = JSONObject(request)
@@ -298,11 +300,18 @@ class VortxNativeSessionTest {
         val store = VortxEncryptedCheckpointStore(directory) { key }
         val runtime = Runtime()
         try {
-            val before = VortxNativeSession.open(scope, "Owner", runtime, store, Transport(), true).use { it.read().state.toString() }
-            assertEquals(before, store.read(scope))
+            val (before, written) = VortxNativeSession.open(scope, "Owner", runtime, store, Transport(), true).use {
+                it.read().state.toString().toByteArray() to requireNotNull(store.read(scope))
+            }
+            // The snapshot sorts object keys. Compare the projection losslessly, then cold-read the exact plaintext.
+            assertTrue(OHJson.equal(before, written.toByteArray()))
+            val cold = VortxEncryptedCheckpointStore(directory) { key }
+            assertTrue("Cold read must preserve every byte", written == cold.read(scope))
             val target = directory.listFiles()!!.single()
             assertFalse(target.readBytes().toString(Charsets.UTF_8).contains("account-A"))
-            VortxNativeSession.open(scope, "Owner", runtime, store, Transport()).use { assertEquals(before, it.read().state.toString()) }
+            VortxNativeSession.open(scope, "Owner", runtime, cold, Transport()).use {
+                assertTrue(OHJson.equal(before, it.read().state.toString().toByteArray()))
+            }
             val wrong = VortxEncryptedCheckpointStore(directory) { KeyGenerator.getInstance("AES").apply { init(256) }.generateKey() }
             assertTrue(runCatching { wrong.read(scope) }.isFailure)
             val other = VortxAccountScope("account-B", "owner")
@@ -503,6 +512,44 @@ class VortxNativeSessionTest {
             transport.release.countDown(); assertTrue(pending.await().isFailure)
             session.close(); stats.load()
             assertNotNull(stats.state.value.error); assertNull(stats.state.value.stats)
+        }
+    }
+
+    @Test fun embeddedHandoffRejectsNativeRetirementWithoutAnotherStateRead() = runBlocking {
+        for (uncertain in listOf(true, false)) {
+            val runtime = Runtime()
+            open(runtime).use { session ->
+                val resolver = object : NativePlaybackResolver {
+                    override suspend fun resolve(source: com.vortx.android.model.StreamSource, episode: Episode?) =
+                        error("Playback lifetime required")
+                    override suspend fun resolve(source: com.vortx.android.model.StreamSource, episode: Episode?,
+                        isCurrent: () -> Boolean, playbackIsCurrent: () -> Boolean): Playable {
+                        check(isCurrent() && playbackIsCurrent())
+                        return Playable("http://127.0.0.1:37891/test/0", "Local",
+                            providerAdmission = mediaAdmission(null, { true }, playbackIsCurrent))
+                    }
+                }
+                val repo = NativeCatalogRepository(resolver) { session }
+                val ready = com.vortx.android.ui.viewmodel.Playback.Ready(
+                    repo.resolveMagnet("a".repeat(40), "Local", 0).getOrThrow())
+                val epoch = com.vortx.android.player.PlaybackOwnerEpoch.capture()
+                val owner = session.read().owner
+                val reads = runtime.stateReads
+                assertTrue(ready.isAdmitted())
+                assertEquals(reads, runtime.stateReads)
+                if (uncertain) {
+                    val sent = session.rawHostPreferences()
+                    // This store has no checkpoint authority, so acknowledgement must fence the mount.
+                    assertTrue(runCatching { session.acknowledgeRawHostDocument(sent) { true } }.isFailure)
+                    assertTrue(session.requiresRecovery())
+                    assertEquals(owner, session.read().owner)
+                } else {
+                    session.dispatch(listOf(JSONObject().put("type", "reorder_addons")))
+                    assertNotEquals(owner, session.read().owner)
+                }
+                assertSame(epoch, com.vortx.android.player.PlaybackOwnerEpoch.capture())
+                assertFalse(ready.isAdmitted())
+            }
         }
     }
 

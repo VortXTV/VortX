@@ -69,7 +69,96 @@ internal data class VortxResourceSnapshot(
     val ownerId: String, val requestId: String, val generation: Long,
     val request: VortxResourceRequest, val groups: List<VortxResourceGroup>,
     val sourceUrls: Map<String, String>,
-)
+) {
+    // Keep observations out of equality, toString and copies made for unrelated requests.
+    internal var rowCounts: NativeStreamRows.Counts? = null
+}
+
+/** DEBUG only. With probe logging on, set debuggerEnabled in a local debugger.
+ * Counts describe the host's observation, never playable or delivered rows. */
+internal object NativeStreamRows {
+    @Volatile var debuggerEnabled = false
+
+    data class Counts(val rows: Int, val ordinals: Int, val statuses: Map<String, Int>, val legacyMalformed: Int)
+
+    fun enabled(): Boolean = debuggerEnabled && com.vortx.android.BuildConfig.DEBUG &&
+        try { com.vortx.android.diagnostics.DiagnosticsLog.probeEnabled } catch (_: Exception) { false }
+
+    fun read(report: JSONObject?, nonce: String, addons: List<VortxResourceAddon>,
+             groups: List<VortxResourceGroup>, sizes: IntArray): Counts? {
+        if (report == null || report.length() != 3 || report.opt("nonce") != nonce || report.opt("version") != 1) return null
+        val entries = report.optJSONArray("groups") ?: return null
+        if (groups.isEmpty() || entries.length() != groups.size || groups.size > addons.size || sizes.size != groups.size) return null
+        var priorSlot = -1
+        var rows = 0
+        var ordinals = 0
+        var malformed = 0
+        val statuses = mutableMapOf<String, Int>()
+        for ((i, group) in groups.withIndex()) {
+            val entry = entries.optJSONObject(i) ?: return null
+            val slot = entry.opt("slot") as? Int ?: return null
+            val count = entry.opt("count") as? Int ?: return null
+            val status = entry.opt("status") as? String ?: return null
+            val indices = entry.optJSONArray("ordinals") ?: return null
+            if (entry.length() != 4 || slot <= priorSlot || addons.getOrNull(slot)?.id != group.addonId ||
+                count !in 0..256 || rows + count > 1024 || indices.length() > count) return null
+            priorSlot = slot
+            var previous = -1
+            for (index in 0 until indices.length()) {
+                val ordinal = indices.opt(index) as? Int ?: return null
+                if (ordinal <= previous || ordinal >= count) return null
+                previous = ordinal
+            }
+            when {
+                group.status == "ready" && group.errorCode == null -> {
+                    if (count != sizes[i] || status == "malformed" || status == "unavailable") return null
+                }
+                group.status != "error" || group.contentJson != null -> return null
+                group.errorCode == "malformed" -> {
+                    if (status == "unavailable" || status == "empty") return null
+                    malformed++
+                }
+                group.errorCode in setOf("invalid_request", "invalid_source", "unsupported_resource", "network", "http", "unavailable") ->
+                    if (status != "unavailable") return null
+                else -> return null
+            }
+            val valid = when (status) {
+                "complete" -> count > 0 && indices.length() == count
+                "partial" -> indices.length() in 1 until count
+                "invalid" -> count > 0 && indices.length() == 0
+                "empty", "malformed", "unavailable" -> count == 0
+                else -> false
+            }
+            if (!valid) return null
+            statuses[status] = (statuses[status] ?: 0) + 1
+            rows += count
+            ordinals += indices.length()
+        }
+        return Counts(rows, ordinals, statuses, malformed)
+    }
+
+    // Provider fanout uses one native call per installation. Only the terminal
+    // accepted receipt can combine these per-call counts in installation order.
+    fun total(pages: List<VortxResourceSnapshot>, request: VortxResourceRequest,
+              addons: List<VortxResourceAddon>): Counts? {
+        if (addons.size !in 1..32 || request.resource != VortxResourceRequest.Resource.STREAM) return null
+        val direct = pages.filter { it.request.resource == VortxResourceRequest.Resource.STREAM }
+        if (direct.size != addons.size || direct.distinctBy { it.requestId }.size != direct.size) return null
+        val statuses = mutableMapOf<String, Int>()
+        val counts = direct.mapIndexed { index, page ->
+            val addon = addons[index]
+            if (page.request != request || page.ownerId != direct.first().ownerId ||
+                page.sourceUrls.size != 1 || page.sourceUrls[addon.id] != addon.transportUrl) return null
+            val count = page.rowCounts ?: return null
+            count.statuses.forEach { (status, n) -> statuses[status] = (statuses[status] ?: 0) + n }
+            count
+        }
+        val rows = counts.sumOf { it.rows }
+        if (rows > 1024) return null
+        return Counts(rows, counts.sumOf { it.ordinals }, statuses, counts.sumOf { it.legacyMalformed })
+    }
+
+}
 
 internal interface VortxResourceCancellation : AutoCloseable { fun cancel() }
 internal interface VortxResourceTransport {
@@ -120,7 +209,8 @@ internal class VortxResourceBridge(
     }
 
     suspend fun load(ownerId: String, request: VortxResourceRequest, addons: List<VortxResourceAddon>,
-                     budgetMs: Long = 5000, maxResponseBytes: Long = 8_388_608): VortxResourceSnapshot {
+                     budgetMs: Long = 5000, maxResponseBytes: Long = 8_388_608,
+                     observeStreamRows: Boolean = false): VortxResourceSnapshot {
         require(ownerId.isNotEmpty() && addons.all { it.id.isNotEmpty() } && addons.map { it.id }.toSet().size == addons.size)
         require(budgetMs in 1..60_000 && maxResponseBytes in 1..33_554_432)
         // Serialize caller-owned collections before starting work, so later UI mutation cannot change
@@ -128,16 +218,28 @@ internal class VortxResourceBridge(
         val capturedRequest = request.copy(extra = request.extra.toList())
         val capturedAddons = addons.toList()
         val addonJSON = JSONArray().also { array -> capturedAddons.forEach { array.put(it.json()) } }
+        val candidate = if (observeStreamRows && capturedRequest.resource == VortxResourceRequest.Resource.STREAM &&
+            capturedAddons.size in 1..32) UUID.randomUUID().toString().replace("-", "") else null
         val cancellation = transport.makeCancellation()
         val lease = try { begin(ownerId, cancellation) } catch (error: Throwable) { cancellation.close(); throw error }
-        val wire = JSONObject().put("requestId", lease.id).put("generation", lease.generation)
+        val envelope = JSONObject().put("requestId", lease.id).put("generation", lease.generation)
             .put("request", capturedRequest.json()).put("addons", addonJSON)
-            .put("budgetMs", budgetMs).put("maxResponseBytes", maxResponseBytes).toString()
+            .put("budgetMs", budgetMs).put("maxResponseBytes", maxResponseBytes)
+        val marked = candidate?.let {
+            envelope.put("streamRows", JSONObject().put("version", 1).put("nonce", it))
+            envelope.toString().takeIf { text -> text.toByteArray().size <= 2 * 1024 * 1024 }
+        }
+        val nonce = candidate?.takeIf { marked != null }
+        val wire = marked ?: run {
+            if (candidate != null) envelope.remove("streamRows")
+            envelope.toString()
+        }
         return suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { cancel(lease, cancellation) }
             try {
                 workers.execute {
                     try {
+                        val start = if (nonce != null) System.nanoTime() else 0L
                         val result = JSONObject(transport.load(wire, cancellation))
                         require(result.getString("kind") == "resource_result" && result.getString("requestId") == lease.id)
                         require(result.get("generation") is Number && result.get("generation").toString() == lease.generation.toString())
@@ -153,8 +255,10 @@ internal class VortxResourceBridge(
                         }
                         require(groups.map { it.addonId }.toSet().size == groups.size)
                         require(groups.all { group -> capturedAddons.any { it.id == group.addonId } })
-                        groups.forEach { group ->
+                        val sizes = if (nonce != null) IntArray(groups.size) else null
+                        groups.forEachIndexed { index, group ->
                             val items = group.items(capturedRequest.resource)
+                            if (sizes != null) sizes[index] = items.size
                             if (group.status == "ready") require(requireNotNull(group.contentJson).toByteArray(Charsets.UTF_8).size <= maxResponseBytes) {
                                 "Resource response exceeded body limit"
                             }
@@ -164,6 +268,14 @@ internal class VortxResourceBridge(
                         }
                         val snapshot = VortxResourceSnapshot(ownerId, lease.id, lease.generation, capturedRequest, groups,
                             capturedAddons.associate { it.id to it.transportUrl })
+                        if (nonce != null && sizes != null && result.opt("cancelled") == false) {
+                            val before = System.nanoTime()
+                            val counts = try {
+                                NativeStreamRows.read(result.optJSONObject("streamRows"), nonce, capturedAddons, groups, sizes)
+                            } catch (_: Exception) { null }
+                            val now = System.nanoTime()
+                            if (now - start < budgetMs * 1_000_000L && now - before < 50_000_000L) snapshot.rowCounts = counts
+                        }
                         check(accepts(snapshot)) { "Resource request superseded" }
                         continuation.resume(snapshot)
                     } catch (error: Throwable) { continuation.resumeWithException(error) }

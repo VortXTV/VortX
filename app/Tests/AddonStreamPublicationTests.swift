@@ -754,7 +754,76 @@ import os
               "a valid synthetic selection cannot masquerade as another ready network add-on")
     }
 
+    #if DEBUG
+    static func streamRowChecks() throws {
+        typealias Page = VortxResourceSnapshot
+        let request = VortxResourceRequest(resource: .stream, type: "series", id: "test:1:2")
+        let addons = (0..<33).map { VortxResourceAddon(id: "id-\($0)", transportUrl: "https://test.invalid/\($0)", manifest: nil) }
+        let registry = Array(addons.prefix(5))
+        check(Page.RowTrial(enabled: false, request: request, addons: registry) == nil &&
+              Page.RowTrial(enabled: true, request: .init(resource: .meta, type: "series", id: "test"), addons: registry) == nil &&
+              Page.RowTrial(enabled: true, request: request, addons: addons) == nil, "disabled, embedded and over-budget calls omit row observation")
+        let trial = Page.RowTrial(enabled: true, request: request, addons: registry)!
+        let same: VortxJSON = .object(["name": .string("Same"), "url": .string("https://sample.invalid/a"),
+            "behaviorHints": .object(["proxyHeaders": .object(["request": .object(["X-Test": .string("one")])])]),
+            "sources": .array([.string("tracker:test")]), "subtitles": .array([]), "extension": .bool(true)])
+        func ready(_ slot: Int, _ count: Int) -> VortxResourceGroup {
+            .init(addonId: addons[slot].id, status: .ready,
+                  content: .object(["streams": .array(Array(repeating: same, count: count))]), error: nil)
+        }
+        func report(_ slot: Int, _ status: String, _ count: Int, _ valid: [Int]) -> [String: Any] {
+            ["slot": slot, "status": status, "count": count, "ordinals": valid]
+        }
+        func read(_ rows: [[String: Any]], _ legacy: [VortxResourceGroup],
+                  nonce: String? = nil, version: Int = 1) throws -> Page.StreamRows? {
+            let wire: [String: Any] = ["version": version, "nonce": nonce ?? trial.nonce, "groups": rows]
+            let data = try JSONSerialization.data(withJSONObject: ["streamRows": wire])
+            return Page.StreamRows.read(data, trial: trial, addons: registry, legacy: legacy)
+        }
+        let survivors = (0..<100).filter { $0 != 37 }
+        let partial = report(0, "partial", 100, survivors), complete = report(2, "complete", 100, Array(0..<100))
+        let legacy = [ready(0, 100), ready(2, 100)]
+        let result = try read([partial, complete], legacy)
+        check(result?.reported == 199 && result?.addressable == 199 && result?.original == 200 &&
+              result?.groups == [.partial: 1, .complete: 1] && legacy[0].content?["streams"]?.array?[37] == same,
+              "duplicate rows and labels retain original slots across skipped installations and index 37 remains untouched")
+        let corrupt = VortxResourceGroup.failed(addonId: addons[0].id, failure: .init(code: "malformed"))
+        let opaque = try read([partial], [corrupt])
+        check(opaque?.reported == 99 && opaque?.addressable == 0 && opaque?.unjoined == 1 && corrupt.content == nil,
+              "legacy malformed with 99 surviving ordinals has no joined or revived rows")
+        let mixed = try read([report(0, "malformed", 0, []), report(1, "empty", 0, []),
+                              report(2, "invalid", 1, []), report(3, "unavailable", 0, [])],
+                             [corrupt, ready(1, 0), ready(2, 1), .failed(addonId: addons[3].id, failure: .init(code: "http"))])
+        check(mixed?.groups == [.malformed: 1, .empty: 1, .invalid: 1, .unavailable: 1],
+              "empty, invalid, malformed and transport failure remain distinct")
+        let stale = Page.RowTrial(enabled: true, request: request, addons: registry)!
+        check(try read([partial], [legacy[0]], nonce: stale.nonce) == nil &&
+              read([partial], [legacy[0]], version: 2) == nil && read([complete, partial], legacy) == nil &&
+              read([partial], legacy) == nil && read([partial, partial], legacy) == nil &&
+              read([partial], [ready(0, 99)]) == nil, "worker nonce, version, order, coverage, duplicate slot and changed cardinality fail closed")
+        var extended = partial
+        extended["extra"] = true
+        check(try read([extended], [legacy[0]]) == nil, "unversioned group extensions cannot change the report shape")
+        for invalid in [[-1], [100], [1, 1], [2, 1], [], Array(0..<100)] {
+            check(try read([report(0, "partial", 100, invalid)], [legacy[0]]) == nil,
+                  "inconsistent or nonmonotonic partial ordinals ignored")
+        }
+        for code in ["timeout", "cancelled", "body_too_large", "invalid_response"] {
+            check(try read([report(0, "unavailable", 0, [])], [.failed(addonId: addons[0].id, failure: .init(code: code))]) == nil,
+                  "timeouts, cancellations, local rejections and oversize responses are unavailable")
+        }
+        let large = registry.indices.map { report($0, "invalid", 256, []) }
+        let pages = registry.indices.map { ready($0, 256) }
+        check(try read(Array(large.prefix(4)), Array(pages.prefix(4)))?.original == 1024 &&
+              read(large, pages) == nil && read([report(0, "invalid", 257, [])], [ready(0, 257)]) == nil,
+              "single worker budgets apply before accepting even all-invalid groups")
+    }
+    #endif
+
     static func main() async throws {
+        #if DEBUG
+        try streamRowChecks()
+        #endif
         try sourceOriginChecks()
         let statusProbe = AddonPublicationProbe()
         let currentRequest: [String: Any] = ["base": base,

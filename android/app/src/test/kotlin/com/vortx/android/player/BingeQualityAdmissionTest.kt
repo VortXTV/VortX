@@ -7,9 +7,12 @@ import com.vortx.android.sources.SeriesSourceSticky
 import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -20,12 +23,22 @@ import org.junit.Test
  * The decoded-size check of an automatic binge pick at its first frame (Apple RC4). The incident's "1080p"
  * torrent decoded 640x480: a decoded class one or more rungs below the chosen floor rejects an automatic pick
  * once per advance, whatever its label claimed, and the player hops through its existing automatic source
- * switch. Manual picks, no floor, live, trailers and unknown dimensions always pass.
+ * switch. Manual picks, live and trailers do not acquire an automatic floor.
  */
 class BingeQualityAdmissionTest {
     private fun rejects(width: Int, height: Int, floor: Int?, automatic: Boolean = true,
                         isLive: Boolean = false, isTrailer: Boolean = false) =
         BingeQualityAdmission.rejects(width, height, floor, automatic, isLive, isTrailer)
+
+    @Test fun decodedClassAndActualHeightSurviveEveryAutomaticReplacement() {
+        for ((width, height, narrower) in listOf(Triple(1920, 800, 1280), Triple(3840, 1600, 2560))) {
+            val floor = BingeQualityAdmission.decodedResolutionClass(width, height)
+            assertTrue(BingeQualityAdmission.rejects(narrower, height, floor, true, false, false, height))
+            assertTrue(BingeQualityAdmission.rejects(width, height - 1, floor, true, false, false, height))
+            assertFalse(BingeQualityAdmission.rejects(width, height, floor, true, false, false, height))
+            assertFalse(BingeQualityAdmission.rejects(narrower, height, floor, false, false, false, height))
+        }
+    }
 
     @Test
     fun aDecodedClassBelowTheFloorRejectsAnAutomaticPick() {
@@ -75,14 +88,33 @@ class BingeQualityAdmissionTest {
     }
 
     @Test
-    fun everyUncertainOrViewerOwnedPlaybackFailsOpen() {
+    fun viewerOwnedPlaybackStaysFreeAndAutomaticFloorNeedsAPicture() {
         assertFalse("manual pick", rejects(640, 480, floor = 1080, automatic = false))
         assertFalse("no floor", rejects(640, 480, floor = null))
         assertFalse(rejects(640, 480, floor = 0))
         assertFalse("live", rejects(640, 480, floor = 1080, isLive = true))
         assertFalse("trailer", rejects(640, 480, floor = 1080, isTrailer = true))
-        assertFalse("unknown size", rejects(0, 0, floor = 1080))
-        assertFalse(rejects(640, 0, floor = 1080))
+        assertTrue("unknown size cannot prove a floor", rejects(0, 0, floor = 1080))
+        assertTrue(rejects(640, 0, floor = 1080))
+        assertFalse(rejects(0, 0, floor = 1080, automatic = false))
+    }
+
+    @Test
+    fun measuredLinesCannotBeReplacedByAWidthRungCropAllowanceOrAMissingSize() {
+        fun rejected(h: Int, bound: Int, floor: Int? = 1080, automatic: Boolean = true) =
+            BingeQualityAdmission.rejects(1920, h, floor, automatic, false, false, measuredHeight = bound)
+        for (height in listOf(0, 480, 800, 1026, 1079)) {
+            assertTrue("1920 x $height", rejected(height, 1080))
+            assertTrue("raw only", rejected(height, 1080, floor = null))
+            assertFalse("manual choice", rejected(height, 1080, automatic = false))
+        }
+        assertFalse(rejected(800, 800))
+        assertFalse(rejected(1080, 1080))
+        assertFalse(rejected(1200, 1080))
+        assertTrue("class remains a separate minimum", rejected(1080, 800, floor = 2160))
+        assertTrue("missing width", BingeQualityAdmission.rejects(0, 1080, null, true, false, false, 1080))
+        assertFalse("live", BingeQualityAdmission.rejects(1920, 800, null, true, true, false, 1080))
+        assertFalse("trailer", BingeQualityAdmission.rejects(1920, 800, null, true, false, true, 1080))
     }
 
     @Test
@@ -105,11 +137,13 @@ class BingeQualityAdmissionTest {
         val good = StreamSource("good", "Aggregator", "Show S01E02 1080p BluRay", url = "https://debrid.invalid/3")
         val options = listOf(current, sameHandle, peer, low, foreign, good)
 
-        assertEquals("another add-on that keeps the class and floor is a valid hop", "foreign",
-            BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = false)?.id)
-        assertEquals("a peer series may hop to a peer row", "peer",
-            BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = true)?.id)
-        assertNull("nothing else meets the floor: keep playing",
+        assertNull("a missing release cannot justify an automatic hop",
+            BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = false))
+        val watched = current.copy(bingeGroup = "release")
+        val peerSibling = peer.copy(bingeGroup = "release")
+        assertEquals("a peer series may hop to a proven peer sibling", "peer",
+            BingeQualityAdmission.alternate(watched, options + peerSibling, floor = 1080, currentIsPeerToPeer = true)?.id)
+        assertNull("nothing else meets the floor: ask for a choice",
             BingeQualityAdmission.alternate(current, listOf(current, peer, low), floor = 1080, currentIsPeerToPeer = false))
     }
 
@@ -120,8 +154,15 @@ class BingeQualityAdmissionTest {
         val foreign = StreamSource("foreign", "Other", "Show S01E02 2160p WEB-DL", url = "https://foreign.invalid/file")
         val sibling = StreamSource("sibling", "Aggregator", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/4",
             bingeGroup = "aggregator|1080p")
-        assertEquals("sibling", BingeQualityAdmission.alternate(current, listOf(current, foreign, sibling),
-            floor = 1080, currentIsPeerToPeer = false)?.id)
+        val otherCut = sibling.copy(id = "cut", bingeGroup = "other")
+        repeat(100) { i ->
+            val candidates = listOf(current, foreign, otherCut, sibling.copy(bingeGroup = null))
+                .shuffled(kotlin.random.Random(i))
+            assertNull("never pick another release", BingeQualityAdmission.alternate(current, candidates,
+                floor = 1080, currentIsPeerToPeer = false))
+            assertEquals("sibling", BingeQualityAdmission.alternate(current, candidates + sibling,
+                floor = 1080, currentIsPeerToPeer = false)?.id)
+        }
     }
 
     @Test
@@ -129,9 +170,9 @@ class BingeQualityAdmissionTest {
         val coordinator = PlayerSourceSwitchCoordinator()
         val outer = coordinator.replaceOuterSession()
         val current = StreamSource("current", "Aggregator", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/1")
-        val alternate = StreamSource("good", "Other", "Show S01E02 1080p BluRay", url = "https://debrid.invalid/3")
+        val alternate = current.copy(id = "good", url = "https://debrid.invalid/3", bingeGroup = "release")
         for (automatic in listOf(true, false)) {
-            val state = beginPlayerSourceSwitch(PlayerSourceSwitchState(outer, Playable("https://debrid.invalid/1", "Now"), current),
+            val state = beginPlayerSourceSwitch(PlayerSourceSwitchState(outer, Playable("https://debrid.invalid/1", "Now"), current.copy(bingeGroup = "release")),
                 alternate, requireNotNull(coordinator.beginRequest(outer)), automatic = automatic)
             val resolution = PlayerSourceSwitchResolution(Playable("https://debrid.invalid/3", "Next"),
                 commitGate = PlayerSourceSwitchCommitGate(), commitAuthorityIsCurrent = { true }, commitAccepted = {})
@@ -147,22 +188,22 @@ class BingeQualityAdmissionTest {
         val cold = vm.substringAfter("val autoPickLease = autoPickIntent.consume(").substringBefore("} catch (cancelled: CancellationException)")
         assertTrue(cold.contains("bingeQualityFloor = if (hint != null) sticky?.resolution else null"))
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
-        assertTrue(play.contains("bingeQualityFloor = bingeQualityFloor.takeUnless { manualPick }"))
+        assertTrue(play.contains("bingeQualityFloor = selection?.qualityFloor(bingeQualityFloor) ?: bingeQualityFloor.takeUnless { manualPick }"))
         assertTrue(vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
-            .contains("bingeQualityFloor = preference?.resolution"))
+            .contains("bingeQualityFloor = selection?.qualityFloor(preference?.resolution)"))
         assertTrue(vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("rollback = {")
-            .contains("bingeQualityFloor = preference?.resolution"))
+            .contains("bingeQualityFloor = selection?.qualityFloor(preference?.resolution)"))
         val switchCommit = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("suspend fun resolveEpisodeSwitch(")
             .substringAfter("commitAccepted = {")
-        assertTrue(switchCommit.contains("val automatic = resolution.automaticSelection"))
-        assertTrue(switchCommit.contains("rememberWatchedClass(stickyWrite, resolved, explicit = !automatic,"))
+        assertTrue(switchCommit.contains("val automaticPick = automatic || resolution.automaticSelection"))
+        assertTrue(switchCommit.contains("rememberWatchedClass(stickyWrite, resolved, explicit = !automaticPick,"))
 
         val player = source("player/PlayerScreen.kt")
         val wiring = player.substringAfter("// Decoded-size admission of an automatic binge pick")
             .substringBefore("LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles")
         assertTrue(wiring.contains("BingeQualityAdmissionEffect(playbackSessionKey, outerPlaybackSessionId, currentPlayable, engine,"))
         assertTrue(wiring.contains("playerState.startupEvidence"))
-        assertTrue(wiring.contains("BingeQualityAdmission.alternate(sourceSwitchState.currentSource, sourceOptions, floor,"))
+        assertTrue(wiring.contains("BingeQualityAdmission.alternate(sourceSwitchState.currentSource, admitted, floor,"))
         assertTrue(wiring.contains("beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)"))
         val check = source("player/BingeQualityAdmission.kt").substringAfter("internal fun BingeQualityAdmissionEffect(")
         assertTrue(check.contains("playable.bingeQualityFloor"))
@@ -176,6 +217,36 @@ class BingeQualityAdmissionTest {
         assertTrue(check.contains("automatic = !playable.userForcedSource"))
         assertTrue("once per episode", check.contains("latch.value = true"))
         assertFalse("the decoded check never logs a release title", (wiring + check).contains(".title"))
+    }
+
+    @Test
+    fun bothShellsGuardAutomaticCandidatesAndReturnToAChoiceAfterRefusal() {
+        val player = source("player/PlayerScreen.kt")
+        assertTrue(player.contains("currentAutomaticSwitches(sourceOptions).filter(sourceSwitchState::admitsAutomaticSource)"))
+        assertTrue(player.contains("val admitted = currentAutomaticSwitches(sourceOptions)"))
+        assertTrue(player.contains("source !in currentAutomaticSwitches("))
+        val automatic = source("ui/viewmodel/DetailViewModel.kt").substringAfter("fun admittedAutomaticSwitches()")
+            .substringBefore("/** Open a denied")
+        assertTrue(automatic.contains("choice.eligible(visiblePlayerGroups())"))
+        assertFalse(automatic.contains("playerSourceOptions("))
+        assertFalse(automatic.contains("in options"))
+        assertFalse(player.contains("if (currentPlayable.isBingeEpisode()) sourceOptions"))
+        assertTrue(player.contains("currentOnEpisodeSources(pending.episode.id)"))
+        val effect = source("player/BingeQualityAdmission.kt").substringAfter("internal fun BingeQualityAdmissionEffect(")
+        assertTrue(effect.contains("playable.bingeMeasuredHeight"))
+        assertFalse("a movie needs measurements too", effect.contains("playable.watchPartyVideoId == null"))
+        for (path in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
+            val app = source(path)
+            assertTrue(path, app.contains("admittedAutomaticSwitches()"))
+            assertTrue(path, app.contains("showEpisodeSources(episodeId)"))
+            assertTrue(path, app.contains("ManualSourcePickOverlay("))
+            assertTrue(path, app.contains("manualSourcePick = true"))
+            assertTrue(path, app.contains("startPositionMs = retryResumePositionMs"))
+            assertTrue(path, app.contains("detailVm.acceptPlayerMount("))
+            val mount = app.substringAfter("is Playback.Ready -> {").substringBefore("is Playback.Failed ->")
+            assertTrue(path, mount.indexOf(".isAdmitted()") in 0 until mount.indexOf(".acceptPlayerMount("))
+            assertTrue(path, mount.indexOf(".acceptPlayerMount(") < mount.indexOf("playing = "))
+        }
     }
 
     @Test
@@ -227,7 +298,11 @@ class BingeQualityAdmissionTest {
         // Preload.
         val warm = vm.substringAfter("suspend fun warmNextEpisode(").substringBefore("fun playNextEpisode(")
         assertTrue(warm.contains("keepInstantSource = instantOnly, automaticBinge = true)"))
-        assertTrue(warm.contains("admitResolved = { !instantOnly || !it.isTorrent }"))
+        assertTrue(warm.contains("admitResolved = { selection.current() && selection.proof.permits(it) && (!instantOnly || !it.isTorrent) }"))
+        assertTrue(warm.contains("StreamRanking.best(selection.eligible(SourceListModel.displayGroups(groups, displayContext))"))
+        assertTrue(warm.contains(".filter(SourceWarmer::canStageLocally)"))
+        assertTrue(next.contains("groups = selection?.eligible(groups) ?: groups,"))
+        assertTrue(next.contains("selection?.accepts(candidate) == false"))
         assertTrue(warm.contains("alternates = { groups -> if (instantOnly) rankPreparation(groups) else emptyList() }"))
         // Failover retry.
         val retry = vm.substringAfter("fun retryNextSource(").substringBefore("fun playerSourceOptions(")
@@ -236,7 +311,11 @@ class BingeQualityAdmissionTest {
         // Prepared consume: the transport proved the hash, so only a raw swarm is refused. The prefetch arm reads
         // the prepared value through the same rule, so it lives in one helper both call.
         val prepared = vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("val previousEpisode")
-        assertTrue(prepared.contains("if (!admitsPreparedEpisode(prepared, preference)) {"))
+        assertTrue(prepared.contains("if (!admitsPreparedEpisode(prepared, preference) ||"))
+        assertTrue(prepared.contains("selection?.accepts(prepared.source, prepared.preparation.groups) == false"))
+        assertTrue(retry.contains("val groups = selection.eligible(visiblePlayerGroups())"))
+        assertTrue(retry.contains("failedRows.record(targetId, failedSource"))
+        assertFalse(retry.contains("ProviderHealth.noteFailure("))
         val admits = vm.substringAfter("private fun admitsPreparedEpisode(").substringBefore("\n    }\n")
         assertTrue(admits.contains("val instantOnly = preference?.keepsInstantSource == true"))
         assertTrue(admits.contains("!(instantOnly && prepared.playable.isTorrent)"))
@@ -250,7 +329,7 @@ class BingeQualityAdmissionTest {
     }
 
     @Test
-    fun theDecodedCheckJudgesOnlyInPlayerBingeContinuationsNeverAFreshStartOrItsRetries() {
+    fun theClassFloorOnlyContinuesABingeAndAutomaticRetriesAlsoCheckMeasuredHeight() {
         val vm = source("ui/viewmodel/DetailViewModel.kt")
         assertFalse("Watch Now and Up Next from Home are never judged", vm.substringAfter("private fun playBest(")
             .substringBefore("private suspend fun resolveBestViaFailover(").contains("bingeQualityFloor"))
@@ -264,9 +343,11 @@ class BingeQualityAdmissionTest {
         assertTrue(floor.contains("it.continuation"))
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
         assertTrue(play.contains("continuation = !manualPick && bingeQualityFloor != null)"))
+        assertTrue(play.contains("bingeMeasuredHeight = selection?.proof?.measuredHeight"))
+        assertEquals(2, Regex("automaticChoice = selection").findAll(retries).count())
         val switchCommit = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("suspend fun resolveEpisodeSwitch(")
         assertTrue("the player's own hop continues only a binge playback",
-            switchCommit.contains("continuation = automatic && bingeAnchor?.continuation == true)"))
+            switchCommit.contains("continuation = automaticPick && bingeAnchor?.continuation == true)"))
         assertTrue(vm.substringAfter("private class BingeAnchor(").substringBefore("private var bingeAnchor")
             .contains("val continuation: Boolean"))
     }
@@ -275,9 +356,11 @@ class BingeQualityAdmissionTest {
     fun aRejectedPickWithNoHopLeftSaysWhyAndOpensTheSourceList() {
         val admission = source("player/BingeQualityAdmission.kt")
         assertTrue(admission.contains(
-            "const val BELOW_FLOOR_MESSAGE = \"This stream plays below the previous episode's resolution. Pick another source to keep watching.\""))
+            "const val BELOW_FLOOR_MESSAGE = \"The picture did not meet the previous quality or could not be verified. Pick another source to keep watching.\""))
         val screen = source("player/PlayerScreen.kt")
-        assertTrue(screen.contains("errorDetail = if (qualityMismatch) BingeQualityAdmission.BELOW_FLOOR_MESSAGE else null,"))
+        val errorDetail = screen.substringAfter("errorDetail = when {").substringBefore("sourceOptions =")
+        assertTrue(errorDetail.contains("qualityMismatch -> BingeQualityAdmission.BELOW_FLOOR_MESSAGE"))
+        assertTrue(errorDetail.contains("knownAudioMismatch -> \"Could not confirm the requested audio. Choose another source.\""))
         val chrome = source("player/PlayerChrome.kt")
         assertTrue(chrome.contains("detail = errorDetail,"))
         val overlay = chrome.substringAfter("private fun PlayerErrorOverlay(")
@@ -320,6 +403,34 @@ class BingeQualityAdmissionTest {
                 BingeQualityAdmission.readDecodedSize(StatsEngine(listOf("Video codec" to "hevc", "Resolution" to "1920x800"))))
         } finally {
             executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun missingPictureEndsInAChoiceButNeverRacesPausedPlaybackOrAnEngineError() = runBlocking {
+        val engine = SizeEngine(null, null)
+        val waiting = PlaybackStartupEvidence.AWAITING
+        val start = PlayerState(startupEvidence = waiting)
+        for (evidence in listOf(waiting, PlaybackStartupEvidence.UNAVAILABLE)) {
+            val initial = start.copy(startupEvidence = evidence)
+            engine.state.value = initial.copy(hasEnded = true)
+            assertTrue(BingeQualityAdmission.missingPicture(engine, evidence, 0L))
+            engine.state.value = initial.copy(hasError = true)
+            assertFalse(BingeQualityAdmission.missingPicture(engine, evidence, 0L))
+            engine.state.value = initial.copy(isPaused = true)
+            val resumed = async(start = CoroutineStart.UNDISPATCHED) {
+                BingeQualityAdmission.missingPicture(engine, evidence, 0L)
+            }
+            assertFalse("do not reject a paused start", resumed.isCompleted)
+            engine.state.value = initial.copy(positionMs = 2500L)
+            assertTrue("clock without picture", withTimeout(2_000L) { resumed.await() })
+            engine.state.value = initial.copy(isBuffering = true)
+            val frame = async(start = CoroutineStart.UNDISPATCHED) {
+                BingeQualityAdmission.missingPicture(engine, evidence, 0L)
+            }
+            assertFalse(frame.isCompleted)
+            engine.state.value = start.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+            assertFalse("the new frame must be measured", withTimeout(2_000L) { frame.await() })
         }
     }
 

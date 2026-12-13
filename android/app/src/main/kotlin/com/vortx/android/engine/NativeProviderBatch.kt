@@ -47,7 +47,9 @@ internal class NativeProviderResultBudget(private val limit: Long = NATIVE_RESOU
                 group
             }
         }
-    })
+    }).also { admitted ->
+        if (page.rowCounts != null && admitted.groups == page.groups) admitted.rowCounts = page.rowCounts
+    }
 }
 
 /** Ten independent host calls at most: eight streams and two metadata, each queue admitted in registry order.

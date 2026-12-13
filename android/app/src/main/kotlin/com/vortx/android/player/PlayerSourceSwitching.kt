@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.engine.withBingeTransport
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.model.Episode
@@ -82,16 +83,21 @@ internal data class PendingPlayerSourceSwitch(
     val automatic: Boolean = false,
 ) {
     val sourceHandle: String = playerSourceHandle(source)
+    val providerGesture = if (automatic) null else captureProviderGesture()
 }
 
 internal data class PendingPlayerEpisodeSwitch(
     val authority: PlayerSourceSwitchAuthority,
     val episode: Episode,
     val automatic: Boolean = false,
+    val retry: Boolean = false,
+    val providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
 )
 
 /** A shell's Up Next request enters the same pending/accepted host state as an episode-menu pick. */
-data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false)
+data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false) {
+    internal val providerGesture = if (automatic) null else captureProviderGesture()
+}
 
 /**
  * Invalidated with the producing ViewModel. This prevents a resolution returned by an obsolete ViewModel
@@ -153,7 +159,8 @@ class PlayerSourceSwitchResolution internal constructor(
                 // Keep an uninstalled resource pending, but block duplicate/reentrant commit callbacks.
                 accepting = true
                 try {
-                    if (!commitGate.isValid() || !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent()) {
+                    if (!commitGate.isValid() || !playable.providerIsCurrent() ||
+                        !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent()) {
                         discard()
                         return@synchronized false
                     }
@@ -411,9 +418,11 @@ internal fun beginPlayerEpisodeSwitch(
     episode: Episode,
     authority: PlayerSourceSwitchAuthority,
     automatic: Boolean = false,
+    retry: Boolean = false,
+    providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
 ): PlayerSourceSwitchState = state.copy(
     pendingSwitch = null,
-    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic),
+    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture),
     errorMessage = null,
 )
 
@@ -541,11 +550,13 @@ internal fun acceptedEpisodeReplacement(
     null
 }
 
-internal fun Playable.isBingeEpisode(): Boolean =
-    mediaRef?.isSeries == true || playbackContext?.type == "series" || bingeQualityFloor != null
+/** A label or a resolution by itself cannot prove which release the viewer watched. */
+internal fun StreamSource.sameAutomaticRelease(candidate: StreamSource): Boolean =
+    addon.isNotBlank() && addon == candidate.addon && !bingeGroup.isNullOrBlank() && bingeGroup == candidate.bingeGroup
 
 internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean {
     val current = currentSource ?: return false
+    if (!current.sameAutomaticRelease(candidate)) return false
     val preference = SeriesSourceSticky.Preference(
         current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
     )
@@ -571,7 +582,7 @@ internal fun completePlayerSourceSwitch(
     }
     return result.fold(
         onSuccess = { resolution ->
-            val incompatible = pending.automatic && state.playable.isBingeEpisode() && (
+            val incompatible = pending.automatic && (
                 (!state.playable.isTorrent && resolution.playable.isTorrent) ||
                     !state.admitsAutomaticSource(pending.source)
                 )
@@ -586,8 +597,13 @@ internal fun completePlayerSourceSwitch(
                 val replacement = resolution.playable
                     .atSourceSwitchPosition(latestPositionMs)
                     .copy(
-                        userForcedSource = !pending.automatic || resolution.playable.userForcedSource,
-                        bingeQualityFloor = if (pending.automatic) state.playable.bingeQualityFloor else null,
+                        userForcedSource = !pending.automatic,
+                        bingeQualityFloor = if (pending.automatic) {
+                            resolution.playable.bingeQualityFloor ?: state.playable.bingeQualityFloor
+                        } else null,
+                        bingeMeasuredHeight = if (pending.automatic) {
+                            resolution.playable.bingeMeasuredHeight ?: state.playable.bingeMeasuredHeight
+                        } else null,
                     )
                 PlayerSourceSwitchCompletion(
                     state = state.copy(
@@ -653,14 +669,15 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
     val resolutionContext = currentCoroutineContext()
     val result = try {
         val state = currentState()
-        val binge = pending.automatic && state.playable.isBingeEpisode()
+        val binge = pending.automatic
         if (binge && !state.admitsAutomaticSource(pending.source)) {
             Result.failure(IllegalStateException("Choose another source to continue."))
         } else {
             withBingeTransport(binge && !state.playable.isTorrent) { resolver(pending.source) }
         }
     } catch (cancelled: CancellationException) {
-        throw cancelled
+        resolutionContext.ensureActive()
+        Result.failure(IllegalStateException("Choose another source to continue."))
     } catch (error: Throwable) {
         Result.failure(error)
     }
@@ -713,7 +730,8 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
     val result = try {
         resolver(pending.episode)
     } catch (cancelled: CancellationException) {
-        throw cancelled
+        resolutionContext.ensureActive()
+        Result.failure(IllegalStateException("Choose another source to continue."))
     } catch (error: Throwable) {
         Result.failure(error)
     }

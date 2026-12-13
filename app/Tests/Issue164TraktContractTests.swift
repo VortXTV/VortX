@@ -524,7 +524,8 @@ struct Issue164TraktContractTests {
             from: "private struct iOSCWProducerProvenance: @unchecked Sendable",
             to: "struct iOSHomeView: View"
         )
-        require(iosContinueWatchingProvenance.contains("case .local:")
+        require(iosContinueWatchingProvenance.contains("guard intent.isCurrent() else { return false }")
+                    && iosContinueWatchingProvenance.contains("case .local:")
                     && iosContinueWatchingProvenance.contains("return traktSessionID == nil")
                     && iosContinueWatchingProvenance.contains("case .trakt:")
                     && iosContinueWatchingProvenance.contains(
@@ -574,18 +575,40 @@ struct Issue164TraktContractTests {
             from: "private func handleContinueWatchingTap(",
             to: "private func cwDetailTarget("
         )
+        // The local download check may re-read the rendered rail solely to validate the same
+        // intent and target. The tap, launch and fallback must retain the original producer.
         require(iosContinueWatchingTap.contains("provenance: iOSCWProducerProvenance")
                     && appearsInOrder(in: iosContinueWatchingTap, [
-                    "guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID)",
-                    "Task {",
-                    "expectedTraktSession: provenance.traktSessionID",
-                    "guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID)",
+                    "guard provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID) else { return }",
+                    "let requestID = UUID()",
+                    "continueWatchingRequestID = requestID",
+                    "let start = iOSContinueWatchingStart(for: item, profiles: profiles)",
+                    "let stillCurrent: @MainActor () -> Bool = {",
+                    "!Task.isCancelled && continueWatchingRequestID == requestID",
+                    "&& start.isCurrent(profiles: profiles, playerPresented: player != nil)",
+                    "&& provenance.isCurrent(traktSessionID: TraktAuth.storedSessionID)",
+                    "Task { @MainActor in",
+                    "guard stillCurrent() else { return }",
+                    "let launch = await iOSDirectResume(",
+                    "expectedTraktSession: provenance.traktSessionID,",
+                    "isCurrentLocalDownloadTarget: { target in",
+                    "guard provenance.source == .local else { return false }",
+                    "let rendered = continueWatchingRenderSnapshot",
+                    "return rendered.provenance.intent == provenance.intent",
+                    "&& rendered.items.contains { $0.offlineDownloadTarget == target }",
+                    "&& localItems.contains { DownloadedContinueWatchingTarget(item: $0) == target }",
+                    "stillCurrent: stillCurrent",
+                    "guard stillCurrent() else { return }",
+                    "if let launch {",
                     "player = launch",
                     "resumeHoardTask?.cancel()",
+                    "await SourceIndexClient.hoardResumedGroupsAfterPlayback(",
                     "cwDetailTarget(for: item, provenance: provenance)"
                 ])
                     && !iosContinueWatchingTap.contains("continueWatchingSelection")
-                    && !iosContinueWatchingTap.contains("continueWatchingRenderSnapshot"),
+                    && !iosContinueWatchingTap.contains("continueWatchingSnapshot")
+                    && !iosContinueWatchingTap.contains("cachedContinueWatching")
+                    && occurrences(of: "continueWatchingRenderSnapshot", in: iosContinueWatchingTap) == 1,
                 "iOS stale A cards must fail before launch, fallback, or hoard after local/B replaces A")
         let iosCapturedFallback = segment(
             in: iosHome,

@@ -10,16 +10,28 @@ private val knownAudioLanguageCodes: Set<String> = Locale.getISOLanguages().toSe
         setOf("fre", "ger", "chi", "dut", "gre", "cze", "rum", "slo", "per", "ice", "mac", "alb", "arm", "geo", "baq", "wel", "may", "bur", "fil", "pob", "scc", "scr")
 }
 
+/** A decoder can clear its duration when retiring a file. A new file starts with a fresh PlayerState. */
+internal fun PlayerState.observedDurationMs(sampleMs: Long): Long =
+    if (sampleMs > 0L) sampleMs else durationMs
+
 internal fun isJunkPlayerDuration(durationMs: Long, playable: Playable): Boolean {
-    if (playable.isTrailer || durationMs <= 0L) return false
+    if (playable.isLive || playable.isTrailer || durationMs <= 0L) return false
     return durationMs < minimumPlausibleRuntimeMs(playable)
 }
 
 internal fun isJunkPlayerEof(positionMs: Long, durationMs: Long, playable: Playable): Boolean {
-    if (playable.isTrailer) return false
+    if (playable.isLive || playable.isTrailer) return false
     val minimum = minimumPlausibleRuntimeMs(playable)
-    return positionMs < minimum && (playable.expectedDurationMs > 0L || durationMs < minimum)
+    if (durationMs <= 0L) return positionMs < minimum
+    if (durationMs < minimum) return true
+    // Match Apple's PlaybackCompletionEvidence against the actual cut, even when metadata is absent.
+    val tailMs = (durationMs / 100L).coerceIn(2_000L, 30_000L)
+    return positionMs < durationMs - tailMs
 }
+
+/** Manual selections can exit before a mismatch verdict. Back at the same position is still valid. */
+internal fun PlayerState.isRejectedPlayerEnd(playable: Playable): Boolean =
+    hasEnded && isJunkPlayerEof(positionMs, durationMs, playable)
 
 private fun minimumPlausibleRuntimeMs(playable: Playable): Long {
     val expected = playable.expectedDurationMs
@@ -31,7 +43,54 @@ private fun minimumPlausibleRuntimeMs(playable: Playable): Long {
 
 /** Local, cast, and exit writes use the same ratio-poisoning policy, even for a manually chosen file. */
 internal fun canReportPlayerProgress(playable: Playable, positionMs: Long, durationMs: Long): Boolean =
-    !playable.isTrailer && positionMs >= 0L && durationMs > 0L && !isJunkPlayerDuration(durationMs, playable)
+    !playable.isTrailer && positionMs >= 0L && durationMs > 0L && durationMs >= minimumPlausibleRuntimeMs(playable)
+
+internal enum class MountedAudioVerdict { PENDING, ACCEPTED, WRONG, UNVERIFIED }
+
+internal fun Playable.requiredPlaybackAudio(localSession: Boolean): PlaybackAudioIntent? =
+    inheritedAudioIntent?.takeUnless { localSession || isTrailer || isLive || userForcedSource }
+
+/** Manual navigation can reuse an explicit track preference, but never requires a particular inventory. */
+internal fun Playable.preferredPlaybackAudio(selected: PlaybackAudioIntent?, localSession: Boolean): PlaybackAudioIntent? =
+    selected?.takeUnless { localSession || isLive || isTrailer || inheritedAudioIntent != null }
+
+/** A clock sample belongs to one mounted revision. A real backward seek replaces the previous sample. */
+internal class AdmittedPlayerPosition(private val playable: Playable) {
+    var positionMs: Long = playable.startPositionMs.coerceAtLeast(0L)
+        private set
+
+    fun observe(state: PlayerState, pending: Boolean, terminal: Boolean, required: PlaybackAudioIntent?) {
+        if (pending || terminal || state.hasError || state.hasEnded || state.engineFallbackReason != null ||
+            state.startupEvidence == PlaybackStartupEvidence.AWAITING ||
+            !canReportPlayerProgress(playable, state.positionMs, state.durationMs)) return
+        // Inventory changes can arrive before the asynchronous audio verdict is reflected in the UI.
+        if (required != null && inheritedAudioDecision(required, state.audioTracks).verdict != MountedAudioVerdict.ACCEPTED) return
+        positionMs = state.positionMs
+    }
+}
+
+internal data class InheritedAudioDecision(val matches: List<PlayerTrack>, val verdict: MountedAudioVerdict)
+
+internal fun isKnownAudioLanguage(value: String?): Boolean =
+    value?.trim()?.lowercase().orEmpty().substringBefore('-').substringBefore('_') in knownAudioLanguageCodes
+
+private fun PlayerTrack.hasKnownAudioLanguage(): Boolean = isKnownAudioLanguage(lang)
+
+/** A matching row is a selection opportunity. Only the engine's selected row confirms the handoff. */
+internal fun inheritedAudioDecision(intent: PlaybackAudioIntent, tracks: List<PlayerTrack>): InheritedAudioDecision {
+    val labelled = tracks.filter { it.hasKnownAudioLanguage() }
+    val matches = intent.matchingTracks(labelled)
+    val selected = tracks.filter { it.selected }
+    val current = selected.singleOrNull()
+    val verdict = when {
+        intent.language == null || selected.size > 1 -> MountedAudioVerdict.UNVERIFIED
+        current != null && current in matches -> MountedAudioVerdict.ACCEPTED
+        current != null && current in labelled -> MountedAudioVerdict.WRONG
+        labelled.isNotEmpty() && labelled.size == tracks.size && matches.isEmpty() -> MountedAudioVerdict.WRONG
+        else -> MountedAudioVerdict.UNVERIFIED
+    }
+    return InheritedAudioDecision(matches, verdict)
+}
 
 /** Unknown/unlabelled audio is not evidence of a wrong file. This verdict uses mounted tracks, never filenames. */
 internal fun knownWrongAutomaticAudio(
@@ -41,10 +100,7 @@ internal fun knownWrongAutomaticAudio(
     if (manualAudio || manualSource || tracks.isEmpty()) return false
     val wanted = if (matchAudioSub) preferences.subtitleLanguages else preferences.audioLanguages
     if (wanted.isEmpty()) return false
-    if (tracks.any { track ->
-        val language = track.lang?.trim()?.lowercase().orEmpty()
-        language.substringBefore('-').substringBefore('_') !in knownAudioLanguageCodes
-    }) return false
+    if (tracks.any { !it.hasKnownAudioLanguage() }) return false
     return TrackSelector.select(tracks, emptyList(), preferences, matchAudioSub).audioId == null
 }
 

@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.model.SourceInstallation
+
 import com.vortx.android.downloads.playableDownloadResumeMs
 import com.vortx.android.downloads.DownloadedPlaybackPolicy
 import com.vortx.android.downloads.DownloadedPolicyWitness
@@ -194,6 +196,9 @@ internal class NativeCatalogRepository(
                                     val items: List<MetaItem>, val count: Int)
     private data class Playing(val token: PlaybackSessionToken, val owner: VortxNativeOwner, val context: PlaybackContext)
     private var discoverPage: DiscoverPage? = null
+    // Scoped to the native owner revision. Registry edits retire this revision even on remove/reinstall.
+    private var installationOwner: VortxNativeOwner? = null
+    private val installations = mutableMapOf<String, SourceInstallation>()
     private data class HomePage(val owner: VortxNativeOwner, val spec: CatalogSpec, val catalog: Catalog, val count: Int)
     private val homePages = linkedMapOf<String, HomePage>()
     private val homePageChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -259,6 +264,8 @@ internal class NativeCatalogRepository(
         val prepared: Boolean,
     ) : SourcePreparation {
         val addons = registry(read)
+        // Debugger-only aggregate for this accepted source request. Never used to select a source.
+        var streamRowCounts: NativeStreamRows.Counts? = null
         // Capture nullable scope before any provider suspension; never retarget an absent participant.
         val indexerScope = nzbSourceAggregator?.captureNativeScope(read.owner)
         private var poolAuthorization: com.vortx.android.singularity.SourceIndexAuthorization? = null
@@ -376,6 +383,7 @@ internal class NativeCatalogRepository(
         override fun close() {
             synchronized(this@NativeCatalogRepository) {
                 if (adopted || closed) return
+                streamRowCounts = null
                 closed = true
                 resolutionSequence.incrementAndGet()
             }
@@ -1036,7 +1044,7 @@ internal class NativeCatalogRepository(
         val metaRequest = VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id)
         val legs = addons.map { NativeProviderLeg(metaRequest, it) } + addons.map { NativeProviderLeg(stream, it) }
         val coroutine = currentCoroutineContext()
-        val tokens = mutableMapOf<Pair<String, String>, String>()
+        val tokens = mutableMapOf<List<Any?>, String>()
         var initializedBindings = false
         var lastUpdate = NativeProviderUpdate(emptyList(), 0, legs.size)
         var lastTicket: java.util.UUID? = null
@@ -1082,6 +1090,12 @@ internal class NativeCatalogRepository(
             val groups = if (parental(read)) combined.map { group -> group.copy(streams = group.streams.filter {
                 StreamRanking.passesUserFilters(it, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(isKids = true))
             }) } else combined
+            if (terminal && NativeStreamRows.enabled()) {
+                val counts = NativeStreamRows.total(update.pages, stream, addons)
+                synchronized(this@NativeCatalogRepository) {
+                    if (coroutine.isActive && !context.closed && NativeStreamRows.enabled()) context.streamRowCounts = counts
+                }
+            }
             if (terminal && groups.none { it.streams.isNotEmpty() } && addons.isNotEmpty()) {
                 check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) { "Native resources unavailable" }
             }
@@ -1095,24 +1109,34 @@ internal class NativeCatalogRepository(
                     }
                     initializedBindings = true
                 }
-                groups.map { group -> group.copy(streams = group.streams.map { source ->
-                    // A later partial must not revoke the source token already being resolved.
-                    val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
-                        requireNotNull(pooled?.binding(source)) { "Unadmitted pooled source" } else null
-                    val tokenKey = if (poolBinding != null) "repository-pool" to source.id else source.addon to source.id
-                    val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
-                    val playbackContext = PlaybackContext(
-                        PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
-                        selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
-                        PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
-                    val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding) }
-                    if (poolBinding != null) context.poolTokens += token
-                    check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
-                    // Metadata may arrive after this stream. Enrich the stable binding, never replace its
-                    // admission identity or revoke a resolver that already captured that exact object.
-                    if (detail != null) binding.context = playbackContext
-                    source.copy(nativePlaybackToken = token)
-                }) }
+                if (installationOwner != read.owner) {
+                    installationOwner = read.owner
+                    installations.clear()
+                }
+                groups.map { group ->
+                    val installation = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
+                        ?.let { installations.getOrPut(it.id) { SourceInstallation() } }
+                    group.copy(streams = group.streams.map { source ->
+                        // A later partial must not revoke the source token already being resolved.
+                        val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
+                            requireNotNull(pooled?.binding(source)) { "Unadmitted pooled source" } else null
+                        val tokenKey = if (poolBinding != null) listOf("repository-pool", source.id)
+                        else listOf(installation, source.addon, source.id, source.fileIdx, source.fileMustInclude,
+                            source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash)
+                        val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
+                        val playbackContext = PlaybackContext(
+                            PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
+                            selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
+                            PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
+                        val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding) }
+                        if (poolBinding != null) context.poolTokens += token
+                        check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
+                        // Metadata may arrive after this stream. Enrich the stable binding, never replace its
+                        // admission identity or revoke a resolver that already captured that exact object.
+                        if (detail != null) binding.context = playbackContext
+                        source.copy(nativePlaybackToken = token, sourceInstallation = installation)
+                    })
+                }
             }
             val authorization = context.poolAdmission()
             synchronized(this@NativeCatalogRepository) {
@@ -1123,7 +1147,7 @@ internal class NativeCatalogRepository(
                 }
                 val target = context.poolTarget
                 val sourceIndex = sourceIndexSource
-                if (target != null && authorization != null && sourceIndex != null && rawGroups.isNotEmpty()) {
+                if (!context.prepared && target != null && authorization != null && sourceIndex != null && rawGroups.isNotEmpty()) {
                     context.hoardPending = com.vortx.android.singularity.SourceIndexClient.descriptors(rawGroups)
                     if (context.hoardJob?.isActive != true) {
                         val nextWorker = sourceIndex.launch(start = CoroutineStart.LAZY) {
@@ -1796,13 +1820,14 @@ internal class NativeCatalogRepository(
             }
         }
         session.owned(read.owner) { requireCurrent() }
+        val sourceCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } }
         val playable = try {
-            playbackResolver.resolve(source, episode,
-                isCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } },
-                // A handed-off lease outlives its resolve Job and later source loads/prewarm.
-                // Its durable account/profile/binding authority is the exact captured native owner.
-                playbackIsCurrent = { try { sessionProvider() === session && session.accepts(read.owner) } catch (_: Exception) { false } },
-                permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
+            com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
+                playbackResolver.resolve(source, episode, isCurrent = sourceCurrent,
+                    // A handed-off lease outlives its resolve Job and subsequent source loads.
+                    playbackIsCurrent = NativePlaybackLifetime(sessionProvider, session, read.owner),
+                    permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
+            }
         } catch (cancelled: CancellationException) {
             // Resolver retirement is a handled stale selection, not cancellation of its caller.
             // A genuinely cancelled caller or a still-current resolver cancellation stays terminal.
@@ -1812,6 +1837,7 @@ internal class NativeCatalogRepository(
         }
         try {
             currentCoroutineContext().ensureActive()
+            check(playable.providerIsCurrent()) { "Provider changed" }
             return session.owned(read.owner) {
                 requireCurrent()
                 if (binding == null) playable else {

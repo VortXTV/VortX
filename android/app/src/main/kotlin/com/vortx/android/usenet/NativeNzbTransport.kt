@@ -1,6 +1,9 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.engine.VortxServer
+import com.vortx.android.engine.OHJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
@@ -36,7 +39,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal class NativeNzbPlayback(val url: String, val lease: AutoCloseable, val isLocal: Boolean = true) {
+internal class NativeNzbPlayback(val url: String, val lease: AutoCloseable, val isLocal: Boolean = true,
+    val localAdmission: (() -> Boolean)? = null) {
     override fun toString(): String = "NativeNzbPlayback(<local lease>)"
 }
 
@@ -50,6 +54,7 @@ internal class NativeNzbTransport(
         .callTimeout(40, TimeUnit.SECONDS).build(),
     /** How much of a release the engine may download ahead to disk (null: leave the engine default). */
     private val diskAllowance: () -> Long? = { null },
+    private val segmentHealthEnabled: () -> Boolean = { RemoteConfig.isFeatureOn("usenetSegmentHealth", false) },
 ) {
     private val client = client.newBuilder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
     /**
@@ -117,13 +122,16 @@ internal class NativeNzbTransport(
         onRelease: ((ReleaseReport) -> Unit)? = null,
         isCurrent: () -> Boolean,
     ): NativeNzbPlayback {
+        if (VortxServer.protectedTrial) throw NativeNzbRouting.ControlUnavailable()
         require(timeoutMs > 0) { "Invalid NZB deadline" }
         val urls = NativeNzbInputs.mirrors(null, mirrors)
-        val providers = NativeNzbInputs.servers(servers)
+        val providers = NativeNzbInputs.eligibleServers(servers)
+        require(providers.size == servers.size) { "NNTP credentials require TLS" }
         require(urls.isNotEmpty() && providers.isNotEmpty()) { "NZB transport inputs are missing" }
         val payload = selection.appendTo(JSONObject().put("servers", JSONArray(providers)).put("nzbUrls", JSONArray(urls)))
         val admission = { isCurrent() && (playbackIsCurrent?.invoke() ?: true) }
         var operation: Operation? = null
+        var missingParts: Int? = null
         try {
             // Keep the operation lease even if withContext discards a late return on cancellation.
             return withTimeout(timeoutMs) {
@@ -141,6 +149,8 @@ internal class NativeNzbTransport(
                     checkCurrent(admission)
                     val owned = Operation(base, UUID.randomUUID().toString(), playbackIsCurrent ?: isCurrent).also { operation = it }
                     payload.put("operationId", owned.id)
+                    val requestHealth = segmentHealthEnabled() && advertisesSegmentHealth(capability.second)
+                    if (requestHealth) payload.put("segmentHealth", true)
                     val response = request(Request.Builder().url("$base/nzb/create")
                         .post(payload.toString().toRequestBody("application/json".toMediaType())).build(), timeoutMs)
                     releaseSink?.let { sink -> runCatching { sink(releaseReport(response.first, response.second)) } }
@@ -159,8 +169,16 @@ internal class NativeNzbTransport(
                     // Rust keys are opaque random lowercase hex. Never accept another URL or path from the response.
                     if (key == null || !key.matches(Regex("[a-f0-9]{32}"))) throw unavailable("invalid_key")
                     DiagnosticsLog.log("usenet", "native_create result=ready servers=${providers.size} mirrors=${urls.size}")
+                    if (requestHealth) missingParts = selectedMissingParts(response.second)
                     checkCurrent(admission)
                     NativeNzbPlayback("$base/nzb/stream?key=$key", owned)
+                }
+            }.also {
+                // Publish only after a successful return through both cancellation boundaries.
+                val count = missingParts
+                if (count != null && segmentHealthEnabled() && admission() &&
+                    currentCoroutineContext().isActive && operation?.isOpen == true) {
+                    DiagnosticsLog.log("usenet", "selected_media missingParts=$count")
                 }
             }
         } catch (_: TimeoutCancellationException) {
@@ -192,6 +210,7 @@ internal class NativeNzbTransport(
     suspend fun lookUpReleaseOutcomes(base: String, lookup: OutcomeLookup): UsenetOutcomeEngine.Answer =
         withContext(Dispatchers.IO) {
             try {
+                if (VortxServer.protectedTrial || lookup.servers.isEmpty()) return@withContext UsenetOutcomeEngine.Answer.Unreachable
                 val origin = localBase(base)
                 val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
                 if (capability.first != 200) return@withContext UsenetOutcomeEngine.Answer.Unreachable
@@ -210,6 +229,7 @@ internal class NativeNzbTransport(
     /** Asks the local engine at [base] to forget every release it remembers; true when it did (204). */
     suspend fun forgetReleaseOutcomes(base: String): Boolean = withContext(Dispatchers.IO) {
         try {
+            if (VortxServer.protectedTrial) return@withContext false
             val origin = localBase(base)
             val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
             if (capability.first != 200 || !advertisesReleaseOutcomes(capability.second)) return@withContext false
@@ -230,6 +250,7 @@ internal class NativeNzbTransport(
     private inner class Operation(private val base: String, val id: String,
         playbackIsCurrent: () -> Boolean) : AutoCloseable {
         private val closed = AtomicBoolean(false)
+        val isOpen: Boolean get() = !closed.get()
         private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         init {
             liveOperations += this
@@ -320,6 +341,10 @@ internal class NativeNzbTransport(
         private val liveOperations: MutableSet<AutoCloseable> = ConcurrentHashMap.newKeySet()
         /** Every cancel still on its way to the engine: done once the engine took it or the third try failed. */
         private val cancelsInFlight: MutableSet<CompletableDeferred<Unit>> = ConcurrentHashMap.newKeySet()
+        // A ConcurrentHashMap key may disappear between size and iterator.next() in toList's singleton
+        // shortcut. ArrayList uses the concurrent collection's toArray snapshot instead.
+        internal fun <T> operationSnapshot(active: Set<T>): List<T> = ArrayList(active)
+
         /** Three tries of five seconds each, and a little more. */
         private const val CANCEL_SETTLE_MS = 16_000L
 
@@ -328,7 +353,7 @@ internal class NativeNzbTransport(
          * being prepared alike, so nothing the previous owner started keeps running.
          */
         fun retireAllOperations() {
-            for (operation in liveOperations.toList()) runCatching { operation.close() }
+            for (operation in operationSnapshot(liveOperations)) runCatching { operation.close() }
         }
 
         /**
@@ -336,7 +361,7 @@ internal class NativeNzbTransport(
          * this before it asks the engine to forget.
          */
         suspend fun settleOperationCancels() {
-            withTimeoutOrNull(CANCEL_SETTLE_MS) { for (taken in cancelsInFlight.toList()) taken.await() }
+            withTimeoutOrNull(CANCEL_SETTLE_MS) { for (taken in operationSnapshot(cancelsInFlight)) taken.await() }
         }
 
         /**
@@ -393,7 +418,8 @@ internal class NativeNzbTransport(
             nzbUrls = urls.filter { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= OUTCOME_LINK_BYTES }
                 .distinct().take(OUTCOME_LOOKUP_LIMIT),
             postHashes = postHashes.mapNotNull(UsenetReleaseMemory::validPostHash).distinct().take(OUTCOME_LOOKUP_LIMIT),
-            servers = servers.mapNotNull(::outcomeServer).distinct().take(OUTCOME_LOOKUP_LIMIT),
+            servers = runCatching { NativeNzbInputs.eligibleServers(servers).mapNotNull(::outcomeServer) }
+                .getOrNull()?.takeIf { it.size == servers.size }?.distinct().orEmpty(),
         )
 
         /**
@@ -403,7 +429,7 @@ internal class NativeNzbTransport(
         fun outcomeServer(raw: String): String? {
             val uri = runCatching { URI(raw) }.getOrNull() ?: return null
             val scheme = uri.scheme?.lowercase() ?: return null
-            if (scheme != "nntp" && scheme != "nntps") return null
+            if (scheme != "nntps" && (scheme != "nntp" || uri.rawUserInfo != null)) return null
             val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
             if (uri.rawQuery != null || uri.rawFragment != null) return null
             val port = if (uri.port == -1) (if (scheme == "nntps") 563 else 119) else uri.port
@@ -453,6 +479,19 @@ internal class NativeNzbTransport(
                 posts = (0 until posts.length()).map { releaseOutcome(posts.opt(it), fromPosts = true) },
             )
         }
+
+        /** Optional, versioned evidence. Keep JSON types and duplicate keys visible to validation. */
+        private fun advertisesSegmentHealth(raw: String): Boolean = runCatching {
+            OHJson.integer(OHJson.Obj(raw.toByteArray()).raw("segmentHealth")) == 1L
+        }.getOrDefault(false)
+
+        internal fun selectedMissingParts(raw: String): Int? = runCatching {
+            val response = OHJson.Obj(raw.toByteArray())
+            if ("error" in response.keys) return@runCatching null
+            val health = response.obj("segmentHealth")
+            if (health.keys != setOf("missingParts")) return@runCatching null
+            OHJson.integer(health.raw("missingParts")).takeIf { it in 1L..Int.MAX_VALUE }?.toInt()
+        }.getOrNull()
 
         fun advertisesDiskPreload(raw: String): Boolean =
             runCatching { JSONObject(raw).optBoolean("diskPreload", false) }.getOrDefault(false)

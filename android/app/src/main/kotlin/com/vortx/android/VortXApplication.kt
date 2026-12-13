@@ -310,7 +310,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             read?.let { com.vortx.android.usenet.NativeNzbInputs.lookupServers(it.servers.servers) }.orEmpty()
         }
         com.vortx.android.usenet.UsenetOutcomeLookups.install(
-            com.vortx.android.usenet.UsenetOutcomeLookups(memory, engine, servers, boundary = applicationScope))
+            com.vortx.android.usenet.UsenetOutcomeLookups(memory, engine, servers, boundary = applicationScope,
+                protectedRuntime = com.vortx.android.engine.VortxServer.protectedRuntime))
     }
 
     /// Warm the media-server store from disk at process start (idempotent), so a Plex/Jellyfin/Emby server
@@ -338,6 +339,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // Fail closed until the encrypted session store has produced a definitive account or sign-out.
         // This process-wide binding precedes every lazy repository, resolver, and settings consumer.
         DebridKeys.bindAccountOwnerSource { DebridAccountOwnerState.UnknownOrUnavailable }
+        com.vortx.android.engine.VortxServer.installProtectedTrial(this)
         DebridKeys.bindUsenetOwnerAdmission(null)
         // Stand up the multi-profile core once, before anything touches the engine (the engine session is
         // built lazily on first catalog/auth access, after this). ProfileStore.init makes

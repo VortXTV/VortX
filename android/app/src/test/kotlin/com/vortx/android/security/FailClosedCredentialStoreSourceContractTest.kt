@@ -77,6 +77,12 @@ class FailClosedCredentialStoreSourceContractTest {
     fun historicalAndAlternateDeletionMutationsTurnTheContractRed() {
         val source = readStoreSource()
         val mutations = listOf(
+            source + "\nprivate val outsideGate = checkNotNull(encryptedPrefs).all\n",
+            source.replace("gate.open({ raw.all }", "gate.open({ raw.edit().clear().commit(); raw.all }"),
+            source.replace("openEncryptedPreferences(), raw, gate", "raw, raw, gate"),
+            source.replace("checkNotNull(encryptedPrefs).all", "checkNotNull(encryptedPrefs).edit().apply(); emptyMap()"),
+            source + "\nprivate val rawAlias = raw\n",
+            source + "\nprivate val rawEditor = encryptedPrefs?.edit()\n",
             source + "\nfun historicalOpenFailureMutant() = appContext.deleteSharedPreferences(encryptedFileName)\n",
             source + "\nfun historicalClearFailureMutant() { appContext.deleteSharedPreferences(encryptedFileName) }\n",
             source.replace(
@@ -99,6 +105,7 @@ class FailClosedCredentialStoreSourceContractTest {
         )
 
         mutations.forEachIndexed { index, mutation ->
+            assertFalse("Deletion mutation $index did not change the fixture", mutation == source)
             assertTrue(
                 "Deletion mutation $index escaped the source contract",
                 deletionContractViolations(mutation).isNotEmpty(),
@@ -115,12 +122,31 @@ class FailClosedCredentialStoreSourceContractTest {
             add("Only appContext.deleteSharedPreferences(legacyPlainFileName) may delete preferences")
         }
 
+        // Restore inspects ciphertext through a lazy, read-only handle. The actual
+        // credential backend must still open the encrypted wrapper, never that handle.
+        val restoreReader = Regex(
+            """val raw by lazy \{ appContext\.getSharedPreferences\(encryptedFileName, Context\.MODE_PRIVATE\) \}\s+""" +
+                """gate\.open\(\{ raw\.all \}, RestoreCredentialBacking::authenticateKeysets\) \{\s+""" +
+                """SharedPreferencesCredentialBackend\(openEncryptedPreferences\(\), raw, gate\)\s+\}""",
+        )
+        val inspect = "restoreGate?.inspect({ checkNotNull(encryptedPrefs).all }, RestoreCredentialBacking::authenticateKeysets)"
+        val beforeWrite = "gate.write(\n            { checkNotNull(encryptedPrefs).all }, { prefs.getString(RESTORE_SOURCE_GENERATION, null) },"
+        val otherReaderUses = source.replace(restoreReader, "")
+            .replace("private val encryptedPrefs: SharedPreferences? = null,", "")
+            .replace(inspect, "").replace(beforeWrite, "")
+            .lineSequence().filterNot { it.trimStart().startsWith("//") }
+        if (restoreReader.findAll(source).count() != 1 || !source.contains(inspect) || !source.contains(beforeWrite) ||
+            otherReaderUses.any { Regex("""\b(raw|encryptedPrefs)\b""").containsMatchIn(it) }
+        ) {
+            add("The raw restore handle may only inspect ciphertext through the restore gate")
+        }
+
         val preferenceOpenReferences = Regex("""\bgetSharedPreferences\b""").findAll(source).count()
         val allowedPreferenceOpens = Regex(
             """appContext\s*\.\s*getSharedPreferences\s*\(\s*legacyPlainFileName\s*,\s*Context\.MODE_PRIVATE\s*\)""",
         ).findAll(source).count()
-        if (preferenceOpenReferences != 1 || allowedPreferenceOpens != 1) {
-            add("Only the legacy plaintext preference file may be opened directly")
+        if (preferenceOpenReferences != 2 || allowedPreferenceOpens != 1) {
+            add("Only legacy purge and the single gated restore inspection may open preferences directly")
         }
 
         val editorClearCalls = Regex("""\.\s*clear\s*\(""").findAll(source).count()

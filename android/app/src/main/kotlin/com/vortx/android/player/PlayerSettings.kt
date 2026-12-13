@@ -428,6 +428,7 @@ object DiskCacheSetting {
 
     fun setStoredBytes(context: Context, bytes: Long) {
         prefs(context).edit().putLong(KEY, bytes).apply()
+        com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
     }
 
     fun isOff(context: Context): Boolean = storedBytes(context) == 0L

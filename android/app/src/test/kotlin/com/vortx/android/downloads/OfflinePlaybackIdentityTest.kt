@@ -73,9 +73,11 @@ class OfflinePlaybackIdentityTest {
     fun `downloaded early EOF cannot open a successor despite a healthy advertised duration`() {
         val playable = episodeRecord().localPlayable("file:///fixture.mp4", PlaybackContext.Owner("local", true))
         val early = PlayerState(positionMs = 10_000L, durationMs = 2_400_000L, hasEnded = true)
-        val credits = early.copy(positionMs = 2_160_000L)
+        val credits = early.copy(positionMs = 2_376_000L)
         assertFalse(isDownloadedNaturalCompletion(playable, early))
         assertFalse(isDownloadedNaturalCompletion(playable, credits.copy(positionMs = 2_150_000L)))
+        assertFalse(isDownloadedNaturalCompletion(playable, credits.copy(positionMs = 2_160_000L)))
+        assertFalse(isDownloadedNaturalCompletion(playable, credits.copy(positionMs = 2_375_999L)))
         assertTrue(isDownloadedNaturalCompletion(playable, credits))
         assertFalse(isDownloadedNaturalCompletion(playable, credits.copy(hasEnded = false)))
         assertFalse(isDownloadedNaturalCompletion(playable, credits.copy(hasError = true)))

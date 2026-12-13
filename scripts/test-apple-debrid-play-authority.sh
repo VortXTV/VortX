@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p app/build
+dir=$(mktemp -d app/build/play-authority.XXXXXX)
+source_file=app/SourcesShared/DebridResolver.swift
+# Keep transport completely in memory: even an unexpected endpoint cannot escape the fixture.
+{
+  printf '%s\n' 'import Foundation' 'import CryptoKit'
+  for type in 'enum DebridQuery' 'struct DebridFile' 'struct DebridEpisode' 'enum DebridError' \
+              'struct DebridLibraryItem' 'protocol DebridResolving' 'extension DebridResolving' \
+              'enum DebridSubmissionReceipt' 'enum DebridResolve' 'actor TorBoxResolver' \
+              'actor RealDebridResolver' 'actor AllDebridResolver' 'actor PremiumizeResolver' 'enum DebridForm' 'enum DebridHTTP' 'private extension Array'; do
+    sed -n "/^$type[ :{]/,/^}/p" "$source_file"
+  done | sed 's/session: URLSession/session: FixtureTransport/g'
+  printf '%s\n' 'enum EpisodePlaybackIdentity {'
+  for member in 'struct FileCandidate' 'struct EpisodeNumbers' 'static func provenEpisodeNumbers' \
+                'static func pickFileOffset' 'private static func normalizedFileIdentity' \
+                'private static func episodeMatchScore' 'static func isEpisodicContext' 'static func providerArrayFallbackAllowed'; do
+    sed -n "/^    $member[ (:]/,/^    }/p" app/SourcesShared/CoreModels.swift
+  done
+  printf '%s\n' '}' 'extension DebridCoordinator {'
+  sed -n '/^    enum WatchResolution:/,/^    }/p' "$source_file"
+  printf '%s\n' '    @MainActor'
+  sed -n '/^    func resolveFirstPlayable(/,/^    }/p' "$source_file"
+  sed -n '/^    func reresolve(service:/,/^    }/p' "$source_file"
+  printf '%s\n' '}' '@MainActor'
+  sed -n '/^enum CWResume {/,/^}/p' app/SourcesShared/CoreModels.swift
+} > "$dir/production.swift"
+xcrun swiftc -j 2 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  "$dir/production.swift" app/Tests/DebridPlayAuthorityTests.swift -o "$dir/check"
+printf 'Receipts: %s\n' "$dir"
+"$dir/check" | tee "$dir/runtime.log"

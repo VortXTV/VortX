@@ -26,8 +26,9 @@ struct NextEpisodePreloadPolicyTests {
         transportWarmEligibilityBoundaries()
         creditsPreemptAnInFlightAttempt()
         timedOutAttemptCannotOwnThePolicyForever()
+        expiredSuccessCannotPublishWithoutAnotherTick()
         requestTimeoutMatchesThePoolLease()
-        usenetPreparationIsNotGatedOnTorrentHashes()
+        preloadNeverAuthorizesProviderWork()
         stickyProviderBudgetCoversMeasuredSettlement()
         delayedTorrentPrepareHonorsInvalidation()
         admittedTorrentPrepareIsNotRemoved()
@@ -62,24 +63,38 @@ struct NextEpisodePreloadPolicyTests {
         .init(episodeID: "tt-test:1:2", generation: generation)
     }
 
-    private static func usenetPreparationIsNotGatedOnTorrentHashes() {
-        expect(NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: false, isUsenet: true, hasCachedEpisodeTorrent: false
-        ), "raw NZB preparation reaches local NNTP and cloud fallback without a torrent hash")
-        expect(!NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: false, isUsenet: false, hasCachedEpisodeTorrent: false
-        ), "uncached raw torrents keep their existing no-cloud-preparation gate")
-        expect(NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: false, isUsenet: false, hasCachedEpisodeTorrent: true
-        ), "confirmed cached episode torrents remain eligible")
-        expect(NextEpisodePreloadPolicy.shouldResolveCandidate(
-            hasDirectURL: true, isUsenet: false, hasCachedEpisodeTorrent: false
-        ), "direct episode links remain eligible")
+    private static func preloadNeverAuthorizesProviderWork() {
         do {
-            let player = try String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
-            expect(player.contains("NextEpisodePreloadPolicy.shouldResolveCandidate(")
-                && player.contains("isUsenet: candidate.isUsenet, hasCachedEpisodeTorrent: canResolveCached"),
-                "production tvOS preparation uses the tested Usenet admission policy")
+            let tv = try String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
+            func body(_ signature: String) -> String {
+                guard let start = tv.range(of: signature),
+                      let end = tv.range(of: "\n    }", range: start.upperBound..<tv.endIndex) else { return "" }
+                return String(tv[start.upperBound..<end.lowerBound])
+            }
+            let preload = body("private nonisolated static func resolvePreloadedEpisode(")
+            expect(!preload.isEmpty && !preload.contains("DebridCoordinator")
+                && !preload.contains(".playableURL") && !preload.contains("resolvedPlaybackRef("),
+                "no cached hash, direct link, raw torrent or NZB can open a provider during preload")
+            expect(preload.contains("StreamRanking.rankedCandidates(")
+                && preload.contains("debridCachedHashes: debridCachedHashes")
+                && preload.contains("guard let selection = EpisodePreparationSelection(candidate)")
+                && preload.contains("else { return nil }"),
+                "use the existing cache snapshot for rank and never replace a denied winner")
+            for name in ["warmNextIfReady()", "keepPreparedTorrentWarmIfDue()",
+                         "refreshPreparedTransportIfDue()", "armBingePrefetchIfEligible(position: Double)"] {
+                let text = body("private func " + name)
+                let firstIO = ["PlayerMediaRequestIdentity.warmRequest(", "mpv.armBingePrefetch(",
+                               "preparePreloadedTorrent(", "prepareRemuxTransport("]
+                    .compactMap { text.range(of: $0)?.lowerBound }.min()
+                let gate = text.range(of: "selection.speculativeURL == ")?.lowerBound
+                expect(gate.map { position in firstIO.map { position < $0 } ?? false } ?? false,
+                       "TV checks speculative admission before \(name)")
+            }
+            let prepare = body("private func preloadNextIfNeeded()")
+            expect(prepare.contains("if completion == .ready, let selected"),
+                   "TV publication requires a ready completion, including the deadline check")
+            expect(body("private func play(episode").contains("resolvedPlaybackRef("),
+                   "actual episode playback retains its provider resolver")
         } catch {
             expect(false, "production tvOS preparation source can be read")
         }
@@ -328,6 +343,23 @@ struct NextEpisodePreloadPolicyTests {
         )
         expect(replacement?.sequence != first.sequence,
                "a timed-out attempt is replaced instead of blocking through EOF")
+    }
+
+    private static func expiredSuccessCannotPublishWithoutAnotherTick() {
+        for lateness in [0.0, 0.25] {
+            var policy = NextEpisodePreloadPolicy()
+            let attempt = policy.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+            let completion = policy.complete(attempt, success: true, now: attempt.deadline + lateness)
+            expect(completion != .ready && !policy.isReady(for: target()) && policy.activeAttempt == nil,
+                   "a successful response at or after expiry cannot publish without a replacement tick")
+            expect(policy.evaluate(target: target(), position: 1_000, duration: 2_000,
+                                   now: attempt.deadline + 61) != nil,
+                   "late metadata cannot block the next bounded TV attempt")
+        }
+        var timely = NextEpisodePreloadPolicy()
+        let attempt = timely.evaluate(target: target(), position: 1_000, duration: 2_000, now: 0)!
+        expect(timely.complete(attempt, success: true, now: attempt.deadline - 0.01) == .ready,
+               "metadata completed just before expiry still latches")
     }
 
     private static func requestTimeoutMatchesThePoolLease() {

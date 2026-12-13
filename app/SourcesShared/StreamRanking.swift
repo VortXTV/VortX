@@ -1,4 +1,51 @@
 import Foundation
+import CryptoKit
+
+/// A non-reversible reference scoped to the viewer. Never save a configured transport URL.
+enum PlaybackInstallation {
+    // DevicePlaybackMemory.ownerKey changes before account adoption is published.
+    // Main profile IDs can be reused. Automatic proof belongs to both owners.
+    static func token(for base: String, profile: String) -> String? {
+        guard let account = UserDefaults.standard.string(forKey: "vortx.devicePlaybackMemory.owner"),
+              !account.isEmpty, account != "unclaimed",
+              let canonical = canonicalBase(base, profile: profile) else { return nil }
+        return digest(canonical, namespace: "automatic-v2:" + profile + ":" + account)
+    }
+
+    // Manual pins are intentional preferences, including the app's local sources.
+    // They survive an account boundary and cannot be used as automatic proof.
+    static func pinToken(for base: String, profile: String) -> String? {
+        guard !profile.isEmpty, profile != "default" else { return nil }
+        if let canonical = canonicalBase(base, profile: profile) {
+            return digest(canonical, namespace: "playback-install-v1:" + profile)
+        }
+        let media = "mediaserver:", plugin = "jsplugin:"
+        guard (base.hasPrefix(media) && UUID(uuidString: String(base.dropFirst(media.count))) != nil)
+                || (base.hasPrefix(plugin) && !base.dropFirst(plugin.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                || base == "vortx.torbox.search" || base == "vortx.singularity.sources" else { return nil }
+        return digest(base, namespace: "pin-local-v1:" + profile)
+    }
+
+    private static func canonicalBase(_ base: String, profile: String) -> String? {
+        guard !profile.isEmpty, profile != "default", var parts = URLComponents(string: base),
+              let scheme = parts.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = parts.host?.lowercased(), !host.isEmpty, parts.user == nil,
+              parts.password == nil, parts.fragment == nil else { return nil }
+        parts.host = host
+        parts.scheme = scheme
+        if parts.percentEncodedPath.hasSuffix("/manifest.json") {
+            parts.percentEncodedPath = String(parts.percentEncodedPath.dropLast("/manifest.json".count))
+        }
+        if parts.percentEncodedPath == "/" { parts.percentEncodedPath = "" }
+        return parts.string
+    }
+
+    private static func digest(_ canonical: String, namespace: String) -> String {
+        let key = SymmetricKey(data: Data(namespace.utf8))
+        return Data(HMAC<SHA256>.authenticationCode(for: Data(canonical.utf8), using: key)).base64EncodedString()
+    }
+}
+
 
 /// Ranks loaded streams so the strongest source surfaces first and "Watch Now" can auto-pick one.
 ///
@@ -201,8 +248,8 @@ enum StreamRanking {
     /// quality spread is 4313, cached is +8000, the source-type tier gap is 15000) so a matching stream
     /// wins the one-press auto-pick and tops the list - yet it is still only a *score*, so the player's
     /// invisible failover hops straight off it if it turns out to be dead. See `SourcePinStore.matches`.
-    static func pinBonus(_ s: CoreStream, addon: String, pin: ResolvedPin?) -> Int {
-        guard let pin, SourcePinStore.matches(s, addon: addon, pin: pin) else { return 0 }
+    static func pinBonus(_ s: CoreStream, addon: String, groupID: String, pin: ResolvedPin?) -> Int {
+        guard let pin, SourcePinStore.matches(s, addon: addon, groupID: groupID, pin: pin) else { return 0 }
         return 1_000_000
     }
 
@@ -373,12 +420,12 @@ enum StreamRanking {
             (score(lhs.stream, debridCachedHashes: debridCachedHashes)
                 + callerBonuses(lhs.stream, addon: lhs.addon, hint: hint, binge: binge, sticky: sticky,
                                 stickyAuthoritative: stickyAuthoritative)
-                + pinBonus(lhs.stream, addon: lhs.addon, pin: pin)
+                + pinBonus(lhs.stream, addon: lhs.addon, groupID: lhs.groupID, pin: pin)
                 + healthPenalty(addon: lhs.addon, isUnhealthy: providerPenalty)) <
             (score(rhs.stream, debridCachedHashes: debridCachedHashes)
                 + callerBonuses(rhs.stream, addon: rhs.addon, hint: hint, binge: binge, sticky: sticky,
                                 stickyAuthoritative: stickyAuthoritative)
-                + pinBonus(rhs.stream, addon: rhs.addon, pin: pin)
+                + pinBonus(rhs.stream, addon: rhs.addon, groupID: rhs.groupID, pin: pin)
                 + healthPenalty(addon: rhs.addon, isUnhealthy: providerPenalty))
         }?.stream
     }
@@ -439,7 +486,7 @@ enum StreamRanking {
                             + callerBonuses($0.element.stream, addon: $0.element.addon,
                                             hint: hint, binge: binge, sticky: sticky,
                                             stickyAuthoritative: stickyAuthoritative)
-                            + pinBonus($0.element.stream, addon: $0.element.addon, pin: pin)
+                            + pinBonus($0.element.stream, addon: $0.element.addon, groupID: $0.element.groupID, pin: pin)
                             + healthPenalty(addon: $0.element.addon, isUnhealthy: providerPenalty)) }
                 .sorted { $0.score != $1.score ? $0.score > $1.score : $0.offset < $1.offset }   // stable within ties
                 .map { $0.stream }
@@ -461,7 +508,7 @@ enum StreamRanking {
             releaseOrdered = pairs.enumerated().map { entry in
                 let stream = entry.element.stream
                 let addon = entry.element.addon
-                let pinned = pinBonus(stream, addon: addon, pin: pin) > 0
+                let pinned = pinBonus(stream, addon: addon, groupID: entry.element.groupID, pin: pin) > 0
                 let priority = ChosenReleaseContinuityPolicy.priority(
                     addon: addon, bingeGroup: stream.behaviorHints?.bingeGroup,
                     preferredAddon: sticky?.addon, preferredBingeGroup: sticky?.bingeGroup,
@@ -471,7 +518,7 @@ enum StreamRanking {
                     score(stream, debridCachedHashes: debridCachedHashes)
                     + callerBonuses(stream, addon: addon, hint: hint, binge: binge, sticky: sticky,
                                     stickyAuthoritative: stickyAuthoritative)
-                    + pinBonus(stream, addon: addon, pin: pin)
+                    + pinBonus(stream, addon: addon, groupID: entry.element.groupID, pin: pin)
                     + healthPenalty(addon: addon, isUnhealthy: providerPenalty)
                 let compatible = !continuityLanguageMismatch(stream, desired: desiredAudioLanguage)
                 let meetsFloor = ChosenReleaseContinuityPolicy.meetsFloor(resolution: resolutionRank(stream), floor: qualityFloor)
@@ -522,12 +569,12 @@ enum StreamRanking {
                 score(stream, debridCachedHashes: debridCachedHashes)
                 + callerBonuses(stream, addon: addon, hint: hint, binge: binge, sticky: sticky,
                                 stickyAuthoritative: stickyAuthoritative)
-                + pinBonus(stream, addon: addon, pin: pin)
+                + pinBonus(stream, addon: addon, groupID: entry.element.groupID, pin: pin)
                 + healthPenalty(addon: addon, isUnhealthy: providerPenalty)
             return (stream: stream, offset: entry.offset, rank: rank,
                     compatible: !continuityLanguageMismatch(stream, desired: desiredAudioLanguage),
                     instant: !keepInstantSource || !isPeerToPeer(stream, debridCachedHashes: debridCachedHashes),
-                    pinned: pinBonus(stream, addon: addon, pin: pin) > 0,
+                    pinned: pinBonus(stream, addon: addon, groupID: entry.element.groupID, pin: pin) > 0,
                     watched: ChosenReleaseContinuityPolicy.isWatchedRelease(
                         addon: addon, bingeGroup: stream.behaviorHints?.bingeGroup,
                         signatureMatches: continuityMatchesFully(stream, hint: hint),
@@ -609,7 +656,7 @@ enum StreamRanking {
     /// The first playable stream that matches a pin, in add-on/list order. Used by the add-on-order path.
     private static func firstPinned(_ groups: [CoreStreamSourceGroup], pin: ResolvedPin?) -> CoreStream? {
         guard let pin else { return nil }
-        return playablePairs(groups).first { SourcePinStore.matches($0.stream, addon: $0.addon, pin: pin) }?.stream
+        return playablePairs(groups).first { SourcePinStore.matches($0.stream, addon: $0.addon, groupID: $0.groupID, pin: pin) }?.stream
     }
 
     /// Raw-engine callers do not own SourceListModel's auxiliary contributor receipt, but they still must not
@@ -910,20 +957,39 @@ enum StreamRanking {
     }
 
     /// Whether `tags` positively claim exactly one audio language other than `code`.
-    private static func continuityLanguageMismatch(tags text: String, code: String) -> Bool {
-        var tags = text
-        // A subtitle label does not advertise an audio track (e.g. French audio + English subs).
-        let codes = "english|eng|en|french|fra|fre|fr|japanese|jpn|ja|spanish|spa|es|german|ger|deu|de"
-        if let subtitles = regex("(?:(?:" + codes + ")\\s+(?:subtitles?|subs?|cc)\\b|\\b(?:subtitles?|subs?)\\s*[:=]\\s*(?:" + codes + ")\\b)") {
-            tags = subtitles.stringByReplacingMatches(in: tags, range: NSRange(tags.startIndex..., in: tags), withTemplate: " ")
-        }
-        if boundedMatch(tags, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#) { return false }
-        let aliases: [String: String] = ["en": "en|eng", "fr": "fr|fre|fra", "ja": "ja|jpn",
+    static func advertisesAudio(_ stream: CoreStream, language: String) -> Bool {
+        advertisesAudio(in: streamTechnicalTags(stream), language: language)
+    }
+
+    static func advertisesAudio(in text: String, language: String) -> Bool {
+        claimsAudioLanguage(withoutSubtitleLabels(technicalTags(text.lowercased())), AudioLanguagePolicy.canonical(language))
+    }
+
+    private static let audioAliases: [String: String] = ["en": "en|eng", "fr": "fr|fre|fra", "ja": "ja|jpn",
                                         "es": "es|spa", "de": "de|ger|deu", "it": "it|ita",
                                         "pt": "pt|por", "hi": "hi|hin", "ko": "ko|kor",
                                         "zh": "zh|chi|zho", "ar": "ar|ara", "ru": "ru|rus"]
+
+    private static let subtitleLabelPattern: String = {
+        let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }
+        let languages = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"
+        let separator = #"[^\p{L}\p{N}]+"#
+        let list = languages + "(?:" + separator + languages + "){0,11}"
+        let trailingList = languages + #"(?:\s*[,/+&|]\s*"# + languages + "){0,11}"
+        let label = #"(?:subtitles?|subs?|cc|sdh|captions?|hardsubs?)"#
+        return #"(?<![\p{L}\p{N}])(?:"# + trailingList + separator + label + "|" + label + separator + list + #")(?![\p{L}\p{N}])"#
+    }()
+
+    private static func withoutSubtitleLabels(_ text: String) -> String {
+        guard let subtitles = regex(subtitleLabelPattern) else { return "" }
+        return subtitles.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+    }
+
+    private static func continuityLanguageMismatch(tags text: String, code: String) -> Bool {
+        let tags = withoutSubtitleLabels(text)
+        if boundedMatch(tags, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#) { return false }
         let advertised = langTokens.keys.filter {
-            claimsAudioLanguage(tags, $0) || boundedMatch(tags, aliases[$0] ?? $0)
+            claimsAudioLanguage(tags, $0) || boundedMatch(tags, audioAliases[$0] ?? $0)
         }
         if advertised.contains(code) || advertised.count != 1 || flagCount(tags) >= 2 { return false }
         return true
@@ -969,7 +1035,7 @@ enum StreamRanking {
     /// legendado = Portuguese SUBS). They stay in `langTokens` so `languageCodesAdvertised` and the subtitle
     /// index keep detecting them, but they must NOT drive the foreign-AUDIO demotion: such a release is
     /// usually the original audio with those subtitles burned in, not that language's audio.
-    private static let subtitleContextTokens: Set<String> = ["korsub", "vostfr", "legendado"]
+    private static let subtitleContextTokens: Set<String> = ["korsub", "vostfr", "legendado", "中字"]
 
     /// True when `text` advertises AUDIO language `code`. Like `claimsLanguage`, but ignores subtitle-context
     /// tokens so a burned-in-subtitle release (korsub / vostfr / legendado) is never read as foreign audio.
@@ -1311,7 +1377,7 @@ enum StreamRanking {
         return groups.map { group in
             var scored: [(stream: CoreStream, score: Int, index: Int)] = []
             for (i, stream) in group.streams.enumerated() {
-                scored.append((stream: stream, score: score(stream, debridCachedHashes: debridCachedHashes) + pinBonus(stream, addon: group.addon, pin: pin), index: i))
+                scored.append((stream: stream, score: score(stream, debridCachedHashes: debridCachedHashes) + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin), index: i))
             }
             scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
             return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: scored.map { $0.stream })
@@ -1326,7 +1392,7 @@ enum StreamRanking {
             if pin != nil, let hit = firstPinned(groups, pin: pin) { return hit }
             return firstPlayable(groups)
         }
-        return playablePairs(groups).max { (score($0.stream, debridCachedHashes: debridCachedHashes) + pinBonus($0.stream, addon: $0.addon, pin: pin)) < (score($1.stream, debridCachedHashes: debridCachedHashes) + pinBonus($1.stream, addon: $1.addon, pin: pin)) }?.stream
+        return playablePairs(groups).max { (score($0.stream, debridCachedHashes: debridCachedHashes) + pinBonus($0.stream, addon: $0.addon, groupID: $0.groupID, pin: pin)) < (score($1.stream, debridCachedHashes: debridCachedHashes) + pinBonus($1.stream, addon: $1.addon, groupID: $1.groupID, pin: pin)) }?.stream
     }
 
     /// Availability only: exactly the picker eligibility/labels, without scoring, flattening or sorting.
@@ -1379,7 +1445,9 @@ enum StreamRanking {
                                      sticky: (addon: String?, bingeGroup: String?)?,
                                      providerPenalty: (@Sendable (String) -> Bool)?,
                                      debridCachedHashes: Set<String>,
-                                     titleMatch: SourceTitleMatch.Target? = nil, titleMatchThreshold: Int = 0)
+                                     titleMatch: SourceTitleMatch.Target? = nil, titleMatchThreshold: Int = 0,
+                                     observeOrder: (([CoreStreamSourceGroup],
+                                         [(addon: String, groupID: String, stream: CoreStream)]) -> Void)? = nil)
         -> ([CoreStreamSourceGroup], CoreStream?, [String], [(label: String, stream: CoreStream)]) {
         let prefs = preferences.source
         let audio = canonicalAudioLanguagePreference(preferences.audioLanguages)
@@ -1408,7 +1476,7 @@ enum StreamRanking {
                     scored.append((stream, score(stream, debridCachedHashes: debridCachedHashes,
                         preferredAudioLanguages: audio, preferences: scorePreferences)
                         + releaseSink(stream, in: releases)
-                        + pinBonus(stream, addon: group.addon, pin: pin), index))
+                        + pinBonus(stream, addon: group.addon, groupID: group.id, pin: pin), index))
                 }
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
                 return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: scored.map(\.stream))
@@ -1422,20 +1490,22 @@ enum StreamRanking {
                     .first { $0.playableURL != nil && !$0.isYouTubeTrailer }
             }
         } else {
-            best = playablePairs(ranked).max { lhs, rhs in
+            let eligible = playablePairs(ranked)
+            observeOrder?(groups, eligible)
+            best = eligible.max { lhs, rhs in
                 (score(lhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
                     + releaseSink(lhs.stream, in: releases)
                     + callerBonuses(lhs.stream, addon: lhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
-                    + pinBonus(lhs.stream, addon: lhs.addon, pin: pin)
+                    + pinBonus(lhs.stream, addon: lhs.addon, groupID: lhs.groupID, pin: pin)
                     + healthPenalty(addon: lhs.addon, isUnhealthy: providerPenalty))
                 < (score(rhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
                     + releaseSink(rhs.stream, in: releases)
                     + callerBonuses(rhs.stream, addon: rhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
-                    + pinBonus(rhs.stream, addon: rhs.addon, pin: pin)
+                    + pinBonus(rhs.stream, addon: rhs.addon, groupID: rhs.groupID, pin: pin)
                     + healthPenalty(addon: rhs.addon, isUnhealthy: providerPenalty))
             }?.stream
         }

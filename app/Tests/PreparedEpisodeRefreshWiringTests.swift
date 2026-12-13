@@ -74,7 +74,8 @@ struct PreparedEpisodeRefreshWiringTests {
             "the replacement guard runs before the attempt completes"
         )
         expect(
-            warmNext.contains("succeeded: accepted && admitted"),
+            warmNext.contains("succeeded: accepted && admitted && completedAt < request.deadline")
+                && warmNext.contains("now: completedAt"),
             "a refreshed value naming another source completes as kept previous"
         )
         expect(
@@ -124,42 +125,27 @@ struct PreparedEpisodeRefreshWiringTests {
                 && !rewarm.contains("awaitAuxiliarySettlement") && !rewarm.contains("providers(seriesID"),
             "rewarm never fetches add-ons or ranks candidates"
         )
-        expect(
-            rewarm.contains("iOSResolveRankedEpisodeCandidate([retained.stream]"),
-            "a debrid value re-resolves its own stream as the only candidate"
-        )
-        expect(
-            rewarm.contains("prepareWarmTorrentEngine(retained.stream, request: request)"),
-            "a raw torrent value re-creates its own engine under the refresh lease"
-        )
-        expect(
-            rewarm.contains("BoundedRangeWarmup.fetch(") && rewarm.contains("rangeNotHonored(let statusCode)"),
-            "the bounded range warm reports a refused status to the player"
-        )
-
-        expect(
-            rewarm.contains("rawTorrent, request.nearCredits")
-                && precedes(rewarm, "rangeNotHonored(let statusCode)", "PreparedTorrentAdmissionPolicy.keepWarmTailRange(")
-                && rewarm.contains("BoundedRangeWarmup.fetch(tailRequest, range: tail)")
-                && rewarm.contains("next prepare keep warm"),
-            "the near-credits rewarm of a raw torrent reads a bounded tail after the head, and logs both reads"
-        )
-
-        // A raw torrent whose prepared head warm is slow or short is not kept: prepare fails into the normal
-        // retries and its deferred cleanup retires the engine once.
+        expect(!rewarm.contains("iOSResolveRankedEpisodeCandidate(")
+            && !rewarm.contains("prepareWarmTorrentEngine(")
+            && rewarm.contains("retained.debridRef == nil"),
+            "a retained reference never re-resolves, starts a torrent or changes its provider")
+        expect(precedes(rewarm, "selection.speculativeURL == retained.url", "PlayerMediaRequestIdentity.warmRequest(")
+            && precedes(rewarm, "selection.speculativeURL == retained.url", "prepareRemuxTransport(")
+            && rewarm.contains("rangeNotHonored(let statusCode)"),
+            "an unverified retained URL cannot enter range or remux transport")
         let prepare = region(preparer, from: "private func prepare(", to: "private struct AuxiliarySnapshot")
-        expect(!prepare.isEmpty, "the preparer's prepare region is present")
-        expect(
-            precedes(prepare, "let warmStarted = ProcessInfo.processInfo.systemUptime", "BoundedRangeWarmup.probe(snapshot")
-                && prepare.contains("let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted"),
-            "prepare times the bounded head warm"
-        )
-        expect(
-            prepare.contains("PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: rawTorrent")
-                && precedes(prepare, "PreparedTorrentAdmissionPolicy.admitsWarm(", "retainLease = true")
-                && prepare.contains("next prepare torrent warm refused"),
-            "prepare refuses a slow or short raw torrent warm before it retains the engine, and logs it"
-        )
+        expect(prepare.contains("let best = candidates.first")
+            && !prepare.contains("iOSResolveRankedEpisodeCandidate(")
+            && !prepare.contains("prepareWarmTorrentEngine(")
+            && !prepare.contains(".playableURL"),
+            "preparation keeps rank order without turning a cache hit or raw hint into playback")
+        expect(precedes(prepare, "selection.speculativeURL == url", "BoundedRangeWarmup.probe(")
+            && precedes(prepare, "selection.speculativeURL == url", "prepareRemuxTransport("),
+            "a candidate selected for later playback is not a transport permit")
+        let arm = region(player, from: "private func armBingePrefetchIfEligible(", to: "private func warmNextIfNeeded(")
+        expect(precedes(arm, "selection.speculativeURL == held.url", "playback(for:")
+            && precedes(arm, "selection.speculativeURL == held.url", "mpv.armBingePrefetch("),
+            "iOS and Mac check admission before gateway setup and libmpv prefetch")
 
         // Both iOS and macOS lanes wire the rewarm.
         expect(
@@ -269,7 +255,7 @@ struct PreparedEpisodeRefreshWiringTests {
         )
         expect(
             tvPlay.contains("choice?.keepsInstantSource == true, candidate.isTorrent, ref == nil { continue }")
-                && tv.contains("if keepInstantSource, candidate.isTorrent, ref == nil { continue }"),
+                && tv.contains("guard let selection = EpisodePreparationSelection(candidate)"),
             "a failed debrid resolution cannot route the tvOS preload or cold advance through raw P2P"
         )
         for source in [player, tv] {
@@ -282,8 +268,10 @@ struct PreparedEpisodeRefreshWiringTests {
             )
             expect(
                 fallback.contains("strictEpisode: true") && fallback.contains("sticky: choice.source")
-                    && !fallback.contains("automaticEpisodeGroups(\n                currentSourceGroups, sticky:"),
-                "mid-play failover ranks like the binge: the watched add-on and release first, then any qualifying source"
+                    && fallback.contains("proof.groups(currentSourceGroups, directOnly: true)")
+                && fallback.contains("WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode)")
+                && !fallback.contains("StreamRanking.best("),
+                "mid-play failover checks the watched installation, release and episode before ranking"
             )
         }
 

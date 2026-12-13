@@ -39,7 +39,11 @@ enum class MpvTerminalReason {
 data class MpvTerminalEvent(
     val reason: MpvTerminalReason,
     val nativeError: Int? = null,
+    val redirect: Redirect? = null,
 ) {
+    /** The playlist entries inserted by this specific native END_FILE(REDIRECT). */
+    data class Redirect(val parentID: Long, val firstID: Long, val count: Int)
+
     companion object {
         /// The single mapping from raw native callback values to the typed event. UNKNOWN covers any
         /// reason code this libmpv generation does not define; it never guesses a reason.

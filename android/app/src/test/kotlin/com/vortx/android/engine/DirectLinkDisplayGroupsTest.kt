@@ -86,7 +86,8 @@ class DirectLinkDisplayGroupsTest {
         assertTrue(settledPickUsesCurrentVisibleGroups(source))
         listOf(
             "sourcePublicationBridge.visibleGroups(request, state.groups)" to "state.groups",
-            "if (visible === state.groups) state.best else StreamRanking.best(" to "state.best ?: StreamRanking.best(",
+            "if (rankedGroups === state.groups) state.best else StreamRanking.best(" to "state.best ?: StreamRanking.best(",
+            "automaticChoiceForAdvance(episodeId)?.eligible(visible).orEmpty()" to "visible",
             "if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return@collect" to "",
         ).forEach { (before, after) ->
             assertTrue("Negative control must change production source: $before", source.contains(before))
@@ -103,8 +104,11 @@ class DirectLinkDisplayGroupsTest {
             !admission.contains("if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return@collect")) return false
         val body = bracedBlock(source, use).content
         val visible = body.indexOf("val visible = sourcePublicationBridge.visibleGroups(request, state.groups)")
-        val pick = body.indexOf("if (visible === state.groups) state.best else StreamRanking.best(")
-        return visible >= 0 && pick > visible && body.substring(pick).contains("visible,") &&
+        val eligibility = body.indexOf("rankedGroups = if (hint == null) visible else")
+        val filter = body.indexOf("automaticChoiceForAdvance(episodeId)?.eligible(visible).orEmpty()")
+        val pick = body.indexOf("if (rankedGroups === state.groups) state.best else StreamRanking.best(")
+        return visible >= 0 && eligibility > visible && filter > eligibility && pick > filter &&
+            body.substring(pick).contains("rankedGroups,") &&
             listOf("continuity = hint?.first", "binge = hint?.second", "pin = currentPin()", "sticky = sticky",
                 "providerPenalty = unhealthy", "prefs = ctx.prefs").all { body.substring(pick).contains(it) }
     }
@@ -116,7 +120,7 @@ class DirectLinkDisplayGroupsTest {
             .substringBefore("/**\n     * Resolve an in-player source")
         val accepted = play.indexOf("if (!canPublishPlaybackResolve(resolveLease)) {")
         val staleLeaseClosed = play.indexOf("result.getOrNull()?.playbackLease?.close()")
-        val published = play.indexOf("publishPlaybackResolve(resolveLease, nextPlayback)")
+        val published = play.indexOf("publishPlaybackResolve(resolveLease, nextPlayback, chosen)")
         val readyGate = play.indexOf("if (nextPlayback is Playback.Ready && stickyWrite != null)")
         val persisted = play.indexOf(
             "sourceSticky.record(stickyWrite, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))",

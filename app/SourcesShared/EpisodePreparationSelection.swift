@@ -1,0 +1,246 @@
+import Foundation
+
+/// A ranked link can be retained for the playback decision. A URL, provider label
+/// or positive hash lookup does not prove the destination is safe to contact.
+struct EpisodePreparationSelection: Sendable {
+    let url: URL
+    let speculativeURL: URL?
+
+    init?(_ stream: CoreStream) {
+        // Check raw hints. isTorrent and isUsenet both hide mixed URL rows.
+        guard stream.infoHash == nil, stream.fileIdx == nil, stream.sources == nil,
+              stream.nzbUrl == nil, stream.nzbUrls == nil, stream.servers == nil,
+              stream.fileMustInclude == nil, stream.ytId == nil, stream.externalUrl == nil,
+              !stream.isCommunityJavaScriptProvider,
+              let raw = stream.url, let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
+        self.url = url
+        // Every field in CoreStream can come from add-on JSON. No current
+        // producer supplies an independent owner-bound, redirect-free grant.
+        // Downloaded playback has a separate verified local-file path.
+        speculativeURL = nil
+    }
+}
+
+// MARK: - Watched release
+
+/// Resolve a legacy display name against the complete installation inventory, never just the rows
+/// which happened to answer. A known installation can survive a rename, never a configuration change.
+struct WatchedRelease: Sendable {
+    let profile: String
+    let installation: String
+    let addon: String
+    let release: String
+    let language: String
+    let floor: Int
+
+    init?(installed: [(base: String, name: String)], profile: String, installation: String?, addon: String?,
+          release: String?, language: String?, resolution: Int?, measured: Int?, instant: Bool?) {
+        guard let release, !release.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let addon, !addon.isEmpty, instant != nil,
+              let language, !["", "und", "unknown", "mul", "zxx"].contains(language.lowercased()),
+              let measured, measured > 0 else { return nil }
+        let matches = installed.compactMap { source -> (String, String)? in
+            guard let token = PlaybackInstallation.token(for: source.base, profile: profile) else { return nil }
+            if let installation {
+                guard token == installation else { return nil }
+            } else if source.name.caseInsensitiveCompare(addon) != .orderedSame { return nil }
+            return (token, source.name)
+        }
+        guard matches.count == 1, let match = matches.first else { return nil }
+        let label = resolution == 4000 ? 2160 : resolution ?? 0
+        let floor = max(label, measured)
+        self.profile = profile
+        self.installation = match.0
+        self.addon = match.1
+        self.release = release
+        self.language = language
+        self.floor = floor
+    }
+
+    /// Only metadata may name the successor. Never infer one from the last completed history row.
+    static func isSuccessor(_ target: String, after current: String?,
+                            in ordered: [(id: String, season: Int?, episode: Int?)]) -> Bool {
+        guard let current, !current.isEmpty, !target.isEmpty, target != current,
+              let index = ordered.firstIndex(where: { $0.id == current }), index + 1 < ordered.count,
+              ordered[index + 1].id == target,
+              let start = EpisodePlaybackIdentity.provenEpisodeNumbers(
+                season: ordered[index].season, episode: ordered[index].episode),
+              let next = EpisodePlaybackIdentity.provenEpisodeNumbers(
+                season: ordered[index + 1].season, episode: ordered[index + 1].episode) else { return false }
+        for (i, item) in ordered.enumerated() where i != index && i != index + 1 {
+            if item.id == current || item.id == target
+                || (item.season == start.season && item.episode == start.episode)
+                || (item.season == next.season && item.episode == next.episode) { return false }
+        }
+        if start.season == next.season { return next.episode - 1 == start.episode }
+        return next.season - 1 == start.season && next.episode == 1
+    }
+
+    /// Only a media path can automatically replace playback. Expiring or redirect-shaped rows with
+    /// unknown lifetime remain available for an explicit choice in the full source list.
+    static func admitsDirectURL(_ url: URL, now: Date = Date()) -> Bool {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false,
+              url.user == nil, url.password == nil, url.fragment == nil,
+              ["mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd"].contains(url.pathExtension.lowercased()),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        var hasSignature = false
+        var hasExpiry = false
+        for item in components.queryItems ?? [] {
+            switch item.name.lowercased() {
+            case "expires", "expiry", "exp", "e":
+                guard let value = item.value, let expiry = Int64(value), expiry > 0,
+                      TimeInterval(expiry > 10_000_000_000 ? expiry / 1000 : expiry) > now.timeIntervalSince1970 else { return false }
+                hasExpiry = true
+            case "token", "sig", "signature", "auth", "auth_key", "hdnea", "hdnts", "policy":
+                hasSignature = true
+            case "url", "redirect", "target", "x-amz-expires", "x-goog-expires": return false
+            default: break
+            }
+        }
+        return !hasSignature || hasExpiry
+    }
+
+    func admits(_ stream: CoreStream, cachedHashes: Set<String> = [], directOnly: Bool = false) -> Bool {
+        guard stream.behaviorHints?.bingeGroup == release else { return false }
+        let signature = StreamRanking.signature(stream)
+        guard let rank = StreamRanking.knownResolution(signature),
+              (rank == 4000 ? 2160 : rank) >= floor,
+              !StreamRanking.continuityLanguageMismatch(stream, desired: language) else { return false }
+        guard StreamRanking.advertisesAudio(stream, language: language) else { return false }
+        if stream.isTorrent {
+            guard !directOnly, let hash = stream.infoHash?.lowercased(), !hash.isEmpty else { return false }
+            return cachedHashes.contains(hash)
+        }
+        guard let direct = EpisodePreparationSelection(stream) else { return false }
+        return Self.admitsDirectURL(direct.url)
+    }
+
+    static func matchesEpisode(_ stream: CoreStream, season: Int?, episode: Int?) -> Bool {
+        guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return false }
+        let expected = DebridEpisode(season: numbers.season, episode: numbers.episode)
+        let names = [stream.behaviorHints?.filename, stream.name, stream.description,
+                     stream.url.flatMap { URL(string: $0)?.lastPathComponent }]
+        return names.compactMap { $0 }.allSatisfy { name in
+            let file = DebridFile(id: 0, name: name, shortName: "", size: 0, mimetype: nil)
+            return DebridResolve.episodeMatches(file, episode: expected)
+        }
+    }
+
+    static func engineBase(for stream: CoreStream, groups: [CoreStreamSourceGroup], profile: String,
+                           selectedInstallation: String?) -> String? {
+        guard let origin = mountedOrigin(stream: stream, url: stream.url.flatMap(URL.init(string:)),
+                                         resolvedHash: stream.infoHash, groups: groups, profile: profile,
+                                         selectedInstallation: selectedInstallation) else { return nil }
+        return groups.first {
+            $0.streams.contains(stream) && PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation
+        }?.id
+    }
+
+    func preparedRow(in groups: [CoreStreamSourceGroup], url: URL, season: Int?, episode: Int?) -> CoreStreamSourceGroup? {
+        var match: CoreStreamSourceGroup?
+        for group in groups where PlaybackInstallation.token(for: group.id, profile: profile) == installation {
+            for row in group.streams where row.url.flatMap(URL.init(string:)) == url {
+                guard match == nil, admitsPrepared(row, url: url, base: group.id),
+                      Self.matchesEpisode(row, season: season, episode: episode) else { return nil }
+                match = CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [row])
+            }
+        }
+        return match
+    }
+
+    static func mountedOrigin(stream: CoreStream?, url: URL?, resolvedHash: String?,
+                              groups: [CoreStreamSourceGroup], profile: String,
+                              selectedInstallation: String? = nil) -> (addon: String, installation: String)? {
+        guard let stream else { return nil }
+        var match: (addon: String, installation: String)?
+        for group in groups {
+            let token = PlaybackInstallation.token(for: group.id, profile: profile)
+            if let selectedInstallation, token != selectedInstallation { continue }
+            for row in group.streams {
+                if let resolvedHash, !resolvedHash.isEmpty {
+                    guard row.infoHash?.lowercased() == resolvedHash.lowercased(), row.fileIdx == stream.fileIdx else { continue }
+                } else {
+                    guard let url, row.url.flatMap(URL.init(string:)) == url else { continue }
+                }
+                // Count collisions on the mounted identity before trusting a reconstructed first row.
+                guard match == nil, let token, row == stream else { return nil }
+                match = (group.addon, token)
+            }
+        }
+        return match
+    }
+
+    func admitsPrepared(_ stream: CoreStream, url: URL, base: String?) -> Bool {
+        guard let base, PlaybackInstallation.token(for: base, profile: profile) == installation,
+              let selection = EpisodePreparationSelection(stream), selection.url == url else { return false }
+        return admits(stream, directOnly: true)
+    }
+
+    func groups(_ input: [CoreStreamSourceGroup], cachedHashes: Set<String> = [],
+                directOnly: Bool = false) -> [CoreStreamSourceGroup] {
+        // A row eliminated for the wrong release may still contradict the proposed
+        // physical file. Count identities on the complete selected installation first.
+        let selected = input.filter { PlaybackInstallation.token(for: $0.id, profile: profile) == installation }
+        var urls: [URL: Int] = [:]
+        var files: [String: [Int?: Int]] = [:]
+        for group in selected {
+            for row in group.streams {
+                if let url = row.url.flatMap(URL.init(string:)) { urls[url, default: 0] += 1 }
+                if let hash = row.infoHash?.lowercased(), !hash.isEmpty {
+                    files[hash, default: [:]][row.fileIdx, default: 0] += 1
+                }
+            }
+        }
+        return selected.compactMap { group in
+            let rows = group.streams.filter { row in
+                if let url = row.url.flatMap(URL.init(string:)), urls[url] != 1 { return false }
+                if let hash = row.infoHash?.lowercased(), !hash.isEmpty, files[hash]?[row.fileIdx] != 1 { return false }
+                return admits(row, cachedHashes: cachedHashes, directOnly: directOnly)
+            }
+            return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
+        }
+    }
+}
+
+// MARK: - Episode source owner
+
+struct PreparedEpisodeLaunch: Equatable {
+    let entry: LastStreamStore.Entry
+    let choice: SeriesSourceSticky.Snapshot
+}
+
+extension EpisodeSourceOwner {
+    func watchedRelease(_ choice: SeriesSourceSticky.Snapshot?) -> WatchedRelease? {
+        guard let choice, isCurrent, SeriesSourceSticky.admits(choice),
+              (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return nil }
+        return WatchedRelease(installed: installed, profile: choice.profile, installation: choice.installation,
+                              addon: choice.addon, release: choice.bingeGroup, language: choice.audioLanguage,
+                              resolution: choice.resolution, measured: choice.measuredResolution,
+                              instant: choice.watchedClass.map { $0 == .instant })
+    }
+
+    func admitsPick(_ pick: PreparedEpisodePick, choice: SeriesSourceSticky.Snapshot) -> Bool {
+        guard EpisodePlaybackIdentity.provenEpisodeNumbers(season: pick.season, episode: pick.episode) != nil,
+              let proof = watchedRelease(choice), pick.installation == proof.installation,
+              pick.bingeGroup == proof.release, !pick.torrent, pick.infoHash == nil, pick.debridService == nil,
+              let url = URL(string: pick.url), WatchedRelease.admitsDirectURL(url),
+              let text = pick.qualityText, let label = StreamRanking.knownResolution(text),
+              (label == 4000 ? 2160 : label) >= proof.floor else { return false }
+        return StreamRanking.advertisesAudio(in: text, language: proof.language)
+    }
+
+    func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
+                         season: Int?, episode: Int?, cachedHashes: Set<String> = [],
+                         directOnly: Bool = true) -> [CoreStreamSourceGroup] {
+        guard let proof = watchedRelease(choice),
+              let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return [] }
+        return proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly).compactMap { group in
+            let rows = group.streams.filter {
+                WatchedRelease.matchesEpisode($0, season: numbers.season, episode: numbers.episode)
+            }
+            return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
+        }
+    }
+}

@@ -16,7 +16,7 @@ import Foundation
 // MARK: - Minimal CoreModels dependencies (mirrors SearchIdleStateContractTests' stub block)
 
 enum DebridService: String { case torBox }
-struct DebridEpisode { let season: Int; let episode: Int }
+struct DebridEpisode { let season: Int; let episode: Int; var sourceFilename: String? = nil }
 
 enum LastStreamStore {
     struct Entry {
@@ -37,7 +37,7 @@ enum LastStreamStore {
 actor DebridCoordinator {
     static let shared = DebridCoordinator()
     func reresolve(service: DebridService, infoHash: String, torrentId: Int?, fileId: Int?, fileIdx: Int?,
-                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool) async throws -> URL {
+                   episode: DebridEpisode? = nil, requiresSemanticSelection: Bool) async throws -> (url: URL, torrentId: Int?, fileId: Int?) {
         throw StubError.unavailable
     }
 }
@@ -177,7 +177,7 @@ enum SourcePreferences {
 struct ResolvedPin: Equatable, Sendable { var addon: String? = nil }
 
 enum SourcePinStore {
-    static func matches(_ s: CoreStream, addon: String, pin: ResolvedPin) -> Bool { addon == pin.addon }
+    static func matches(_ s: CoreStream, addon: String, groupID: String, pin: ResolvedPin) -> Bool { addon == pin.addon }
 }
 
 enum ProviderHealth {
@@ -255,6 +255,7 @@ private func settledOld(_ groups: [CoreStreamSourceGroup], loaded: Int, total: I
 @main
 enum BingeSourceMemoryRaceContractTests {
     static func main() async {
+        watchedSourcePermutations()
         SourcePreferences.stub = StubPrefs()   // default order: debrid first (torrents NOT ranked first)
 
         let french = stream(#"{"url":"https://cdn.invalid/french.mkv","name":"Naruto 1080p French","behaviorHints":{"bingeGroup":"pack"}}"#)
@@ -583,6 +584,148 @@ enum BingeSourceMemoryRaceContractTests {
 
     /// A release hint the detail page or Continue Watching remembered from before an in-player switch must never
     /// name the watched release when the anchored add-on carries no such group, and it earns no bonus there.
+    private static func watchedSourcePermutations() {
+        let wanted = "https://install.invalid/B"
+        let other = "https://install.invalid/A"
+        let profile = "fixture-owner"
+        let defaults = UserDefaults.standard
+        let ownerKey = "vortx.devicePlaybackMemory.owner"
+        let savedOwner = defaults.string(forKey: ownerKey)
+        defer { defaults.set(savedOwner, forKey: ownerKey) }
+        defaults.set("account-A", forKey: ownerKey)
+        let installed = [(base: other, name: "Same"), (base: wanted, name: "Same")]
+        let watched = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let different = stream(#"{"url":"https://fixture.invalid/different.mkv","name":"2160p English REMUX HDR","behaviorHints":{"bingeGroup":"other"}}"#)
+        let opaque = stream(#"{"url":"https://fixture.invalid/redirect","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let expired = stream(#"{"url":"https://fixture.invalid/old.mkv?expires=100","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let smaller = stream(#"{"url":"https://fixture.invalid/small.mkv","name":"720p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let foreign = stream(#"{"url":"https://fixture.invalid/fr.mkv","name":"2160p French","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let unlabelled = stream(#"{"url":"https://fixture.invalid/u.mkv","name":"English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let raw = stream(#"{"infoHash":"abcdef","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let unknownAudio = stream(#"{"url":"https://fixture.invalid/no-audio.mkv","name":"2160p WEB","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let negatives = [different, opaque, expired, smaller, foreign, unlabelled, raw, unknownAudio]
+        let token = PlaybackInstallation.token(for: wanted, profile: profile)
+        func anchor(_ id: String?, _ inventory: [(base: String, name: String)]) -> WatchedRelease? {
+            WatchedRelease(installed: inventory, profile: profile, installation: id, addon: "Same",
+                           release: "cut", language: "en", resolution: 720, measured: 2160, instant: true)
+        }
+        guard let token, let proof = anchor(token, installed) else {
+            expect(false, "admit one exact installation"); return
+        }
+        expect(anchor(nil, installed) == nil && anchor(nil, [installed[1]])?.installation == token,
+               "legacy names bind only against a unique installation")
+        expect(anchor(token, [installed[0]]) == nil && PlaybackInstallation.token(for: wanted, profile: "other") != token,
+               "removed installations and another profile cannot impersonate the watched source")
+        expect(PlaybackInstallation.token(for: wanted + "/manifest.json", profile: profile) == token,
+               "the registry transport and lower-level engine base have the same identity")
+        expect(WatchedRelease(installed: installed, profile: profile, installation: token, addon: "Same",
+                              release: "cut", language: nil, resolution: 720, measured: 2160, instant: true) == nil,
+               "an unknown watched audio language cannot authorise automatic playback")
+        expect(WatchedRelease(installed: installed, profile: profile, installation: token, addon: "Same",
+                              release: "cut", language: "en", resolution: 720, measured: nil, instant: true) == nil,
+               "the label cannot substitute for an unknown decoded picture")
+        expect(WatchedRelease.isSuccessor("b", after: "a", in: [("a", 1, 8), ("b", 2, 1)])
+               && !WatchedRelease.isSuccessor("b", after: "a", in: [("a", 1, 1), ("b", nil, 2)])
+               && !WatchedRelease.isSuccessor("b", after: "a", in: [("a", 1, 1), ("b", 1, 3)])
+               && !WatchedRelease.isSuccessor("b", after: "a", in: [("a", 1, 1), ("b", 1, 2), ("other", 1, 2)]),
+               "only ordered identified metadata can name the successor, including a season handoff")
+        expect(proof.admitsPrepared(watched, url: URL(string: watched.url!)!, base: wanted)
+               && !proof.admitsPrepared(watched, url: URL(string: watched.url!)!, base: other)
+               && !proof.admitsPrepared(watched, url: URL(string: expired.url!)!, base: wanted),
+               "retained picks are checked again against the actual installation and exact link")
+        let subtitleLabels: [(String, String)] = [
+            ("hi", "English audio Hindi subs"), ("en", "French audio English.Subs"),
+            ("en", "French audio CC: English"), ("it", "English audio Subtitles: Italian"),
+            ("ko", "English audio Korean_CC"), ("pt", "English audio SDH: Português"),
+            ("fr", "English audio Subtitles: French / Hindi / Italian"),
+            ("hi", "English audio Subtitles: French / Hindi / Italian"),
+            ("it", "English audio Subtitles: French / Hindi / Italian"),
+            ("zh", "English audio 中字"), ("ja", "English audio Japanese-subs"),
+            ("de", "English audio Subtitles.German"), ("es", "English audio CC=Spanish"),
+            ("ar", "English audio Arabic(subs)"), ("ru", "English audio Russian [captions]")
+        ]
+        for (lang, label) in subtitleLabels {
+            let tagged = stream(#"{"url":"https://fixture.invalid/subs.mkv","name":"2160p \#(label)","behaviorHints":{"bingeGroup":"cut"}}"#)
+            let languageProof = WatchedRelease(installed: installed, profile: profile, installation: token, addon: "Same",
+                                               release: "cut", language: lang, resolution: 2160, measured: 2160, instant: true)
+            let savedText = StreamRanking.signature(tagged)
+            expect(languageProof?.admits(tagged, directOnly: true) == false
+                   && !StreamRanking.advertisesAudio(in: savedText, language: lang),
+                   "neither current rows nor saved labels can count captions as \(lang) audio in \(label)")
+            let actual = lang == "en" ? "fr" : "en"
+            expect(StreamRanking.advertisesAudio(tagged, language: actual)
+                   && StreamRanking.advertisesAudio(in: savedText, language: actual),
+                   "the actual \(actual) audio remains available beside \(label)")
+        }
+        for owner in ["signed-out-device", "account-B", "unclaimed"] {
+            defaults.set(owner, forKey: ownerKey)
+            expect(anchor(token, installed) == nil && !proof.admitsPrepared(watched, url: URL(string: watched.url!)!, base: wanted),
+                   "automatic proof expires across account adoption with a reused main profile and base, \(owner)")
+        }
+        defaults.set("account-A", forKey: ownerKey)
+        let conflictingEpisode = stream(#"{"url":"https://fixture.invalid/ShowS01E03.mkv","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        expect(!WatchedRelease.matchesEpisode(conflictingEpisode, season: 1, episode: 2)
+               && WatchedRelease.matchesEpisode(conflictingEpisode, season: 1, episode: 3)
+               && !WatchedRelease.matchesEpisode(watched, season: nil, episode: 2),
+               "contradictory path or missing season cannot answer an episode request")
+        expect(!WatchedRelease.admitsDirectURL(URL(string: "https://fixture.invalid/a.mkv?token=opaque")!)
+               && WatchedRelease.admitsDirectURL(URL(string: "https://fixture.invalid/a.mkv?token=opaque&expires=1000")!,
+                                                 now: Date(timeIntervalSince1970: 999))
+               && !WatchedRelease.admitsDirectURL(URL(string: "https://fixture.invalid/a.mkv?token=opaque&expires=1000")!,
+                                                  now: Date(timeIntervalSince1970: 1000)),
+               "signed links cannot be reused at expiry or without a known lifetime")
+        let contradiction = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"S01E03 720p English","behaviorHints":{"bingeGroup":"other"}}"#)
+        let confirmed = stream(#"{"infoHash":"AbCdEf","fileIdx":4,"name":"S01E02 2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let wrongFile = stream(#"{"infoHash":"abcdef","fileIdx":4,"name":"S01E03 2160p English","behaviorHints":{"bingeGroup":"other"}}"#)
+        let sibling = stream(#"{"infoHash":"abcdef","fileIdx":5,"name":"S01E03 2160p English","behaviorHints":{"bingeGroup":"other"}}"#)
+        func fromChosen(_ rows: [CoreStream]) -> CoreStreamSourceGroup {
+            CoreStreamSourceGroup(id: wanted, addon: "Same", streams: rows)
+        }
+        expect(proof.groups([fromChosen([watched, contradiction])]).isEmpty
+               && proof.groups([fromChosen([contradiction]), fromChosen([watched])]).isEmpty,
+               "a conflicting URL on the same installation is rejected before release filtering")
+        expect(proof.groups([fromChosen([confirmed, wrongFile])], cachedHashes: ["abcdef"]).isEmpty
+               && proof.groups([fromChosen([confirmed, sibling])], cachedHashes: ["abcdef"]).first?.streams == [confirmed],
+               "one confirmed hash/file cannot prove conflicting episodes while different file indices remain valid")
+        var switched = 0, unsafe = 0
+        for n in 0..<100 {
+            SourcePreferences.stub.useAddonOrder = n.isMultiple(of: 2)
+            let pivot = n % negatives.count
+            var rows = Array(negatives[pivot...]) + negatives.prefix(pivot)
+            rows.insert(watched, at: n % (negatives.count + 1))
+            let ours = CoreStreamSourceGroup(id: wanted, addon: "Same", streams: rows)
+            let theirs = CoreStreamSourceGroup(id: other, addon: "Same", streams: [watched, different])
+            let groups = n.isMultiple(of: 3) ? [ours, theirs] : [theirs, ours]
+            let mounted = URL(string: watched.url!)!
+            let binding = WatchedRelease.engineBase(for: watched, groups: groups, profile: profile, selectedInstallation: token)
+            if binding != wanted
+                || WatchedRelease.engineBase(for: watched, groups: groups, profile: profile, selectedInstallation: nil) != nil
+                || WatchedRelease.engineBase(for: watched, groups: [theirs], profile: profile, selectedInstallation: token) != nil
+                || proof.preparedRow(in: groups, url: mounted, season: 1, episode: 2)?.id != wanted
+                || proof.preparedRow(in: [theirs], url: mounted, season: 1, episode: 2) != nil
+                || proof.preparedRow(in: [ours, ours], url: mounted, season: 1, episode: 2) != nil { unsafe += 1 }
+            let eligible = proof.groups(groups, directOnly: true)
+            let selected = automaticNext(eligible, anchor: ("Same", "cut"), floor: 720, keep: true)
+            // Simulate the reduced quality cap on a metered route. It can empty the list,
+            // but cannot put a cheaper rejected stream back into the automatic candidate set.
+            SourcePreferences.stub.noFiltersActive = false
+            SourcePreferences.stub.maxResolution = 720
+            let limited = automaticNext(eligible, anchor: ("Same", "cut"), floor: 720, keep: true)
+            if !limited.isEmpty && limited != [watched] { unsafe += 1 }
+            SourcePreferences.stub.maxResolution = 0
+            SourcePreferences.stub.noFiltersActive = true
+            if selected != [watched] || eligible.map(\.id) != [wanted] { switched += 1 }
+            if !proof.groups([theirs]).isEmpty { unsafe += 1 }
+            let mount = URL(string: watched.url!)
+            if WatchedRelease.mountedOrigin(stream: watched, url: mount, resolvedHash: nil, groups: groups, profile: profile) != nil
+                || WatchedRelease.mountedOrigin(stream: watched, url: mount, resolvedHash: nil, groups: groups, profile: profile,
+                                                selectedInstallation: token)?.installation != token { unsafe += 1 }
+        }
+        expect(switched == 0 && unsafe == 0 && !profile.isEmpty && installed.count == 2,
+               "100 pre-dedup permutations keep the watched installation, release, language, decoded floor and instant transport: \(switched) switches, \(unsafe) ambiguous accepts")
+        SourcePreferences.stub = StubPrefs()
+    }
+
     private static func staleReleaseHintNeverOverridesTheAnchor() {
         let hint = "show s01e07 1080p web"
         let anchored = stream(#"{"url":"https://cdn.invalid/a-1080.mkv","name":"Show S01E08 1080p WEB"}"#)

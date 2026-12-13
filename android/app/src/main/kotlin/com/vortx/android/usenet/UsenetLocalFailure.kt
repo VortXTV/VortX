@@ -49,6 +49,14 @@ internal enum class UsenetLocalFailure {
     }
 }
 
+/** A configured login that could not be tried. Reasons and copy never carry data from the provider. */
+internal enum class UsenetLoginBlock(val reason: String, val message: String) {
+    TLS_REQUIRED("secure_login_required",
+        "A Usenet login needs TLS. Check the secure port in Settings under Usenet servers, or choose another source."),
+    STORE_UNAVAILABLE("provider_store_unavailable",
+        "Your saved Usenet accounts could not be read. Please try again."),
+}
+
 /** What to tell the viewer, chosen only from the engine's fixed codes. Mirrors the Apple `UsenetFailureMessage`. */
 internal object UsenetFailureMessages {
     const val TORBOX_NOT_TRIED = "TorBox wasn't tried because you use your own usenet providers."
@@ -71,7 +79,7 @@ internal object UsenetFailureMessages {
         UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER ->
             "This release is no longer available on any of your usenet providers. Try another release."
         UsenetLocalFailure.TOO_LARGE -> "This release is too large to open on this device right now. Try another release."
-        UsenetLocalFailure.OTHER -> null
+        UsenetLocalFailure.OTHER -> UsenetLoginBlock.entries.firstOrNull { it.reason == reason }?.message
     }
 
     /** The viewer-facing text for an own-provider failure, or null to keep the transport's own error. */

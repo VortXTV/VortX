@@ -323,7 +323,7 @@ fun PlaybackSettingsScreen(
 
             SettingsSection(
                 title = "Community",
-                footer = MoatConsent.DISCLOSURE + " Turning community improvements off stops sharing and receiving community data.",
+                footer = MoatConsent.DISCLOSURE + " " + stringResource(R.string.community_sharing_settings),
             ) {
                 ToggleRow(
                     label = "Community improvements",
@@ -336,7 +336,7 @@ fun PlaybackSettingsScreen(
                 )
                 ToggleRow(
                     label = "Community scrub previews",
-                    detail = null,
+                    detail = stringResource(R.string.community_scrub_preview_sharing),
                     checked = communityScrub,
                     onCheckedChange = {
                         communityScrub = it

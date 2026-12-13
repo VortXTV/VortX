@@ -152,17 +152,24 @@ import Foundation
                                  to: "invalidate")
             precondition(anchor.contains("let stream = currentStream")
                          && anchor.contains("seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,")
-                         && anchor.contains("decodedResolution: decoded, labelResolution: label, addon: stream.flatMap { addonName(for: $0) },")
-                         && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup"),
-                         "\(name) anchors the series to the playing stream's add-on and release at its first frame")
-            precondition(anchor.contains("seriesItemAnchored = true"),
-                         "\(name) marks the playing item anchored at its first frame")
-            // Failover before that first frame follows the source just chosen unless it continues the binge.
-            let untried = section(player, from: "private func nextUntriedStream() -> CoreStream? {", to: "let eligible:")
-            precondition(untried.contains("SeriesSourceSticky.failoverAnchor(")
-                         && untried.contains("itemAnchored: seriesItemAnchored")
-                         && untried.contains("bingeContinuation: decodedQualityGateApplies"),
-                         "\(name) failover ranks against the stored anchor only after the item's first frame or in a binge continuation")
+                         && anchor.contains("decodedResolution: decoded, labelResolution: label, addon: origin?.addon")
+                         && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup")
+                         && anchor.contains("installation: origin?.installation")
+                         && anchor.contains("displayedHeight: summary?.height"),
+                         "\(name) anchors the series to its actual installation, release and measured picture")
+            precondition(anchor.contains("seriesItemAnchored = origin != nil")
+                         && player.contains("WatchedRelease.mountedOrigin("),
+                         "\(name) records only a proven scoped mount after its first frame")
+            let untried = section(player, from: "private func nextUntriedStream() -> CoreStream? {", to: "let remaining =")
+            precondition(untried.contains("guard let key = seriesStickyKey")
+                         && untried.contains("seriesItemAnchored || decodedQualityGateApplies")
+                         && untried.contains("origin.installation == choice.installation")
+                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true)")
+                         && !failover.contains("StreamRanking.best("),
+                         "\(name) requires a current scoped mount even before first frame and never uses an unscoped fallback")
+            precondition(player.contains("nativeUsenetLease?.isClosed == true")
+                         && player.contains("waitGeneration ==") && player.contains("waitEpisode =="),
+                         "\(name) retires closed local leases and stale lookup waits")
             precondition(player.components(separatedBy: "seriesItemAnchored = false").count
                          == player.components(separatedBy: "currentPickWasExplicit = ").count,
                          "\(name) clears the first-frame anchor mark at every load start")
@@ -175,7 +182,8 @@ import Foundation
         precondition(preparer.contains("strictEpisode: true") && panel.contains("strictEpisode: true")
                      && detail.contains("strictEpisode: preserveChosenRelease")
                      && detail.contains("strictEpisode: true")
-                     && preparer.contains("requireInstant: choice.keepsInstantSource")
+                     && preparer.contains("EpisodePreparationSelection(best)")
+                     && !preparer.contains("iOSResolveRankedEpisodeCandidate(")
                      && preparer.contains("keepInstantSource: choice.keepsInstantSource")
                      && panel.contains("keepInstantSource: choice.keepsInstantSource"),
                      "the next-episode preparer and the tvOS episode panel keep the watched source class")

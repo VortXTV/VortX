@@ -1,6 +1,7 @@
 import Foundation
 
 // EXTRACTED_MODELS
+// EXTRACTED_RECOVERY
 
 private final class DispatchQueue {
     static let main = DispatchQueue()
@@ -18,11 +19,20 @@ private final class Delegate {
         if let event = data as? PlayerTimePositionEvent { events.append(event) }
     }
 }
+private struct Prefetch {
+    var keptOpenOwner: PlayerLoadToken?
+    func keepsOpen(owner: PlayerLoadToken) -> Bool { keptOpenOwner == owner }
+}
 private final class Controller {
     var mpv: Int? = 1
     var activeLoadToken: PlayerLoadToken? = PlayerLoadToken()
     let loadTokenLock = NSLock()
     var seekSettlement = MPVSeekSettlementPolicy<PlayerLoadToken>()
+    var seekEOFRecovery = SeekEOFRecoveryPolicy<PlayerLoadToken>()
+    var startMuted = false, loopPlayback = false
+    var previewSeekStorm = MPVPreviewSeekStormPolicy<PlayerLoadToken>()
+    var bingePrefetch = Prefetch()
+    func getDouble(_ name: String) -> Double { name == MPVProperty.duration ? 100 : 0 }
     var playDelegate: Delegate? = Delegate()
     init() { seekSettlement.reset(owner: activeLoadToken) }
     func callbackLoadToken() -> PlayerLoadToken? { activeLoadToken }
@@ -146,6 +156,18 @@ private final class Controller {
                 check(c.last?.positionSettled == false && c.last?.transportSettled == false,
                       "seeking/EOF/unknown native state cannot prove target-shaped timestamps")
             }
+        }
+        fresh { c in
+            c.bingePrefetch.keptOpenOwner = c.activeLoadToken
+            c.nativeSeek(); c.queuePosition(80)
+            c.nativeRestart(); c.queuePosition(99.5); c.queuePosition(99.49)
+            DispatchQueue.main.drain()
+            check(c.playDelegate?.events.map(\.seconds) == [99.49],
+                  "a kept-open native seek drops unsettled positions and the final half second")
+            c.issue(seeking: false); c.nativeSeek(); c.nativeRestart()
+            c.queuePosition(99.5); DispatchQueue.main.drain()
+            check(c.last?.seconds == 99.5 && c.last?.transportSettled == true,
+                  "an accepted viewer seek into the final half second still reaches the delegate")
         }
         if failures.isEmpty { print("PASS: production MPV emit position authority and strict attribution regressions") }
         else { failures.forEach { print("FAIL: \($0)") }; exit(1) }

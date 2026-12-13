@@ -23,17 +23,71 @@ import java.io.File
 
 class PlayerSourceSwitchingTest {
     @Test
+    fun aChildOnlyCancellationReleasesBothPendingSwitchesWithoutPublishingAnIncomingPlayer() = runBlocking {
+        for (episode in listOf(false, true)) {
+            val coordinator = PlayerSourceSwitchCoordinator()
+            val outer = coordinator.replaceOuterSession()
+            val now = Playable("https://fixture.invalid/video", "Now", startPositionMs = 15_000L)
+            val current = StreamSource("first", "A", "1080p", bingeGroup = "release")
+            val authority = requireNotNull(coordinator.beginRequest(outer))
+            var state = PlayerSourceSwitchState(outer, now, current)
+            var finished = 0
+            if (episode) {
+                state = beginPlayerEpisodeSwitch(state, Episode("next", "Next", 1, 2), authority)
+                resolveAndApplyPlayerEpisodeSwitch(coordinator, requireNotNull(state.pendingEpisodeSwitch),
+                    resolver = { throw CancellationException("private provider detail") },
+                    currentState = { state }, publishState = { incoming, _ -> state = incoming; finished++ })
+            } else {
+                state = beginPlayerSourceSwitch(state, current.copy(id = "other"), authority)
+                resolveAndApplyPlayerSourceSwitch(coordinator, requireNotNull(state.pendingSwitch),
+                    resolver = { throw CancellationException("private provider detail") },
+                    currentState = { state }, latestPositionMs = { 15_000L },
+                    publishState = { incoming, _ -> state = incoming; finished++ })
+            }
+            assertSame(now, state.playable)
+            assertEquals(1, finished)
+            assertFalse(state.isSwitching)
+            assertFalse(state.errorMessage.orEmpty().contains("private provider detail"))
+            assertFalse(coordinator.isCurrent(authority))
+        }
+    }
+
+    @Test
+    fun automaticMovieMismatchStopsBeforeResolutionWithoutMovingThePlayhead() = runBlocking {
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val outer = coordinator.replaceOuterSession()
+        val current = StreamSource("first", "A", "Movie 1080p", bingeGroup = "release")
+        val now = Playable("https://fixture.invalid/movie", "Now", startPositionMs = 15_000L)
+        val other = current.copy(id = "second", bingeGroup = "different")
+        var state = beginPlayerSourceSwitch(PlayerSourceSwitchState(outer, now, current), other,
+            requireNotNull(coordinator.beginRequest(outer)), automatic = true)
+        var calls = 0
+        resolveAndApplyPlayerSourceSwitch(coordinator, requireNotNull(state.pendingSwitch), resolver = {
+            calls++
+            Result.failure(IllegalStateException())
+        }, currentState = { state }, latestPositionMs = { 0L }, publishState = { replacement, confirm ->
+            state = replacement
+            confirm()
+        })
+        assertEquals(0, calls)
+        assertSame(now, state.playable)
+        assertEquals(15_000L, state.playable.startPositionMs)
+        assertNull(state.pendingSwitch)
+        assertTrue(state.errorMessage != null)
+    }
+
+    @Test
     fun automaticBingeHopsRespectActualTransportAndCarryTheOriginalFloor() {
         val coordinator = PlayerSourceSwitchCoordinator()
         val outer = coordinator.replaceOuterSession()
         val current = StreamSource("first", "A", "Show 1080p", bingeGroup = "release")
-        val now = Playable("https://fixture.invalid/first", "Now", bingeQualityFloor = 1080)
+        val now = Playable("https://fixture.invalid/first", "Now", bingeQualityFloor = 1080, bingeMeasuredHeight = 1000)
         val other = current.copy(id = "second")
         fun switch(candidate: StreamSource, peer: Boolean, automatic: Boolean): PlayerSourceSwitchCompletion {
             val state = beginPlayerSourceSwitch(PlayerSourceSwitchState(outer, now, current), candidate,
                 requireNotNull(coordinator.beginRequest(outer)), automatic)
             val resolved = PlayerSourceSwitchResolution(
-                Playable("https://fixture.invalid/next", "Next", isTorrent = peer),
+                Playable("https://fixture.invalid/next", "Next", isTorrent = peer, bingeMeasuredHeight = 1080),
                 commitGate = PlayerSourceSwitchCommitGate(), commitAuthorityIsCurrent = { true }, commitAccepted = {})
             return completePlayerSourceSwitch(state, requireNotNull(state.pendingSwitch), Result.success(resolved), 0L)
                 .also { resolved.discard() }
@@ -44,13 +98,16 @@ class PlayerSourceSwitchingTest {
         val admitted = switch(other, peer = false, automatic = true).state
         assertEquals(other, admitted.currentSource)
         assertEquals(1080, admitted.playable.bingeQualityFloor)
+        assertEquals("newer measurement wins", 1080, admitted.playable.bingeMeasuredHeight)
         for (fallback in listOf(other.copy(addon = "B"), other.copy(bingeGroup = "other"))) {
             val state = switch(fallback, peer = false, automatic = true).state
-            assertEquals("another add-on or release that keeps the class and floor is admitted", fallback, state.currentSource)
+            assertEquals("same quality does not prove the watched release", current, state.currentSource)
+            assertSame(now, state.playable)
             assertEquals(1080, state.playable.bingeQualityFloor)
         }
         val manual = switch(other.copy(addon = "B"), peer = true, automatic = false).state.playable
         assertTrue(manual.userForcedSource && manual.isTorrent && manual.bingeQualityFloor == null)
+        assertNull(manual.bingeMeasuredHeight)
     }
 
     @Test

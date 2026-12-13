@@ -43,10 +43,11 @@ struct PlaybackRequest: Identifiable {
     /// Exact source row that produced the URL, retained for raw-torrent selector provenance.
     var sourceStream: CoreStream? = nil
     var sourceAddon: String? = nil
+    var sourceInstallation: String? = nil
     /// Account-confirmed debrid-cache snapshot captured at launch, so the player's cached-advance / binge /
     /// failover re-rank (`rankedCandidates` / `best` / `bestCachedResolution`) sees the same cache awareness
     /// the source list ranked with (Beta 26 A2). Default empty keeps every existing request site compiling.
-    var debridCachedHashes: Set<String> = []
+    var debridProviders: DebridProviderSnapshot? = nil
     /// Exact series engine identity confirmed by the launch path. nil keeps engine writes closed.
     var enginePlayerVideoId: String? = nil
     /// yt-direct adaptive pair (trailers / pasted YouTube links): the separate AUDIO stream mpv mounts
@@ -61,6 +62,8 @@ struct PlaybackRequest: Identifiable {
     /// load failure it MUST hop to a fresh source instead of dead-ending: a stored debrid link expires, and the
     /// resume's job is to get you watching. Distinct from wasExplicitPick, where a manual source-row tap dead-ends.
     var wasResume: Bool = false
+    var preparedUpNext: Bool = false
+    var preparedChoice: SeriesSourceSticky.Snapshot? = nil
     /// "Play from start" (backlog E): start this playback at 0:00 even when a saved resume position exists,
     /// WITHOUT re-running source selection. It rides the SAME source-resolution path as Watch Now / Resume
     /// (so the source is identical, per the play-from-start invariant); only the start position differs. The
@@ -334,15 +337,17 @@ struct RootView: View {
                 TVPlayerView(url: req.url, title: req.title, meta: req.meta, episodes: req.episodes,
                              seriesInventoryAuthority: req.seriesInventoryAuthority,
                              sourceHint: req.sourceHint, torrent: req.torrent, bingeGroup: req.bingeGroup,
-                             headers: req.headers, forceMPV: req.forceMPV,
+                             headers: req.debridRef == nil ? req.headers : nil, forceMPV: req.forceMPV,
                              initialEnginePreference: req.initialEnginePreference, isTrailer: req.isTrailer,
                              trailerYouTubeID: req.trailerYouTubeID,
                              audioSidecarURL: req.audioSidecarURL, debridRef: req.debridRef,
                              initialSourceStream: req.sourceStream,
                              initialSourceAddon: req.sourceAddon,
+                             initialSourceInstallation: req.sourceInstallation,
                              initialEnginePlayerVideoId: req.enginePlayerVideoId,
-                             debridCachedHashes: req.debridCachedHashes,
-                             startedFromExplicitPick: req.wasExplicitPick, startedFromResume: req.wasResume,
+                             debridProviders: req.debridProviders,
+                             startedFromExplicitPick: req.wasExplicitPick, startedFromResume: req.wasResume, startedPreparedUpNext: req.preparedUpNext,
+                             initialPreparedChoice: req.preparedChoice,
                              startFromZero: req.startFromZero, startAtSeconds: req.startAtSeconds,
                              playbackQueueToken: req.playbackQueueToken,
                              onPlaybackIdentityCommitted: {

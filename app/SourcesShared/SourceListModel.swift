@@ -233,7 +233,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private lazy var releaseLookups: UsenetReleaseLookups = {
         let endpoint: @MainActor () -> String? = { StremioServer.usenetEndpoint?.base }
         let servers: @Sendable () -> [String] = {
-            UsenetProviderStore.loadEnabledServers().filter { $0.enabled && $0.isValid }.map(\.nntpServerURL)
+            UsenetProviderServerList.lookupURLs(UsenetProviderStore.loadEnabledServers())
         }
         return UsenetReleaseLookups(endpoint: endpoint, servers: servers)
     }()
@@ -565,6 +565,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // Carry only the original Bridge identity across the detached hop.
         let owner = self
         let originalCoreIdentity = ObjectIdentifier(core)
+        // Only movie and episode pages supply a title target. Live and explicit add-on order
+        // never enter the video comparison.
+        let comparisonOwner = ctx.titleMatch != nil && !prefsSnapshot.useAddonOrder
+            ? SourceOrderComparison.admission(for: debridCache, rankedHashes: cachedHashes) : nil
+        let comparisonTarget = comparisonOwner != nil ? PlaybackMutationTarget.capture(core: core) : nil
         let metaToken = VXProbeRedaction.identityToken(ctx.metaId.isEmpty ? nil : ctx.metaId)
 
         Task.detached(priority: .userInitiated) { [weak owner] in
@@ -603,11 +608,17 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
                 }
             }
+            var comparison: SourceOrderComparison.Input?
             let (ranked, rankedBest, rankedTiers, rankedResOpts) =
                 StreamRanking.capturedPresentation(assembled, preferences: workerPreferences,
                     continuity: ctx.continuity, pin: ctx.pin, sticky: sticky,
                     providerPenalty: providerPenalty, debridCachedHashes: cachedHashes,
-                    titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold)
+                    titleMatch: ctx.titleMatch, titleMatchThreshold: ctx.titleMatchThreshold,
+                    observeOrder: comparisonOwner != nil ? { admitted, eligible in
+                        comparison = SourceOrderComparison.Input(groups: admitted, ranked: eligible,
+                            cachedHashes: cachedHashes, episode: ctx.streamId != nil)
+                    } : nil)
+            let sample = comparison
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 reportedTags: StreamRanking.flavorTags, searchLabel: StreamRanking.qualityLabel)
@@ -668,6 +679,25 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 if settlement == .settledAll {
                     publicationOwner.settlementDeadlineTask?.cancel()
                     publicationOwner.settlementDeadlineTask = nil
+                }
+                if let sample, let comparisonOwner, let comparisonTarget {
+                    SourceOrderComparison.start(sample, mode: comparisonOwner.mode, current: { [weak publicationOwner] in
+                        guard let model = publicationOwner, model.generation == gen,
+                              model.context == ctx, model.pendingSignature == nil,
+                              let core = model.core, ObjectIdentifier(core) == originalCoreIdentity,
+                              SourceOrderComparison.acceptsTarget(mode: comparisonOwner.mode, title: ctx.titleMatch,
+                                  streamID: ctx.streamId, metaID: ctx.metaId, selectedID: core.metaDetails?.selected?.metaPath.id,
+                                  selectedType: core.metaDetails?.selected?.metaPath.type),
+                              let cache = model.debridCache,
+                              SourceOrderComparison.admission(for: cache, rankedHashes: sample.cachedHashes) == comparisonOwner,
+                              comparisonTarget.stillOwnsCurrentContext(core: core) else { return false }
+                        return signature == model.currentPlaybackSignature(context: model.livePlaybackContext(pin: ctx.pin))
+                    }, consume: { report in
+                        switch comparisonOwner.mode {
+                        case .legacy: VXProbe.log("sources", report.diagnostic)
+                        case .grades: SourceOrderComparison.recordGrade(report)
+                        }
+                    })
                 }
             }
 

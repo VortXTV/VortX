@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.nativeDirectPlayable
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
@@ -36,10 +37,8 @@ internal suspend fun <T> continueWatchingWarmAdmission(isAllowed: () -> Boolean,
  * (DNS + TCP + TLS), fetch the container HEADER, and touch the seek index at the tail, so when the viewer
  * hits play the first byte and the moov/index are already hot and the player starts faster.
  *
- * HARD RULE: direct / HTTP sources ONLY. A DEBRID (or torrent / usenet) source is NEVER resolved on mere
- * focus, because resolving hits a debrid account's unlock API (fair-use, one-time links) or the streaming
- * server. This warmer only ever touches a source that ALREADY carries a directly-playable http(s) URL and
- * is not a debrid-hosted link, so nothing is "resolved" and no account is charged. See [warmTargetUrl].
+ * A directly playable URL may still be a one-time debrid link or an add-on resolver. Until the
+ * origin is proven read-only for the current owner, ranking a source cannot authorize a request.
  *
  * SNAPSHOT / STALENESS GATE: every warm carries a monotonic generation; a newer focus supersedes an older
  * one (its in-flight reads see the generation move and stop), and a per-key staleness window keeps a
@@ -47,6 +46,16 @@ internal suspend fun <T> continueWatchingWarmAdmission(isAllowed: () -> Boolean,
  * caller's thread, and every failure is swallowed: a warm is a best-effort head start, never a dependency.
  */
 object SourceWarmer {
+    // No current row proves an owner-bound, read-only media origin. A setting cannot grant one.
+    internal val canReadMediaBeforePlay: Boolean get() = false
+
+    // Local Playable construction only. Never use this as authority to read a URL.
+    internal fun canStageLocally(source: StreamSource): Boolean =
+        source.url != null && !source.isTorrent && source.infoHash == null && source.fileIdx == null &&
+            source.ytId == null && source.externalUrl == null && !source.communityJsTransport &&
+            source.nzbUrl == null && source.nzbUrls.isEmpty() && source.usenetKnownHash == null &&
+            source.usenetServers.isEmpty() && source.fileMustInclude == null &&
+            nativeDirectPlayable(source)?.url == source.url
 
     private const val TAG = "VortxSourceWarmer"
 
@@ -115,7 +124,8 @@ object SourceWarmer {
         id: String,
         isAllowed: () -> Boolean = { true },
     ) {
-        if (!isAllowed()) return
+        // This extra listing would replace foreground bindings and permit a source-index write.
+        if (!canReadMediaBeforePlay || !isAllowed()) return
         if (!FocusPrefetchSetting.isEnabled(context)) return
         if (type != MediaType.MOVIE) return // series lacks a resume episode id on the CW card
         val key = "cw:${type.id}:$id"
@@ -157,20 +167,10 @@ object SourceWarmer {
         return warmTargetUrl(best)
     }
 
-    /**
-     * The URL to warm for [source], or null when it must not be warmed. Eligible ONLY when the source
-     * already carries a direct http(s) URL and is not a torrent / usenet / YouTube-trailer source and its
-     * host is not a known debrid host. A media-server direct-play source is always eligible (it is the
-     * viewer's own box). Pure, so the policy is unit-testable.
-     */
+    /** A playable URL, filename or media-server flag alone is never a speculative read grant. */
     internal fun warmTargetUrl(source: StreamSource): String? {
-        val url = source.url ?: return null
-        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return null
-        if (source.isTorrent || source.isUsenet || source.isYouTubeTrailer) return null
-        if (source.isMediaServer) return url
-        val host = runCatching { URL(url).host?.lowercase() }.getOrNull() ?: return null
-        if (DEBRID_HOST_FRAGMENTS.any { host.contains(it) }) return null
-        return url
+        if (!canReadMediaBeforePlay) return null
+        return source.url?.takeIf { canStageLocally(source) && !mentionsDebrid(it) }
     }
 
     private fun isFresh(key: String): Boolean {
@@ -191,14 +191,15 @@ object SourceWarmer {
         Log.i(TAG, "warmed pick for $key (header=$headerOk) host=${runCatching { URL(url).host }.getOrNull()}")
     }
 
-    /** GET [range] with finite timeouts, read a bounded prefix, discard. Returns whether a 2xx/3xx opened. */
+    /** GET [range] with finite timeouts, read a bounded prefix, discard. Returns whether a 2xx opened. */
     private suspend fun drainRange(url: String, range: String, gen: Long, isAllowed: () -> Boolean = { true }): Boolean {
         if (gen != generation.get() || !isAllowed()) return false
+        if (!canReadMediaBeforePlay) return false
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
-            instanceFollowRedirects = true
+            instanceFollowRedirects = false
             setRequestProperty("Range", range)
         }
         return try {

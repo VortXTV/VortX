@@ -2,6 +2,7 @@ package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.Episode
+import com.vortx.android.player.PlaybackAudioIntent
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.LibraryItemInfo
@@ -24,6 +25,20 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DetailEpisodeTargetPolicyTest {
+    @Test fun inheritedAudioKeepsTheRequestedRoleUntilARealReset() {
+        val preference = PlaybackBingeAudioPreference()
+        preference.select("hin", PlaybackAudioIntent.Role.DESCRIPTION)
+        assertEquals(PlaybackAudioIntent("hi", PlaybackAudioIntent.Role.DESCRIPTION), preference.inherited("hi"))
+        assertNull(preference.inherited("fr"))
+        for (unknown in listOf(null, "unknown", "hix", "und", "Hindi")) {
+            preference.select(unknown)
+            assertNull(preference.inherited("en"))
+            assertNull(preference.inherited("hi"))
+        }
+        preference.reset()
+        assertEquals(PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN), preference.inherited("en"))
+    }
+
     @Test
     fun `warm and cold binge ranking share explicit playing language without changing detail or global preferences`() {
         val preference = PlaybackBingeAudioPreference()

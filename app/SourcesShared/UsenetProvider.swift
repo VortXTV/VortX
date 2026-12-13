@@ -33,17 +33,20 @@ enum UsenetProviderStore {
     }
 
     /// Load and decode the current owner's FULL saved server list (priority order, enabled and disabled),
-    /// or nil when nothing is saved / a value is malformed. Pure and thread-safe (the Keychain boundary is
-    /// lock-backed). A legacy single-server value migrates transparently into a one-server list here.
+    /// empty for a confirmed missing item, nil for an unreadable one. The Keychain boundary is
+    /// lock-backed. A legacy single-server value migrates transparently into a one-server list here.
     static func loadServerList() -> UsenetProviderServerList? {
         loadServerList(ownerCapture: CredentialScopeRegistry.shared.capture())
     }
 
     static func loadServerList(ownerCapture capture: CredentialScopeRegistry.Capture) -> UsenetProviderServerList? {
-        guard let ownerAccount = account(capture), case .value(let json) = Keychain.confirmedString(ownerAccount),
-              let data = json.data(using: .utf8) else { return nil }
-        guard CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
-        let decoded = UsenetProviderServerList.decode(data)
+        guard let ownerAccount = account(capture) else { return nil }
+        let decoded: UsenetProviderServerList?
+        switch Keychain.confirmedString(ownerAccount) {
+        case .missing: decoded = UsenetProviderServerList(servers: [])
+        case .failure: return nil
+        case .value(let json): decoded = UsenetProviderServerList.decode(Data(json.utf8))
+        }
         guard CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
         return decoded
     }
@@ -52,11 +55,11 @@ enum UsenetProviderStore {
     /// must capture this BEFORE their first await and pass the array through, never re-read the account
     /// mid-flight.
     static func loadEnabledServers() -> [UsenetProviderServer] {
-        loadEnabledServers(ownerCapture: CredentialScopeRegistry.shared.capture())
+        loadEnabledServers(ownerCapture: CredentialScopeRegistry.shared.capture()) ?? []
     }
 
-    static func loadEnabledServers(ownerCapture capture: CredentialScopeRegistry.Capture) -> [UsenetProviderServer] {
-        loadServerList(ownerCapture: capture)?.enabledServers ?? []
+    static func loadEnabledServers(ownerCapture capture: CredentialScopeRegistry.Capture) -> [UsenetProviderServer]? {
+        loadServerList(ownerCapture: capture)?.enabledServers
     }
 
     /// Compatibility entry point for existing callers: the FIRST enabled server as a legacy single
@@ -100,8 +103,12 @@ enum UsenetProviderStore {
         let ok = Keychain.set(json, for: ownerAccount) == .success
         // An added, edited or re-enabled provider may carry what the others lost, so releases remembered as
         // missing everywhere are tried again. Played marks stay.
-        if ok, UsenetReleaseMemory.providersAddedOrChanged(previous: releaseIdentities(previous),
-                                                           current: releaseIdentities(list.enabledServers)) {
+        // A list with a paused login skipped the lookup. Once repaired or removed, let an open
+        // source list ask again even when its remaining providers were already present.
+        let enabled = list.enabledServers
+        let lookupResumed = previous.contains { !$0.canConnect } && !enabled.isEmpty && enabled.allSatisfy(\.canConnect)
+        if ok, lookupResumed || UsenetReleaseMemory.providersAddedOrChanged(previous: releaseIdentities(previous),
+                                                                           current: releaseIdentities(enabled)) {
             UsenetReleaseMemory.shared.clearDead()
         }
         refreshAvailability()
@@ -290,7 +297,7 @@ enum UsenetLocalResolver {
         }
         let addonServers = UsenetStreamValidation.nntpServers(servers)
         let savedServerURLs = UsenetStreamValidation.nntpServers(
-            savedServers.filter { $0.enabled && $0.isValid }.map(\.nntpServerURL))
+            savedServers.filter(\.canConnect).map(\.nntpServerURL))
         let attempts = UsenetRoutingPolicy.localAttempts(addonServers: addonServers,
                                                          savedServers: savedServerURLs,
                                                          excluding: excluding)
@@ -314,7 +321,12 @@ enum UsenetLocalResolver {
             func create(_ chosen: UsenetNodeClient.Selection) async throws -> UsenetNodeClient.CreatedStream {
                 try await UsenetNodeClient.createStream(
                     endpoint: endpoint, nzbURLs: validNZBs, servers: attempt.servers, session: session, timeout: requestTimeout,
-                    selection: chosen, onRelease: hearRelease, ownerIsCurrent: ownerIsCurrent
+                    selection: chosen, onRelease: hearRelease,
+                    segmentHealth: .init(enabled: {
+                        RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: false)
+                    }, warn: { count in
+                        DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count)")
+                    }), ownerIsCurrent: ownerIsCurrent
                 )
             }
             do {
@@ -441,7 +453,6 @@ struct UsenetProviderView: View {
     @State private var username = ""
     @State private var password = ""
     @State private var maxConnText = "10"
-    @State private var useSSL = true
 
     @State private var statusMessage: String?
     @State private var isError = false
@@ -580,6 +591,11 @@ struct UsenetProviderView: View {
                         .labelsHidden()
                 }
             }
+            if !server.useSSL {
+                Text("Login paused. Edit this server to use its secure port.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
             if editingID != server.id {
                 HStack(spacing: Theme.Space.md) {
                     Button("Edit") { beginEdit(server) }
@@ -632,7 +648,7 @@ struct UsenetProviderView: View {
                     #endif
 
                 fieldLabel("Password")
-                SecureField((editingID.map { storedPasswordIDs.contains($0) } ?? false)
+                SecureField(canKeepStoredPassword
                             ? "Saved - leave blank to keep" : "Your provider password", text: $password)
                     .font(.system(size: 15, design: .monospaced))
                     #if os(iOS)
@@ -660,11 +676,7 @@ struct UsenetProviderView: View {
                     .keyboardType(.numberPad)
                     #endif
 
-                Toggle("Use SSL", isOn: $useSSL)
-                    .tint(Theme.Palette.accent)
-                    .onValueChange(of: useSSL) { applySSLDefaultPort($0) }
-
-                Text("Most providers use SSL on port 563, or plain NNTP on port 119. Keep connections at or below your provider's limit.")
+                Text("Logins are encrypted. Most providers use port 563. Check your provider’s secure port before saving.")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
             }
@@ -708,10 +720,13 @@ struct UsenetProviderView: View {
     /// server with no stored secret must carry a non-empty entered password (enforced in `canSaveEditor`).
     private func persist() -> Bool {
         guard CredentialScopeRegistry.shared.isCurrent(ownerCapture) else { boundaryReset(); return false }
-        let storedPasswords = Dictionary((UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []).map { ($0.id, $0.password) }, uniquingKeysWith: { first, _ in first })
+        let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []
         let merged = servers.map { server in
             var full = server
-            if full.password.isEmpty { full.password = storedPasswords[server.id] ?? "" }
+            if full.password.isEmpty, let old = stored.first(where: { $0.id == server.id }),
+               old.canKeepPassword(host: server.host, port: server.port, username: server.username) {
+                full.password = old.password
+            }
             return full
         }
         let ok = UsenetProviderStore.save(UsenetProviderServerList(servers: merged), ownerCapture: ownerCapture)
@@ -729,7 +744,7 @@ struct UsenetProviderView: View {
         closeEditor()
         isAdding = true
         name = ""; host = ""; username = ""; password = ""
-        portText = "563"; maxConnText = "10"; useSSL = true
+        portText = "563"; maxConnText = "10"
     }
 
     private func beginEdit(_ server: UsenetProviderServer) {
@@ -738,10 +753,9 @@ struct UsenetProviderView: View {
         editingID = server.id
         name = server.name
         host = server.host
-        portText = String(server.port)
+        portText = String(server.suggestedSecurePort)
         username = server.username
         maxConnText = String(server.maxConnections)
-        useSSL = server.useSSL
         password = "" // never prefill the stored secret; blank keeps it
     }
 
@@ -752,11 +766,16 @@ struct UsenetProviderView: View {
         confirmingDeleteID = nil
     }
 
+    private var canKeepStoredPassword: Bool {
+        guard let id = editingID, storedPasswordIDs.contains(id), let port = Int(portText),
+              let old = servers.first(where: { $0.id == id }) else { return false }
+        return old.canKeepPassword(host: host, port: port, username: username)
+    }
+
     private var canSaveEditor: Bool {
-        let hasStoredPassword = editingID.map { storedPasswordIDs.contains($0) } ?? false
         return UsenetProviderConfiguration.isBareHost(host)
             && !username.isEmpty
-            && (!password.isEmpty || hasStoredPassword)
+            && (!password.isEmpty || canKeepStoredPassword)
             && (Int(portText).map { (1...65535).contains($0) } ?? false)
             && (Int(maxConnText).map { (1...100).contains($0) } ?? false)
     }
@@ -772,7 +791,7 @@ struct UsenetProviderView: View {
         if let id = editingID, let index = servers.firstIndex(where: { $0.id == id }) {
             // Blank password keeps exactly THIS server's stored password; id, position and enabled state
             // are preserved so the stable identity (and priority slot) survive the edit.
-            guard structural, !password.isEmpty || storedPasswordIDs.contains(id) else {
+            guard structural, !password.isEmpty || canKeepStoredPassword else {
                 fail("Fill in the host, username, and password.")
                 return
             }
@@ -783,7 +802,7 @@ struct UsenetProviderView: View {
             edited.username = username
             if !password.isEmpty { edited.password = password }
             edited.maxConnections = maxConns
-            edited.useSSL = useSSL
+            edited.useSSL = true
             servers[index] = edited
             if persist() {
                 closeEditor()
@@ -797,7 +816,7 @@ struct UsenetProviderView: View {
             }
             let added = UsenetProviderServer(name: name.isEmpty ? trimmedHost : name, host: trimmedHost,
                                              port: port, username: username, password: password,
-                                             maxConnections: maxConns, useSSL: useSSL, enabled: true)
+                                             maxConnections: maxConns, useSSL: true, enabled: true)
             servers.append(added)
             if persist() {
                 closeEditor()
@@ -851,13 +870,6 @@ struct UsenetProviderView: View {
         if persist() {
             statusOk("Restored \(undo.server.name) at its priority slot.")
         }
-    }
-
-    private func applySSLDefaultPort(_ ssl: Bool) {
-        // Only auto-nudge the port when it still holds the other mode's canonical default, so a custom port
-        // is never overwritten.
-        if ssl, portText == "119" { portText = "563" }
-        if !ssl, portText == "563" { portText = "119" }
     }
 
     private func statusOk(_ message: String) {

@@ -108,6 +108,17 @@ struct UsenetProviderServer: Codable, Sendable, Equatable, Identifiable {
             && (1...100).contains(maxConnections)
     }
 
+    // An old plain entry stays editable. It must still count as configured when deciding
+    // whether the viewer authorised a separate cloud download.
+    var canConnect: Bool { enabled && useSSL && isValid }
+
+    var suggestedSecurePort: Int { !useSSL && port == 119 ? 563 : port }
+
+    func canKeepPassword(host newHost: String, port newPort: Int, username newUser: String) -> Bool {
+        host.trimmingCharacters(in: .whitespaces).lowercased() == newHost.trimmingCharacters(in: .whitespaces).lowercased()
+            && username == newUser && (port == newPort || suggestedSecurePort == newPort)
+    }
+
     /// Same wire shape as the legacy credential's `nntpServerURL` (identical engine contract).
     var nntpServerURL: String {
         UsenetProviderCredentials(host: host, port: port, username: username, password: password,
@@ -146,9 +157,16 @@ struct UsenetProviderServerList: Codable, Sendable, Equatable {
         servers.filter(\.enabled)
     }
 
-    /// The first enabled server as a legacy single credential, for compatibility callers.
+    /// A partial set of providers cannot establish absence on every configured server.
+    static func lookupURLs(_ configured: [UsenetProviderServer]) -> [String] {
+        let active = configured.filter(\.enabled)
+        guard active.allSatisfy(\.canConnect) else { return [] }
+        return active.map(\.nntpServerURL)
+    }
+
+    /// The first usable server as a legacy single credential, for compatibility callers.
     var firstEnabledCredentials: UsenetProviderCredentials? {
-        guard let first = enabledServers.first, first.isValid else { return nil }
+        guard let first = servers.first(where: \.canConnect) else { return nil }
         return UsenetProviderCredentials(host: first.host, port: first.port, username: first.username,
                                          password: first.password, maxConnections: first.maxConnections,
                                          useSSL: first.useSSL)

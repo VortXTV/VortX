@@ -65,8 +65,8 @@ struct PreparedEpisodePickStoreTests {
         var fallback = fresh
         fallback.supplyingAddon = "Other"
         fallback.bingeGroup = "group-b"
-        expect(fallback.matchesSource(sourceClass: "instant"),
-               "a pick ranked under the same anchor may be the binge's fallback from another add-on or release")
+        expect(!fallback.matchesSource(sourceClass: "instant"),
+               "a pick from another installation or release cannot use the watched anchor")
         expect(!fresh.matchesSource(sourceClass: "peerToPeer"), "a changed class disallows the cached pick")
         fresh.torrent = true
         expect(!fresh.matchesSource(sourceClass: "instant"),

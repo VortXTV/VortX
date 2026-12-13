@@ -1,0 +1,453 @@
+package com.vortx.android.usenet
+
+import com.vortx.android.engine.OHJson
+import com.vortx.android.engine.OHJson.Obj
+import com.vortx.android.engine.VortxServer
+import java.security.SecureRandom
+import java.util.UUID
+import java.util.concurrent.Semaphore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * One private embedded runtime. No endpoint discovery, HTTP fallback or implicit restart.
+ * The caller supplies trusted route and storage measurements separately from the provider data.
+ * Only a single JNI exchange holds [gate]. No poll delay can block retirement or cancellation.
+ */
+internal class ProtectedNzbCommands(
+    private val native: (ByteArray, ByteArray) -> String? = { control, body ->
+        if (VortxServer.isAvailable()) VortxServer.nativeProtectedV1(control, body) else null
+    },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val pause: suspend () -> Unit = { delay(150L) },
+) {
+    enum class Route(internal val wire: String) { SAVED("saved"), ADDON("addon") }
+
+    class Owner internal constructor(
+        internal val runtime: String,
+        internal val token: String,
+        val port: Int,
+        internal val isCurrent: () -> Boolean,
+    ) {
+        internal val stopIdentity = Any()
+        internal val slots = Semaphore(8)
+        internal val tickets = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    }
+
+    class Reply internal constructor(val status: Int, val body: ByteArray, val lease: Lease?)
+    class Lease internal constructor(private val finish: suspend (Boolean) -> Boolean) {
+        suspend fun cancel(): Boolean = finish(false)
+        suspend fun remove(): Boolean = finish(true)
+    }
+
+    private class PendingStop(val runtime: String, val ownerIdentity: Any?)
+    private enum class Cleanup { CANCEL, REMOVE, SETTLED }
+
+    private class Operation(val owner: Owner) {
+        val id by lazy { UUID.randomUUID().toString() }
+        var sent = false
+        var started = 0L
+        var ticket: String? = null
+        var key: String? = null
+        var cancelConfirmed = false
+        var cleanup: Cleanup? = null
+    }
+
+    private val gate = Mutex()
+    private val generations = mutableSetOf<String>()
+    private val pendingCancellations = mutableSetOf<Operation>()
+    private var pendingStop: PendingStop? = null
+    @Volatile private var active: Owner? = null
+    private var retired: Owner? = null
+    private var stopped = false
+
+    internal val closed get() = stopped
+    internal val stopPending get() = pendingStop != null
+
+    suspend fun start(
+        serverHome: String,
+        cacheSize: Long,
+        btMaxConnections: Int,
+        port: Int = 0,
+        isCurrent: () -> Boolean,
+    ): Owner? = acquire(null, isCurrent) {
+        require(serverHome.isNotBlank() && serverHome.length <= MAX_CONTROL && '\u0000' !in serverHome)
+        require(port in 0..65535 && btMaxConnections > 0)
+        val bytes = ByteArray(32).also(SecureRandom()::nextBytes)
+        require(bytes.any { it != 0.toByte() })
+        val challenge = bytes.joinToString("") { "%02x".format(it) }
+        val receipt = exchange(command("start").number("version", 1).field("challenge", challenge)
+            .field("serverHome", serverHome).field("bind", "127.0.0.1").number("port", port.toLong())
+            .number("cacheSize", cacheSize).number("btMaxConnections", btMaxConnections.toLong()))
+        require(receipt.keys == setOf("kind", "version", "challenge", "runtime", "port", "operations", "capabilities"))
+        require(receipt.text("kind") == "launched" && receipt.integer("version") == 1L &&
+            receipt.text("challenge") == challenge)
+        val runtime = receipt.identifier("runtime", 48)
+        val bound = receipt.integer("port")
+        require(bound in 1L..65535L && (port == 0 || bound == port.toLong()))
+        val operations = receipt.strings("operations")
+        require(operations.size == OPERATIONS.size && operations.toSet() == OPERATIONS)
+        verifyCapabilities(receipt.obj("capabilities"))
+        runtime to bound.toInt()
+    }
+
+    suspend fun attach(after: Owner, isCurrent: () -> Boolean): Owner? =
+        acquire(after, isCurrent) { after.runtime to after.port }
+
+    private suspend fun acquire(
+        after: Owner?,
+        isCurrent: () -> Boolean,
+        verifiedRuntime: () -> Pair<String, Int>,
+    ): Owner? {
+        var acquired: Owner? = null
+        var delivered = false
+        try {
+            val owner = attempt {
+                withContext(Dispatchers.IO) {
+                    gate.withLock {
+                        require(!stopped && active == null && retired === after && isCurrent())
+                        currentCoroutineContext().ensureActive()
+                        val (runtime, port) = verifiedRuntime()
+                        // Only a fully verified launch receipt can authorise a compensating stop.
+                        try {
+                            require(isCurrent())
+                            currentCoroutineContext().ensureActive()
+                            val ack = exchange(command("attach").field("runtime", runtime)
+                                .field("expectedOwner", after?.token ?: "0"))
+                            require(ack.keys == setOf("kind", "owner") && ack.text("kind") == "attached")
+                            val token = ack.identifier("owner", 16)
+                            require(generations.add(token) && isCurrent())
+                            Owner(runtime, token, port, isCurrent).also {
+                                acquired = it
+                                active = it
+                                retired = null
+                            }
+                        } finally {
+                            if (acquired == null) stopLocked(runtime, after)
+                        }
+                    }
+                }
+            } ?: return null
+            if (!current(owner)) return null
+            currentCoroutineContext().ensureActive()
+            delivered = true
+            return owner
+        } finally {
+            if (!delivered) acquired?.let { stop(it) }
+        }
+    }
+
+    suspend fun retire(owner: Owner): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        gate.withLock {
+            if (active !== owner) return@withLock false
+            revoke()
+            if (acknowledged(command("retire", owner), "retired")) {
+                retired = owner
+                true
+            } else {
+                stopLocked(owner.runtime, owner)
+                false
+            }
+        }
+    }
+
+    suspend fun stop(owner: Owner): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        gate.withLock {
+            if (active === owner || retired === owner) stopLocked(owner.runtime, owner)
+            else pendingStop?.ownerIdentity === owner.stopIdentity && retryStopLocked()
+        }
+    }
+
+    /** A verified launch may fail before the caller receives an owner. Never stop a live successor. */
+    suspend fun retryStop(): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        gate.withLock { retryStopLocked() }
+    }
+
+    private fun revoke() {
+        active = null
+        pendingCancellations.forEach { it.owner.slots.release() }
+        pendingCancellations.clear()
+    }
+
+    private fun stopLocked(runtime: String, owner: Owner?): Boolean {
+        stopped = true
+        revoke()
+        retired = null
+        generations.clear()
+        pendingStop = PendingStop(runtime, owner?.stopIdentity)
+        return retryStopLocked()
+    }
+
+    private fun retryStopLocked(): Boolean {
+        val stop = pendingStop ?: return false
+        val gone = attempt {
+            val result = exchange(command("stop").field("runtime", stop.runtime))
+            // If the reply was lost after stopping, the exact runtime is already gone.
+            (result.keys == setOf("kind") && result.text("kind") == "stopped") ||
+                (result.keys == setOf("kind", "code") && result.text("kind") == "error" && result.text("code") == "retired")
+        }
+        if (gone != true) return false
+        pendingStop = null
+        return true
+    }
+
+    /** The operation UUID is generated here. Neither body nor route can override runtime authority. */
+    suspend fun submit(
+        owner: Owner,
+        route: Route,
+        body: ByteArray,
+        requestedBytes: Long? = null,
+        freeBytes: () -> Long? = { null },
+        disk: (() -> Pair<Long?, Long?>)? = null,
+        isCurrent: () -> Boolean = { true },
+    ): Reply? {
+        if (body.size > MAX_BODY || !owner.slots.tryAcquire()) return null
+        val operation = Operation(owner)
+        var delivered = false
+        fun admitted() = active === owner && attempt(isCurrent) == true && current(owner) &&
+            (!operation.sent || nowMs() - operation.started in 0L until DEADLINE_MS)
+        val input = body.copyOf()
+        try {
+            val reply = attempt {
+                withTimeoutOrNull(DEADLINE_MS) {
+                    withContext(Dispatchers.IO) {
+                        val create = Obj(input)
+                        require(create.keys.all { it in CREATE_FIELDS } && "servers" in create.keys)
+                        val payload = create.field("operationId", operation.id).encoded()
+                        var response = gate.withLock {
+                            require(admitted() && payload.size <= MAX_BODY)
+                            val control = command("submit", owner).field("route", route.wire)
+                            val (requested, free) = disk?.invoke() ?: (requestedBytes to freeBytes())
+                            requested?.let { control.number("requestedBytes", it) }
+                            free?.let { control.number("freeBytes", it) }
+                            require(admitted())
+                            operation.started = nowMs()
+                            currentCoroutineContext().ensureActive()
+                            operation.sent = true
+                            val initial = exchange(control, payload)
+                            // Only these exact initial rejections prove no operation was admitted.
+                            // Cancelling a never-admitted UUID consumes a native tombstone.
+                            if (initial.keys == setOf("kind", "code") && initial.text("kind") == "error" &&
+                                initial.text("code") in setOf("invalid", "capacity")) {
+                                operation.sent = false
+                                return@withContext null
+                            }
+                            initial
+                        }
+                        while (response.text("kind") == "pending") {
+                            require(response.keys == setOf("kind", "ticket"))
+                            val ticket = response.identifier("ticket", 16)
+                            if (operation.ticket == null) require(owner.tickets.add(ticket))
+                            else require(operation.ticket == ticket)
+                            operation.ticket = ticket
+                            require(admitted())
+                            pause()
+                            response = gate.withLock {
+                                require(admitted())
+                                currentCoroutineContext().ensureActive()
+                                exchange(command("poll", owner).field("ticket", ticket))
+                            }
+                        }
+                        require(admitted())
+                        val (status, result) = response.reply()
+                        val lease = if (status == 200) {
+                            require("error" !in result.keys)
+                            operation.key = result.text("key").also { require(KEY.matches(it)) }
+                            Lease { remove -> finish(operation, remove) }
+                        } else null
+                        Reply(status, result.encoded(), lease)
+                    }
+                }
+            } ?: return null
+            if (!admitted()) return null
+            currentCoroutineContext().ensureActive()
+            operation.ticket = null // The terminal reply has consumed its ticket.
+            delivered = true
+            return reply
+        } finally {
+            input.fill(0)
+            if (!delivered && operation.sent) compensate(operation) else owner.slots.release()
+        }
+    }
+
+    /** A lost handoff has no caller-held lease. Retain its permit until cleanup or revocation. */
+    private suspend fun compensate(op: Operation) = withContext(NonCancellable + Dispatchers.IO) {
+        gate.withLock<Unit> {
+            if (active !== op.owner) return@withLock op.owner.slots.release()
+            pendingCancellations.add(op)
+            if (!finishLocked(op, remove = false)) finishLocked(op, remove = false)
+        }
+    }
+
+    /** At most eight unresolved cancellations, all fenced to this exact owner. */
+    suspend fun retryCleanup(owner: Owner): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+        gate.withLock {
+            if (active !== owner || pendingCancellations.isEmpty()) return@withLock false
+            pendingCancellations.toList().forEach { finishLocked(it, remove = false) }
+            pendingCancellations.isEmpty()
+        }
+    }
+
+    /** A dropped handoff can still cancel its own old operation, never a successor's. */
+    private suspend fun finish(op: Operation, remove: Boolean): Boolean =
+        withContext(NonCancellable + Dispatchers.IO) {
+            gate.withLock { finishLocked(op, remove) }
+        }
+
+    private fun finishLocked(op: Operation, remove: Boolean): Boolean {
+        val action = if (remove) Cleanup.REMOVE else Cleanup.CANCEL
+        if (active !== op.owner || (op.cleanup != null && op.cleanup != action)) return false
+        op.cleanup = action
+        val confirmed = if (remove) {
+            val key = op.key ?: return false
+            acknowledged(command("remove", op.owner).field("operationId", op.id).field("key", key), "removed")
+        } else {
+            // Cancelling an operation does not remove its native ticket. Retry only missing receipts.
+            op.ticket?.let { if (abandon(op.owner, it)) op.ticket = null }
+            if (!op.cancelConfirmed) {
+                op.cancelConfirmed = acknowledged(command("cancel", op.owner).field("operationId", op.id), "cancelled")
+            }
+            op.ticket == null && op.cancelConfirmed
+        }
+        if (confirmed) {
+            op.cleanup = Cleanup.SETTLED
+            if (pendingCancellations.remove(op)) op.owner.slots.release()
+        }
+        return confirmed
+    }
+
+    private fun abandon(owner: Owner, ticket: String) = attempt {
+        val result = exchange(command("abandon", owner).field("ticket", ticket))
+        // A terminal poll or a lost abandon reply can leave the original ticket already gone.
+        (result.keys == setOf("kind") && result.text("kind") == "abandoned") ||
+            (result.keys == setOf("kind", "code") && result.text("kind") == "error" &&
+                result.text("code") == "ticket_missing")
+    } == true
+
+    suspend fun lookup(owner: Owner, route: Route, body: ByteArray, isCurrent: () -> Boolean = { true }): Reply? {
+        if (body.size > MAX_BODY) return null
+        val input = body.copyOf()
+        return try {
+            owned(owner) {
+                val request = Obj(input)
+                require(request.keys.all { it == "servers" || it == "nzbUrls" || it == "postHashes" })
+                require(isCurrent())
+                val (status, result) = exchange(command("lookup", owner).field("route", route.wire), input).reply()
+                if (status == 200) {
+                    require(result.keys == setOf("links", "posts"))
+                    require(OHJson.array(result.raw("links")).size == request["nzbUrls"]?.let(OHJson::array).orEmpty().size)
+                    require(OHJson.array(result.raw("posts")).size == request["postHashes"]?.let(OHJson::array).orEmpty().size)
+                }
+                Reply(status, result.encoded(), null)
+            }
+        } finally {
+            input.fill(0)
+        }
+    }
+
+    /** Acknowledges only this runtime's memory. It never acknowledges durable or legacy deletion. */
+    suspend fun forgetMemory(owner: Owner, isCurrent: () -> Boolean = { true }): Boolean = owned(owner) {
+        require(isCurrent())
+        val ack = exchange(command("forgetMemory", owner))
+        ack.keys == setOf("kind", "scope") && ack.text("kind") == "forgotten" && ack.text("scope") == "ownerMemory"
+    } == true
+
+    private suspend fun <T> owned(owner: Owner, block: () -> T): T? = attempt {
+        withContext(Dispatchers.IO) {
+            gate.withLock {
+                require(current(owner))
+                currentCoroutineContext().ensureActive()
+                block()
+            }
+        }.takeIf { current(owner) }.also { currentCoroutineContext().ensureActive() }
+    }
+
+    private fun current(owner: Owner) = active === owner && attempt(owner.isCurrent) == true && active === owner
+
+    private fun exchange(control: Obj, body: ByteArray = ByteArray(0)): Obj {
+        val packet = control.encoded()
+        require(packet.size <= MAX_CONTROL && body.size <= MAX_BODY)
+        val raw = try {
+            requireNotNull(native(packet, body))
+        } finally {
+            packet.fill(0)
+            body.fill(0)
+        }
+        require(raw.length <= MAX_REPLY)
+        val bytes = raw.toByteArray(Charsets.UTF_8)
+        require(bytes.size <= MAX_REPLY && OHJson.utf8(bytes) == raw)
+        return Obj(bytes)
+    }
+
+    private fun acknowledged(control: Obj, kind: String) = attempt {
+        val result = exchange(control)
+        result.keys == setOf("kind") && result.text("kind") == kind
+    } == true
+
+    private fun Obj.reply(): Pair<Int, Obj> {
+        require(keys == setOf("kind", "status", "body") && text("kind") == "reply")
+        val status = integer("status")
+        val body = obj("body")
+        require(status == 200L || (status in 400L..599L && body.text("error").isNotBlank() && "key" !in body.keys))
+        return status.toInt() to body
+    }
+
+    private fun verifyCapabilities(caps: Obj) {
+        require(caps.integer("version") == 1L && caps.integer("segmentHealth") == 1L &&
+            caps.text("operationIdFormat") == "uuid")
+        for (flag in listOf("raw", "multipartYenc", "checksumsRequired", "operationCancellation", "diskPreload")) {
+            require(caps.enabled(flag))
+        }
+        val archives = caps.strings("archives")
+        require(archives.distinct().size == archives.size && archives.containsAll(listOf("rar4-store", "rar5-store", "7z-copy")))
+        val selection = caps.obj("selection")
+        require(selection.enabled("fileIdx") && selection.enabled("fileMustInclude") && selection.enabled("episode") &&
+            selection.text("fileIdxOrder") == "nzb-media-or-archive-entry-order" && selection.text("regexSyntax") == "bare-or-js-ims")
+        val outcomes = caps.obj("outcomes")
+        require(outcomes.integer("version") == 2L && outcomes.text("scope") == "ownerMemory" &&
+            "lookup" !in outcomes.keys && "forget" !in outcomes.keys &&
+            outcomes.text("postHash") == "sha256-playable-first-segment-ids-v2" &&
+            outcomes.text("deadIdentity") == "sha256-playable-message-ids-v1" &&
+            outcomes.text("hint") == "deadHint" && outcomes.text("missingCode") == "missing_on_every_provider")
+    }
+
+    private fun command(op: String, owner: Owner? = null): Obj = Obj().field("op", op).apply {
+        if (owner != null) field("runtime", owner.runtime).field("owner", owner.token)
+    }
+    private fun Obj.field(key: String, value: String) = set(key, OHJson.quote(value))
+    private fun Obj.number(key: String, value: Long) = set(key, OHJson.literal(value.also { require(it >= 0) }.toString()))
+    private fun Obj.integer(key: String) = OHJson.integer(raw(key))
+    private fun Obj.enabled(key: String) = OHJson.utf8(raw(key)) == "true"
+    private fun Obj.strings(key: String) = OHJson.array(raw(key)).map(OHJson::text)
+    private fun Obj.identifier(key: String, length: Int): String = text(key).also { token ->
+        require(token.length == length && token.all { it in "0123456789abcdef" } && token.any { it != '0' })
+    }
+
+    private inline fun <T> attempt(block: () -> T): T? = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: LinkageError) {
+        null
+    } catch (_: Exception) {
+        null
+    }
+
+    private companion object {
+        const val MAX_CONTROL = 16 * 1024
+        const val MAX_BODY = 2 * 1024 * 1024
+        const val MAX_REPLY = MAX_BODY + MAX_CONTROL
+        const val DEADLINE_MS = 45_000L
+        val KEY = Regex("[0-9a-f]{32}")
+        val OPERATIONS = setOf("attach", "retire", "stop", "submit", "poll", "abandon", "cancel", "remove", "lookup", "forgetMemory")
+        val CREATE_FIELDS = setOf("servers", "nzbUrls", "nzbUrl", "fileIdx", "fileMustInclude", "episode", "segmentHealth")
+    }
+}

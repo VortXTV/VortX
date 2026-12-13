@@ -518,8 +518,9 @@ object StreamRanking {
 
     /// A short resolution tag for the quality badge ("4K" / "1080p" / …), or "Other" when the resolution
     /// can't be determined. Mirrors Apple `qualityLabel`.
-    fun qualityLabel(source: StreamSource): String {
-        val t = qualityText(source)
+    fun qualityLabel(source: StreamSource): String = qualityLabel(qualityText(source))
+
+    private fun qualityLabel(t: String): String {
         explicitResolution(t)?.let { r ->
             if (r >= 4000) return if (implausibleForResolution(t)) "Other" else "4K"
             return "${r}p"
@@ -531,8 +532,9 @@ object StreamRanking {
     /// The flavour tags WITHOUT the resolution label (Remux · HDR · Atmos · HEVC · Cached, plus a junk
     /// class when the name reads as a low-quality release), for the source row's detail line. Mirrors Apple
     /// `flavorTags`.
-    fun flavorTags(source: StreamSource): List<String> {
-        val t = qualityText(source)
+    fun flavorTags(source: StreamSource): List<String> = flavorTags(source, qualityText(source))
+
+    private fun flavorTags(source: StreamSource, t: String): List<String> {
         val tags = mutableListOf<String>()
         if (t.contains("remux")) tags += "Remux"
         else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
@@ -661,6 +663,19 @@ object StreamRanking {
     private fun audioLanguageCodes(source: StreamSource): List<String> {
         val tags = streamTechnicalTags(source)
         return langTokens.keys.filter { claimsAudioLanguage(tags, it) }.sorted()
+    }
+
+    /** A badge can list possible languages. An automatic change needs a single unambiguous audio tag. */
+    internal fun continuityLanguage(source: StreamSource): String? {
+        val text = qualityText(source)
+        if (boundedMatch(text, """(?:multi|hard|soft)?[ ._-]?sub(?:s|bed|titles?|titling)?|cc|sdh|captions?|vostfr|korsub|legendado""") ||
+            text.contains("中字") || text.contains("字幕")) return null
+        val tags = streamTechnicalTags(source)
+        return langTokens.keys.singleOrNull { code ->
+            langTokens.getValue(code).any { token ->
+                token !in subtitleContextTokens && token.any(Char::isLetter) && boundedMatch(tags, token)
+            }
+        }
     }
 
     /// "1 seeder", "1,402 seeders": en-US grouping on every device so all platforms print the same text.
@@ -798,6 +813,17 @@ object StreamRanking {
     /// Whether a source plays instantly (debrid-cached / direct), parsing the quality text for the caller.
     /// Mirrors Apple `isCachedSource`.
     fun isCachedSource(s: StreamSource): Boolean = isCached(s, qualityText(s))
+
+    /** Read this exact occurrence without consulting or populating the host's text cache. */
+    internal fun comparisonTokens(source: StreamSource): Pair<String, Boolean> {
+        val text = cleanedText(listOf(source.title, source.description, source.quality, source.filename))
+        val grade = qualityLabel(text)
+        val tags = flavorTags(source, text)
+        val allowed = listOf("Remux", "BluRay", "WEB", "DV", "HDR10+", "HDR10", "HDR", "Atmos", "HEVC", "AV1", "H.264")
+        val tokens = mutableListOf(if (grade == "4K") "2160p" else grade)
+        for (tag in allowed) if (tag in tags) tokens += if (tag == "WEB") "WEB-DL" else tag
+        return tokens.joinToString(" ") to isCached(source, text)
+    }
 
     /// A raw torrent that would play peer to peer: no add-on link, and not marked cached by the viewer's debrid
     /// service (a confirmed-cached hash resolves through debrid at play time). Cached and uncached debrid
@@ -1257,7 +1283,7 @@ object StreamRanking {
     // ---- Text parsing ----
 
     private val regexCache = ConcurrentHashMap<String, Regex>()
-    private val textCache = ConcurrentHashMap<String, String>()
+    private val textCache = ConcurrentHashMap<List<String?>, String>()
 
     private fun re(pattern: String): Regex = regexCache.getOrPut(pattern) {
         runCatching { Regex(pattern) }.getOrElse { Regex(Regex.escape(pattern)) }
@@ -1276,13 +1302,13 @@ object StreamRanking {
 
     /// The stream's quality text: name + description + quality + filename, lowercased, with the variation
     /// selector + container extensions stripped and add-on template blobs removed BEFORE any token is
-    /// parsed. Mirrors Apple `qualityText` (name + description + behaviorHints.filename); memoized per stream
-    /// id. The [StreamSource.filename] (behaviorHints.filename) carries the real release tags many
-    /// debrid/torrent add-ons put there, so it is folded in exactly as Apple does.
+    /// parsed. Mirrors Apple `qualityText` (name + description + behaviorHints.filename). Two installed
+    /// add-ons can share a handle but disagree about the tracks, so cache only by the actual text.
+    /// [StreamSource.filename] carries the real release tags many debrid/torrent add-ons put there.
     private fun qualityText(source: StreamSource): String {
-        val key = source.id
+        val key = listOf(source.title, source.description, source.quality, source.filename)
         textCache[key]?.let { return it }
-        val text = cleanedText(listOf(source.title, source.description, source.quality, source.filename))
+        val text = cleanedText(key)
         if (textCache.size > 32_768) textCache.clear()
         textCache[key] = text
         return text

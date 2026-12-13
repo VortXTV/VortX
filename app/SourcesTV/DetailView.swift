@@ -4187,15 +4187,18 @@ struct CoreStreamList: View {
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration) else { return }
         guard let pm = meta else { return }
         let hint = downloadEpisode(pm)
+        let evidence = debridCache.providerEvidence(for: best)
         let ref: DebridPlaybackRef?
         if episodeStreamId != nil, best.url == nil, hint == nil {
             ref = nil
         } else {
-            ref = await DebridCoordinator.shared.resolvedPlaybackRef(for: best, episode: hint)
+            ref = await DebridCoordinator.shared.resolvedPlaybackRef(
+                for: best, episode: hint, providerEvidence: evidence, permitsProviderCreate: true)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration
             ), owner.allows(best) else { ref?.nativeUsenetLease?.close(); return }
         }
+        guard ref != nil || evidence == nil else { return }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: best.isUsenet, resolvedURL: ref?.url,
             fallbackURL: best.playableURL(isEpisode: episodeStreamId != nil)
@@ -4614,14 +4617,8 @@ struct CoreStreamList: View {
                                             trailerYouTubeID: stream.youTubeTrailerID)
     }
 
-    /// AUTO-PICK play (the "Watch Now" button + resolution long-press): race the top few CACHED sources in
-    /// parallel so we reach a genuinely-cached link fast instead of committing to `best` alone, which, when
-    /// `best` is a false-cached row (an add-on ⚡ that this account does not actually hold), serially times
-    /// out before the user reaches a real one. `groups` is already StreamRanking-ordered (continuity / binge /
-    /// pin applied), so flattening it preserves that order as the candidate order. FAIL-SOFT: if the parallel
-    /// race yields nothing (no confirmed-cached row, or every leg failed) it falls straight through to today's
-    /// single-resolve `play(best)`, so the no-key / no-cache path is unchanged. A MANUAL row tap still calls
-    /// `play(_:)` directly (`streamRow`), resolving exactly the row the user chose.
+    /// Watch resolves the exact ranked source once. The ordinary path remains available
+    /// only when the provider has not been asked to resolve the row.
     /// `resumeSuggestion` is "Play from start" generalized past 0:00: begin at an explicit second, still WITHOUT
     /// re-picking the source and still WITHOUT touching the stored resume point. It carries the Trakt
     /// "Resume from <time>" chip's offer down to the player and is the ONLY way that feature reaches
@@ -4696,10 +4693,9 @@ struct CoreStreamList: View {
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
-        // EXACT-SOURCE RESUME (owner requirement): if this title was last played through a specific debrid
-        // source, resume THAT source directly - reresolve a fresh link for the same file - instead of
-        // re-running source selection across every add-on (the "Tried N sources / this source didn't load"
-        // failure). Only when the stored source is genuinely gone do we drop to the auto-pick race below.
+        // A failed refresh cannot authorise a fresh submission.
+        let playbackOwner = UsenetLocalResolver.captureNativeOwner()
+        let providers = debridCache.providerSnapshot
         if initialTraktNextEpisodeOffer == nil, let m = meta,
            let entry = LastStreamStore.entry(for: m.libraryId, profileID: ProfileStore.shared.activeID),
            URL(string: entry.url)?.isFileURL != true,
@@ -4707,23 +4703,23 @@ struct CoreStreamList: View {
            // Movie: always this title. Series: only when the stored episode is the one being played.
            (!isEpisodePlayback || entry.videoId == (episodeStreamId ?? m.videoId)),
            !(PlaybackSettings.torrentsDisabled && entry.torrent == true) {
-            let resumeResult: (url: URL, refreshed: Bool)
+            let resumeResult: (url: URL, refreshed: Bool, torrentId: Int?, fileId: Int?)
             if isEpisodePlayback, entry.fileIdx == nil, episodeHint == nil {
-                resumeResult = (URL(string: entry.url) ?? URL(fileURLWithPath: "/"), false)
+                resumeResult = (URL(string: entry.url) ?? URL(fileURLWithPath: "/"), false, nil, nil)
             } else {
                 resumeResult = await CWResume.resolvedURL(for: entry)
-                guard targetIsCurrent(
+                guard !Task.isCancelled, await playbackOwner.isCurrent(), targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
                 ) else { return }
             }
-            let (url, refreshed) = resumeResult
+            let (url, refreshed, verifiedTorrentId, verifiedFileId) = resumeResult
             if refreshed, !url.isFileURL, let service = entry.debridService.flatMap(DebridService.init(rawValue:)) {
                 // A fresh link for the SAME source: play it as an EXPLICIT pick (no silent hop) so the resume
                 // honors the user's chosen source, exactly as a manual source-row tap would. Carry the debrid
                 // provenance so the play-record re-stores it and the NEXT resume can reresolve again.
                 let ref = DebridPlaybackRef(url: url, service: service,
-                                            infoHash: hash, torrentId: entry.debridTorrentId,
-                                            fileId: entry.debridFileId, fileIdx: entry.fileIdx)
+                                            infoHash: hash, torrentId: verifiedTorrentId,
+                                            fileId: verifiedFileId, fileIdx: entry.fileIdx)
                 guard let resumeSource = exactResumeSource(entry: entry, url: url, in: groups) else {
                     return
                 }
@@ -4745,26 +4741,34 @@ struct CoreStreamList: View {
                                                     bingeGroup: entry.bingeGroup, headers: entry.headers,
                                                     initialEnginePreference: launchEnginePreference,
                                                     debridRef: ref, sourceStream: resumeSource,
-                                                    debridCachedHashes: debridCache.cachedHashes,
+                                                    debridProviders: providers,
                                                     enginePlayerVideoId: engineVideoID,
                                                     wasExplicitPick: true, wasResume: true, startFromZero: fromStart,
                                                     startAtSeconds: admittedStart.seconds,
                                                     playbackQueueToken: playbackQueueToken)
                 return
             }
+            sourcePlaybackMessage = "The saved link could not be refreshed. Choose a source to play."
+            return
         }
         // Candidate order = the already-ranked list order (continuity/binge/pin preserved), best first.
         let candidates = groups.flatMap(\.streams)
-        if (!isEpisodePlayback || episodeHint != nil),
-           let win = await DebridCoordinator.shared.resolveFirstPlayable(
-            candidates: candidates, episode: episodeHint, cachedHashes: debridCache.cachedHashes,
-            cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: best) {
+        let selection: DebridCoordinator.WatchResolution
+        if !isEpisodePlayback || episodeHint != nil {
+            selection = await DebridCoordinator.shared.resolveFirstPlayable(
+                candidates: candidates, episode: episodeHint, cachedHashes: providers.hashes,
+                cachedUsenetURLs: debridCache.cachedUsenetURLs, labeledBest: best,
+                confirmedService: debridCache.confirmedService(for: best), permitsProviderCreate: explicitSourceChoice)
+        } else {
+            selection = .unattempted
+        }
+        if let win = selection.winner {
             var randomHandedOff = false
-            defer { if randomAttempt != nil && !randomHandedOff { win.ref.nativeUsenetLease?.close() } }
+            defer { if !randomHandedOff { win.ref.nativeUsenetLease?.close() } }
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
-            // A parallel-cached winner is a remote direct link: present it exactly as the single-resolve
+            // The provider returned a remote direct link: present it exactly as the single-resolve
             // debrid branch does (engine wired for state, torrent:false, no /create, no closeTorrent).
             let engineVideoID = bindEngine(to: win.stream, resolvedURL: win.ref.url, in: groups)
             guard targetIsCurrent(
@@ -4784,15 +4788,18 @@ struct CoreStreamList: View {
                                                 initialEnginePreference: launchEnginePreference,
                                                 debridRef: win.ref,
                                                 sourceStream: win.stream,
-                                                debridCachedHashes: debridCache.cachedHashes,
+                                                debridProviders: providers,
                                                 enginePlayerVideoId: engineVideoID, startFromZero: fromStart,
                                                 startAtSeconds: admittedStart.seconds,
                                                 playbackQueueToken: playbackQueueToken)
             return
         }
-        // No parallel-cached winner: today's single-resolve path on the ranked best, unchanged. This is an
-        // AUTO pick (the Watch-Now fallback), so it may hop normally on a start-timeout.
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
+        guard !Task.isCancelled, await playbackOwner.isCurrent() else { return }
+        guard selection.permitsFallback else {
+            sourcePlaybackMessage = "This source could not be resolved. Try another source or check your debrid account."
+            return
+        }
         await playResolving(
             best,
             explicit: false,
@@ -4828,6 +4835,8 @@ struct CoreStreamList: View {
             hasOwnResolver: DebridKeys.shared.hasAnyKey, hasSemanticEpisode: targetHint != nil)
         let permitsUncachedResolution = EpisodePlaybackIdentity.mayResolveUncachedTorrentPick(
             isExplicitChoice: explicit || explicitSourceChoice, resolverOnlyEligible: resolverOnly)
+        let providers = debridCache.providerSnapshot
+        let evidence = providers.evidence(for: stream)
         let ref: DebridPlaybackRef?
         // The viewer's own tap on an NZB row waits for TorBox with progress on the row; nothing else does.
         var torBoxWait: TorBoxUsenetWaitTicket?
@@ -4858,11 +4867,12 @@ struct CoreStreamList: View {
         } else if canResolveNatively(stream) {
             ref = await DebridCoordinator.shared.resolvedPlaybackRef(
                 for: stream, episode: targetHint,
-                confirmedCachedHashes: permitsUncachedResolution ? nil : debridCache.cachedHashes,
-                confirmedUsenetURLs: debridCache.cachedUsenetURLs)
+                confirmedCachedHashes: permitsUncachedResolution ? nil : providers.hashes,
+                confirmedUsenetURLs: debridCache.cachedUsenetURLs, providerEvidence: evidence,
+                permitsProviderCreate: explicit || explicitSourceChoice)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
-            ) else { if randomAttempt != nil { ref?.nativeUsenetLease?.close() }; return }
+            ) else { ref?.nativeUsenetLease?.close(); return }
         } else {
             ref = nil
         }
@@ -4897,7 +4907,8 @@ struct CoreStreamList: View {
                                                 debridRef: ref,
                                                 sourceStream: stream,
                                                 sourceAddon: sourceOrigin?.addon,
-                                            debridCachedHashes: debridCache.cachedHashes,
+                                                sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID, wasExplicitPick: explicit,
                                             startFromZero: fromStart,
                                             startAtSeconds: admittedStart.seconds,
@@ -4905,6 +4916,10 @@ struct CoreStreamList: View {
             return
         }
         // A raw NZB URL is a descriptor for the resolver, never media bytes for the player.
+        guard ref != nil || evidence == nil else {
+            sourcePlaybackMessage = "This provider could not play the selected source. Choose another source."
+            return
+        }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: nil,
             fallbackURL: permitsUncachedResolution
@@ -4934,7 +4949,8 @@ struct CoreStreamList: View {
                                             initialEnginePreference: enginePreference ?? launchEnginePreference,
                                             sourceStream: stream,
                                             sourceAddon: sourceOrigin?.addon,
-                                            debridCachedHashes: debridCache.cachedHashes,
+                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID,
                                             wasExplicitPick: explicit,
                                             startFromZero: fromStart,
@@ -4975,13 +4991,13 @@ struct CoreStreamList: View {
         let addon = origin.addon
         if playableURL(for: stream) != nil || (canResolveNatively(stream) && (stream.isTorrent || stream.isUsenet)) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(addon, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
+                Button { play(stream, sourceOrigin: origin) } label: { streamLabel(addon, stream, enabled: true, pinned: isPinned(origin, stream), debridCached: isDebridCached(stream), lastPlayed: isLastPlayed(stream)) }
                     .buttonStyle(RowFocusStyle())
                     .accessibilityHint("Press to play. Long-press for player options and source actions.")
                     .contextMenu {
                         sourcePlayerMenu(stream, origin: origin)
                         Divider()
-                        pinMenu(addon, stream)
+                        pinMenu(origin, stream)
                     }
                 // An NZB the viewer chose to wait for: progress, then Play now, under its own row.
                 if stream.isUsenet {
@@ -5056,9 +5072,9 @@ struct CoreStreamList: View {
     }
 
     /// True when this stream matches the effective pin - drives the row's pin badge.
-    private func isPinned(_ addon: String, _ stream: CoreStream) -> Bool {
+    private func isPinned(_ origin: SourceOrigin, _ stream: CoreStream) -> Bool {
         guard let pin = sourcePin else { return false }
-        return SourcePinStore.matches(stream, addon: addon, pin: pin)
+        return SourcePinStore.matches(stream, addon: origin.addon, groupID: origin.id, pin: pin)
     }
 
     /// The source this title/episode last PLAYED (per profile), so its row can carry a "Played" mark and the
@@ -5092,16 +5108,18 @@ struct CoreStreamList: View {
 
     /// Long-press menu: pin this source for the show/movie or for everything, or unpin. A pin floats its
     /// source to the top of the list + the one-press Watch pick, but failover still hops off it if dead.
-    @ViewBuilder private func pinMenu(_ addon: String, _ stream: CoreStream) -> some View {
+    @ViewBuilder private func pinMenu(_ origin: SourceOrigin, _ stream: CoreStream) -> some View {
         if let ctx = pinContext {
-            Button {
-                randomPlayIntent?.revoke()
-                pinStore.pin(stream, addon: addon, scope: .entry, context: ctx)
-            } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
-            Button {
-                randomPlayIntent?.revoke()
-                pinStore.pin(stream, addon: addon, scope: .global, context: ctx)
-            } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            if pinStore.canPin(origin) {
+                Button {
+                    randomPlayIntent?.revoke()
+                    pinStore.pin(stream, origin: origin, scope: .entry, context: ctx)
+                } label: { Label("Pin for this \(ctx.entryNoun)", systemImage: "pin") }
+                Button {
+                    randomPlayIntent?.revoke()
+                    pinStore.pin(stream, origin: origin, scope: .global, context: ctx)
+                } label: { Label("Pin everywhere", systemImage: "pin.circle") }
+            }
             if pinStore.entryPin(ctx) != nil {
                 Button(role: .destructive) {
                     randomPlayIntent?.revoke()

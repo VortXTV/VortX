@@ -215,6 +215,7 @@ fun DetailScreen(
     autoWatch: Boolean = false,
     onAutoWatchConsumed: () -> Boolean = { true },
     autoWatchAdmission: () -> Boolean = { true },
+    autoWatchUserPlay: (() -> Boolean)? = null,
     onAutoWatchCancelled: () -> Boolean = { true },
     queueCount: Int = 0,
     queueAvailable: Boolean = false,
@@ -592,11 +593,11 @@ fun DetailScreen(
     var sourcesOpen by remember { mutableStateOf(false) }
     val detailListState = rememberLazyListState()
     val currentDetail = (metaState as? UiState.Success)?.data
-    val railItemIndex = 3 +
-        (if ((streamsState as? UiState.Success)?.let { viewModel.bestSource() }?.let(StreamRanking::pickReason) != null) 1 else 0) +
+    val detailFacts = (if ((streamsState as? UiState.Success)?.let { viewModel.bestSource() }?.let(StreamRanking::pickReason) != null) 1 else 0) +
         (if (ratings != null) 1 else 0) +
         (if (financials?.let(FinancialsClient::financialsText) != null) 1 else 0) +
-        (if (releaseDates?.let(ReleaseDatesClient::releaseDatesText) != null) 1 else 0) +
+        (if (releaseDates?.let(ReleaseDatesClient::releaseDatesText) != null) 1 else 0)
+    val railItemIndex = 3 + detailFacts +
         (if (sourcesOpen) 1 else 0) +
         (if (currentDetail?.description?.takeIf(String::isNotBlank) != null || fallbackOverview != null) 1 else 0) +
         (if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0) +
@@ -605,6 +606,14 @@ fun DetailScreen(
     LaunchedEffect(episodeBrowseAnchor, currentDetail?.id, railItemIndex) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (currentDetail?.videos?.any { it.id == anchor.videoId } != true) return@LaunchedEffect
+        if (anchor.showSources) {
+            if (selectedEpisodeId == anchor.videoId) {
+                sourcesOpen = true
+                detailListState.requestScrollToItem(2 + detailFacts)
+            }
+            viewModel.consumeEpisodeBrowseAnchor(anchor.revision)
+            return@LaunchedEffect
+        }
         restoreEpisodeFocusId = anchor.videoId
         detailListState.scrollToItem(railItemIndex)
         viewModel.consumeEpisodeBrowseAnchor(anchor.revision)
@@ -615,7 +624,7 @@ fun DetailScreen(
     LaunchedEffect(autoWatch, metaState, streamsState, resolving) {
         if (!autoWatch || resolving || metaState !is UiState.Success || viewModel.bestSource() == null) return@LaunchedEffect
         if (!onAutoWatchConsumed()) return@LaunchedEffect
-        beginPlayback { viewModel.playBestWhen(autoWatchAdmission) }
+        beginPlayback { viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay) }
     }
 
     // Tablet (and any wide window): season posters and a grid of episode cards, the approved detail design.

@@ -1,5 +1,8 @@
 package com.vortx.android.usenet
 
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.engine.usenetPlaybackFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -14,6 +17,145 @@ class NativeNzbRoutingTest {
     private val mirrors = listOf("https://one.invalid/api?nzb=token", "https://two.invalid/mirror")
     private val addon = listOf("nntps://addon:secret@one.invalid:563/5", "nntp://two.invalid:119/2")
     private val saved = listOf("nntps://saved:secret@three.invalid:563/6", "nntps://four.invalid:563/3")
+
+    @Test fun `an exhausted blocked route explains the next action without exposing a login`() = runBlocking {
+        val owner = DebridOwnerToken(DebridOwnerScope.SignedOutLocal, 1)
+        val row = UsenetProviderServer("old", "Old", "plain.example", 119, "login", "password", 2, false)
+        val blocked = UsenetProviderRead.Available(owner, UsenetProviderServerList(servers = listOf(row)), 1)
+        val unreadable = UsenetProviderRead.UnavailableOrCorrupt(owner, 1)
+        for (read in listOf(null, blocked, unreadable)) {
+            val supplied = if (read == null) listOf("nntp://login:password@plain.example:119/2") else emptyList()
+            for (cached in listOf(null, emptySet(), setOf(mirrors.first()))) for (cloud in listOf(false, true)) {
+                val failure = runCatching {
+                    NativeNzbRouting.resolve(mirrors, supplied, emptyList(), cached, cloud,
+                        savedLoginBlock = NativeNzbInputs.savedLoginBlock(read), isCurrent = { true },
+                        local = { _, _ -> error("no eligible servers") },
+                        torBox = { _, allowCreate -> assertFalse(allowCreate); null })
+                }.exceptionOrNull()
+                assertTrue(failure is NativeNzbTransport.Unavailable)
+                val type = (failure as NativeNzbTransport.Unavailable).reason
+                val message = usenetPlaybackFailure(failure).message.orEmpty()
+                if (read == unreadable) {
+                    assertEquals("provider_store_unavailable", type)
+                    assertTrue(message.contains("could not be read") && message.contains("try again"))
+                } else {
+                    assertEquals("secure_login_required", type)
+                    assertTrue(message.contains("TLS") && message.contains("Settings"))
+                }
+                assertFalse(message.contains("password") || message.contains("plain.example") || message.contains("token"))
+                assertFalse(message.contains("TorBox"))
+            }
+        }
+    }
+
+    @Test fun `partial coverage preserves a real indexer refusal over missing or unknown results`() = runBlocking {
+        val blocked = "nntp://u:p@old.invalid:119/4"
+        for (first in listOf("nzb_indexer_http_403", "provider_timeout", NativeNzbTransport.MISSING_ON_EVERY_PROVIDER)) {
+            val error = runCatching {
+                NativeNzbRouting.resolve(mirrors, addon + blocked, saved, null, true, isCurrent = { true },
+                    local = { _, providers ->
+                        throw NativeNzbTransport.Unavailable(if (providers == addon) first else "missing_on_every_provider")
+                    }, torBox = { _, allowCreate -> assertFalse(allowCreate); null })
+            }.exceptionOrNull() as NativeNzbTransport.Unavailable
+            assertEquals(if (first == NativeNzbTransport.MISSING_ON_EVERY_PROVIDER) "secure_login_required" else first,
+                error.reason)
+            val text = usenetPlaybackFailure(error).message.orEmpty()
+            assertFalse(text.contains("any of your usenet providers"))
+            if (first == "nzb_indexer_http_403") assertTrue(text.contains("indexer") && !text.contains("TorBox"))
+        }
+    }
+
+    @Test fun `a blocked login never grants a cloud write or a global missing verdict across 100 transitions`() = runBlocking {
+        val blocked = "nntp://u:secret@old.invalid:119/8"
+        val combinations = listOf(
+            listOf(blocked) to emptyList(),
+            emptyList<String>() to listOf(blocked),
+            (listOf(blocked) + addon) to saved,
+            addon to (saved + blocked),
+            (addon + blocked) to (listOf(blocked) + saved),
+        )
+        var transitions = 0
+        for ((rawAddon, rawSaved) in combinations) {
+            val expected = listOf(rawAddon, rawSaved).map { it - blocked }.filter { it.isNotEmpty() }
+            for (reason in listOf("provider_timeout", "unsupported_archive", "article_missing", "nzb_indexer_http_403",
+                NativeNzbTransport.MISSING_ON_EVERY_PROVIDER)) {
+                for (cached in listOf(false, true)) for (reuse in listOf(false, true)) {
+                    val calls = mutableListOf<List<String>>()
+                    var cloud = 0
+                    val result = try {
+                        NativeNzbRouting.resolve(mirrors, rawAddon, rawSaved, if (cached) setOf(mirrors[1]) else null,
+                            true, isCurrent = { true }, local = { _, providers ->
+                                calls += providers
+                                throw NativeNzbTransport.Unavailable(reason)
+                            }, torBox = { url, allowCreate ->
+                                cloud++
+                                assertEquals(if (cached) mirrors[1] else mirrors[0], url)
+                                assertFalse("a cache hint or failed subset is not consent to create", allowCreate)
+                                if (reuse) "https://cloud.invalid/existing" else null
+                            }, claimFallbackCreate = { error("no claim for a blocked login") })
+                    } catch (failure: NativeNzbTransport.Unavailable) {
+                        assertNotEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of(failure.reason))
+                        null
+                    }
+                    assertEquals(if (cached && reuse) emptyList() else expected, calls)
+                    assertEquals(1, cloud)
+                    assertEquals(reuse, result != null)
+                    transitions++
+                }
+            }
+        }
+        assertEquals(100, transitions)
+    }
+
+    @Test fun `cached miss still uses eligible ordered providers and no plaintext login`() = runBlocking {
+        for (identity in listOf("u:SECRET", "u", "%75%3ASECRET", ":SECRET", "")) {
+            val blocked = "NnTp://$identity@old.invalid:119/8"
+            val result = NativeNzbRouting.resolve(mirrors, listOf(blocked) + addon, saved, setOf(mirrors[0]), true,
+                isCurrent = { true }, local = { _, providers ->
+                    assertEquals(addon, providers)
+                    NativeNzbPlayback("http://127.0.0.1:1/stream", AutoCloseable {})
+                }, torBox = { _, allowCreate -> assertFalse(allowCreate); null })
+            assertTrue(requireNotNull(result).isLocal)
+        }
+    }
+
+    @Test fun `filtering a stored login or losing the store never creates cloud authority`() = runBlocking {
+        val owner = DebridOwnerToken(DebridOwnerScope.SignedOutLocal, 3)
+        val secure = UsenetProviderServer("secure", "Example", "secure.invalid", 563, "u", "p", 4, true)
+        val plain = secure.copy(id = "old", port = 119, useSSL = false)
+        fun savedRead(vararg servers: UsenetProviderServer) = UsenetProviderRead.Available(
+            owner, UsenetProviderServerList(servers = servers.toList()), 1)
+        val unavailable = UsenetProviderRead.UnavailableOrCorrupt(owner, 1)
+        assertNull(NativeNzbInputs.savedLoginBlock(UsenetProviderRead.Missing(owner, 1)))
+        assertNull(NativeNzbInputs.savedLoginBlock(savedRead(plain.copy(enabled = false), secure)))
+        for (read in listOf(unavailable, savedRead(plain), savedRead(plain, secure))) {
+            val available = (read as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
+            val usable = NativeNzbInputs.saved(available)
+            assertEquals(if (secure in available) NativeNzbInputs.saved(listOf(secure)) else emptyList(), usable)
+            for (cache in listOf(null, setOf(mirrors.first()))) {
+                var checks = 0
+                val result = NativeNzbRouting.resolve(mirrors, emptyList(), usable, cache, true,
+                    savedLoginBlock = NativeNzbInputs.savedLoginBlock(read), isCurrent = { true },
+                    local = { _, providers ->
+                        assertEquals(usable, providers)
+                        throw NativeNzbTransport.Unavailable("provider_timeout")
+                    }, torBox = { _, allowCreate ->
+                        checks++
+                        assertFalse(allowCreate)
+                        "https://cloud.invalid/existing"
+                    }, claimFallbackCreate = { error("incomplete saved set") })
+                assertEquals(1, checks)
+                assertEquals("https://cloud.invalid/existing", result?.url)
+            }
+        }
+    }
+
+    @Test fun `legacy local fallback skips disabled or non TLS logins before its first attempt`() = runBlocking {
+        val good = UsenetProviderServer(id = "secure", name = "Fixture", host = "example.invalid", port = 563,
+            username = "u", password = "p", maxConnections = 3, useSSL = true)
+        val providers = listOf(good.copy(id = "old", useSSL = false), good.copy(id = "off", enabled = false), good)
+        assertEquals("secure", UsenetProviderFallbackPolicy.firstReady(providers, stillCurrent = { true }) { it.id })
+    }
 
     @Test fun `addon then saved are complete ordered arrays and cloud is last`() = runBlocking {
         val calls = mutableListOf<List<String>>()

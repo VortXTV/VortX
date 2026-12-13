@@ -379,6 +379,26 @@ class DebridKeys private constructor(
             }
         }
 
+    /** Burn before issuance. The authenticated vault owns the only production persistence path. */
+    internal fun reserveSubmission(service: DebridService, expected: DebridCredentialSnapshot,
+                                   profile: String?, release: String): Boolean = synchronized(CREDENTIAL_STATE_LOCK) {
+        val owner = expected.owner ?: return@synchronized false
+        if (expected.key.isBlank() || credentialSnapshot(service) != expected) return@synchronized false
+        if (nativeMode) {
+            val account = owner.nativeAccount() ?: return@synchronized false
+            return@synchronized profile != null &&
+                NativeProviderAccess.reserveSubmission(account, service.id, expected.revision, profile, release)
+        }
+        // The injected JVM store has no native session. Use its same lock and proof lifetime.
+        val slot = "provider.submissions." + com.vortx.android.integrations.ProviderSubmissionReceipt.digest(owner.scope.storageSuffix)
+        val before = store.snapshot(slot)
+        if (before.availability != DebridStorageAvailability.AVAILABLE) return@synchronized false
+        val after = com.vortx.android.integrations.ProviderSubmissionReceipt.reserve(before.values[slot],
+            System.currentTimeMillis(), expected.revision.toString(), owner.scope.storageSuffix,
+            profile ?: owner.scope.storageSuffix, service.id, release) ?: return@synchronized false
+        store.write(mapOf(slot to after)) && store.snapshot(slot).values[slot] == after
+    }
+
     /** Current revision after observing any account-owner transition. */
     internal fun currentCredentialRevision(): Long = synchronized(CREDENTIAL_STATE_LOCK) {
         if (nativeMode) return@synchronized NativeProviderAccess.read(emptySet())?.revision ?: -1

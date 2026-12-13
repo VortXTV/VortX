@@ -12,6 +12,10 @@ enum TerminalAction { case handleCommitted, handlePending, markSupersededTermina
 enum TerminalKind { case error }
 class Player { var activeLoadToken: Int? = 2 }
 final class MPVMetalViewController: Player {
+    var disarmedOwners: [PlayerLoadToken?] = []
+    func disarmBingePrefetch(owner: PlayerLoadToken?, reason: String) {
+        disarmedOwners.append(owner)
+    }
     var park = SeekEOFTerminalParkPolicy<Int>()
     func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) {
         if let owner = activeLoadToken { park.park(owner: owner, pausedIntent: false) }
@@ -50,6 +54,10 @@ struct Superseded { var pending = Pending() }
     /* __PRODUCTION_SHARED_METHODS__ */
 }
 @MainActor final class TVChrome: ChromeFixture {
+    var bingePrefetchArm: String? = "next"
+    var disarmedOwners: [PlayerLoadToken?] {
+        (coordinator.player as? MPVMetalViewController)?.disarmedOwners ?? []
+    }
     /* __PRODUCTION_TV_METHODS__ */
 }
 /* __BASELINE_WITNESS__ */
@@ -133,6 +141,20 @@ struct Superseded { var pending = Pending() }
         check(tv.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated), "TV completion gate rejects incident EOF")
         check(tv.overlays == 1 && tv.hops == 0 && tv.ordinaryMidPlayCalls == 0 && tv.resumeSeconds == 2498.579,
               "TV repeated EOF exposes explicit choice and preserves actual last position")
+        check(tv.disarmedOwners == [2] && tv.bingePrefetchArm == nil,
+              "TV drops the next episode before parking an exhausted seek")
+        let earlyTV = TVChrome(); seed(earlyTV, position: 2498.579)
+        check(earlyTV.rejectPrematureEOFIfNeeded(loadToken: 1)
+                && earlyTV.disarmedOwners.isEmpty && earlyTV.bingePrefetchArm != nil,
+              "an old TV load cannot disarm the current episode")
+        _ = earlyTV.rejectPrematureEOFIfNeeded(loadToken: 2)
+        _ = earlyTV.rejectPrematureEOFIfNeeded(loadToken: 2)
+        check(earlyTV.disarmedOwners == [2] && earlyTV.bingePrefetchArm == nil && earlyTV.ordinaryMidPlayCalls == 1,
+              "TV disarms and recovers once on an ordinary premature end")
+        let naturalTV = TVChrome(); seed(naturalTV, position: 2607)
+        check(!naturalTV.rejectPrematureEOFIfNeeded(loadToken: 2)
+                && naturalTV.disarmedOwners.isEmpty && naturalTV.bingePrefetchArm != nil,
+              "a normal TV end keeps the next episode for the handoff")
         let missingSharedDuration = SharedChrome(); seed(missingSharedDuration, position: 2498.579, duration: nil)
         check(missingSharedDuration.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated)
                 && missingSharedDuration.overlays == 1 && missingSharedDuration.ordinaryMidPlayCalls == 0,

@@ -135,6 +135,34 @@ enum UsenetNodeClient {
         let lease: OperationLease?
     }
 
+    /// An optional warning about the selected media. Missing evidence says nothing about
+    /// completeness and never changes release memory, availability or the playback decision.
+    struct SegmentHealth: Sendable {
+        let enabled: @Sendable () -> Bool
+        let warn: @Sendable (Int) -> Void
+
+        private static func integer(_ field: Any?) -> Int? {
+            guard let value = field as? NSNumber, CFGetTypeID(value) == CFNumberGetTypeID(),
+                  !CFNumberIsFloatType(value) else { return nil }
+            return value as? Int
+        }
+
+        func supported(by data: Data) -> Bool {
+            guard enabled(), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { return false }
+            return Self.integer(object["segmentHealth"]) == 1
+        }
+
+        static func warning(in object: [String: Any], key: String) -> Int? {
+            // The versioned response uses a 16-byte hex key. Older opaque keys still play.
+            guard key.utf8.count == 32, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  object["error"] == nil, let report = object["segmentHealth"] as? [String: Any],
+                  report.count == 1, let count = integer(report["missingParts"]), (1...Int(Int32.max)).contains(count)
+                else { return nil }
+            return count
+        }
+    }
+
     // MARK: Release outcomes (the engine's `"outcomes"` capability, version 2)
 
     /// The engine's code for a release whose articles were missing on every provider asked. The only failure the
@@ -558,9 +586,11 @@ enum UsenetNodeClient {
     static func createStream(endpoint: Endpoint, nzbURLs: [String], servers: [String], session: URLSession,
                              timeout: TimeInterval, selection: Selection = Selection(),
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
+                             segmentHealth: SegmentHealth? = nil,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         try await createStream(base: endpoint.base, nzbURLs: nzbURLs, servers: servers, session: session,
                                timeout: timeout, selection: selection, onRelease: onRelease,
+                               segmentHealth: segmentHealth,
                                ownerIsCurrent: ownerIsCurrent)
     }
 
@@ -569,6 +599,7 @@ enum UsenetNodeClient {
     static func createStream(base: String, nzbURLs: [String], servers: [String], session: URLSession,
                              timeout: TimeInterval, selection: Selection = Selection(),
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
+                             segmentHealth: SegmentHealth? = nil,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         guard let origin = NativeTransportPolicy.localControlBase(base) else { throw ClientError.unsafeEndpoint }
         try Task.checkCancellation()
@@ -596,7 +627,9 @@ enum UsenetNodeClient {
                 try await lease.validateOwner()
                 try Task.checkCancellation()
                 return try await postCreate(origin: origin, nzbURLs: nzbURLs, servers: servers,
-                    session: session, timeout: timeout, selection: selection, onRelease: releaseSink, lease: lease)
+                    session: session, timeout: timeout, selection: selection, onRelease: releaseSink,
+                    segmentHealth: segmentHealth?.supported(by: capabilities) == true ? segmentHealth : nil,
+                    lease: lease)
             } onCancel: { lease.close() }
         } catch {
             lease.close()
@@ -619,9 +652,11 @@ enum UsenetNodeClient {
     private static func postCreate(origin: URL, nzbURLs: [String], servers: [String], session: URLSession,
                                    timeout: TimeInterval, selection: Selection,
                                    onRelease: (@Sendable (ReleaseReport) -> Void)?,
+                                   segmentHealth: SegmentHealth?,
                                    lease: OperationLease) async throws -> CreatedStream {
         let createURL = origin.appendingPathComponent("nzb/create")
         var body: [String: Any] = ["servers": servers, "nzbUrls": nzbURLs, "operationId": lease.id]
+        if segmentHealth != nil { body["segmentHealth"] = true }
         if let index = selection.fileIdx { body["fileIdx"] = index }
         if let pattern = selection.fileMustInclude { body["fileMustInclude"] = pattern }
         if let episode = selection.episode {
@@ -669,6 +704,10 @@ enum UsenetNodeClient {
         }
         guard let streamURL = URL(string: "\(origin.appendingPathComponent("nzb/stream").absoluteString)?key=\(encodedKey)") else {
             throw ClientError.badResponse
+        }
+        if let segmentHealth, let count = SegmentHealth.warning(in: object, key: key) {
+            try await lease.validateOwner()
+            if segmentHealth.enabled(), !Task.isCancelled, !lease.isClosed { segmentHealth.warn(count) }
         }
         return CreatedStream(url: streamURL, lease: lease)
     }
@@ -745,6 +784,12 @@ enum UsenetFailureMessage {
     static let torBoxNotTried = "TorBox wasn't tried because you use your own usenet providers."
 
     static func forLocalReason(_ reason: String) -> String? {
+        if reason == "provider_store_unavailable" {
+            return "Your Usenet accounts could not be read. Please try again."
+        }
+        if reason == "secure_login_required" {
+            return "A Usenet login needs encryption. Check the secure port in Usenet settings or choose another source."
+        }
         switch UsenetLocalFailure(reason: reason) {
         case .indexerRefused(let code, let status):
             return indexerRefusal(code: code, status: status)
