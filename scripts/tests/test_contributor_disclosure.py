@@ -18,18 +18,25 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 
-def macho(platform, names, *, executable=False, extra=(), section=b"__text", minimum=14):
+def macho(platform, names, *, executable=False, extra=(), section=b"__text", minimum=14, unwind=None):
     strings = bytearray(b"\0")
     records = bytearray()
     for name, flags in [(name, 0x0f) for name in sorted(names)] + list(extra):
         records += pack("<IBBHQ", len(strings), flags, 1, 0, 0)
         strings += name + b"\0"
-    segment = pack("<II16s4Q4I", 0x19, 152, b"__TEXT", 0, 4, 232, 4, 5, 5, 1, 0)
-    segment += pack("<16s16sQQ8I", section, b"__TEXT", 0, 4, 232, 2, 0, 0, 0, 0, 0, 0)
+    start = 312 if unwind else 232
+    payload = bytes(8 + unwind[3] if unwind else 4)
+    segment = pack("<II16s4Q4I", 0x19, start - 80, b"__TEXT" if executable else b"",
+                   0, len(payload), start, len(payload), 5, 5, 2 if unwind else 1, 0)
+    segment += pack("<16s16sQQ8I", section, b"__TEXT", 0, 4, start, 2, 0, 0, 0, 0, 0, 0)
+    if unwind:
+        group, label, flags, length = unwind
+        segment += pack("<16s16sQQ8I", label, group, 8, length, start + 8, 3, 0, 0, flags, 0, 0, 0)
     version = pack("<6I", 0x32, 24, platform, minimum << 16, 0, 0)
-    symbols = pack("<6I", 2, 24, 236, len(records) // 16, 236 + len(records), len(strings))
-    header = pack("<8I", 0xfeedfacf, 0x100000c, 0, 2 if executable else 1, 3, 200, 0, 0)
-    return header + segment + version + symbols + bytes(4) + records + strings
+    offset = start + len(payload)
+    symbols = pack("<6I", 2, 24, offset, len(records) // 16, offset + len(records), len(strings))
+    header = pack("<8I", 0xfeedfacf, 0x100000c, 0, 2 if executable else 1, 3, start - 32, 0, 0)
+    return header + segment + version + symbols + payload + records + strings
 
 
 def member(name, data):
@@ -187,6 +194,30 @@ class DisclosureTest(unittest.TestCase):
         self.assertEqual(gate.export_names(b"\0\1_main\0\x09\x02\0\1\0"), {b"_main"})
         with self.assertRaises(gate.Rejected):
             gate.export_names(b"\0\1x\0\0")
+
+    def test_darwin_linker_locals_and_compact_unwind_are_object_only(self):
+        self.populate("apple")
+        path = self.sdk / gate.XC / "ios-arm64" / "libvortx_ffi.a"
+        unwind = (b"__LD", b"__compact_unwind", 0x02000000, 32)
+        path.write_bytes(archive(2, extra=[(b"l001", 0xe), (b"l002", 0xe), (b"l003", 0xe)], unwind=unwind))
+        self.refresh()
+        self.invoke(ok=True)
+        for name, flags in [(b"l00", 0xe), (b"l000", 0xe), (b"l0001", 0xe), (b"L001", 0xe),
+                            (b"l001_extra", 0xe), (b"l001", 0x1e), (b"l001", 2), (b"l001", 0xf)]:
+            path.write_bytes(archive(2, extra=[(name, flags)]))
+            self.refresh()
+            self.invoke()
+        for invalid in [(b"__LDx", *unwind[1:]), (b"__LD", b"__compact_unwinX", *unwind[2:]),
+                        (*unwind[:2], 0x02000001, 32), (*unwind[:3], 31), (*unwind[:3], 0)]:
+            path.write_bytes(archive(2, unwind=invalid))
+            self.refresh()
+            self.assertIn("debug-section", self.invoke())
+        path.write_bytes(archive(2))
+        for options in ({"extra": [(b"l001", 0xe)]}, {"extra": [(b"ltmp0", 0xe)]},
+                        {"extra": [(b"", 0xe)]}, {"unwind": unwind}):
+            (self.sdk / gate.DAEMON).write_bytes(macho(1, {b"_main"}, executable=True, **options))
+            self.refresh()
+            self.invoke()
 
     def test_external_pins_detect_substitution_even_with_new_self_consistent_hashes(self):
         self.populate("apple")
