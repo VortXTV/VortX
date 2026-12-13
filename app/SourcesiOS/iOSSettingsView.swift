@@ -2218,6 +2218,8 @@ struct iOSSettingsView: View {
 
     @ViewBuilder private var subtitleSection: some View {
         Section {
+            SubtitleAppearanceSettings(base: .init(font: subFont, size: subSize, scale: SubtitleStyle.safeScale(subSizeScale),
+                                                     color: subColor, brightness: subBrightness, background: subBackground))
             // Per-Picker .tint + .id(accentID) so every value label repaints on accent change, not
             // just the first one in the section (see Audio & Subtitles note, #21 follow-up).
             Picker("Font", selection: $subFont) {
@@ -2231,7 +2233,7 @@ struct iOSSettingsView: View {
             Stepper(value: subSizeScaleBinding,
                     in: SubtitleStyle.sizeScaleRange,
                     step: SubtitleStyle.sizeScaleStep) {
-                Text("Fine size  ·  \(Int((subSizeScale * 100).rounded()))%")
+                Text("Fine size  ·  \(Int((SubtitleStyle.safeScale(subSizeScale) * 100).rounded()))%")
             }
             Picker("Color", selection: $subColor) {
                 ForEach(SubtitleStyle.colors, id: \.id) { Text($0.label).tag($0.id) }
@@ -2248,7 +2250,7 @@ struct iOSSettingsView: View {
         } header: {
             Text("Subtitle Style")
         } footer: {
-            Text("Styles the built-in player's subtitles. Pick which subtitle track to show from the player while watching.")
+            Text(SubtitleAppearanceActions.limits)
         }
     }
 
@@ -2256,7 +2258,7 @@ struct iOSSettingsView: View {
     /// profile. (The flat-key write alone wouldn't capture, since subSizeScale has no .onChange.)
     private var subSizeScaleBinding: Binding<Double> {
         Binding(
-            get: { subSizeScale },
+            get: { SubtitleStyle.safeScale(subSizeScale) },
             set: { next in
                 let clamped = min(max(next, SubtitleStyle.sizeScaleRange.lowerBound),
                                   SubtitleStyle.sizeScaleRange.upperBound)

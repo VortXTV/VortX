@@ -2528,6 +2528,7 @@ struct PlayerScreen: View {
 
     // Subtitle / audio sync + style (parity with tvOS), persisted per-profile like the tvOS player.
     @State private var audioDelay = 0.0
+    @State private var subtitleLookRevision = 0
     @AppStorage(SubtitleStyle.Key.font) private var subFont = SubtitleStyle.defaultFont
     @AppStorage(SubtitleStyle.Key.size) private var subSize = SubtitleStyle.defaultSize
     @AppStorage(SubtitleStyle.Key.sizeScale) private var subSizeScale = 1.0
@@ -13499,7 +13500,7 @@ struct PlayerScreen: View {
             for f in SubtitleStyle.fonts { rs.append(Row(label: Self.l10n(f.label), selected: subFont == f.id) { setSubtitleFont(f.id) }) }
             rs.append(Row(label: String(localized: "Size"), isHeader: true))
             for s in SubtitleStyle.sizes { rs.append(Row(label: Self.l10n(s.label), selected: subSize == s.id) { setSubtitleSize(s.id) }) }
-            let scalePct = "\(Int((subSizeScale * 100).rounded()))%"
+            let scalePct = "\(Int((SubtitleStyle.safeScale(subSizeScale) * 100).rounded()))%"
             rs.append(Row(label: String(localized: "Smaller  −"), detail: scalePct) { adjustSubScale(-1) })
             rs.append(Row(label: String(localized: "Bigger  +"), detail: scalePct) { adjustSubScale(1) })
             rs.append(Row(label: String(localized: "Colour"), isHeader: true))
@@ -13508,6 +13509,24 @@ struct PlayerScreen: View {
             for b in SubtitleStyle.brightnessLevels { rs.append(Row(label: b.label, selected: subBrightness == b.id) { setSubtitleBrightness(b.id) }) }
             rs.append(Row(label: String(localized: "Background"), isHeader: true))
             for b in SubtitleStyle.backgrounds { rs.append(Row(label: Self.l10n(b.label), selected: subBackground == b.id) { setSubtitleBackground(b.id) }) }
+            let _ = subtitleLookRevision
+            if let menu = SubtitleAppearanceActions() {
+                for group in menu.groups {
+                    rs.append(Row(label: group.title, isHeader: true))
+                    for item in group.choices {
+                        rs.append(Row(label: item.title, selected: item.selected) {
+                            applySubtitleAppearance(menu, item.action)
+                        })
+                    }
+                }
+                rs.append(Row(label: String(localized: "Saved styles"), isHeader: true))
+                for item in menu.saved {
+                    rs.append(Row(label: item.title, selected: item.selected) {
+                        applySubtitleAppearance(menu, item.action)
+                    })
+                }
+                rs.append(Row(label: SubtitleAppearanceActions.limits, isStatus: true))
+            }
             return rs
         case .audio:
             var rs = groupedTrackRows(audioTracks) { id in
@@ -14020,6 +14039,11 @@ struct PlayerScreen: View {
             ProfileStore.shared.capturePlayback()
         }
     }
+    private func applySubtitleAppearance(_ menu: SubtitleAppearanceActions, _ action: SubtitleAppearanceActions.Action) {
+        guard menu.perform(action) else { return }
+        subtitleLookRevision &+= 1
+        coordinator.player?.applySubtitleStyle()
+    }
     private func setSubtitleFont(_ id: String) {
         subFont = id; coordinator.player?.applySubtitleStyle(); schedulePlaybackPrefsSave()
     }
@@ -14027,7 +14051,7 @@ struct PlayerScreen: View {
         subSize = id; coordinator.player?.applySubtitleStyle(); schedulePlaybackPrefsSave()
     }
     private func adjustSubScale(_ direction: Int) {
-        let next = subSizeScale + Double(direction) * SubtitleStyle.sizeScaleStep
+        let next = SubtitleStyle.safeScale(subSizeScale) + Double(direction) * SubtitleStyle.sizeScaleStep
         let clamped = min(max(next, SubtitleStyle.sizeScaleRange.lowerBound), SubtitleStyle.sizeScaleRange.upperBound)
         subSizeScale = (clamped * 100).rounded() / 100
         coordinator.player?.applySubtitleStyle(); schedulePlaybackPrefsSave()

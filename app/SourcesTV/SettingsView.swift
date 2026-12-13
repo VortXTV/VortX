@@ -1504,16 +1504,18 @@ struct SettingsView: View {
 
     private var subtitleSection: some View {
         section("Subtitle Style") {
+            SubtitleAppearanceSettings(base: .init(font: subFont, size: subSize, scale: SubtitleStyle.safeScale(subSizeScale),
+                                                     color: subColor, brightness: subBrightness, background: subBackground))
             choiceRow(String(localized: "Font"), SubtitleStyle.fonts.map { ($0.id, $0.label) }, selection: $subFont)
             choiceRow(String(localized: "Size"), SubtitleStyle.sizes.map { ($0.id, $0.label) }, selection: $subSize)
-            stepperRow(String(localized: "Fine size"), value: subSizeScale,
+            stepperRow(String(localized: "Fine size"), value: SubtitleStyle.safeScale(subSizeScale),
                        range: SubtitleStyle.sizeScaleRange,
                        onMinus: { adjustSubScale(-1) },
                        onPlus: { adjustSubScale(1) })
             choiceRow(String(localized: "Color"), SubtitleStyle.colors.map { ($0.id, $0.label) }, selection: $subColor)
             choiceRow(String(localized: "Brightness"), SubtitleStyle.brightnessLevels.map { ($0.id, $0.label) }, selection: $subBrightness)
             choiceRow("Background", SubtitleStyle.backgrounds.map { ($0.id, $0.label) }, selection: $subBackground)
-            Text("Styles the built-in player's subtitles. Pick which subtitle track to show from the player while watching.")
+            Text(SubtitleAppearanceActions.limits)
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
     }
@@ -1653,7 +1655,7 @@ struct SettingsView: View {
     }
 
     private func adjustSubScale(_ direction: Int) {
-        let next = subSizeScale + Double(direction) * SubtitleStyle.sizeScaleStep
+        let next = SubtitleStyle.safeScale(subSizeScale) + Double(direction) * SubtitleStyle.sizeScaleStep
         let clamped = min(max(next, SubtitleStyle.sizeScaleRange.lowerBound), SubtitleStyle.sizeScaleRange.upperBound)
         subSizeScale = (clamped * 100).rounded() / 100
         ProfileStore.shared.capturePlayback()

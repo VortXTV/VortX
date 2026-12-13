@@ -611,6 +611,7 @@ struct TVPlayerView: View {
     /// falls back to the persisted profile preference.
     @State private var sessionAudioLanguages: [String]? = nil
     @State private var audioDelay: Double = 0          // manual audio sync, seconds
+    @State private var subtitleLookRevision = 0
     @AppStorage(SubtitleStyle.Key.font) private var subFont = SubtitleStyle.defaultFont
     @AppStorage(SubtitleStyle.Key.size) private var subSize = SubtitleStyle.defaultSize
     @AppStorage(SubtitleStyle.Key.sizeScale) private var subSizeScale = 1.0
@@ -4253,7 +4254,7 @@ struct TVPlayerView: View {
             for f in SubtitleStyle.fonts { rows.append(OptionRow(label: Self.l10n(f.label), isSelected: subFont == f.id) { setSubtitleFont(f.id) }) }
             rows.append(OptionRow(label: String(localized: "Size"), isHeader: true))
             for s in SubtitleStyle.sizes { rows.append(OptionRow(label: Self.l10n(s.label), isSelected: subSize == s.id) { setSubtitleSize(s.id) }) }
-            let scalePct = "\(Int((subSizeScale * 100).rounded()))%"
+            let scalePct = "\(Int((SubtitleStyle.safeScale(subSizeScale) * 100).rounded()))%"
             rows.append(OptionRow(label: String(localized: "Smaller  −"), detail: scalePct) { adjustSubScale(-1) })
             rows.append(OptionRow(label: String(localized: "Bigger  +"), detail: scalePct) { adjustSubScale(1) })
             rows.append(OptionRow(label: String(localized: "Colour"), isHeader: true))
@@ -4262,6 +4263,24 @@ struct TVPlayerView: View {
             for b in SubtitleStyle.brightnessLevels { rows.append(OptionRow(label: b.label, isSelected: subBrightness == b.id) { setSubtitleBrightness(b.id) }) }
             rows.append(OptionRow(label: String(localized: "Background"), isHeader: true))
             for b in SubtitleStyle.backgrounds { rows.append(OptionRow(label: Self.l10n(b.label), isSelected: subBackground == b.id) { setSubtitleBackground(b.id) }) }
+            let _ = subtitleLookRevision
+            if let menu = SubtitleAppearanceActions() {
+                for group in menu.groups {
+                    rows.append(OptionRow(label: group.title, isHeader: true))
+                    for item in group.choices {
+                        rows.append(OptionRow(label: item.title, isSelected: item.selected) {
+                            applySubtitleAppearance(menu, item.action)
+                        })
+                    }
+                }
+                rows.append(OptionRow(label: String(localized: "Saved styles"), isHeader: true))
+                for item in menu.saved {
+                    rows.append(OptionRow(label: item.title, isSelected: item.selected) {
+                        applySubtitleAppearance(menu, item.action)
+                    })
+                }
+                rows.append(OptionRow(label: SubtitleAppearanceActions.limits, isHeader: true, isStatus: true))
+            }
             return rows
         case .aspect:
             // Live mode wins while mounted (the engine's state is authoritative); the persisted pick is the
@@ -5880,6 +5899,11 @@ struct TVPlayerView: View {
             ProfileStore.shared.capturePlayback()
         }
     }
+    private func applySubtitleAppearance(_ menu: SubtitleAppearanceActions, _ action: SubtitleAppearanceActions.Action) {
+        guard menu.perform(action) else { return }
+        subtitleLookRevision &+= 1
+        coordinator.player?.applySubtitleStyle()
+    }
     private func setSubtitleFont(_ id: String) {
         subFont = id; coordinator.player?.applySubtitleStyle(); schedulePlaybackPrefsSave()
     }
@@ -5887,7 +5911,7 @@ struct TVPlayerView: View {
         subSize = id; coordinator.player?.applySubtitleStyle(); schedulePlaybackPrefsSave()
     }
     private func adjustSubScale(_ direction: Int) {
-        let next = subSizeScale + Double(direction) * SubtitleStyle.sizeScaleStep
+        let next = SubtitleStyle.safeScale(subSizeScale) + Double(direction) * SubtitleStyle.sizeScaleStep
         let clamped = min(max(next, SubtitleStyle.sizeScaleRange.lowerBound), SubtitleStyle.sizeScaleRange.upperBound)
         subSizeScale = (clamped * 100).rounded() / 100
         coordinator.player?.applySubtitleStyle()

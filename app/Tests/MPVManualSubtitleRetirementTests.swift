@@ -171,6 +171,8 @@ private struct PendingSubtitle: Sendable {
     func retireContext() { nativeContext?.retire() }
     func clearContext() { native.update { $0.context = nil } }
     func rejectCommands() { port.rejectCommands() }
+    func holdSelections(_ gate: QueueGate) { queue.async { gate.enterAndWait() } }
+    func setStylePosition(_ position: String) { setString(MPVProperty.secondarySubPos, position) }
     func settleQueue() async {
         await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
     }
@@ -347,11 +349,23 @@ private struct PendingSubtitle: Sendable {
         }
         do {
             let controller = MPVMetalViewController()
+            let gate = QueueGate()
+            controller.holdSelections(gate)
+            await gate.awaitEntry()
+            controller.setSecondarySubtitleTrack(7)
+            controller.setStylePosition("100")
+            gate.open()
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.secondarySubPos] == "100",
+                  "a pending secondary selection preserves the newer caption position")
+        }
+        do {
+            let controller = MPVMetalViewController()
             controller.setSecondarySubtitleTrack(7)
             controller.setSubtitleTrack(7)
             await controller.settleQueue()
             check(controller.secondarySubtitleID == -1, "primary matching secondary clears the overlapping slot")
-            check(controller.snapshot.writes == ["secondary-sid=7", "secondary-sub-pos=0", "secondary-sid=no", "sid=7", "sub-visibility=yes"], "secondary clear occurs before the retained primary property write")
+            check(controller.snapshot.writes == ["secondary-sid=7", "secondary-sid=no", "sid=7", "sub-visibility=yes"], "secondary clear occurs before the retained primary property write")
             controller.setSecondarySubtitleTrack(9)
             controller.setSubtitleTrack(4)
             await controller.settleQueue()

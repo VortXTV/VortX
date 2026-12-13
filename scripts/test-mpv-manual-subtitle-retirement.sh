@@ -179,7 +179,14 @@ for (const marker of ['setSecondarySubtitleTrack(-1)', 'enqueueManualPrimarySubt
     'self.setString(MPVProperty.subVisibility, visible ? "yes" : "no", handle: handle)']) {
   if (!blocks.primary.includes(marker)) throw new Error(`Incomplete actual primary setter: ${marker}`);
 }
-if (!blocks.secondary.includes('secondarySubtitleID = id') || !blocks.secondary.includes('MPVProperty.secondarySubPos')) throw new Error('Incomplete actual secondary setter');
+if (!blocks.secondary.includes('secondarySubtitleID = id') ||
+    !blocks.secondary.includes('enqueueManualSubtitleProperty(MPVProperty.secondarySid, String(id))') ||
+    !blocks.secondary.includes('enqueueManualSubtitleProperty(MPVProperty.secondarySid, "no")')) {
+  throw new Error('Incomplete actual secondary setter');
+}
+if (blocks.secondary.includes('secondarySubPos') || blocks.secondary.includes('secondary-sub-pos')) {
+  throw new Error('Secondary selection must preserve the current style position');
+}
 let fixture = fs.readFileSync('app/Tests/MPVManualSubtitleRetirementTests.swift', 'utf8');
 inputs['app/Tests/MPVManualSubtitleRetirementTests.swift'] = sha(fixture);
 for (const [name, body] of Object.entries(blocks)) { const marker = `// @source:${name}`; once(fixture, marker); fixture = fixture.replace(marker, body); }
