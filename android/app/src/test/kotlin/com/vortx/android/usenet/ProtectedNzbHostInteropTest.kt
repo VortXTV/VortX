@@ -1,0 +1,38 @@
+package com.vortx.android.usenet
+
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/** Opt in with a reviewed host library containing protected control. Never submit a provider request. */
+class ProtectedNzbHostInteropTest {
+    @get:Rule val directory = TemporaryFolder()
+
+    @Test fun protectedHostNegotiatesSavedRolesAndRetiresTheExactOwner() = runBlocking {
+        assumeTrue("Requires a protected JNI test library", System.getenv("VORTX_JNI_PROTECTED") == "1")
+        System.load(requireNotNull(System.getenv("VORTX_JNI_LIBRARY")))
+        val commands = ProtectedNzbCommands()
+        val initial = requireNotNull(commands.start(directory.newFolder().absolutePath, 134217728L, 35) { true })
+        var active = initial
+        try {
+            val primary = UsenetProviderServer("one", "One", "one.invalid", 563, "user", "fixture", 4, true)
+            val reserve = primary.copy(id = "two", host = "two.invalid", automaticUse = UsenetAutomaticUse.BACKUP)
+            val policy = requireNotNull(NativeNzbInputs.RestrictedSaved.from(listOf(reserve, primary)))
+            assertTrue(initial.launch.permits(policy))
+            assertTrue(initial.launch.preparationBudgetMs)
+            assertTrue(commands.retire(initial))
+            active = requireNotNull(commands.attach(initial) { true })
+            assertNotEquals(initial.token, active.token)
+            assertFalse(commands.forgetMemory(initial))
+            assertFalse(commands.stop(initial))
+            assertTrue(commands.forgetMemory(active))
+        } finally {
+            assertTrue(commands.stop(active))
+        }
+    }
+}
