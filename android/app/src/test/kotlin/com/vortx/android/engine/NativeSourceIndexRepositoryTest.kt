@@ -118,8 +118,11 @@ class NativeSourceIndexRepositoryTest {
             val stream = request.getString("resource") == "stream"
             if (stream) streamCalls.incrementAndGet()
             beforeLoad(input)
-            val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
-            val content = contentOverride(request, addon) ?: if (stream) JSONObject().put("streams", JSONArray().put(JSONObject()
+            val descriptor = input.getJSONArray("addons").getJSONObject(0)
+            val addon = descriptor.getString("id")
+            val transportUrl = descriptor.getString("transportUrl")
+            check(addon == VortxResourceAddon.fromTransportUrl(transportUrl).id)
+            val content = contentOverride(request, transportUrl) ?: if (stream) JSONObject().put("streams", JSONArray().put(JSONObject()
                 .put("url", "https://video.invalid/${addon.hashCode()}.mp4").put("name", "Ordinary source")))
             else JSONObject().put("meta", JSONObject().put("id", request.getString("id")).put("type", request.getString("type"))
                 .put("name", "Fixture").put("videos", JSONArray().put(JSONObject().put("id", "tt123456:1:2")
@@ -208,7 +211,7 @@ class NativeSourceIndexRepositoryTest {
         val lateAddon = "https://late.invalid/manifest.json"
         val transport = Transport().also { it.beforeLoad = { input ->
             if (input.getJSONObject("request").getString("resource") == "stream" &&
-                input.getJSONArray("addons").getJSONObject(0).getString("id") == lateAddon) check(gate.await(3, TimeUnit.SECONDS))
+                input.getJSONArray("addons").getJSONObject(0).getString("transportUrl") == lateAddon) check(gate.await(3, TimeUnit.SECONDS))
         } }
         open(transport, Runtime(defaultAddons + lateAddon)).use { session -> PoolFixture({ session }, { _, _ ->
             poolEntered.complete(Unit); poolRelease.await(); listOf(pooled())
@@ -284,7 +287,7 @@ class NativeSourceIndexRepositoryTest {
         val blockedAddon = "https://peer.invalid/manifest.json"
         val transport = Transport().also { it.beforeLoad = { input ->
             if (input.getJSONObject("request").getString("resource") == "stream" &&
-                input.getJSONArray("addons").getJSONObject(0).getString("id") == blockedAddon) {
+                input.getJSONArray("addons").getJSONObject(0).getString("transportUrl") == blockedAddon) {
                 streamEntered.countDown(); check(gate.await(3, TimeUnit.SECONDS))
             }
         } }
@@ -373,7 +376,7 @@ class NativeSourceIndexRepositoryTest {
             val transport = Transport().also {
                 it.beforeLoad = { input ->
                     val resource = input.getJSONObject("request").getString("resource")
-                    val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
+                    val addon = input.getJSONArray("addons").getJSONObject(0).getString("transportUrl")
                     if (resource == "meta" && addon == primary) check(metadataGate.await(3, TimeUnit.SECONDS))
                     if (resource == "stream" && addon == peer) {
                         streamEntered.countDown(); check(streamGate.await(3, TimeUnit.SECONDS))
@@ -433,7 +436,7 @@ class NativeSourceIndexRepositoryTest {
         val transport = Transport().also {
             it.beforeLoad = { input ->
                 if (input.getJSONObject("request").getString("resource") == "stream" &&
-                    input.getJSONArray("addons").getJSONObject(0).getString("id") == lateAddon) {
+                    input.getJSONArray("addons").getJSONObject(0).getString("transportUrl") == lateAddon) {
                     lateEntered.countDown(); check(gate.await(3, TimeUnit.SECONDS))
                 }
             }
