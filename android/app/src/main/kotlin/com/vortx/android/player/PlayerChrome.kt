@@ -1197,9 +1197,8 @@ internal fun PlayerChrome(
                     }
                     if (progressOffer != null) {
                         add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
-                            detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false, onPick = {
-                                if (progressOffer.check(progressScope)) openMoreSubsheet(ControlSheet.JELLYFIN_PROGRESS)
-                            }))
+                            detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false,
+                            onPick = jellyfinProgressPick(controlSheet, progressOffer, progressScope, ::openMoreSubsheet)))
                     }
                     onShowQueue?.let { show ->
                         add(SheetOption(stringResource(R.string.player_queue_title), false, showChevron = true,
@@ -1859,6 +1858,12 @@ private data class SheetOption(
     val spokenLabel: String? = null,
     val onPick: () -> Unit = {},
 )
+
+/** A queued remote or touch click may run after Back but before the row leaves composition. */
+internal fun jellyfinProgressPick(sheet: MutableState<ControlSheet>, offer: JellyfinProgressChoice,
+    scope: kotlinx.coroutines.CoroutineScope, open: (ControlSheet) -> Unit): () -> Unit = {
+    if (sheet.value == ControlSheet.MORE && offer.check(scope)) open(ControlSheet.JELLYFIN_PROGRESS)
+}
 
 @Composable
 private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Long, positionMs: Long,
