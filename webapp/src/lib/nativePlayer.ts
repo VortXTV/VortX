@@ -239,6 +239,16 @@ function keyboardShortcutKey(event: KeyboardEvent): string {
   return event.code;
 }
 
+/** A session that stopped on screen keeps one working control: Back, which closes the player. */
+function wireBackOnly(host: HTMLElement): void {
+  wiredHost = host;
+  host.onclick = (event) => {
+    const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
+      .nativeAction;
+    if (action === "close") void closeNative();
+  };
+}
+
 function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
@@ -375,7 +385,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
           !!progress && progress.durationMs > 0 && progress.positionMs / progress.durationMs >= FINISHED_FRACTION;
         if (status.state === "failed") {
           setStatus(host, "Playback stopped unexpectedly.");
-          teardown(); // also shows the overlay again, so Back is in reach
+          teardown(); // also shows the overlay again
+          wireBackOnly(host); // so Back is in reach and still closes the player
           return;
         }
         if (item && finished && progress) {
