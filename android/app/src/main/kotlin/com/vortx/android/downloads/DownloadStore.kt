@@ -58,7 +58,10 @@ object DownloadStore {
             ensureDownloadsDirectoryExists()
             // Only a fully decoded index proves which tombstones belong to committed removals. Missing and corrupt
             // indexes preserve every reclaim artifact for manual/forensic recovery instead of guessing it is safe.
-            if (DownloadIndexHydration.authorizesArtifactRecovery(loadLocked())) recoverReclaimArtifactsLocked()
+            if (DownloadIndexHydration.authorizesArtifactRecovery(loadLocked())) {
+                recoverReclaimArtifactsLocked()
+                DownloadCaptions.prune(context.noBackupFilesDir, _records.value)
+            }
         }
     }
 
@@ -438,6 +441,10 @@ object DownloadStore {
             } else {
                 _records.value = current
                 false
+            }
+        }.also { result ->
+            if (result == DownloadReclaimTransaction.Result.RECLAIMED) {
+                appContext?.let { DownloadCaptions.remove(it.noBackupFilesDir, record) }
             }
         }
     }

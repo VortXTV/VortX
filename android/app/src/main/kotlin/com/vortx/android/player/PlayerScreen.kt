@@ -2127,7 +2127,9 @@ fun PlayerScreen(
                 if (!admitMount()) return@launch
                 subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
                 subtitleTimingHost.mount(key, kind, eligible = true, record = savedSubtitleTiming(key),
-                    request = original, admit = admitMount) {
+                    request = original, admit = admitMount,
+                    localDownload = ownFile != null && !isTvPlayer && engine is ExoPlayerEngine &&
+                        currentPlayable.downloadedPlaybackAdmission != null) {
                     val result = mountAddonSubtitleRaw(sub, key, original, permitsUse, preparationCancelled, ownFile)
                     subtitleTimingHost.mountEnded(original, result)
                 }
@@ -2165,7 +2167,7 @@ fun PlayerScreen(
     // within the bound, added to this title's list and turned on. A refused file says why; a mounted one says it was
     // added, unless the timing has already said something about it. A drop that holds no subtitle file reads as null
     // and changes nothing; whatever the document holds (a drop's read grant) is given back however the work ends.
-    // The bytes stay in app memory.
+    // Import itself is memory-only. Keeping a plain SRT with an admitted download is a separate action.
     fun addOwnSubtitleFile(document: OwnSubtitleDocument) {
         val resolver = context.contentResolver
         subtitlePoolScope.launch {
@@ -2207,10 +2209,12 @@ fun PlayerScreen(
     // The community shift is for an external subtitle only. The timing machine holds it for this load until a
     // state allows it (design 5.3, rule 3), so the lookup runs again only when an external subtitle appears.
     LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, poolThin, needsAutomaticPool,
-        poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.externalActive) {
+        poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.communityExternalActive) {
+        // An inventory refresh can run this even with a thin pool while a local file is on screen.
+        if (subtitleTimingUi.localDownload || subtitleTimingHost.ui.value.localDownload) return@LaunchedEffect
         val query = subtitlePoolQuery ?: return@LaunchedEffect
         val readEpoch = currentPoolEpoch
-        engine.captureSubtitleSelection() ?: return@LaunchedEffect
+        val selection = engine.captureSubtitleSelection() ?: return@LaunchedEffect
         // The shift needs the viewer's setting and the remote gate (design 5.9). With either off, no lookup runs
         // for the shift alone and a looked-up offset is dropped.
         val shiftAllowed = subtitleTimingCapabilities().communityShiftAllowed
@@ -2227,6 +2231,7 @@ fun PlayerScreen(
                 expectedEpoch = readEpoch,
             )
             currentCoroutineContext().ensureActive()
+            if (subtitleTimingHost.ui.value.localDownload || !engine.isSubtitleSelectionCurrent(selection)) return@LaunchedEffect
             admitCurrentPoolEngine(readEpoch) {
                 pooledSubtitles = if (poolThin || needsAutomaticPool) result.subs else emptyList()
                 pooledPublicationEpoch = readEpoch
@@ -2360,6 +2365,7 @@ fun PlayerScreen(
             }
 
             override fun save(key: String, record: SubtitleTimingRecord?) {
+                if (key == DOWNLOAD_CAPTION_KEY) return
                 val timingKey = SubtitleTimingMemory.timingKey(subtitleContentKey, key) ?: return
                 withCurrentSubtitleOwnerState { subtitleTimingMemory.save(timingKey, record) }
             }
@@ -3857,6 +3863,16 @@ fun PlayerScreen(
             },
             // The viewer's own files (design S6); the add row only when a document picker can answer.
             ownSubtitleFiles = ownSubtitleFiles,
+            downloadCaptions = if (isTvPlayer || !downloadedFileMounted || pip.isInPip || !evidenceActive()) null else
+                rememberDownloadCaptions(currentPlayable, engine, playerState.startupEvidence, trackViewer, subtitleTimingHost,
+                    ownSubtitleFiles.singleOrNull { subtitleTimingUi.isActive(it.subtitleKey) && engine.hasUnlistedPrimarySubtitle },
+                    partySession,
+                    admit = { evidenceActive() && !pip.isInPip && admitCaptionAction { true } }) {
+                    cancelAutomaticPoolSelection()
+                    cancelAddonSubtitlePreparation()
+                    trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+                    subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                },
             onSelectOwnSubtitleFile = { file -> selectOwnSubtitleFile(file) },
             onAddSubtitleFile = if (ownSubtitlePickerAvailable) ({ openOwnSubtitlePicker() }) else null,
             // Secondary (dual) subtitles: mpv-only; the ids are re-read from the live engine on each
