@@ -695,22 +695,67 @@ enum UsenetNodeClient {
         return true
     }
 
+    private static func createDeadline(timeout: TimeInterval, route: ContinuousClock.Instant?) throws -> ContinuousClock.Instant {
+        guard timeout.isFinite, timeout > 0 else { throw URLError(.timedOut) }
+        let ceiling = ContinuousClock.now.advanced(by: .seconds(min(timeout, 35)))
+        return min(route ?? ceiling, ceiling)
+    }
+
+    /// URLRequest's timeout measures inactivity. A trickling legacy reply must also stop at the
+    /// route deadline, without changing the independent cleanup requests issued by the lease.
+    private static func createData(_ request: URLRequest, session: URLSession, deadline: ContinuousClock.Instant,
+                                   admit: @escaping @Sendable () async throws -> Void) async throws -> (Data, URLResponse) {
+        try Task.checkCancellation()
+        let start = ContinuousClock.now
+        let remaining = start.duration(to: deadline)
+        guard remaining > .zero else { throw URLError(.timedOut) }
+        let parts = remaining.components
+        let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        var bounded = request
+        bounded.timeoutInterval = min(request.timeoutInterval, seconds)
+        let limit = min(deadline, start.advanced(by: .seconds(bounded.timeoutInterval)))
+        return try await withThrowingTaskGroup(of: (Data, URLResponse).self) { group in
+            defer { group.cancelAll() }
+            group.addTask { [bounded] in
+                try await admit()
+                try Task.checkCancellation()
+                guard ContinuousClock.now < limit else { throw URLError(.timedOut) }
+                return try await session.data(for: bounded, delegate: NoRedirects())
+            }
+            group.addTask {
+                try await Task.sleep(until: limit, clock: .continuous)
+                throw URLError(.timedOut)
+            }
+            guard let result = try await group.next() else { throw CancellationError() }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < limit else { throw URLError(.timedOut) }
+            return result
+        }
+    }
+
     static func createStream(channel: Channel, addon: Bool, nzbURLs: [String], servers: [String],
                              savedEligibility: [String]? = nil,
-                             session: URLSession, timeout: TimeInterval, selection: Selection,
-                             onRelease: @escaping @Sendable (ReleaseReport) -> Void,
+                             session: URLSession, timeout: TimeInterval, routeDeadline: ContinuousClock.Instant? = nil,
+                             selection: Selection, onRelease: @escaping @Sendable (ReleaseReport) -> Void,
                              segmentHealth: SegmentHealth, complete: Bool = false,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         switch channel {
         case .legacy(let endpoint):
             guard savedEligibility == nil else { throw ClientError.nativeUnavailable }
-            return try await createStream(endpoint: endpoint, nzbURLs: nzbURLs, servers: servers,
-                session: session, timeout: timeout, selection: selection, onRelease: onRelease,
-                segmentHealth: segmentHealth, ownerIsCurrent: ownerIsCurrent)
+            do {
+                return try await createStream(endpoint: endpoint, nzbURLs: nzbURLs, servers: servers,
+                    session: session, timeout: timeout, routeDeadline: routeDeadline, selection: selection,
+                    onRelease: onRelease, segmentHealth: segmentHealth, ownerIsCurrent: ownerIsCurrent)
+            } catch {
+                guard !Task.isCancelled, await ownerIsCurrent() else { throw CancellationError() }
+                throw error
+            }
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         case .native(let binding):
+            let deadline = try createDeadline(timeout: timeout, route: routeDeadline)
             guard selection.isValid else { throw ClientError.invalidSelector }
             guard await ownerIsCurrent(), binding.isCurrent(), !Task.isCancelled else { throw CancellationError() }
+            guard ContinuousClock.now.duration(to: deadline) >= .milliseconds(1) else { throw ClientError.nativeUnavailable }
             let health = segmentHealth.enabled() ? segmentHealth : nil
             let payload = try createBody(nzbURLs: nzbURLs, servers: servers, selection: selection,
                                          health: health != nil, operation: nil)
@@ -719,7 +764,7 @@ enum UsenetNodeClient {
             do {
                 created = try await binding.create(route: addon ? .addon : .saved, body: payload,
                                                    requested: allowance.requested, free: allowance.free,
-                                                   savedEligibility: savedEligibility)
+                                                   savedEligibility: savedEligibility, routeDeadline: deadline)
             } catch {
                 guard binding.isCurrent(), !Task.isCancelled, await ownerIsCurrent() else { throw CancellationError() }
                 throw ClientError.nativeUnavailable
@@ -736,14 +781,17 @@ enum UsenetNodeClient {
                 guard let media = URL(string: "http://127.0.0.1:\(binding.mediaPort)") else { throw ClientError.badResponse }
                 // No protected report may enter the unscoped legacy outcome store.
                 let stream = try await decodeCreate(origin: media, data: created.reply.body, code: created.reply.status,
-                                                    onRelease: nil, segmentHealth: health, lease: lease,
+                                                    onRelease: nil, segmentHealth: health, lease: lease, deadline: deadline,
                                                     selectedGapBytes: complete ? created.reply.selectedGapBytes : nil)
                 lease?.bindMedia(stream.url)
                 try await lease?.validateOwner()
+                guard ContinuousClock.now < deadline else { throw ClientError.nativeUnavailable }
                 lease?.startMonitoring()
                 return stream
             } catch {
                 lease?.close()
+                guard !Task.isCancelled, binding.isCurrent(), await ownerIsCurrent() else { throw CancellationError() }
+                guard ContinuousClock.now < deadline else { throw ClientError.nativeUnavailable }
                 throw error
             }
         #endif
@@ -751,12 +799,12 @@ enum UsenetNodeClient {
     }
 
     static func createStream(endpoint: Endpoint, nzbURLs: [String], servers: [String], session: URLSession,
-                             timeout: TimeInterval, selection: Selection = Selection(),
+                             timeout: TimeInterval, routeDeadline: ContinuousClock.Instant? = nil, selection: Selection = Selection(),
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
                              segmentHealth: SegmentHealth? = nil,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         try await createStream(base: endpoint.base, nzbURLs: nzbURLs, servers: servers, session: session,
-                               timeout: timeout, selection: selection, onRelease: onRelease,
+                               timeout: timeout, routeDeadline: routeDeadline, selection: selection, onRelease: onRelease,
                                segmentHealth: segmentHealth,
                                ownerIsCurrent: ownerIsCurrent)
     }
@@ -764,19 +812,22 @@ enum UsenetNodeClient {
     /// `onRelease` hears the release report of the create, only from an engine that advertises release outcomes;
     /// an older engine is never read for them.
     static func createStream(base: String, nzbURLs: [String], servers: [String], session: URLSession,
-                             timeout: TimeInterval, selection: Selection = Selection(),
+                             timeout: TimeInterval, routeDeadline: ContinuousClock.Instant? = nil, selection: Selection = Selection(),
                              onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
                              segmentHealth: SegmentHealth? = nil,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         guard let origin = legacyControlBase(base) else { throw ClientError.unsafeEndpoint }
+        let deadline = try createDeadline(timeout: timeout, route: routeDeadline)
         try Task.checkCancellation()
         guard await ownerIsCurrent() else { throw CancellationError() }
         guard selection.isValid else { throw ClientError.invalidSelector }
-        let noRedirects = NoRedirects()
         var probe = URLRequest(url: origin.appendingPathComponent("nzb/capabilities"))
         probe.timeoutInterval = min(timeout, 4)
         probe.cachePolicy = .reloadIgnoringLocalCacheData
-        let (capabilities, response) = try await session.data(for: probe, delegate: noRedirects)
+        let admit: @Sendable () async throws -> Void = {
+            guard await ownerIsCurrent() else { throw CancellationError() }
+        }
+        let (capabilities, response) = try await createData(probe, session: session, deadline: deadline, admit: admit)
         guard acceptsNativeCapabilities(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
                                         body: capabilities) else { throw ClientError.nativeUnavailable }
         try Task.checkCancellation()
@@ -784,9 +835,10 @@ enum UsenetNodeClient {
         if advertisesReleaseOutcomes(capabilities) { releaseSink = onRelease }
         if (try? JSONDecoder().decode(NativeCapabilities.self, from: capabilities))?.diskPreload == true,
            let allowance = UsenetDiskAllowance.current() {
-            await postDiskAllowance(origin: origin, bytes: allowance, session: session)
+            await postDiskAllowance(origin: origin, bytes: allowance, session: session, deadline: deadline, admit: admit)
             try Task.checkCancellation()
         }
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         let lease = OperationLease(origin: origin, session: session, ownerIsCurrent: ownerIsCurrent)
         lease.startMonitoring()
         do {
@@ -794,7 +846,7 @@ enum UsenetNodeClient {
                 try await lease.validateOwner()
                 try Task.checkCancellation()
                 return try await postCreate(origin: origin, nzbURLs: nzbURLs, servers: servers,
-                    session: session, timeout: timeout, selection: selection, onRelease: releaseSink,
+                    session: session, timeout: timeout, deadline: deadline, selection: selection, onRelease: releaseSink,
                     segmentHealth: segmentHealth?.supported(by: capabilities) == true ? segmentHealth : nil,
                     lease: lease)
             } onCancel: { lease.close() }
@@ -806,14 +858,15 @@ enum UsenetNodeClient {
 
     /// Tell the engine how much of a release it may download ahead to disk. Best-effort: a failure only
     /// leaves the engine on its previous (or default) allowance.
-    private static func postDiskAllowance(origin: URL, bytes: Int64, session: URLSession) async {
+    private static func postDiskAllowance(origin: URL, bytes: Int64, session: URLSession, deadline: ContinuousClock.Instant,
+                                          admit: @escaping @Sendable () async throws -> Void) async {
         guard let payload = try? JSONSerialization.data(withJSONObject: ["nzbDiskCacheBytes": bytes]) else { return }
         var request = URLRequest(url: origin.appendingPathComponent("settings"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = payload
         request.timeoutInterval = 2
-        _ = try? await session.data(for: request, delegate: NoRedirects())
+        _ = try? await createData(request, session: session, deadline: deadline, admit: admit)
     }
 
     private static func createBody(nzbURLs: [String], servers: [String], selection: Selection,
@@ -831,7 +884,7 @@ enum UsenetNodeClient {
     }
 
     private static func postCreate(origin: URL, nzbURLs: [String], servers: [String], session: URLSession,
-                                   timeout: TimeInterval, selection: Selection,
+                                   timeout: TimeInterval, deadline: ContinuousClock.Instant, selection: Selection,
                                    onRelease: (@Sendable (ReleaseReport) -> Void)?,
                                    segmentHealth: SegmentHealth?,
                                    lease: OperationLease) async throws -> CreatedStream {
@@ -844,18 +897,21 @@ enum UsenetNodeClient {
         request.httpBody = payload
         request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await session.data(for: request, delegate: NoRedirects())
+        let (data, response) = try await createData(request, session: session, deadline: deadline) {
+            try await lease.validateOwner()
+        }
         try Task.checkCancellation()
         try await lease.validateOwner()
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         return try await decodeCreate(origin: origin, data: data, code: code, onRelease: onRelease,
-                                      segmentHealth: segmentHealth, lease: lease)
+                                      segmentHealth: segmentHealth, lease: lease, deadline: deadline)
     }
 
     private static func decodeCreate(origin: URL, data: Data, code: Int,
                                      onRelease: (@Sendable (ReleaseReport) -> Void)?,
                                      segmentHealth: SegmentHealth?, lease: OperationLease?,
-                                     selectedGapBytes: Int64? = nil) async throws -> CreatedStream {
+                                     deadline: ContinuousClock.Instant, selectedGapBytes: Int64? = nil) async throws -> CreatedStream {
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         onRelease?(releaseReport(statusCode: code, body: data))
         if code == 422 {
             // A 422 also covers a selector with no matching file. Do not turn every native refusal
@@ -890,7 +946,7 @@ enum UsenetNodeClient {
         }
         if let segmentHealth, let count = SegmentHealth.warning(in: object, key: key) {
             try await lease.validateOwner()
-            if segmentHealth.enabled(), !Task.isCancelled, !lease.isClosed {
+            if segmentHealth.enabled(), !Task.isCancelled, !lease.isClosed, ContinuousClock.now < deadline {
                 if let selectedGapBytes, let warnBytes = segmentHealth.warnBytes {
                     warnBytes(count, selectedGapBytes)
                 } else {
@@ -898,6 +954,7 @@ enum UsenetNodeClient {
                 }
             }
         }
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         return CreatedStream(url: streamURL, lease: lease)
     }
 }

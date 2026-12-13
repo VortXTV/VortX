@@ -60,6 +60,8 @@ enum MobileProbe {
         var replies: [Int] = []
         var capability: String?
         var backupCapability: String?
+        var budgetCapability: String?
+        var budgets: [Int] = []
         var gap: String?
         var structural = #"{"missingParts":3}"#
         var eligibility: [String]?
@@ -103,6 +105,7 @@ enum MobileProbe {
                     fields += #""selectedGapBytes":\#(version),"savedProviderEligibility":\#(version),"#
                 }
                 if let version = snapshot.backupCapability { fields += #""savedProviderBackup":\#(version),"# }
+                if let version = snapshot.budgetCapability { fields += #""preparationBudgetMs":\#(version),"# }
                 guard !fields.isEmpty else { return started }
                 let ack = String(decoding: started!, as: UTF8.self)
                 return Data(ack.replacingOccurrences(of: #""capabilities":{"#, with: #""capabilities":{"# + fields).utf8)
@@ -138,6 +141,15 @@ enum MobileProbe {
                 }
                 if op == "poll" { return json(["kind": "pending", "ticket": Fixture.ticket]) }
                 let payload = try! JSONSerialization.jsonObject(with: body) as! [String: Any]
+                precondition(input["preparationBudgetMs"] == nil)
+                if snapshot.budgetCapability == "1" {
+                    let budget = payload["preparationBudgetMs"] as! Int
+                    let exact = try! OwnerHistoryExactJSON.Object(body)
+                    precondition((1...30_000).contains(budget) && exact["preparationBudgetMs"] == Data(String(budget).utf8))
+                    state.withLock { $0.budgets.append(budget) }
+                } else {
+                    precondition(payload["preparationBudgetMs"] == nil, "unsupported launches retain the original create body")
+                }
                 let first = snapshot.routes.count
                 if first < 2 {
                     precondition((payload["fileIdx"] != nil) == (first == 0))
@@ -234,12 +246,13 @@ enum EmbeddedNzbIntegration {
         func warnings() -> [String] { DiagnosticsLog.warnings.withLock { $0.filter { $0.contains("Missing parts=") } } }
         RemoteConfig.segment.withLock { $0 = true }
         for version in ["1", nil, "null", "false", "true", "0", "2", "1.0", "1e0", "{}", "[]", #""1""#] {
-            MobileProbe.state.withLock { $0.capability = version; $0.gap = bytes }
+            MobileProbe.state.withLock { $0.capability = version; $0.budgetCapability = version; $0.gap = bytes }
             VortxNativeServer.startIfNeeded()
             try await waitFor { VortxNativeServer.publishedPort == 4123 }
             resetWarnings()
             let normal = await ordinary.resolvedPlaybackRef(for: local)
             precondition(normal?.usenetRoute == .savedNNTP && MobileProbe.snapshot.eligibility == nil)
+            if version == "1" { precondition(MobileProbe.snapshot.budgets.last == 30_000) }
             precondition(MobileProbe.snapshot.requestedHealth && warnings().count == 1)
             precondition(warnings()[0].contains(bytes) == (version == "1"), "gap requires exact v1")
             normal?.nativeUsenetLease?.close()
@@ -332,6 +345,7 @@ enum EmbeddedNzbIntegration {
             MobileProbe.state.withLock {
                 $0.capability = eligibility
                 $0.backupCapability = backupCapability
+                $0.budgetCapability = nil
                 $0.gap = nil
             }
             VortxNativeServer.startIfNeeded()
@@ -379,6 +393,61 @@ enum EmbeddedNzbIntegration {
         }
         precondition(UsenetProviderStore.clear(ownerCapture: capture))
         print("PASS saved backups require both exact capabilities, a primary and a protected saved route")
+    }
+
+    static func deadlineChecks(saved: UsenetProviderServer, addon: FixtureStream) async throws {
+        MobileProbe.state.withLock {
+            $0.capability = nil
+            $0.backupCapability = nil
+            $0.budgetCapability = "1"
+            $0.budgets = []
+            $0.replies = [422, 422, 504, 200]
+        }
+        VortxNativeServer.startIfNeeded()
+        try await waitFor { VortxNativeServer.publishedPort == 4123 }
+        let owner = UsenetLocalResolver.captureNativeOwner().forUsenet()
+        // The first saved-only route must pay for the initial foreground owner binding.
+        let before = MobileProbe.snapshot.routes.count
+        MobileProbe.state.withLock { $0.pause = "attach"; $0.held = "" }
+        let held = Task {
+            try await UsenetLocalResolver.resolveRouted(nzbURLs: addon.usenetURLs, servers: [], savedServers: [saved],
+                routeTimeout: 0.1, owner: owner, ownerIsCurrent: owner.isCurrent)
+        }
+        try await waitFor { MobileProbe.snapshot.held == "attach" }
+        try await Task.sleep(for: .milliseconds(150))
+        MobileProbe.resume.signal()
+        do {
+            _ = try await held.value
+            preconditionFailure("late binding received a fresh budget")
+        } catch UsenetNodeClient.ClientError.nativeUnavailable {}
+        precondition(MobileProbe.snapshot.routes.count == before)
+        let opened = try await UsenetLocalResolver.resolveRouted(
+            nzbURLs: addon.usenetURLs, servers: addon.usenetServers, savedServers: [saved],
+            selection: .init(fileIdx: 1, fileMustInclude: "sample", episode: .init(season: 2, episode: 3), absoluteEpisode: 27),
+            onAttempt: { _, reason, _ in
+                if reason.contains("retry") { Thread.sleep(forTimeInterval: 0.1) }
+            }, routeTimeout: 10, owner: owner, ownerIsCurrent: owner.isCurrent)
+        let state = MobileProbe.snapshot
+        precondition(opened?.route == .savedNNTP && state.routes.suffix(4) == ["addon", "addon", "addon", "saved"])
+        let ms = state.budgets
+        precondition(ms.count == 4 && ms[0] <= 10_000 && ms[1] < ms[0] && ms[2] < ms[1] && ms[3] > ms[2] && ms[3] <= 10_000,
+                     "both selector retries spend the first allowance and the saved route starts a fresh one")
+        opened?.nativeLease?.close()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        do {
+            _ = try await UsenetLocalResolver.resolveRouted(
+                nzbURLs: addon.usenetURLs, servers: addon.usenetServers, savedServers: [saved],
+                onAttempt: { _, reason, _ in if reason == "ready" { Thread.sleep(forTimeInterval: 0.55) } },
+                routeTimeout: 0.5, owner: owner, ownerIsCurrent: owner.isCurrent)
+            preconditionFailure("protected ready delivered after expiry")
+        } catch UsenetNodeClient.ClientError.nativeUnavailable {}
+        await UsenetNodeClient.OperationLease.settleCancels()
+        let late = MobileProbe.snapshot
+        precondition(late.operations.count == state.operations.count + 1 && late.cancels.contains(late.operations.last!),
+                     "late readiness cancels its operation without spending the saved provider")
+        VortxNativeServer.stopOnBackground()
+        try await waitFor { !MobileProbe.snapshot.active }
+        print("PASS protected preparation budget, exact capability, selector retries and independent saved route")
     }
 
     static func main() async throws {
@@ -672,6 +741,7 @@ enum EmbeddedNzbIntegration {
         try await waitFor { !MobileProbe.snapshot.active }
         try await usageChecks(saved: saved, addon: stream)
         try await backupChecks(saved: saved, addon: stream)
+        try await deadlineChecks(saved: saved, addon: stream)
         MobileProbe.state.withLock { $0.linked = false }
         VortxNativeServer.startIfNeeded()
         try await waitFor { VortxNativeServer.statusDescription.contains("unavailable") }

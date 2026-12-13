@@ -356,7 +356,8 @@ enum UsenetLocalResolver {
         #endif
     }
 
-    private static func channel(for owner: NativeOwner?, wait: Bool) async throws -> UsenetNodeClient.Channel {
+    private static func channel(for owner: NativeOwner?, wait: Bool,
+                                deadline: ContinuousClock.Instant) async throws -> UsenetNodeClient.Channel {
         #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
         if let session = VortxNativeServer.protectedSession {
             guard let owner, let admission = owner.admission else { throw ResolveError.unavailable }
@@ -366,7 +367,7 @@ enum UsenetLocalResolver {
             return .native(binding)
         }
         #endif
-        let endpoint = if wait { try await waitForLocalEndpoint() } else { StremioServer.usenetEndpoint }
+        let endpoint = if wait { try await waitForLocalEndpoint(until: deadline) } else { StremioServer.usenetEndpoint }
         guard let endpoint else { throw ResolveError.unavailable }
         return .legacy(endpoint)
     }
@@ -381,6 +382,7 @@ enum UsenetLocalResolver {
                               excluding: Set<DebridUsenetRoute> = [],
                               selection: UsenetNodeClient.Selection = .init(),
                               onAttempt: @escaping @Sendable (DebridUsenetRoute, String, Int) -> Void = { _, _, _ in },
+                              routeTimeout: TimeInterval = requestTimeout,
                               releaseMemory: UsenetReleaseMemory = .shared,
                               owner: NativeOwner? = nil,
                               ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> RoutedStream? {
@@ -410,9 +412,13 @@ enum UsenetLocalResolver {
            enabled.contains(where: { $0.usage == .unmetered }) {
             attempts.append(.init(route: .savedNNTP, servers: saved.usable))
         }
-        guard !validNZBs.isEmpty, !attempts.isEmpty else { throw ResolveError.unavailable }
+        guard !validNZBs.isEmpty, let first = attempts.first, routeTimeout.isFinite, routeTimeout > 0 else { throw ResolveError.unavailable }
         let generation = releaseMemory.engineGeneration
-        let channel = try await channel(for: owner, wait: waitForNode)
+        let allowance = Duration.seconds(min(requestTimeout, routeTimeout))
+        // Initial listener readiness and the owner binding belong to the first permitted route,
+        // which can be saved-only. Subsequent attempts reuse the channel.
+        let firstStart = ContinuousClock.now
+        let channel = try await channel(for: owner, wait: waitForNode, deadline: firstStart.advanced(by: allowance))
         let playbackOwner = owner?.isCurrent ?? ownerIsCurrent
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = requestTimeout
@@ -422,20 +428,33 @@ enum UsenetLocalResolver {
         let releases = ReleaseReports()
         let hearRelease: @Sendable (UsenetNodeClient.ReleaseReport) -> Void = { releases.heard($0) }
 
+        let requireTimely: @Sendable (UsenetNodeClient.CreatedStream, ContinuousClock.Instant) throws -> Void = { stream, deadline in
+            guard !Task.isCancelled, ContinuousClock.now < deadline else {
+                stream.lease?.close()
+                try Task.checkCancellation()
+                if usesProtectedControl { throw UsenetNodeClient.ClientError.nativeUnavailable }
+                throw URLError(.timedOut)
+            }
+        }
         // This is the same serial/cancellation policy exercised by the injected transport regression test.
-        guard let (route, created) = try await UsenetRoutingPolicy.firstSuccessful(attempts, terminal: { error in
+        guard let (route, (created, deadline)) = try await UsenetRoutingPolicy.firstSuccessful(attempts, terminal: { error in
             // A channel refusal is final even when another local provider exists.
             usesProtectedControl && (error as? UsenetNodeClient.ClientError) == .nativeUnavailable
         }, create: { attempt in
-            let started = Date()
-            func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
+            // A different route gets its own allowance. Selector retries on this route share it.
+            let started = attempt.route == first.route ? firstStart : ContinuousClock.now
+            let deadline = started.advanced(by: allowance)
+            func elapsed() -> Int {
+                let parts = started.duration(to: .now).components
+                return Int(parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000)
+            }
             func create(_ chosen: UsenetNodeClient.Selection) async throws -> UsenetNodeClient.CreatedStream {
                 releases.begin()
                 return try await UsenetNodeClient.createStream(
                     channel: channel, addon: attempt.route == .addonNNTP, nzbURLs: validNZBs,
                     servers: attempt.servers,
                     savedEligibility: restricted && attempt.route == .savedNNTP ? enabled.map { $0.usage.rawValue } : nil,
-                    session: session, timeout: requestTimeout,
+                    session: session, timeout: requestTimeout, routeDeadline: deadline,
                     selection: chosen, onRelease: hearRelease,
                     segmentHealth: .init(enabled: {
                         RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: false)
@@ -468,8 +487,9 @@ enum UsenetLocalResolver {
                     result = retried
                 }
                 onAttempt(attempt.route, "ready", elapsed())
+                try requireTimely(result, deadline)
                 releases.finish()
-                return result
+                return (result, deadline)
             } catch {
                 let reason = UsenetNodeClient.failureReason(error)
                 onAttempt(attempt.route, reason, elapsed())
@@ -481,6 +501,7 @@ enum UsenetLocalResolver {
             let reports = releases.attempts
             let post = reports.first.flatMap { $0?.postHash }
             let covered = complete && reasons.count == attempts.count && reports.count == attempts.count
+                && !reasons.contains(where: { UsenetLocalFailure(reason: $0) == .providerTimeout })
                 && post != nil && reports.allSatisfy { $0?.postHash == post }
             let allMissing = covered && reasons.allSatisfy { $0 == "http_502_missing_on_every_provider" }
             if allMissing {
@@ -494,8 +515,10 @@ enum UsenetLocalResolver {
                 ?? (allMissing ? "http_502_missing_on_every_provider" : "provider_coverage_incomplete")
             throw ResolveError.attemptsFailed(reason, complete: covered)
         }
-        if usesProtectedControl { try await created.lease?.validateOwner() }
+        try await created.lease?.validateOwner()
+        try requireTimely(created, deadline)
         rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory, generation: generation)
+        try requireTimely(created, deadline)
         return RoutedStream(url: created.url, route: route, nativeLease: created.lease)
         #endif
     }
@@ -544,13 +567,15 @@ enum UsenetLocalResolver {
 
     /// An explicit tap waits briefly for the selected local engine to publish its endpoint.
     /// It never starts a different runtime or forwards credentials to the custom remote server.
-    private static func waitForLocalEndpoint() async throws -> UsenetNodeClient.Endpoint? {
+    private static func waitForLocalEndpoint(until deadline: ContinuousClock.Instant) async throws -> UsenetNodeClient.Endpoint? {
         for _ in 0..<15 {
             if let endpoint = StremioServer.usenetEndpoint { return endpoint }
             try Task.checkCancellation()
-            try await Task.sleep(for: .milliseconds(100))
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(until: min(deadline, ContinuousClock.now.advanced(by: .milliseconds(100))), clock: .continuous)
         }
         try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         return StremioServer.usenetEndpoint
     }
 }

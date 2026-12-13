@@ -47,6 +47,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
     private var runtime: String?
     private var supportsEligibility = false
     private var supportsBackup = false
+    private var supportsPreparationBudget = false
     private var supportsGapBytes = false
     private var owner: Owner?
     private enum Phase { case fresh, active, retired, stopOnly, closed }
@@ -215,6 +216,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
             let caps = try Self.checkCapabilities(result.required("capabilities"))
             supportsEligibility = caps["savedProviderEligibility"] == Data("1".utf8)
             supportsBackup = caps["savedProviderBackup"] == Data("1".utf8)
+            supportsPreparationBudget = caps["preparationBudgetMs"] == Data("1".utf8)
             supportsGapBytes = caps["selectedGapBytes"] == Data("1".utf8)
             // Never stop an unverified identifier from a rejected launch.
             runtime = identifier
@@ -332,8 +334,10 @@ final class ProtectedNzbControl: @unchecked Sendable {
     private enum Step: Sendable { case pending(String), done(Reply) }
 
     func create(_ bound: Owner, route: Route, request: Data, requestedBytes: Int64?, freeBytes: Int64?,
-                savedEligibility: [String]? = nil, retainLease: Bool = false,
-                isCurrent: @escaping Current) async throws -> Created {
+                savedEligibility: [String]? = nil, routeDeadline: ContinuousClock.Instant? = nil,
+                retainLease: Bool = false, isCurrent: @escaping Current) async throws -> Created {
+        let ceiling = ContinuousClock.now.advanced(by: .seconds(45))
+        let deadline = min(routeDeadline ?? ceiling, ceiling)
         let operation = UUID()
         let payload = try await run { [self] in
             _ = try envelope("submit", bound)
@@ -354,12 +358,9 @@ final class ProtectedNzbControl: @unchecked Sendable {
                 ]))
             }
             object.set("operationId", try OwnerHistoryExactJSON.string(operation.uuidString.lowercased()))
-            let bytes = try object.encoded()
-            guard bytes.count <= Self.bodyLimit else { throw Failure.invalid }
             let requestedGap = supportsGapBytes && savedEligibility == nil && object["segmentHealth"] == Data("true".utf8)
-            return (bytes: bytes, requestedGap: requestedGap)
+            return (object: object, requestedGap: requestedGap)
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(45))
         var ticket: String?
         do {
             while true {
@@ -388,8 +389,21 @@ final class ProtectedNzbControl: @unchecked Sendable {
                         if let requestedBytes { submit["requestedBytes"] = requestedBytes }
                         if let freeBytes { submit["freeBytes"] = freeBytes }
                         guard !cancelled() else { throw CancellationError() }
-                        guard ContinuousClock.now < deadline else { throw Failure.expired }
-                        result = try send(submit, body: payload.bytes, submission: operation)
+                        // Queueing and settling previous operations also spend this route's time.
+                        // The caller cannot supply or override this field in its request.
+                        let left = ContinuousClock.now.duration(to: deadline)
+                        guard left >= .milliseconds(1) else { throw Failure.expired }
+                        var object = payload.object
+                        if supportsPreparationBudget {
+                            let parts = min(left, .seconds(30)).components
+                            let ms = parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
+                            object.set("preparationBudgetMs", Data(String(ms).utf8))
+                        }
+                        let bytes = try object.encoded()
+                        guard bytes.count <= Self.bodyLimit else { throw Failure.invalid }
+                        guard !cancelled() else { throw CancellationError() }
+                        guard ContinuousClock.now.duration(to: deadline) >= .milliseconds(1) else { throw Failure.expired }
+                        result = try send(submit, body: bytes, submission: operation)
                     }
                     if try result.text("kind") == "pending" {
                         let next = try result.text("ticket")
@@ -429,7 +443,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
                     }
                     return Created(operation: operation, reply: reply)
                 }
-                try await Task.sleep(for: .milliseconds(25))
+                try await Task.sleep(until: min(deadline, ContinuousClock.now.advanced(by: .milliseconds(25))), clock: .continuous)
             }
         } catch {
             // A terminal poll can race cancellation. Compensate only if this operation

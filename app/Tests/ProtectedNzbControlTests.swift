@@ -212,6 +212,29 @@ private enum ProtectedNzbControlTests {
                                 isCurrent: { true })
     }
 
+    @MainActor static func checkDeadlines() async throws {
+        let f = Fixture(.pending)
+        let c = f.client()
+        let owner = try await c.start(home: "fixture", isCurrent: { true })
+        let forged = Data(#"{"servers":["synthetic"],"nzbUrls":["synthetic"],"preparationBudgetMs":1}"#.utf8)
+        await reject { _ = try await create(c, owner, body: forged) }
+        do {
+            _ = try await c.create(owner, route: .saved, request: validBody, requestedBytes: 0, freeBytes: 4_000,
+                                   routeDeadline: .now.advanced(by: .microseconds(500)), isCurrent: { true })
+            preconditionFailure("less than a millisecond cannot start work")
+        } catch Client.Failure.expired {}
+        precondition(f.calls == ["start", "attach"], "no expired submit or spurious cleanup")
+        do {
+            _ = try await c.create(owner, route: .saved, request: validBody, requestedBytes: 0, freeBytes: 4_000,
+                                   routeDeadline: .now.advanced(by: .milliseconds(300)), isCurrent: { true })
+            preconditionFailure("old launches still honour local expiration")
+        } catch Client.Failure.expired {}
+        precondition(f.calls.filter { $0 == "submit" }.count == 1 && f.calls.suffix(2) == ["abandon", "cancel"],
+                     "a timed-out pending operation settles both ticket and operation")
+        try await c.stop(owner)
+        print("PASS caller budget rejected, expired submission withheld and timed-out ticket compensated")
+    }
+
     @MainActor static func checkAdmission() async throws {
         let lost = Fixture(.lostStart)
         let unverified = lost.client()
@@ -543,6 +566,7 @@ private enum ProtectedNzbControlTests {
     }
 
     @MainActor static func main() async throws {
+        try await checkDeadlines()
         let bridge = Client.bridge(CProbe.invoke, release: CProbe.release)
         precondition(bridge(Data("{}".utf8), Data([1, 0, 255])) == Data("{}".utf8))
         precondition(CProbe.frees.withLock { $0 } == 1)

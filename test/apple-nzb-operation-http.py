@@ -107,6 +107,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, {"missing": "key"})
         elif scenario in engine_failures:
             self.reply(*engine_failures[scenario])
+        elif scenario == "ready-memory":
+            self.reply(200, {"key": "key-" + operation, "postHash": "d" * 64})
         elif scenario == "health-gap":
             result = {"key": operation.replace("-", "").lower()}
             if value.get("segmentHealth") is True:
