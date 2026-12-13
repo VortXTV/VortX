@@ -1,7 +1,7 @@
 """Protected Apple Aether pins: per-ref package maps, exact graph pins, fail-closed release refs.
 
 0.5.8 Beta 1 (candidate.1 to candidate.3) is frozen on the AetherEngine 7.53.0 graph. app/project.yml builds
-AetherEngine 7.81.0 (CURRENT_PACKAGES), which no release ref maps to until the owner names the next candidate; its
+AetherEngine 7.82.0 (CURRENT_PACKAGES), which no release ref maps to until the owner names the next candidate; its
 tests run under a fixture ref that stands in for that candidate.
 
 Synthetic SwiftPM locks and checkouts only; no xcodebuild, network or GitHub context.
@@ -59,7 +59,7 @@ GRAPH_PINS = {
                   "e636c2b2458930770932a36d311ec9d478575b90"),
 }
 # The next AetherEngine and LibDovi tags: a resolve that floats onto either must not pass for a 7.53.0 ref.
-# NEXT_LIBDOVI is also the LibDovi of the 7.81.0 graph below.
+# NEXT_LIBDOVI is also the LibDovi of the 7.82.0 graph below.
 NEXT_ENGINE = ("AetherEngine", UPSTREAM + "AetherEngine", "7.53.1", "0839aeee18dd0818c5c307a3c5ecba8ea3161b22")
 NEXT_LIBDOVI = ("LibDovi", UPSTREAM + "LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5")
 # FFmpegBuild 3.12.0 is the next minor upstream; 3.11.2 and SMBClient 0.3.2 stand in for a patch tag published
@@ -77,10 +77,13 @@ UNRELATED_PIN = {"identity": "google-cast-ios-sdk", "kind": "remoteSourceControl
 # only inside the tests, under a ref no release can carry.
 FIXTURE_REF = "refs/tags/v0.0.0-candidate.1"
 FIXTURE_TRUEHD = ("LibTrueHD", UPSTREAM + "LibTrueHD", "9.9.9", "7" * 40)
-# Every package the AetherEngine 7.81.0 graph resolves, the pins app/project.yml builds (CURRENT_PACKAGES).
+# Every package the AetherEngine 7.82.0 graph resolves, the pins app/project.yml builds (CURRENT_PACKAGES). Read
+# from the upstream repositories on 2026-12-13: AetherEngine 7.82.0 is the newest engine tag and FFmpegBuild 4.1.3
+# the newest tag in its 4.1 range (both lightweight tags on these commits); LibDovi 2.2.0, LibTrueHD 3.2.1 and
+# SMBClient 0.3.1 are still the newest in theirs.
 CURRENT_PINS = {
-    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.81.0", "f41a67614f567acdbed0516e3b4c3023bb4488e8"),
-    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.0", "bcb6972b3182b550b1880e37e4c89e75b807a5e0"),
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.82.0", "422784f7f1309129537f307decddb29acb093062"),
+    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.3", "ed3acf56523c8f8559994484ca5207faee103b0c"),
     "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5"),
     "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", "3.2.1", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"),
     "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
@@ -90,8 +93,21 @@ CURRENT_PINS = {
 # resolve it (v0.5.7 run 43995790455 lists AetherEngine, FFmpegBuild, LibDovi, SMBClient, GoogleCast and
 # GTMSessionFetcher in all seven resolves); another toolchain may. Either way the other four stay mandatory.
 MANDATORY_PINS = {key: row for key, row in CURRENT_PINS.items() if key != "libtruehd"}
+# The two pins the 7.81.0 graph held that 7.82.0 replaces. A lock still carrying either is stale.
+STALE_ENGINE = ("AetherEngine", UPSTREAM + "AetherEngine", "7.81.0", "f41a67614f567acdbed0516e3b4c3023bb4488e8")
+STALE_FFMPEGBUILD = ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.0", "bcb6972b3182b550b1880e37e4c89e75b807a5e0")
+STALE_GRAPH = [STALE_ENGINE, STALE_FFMPEGBUILD, *(row for key, row in CURRENT_PINS.items()
+                                                  if key not in ("aetherengine", "ffmpegbuild"))]
+# Not published upstream: a later engine patch, and an FFmpegBuild patch inside the upToNextMinor 4.1.0 range that
+# AetherEngine 7.82.0 declares. A fresh resolve could float onto either after this review.
+UNRELEASED_ENGINE = ("AetherEngine", UPSTREAM + "AetherEngine", "7.82.1", "d" * 40)
+UNRELEASED_FFMPEGBUILD = ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.4", "d" * 40)
+# The git blob of FFmpegBuild's LICENSES/README.md at the pinned tag, which the app bundles byte for byte as
+# app/Resources/licenses/aether-engine/FFmpegBuild-README.md. 4.1.3 adds the note on the three aarch64 FFmpeg
+# files that upstream relicensed to LGPL-2.1-or-later after n9.1, which 4.1.0 still shipped under a GPL header.
+FFMPEGBUILD_LICENCE_README = {"4.1.3": "ae3b2dc6fbc258d4b34602499015146df557bbf7"}
 # Stands in for the next protected candidate, which the owner has not named yet. When it is named it maps to
-# AETHER_7_81 in the verifier and replaces this fixture.
+# AETHER_7_82 in the verifier and replaces this fixture.
 NEXT_FIXTURE_REF = "refs/tags/v0.0.0-candidate.2"
 # The resolve step runs for every dispatch except a historical recovery cut, which predates AetherEngine.
 RESOLVE_CONDITION = "github.event_name == 'workflow_dispatch' && inputs.recovery_source_commit == ''"
@@ -219,7 +235,7 @@ class ProtectedResolution(ResolutionCase):
                 with self.subTest(package=changed[0], ref=ref), self.assertRaisesRegex(ValueError, changed[0]):
                     self.resolve(ref, self.without(key) + [changed])
 
-    def test_the_current_7_81_0_graph_cannot_pass_for_a_7_53_0_ref(self):
+    def test_the_current_7_82_0_graph_cannot_pass_for_a_7_53_0_ref(self):
         for ref in (CANDIDATE, *PRIOR, *HISTORICAL):
             for label, pins in (("with LibTrueHD", list(CURRENT_PINS.values())),
                                 ("without LibTrueHD", list(MANDATORY_PINS.values()))):
@@ -265,13 +281,13 @@ class ProtectedResolution(ResolutionCase):
     def test_unlisted_ref_cannot_produce_evidence(self):
         for ref in (*UNREVIEWED, "refs/tags/v0.5.8-beta.1-candidate.20", "refs/tags/v0.5.8-beta.1-candidate.2-rc",
                     "refs/tags/v0.5.8-beta.1", "refs/tags/v0.5.8", "refs/heads/main", FIXTURE_REF, NEXT_FIXTURE_REF):
-            for label, pins in (("7.53.0 graph", self.GRAPH), ("7.81.0 graph", list(CURRENT_PINS.values()))):
+            for label, pins in (("7.53.0 graph", self.GRAPH), ("7.82.0 graph", list(CURRENT_PINS.values()))):
                 with self.subTest(ref=ref, lock=label), self.assertRaisesRegex(ValueError, "exact candidate"):
                     self.resolve(ref, pins)
 
 
 class CurrentGraphResolution(ResolutionCase):
-    """The AetherEngine 7.81.0 map app/project.yml builds, under the fixture that stands in for the next candidate."""
+    """The AetherEngine 7.82.0 map app/project.yml builds, under the fixture that stands in for the next candidate."""
 
     def setUp(self):
         super().setUp()
@@ -337,7 +353,10 @@ class CurrentGraphResolution(ResolutionCase):
 
     def test_ffmpegbuild_and_smbclient_cannot_float_fall_back_or_change_owner(self):
         name, location, version, revision = CURRENT_PINS["ffmpegbuild"]
-        for key, changed in (("ffmpegbuild", (name, location, "4.1.1", revision)),
+        for key, changed in (("ffmpegbuild", (name, location, "4.1.4", revision)),
+                             ("ffmpegbuild", UNRELEASED_FFMPEGBUILD),
+                             ("ffmpegbuild", STALE_FFMPEGBUILD),
+                             ("ffmpegbuild", (name, location, version, STALE_FFMPEGBUILD[3])),
                              ("ffmpegbuild", (name, location, "4.0.1", "801347951e2703a158cca2b53caf1539af259bd8")),
                              ("ffmpegbuild", (name, location, version, "8147253d4de32ad7adbd4c4e3085890acdeb032f")),
                              ("ffmpegbuild", GRAPH_PINS["ffmpegbuild"]),
@@ -348,14 +367,17 @@ class CurrentGraphResolution(ResolutionCase):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, changed[0]):
                 self.resolve(NEXT_FIXTURE_REF, pins)
 
-    def test_the_7_53_0_graph_cannot_pass_for_the_current_map(self):
+    def test_an_older_graph_or_an_unreleased_engine_cannot_pass_for_the_current_map(self):
         for key, changed in (("aetherengine", GRAPH_PINS["aetherengine"]), ("libdovi", GRAPH_PINS["libdovi"]),
-                             ("aetherengine", NEXT_ENGINE)):
+                             ("aetherengine", NEXT_ENGINE), ("aetherengine", STALE_ENGINE),
+                             ("aetherengine", (*STALE_ENGINE[:3], CURRENT_PINS["aetherengine"][3])),
+                             ("aetherengine", UNRELEASED_ENGINE)):
             pins = [row for other, row in CURRENT_PINS.items() if other != key] + [changed]
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, changed[0]):
                 self.resolve(NEXT_FIXTURE_REF, pins)
-        with self.assertRaisesRegex(ValueError, "AetherEngine"):
-            self.resolve(NEXT_FIXTURE_REF, list(GRAPH_PINS.values()))
+        for label, pins in (("7.53.0 graph", list(GRAPH_PINS.values())), ("7.81.0 graph", STALE_GRAPH)):
+            with self.subTest(lock=label), self.assertRaisesRegex(ValueError, "AetherEngine"):
+                self.resolve(NEXT_FIXTURE_REF, pins)
 
 
 class TraitGatedPackages(ResolutionCase):
@@ -370,7 +392,7 @@ class TraitGatedPackages(ResolutionCase):
 
     def test_release_ref_maps_list_trait_gated_packages_absent_only(self):
         self.assertEqual(VERIFIER.TRAIT_GATED, {"libtruehd": "TrueHDObjectAudio"})
-        # The current 7.81.0 map holds LibTrueHD "absent or exact" at its reviewed 3.2.1 commit; no ref uses it yet.
+        # The current 7.82.0 map holds LibTrueHD "absent or exact" at its reviewed 3.2.1 commit; no ref uses it yet.
         self.assertEqual(VERIFIER.CURRENT_PACKAGES["libtruehd"], CURRENT_PINS["libtruehd"])
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
             if ref == FIXTURE_REF:
@@ -651,15 +673,18 @@ class PackagingLaneResolve(unittest.TestCase):
                 with self.subTest(package=name, case=label):
                     self.assertNotEqual(self.run_step(**case).returncode, 0)
 
-    def test_a_resolve_that_floats_or_falls_back_to_the_7_53_0_graph_fails(self):
-        name, location, version, revision = CURRENT_PINS["ffmpegbuild"]
-        for key, changed in (("aetherengine", ("AetherEngine", UPSTREAM + "AetherEngine", "7.81.1", "d" * 40)),
-                             ("ffmpegbuild", (name, location, "4.1.1", "d" * 40)), ("smbclient", PATCH_SMBCLIENT),
+    def test_a_resolve_that_floats_or_falls_back_to_an_older_graph_fails(self):
+        for key, changed in (("aetherengine", UNRELEASED_ENGINE), ("ffmpegbuild", UNRELEASED_FFMPEGBUILD),
+                             ("smbclient", PATCH_SMBCLIENT), ("aetherengine", STALE_ENGINE),
+                             ("ffmpegbuild", STALE_FFMPEGBUILD),
                              *((key, row) for key, row in GRAPH_PINS.items() if row != CURRENT_PINS[key])):
             pins = [row for other, row in CURRENT_PINS.items() if other != key] + [changed]
             with self.subTest(changed=changed):
+                # The checkout follows its pin, so only the reviewed commits in the step can stop it.
                 self.assertNotEqual(self.run_step(pins).returncode, 0)
-        self.assertNotEqual(self.run_step(list(GRAPH_PINS.values())).returncode, 0)
+        for label, pins in (("7.53.0 graph", list(GRAPH_PINS.values())), ("7.81.0 graph", STALE_GRAPH)):
+            with self.subTest(lock=label):
+                self.assertNotEqual(self.run_step(pins).returncode, 0)
 
     def test_build_step_rejects_a_linked_libtruehd(self):
         workflow = (ROOT / ".github/workflows/release-packaging-validation.yml").read_text()
@@ -676,12 +701,26 @@ class SourceTreeContracts(unittest.TestCase):
         _, location, version, _ = VERIFIER.CURRENT_PACKAGES["aetherengine"]
         self.assertEqual((match.group(1), match.group(2)), (location, version))
         self.assertEqual(VERIFIER.CURRENT_PACKAGES, CURRENT_PINS)
-        self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_81)
+        self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_82)
         # No release ref builds the current map until the owner names the next candidate (and it is added here).
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
             with self.subTest(ref=ref):
-                self.assertIsNot(packages, VERIFIER.AETHER_7_81)
-                self.assertNotEqual(packages, VERIFIER.AETHER_7_81)
+                self.assertIsNot(packages, VERIFIER.AETHER_7_82)
+                self.assertNotEqual(packages, VERIFIER.AETHER_7_82)
+
+    def test_bundled_licence_notes_follow_the_current_map(self):
+        notes = (ROOT / "app/Resources/licenses/aether-engine/README.txt").read_text()
+        for key in ("aetherengine", "ffmpegbuild", "libdovi", "smbclient"):
+            name, location, version, _ = CURRENT_PINS[key]
+            with self.subTest(package=name):
+                self.assertRegex(notes, rf"(?m)^{name} {re.escape(version)}[ ,]")
+                if key != "smbclient":
+                    self.assertIn(f"{location} (tag {version})", notes)
+        notices = (ROOT / "THIRD-PARTY-NOTICES.md").read_text()
+        self.assertIn(f"It is pinned to {CURRENT_PINS['aetherengine'][2]} and linked only into its own framework", notices)
+        copy = (ROOT / "app/Resources/licenses/aether-engine/FFmpegBuild-README.md").read_bytes()
+        self.assertEqual(hashlib.sha1(b"blob %d\0" % len(copy) + copy).hexdigest(),
+                         FFMPEGBUILD_LICENCE_README[CURRENT_PINS["ffmpegbuild"][2]])
 
     def test_every_protected_ref_keeps_its_reviewed_7_53_0_map(self):
         self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE})
@@ -699,7 +738,7 @@ class SourceTreeContracts(unittest.TestCase):
         # No other engine map is defined anywhere in the verifier, so none can be wired to a ref later by accident.
         maps = [name for name, value in vars(VERIFIER).items()
                 if isinstance(value, dict) and "aetherengine" in value]
-        self.assertEqual(maps, ["AETHER_7_53", "AETHER_7_53_GRAPH", "AETHER_7_81", "CURRENT_PACKAGES"])
+        self.assertEqual(maps, ["AETHER_7_53", "AETHER_7_53_GRAPH", "AETHER_7_82", "CURRENT_PACKAGES"])
 
     def test_packaging_lane_binds_the_current_graph(self):
         workflow = (ROOT / ".github/workflows/release-packaging-validation.yml").read_text()
