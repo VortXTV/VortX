@@ -241,9 +241,11 @@ class BingeQualityAdmissionTest {
             assertTrue(path, app.contains("showEpisodeSources(episodeId)"))
             assertTrue(path, app.contains("ManualSourcePickOverlay("))
             assertTrue(path, app.contains("manualSourcePick = true"))
-            assertTrue(path, app.contains("startPositionMs = retryResumePositionMs"))
             assertTrue(path, app.contains("detailVm.acceptPlayerMount("))
             val mount = app.substringAfter("is Playback.Ready -> {").substringBefore("is Playback.Failed ->")
+            val manual = mount.substringAfter("playing = if (manualSourcePick) {", "").substringBefore("}")
+            assertTrue(path, manual.contains(".playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)"))
+            assertFalse(path, mount.contains("startPositionMs = retryResumePositionMs"))
             assertTrue(path, mount.indexOf(".isAdmitted()") in 0 until mount.indexOf(".acceptPlayerMount("))
             assertTrue(path, mount.indexOf(".acceptPlayerMount(") < mount.indexOf("playing = "))
         }
