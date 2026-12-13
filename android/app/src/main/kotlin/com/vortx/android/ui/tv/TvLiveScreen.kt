@@ -170,7 +170,9 @@ private fun TvLiveContent(
             if (due != null) {
                 val (reminder, now) = due
                 item(key = "live-reminder") {
-                    val available = byKey.containsKey(reminder.channelKey)
+                    val available = remember(rows, reminder) {
+                        LiveGuidePolicy.channels(rows).any { reminder.matches(it) }
+                    }
                     LiveReminderBanner(reminder, now, Modifier.padding(horizontal = TvDimens.edge).fillMaxWidth(), available = available) {
                         if (available) {
                             TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
