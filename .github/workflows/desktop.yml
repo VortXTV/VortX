@@ -56,14 +56,14 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          # Exact Node 22 LTS patch for the Tauri CLI (Node 20 is EOL since April 2026).
-          node-version: "22.23.3"
+          # Exact Node release for the Tauri CLI.
+          node-version: "26.15.0"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
-          toolchain: 1.97.1
+          toolchain: 1.100.1
           components: clippy, rustfmt
 
       # Cargo clones the PRIVATE engine into ~/.cargo/git and compiles it into target/, and rust-cache
@@ -93,15 +93,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mpv
           work="$(mktemp -d)"; cd "$work"
-          curl -fsSL -o linuxdeploy.AppImage \
-            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          curl -fsSL -o linuxdeploy-plugin-appimage \
-            https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
+          # Upstream replaces rolling uploads. Pin each asset ID and verify its bytes before use.
+          curl -fsSL --proto '=https' --proto-redir '=https' -H 'Accept: application/octet-stream' \
+            -o linuxdeploy.AppImage \
+            https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/817816807
+          curl -fsSL --proto '=https' --proto-redir '=https' -H 'Accept: application/octet-stream' \
+            -o linuxdeploy-plugin-appimage \
+            https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/817812036
           printf '%s  %s\n' \
-            e87ee0815d109282fdda73e34c2361d64d02b0ffaea3674b18f1fd1f6a687dcf \
+            36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1 \
             linuxdeploy.AppImage | sha256sum -c -
           printf '%s  %s\n' \
-            1da16a46fa5e058ae740e7c35ed0d36d86cb869ac9cc8a5fd9a1847d7978d99a \
+            31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098 \
             linuxdeploy-plugin-appimage | sha256sum -c -
           chmod +x linuxdeploy.AppImage linuxdeploy-plugin-appimage
           export APPIMAGE_EXTRACT_AND_RUN=1
