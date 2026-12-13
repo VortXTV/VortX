@@ -257,8 +257,11 @@ enum MDBListUserLists {
         case 401: return .invalidKey
         case 403: return .forbidden
         case 429:
+            // The daily and five minute limits share a status. The error text tells them apart, and the daily
+            // quota header reads 0 only when the day is used up; the reset header rides on every answer.
             let text = (errorText(response.body) ?? "").lowercased()
-            if text.contains("daily") || response.header("X-RateLimit-Reset") != nil { return .dailyLimit }
+            let dailyQuotaSpent = response.header("X-RateLimit-Remaining").flatMap(headerInt) == 0
+            if text.contains("daily") || dailyQuotaSpent { return .dailyLimit }
             return .rateLimited
         default: return .unavailable
         }
