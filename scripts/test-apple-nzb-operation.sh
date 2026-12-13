@@ -41,8 +41,8 @@ else
     printf '%s\n' 'actor CoordinatorFixture {' \
       'static let resolveTimeout: Duration = .seconds(5)' \
       'static let shared = CoordinatorFixture()' \
-      'let warmGate: FixtureWarmGate?; let failureGate: FixtureWarmGate?; let savedServers: [UsenetProviderServer]' \
-      'init(warmGate: FixtureWarmGate? = nil, failureGate: FixtureWarmGate? = nil, savedServers: [UsenetProviderServer] = []) { self.warmGate = warmGate; self.failureGate = failureGate; self.savedServers = savedServers }' \
+      'let warmGate: FixtureWarmGate?; let failureGate: FixtureWarmGate?; let savedServers: [UsenetProviderServer]?' \
+      'init(warmGate: FixtureWarmGate? = nil, failureGate: FixtureWarmGate? = nil, savedServers: [UsenetProviderServer]? = []) { self.warmGate = warmGate; self.failureGate = failureGate; self.savedServers = savedServers }' \
       'func warmIfNeeded() async { await warmGate?.wait() }' \
       'var hasUsenetResolver: Bool { get async { true } }' \
       'var torboxUsenet: FixtureCloudResolver? { FixtureCloudResolver.shared }' \
@@ -84,7 +84,7 @@ else
       sed -n '/            let resolverAtCapture = /,/            if resumingCloudJob { nativeFallbackOwner = nativeOwner }/p' app/SourcesShared/DebridResolver.swift
     fi
     if [[ -n $warm_baseline ]]; then
-      printf '%s\n' 'let usenetSavedServers = savedServers' 'do {'
+      printf '%s\n' 'let usenetSavedServers = savedServers ?? []' 'do {'
       sed -n '/                    let nativeOwnerIsCurrent = /,/usenetRoute: local.route, nativeUsenetLease: local.nativeLease)/p' "$warm_baseline"
       printf '%s\n' '}' 'return nil' '} catch { return nil }' '}' '}'
     else

@@ -1982,7 +1982,7 @@ extension DebridCoordinator {
             #if VORTX_NO_EMBEDDED_SERVER
             return .unsupported("This build cannot play NZB streams locally. Configure a TorBox account or use another source.")
             #else
-            return .unsupported("NZB playback needs a Usenet provider, a supported add-on server, or a TorBox account.")
+            return .unsupported("NZB playback needs an encrypted Usenet login, a supported add-on or a TorBox account. Edit paused logins in Usenet settings.")
             #endif
         }
         // One owner for the whole tap, so the own-provider retry below never runs under a later owner.
@@ -2207,7 +2207,7 @@ extension DebridCoordinator {
             guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else { return nil }
             // With their own providers configured, a play never starts a new TorBox download; an existing
             // or already-finished TorBox job for this NZB is still used. TorBox-only users are unchanged.
-            var allowCloudCreate = true
+            var allowCloudCreate = !UsenetStreamValidation.hasPlainLogin(stream.servers)
             if resumingCloudJob { nativeFallbackOwner = nativeOwner }
             // BUILT-IN NNTP (full targets only): when the user configured their OWN usenet providers, resolve
             // the nzb on device through the embedded server's dormant NNTP engine (no debrid). Preferred over
@@ -2225,8 +2225,15 @@ extension DebridCoordinator {
             // ONE synchronous owner-scoped snapshot of EVERY enabled server (priority order), taken before
             // any await: the resolver routes through all of them and never reads the account/Keychain again
             // inside the network awaits below.
-            let usenetSavedServers = UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)
-            allowCloudCreate = usenetSavedServers.isEmpty || torBoxHasItCached
+            let providerSnapshot = UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)
+            let usenetSavedServers = providerSnapshot ?? []
+            let loginBlocked = providerSnapshot == nil || usenetSavedServers.contains { !$0.canConnect }
+                || UsenetStreamValidation.hasPlainLogin(stream.servers)
+            // A cache hint permits a lookup. Only a real existing job can be reused after a login is blocked.
+            allowCloudCreate = !loginBlocked && (torBoxHasItCached || usenetSavedServers.isEmpty)
+            if loginBlocked {
+                lastLocalUsenetFailure[nzb] = providerSnapshot == nil ? "provider_store_unavailable" : "secure_login_required"
+            }
             if !torBoxHasItCached, !resumingCloudJob, (!stream.usenetServers.isEmpty || !usenetSavedServers.isEmpty) {
                 nativeFallbackOwner = nativeOwner
                 do {
@@ -2271,7 +2278,12 @@ extension DebridCoordinator {
                     let reason: String
                     if case UsenetLocalResolver.ResolveError.attemptsFailed(let last) = error { reason = last }
                     else { reason = DebridProbe.usenetFailure(error) }
-                    lastLocalUsenetFailure[nzb] = reason
+                    // An incomplete set cannot prove absence everywhere. Preserve unrelated errors such
+                    // as an indexer refusal so the viewer can act on the actual failure.
+                    let failure = UsenetLocalFailure(reason: reason)
+                    if !loginBlocked || (failure != .missingOnEveryProvider && failure != .other) {
+                        lastLocalUsenetFailure[nzb] = reason
+                    }
                     localFailureReason = reason
                     DebridProbe.log("usenet-local", "unavailable reason=\(reason)")
                     if let nativeFallbackOwner, !(await nativeFallbackOwner.isCurrent()) { return nil }
@@ -2307,7 +2319,7 @@ extension DebridCoordinator {
             // archive): an explicit tap may start ONE TorBox download for this NZB, never for an indexer refusal.
             // Only a create TorBox acknowledges uses it up; the claim is handed back below otherwise.
             var claimedFallbackCreate = false
-            if !allowCloudCreate, permitsUsenetFallbackCreate, !resumingCloudJob,
+            if !allowCloudCreate, !loginBlocked, permitsUsenetFallbackCreate, !resumingCloudJob,
                let localFailureReason, UsenetLocalFailure.cloudCanRecover(localFailureReason),
                await resolverAtCapture?.claimFallbackCreate(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true {
                 allowCloudCreate = true

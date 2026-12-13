@@ -784,6 +784,12 @@ enum UsenetFailureMessage {
     static let torBoxNotTried = "TorBox wasn't tried because you use your own usenet providers."
 
     static func forLocalReason(_ reason: String) -> String? {
+        if reason == "provider_store_unavailable" {
+            return "Your Usenet accounts could not be read. Please try again."
+        }
+        if reason == "secure_login_required" {
+            return "A Usenet login needs encryption. Check the secure port in Usenet settings or choose another source."
+        }
         switch UsenetLocalFailure(reason: reason) {
         case .indexerRefused(let code, let status):
             return indexerRefusal(code: code, status: status)
