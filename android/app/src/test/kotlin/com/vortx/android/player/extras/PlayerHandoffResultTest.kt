@@ -70,7 +70,8 @@ class PlayerHandoffResultTest {
         listOf(
             "http://127.0.0.1:11470/sub.vtt", "http://localhost/sub.vtt", "http://[::1]/sub.vtt",
             "http://user@127.0.0.1/sub.vtt", "http://0.0.0.0/sub.vtt", "content://com.vortx/sub.srt",
-            "data:text/vtt,WEBVTT", "file:///data/user/0/com.vortx/sub.srt", "https:///nohost.srt", "", "   ",
+            "data:text/vtt,WEBVTT", "file:///data/user/0/com.vortx/sub.srt", "/data/user/0/com.vortx/files/sub.srt",
+            "https:///nohost.srt", "", "   ",
             "relative/en.srt",
         ).forEach { assertNull(it, PlayerHandoff.subtitleExtras(HandoffSubtitle(it))) }
         assertNull(PlayerHandoff.subtitleExtras(null))
