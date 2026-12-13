@@ -5,10 +5,32 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import com.vortx.android.model.Playable
 import okhttp3.Call
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+
+/** Do not infer subscription, location, device approval or a concurrent-stream cap from a denial. */
+internal enum class ServerPlaybackIssue(val message: String, val stopRetry: Boolean = true) {
+    SIGN_IN("The server rejected this login. Sign in again in Media servers."),
+    DENIED("The server denied playback. Ask its administrator to check your permissions."),
+    PLEX_DENIED("Plex denied playback. If you’re away from home, ask the server owner to check remote access and your playback permissions."),
+    RATE_LIMITED("The server received too many requests. Wait before trying again or choose another source."),
+    UNAVAILABLE("The server is unavailable. Check your connection or choose another source.", stopRetry = false),
+}
+
+internal fun Playable.serverPlaybackIssue(): ServerPlaybackIssue? =
+    (playbackLease as? MediaServerPlayback)?.issue
+
+/** Limit this policy to the private progressive reader. Other sources retain their retry policy. */
+@UnstableApi
+internal class ServerReadPolicy(private val lease: MediaServerPlayback) : DefaultLoadErrorHandlingPolicy() {
+    override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+        if (lease.issue?.stopRetry == true || !lease.active()) C.TIME_UNSET else super.getRetryDelayMsFor(loadErrorInfo)
+}
 
 /** Only the local progressive reader can turn a mounted opaque handle into a request. */
 internal class MediaServerPlayback(
@@ -18,7 +40,10 @@ internal class MediaServerPlayback(
     private val current: () -> Boolean,
     private val refusal: (Int) -> Unit,
     private val calls: Call.Factory = MediaServerHttp.client,
+    private val kind: MediaServerKind? = null,
 ) : AutoCloseable {
+    @Volatile private var lastIssue: ServerPlaybackIssue? = null
+    val issue: ServerPlaybackIssue? get() = if (closed) null else lastIssue
     @Volatile private var closed = false
     @Volatile private var pending: Call? = null
     fun active() = !closed && current()
@@ -41,9 +66,21 @@ internal class MediaServerPlayback(
         val call = calls.newCall(request)
         pending = call
         if (!active()) { call.cancel(); throw IOException("Server playback expired") }
-        val response = call.execute()
+        val response = try {
+            call.execute()
+        } catch (failure: IOException) {
+            if (active() && !call.isCanceled()) lastIssue = ServerPlaybackIssue.UNAVAILABLE
+            throw failure
+        }
         try {
             if (!active()) throw IOException("Server playback expired")
+            lastIssue = when (response.code) {
+                401 -> ServerPlaybackIssue.SIGN_IN
+                403 -> if (kind == MediaServerKind.PLEX) ServerPlaybackIssue.PLEX_DENIED else ServerPlaybackIssue.DENIED
+                429 -> ServerPlaybackIssue.RATE_LIMITED
+                in 500..599 -> ServerPlaybackIssue.UNAVAILABLE
+                else -> null
+            }
             if (response.code == 401 || response.code == 403) refusal(response.code)
             if (response.code == 206) {
                 val range = RANGE.matchEntire(response.header("Content-Range").orEmpty())

@@ -533,6 +533,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 com.vortx.android.mediaserver.MediaServerDataSource(server)
             }, reference)
             val source = ProgressiveMediaSource.Factory(reader, Media3ReferenceExtractorsFactory(reference))
+                .setLoadErrorHandlingPolicy(com.vortx.android.mediaserver.ServerReadPolicy(server))
                 .createMediaSource(MediaItem.Builder().setUri(playable.url).setTag(metadataLoad).build())
             player.setMediaSource(mergeMediaSources(source,
                 createExternalSubtitleSources(subtitleConfigs, playable.communityJsTransport)))

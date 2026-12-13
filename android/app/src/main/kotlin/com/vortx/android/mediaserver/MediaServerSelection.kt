@@ -34,7 +34,7 @@ internal class MediaServerSelection(
         }
         check(target != null && target == hit.streamUrl) { "Server file changed. Reload sources." }
         val auth = if (config.kind == MediaServerKind.JELLYFIN) config.accessHeaders().getValue("Authorization") else null
-        val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal)
+        val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal, kind = config.kind)
         return Playable(lease.handle, source.title,
             isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
             playbackLease = lease, providerAdmission = lease::active)

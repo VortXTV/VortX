@@ -1,6 +1,10 @@
 package com.vortx.android.mediaserver
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.UUID
@@ -24,8 +28,7 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
 
     // MARK: - Quick Connect
 
-    /// Is Quick Connect enabled on this server? Fail-soft: any error / non-2xx returns false so the flow
-    /// falls back to username + password.
+    /// Disabled/unsupported Quick Connect can use the password fallback. Disclose actual refusals.
     suspend fun quickConnectEnabled(base: String, deviceId: String): Boolean {
         val root = MediaServerResolve.normalizedBase(base) ?: return false
         val resp = http.request(
@@ -33,8 +36,10 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
             urlString = "$root/QuickConnect/Enabled",
             headers = mapOf("Authorization" to clientAuthHeader(deviceId), "Accept" to "application/json"),
         )
-        if (!resp.isSuccess) return false
-        return resp.body.trim().equals("true", ignoreCase = true)
+        if (resp.status == 404 || resp.status == 405) return false
+        if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
+        if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
+        return resp.body.trim().toBooleanStrictOrNull() ?: throw MediaServerAuthException.Decode
     }
 
     /// Initiate Quick Connect: returns the secret (polled by [awaitQuickConnect]) and the 6-digit code the
@@ -51,7 +56,8 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
         val json = runCatching { JSONObject(resp.body) }.getOrNull() ?: throw MediaServerAuthException.Decode
         val secret = json.opt("Secret") as? String ?: throw MediaServerAuthException.Decode
         val code = json.opt("Code") as? String ?: throw MediaServerAuthException.Decode
-        if (secret.isBlank() || code.isBlank()) throw MediaServerAuthException.Decode
+        if (secret.isBlank() || code.length !in 4..12 || code.any { it !in '0'..'9' } || secret in code)
+            throw MediaServerAuthException.Decode
         return QuickConnectInit(secret = secret, code = code)
     }
 
@@ -63,24 +69,38 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
         deviceId: String,
         interval: Int = 3,
         expiresIn: Int = 300,
+        current: () -> Boolean = { true },
+        onPending: () -> Unit = {},
     ): MediaServerAuthResult {
         val root = MediaServerResolve.normalizedBase(base) ?: throw MediaServerAuthException.BadUrl
         val header = clientAuthHeader(deviceId)
-        val deadline = nowSeconds() + expiresIn
-        while (nowSeconds() < deadline) {
-            delay(maxOf(interval, 1) * 1000L)
-            val resp = http.request(
-                method = "GET",
-                urlString = "$root/QuickConnect/Connect?secret=${enc(secret)}",
-                headers = mapOf("Authorization" to header, "Accept" to "application/json"),
-            )
-            if (resp.status == 401 || resp.status == 403) throw MediaServerAuthException.Http(resp.status)
-            if (resp.isSuccess) {
-                val authed = runCatching { JSONObject(resp.body).opt("Authenticated") == true }.getOrDefault(false)
-                if (authed) return authenticateWithQuickConnect(root, secret, deviceId)
-            }
+        suspend fun requireCurrent() {
+            currentCoroutineContext().ensureActive()
+            if (!current()) throw CancellationException("Sign-in retired")
         }
-        throw MediaServerAuthException.TimedOut
+        return withTimeoutOrNull(expiresIn * 1000L) {
+            requireCurrent()
+            while (true) {
+                delay(maxOf(interval, 1) * 1000L)
+                requireCurrent()
+                val resp = http.request(
+                    method = "GET",
+                    urlString = "$root/QuickConnect/Connect?secret=${enc(secret)}",
+                    headers = mapOf("Authorization" to header, "Accept" to "application/json"),
+                )
+                requireCurrent()
+                if (resp.status == 0) throw MediaServerAuthException.Network("Could not reach the server.")
+                if (!resp.isSuccess) throw MediaServerAuthException.Http(resp.status)
+                val approved = runCatching { JSONObject(resp.body).opt("Authenticated") as? Boolean }.getOrNull()
+                    ?: throw MediaServerAuthException.Decode
+                if (approved) break
+                onPending()
+            }
+            requireCurrent()
+            val result = authenticateWithQuickConnect(root, secret, deviceId)
+            requireCurrent()
+            result
+        } ?: throw MediaServerAuthException.TimedOut
     }
 
     private suspend fun authenticateWithQuickConnect(root: String, secret: String, deviceId: String): MediaServerAuthResult {
@@ -164,7 +184,6 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
         return json.optString("Id").takeIf { it.isNotEmpty() } to json.optString("ServerName").takeIf { it.isNotEmpty() }
     }
 
-    private fun nowSeconds(): Long = System.currentTimeMillis() / 1000L
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }
 
