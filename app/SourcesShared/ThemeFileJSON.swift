@@ -15,19 +15,22 @@ enum ThemeFileJSON {
         case object(Object)
     }
 
-    /// A JSON object that keeps its fields in file order.
+    /// A JSON object that keeps its fields in file order. Field names are matched on their exact UTF-16 code units, as
+    /// on web and Android: Swift strings compare by how they look, so é written as one character and as e plus an accent
+    /// would otherwise count as the same field and the file would be refused here alone.
     struct Object: Equatable, Sendable {
         private(set) var keys: [String] = []
-        private var values: [String: Value] = [:]
+        private var values: [[UInt16]: Value] = [:]
 
-        subscript(key: String) -> Value? { values[key] }
-        func has(_ key: String) -> Bool { values[key] != nil }
+        subscript(key: String) -> Value? { values[Array(key.utf16)] }
+        func has(_ key: String) -> Bool { values[Array(key.utf16)] != nil }
 
-        /// False when the key is already there (a duplicate field).
+        /// False when the key is already there, spelt exactly the same (a duplicate field).
         fileprivate mutating func insert(_ key: String, _ value: Value) -> Bool {
-            guard values[key] == nil else { return false }
+            let spelling = Array(key.utf16)
+            guard values[spelling] == nil else { return false }
             keys.append(key)
-            values[key] = value
+            values[spelling] = value
             return true
         }
     }
