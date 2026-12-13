@@ -76,7 +76,12 @@ function extract(root,directory){
   '        }\n';
  const drainGate=unique(checkpoint,afterDrain),claim=unique(checkpoint,'        nativeCheckpointCapture = capture; nativeCheckpointProfile = selectedProfile');
  assert.equal(claim,drainGate+afterDrain.length,'post-drain checkpoint gate must precede checkpoint ownership without intervening effects');
- assert(manager.includes('guard !accountFileRestoreBusy else { return false }\n        activeSyncUp = (operationID, capture)'),'post-await sync-up gate missing');
+ unique(manager,'        let operationID = UUID()\n'+
+  '        guard !accountFileRestoreBusy else {\n'+
+  '            DiagnosticsLog.log("sync", "upload result=skipped reason=restore_busy")\n'+
+  '            return false\n'+
+  '        }\n'+
+  '        activeSyncUp = (operationID, capture)');
  for(const marker of ['    // @@ACTUAL_RESTORE_MANAGER_BLOCK@@','    // @@ACTUAL_HTTP_LIMITS@@'])assert.equal(seam.split(marker).length,2,'seam placeholder missing/duplicate');
  seam=seam.replace('    // @@ACTUAL_RESTORE_MANAGER_BLOCK@@',block);
  const limits=select(shared+'AuthenticatedHTTPTransport.swift','    static let controlResponseLimit = ','between','\n    private let protocolClasses:');
