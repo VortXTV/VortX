@@ -547,7 +547,7 @@ fun TvApp(
                 profile != queueProfileForComposition || queuePolicyEpoch != queuePolicyForComposition ||
                 repo.continueWatchingOwner() != token.owner || !queue.accepts(token) ||
                 !visible.ready || visible.owner != token.owner || visible.revision != token.revision ||
-                visible.entries.none { it == token.entry }) return false
+                visible.order.epoch != token.orderEpoch || visible.entries.none { it == token.entry }) return false
             // Revoke the outgoing resolver before moving to an ordinary detail/source route.
             // The item carries only catalog metadata; it cannot reuse another viewer's resolved URL.
             val gesture = if (automatic) null else captureProviderGesture()
@@ -588,8 +588,13 @@ fun TvApp(
                     }
                 },
                 onPlay = { entry ->
-                    if (queueOwnerIsSelected(currentQueueOwner)) {
-                        playbackQueue?.capture(currentQueueOwner, entry.id)?.let { openQueuePlay(it) }
+                    if (showingPlaybackQueueFor == currentQueueOwner && queueOwnerIsSelected(currentQueueOwner)) {
+                        playbackQueue?.captureVisible(visibleQueueState, entry)?.let { openQueuePlay(it) }
+                    }
+                },
+                onOrder = { action ->
+                    if (showingPlaybackQueueFor == currentQueueOwner && queueOwnerIsSelected(currentQueueOwner)) {
+                        playbackQueue?.toggleOrder(visibleQueueState, action)
                     }
                 },
                 onMove = { id, delta ->
@@ -617,6 +622,12 @@ fun TvApp(
                         queue = requireNotNull(playbackQueue),
                         owner = playlistOwner,
                         ownerIsCurrent = currentQueueOwner == playlistOwner,
+                        onOpenQueue = {
+                            if (showingSavedPlaylistFor == playlistOwner && queueOwnerIsSelected(playlistOwner)) {
+                                showingSavedPlaylistFor = null
+                                showingPlaybackQueueFor = playlistOwner
+                            }
+                        },
                         onBack = { showingSavedPlaylistFor = null },
                     )
                 }
@@ -757,6 +768,8 @@ fun TvApp(
                     if (beginHistory) playbackHistory.end()
                 }
             }
+            val queueMount = remember(playable) { pendingQueuePlay?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
+            DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
             PlayerScreen(
                 playable = playable,
                 onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
@@ -779,14 +792,13 @@ fun TvApp(
                 onQueueNaturalEnd = {
                     // PlayerScreen only invokes this after its original real-completion gates.
                     // A new profile/account or abandoned source may never advance this old file.
-                    if (playing !== playable || playerDetail == null || playingMeta?.id != playerDetail.id ||
+                    if (!ownsReplacement() || manualSourcePick || playerDetail == null || playingMeta?.id != playerDetail.id ||
                         playingMeta?.type != playerDetail.type || advancingEpisode || retryingSource ||
-                        episodeHandoffRequest != null || launchedPlayerPrincipal != currentPlayerPrincipal ||
-                        launchedPlayerViewModel !== playerVm || repo.continueWatchingOwner() != historyOwnerToken) {
+                        episodeHandoffRequest != null) {
                         false
                     } else {
-                        val next = visibleQueueState?.takeIf { it.ready && it.owner == historyOwnerToken }
-                            ?.entries?.firstOrNull()?.let { playbackQueue?.capture(historyOwnerToken, it.id) }
+                        val next = playbackQueue?.captureNext(visibleQueueState, historyOwnerToken,
+                            queueMount, historyIdentity.playable)
                         if (next == null) false else {
                             cancelPreload()
                             openQueuePlay(next, automatic = true)
@@ -1090,6 +1102,7 @@ fun TvApp(
                                 )
                                 playingMeta = loadedMeta
                                 detailVm.acceptPlayerMount(resolved)
+                                if (firstQueueAcceptance) queuePlayRequest?.bindMount(resolved)
                                 playing = resolved
                                 // Keep the consumed Random request and original token live for lease
                                 // admission/retries. Later edits affect future entries, not this stream.

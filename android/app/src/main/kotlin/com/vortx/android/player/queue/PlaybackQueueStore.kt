@@ -119,7 +119,7 @@ internal class PlaybackQueueStore internal constructor(
         val snapshot = synchronized(monitor) {
             _state.value.takeIf { it.ready && it.owner == owner }?.let {
                 PlaybackQueuePlaylistSnapshot(
-                    items = it.entries.map { entry -> entry.item },
+                    items = it.savedEntries.map { entry -> entry.item },
                     remainingCapacity = (PlaybackQueueModel.MAX_ENTRIES - it.entries.size).coerceAtLeast(0),
                 )
             }
@@ -131,6 +131,42 @@ internal class PlaybackQueueStore internal constructor(
         if (ownerNow() != owner) return null
         val token = synchronized(monitor) { PlaybackQueueModel.capture(_state.value, owner, id) }
         return token?.takeIf { ownerNow() == owner }
+    }
+
+    /** The mode belongs to this exact, already filtered queue. Do not write a mode to disk. */
+    fun toggleOrder(visible: PlaybackQueueState, action: QueueOrderAction, seed: Long = kotlin.random.Random.nextLong()): Boolean {
+        val owner = visible.owner ?: return false
+        if (!visible.ready || ownerNow() != owner) return false
+        return synchronized(monitor) {
+            val state = _state.value
+            if (!state.ready || state.owner != owner || state.revision != visible.revision ||
+                state.order.epoch != visible.order.epoch) return@synchronized false
+            when (action) {
+                QueueOrderAction.SHUFFLE -> if (state.order.shuffle == null && visible.entries.size < 2) return@synchronized false
+                QueueOrderAction.REPEAT_ALL -> if (!state.order.repeatAll && visible.entries.isEmpty()) return@synchronized false
+            }
+            _state.value = PlaybackQueueModel.toggle(state, action, seed)
+            true
+        }
+    }
+
+    fun captureVisible(visible: PlaybackQueueState, entry: PlaybackQueueEntry): PlaybackQueueToken? {
+        val owner = visible.owner ?: return null
+        if (!visible.ready || entry !in visible.entries) return null
+        return capture(owner, entry.id)?.takeIf {
+            it.entry == entry && it.revision == visible.revision && it.orderEpoch == visible.order.epoch
+        }
+    }
+
+    /** A repeat cycle can start only with Play and advance only from that accepted player mount. */
+    fun captureNext(visible: PlaybackQueueState?, owner: ContinueWatchingOwner, mounted: PlaybackQueueToken?,
+                    playable: Any): PlaybackQueueToken? {
+        if (visible == null || visible.owner != owner || !visible.ready) return null
+        val order = _state.value.order
+        if (order.repeatAll != visible.order.repeatAll || order.epoch != visible.order.epoch) return null
+        if (order.repeatAll && (mounted == null || mounted.entry !in visible.entries || !mounted.ownsMount(playable) ||
+                mounted.owner != owner || order.mountProof !== mounted.proof)) return null
+        return captureVisible(visible, visible.entries.firstOrNull() ?: return null)
     }
     fun first(owner: ContinueWatchingOwner): PlaybackQueueToken? {
         if (ownerNow() != owner) return null
@@ -157,7 +193,7 @@ internal class PlaybackQueueStore internal constructor(
             }
             val next = runCatching { transform(before) }.getOrNull() ?: return false
             val key = runCatching { PlaybackQueueModel.storageKey(owner) }.getOrNull() ?: return false
-            val json = runCatching { PlaybackQueueCodec.encode(next.entries) }.getOrNull() ?: return false
+            val json = runCatching { PlaybackQueueCodec.encode(next.savedEntries) }.getOrNull() ?: return false
             val predecessor = writeTail
             pendingWrites += 1
             val job = scope.launch(io, start = CoroutineStart.LAZY) {
@@ -165,7 +201,7 @@ internal class PlaybackQueueStore internal constructor(
                 val stored = runCatching { persistence.write(key, json) }.getOrDefault(false)
                 if (!stored) synchronized(monitor) {
                     if (_state.value.owner == owner && _state.value.revision == next.revision) {
-                        _state.value = next.copy(ready = false, error = "Queue could not be saved. Retry the saved queue before editing again.")
+                        _state.value = _state.value.copy(ready = false, error = "Queue could not be saved. Retry the saved queue before editing again.")
                     }
                 }
             }
