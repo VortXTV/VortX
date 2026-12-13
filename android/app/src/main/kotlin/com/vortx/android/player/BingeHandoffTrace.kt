@@ -122,7 +122,7 @@ internal enum class BingeHandoffMark(val wire: String) {
     LOADFILE("loadfile"), START_FILE("start"), LOADED("loaded"), FRAME("frame"), AUDIO("audio"),
 }
 
-/** Whether a prefetched next file was ready at the handoff. Nothing arms one yet. */
+/** Whether a prefetched next file was ready at the handoff ([BingePrefetchLabel]). */
 internal enum class BingeHandoffPrefetch(val wire: String) { USED("used"), MISSED("missed"), NOT_ARMED("not-armed") }
 
 /** What the next episode's load opened: the add-on URL, or a final URL resolved ahead of it. */
@@ -182,6 +182,14 @@ internal class BingeHandoffRecorder<Owner : Any>(
                 stagedOwner = null
                 stagedMarks = mutableMapOf()
             }
+        }
+    }
+
+    /** The engine's prefetch verdict for [owner]'s load, bound or still staged (Apple `notePrefetch`). */
+    fun notePrefetch(prefetch: BingeHandoffPrefetch, owner: Owner) {
+        synchronized(this) {
+            if (eofAtMs == null || written || (owner != this.owner && owner != stagedOwner)) return
+            this.prefetch = prefetch
         }
     }
 
