@@ -603,6 +603,14 @@ fun PlayerScreen(
     // ExoPlayer), initialized from the host's [engineOverride] and re-picked from the Player Engine sheet.
     // Changing it rekeys the engine build below so the engine rebuilds on the chosen player. Distinct from
     // [forceExoPlayer], which is the involuntary surface-fail demotion.
+    fun explainServerPlayer(requested: PlayerEngineRouter.Override) {
+        if (requested == PlayerEngineRouter.Override.MPV &&
+            currentPlayable.playbackLease is com.vortx.android.mediaserver.MediaServerPlayback) {
+            android.widget.Toast.makeText(context, "Server playback uses Media3 to keep your server login private.",
+                android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+    LaunchedEffect(playbackSessionKey) { explainServerPlayer(engineOverride) }
     var enginePreference by remember(playbackSessionKey) {
         mutableStateOf(
             PlayerLaunchPolicy.effectivePreference(
@@ -3538,6 +3546,7 @@ fun PlayerScreen(
             liveEngineLabel = if (engine is ExoPlayerEngine) "Media3" else "VortX Player",
             onSelectEnginePreference = { pref ->
                 showControls()
+                explainServerPlayer(pref)
                 val effective = PlayerLaunchPolicy.effectivePreference(
                     requested = pref,
                     playable = currentPlayable,

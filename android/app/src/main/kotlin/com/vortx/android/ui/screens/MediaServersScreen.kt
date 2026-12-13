@@ -21,6 +21,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,10 +76,14 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     val appContext = LocalContext.current.applicationContext
     LaunchedEffect(Unit) { MediaServerRepository.init(appContext) }
 
-    var servers by remember { mutableStateOf(MediaServerRepository.servers()) }
-    var adding by remember { mutableStateOf<MediaServerKind?>(null) }
+    val roster = com.vortx.android.profile.ProfileStore.sharedOrNull()?.pickerRoster?.collectAsState()?.value
+    val boundary by MediaServerRepository.configurationBoundary.collectAsState()
+    val current = remember(roster, boundary) { roster?.let { MediaServerRepository.viewer() } }
+    val refused by MediaServerRepository.refused.collectAsState()
+    var servers by remember(current) { mutableStateOf(MediaServerRepository.servers(current)) }
+    var adding by remember(current) { mutableStateOf<MediaServerKind?>(null) }
     var mutationError by remember { mutableStateOf<String?>(null) }
-    fun refresh() { servers = MediaServerRepository.servers() }
+    fun refresh() { servers = MediaServerRepository.servers(current) }
 
     Scaffold(
         topBar = {
@@ -98,12 +103,20 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
+            if (current == null) {
+                Text("Media server connections are available to the owner and shared adult profiles.")
+                return@Column
+            }
             Text(
                 "Connect your own Plex, Jellyfin, or Emby server to play what you already own straight from " +
                     "your box. Your logins stay on this device (encrypted) and playback streams directly from " +
                     "the server to this device. Your servers rank against your other sources.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
+            if (MediaServerRepository.hasUnboundServers) {
+                Text("Older server connections have no verified account. Sign in to each server again to link it to this account.",
+                    style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+            }
             mutationError?.let {
                 Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger))
             }
@@ -111,9 +124,11 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             servers.forEach { record ->
                 ServerCard(
                     record = record,
+                    refusal = refused[record.id],
                     onRemove = {
+                        if (MediaServerRepository.viewer() !== current) return@ServerCard false
                         mutationError = null
-                        val result = MediaServerRepository.remove(record.id)
+                        val result = MediaServerRepository.remove(record.id, current)
                         refresh()
                         when (result) {
                             MediaServerRemovalResult.REMOVED -> true
@@ -164,7 +179,7 @@ private fun AddSection(hasServers: Boolean, onPick: (MediaServerKind) -> Unit) {
 }
 
 @Composable
-private fun ServerCard(record: MediaServerRecord, onRemove: () -> Boolean) {
+private fun ServerCard(record: MediaServerRecord, refusal: Int?, onRemove: () -> Boolean) {
     val colors = VortXTheme.colors
     var confirmRemove by remember { mutableStateOf(false) }
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -183,7 +198,9 @@ private fun ServerCard(record: MediaServerRecord, onRemove: () -> Boolean) {
             record.urls.firstOrNull()?.let {
                 Text(it, style = VortXTheme.type.label.copy(color = colors.textTertiary))
             }
-            if (record.needsReauth) {
+            if (refusal == 403) {
+                Text("Access denied. Check your permissions on this server.", style = VortXTheme.type.label.copy(color = colors.danger))
+            } else if (record.needsReauth || refusal == 401) {
                 Text("Sign in again to use this server.", style = VortXTheme.type.label.copy(color = colors.danger))
             }
             if (confirmRemove) {
@@ -236,10 +253,13 @@ private fun PlexAddFlow(onDone: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     val retryIdentities = remember { MediaServerRetryIdentities() }
+    val viewer = remember { MediaServerRepository.viewer() }
 
     fun connect(candidate: PlexServerCandidate) {
+        if (viewer == null || MediaServerRepository.viewer() !== viewer) { error = "Viewer changed. Please start again."; return }
         val retryKey = candidate.machineId.ifEmpty { candidate.urls.joinToString(separator = "|") }
         val result = MediaServerRepository.add(
+            expectedViewer = viewer,
             record = MediaServerRecord(
                 id = retryIdentities.idFor(retryKey),
                 name = candidate.name,
@@ -343,12 +363,15 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var pendingResult by remember { mutableStateOf<MediaServerAuthResult?>(null) }
     val retryIdentities = remember { MediaServerRetryIdentities() }
+    val viewer = remember { MediaServerRepository.viewer() }
 
     fun finish(result: MediaServerAuthResult) {
         val root = MediaServerResolve.normalizedBase(base)
-        if (root == null) { error = MediaServerAuthException.BadUrl.message; return }
+        if (root == null || result.authenticatedBase != root) { error = MediaServerAuthException.BadUrl.message; return }
+        if (viewer == null || MediaServerRepository.viewer() !== viewer) { error = "Viewer changed. Please start again."; return }
         val retryKey = "jellyfin|$root|${result.serverId}|${result.userId}"
         val addResult = MediaServerRepository.add(
+            expectedViewer = viewer,
             record = MediaServerRecord(
                 id = retryIdentities.idFor(retryKey),
                 name = result.serverName ?: hostOf(root) ?: "Jellyfin",
@@ -396,15 +419,16 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
                         error = null
                         try {
                             val deviceId = MediaServerRepository.deviceId
-                            if (!JellyfinClient.quickConnectEnabled(base, deviceId)) {
+                            val server = base
+                            if (!JellyfinClient.shared.quickConnectEnabled(server, deviceId)) {
                                 phase = Phase.PASSWORD
                             } else {
-                                val init = JellyfinClient.initiateQuickConnect(base, deviceId)
+                                val init = JellyfinClient.shared.initiateQuickConnect(server, deviceId)
                                 qcCode = init.code
                                 phase = Phase.QUICK_CONNECT
                                 quickConnectLifecycle.start(
                                     await = {
-                                        JellyfinClient.awaitQuickConnect(base, init.secret, deviceId)
+                                        JellyfinClient.shared.awaitQuickConnect(server, init.secret, deviceId)
                                     },
                                     onSuccess = ::finish,
                                     onFailure = {
@@ -460,7 +484,7 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
                         busy = true
                         error = null
                         try {
-                            finish(JellyfinClient.authByPassword(base, username, password, MediaServerRepository.deviceId))
+                            finish(JellyfinClient.shared.authByPassword(base, username, password, MediaServerRepository.deviceId))
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -495,12 +519,15 @@ private fun EmbyAddFlow(onDone: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var pendingResult by remember { mutableStateOf<MediaServerAuthResult?>(null) }
     val retryIdentities = remember { MediaServerRetryIdentities() }
+    val viewer = remember { MediaServerRepository.viewer() }
 
     fun finish(result: MediaServerAuthResult) {
         val root = MediaServerResolve.normalizedBase(base)
-        if (root == null) { error = MediaServerAuthException.BadUrl.message; return }
+        if (root == null || result.authenticatedBase != root) { error = MediaServerAuthException.BadUrl.message; return }
+        if (viewer == null || MediaServerRepository.viewer() !== viewer) { error = "Viewer changed. Please start again."; return }
         val retryKey = "emby|$root|${result.serverId}|${result.userId}"
         val addResult = MediaServerRepository.add(
+            expectedViewer = viewer,
             record = MediaServerRecord(
                 id = retryIdentities.idFor(retryKey),
                 name = result.serverName ?: hostOf(root) ?: "Emby",

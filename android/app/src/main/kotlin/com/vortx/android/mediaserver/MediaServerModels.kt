@@ -14,6 +14,10 @@ import java.util.UUID
 /// [com.vortx.android.integrations.SecureTokenStore]; the non-secret record metadata below sits in plain
 /// prefs (the Android analogue of the Apple UserDefaults / Keychain split in `MediaServerStore.swift`).
 
+/** Provider paths can be Windows, POSIX, or signed resource URLs. Only expose the leaf. */
+internal fun serverFileLabel(raw: String?): String? = raw?.substringBefore('?')?.substringBefore('#')
+    ?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() }
+
 /// Which media-server product a config points at. [wire] is the stable persisted/on-the-wire string.
 enum class MediaServerKind(val wire: String, val label: String) {
     PLEX("plex", "Plex"),
@@ -37,11 +41,12 @@ data class MediaServerConfig(
     val id: UUID,
     val displayName: String,
     val urls: List<String>,
-)
+    val deviceId: String? = null,
+) {
+    override fun toString() = "MediaServerConfig($kind)"
+}
 
-/// A matched server item with its resolved DIRECT-play URL (the original file, no transcode). The token is
-/// carried in the URL's query (`?api_key=` / `?X-Plex-Token=`), so the URL is self-authenticating and the
-/// player needs no extra headers. Mirrors the Apple `MediaServerHit`.
+/// A matched server item. The locator is private to the resolver and transport.
 data class MediaServerHit(
     val kind: MediaServerKind,
     val itemId: String,
@@ -55,7 +60,10 @@ data class MediaServerHit(
     val serverName: String,
     val sizeBytes: Long?,
     val fileName: String?,
-)
+    val mediaSourceId: String? = null,
+) {
+    override fun toString() = "MediaServerHit($kind)"
+}
 
 /// The result of a successful Jellyfin / Emby sign-in. Mirrors the Apple `MediaServerAuthResult`.
 data class MediaServerAuthResult(
@@ -63,7 +71,10 @@ data class MediaServerAuthResult(
     val userId: String,
     val serverId: String?,
     val serverName: String?,
-)
+    val authenticatedBase: String? = null,
+) {
+    override fun toString() = "MediaServerAuthResult(<private>)"
+}
 
 /// A Plex server discovered from plex.tv resources, with its own per-server access token and ordered,
 /// reachability-probed connection URLs (local -> remote -> relay). Mirrors the Apple `PlexServerCandidate`.
@@ -72,16 +83,21 @@ data class PlexServerCandidate(
     val name: String,
     val accessToken: String,
     val urls: List<String>,
-)
+) {
+    override fun toString() = "PlexServerCandidate(<private>)"
+}
 
 /// A Plex PIN: the [code] the user types on plex.tv/link, plus the [id] the poll loop reads.
 data class PlexPin(val id: Long, val code: String) {
     val linkUrl: String get() = "https://plex.tv/link"
+    override fun toString() = "PlexPin(<private>)"
 }
 
 /// A Jellyfin Quick Connect handshake: the [secret] the poll loop reads, the [code] the user enters in
 /// their Jellyfin app/web under Quick Connect.
-data class QuickConnectInit(val secret: String, val code: String)
+data class QuickConnectInit(val secret: String, val code: String) {
+    override fun toString() = "QuickConnectInit(<private>)"
+}
 
 /// The non-secret, persisted metadata for one connected server. The token itself is NOT here (Keychain
 /// only). Mirrors the Apple `MediaServerRecord`.
@@ -94,7 +110,9 @@ data class MediaServerRecord(
     val machineId: String?,
     val addedAtMillis: Long,
     val needsReauth: Boolean,
-)
+) {
+    override fun toString() = "MediaServerRecord($kind)"
+}
 
 /// One media server's resolver. Each conformer owns its own HTTP + serial work so the coordinator can fan a
 /// query out across configured servers concurrently. Mirrors the Apple `MediaServerProviding` protocol.
@@ -113,6 +131,7 @@ interface MediaServerProvider {
 /// Provider-side failures (kept distinct from the connect-flow [MediaServerAuthException]). Mirrors the
 /// Apple `MediaServerError`.
 sealed class MediaServerProviderException(message: String) : Exception(message) {
+    data object Denied : MediaServerProviderException("Access denied by the media server.")
     data object AuthFailed : MediaServerProviderException("The server rejected the stored login.")
     data class ProviderError(val detail: String) : MediaServerProviderException(detail)
 }
@@ -120,6 +139,7 @@ sealed class MediaServerProviderException(message: String) : Exception(message) 
 /// Typed failures surfaced by the connect flows, mapping the documented HTTP statuses + transport/decode
 /// faults, so the settings screen can show a real message. Mirrors the Apple `MediaServerAuthError`.
 sealed class MediaServerAuthException(message: String) : Exception(message) {
+    data object DeviceDenied : MediaServerAuthException("This device is not approved. Ask your server administrator to allow it.")
     data object BadUrl : MediaServerAuthException("That server address does not look valid.")
     data object TimedOut : MediaServerAuthException("Timed out waiting for you to authorize.")
     data object Cancelled : MediaServerAuthException("Cancelled.")
@@ -136,13 +156,12 @@ object MediaServerResolve {
         var s = raw?.trim().orEmpty()
         if (s.isEmpty()) return null
         while (s.endsWith("/")) s = s.dropLast(1)
-        val lower = s.lowercase()
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
-        // Require a non-empty host after the scheme.
-        val afterScheme = s.substringAfter("://", "")
-        val host = afterScheme.substringBefore('/').substringBefore(':')
-        if (host.isEmpty()) return null
-        return s
+        val uri = runCatching { java.net.URI(s) }.getOrNull() ?: return null
+        return s.takeIf {
+            uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank() &&
+                uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
+                (uri.port == -1 || uri.port in 1..65535)
+        }
     }
 
     /// Score an episode item against a SxEy target: exact (season+episode) = 2; episode-only (season

@@ -199,6 +199,10 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         val admit: (() -> Boolean) -> Boolean,
     )
 
+    internal fun ownsMediaServerRoster(roster: com.vortx.android.profile.AdmittedPickerRoster): Boolean =
+        nativeAccounts.isPickerMountCurrent(roster.mount, roster.account) &&
+            syncManager?.sessionOwnerSnapshot() == roster.account
+
     /** Capture the one exact Session, authenticated account, native binding and playback epoch. */
     internal fun captureWatchNextMount(epoch: PlaybackOwnerToken): WatchNextMount? = runCatching {
         val session = nativeAccounts.session()
@@ -526,6 +530,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             }.collect { state ->
                 if (syncManager !== manager) return@collect
                 val current = runCatching { manager.sessionOwnerSnapshot() }.getOrNull()
+                MediaServerRepository.activateAccount(current)
                 if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)
                 val watchNextAccount = current as? SessionOwnerSnapshot.Account
                 if (watchNextAccount == null) {

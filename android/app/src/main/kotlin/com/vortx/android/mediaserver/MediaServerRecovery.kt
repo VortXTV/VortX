@@ -65,6 +65,18 @@ internal class ConfirmedMediaServerMetadata(
     }
 }
 
+/** SharedPreferences flushes an entire file on each commit. A failed account write must
+ * not leak back to disk on a later successful write by a different account. */
+internal class MediaServerMetadataWrites {
+    private var failed = false
+
+    @Synchronized
+    fun commit(write: () -> Boolean): Boolean {
+        if (failed) return false
+        return runCatching(write).getOrDefault(false).also { if (!it) failed = true }
+    }
+}
+
 internal sealed interface MediaServerAddCredentialPreparation {
     data class Ready(val values: Map<String, String?>) : MediaServerAddCredentialPreparation
     data object Unavailable : MediaServerAddCredentialPreparation

@@ -1681,11 +1681,7 @@ class DetailViewModel(
         lastCtx = ctx
         sourceModel.setContext(ctx)
         _pinUi.value = readPinUi()
-        // Dormant + no network when no media server is connected (matches the pre-assembly guard).
-        val serverGroups = if (detail?.hasEpisodeChoices != true && MediaServerRepository.hasServers)
-            mediaServerGroups(episodeId) else emptyList()
-        if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
-        sourceModel.setMediaServerGroups(serverGroups)
+        sourceModel.setMediaServerGroups(emptyList())
 
         try {
             fun currentSelection() = detail?.hasEpisodeChoices != true || (isRouteAdmissionCurrent() &&
@@ -1694,6 +1690,9 @@ class DetailViewModel(
                 check(currentSelection()) { "Episode selection expired" }
                 val selected = checkNotNull(detail.supplementalEpisodes.singleOrNull { it.id == episodeId })
                 checkNotNull(repo as? NativeCatalogRepository).manualEpisodeStreams(detail, selected)
+            } else if (repo is NativeCatalogRepository && detail != null && detail.id == metaId &&
+                detail.type == type && MediaServerRepository.hasServers) {
+                repo.mediaServerStreams(detail, episodeId)
             } else repo.streamUpdates(
                 type = type,
                 id = metaId,
@@ -1710,7 +1709,10 @@ class DetailViewModel(
                     episodeId == _selectedEpisodeId.value &&
                     sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
                 ) {
-                    val raw = sourcePublicationBridge.accept(request, update.sourcePublicationId, update.groups)
+                    // Keep locally bound server rows out of add-on contribution, pooling and cache probes.
+                    val (servers, providers) = update.groups.partition { group -> group.streams.any { it.isMediaServer } }
+                    sourceModel.setMediaServerGroups(servers)
+                    val raw = sourcePublicationBridge.accept(request, update.sourcePublicationId, providers)
                     // Immediate paint and the once-latched Smart Source pick share the same captured
                     // admission/title-match policy as the coalescer. Keep [raw] for model/capture/cache:
                     // contribution capture intentionally precedes viewer-only display filtering.
@@ -2123,23 +2125,6 @@ class DetailViewModel(
     /// Whether the account is signed in, gating the community Singularity SERVE lane. Reads the engine's live
     /// auth state (the engine repo is also the [AuthRepository]); false for the offline preview repo.
     private fun isSignedIn(): Boolean = (repo as? AuthRepository)?.authState?.value is AuthState.SignedIn
-
-    /// Build the media-server direct-play groups for the current title, scoped to the chosen [episodeId]'s
-    /// season/number for a series. Returns `[]` before meta loads or with no server connected.
-    private suspend fun mediaServerGroups(episodeId: String?): List<StreamGroup> {
-        val detail = (_meta.value as? UiState.Success)?.data ?: return emptyList()
-        val ep = episodeId?.let { eid -> detail.videos.firstOrNull { it.id == eid } }
-        val season = if (type == MediaType.SERIES) ep?.season?.takeIf { it > 0 } else null
-        val episode = if (type == MediaType.SERIES) ep?.episode?.takeIf { it > 0 } else null
-        val year = detail.releaseInfo?.take(4)?.toIntOrNull()
-        return MediaServerRepository.directPlayGroups(
-            detailId = id,
-            season = season,
-            episode = episode,
-            title = detail.name,
-            year = year,
-        )
-    }
 
     /// Browse a different season's episode list (does NOT touch the sources selection -- the hero keeps
     /// showing whichever episode's sources were last chosen via [selectEpisode]).
@@ -2717,6 +2702,10 @@ class DetailViewModel(
     /// shown on [_downloadNotice] rather than silently doing nothing. An HLS / non-media source is caught inside
     /// [DownloadManager.download] (it returns a FAILED record whose error text the notice surfaces).
     fun download(source: StreamSource) {
+        if (source.isMediaServer) {
+            _downloadNotice.value = "This server has not granted download permission. Choose another source."
+            return
+        }
         val detail = (_meta.value as? UiState.Success)?.data ?: return
         if (detail.hasEpisodeChoices) {
             _downloadNotice.value = "Episode details are needed before downloading."

@@ -3,6 +3,11 @@ package com.vortx.android.engine
 import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.model.*
+import com.vortx.android.mediaserver.MediaServerConfig
+import com.vortx.android.mediaserver.MediaServerHit
+import com.vortx.android.mediaserver.MediaServerKind
+import com.vortx.android.mediaserver.MediaServerSelection
+import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.nzb.*
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -838,6 +843,54 @@ class NativeNzbSourcesTest {
         assertNull(nativeNzbSearch(detail, MediaType.SERIES, detail.id, "missing"))
         assertNull(nativeNzbSearch(detail.copy(videos = detail.videos + detail.videos), MediaType.SERIES, detail.id, "tt123456:1:2"))
         assertEquals(2024, nativeNzbSearch(MetaDetail("tt123456", MediaType.MOVIE, "Fixture", releaseInfo = "2024"), MediaType.MOVIE, "tt123456", null)!!.year)
+    }
+
+    @Test fun serverRowsRequireActualForegroundBindingOwnerEpisodeAndUnchangedIdentity() = runBlocking {
+        val ep = Episode("tt123456:1:2", "Second", 1, 2)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))
+        val config = MediaServerConfig(MediaServerKind.JELLYFIN, "https://server.invalid", "fixture-secret", "me",
+            java.util.UUID.randomUUID(), "Server", emptyList())
+        val hit = MediaServerHit(config.kind, "file", "Episode", "episode", null, 720,
+            "https://server.invalid/Videos/file/stream?static=true", config.id, config.displayName, null, null)
+        var current = true
+        val selection = MediaServerSelection(config, hit, { current }, {})
+        open().use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            var groups = emptyList<StreamGroup>()
+            repo.mediaServerStreams(detail, ep.id) { id, season, episode, _, _ ->
+                assertEquals("tt123456", id)
+                assertEquals(1, season)
+                assertEquals(2, episode)
+                listOf(selection)
+            }.collect { groups = it.groups }
+            val rows = groups.flatMap { it.streams }
+            val server = rows.single { it.isMediaServer }
+            val addon = rows.first { !it.isMediaServer }
+            assertNotNull(server.nativePlaybackToken)
+            assertTrue(repo.resolve(selection.row, ep).isFailure)
+            assertTrue(repo.resolve(server.copy(id = "other"), ep).isFailure)
+            assertTrue(repo.resolve(server.copy(nativePlaybackToken = addon.nativePlaybackToken), ep).isFailure)
+            assertTrue(repo.resolve(addon.copy(nativePlaybackToken = server.nativePlaybackToken), ep).isFailure)
+            assertTrue(repo.resolve(server, ep.copy(id = "other")).isFailure)
+            val playable = repo.resolveExplicitPick(server, ep).getOrThrow()
+            assertEquals(ep.id, playable.playbackContext!!.videoId)
+            assertTrue(playable.playbackLease is MediaServerPlayback)
+            assertTrue(playable.providerIsCurrent())
+            assertFalse(playable.url.contains(config.apiKey))
+            assertNull(repo.resolve(addon, ep).getOrThrow().playbackLease)
+            current = false
+            assertFalse(playable.providerIsCurrent())
+            assertTrue(repo.resolve(server, ep).isFailure)
+            playable.playbackLease!!.close()
+            current = true
+            repo.streams(detail.type, detail.id, ep.id).getOrThrow()
+            assertTrue(repo.resolve(server, ep).isFailure)
+        }
+        open(kids = true).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            repo.mediaServerStreams(detail, ep.id) { _, _, _, _, _ -> error("Kids lookup forbidden") }
+                .collect { assertTrue(it.groups.all { group -> group.streams.none(StreamSource::isMediaServer) }) }
+        }
     }
 
     @Test fun repositoryAppendsDirectSourcesWithNativeTokenAndExactPlaybackContext() = runBlocking {
