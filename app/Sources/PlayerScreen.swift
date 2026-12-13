@@ -12684,7 +12684,12 @@ struct PlayerScreen: View {
             return
         }
         guard let player = coordinator.player, let load = player.activeLoadToken,
-              let loadLifetime = player.captureSubtitleContributionLoad(for: load) else { return }
+              let loadLifetime = player.captureSubtitleContributionLoad(for: load) else {
+            // No title to put it on yet: the app's own copy of a dropped file leaves the temporary folder now
+            // rather than waiting there for the next drop. A picked file is never touched.
+            ViewerSubtitleDropCopy.discard(url)
+            return
+        }
         let video = curMeta?.videoId
         let epoch = subtitlePresentationEpoch
         let read = UUID()
