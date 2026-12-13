@@ -53,6 +53,11 @@
 
     <!-- Session-only libmpv owned-label DSP. Shared phone/tablet/TV Audio Settings sheet. -->
     <string name="player_audio_preset_title">Audio preset · this player session</string>
+    <string name="player_save_sound_preset">Save %1$s as my preset</string>
+    <string name="player_saved_sound_detail">For this profile on this device. Choose the saved preset to use it again.</string>
+    <string name="player_no_saved_sound_preset">No saved preset</string>
+    <string name="player_use_saved_sound_preset">Use saved preset · %1$s</string>
+    <string name="player_clear_saved_sound_preset">Clear saved preset</string>
     <string name="player_audio_preset_normal">Normal</string>
     <string name="player_audio_preset_dialogue">Dialogue</string>
     <string name="player_audio_preset_night">Night</string>

@@ -206,6 +206,7 @@ internal fun PlayerChrome(
     onAdjustAudioDelay: (Double) -> Unit,
     onSelectAudioOutputMode: (AudioOutputMode) -> Unit,
     sessionAudioPreset: SessionAudioPresetState = SessionAudioPresetState(),
+    savedSoundPreset: SavedSoundPreset? = null,
     onSelectSessionAudioPreset: (SessionAudioPreset) -> Unit = {},
     /// Whether the top scrim + control cluster and the bottom transport bar are drawn. The selection
     /// sheets and the error overlay are NOT gated on it: a sheet the viewer opened must survive an
@@ -1108,7 +1109,8 @@ internal fun PlayerChrome(
                     onAdjust = onAdjustAudioDelay,
                     onSelectOutput = onSelectAudioOutputMode,
                 ) + listOfNotNull(adjustment?.takeIf { it.sheet == ControlSheet.AUDIO_SETTINGS }?.option()) +
-                    sessionAudioPresetOptions(sessionAudioPreset, onSelectSessionAudioPreset),
+                    sessionAudioPresetOptions(sessionAudioPreset, onSelectSessionAudioPreset) +
+                    savedSoundPresetOptions(savedSoundPreset, onSelectSessionAudioPreset),
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
@@ -2229,11 +2231,7 @@ private fun sessionAudioPresetOptions(
     }
     if (notice != null) add(SheetOption(stringResource(notice), false, enabled = false, isHeader = true))
     SessionAudioPreset.entries.forEach { preset ->
-        val label = when (preset) {
-            SessionAudioPreset.NORMAL -> R.string.player_audio_preset_normal
-            SessionAudioPreset.DIALOGUE -> R.string.player_audio_preset_dialogue
-            SessionAudioPreset.NIGHT -> R.string.player_audio_preset_night
-        }
+        val label = preset.labelResource()
         val detail = when (preset) {
             SessionAudioPreset.NORMAL -> R.string.player_audio_preset_normal_detail
             SessionAudioPreset.DIALOGUE -> R.string.player_audio_preset_dialogue_detail
@@ -2243,6 +2241,36 @@ private fun sessionAudioPresetOptions(
             detail = stringResource(detail), enabled = state.canSelect(preset), isChoice = true,
             dismissOnPick = false, onPick = { onSelect(preset) }))
     }
+}
+
+private fun SessionAudioPreset.labelResource() = when (this) {
+    SessionAudioPreset.NORMAL -> R.string.player_audio_preset_normal
+    SessionAudioPreset.DIALOGUE -> R.string.player_audio_preset_dialogue
+    SessionAudioPreset.NIGHT -> R.string.player_audio_preset_night
+}
+
+@Composable
+private fun savedSoundPresetOptions(
+    slot: SavedSoundPreset?,
+    onSelect: (SessionAudioPreset) -> Unit,
+): List<SheetOption> {
+    if (slot == null) return emptyList()
+    // Each successful pick disables its own row. TV returns focus to the invoking control.
+    val isTvPlayer = LocalPlayerChromeIsTv.current
+    val saved = slot.saved
+    val savedName = saved?.let { stringResource(it.labelResource()) }
+    val saveName = stringResource(slot.selected.labelResource())
+    return listOf(
+        SheetOption(stringResource(R.string.player_save_sound_preset, saveName), false,
+            detail = stringResource(R.string.player_saved_sound_detail), enabled = saved != slot.selected,
+            dismissOnPick = isTvPlayer, onPick = { slot.save() }),
+        SheetOption(if (savedName == null) stringResource(R.string.player_no_saved_sound_preset)
+            else stringResource(R.string.player_use_saved_sound_preset, savedName), saved == slot.selected,
+            isStatus = true, enabled = saved != null && saved != slot.selected,
+            dismissOnPick = isTvPlayer, onPick = { slot.recall(onSelect) }),
+        SheetOption(stringResource(R.string.player_clear_saved_sound_preset), false,
+            enabled = saved != null, dismissOnPick = isTvPlayer, onPick = { slot.clear() }),
+    )
 }
 
 private fun audioSyncOptions(
