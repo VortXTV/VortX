@@ -60,9 +60,9 @@ function setup(list = providers) {
     const { hostname, pathname } = new URL(url);
     const id = hostname.split(".")[0];
     f.requests.push(id + pathname.replace("/key", ""));
-    if (id === "sources") {
+    if (id === "sources" || f.extraRows?.has(id)) {
       if (f.stream) await f.stream;
-      return Response.json({ streams: f.rows ?? [{ url: "https://video.invalid", name: "Film 1080p" }] });
+      return Response.json({ streams: f.extraRows?.get(id) ?? f.rows ?? [{ url: "https://video.invalid", name: "Film 1080p" }] });
     }
     const meta = await f.answers[id];
     if (meta instanceof Error) throw meta;
@@ -638,4 +638,114 @@ test("a stream priority edit retires an outstanding lower-resolution review with
   } finally {
     addonOrder(list, "stream").save(null);
   }
+});
+
+const sameFile = variant => ({
+  name: "[RD+] 1080p", title: "Example S01E02 WEB-DL", description: "English AAC",
+  behaviorHints: { filename: "Example.S01E02.1080p.mp4", bingeGroup: "release" },
+  infoHash: "a1".repeat(20), fileIdx: 0, url: "https://media.invalid/" + variant + ".mp4",
+});
+async function alternativesFixture() {
+  const f = setup([providers[0], providers.at(-1), addon("mirror", ["stream"]), addon("extra", ["stream"])]);
+  f.answers.first = { ...title, videos: [episode] };
+  f.rows = [sameFile("primary")];
+  f.extraRows = new Map([["mirror", [{ ...sameFile("other"), infoHash: "A1".repeat(20) }]],
+    ["extra", [sameFile("another")]]]);
+  await f.open();
+  await press(control("toggle-sources"));
+  return f;
+}
+
+test("the same episode file offers each provider's original row and leaves Watch, focus and requests alone", async () => {
+  const f = await alternativesFixture();
+  const requested = [...f.requests];
+  assert.deepEqual(requested.filter(path => path.includes("/stream/")).sort(),
+    ["extra", "mirror", "sources"].map(id => id + "/stream/series/tt9:1:2.json"));
+  const more = control("source-alternatives");
+  assert.ok(more);
+  const panel = document.getElementById(more.getAttribute("aria-controls"));
+  assert.equal(panel.hidden, true);
+  assert.equal(more.getAttribute("aria-expanded"), "false");
+  const rows = () => [...host.querySelectorAll('[data-action="play-stream"]')];
+  assert.deepEqual(rows().map(r => r.disabled), [false, true, true]);
+  assert.doesNotMatch(more.outerHTML ?? more.textContent, /media\.invalid|manifest\.json|(?:a1){20}/i);
+  await press(rows()[1]);
+  more.focus();
+  await press(more);
+  assert.equal(document.activeElement, more);
+  assert.equal(panel.hidden, false);
+  assert.equal(more.getAttribute("aria-expanded"), "true");
+  assert.deepEqual(rows().map(r => r.disabled), [false, false, false]);
+  assert.equal(plays.length, 0);
+  const expected = new Map([["sources", "primary"], ["mirror", "other"], ["extra", "another"]]);
+  for (const row of rows()) {
+    const name = new URL(row.dataset.base).hostname.split(".")[0];
+    assert.ok(row.getAttribute("aria-label").includes(name));
+    await press(row);
+    const selected = plays.at(-1);
+    assert.equal(selected.url, sameFile(expected.get(name)).url);
+    assert.equal(selected.options.item.resumeId, episode.id);
+    expected.delete(name);
+  }
+  assert.equal(expected.size, 0);
+  await press(more);
+  assert.equal(panel.hidden, true);
+  await press(rows()[1]);
+  assert.equal(plays.length, 3);
+  await press(control("play-best"));
+  assert.equal(plays.at(-1).url, plays[0].url);
+  assert.deepEqual(f.requests, requested);
+});
+
+test("a narrowed list, a detached control and a changed account cannot reopen a previous alternative", async () => {
+  const f = await alternativesFixture();
+  const requested = [...f.requests];
+  const more = control("source-alternatives");
+  await press(more);
+  const other = document.getElementById(more.getAttribute("aria-controls")).querySelector("button");
+  const query = host.querySelector(".source-query");
+  query.value = "mirror"; query.dispatchEvent({ type: "input" });
+  assert.equal(control("source-alternatives"), null);
+  await press(other);
+  await press(more);
+  assert.equal(plays.length, 0);
+  await press(control("play-stream"));
+  assert.equal(plays[0].url, sameFile("other").url);
+  query.value = ""; query.dispatchEvent({ type: "input" });
+  const fresh = control("source-alternatives");
+  await press(fresh);
+  const alternative = document.getElementById(fresh.getAttribute("aria-controls")).querySelector("button");
+  f.account++;
+  await press(alternative);
+  await press(fresh);
+  assert.equal(plays.length, 1);
+  assert.equal(control("source-alternatives"), null);
+  assert.deepEqual(f.requests, requested);
+});
+
+test("a changed add-on order retires an expanded alternative before playback and requires a fresh choice", async () => {
+  const { addonOrder } = await import("./addonOrder.ts");
+  const f = await alternativesFixture();
+  const requested = [...f.requests];
+  const more = control("source-alternatives");
+  await press(more);
+  const previous = document.getElementById(more.getAttribute("aria-controls")).querySelector("button");
+  const order = addonOrder(f.list, "stream");
+  assert.ok(order.save([...f.list].reverse()));
+  try {
+    assert.equal(order.current(), false);
+    await press(previous);
+    assert.equal(plays.length, 0);
+    assert.equal(host.contains(previous), false);
+    assert.equal(control("source-alternatives"), null);
+    await press(previous);
+    assert.equal(plays.length, 0);
+    const fresh = [...host.querySelectorAll('[data-action="play-stream"]')]
+      .find(row => row.dataset.base === previous.dataset.base && row.dataset.index === previous.dataset.index);
+    assert.ok(fresh);
+    await press(fresh);
+    assert.equal(plays.length, 1);
+    assert.equal(plays[0].url, sameFile("other").url);
+    assert.deepEqual(f.requests, requested);
+  } finally { addonOrder(f.list, "stream").save(null); }
 });
