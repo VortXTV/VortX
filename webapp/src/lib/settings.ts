@@ -367,11 +367,9 @@ export function accentById(id: string): Accent {
   return ACCENTS.find((a) => a.id === id) ?? ACCENTS[0];
 }
 
-/** Apply settings to the document by overriding the CSS variables app.css already cascades from. Called
- *  once on boot and on every change, so theme + text size take effect live with no reload. */
-export function applySettings(s: Settings = getSettings()): void {
+/** Both presets and the viewer's local palette use the same fixed colour tokens. */
+export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent">, surfaces?: typeof OLED): void {
   const root = document.documentElement;
-  const accent = accentById(s.accentID);
   root.style.setProperty("--accent", accent.base);
   root.style.setProperty("--accent-bright", accent.bright);
   root.style.setProperty("--accent-soft", hexToRgba(accent.base, 0.18));
@@ -379,16 +377,23 @@ export function applySettings(s: Settings = getSettings()): void {
   root.style.setProperty("--on-accent", accent.onAccent);
   root.style.setProperty("--glow-accent", `0 0 18px ${hexToRgba(accent.base, 0.6)}`);
 
-  if (s.background === "oled") {
-    root.style.setProperty("--bg", OLED.bg);
-    root.style.setProperty("--surface", OLED.surface1);
-    root.style.setProperty("--surface-2", OLED.surface2);
-    root.style.setProperty("--surface-3", OLED.surface3);
-    root.style.setProperty("--hairline", OLED.hairline);
+  if (surfaces) {
+    root.style.setProperty("--bg", surfaces.bg);
+    root.style.setProperty("--surface", surfaces.surface1);
+    root.style.setProperty("--surface-2", surfaces.surface2);
+    root.style.setProperty("--surface-3", surfaces.surface3);
+    root.style.setProperty("--hairline", surfaces.hairline);
   } else {
     // Warm: revert to the :root defaults.
     for (const v of ["--bg", "--surface", "--surface-2", "--surface-3", "--hairline"]) root.style.removeProperty(v);
   }
+}
+
+/** Apply settings to the document by overriding the CSS variables app.css already cascades from. Called
+ *  once on boot and on every change, so theme + text size take effect live with no reload. */
+export function applySettings(s: Settings = getSettings()): void {
+  const root = document.documentElement;
+  applyColours(accentById(s.accentID), s.background === "oled" ? OLED : undefined);
 
   // App text size: a unitless multiplier on the responsive root font-size (app.css html calc), so rem/em
   // UI text follows both the viewport and the preference (ThemeManager.textScale twin).

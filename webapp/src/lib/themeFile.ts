@@ -137,7 +137,7 @@ export function mixToward(c: Rgb, white: boolean, steps: number): Rgb {
 }
 
 /** The first colour, from c itself toward white (or black) in fiftieths, that passes; white (or black) at worst. */
-function adjustUntil(c: Rgb, white: boolean, passes: (candidate: Rgb) => boolean): Rgb {
+export function adjustUntil(c: Rgb, white: boolean, passes: (candidate: Rgb) => boolean): Rgb {
   for (let steps = 0; steps <= 50; steps++) {
     const candidate = mixToward(c, white, steps);
     if (passes(candidate)) return candidate;

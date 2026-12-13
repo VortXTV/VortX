@@ -2,6 +2,7 @@ import { actionOf, escapeHtml } from "../lib/dom";
 import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
 import { sourceMarks, onMarkChange } from "../lib/sourceMarks";
 import { badgeStyleControls, badgeColours, markControls, wireMarkControls } from "./sourceBadgeControls";
+import { themeControls, wireThemeControls } from "./themeControls";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
@@ -139,7 +140,15 @@ let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
+let checkTheme: ReturnType<typeof wireThemeControls>;
 let diagnostic: ReturnType<typeof playbackSample>;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("vortx:theme-refreshed", () => checkTheme?.());
+  window.addEventListener("storage", event => {
+    if (event.key?.startsWith("vortx.web.theme-colours.")) checkTheme?.(event.key);
+  });
+}
 
 onMarkChange(() => {
   const panel = host?.querySelector<HTMLElement>("[data-mark-editor]");
@@ -196,6 +205,7 @@ export function renderSettings(target: HTMLElement): void {
   }
   wireSettings(target);
   wireMarkControls(target, markEditor, s);
+  checkTheme = wireThemeControls(target, active);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
   diagnostic = playbackSample(target, active);
@@ -566,6 +576,7 @@ function appearanceSection(accentID: string, background: string, textScale: numb
     "perf",
   );
   const body =
+    row("Import theme", themeControls, "Choose a VortX theme file up to 64 KB. This browser uses only the accent and background colours. Custom styles and layout are ignored.") +
     row("Accent", `<div class="swatches">${swatches}</div>`) +
     row("Badge style", badgeStyleControls(getSettings()), "How the details on each source look. Classic is today's look.") +
     badgeColours(getSettings()) +
@@ -785,8 +796,10 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
     case "badge-reset":
       return commit({ [TINTS]: "{}" });
     case "set-accent":
+      if (hit.node.hasAttribute("disabled") || checkTheme?.() === false) return true;
       return commit({ accentID: d.accent ?? "vortx" });
     case "set-bg":
+      if (hit.node.hasAttribute("disabled") || checkTheme?.() === false) return true;
       return commit({ background: d.bg === "oled" ? "oled" : "warm" });
     case "set-perf":
       return commit({ performance: (d.perf as Performance) ?? "auto" });
