@@ -1,7 +1,10 @@
 package com.vortx.android.imports
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Bundle
 import com.vortx.android.home.ImportedCatalogs
 import com.vortx.android.home.ImportedListCatalog
 import com.vortx.android.home.ImportedListProvider
@@ -51,6 +54,9 @@ internal data class MdbListMyListsState(
  * - Rows are LIVE and memory only: their titles are never written to preferences, a backup or the account. Only
  *   the choice of lists is kept, under [MdbListUserLists.SHOWN_LISTS_KEY] (device-local).
  * - Nothing is fetched until the viewer picks a list, and nothing at all on a Kids profile.
+ * - The requests are the viewer's own small daily MDBList allowance, shared with ratings. Syncs and profile
+ *   switches that keep the same key read nothing ([MdbListUserLists.credentialChange]); rows are read again by
+ *   themselves only when the app comes back to the foreground, at most every half hour.
  * - Every request goes to api.mdblist.com through [MdbListClient.userListsTransport], which refuses redirects.
  * - A key change (typed, cleared, or another account's key after a profile switch) drops every row at once, and
  *   only lists the current key's `/lists/user` returns are ever read, so one account's list never shows under
@@ -79,7 +85,9 @@ internal class MdbListMyListsModel(
     private var work: Job? = null
     private var generation = 0
     private var keyFingerprint: String? = null
+    /** The last full read of the rows, or the last automatic attempt, so a failing service is not asked again on every return. */
     private var lastRowsRefresh: Long? = null
+    private var pickerOpen = false
     private val rows = linkedMapOf<Int, ImportedListCatalog>()
 
     private enum class RowMode { NONE, MISSING, ALL }
@@ -102,7 +110,18 @@ internal class MdbListMyListsModel(
     }
 
     /** The picker opened: read the viewer's lists and any chosen row not yet on Home. */
-    fun loadForPicker() = schedule(fetchLists = true, rowMode = RowMode.MISSING, throttled = false)
+    fun loadForPicker() {
+        scope.launch { pickerOpen = true }
+        schedule(fetchLists = true, rowMode = RowMode.MISSING, throttled = false)
+    }
+
+    /** The picker left the screen: a later key change with nothing chosen waits until it opens again. */
+    fun pickerClosed() {
+        scope.launch { pickerOpen = false }
+    }
+
+    /** The app came back to the foreground: read the chosen rows again if the last read is half an hour old. */
+    fun appForegrounded() = schedule(fetchLists = true, rowMode = RowMode.ALL, throttled = true)
 
     /** The viewer asked for fresh lists and rows. */
     fun refreshNow() = schedule(fetchLists = true, rowMode = RowMode.ALL, throttled = false)
@@ -123,11 +142,27 @@ internal class MdbListMyListsModel(
         }
     }
 
+    /** A sync, key edit or profile switch. Only a real change of key reads anything (see [MdbListUserLists.credentialChange]). */
     private suspend fun credentialsChanged() {
-        val current = (MdbListUserLists.usableKey(readKey()) as? MdbListResult.Success)?.value?.let(MdbListUserLists::keyFingerprint)
-        if (current != keyFingerprint || isKids()) dropEverything()
+        val kids = isKids()
+        val current = if (kids) null else {
+            (MdbListUserLists.usableKey(readKey()) as? MdbListResult.Success)?.value?.let(MdbListUserLists::keyFingerprint)
+        }
+        val change = MdbListUserLists.credentialChange(
+            previous = keyFingerprint,
+            current = current,
+            isKids = kids,
+            hasShownLists = _state.value.shownIds.isNotEmpty(),
+            pickerOpen = pickerOpen,
+        )
+        if (change.dropRows) dropEverything()
+        // On Kids nothing is kept, so the first change back reads the chosen rows again.
         keyFingerprint = current
-        schedule(fetchLists = true, rowMode = RowMode.ALL, throttled = false)
+        when {
+            kids -> _state.update { it.copy(phase = MdbListMyListsState.Phase.Kids) }
+            change.reload -> schedule(fetchLists = true, rowMode = RowMode.ALL, throttled = false)
+            change.dropRows -> _state.update { it.copy(phase = MdbListMyListsState.Phase.Idle) }
+        }
     }
 
     private fun dropEverything() {
@@ -141,8 +176,11 @@ internal class MdbListMyListsModel(
 
     private fun schedule(fetchLists: Boolean, rowMode: RowMode, throttled: Boolean) {
         scope.launch {
-            val last = lastRowsRefresh
-            if (throttled && last != null && clock() - last < REFRESH_INTERVAL_MS) return@launch
+            if (throttled) {
+                val now = clock()
+                if (!MdbListUserLists.shouldAutoRefresh(lastRowsRefresh, now, _state.value.shownIds.isNotEmpty())) return@launch
+                lastRowsRefresh = now
+            }
             work?.cancel()
             generation += 1
             val ticket = generation
@@ -244,9 +282,6 @@ internal class MdbListMyListsModel(
     }
 
     companion object {
-        /** Rows are read again at most this often unless the viewer asks. */
-        const val REFRESH_INTERVAL_MS = 30L * 60L * 1000L
-
         fun catalog(list: MdbListUserList, items: List<MetaItem>) = ImportedListCatalog(
             id = list.rowId,
             title = list.name,
@@ -273,8 +308,41 @@ internal class MdbListMyListsModel(
                     resolve = { entries -> MdbListUserListFetcher.resolve(app, entries) },
                     publish = { live -> ImportedCatalogs.shared(app).publishMdbListLive(live) },
                     dispatcher = Dispatchers.Main.immediate,
-                ).also { instance = it }
+                ).also { model ->
+                    instance = model
+                    (app as? Application)?.registerActivityLifecycleCallbacks(ForegroundWatcher(model::appForegrounded))
+                }
             }
         }
     }
+}
+
+/**
+ * Calls [onForeground] when the first activity starts after none were started, which is the app coming back to
+ * the foreground. A rotation or other configuration change is not a return. Lifecycle callbacks arrive on the
+ * main thread, so the count needs no lock.
+ */
+private class ForegroundWatcher(private val onForeground: () -> Unit) : Application.ActivityLifecycleCallbacks {
+    private var started = 0
+    private var recreating = false
+
+    override fun onActivityStarted(activity: Activity) {
+        if (recreating) {
+            recreating = false
+            return
+        }
+        if (started == 0) onForeground()
+        started += 1
+    }
+
+    override fun onActivityStopped(activity: Activity) {
+        if (activity.isChangingConfigurations) recreating = true
+        else started = (started - 1).coerceAtLeast(0)
+    }
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+    override fun onActivityResumed(activity: Activity) = Unit
+    override fun onActivityPaused(activity: Activity) = Unit
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+    override fun onActivityDestroyed(activity: Activity) = Unit
 }

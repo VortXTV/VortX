@@ -16,5 +16,5 @@
     <string name="mdblist_lists_full">You already show %1$d lists. Hide one to show this one.</string>
     <string name="mdblist_lists_state_shown">Shown on Home</string>
     <string name="mdblist_lists_state_not_shown">Not shown</string>
-    <string name="mdblist_lists_footer">Rows stay on this device and refresh about every half hour. Up to %1$d lists show at once, with the first %2$d titles of each.</string>
+    <string name="mdblist_lists_footer">Rows stay on this device. They refresh when you come back to VortX, at most every half hour, and whenever you tap Refresh lists. Up to %1$d lists show at once, with the first %2$d titles of each.</string>
 </resources>

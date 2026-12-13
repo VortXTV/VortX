@@ -22,6 +22,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,6 +69,10 @@ internal fun MdbListListsScreen(onBack: () -> Unit, modifier: Modifier = Modifie
     LaunchedEffect(Unit) {
         model.start(com.vortx.android.metadata.MetadataProviderKeys.credentialRevision)
         model.loadForPicker()
+    }
+    // While the picker is on screen a new key reads the lists again; once it closes, only chosen lists do.
+    DisposableEffect(model) {
+        onDispose { model.pickerClosed() }
     }
 
     Scaffold(

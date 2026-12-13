@@ -36,6 +36,7 @@ class MdbListMyListsModelTest {
         val requests = mutableListOf<String>()
         val published = mutableListOf<List<ImportedListCatalog>>()
         val revision = MutableStateFlow(0L)
+        var now = 1_000_000L
         val model = MdbListMyListsModel(
             prefs = prefs,
             readKey = { key },
@@ -44,8 +45,10 @@ class MdbListMyListsModelTest {
             resolve = { entries -> entries.mapNotNull { it.imdbId }.map { MetaItem(it, MediaType.MOVIE, it) } },
             publish = { published += it },
             dispatcher = StandardTestDispatcher(scope.testScheduler),
+            clock = { now },
         )
         val rows: List<ImportedListCatalog> get() = published.lastOrNull().orEmpty()
+        val paths: List<String> get() = requests.map { java.net.URI(it).path }
     }
 
     private fun fixtureResponse(url: String): MdbListHttpResponse {
@@ -154,6 +157,126 @@ class MdbListMyListsModelTest {
         advanceUntilIdle()
         assertTrue(harness.rows.isEmpty())
         assertEquals(MdbListMyListsState.Phase.Kids, harness.model.state.value.phase)
+    }
+
+    @Test fun `a sync that bumps the revision with the same key and nothing chosen sends nothing`() = runTest {
+        val harness = Harness(this)
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        harness.revision.value = 1
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), harness.paths)
+    }
+
+    @Test fun `a profile switch with the same key and nothing chosen sends nothing`() = runTest {
+        val harness = Harness(this)
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        harness.prefs.edit().putString(ProfileStore.ACTIVE_PROFILE_KEY, "second").apply()
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), harness.paths)
+    }
+
+    @Test fun `syncs with the same key never read chosen lists again`() = runTest {
+        val harness = Harness(this, shown = listOf(101))
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        val afterLaunch = harness.paths
+        assertEquals(listOf("/lists/user", "/lists/101/items", "/lists/101/items"), afterLaunch)
+        harness.revision.value = 1
+        advanceUntilIdle()
+        harness.revision.value = 2
+        harness.prefs.edit().putString(ProfileStore.ACTIVE_PROFILE_KEY, "second").apply()
+        advanceUntilIdle()
+        assertEquals(afterLaunch, harness.paths)
+        assertEquals(1, harness.rows.size)
+    }
+
+    @Test fun `a new key with nothing chosen waits for the picker`() = runTest {
+        val harness = Harness(this)
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        harness.key = "OTHER"
+        harness.revision.value = 1
+        advanceUntilIdle()
+        assertEquals(emptyList<String>(), harness.paths)
+        harness.model.loadForPicker()
+        advanceUntilIdle()
+        assertEquals(listOf("/lists/user"), harness.paths)
+    }
+
+    @Test fun `a new key while the picker is open reads the lists again`() = runTest {
+        val harness = Harness(this)
+        harness.model.start(harness.revision)
+        harness.model.loadForPicker()
+        advanceUntilIdle()
+        harness.key = "OTHER"
+        harness.revision.value = 1
+        advanceUntilIdle()
+        assertEquals(listOf("/lists/user", "/lists/user"), harness.paths)
+        harness.model.pickerClosed()
+        advanceUntilIdle()
+        harness.key = "THIRD"
+        harness.revision.value = 2
+        advanceUntilIdle()
+        assertEquals(listOf("/lists/user", "/lists/user"), harness.paths)
+    }
+
+    @Test fun `back from Kids reads the chosen lists again`() = runTest {
+        val harness = Harness(this, shown = listOf(101))
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        harness.kids = true
+        harness.prefs.edit().putBoolean(ProfileStore.ACTIVE_KIDS_KEY, true).apply()
+        advanceUntilIdle()
+        assertTrue(harness.rows.isEmpty())
+        val beforeReturn = harness.requests.size
+        harness.kids = false
+        harness.prefs.edit().putBoolean(ProfileStore.ACTIVE_KIDS_KEY, false).apply()
+        advanceUntilIdle()
+        assertEquals(listOf("/lists/user", "/lists/101/items", "/lists/101/items"), harness.paths.drop(beforeReturn))
+        assertEquals(1, harness.rows.size)
+    }
+
+    @Test fun `coming back to the app refreshes rows at most every half hour`() = runTest {
+        val harness = Harness(this, shown = listOf(101))
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        val afterLaunch = harness.requests.size
+        harness.model.appForegrounded()
+        advanceUntilIdle()
+        assertEquals("a return within half an hour reads nothing", afterLaunch, harness.requests.size)
+        harness.now += MdbListUserLists.REFRESH_INTERVAL_MS
+        harness.model.appForegrounded()
+        advanceUntilIdle()
+        assertEquals(listOf("/lists/user", "/lists/101/items", "/lists/101/items"), harness.paths.drop(afterLaunch))
+    }
+
+    @Test fun `coming back to the app with nothing chosen reads nothing`() = runTest {
+        val harness = Harness(this)
+        harness.model.start(harness.revision)
+        harness.now += MdbListUserLists.REFRESH_INTERVAL_MS * 4
+        harness.model.appForegrounded()
+        advanceUntilIdle()
+        assertTrue(harness.requests.isEmpty())
+    }
+
+    @Test fun `a failed automatic refresh is not retried on every return`() = runTest {
+        var offline = true
+        val harness = Harness(this, shown = listOf(101)) { url ->
+            if (offline) throw java.io.IOException("offline") else fixtureResponse(url)
+        }
+        harness.model.start(harness.revision)
+        advanceUntilIdle()
+        assertEquals(1, harness.requests.size)
+        offline = false
+        harness.now += 60_000
+        harness.model.appForegrounded()
+        advanceUntilIdle()
+        assertEquals(1, harness.requests.size)
+        harness.model.refreshNow()
+        advanceUntilIdle()
+        assertEquals(1, harness.rows.size)
     }
 
     private fun response(spec: JSONObject): MdbListHttpResponse {

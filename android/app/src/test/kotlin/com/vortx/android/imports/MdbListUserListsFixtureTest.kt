@@ -1,5 +1,6 @@
 package com.vortx.android.imports
 
+import com.vortx.android.backup.SettingsBackup
 import java.io.File
 import java.io.IOException
 import java.net.URI
@@ -193,6 +194,41 @@ class MdbListUserListsFixtureTest {
         }
         val all = MdbListFailure.entries.map { it.message } + MdbListUserLists.KIDS_MESSAGE + MdbListUserLists.NO_LISTS_MESSAGE
         assertFalse(all.any { it.contains('\u2013') || it.contains('\u2014') })
+    }
+
+    @Test fun `only a real key change drops rows, and only something to show sends a request`() {
+        for (vector in fixture.getJSONArray("credentialChanges").objects()) {
+            val change = MdbListUserLists.credentialChange(
+                previous = vector.optNullableString("previous"),
+                current = vector.optNullableString("current"),
+                isKids = vector.getBoolean("kids"),
+                hasShownLists = vector.getBoolean("shownLists"),
+                pickerOpen = vector.getBoolean("pickerOpen"),
+            )
+            val name = vector.getString("name")
+            assertEquals("$name drops rows", vector.getBoolean("dropRows"), change.dropRows)
+            assertEquals("$name reloads", vector.getBoolean("reload"), change.reload)
+        }
+    }
+
+    @Test fun `rows refresh by themselves at most every half hour`() {
+        assertEquals(fixture.getLong("refreshIntervalMs"), MdbListUserLists.REFRESH_INTERVAL_MS)
+        for (vector in fixture.getJSONArray("autoRefresh").objects()) {
+            assertEquals(
+                vector.getString("name"),
+                vector.getBoolean("expected"),
+                MdbListUserLists.shouldAutoRefresh(
+                    lastRefreshMs = if (vector.isNull("lastRefreshMs")) null else vector.getLong("lastRefreshMs"),
+                    nowMs = vector.getLong("nowMs"),
+                    hasShownLists = vector.getBoolean("shownLists"),
+                ),
+            )
+        }
+    }
+
+    @Test fun `the chosen lists stay on this device and never sync or ride a backup`() {
+        assertTrue(SettingsBackup.DEVICE_LOCAL_KEYS.contains(fixture.getString("shownListsKey")))
+        assertFalse(SettingsBackup.isSyncable(MdbListUserLists.SHOWN_LISTS_KEY))
     }
 
     @Test fun `the key fingerprint is short, stable and not the key`() {

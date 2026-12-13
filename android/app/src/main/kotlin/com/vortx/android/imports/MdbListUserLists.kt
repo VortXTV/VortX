@@ -84,6 +84,9 @@ internal data class MdbListMyLists(val lists: List<MdbListUserList>, val quota: 
 internal data class MdbListItemsResult(val entries: List<MdbListItemEntry>, val quota: MdbListQuota?, val requestCount: Int)
 internal data class MdbListItemsPage(val entries: List<MdbListItemEntry>, val nextCursor: String?, val hasMore: Boolean?)
 
+/** What a key or profile change does to the rows: drop them, and whether to read them again. */
+internal data class MdbListCredentialChange(val dropRows: Boolean, val reload: Boolean)
+
 internal object MdbListUserLists {
     const val HOST = "api.mdblist.com"
     /** Device-local setting on every platform: the list ids the viewer chose to show, as a JSON array. */
@@ -394,6 +397,37 @@ internal object MdbListUserLists {
     }
 
     /** A short digest that tells keys apart in memory. Never persisted and never sent anywhere. */
+    // Refresh rules, shared with Apple through test-fixtures/mdblist-user-lists.json
+
+    /** Rows are read again by themselves at most this often. Refresh lists is never held back. */
+    const val REFRESH_INTERVAL_MS = 30L * 60L * 1000L
+
+    /**
+     * What a key or profile change does. Syncs and profile switches fire often with the same key, and the
+     * viewer's MDBList requests are a small daily allowance shared with ratings, so only a real change of key
+     * (or a Kids profile) drops rows, and only a change with something to show (a chosen list or the open
+     * picker) sends a request. [previous] and [current] are key fingerprints, null when there is no usable key.
+     */
+    fun credentialChange(
+        previous: String?,
+        current: String?,
+        isKids: Boolean,
+        hasShownLists: Boolean,
+        pickerOpen: Boolean,
+    ): MdbListCredentialChange {
+        if (isKids) return MdbListCredentialChange(dropRows = true, reload = false)
+        val changed = previous != current
+        return MdbListCredentialChange(dropRows = changed, reload = changed && (hasShownLists || pickerOpen))
+    }
+
+    /** Whether chosen rows may be read again without the viewer asking. A clock moved backwards counts as stale. */
+    fun shouldAutoRefresh(lastRefreshMs: Long?, nowMs: Long, hasShownLists: Boolean): Boolean {
+        if (!hasShownLists) return false
+        val last = lastRefreshMs ?: return true
+        val elapsed = nowMs - last
+        return elapsed < 0 || elapsed >= REFRESH_INTERVAL_MS
+    }
+
     fun keyFingerprint(key: String): String =
         MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
             .take(8).joinToString("") { "%02x".format(it) }
