@@ -126,7 +126,9 @@ function ledgers(output) {
 (async () => {
   try {
     const compiler = developer + '/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc';
-    result.compile = await run('compile', [compiler, '-target', 'arm64-apple-macosx14.0', '-sdk',
+    // Swift resolves its working directory through parent paths. Keep those private
+    // inside the sandbox and pass absolute paths for every input and output.
+    result.compile = await run('compile', [compiler, '-working-directory', '/', '-target', 'arm64-apple-macosx14.0', '-sdk',
       developer + '/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk',
       '-swift-version', '6', '-strict-concurrency=complete', '-warnings-as-errors', '-O', '-whole-module-optimization',
       '-j', '1', '-num-threads', '1', '-parse-as-library', '-module-cache-path', stage + '/cache',
