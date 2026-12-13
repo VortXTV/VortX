@@ -36,6 +36,7 @@ extern "C" {
     jni_func(void, nativeInit, jlong instance);
     jni_func(void, nativeDestroy, jlong instance);
     jni_func(void, nativeCommand, jlong instance, jobjectArray jarray);
+    jni_func(jboolean, nativeSeek, jlong instance, jlong milliseconds, jboolean relative);
     jni_func(jlong, nativeLoadFileWithEntryID, jlong instance, jstring jurl);
 };
 
@@ -256,6 +257,18 @@ static bool command_may_replace_af(const char *const *args, int count) {
         std::strcmp(name, "load-config-file") == 0 || std::strcmp(name, "load-script") == 0 ||
         std::strcmp(name, "script-message") == 0 || std::strcmp(name, "script-message-to") == 0 ||
         std::strcmp(name, "script-binding") == 0;
+}
+
+jni_func(jboolean, nativeSeek, jlong instance, jlong milliseconds, jboolean relative) {
+    auto player = reinterpret_cast<MPVInstance*>(instance);
+    if (!player || !player->mpv)
+        return JNI_FALSE;
+    char seconds[32];
+    const int length = std::snprintf(seconds, sizeof(seconds), "%.3f", milliseconds / 1000.0);
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(seconds))
+        return JNI_FALSE;
+    const char *arguments[] = { "seek", seconds, relative ? "relative" : "absolute", nullptr };
+    return mpv_command(player->mpv, arguments) >= 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 jni_func(void, nativeCommand, jlong instance, jobjectArray jarray) {

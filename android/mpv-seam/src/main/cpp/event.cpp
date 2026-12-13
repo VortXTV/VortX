@@ -193,7 +193,15 @@ void *event_thread(void *arg) {
             // The W1-B payload seam. See the file comment: forward the real end-file reason, plus the
             // native error code for ERROR terminations only.
             mpv_event_end_file *end_file = (mpv_event_end_file*)mp_event->data;
-            if (end_file) {
+            if (end_file && end_file->reason == MPV_END_FILE_REASON_REDIRECT) {
+                // The inserted entries belong to this redirect only. Deliver one typed END_FILE
+                // with the original entry and inserted range before any child START_FILE.
+                env->CallVoidMethod(instance->javaObject, seam_MpvSeam_eventRedirect_JJI,
+                    static_cast<jlong>(end_file->playlist_entry_id),
+                    static_cast<jlong>(end_file->playlist_insert_id),
+                    static_cast<jint>(end_file->playlist_insert_num_entries));
+                containJavaCallbackException(env, "eventRedirect");
+            } else if (end_file) {
                 sendEndFileToJava(env, instance, (int)end_file->reason,
                     end_file->reason == MPV_END_FILE_REASON_ERROR ? (int)end_file->error : 0);
             }
