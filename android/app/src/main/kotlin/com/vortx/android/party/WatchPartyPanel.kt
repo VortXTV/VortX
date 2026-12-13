@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -19,6 +20,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,8 +28,11 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -38,25 +43,78 @@ import com.google.zxing.MultiFormatWriter
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** Shared touch/D-pad surface. No saved state, network request, or implicit join from opening a link. */
 @Composable
-internal fun WatchPartyButton(session: WatchPartyClientSession?, open: () -> Unit) {
-    TextButton(onClick = open, enabled = session != null) { Text("Watch party") }
+internal fun WatchPartyButton(session: WatchPartyClientSession?, modifier: Modifier = Modifier, open: () -> Unit) {
+    TextButton(onClick = open, enabled = session != null, modifier = modifier) { Text("Watch party") }
 }
 
 @Composable
-internal fun WatchPartyPanel(session: WatchPartyClientSession, onDismiss: () -> Unit) {
+internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: String, onDismiss: () -> Unit) {
     val state by session.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var rawInvite by remember { mutableStateOf("") }
-    var invalidInvite by remember { mutableStateOf(false) }
-    var sharedLink by remember { mutableStateOf<String?>(null) }
+    val busy = state.phase == WatchPartyClientSession.UiState.Phase.CONNECTING
+    val connected = state.phase == WatchPartyClientSession.UiState.Phase.CONNECTED
+    val draft = remember(session, state.phase, localVideo) {
+        if (busy || connected) null else session.InviteDraft()
+    }
+    var rawInvite by remember(draft) { mutableStateOf("") }
+    var invalidInvite by remember(draft) { mutableStateOf(false) }
+    var review by remember(draft) { mutableStateOf<WatchPartyClientSession.InviteReview?>(null) }
+    var unavailable by remember(draft) { mutableStateOf(false) }
+    var sharedLink by remember(session) { mutableStateOf<String?>(null) }
+    DisposableEffect(draft) { onDispose { draft?.close() } }
+    LaunchedEffect(draft) {
+        if (draft == null) return@LaunchedEffect
+        while (draft.current()) delay(250)
+        rawInvite = ""
+        review = null
+        unavailable = true
+    }
     LaunchedEffect(state.phase, state.canShare) {
         if (!state.canShare || state.phase != WatchPartyClientSession.UiState.Phase.CONNECTED) sharedLink = null
     }
-    fun close() { sharedLink = null; rawInvite = ""; onDismiss() }
+    fun close() {
+        draft?.close()
+        review = null
+        sharedLink = null
+        rawInvite = ""
+        onDismiss()
+    }
+    val ticket = review
+    if (draft != null && ticket != null) {
+        val cancelFocus = remember(ticket) { FocusRequester() }
+        AlertDialog(
+            onDismissRequest = ::close,
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            title = { Text("Review invitation") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Playing on this device")
+                    Text(localVideo)
+                    Text("Confirm the title, episode and edition with your host. The link can’t verify the host, their video or whether the room is open.")
+                    Text("VortX uses your account and invite code to join. Others see the member count. The host can sync play, pause and position for the same video using encrypted controls. Your source stays private.")
+                    Text("Leaving ends the party for everyone.")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = ::close, modifier = Modifier.focusRequester(cancelFocus)) { Text("Cancel") }
+                LaunchedEffect(ticket) { cancelFocus.requestFocus() }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (review === ticket) {
+                        review = null
+                        if (!draft.confirm(ticket)) unavailable = true
+                    }
+                }) { Text("Join party") }
+            },
+        )
+        return
+    }
     AlertDialog(
         onDismissRequest = ::close,
         properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
@@ -70,28 +128,42 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, onDismiss: () -> 
                     WatchPartyClientSession.UiState.Phase.CLOSED -> "Party ended. You can start or join another."
                     WatchPartyClientSession.UiState.Phase.FAILED -> "The party could not connect or its permission expired. Check your connection and join again."
                 })
-                Text("Invites include a private room key. Share them only with people you want to watch with. Leaving closes this party for everyone. Rooms last up to 20 minutes; invite links work for two minutes.")
-                val busy = state.phase == WatchPartyClientSession.UiState.Phase.CONNECTING
-                val connected = state.phase == WatchPartyClientSession.UiState.Phase.CONNECTED
-                if (!connected) {
-                    Button(onClick = { invalidInvite = false; rawInvite = ""; session.create() }, enabled = !busy) { Text("Start a party") }
+                Text("Invites include a private room key. Share them only with people you want to watch with. Leaving closes this party for everyone. Rooms last up to 20 minutes. Invite links expire within two minutes.")
+                if (unavailable) {
+                    Text("Reopen Watch party while signed in and playing a video at 1×. Ask for a fresh invite if needed.")
+                } else if (draft != null) {
+                    Button(onClick = {
+                        if (review == null && draft.current()) {
+                            invalidInvite = false
+                            rawInvite = ""
+                            draft.close()
+                            session.create()
+                        } else unavailable = true
+                    }) { Text("Start a party") }
                     OutlinedTextField(
                         value = rawInvite,
-                        onValueChange = { if (it.toByteArray(Charsets.UTF_8).size <= 1024) { rawInvite = it; invalidInvite = false } },
+                        onValueChange = { text ->
+                            if (review == null) {
+                                invalidInvite = text.length > 1024 || text.toByteArray(Charsets.UTF_8).size > 1024
+                                rawInvite = if (invalidInvite) "" else text
+                            }
+                        },
                         label = { Text("Paste an invite link") },
                         visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                         singleLine = true,
                         isError = invalidInvite,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
-                            val invite = WatchPartyInvite.parse(rawInvite)
-                            if (invite == null) invalidInvite = true
-                            else { rawInvite = ""; invalidInvite = false; session.join(invite) }
-                        }, enabled = !busy && rawInvite.isNotEmpty()) { Text("Join") }
-                    }
-                    if (invalidInvite) Text("This invite is invalid or has expired. Ask the host to restart the party and share a fresh link.")
+                    Button(onClick = {
+                        if (review == null) {
+                            review = draft.preview(rawInvite)
+                            rawInvite = ""
+                            unavailable = !draft.current()
+                            invalidInvite = review == null && !unavailable
+                        }
+                    }, enabled = rawInvite.isNotEmpty()) { Text("Review invite") }
+                    if (invalidInvite) Text("Paste the complete VortX invitation link. You can ask the host to share it again.")
                 }
                 if (state.leader && connected && !state.canShare) Text("The invite window has closed. Restart the party to invite someone else.")
                 if (state.canShare && connected) {

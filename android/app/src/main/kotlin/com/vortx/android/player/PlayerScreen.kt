@@ -89,6 +89,7 @@ import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.party.WatchPartyOwnerStamp
 import com.vortx.android.party.WatchPartyPanel
 import com.vortx.android.party.WatchPartyWire
+import com.vortx.android.party.partyPlaybackLabel
 import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.config.RemoteConfig
@@ -1564,7 +1565,8 @@ fun PlayerScreen(
     val partyTitleToken = remember(partyVideoId) { partyVideoId?.let(WatchPartyWire::titleToken) }
     val currentPartyOwner by rememberUpdatedState(newValue = {
         val auth = subtitleSyncManager?.captureWatchPartyAuth()
-        if (auth == null || partyTitleToken == null || currentPlayable.isTrailer || currentPlayable.isLive ||
+        if (!RemoteConfig.isFeatureOn("watchParty", false) || auth == null || partyTitleToken == null ||
+            currentPlayable.isTrailer || currentPlayable.isLive ||
             playerExitRequested || castOwned || sourceSwitchState.isSwitching || effectiveError ||
             speed != 1.0f || engine.state.value.durationMs <= 0L || engine.state.value.hasEnded || engine.state.value.hasError ||
             !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
@@ -1611,6 +1613,14 @@ fun PlayerScreen(
             currentLeaderControl = { captureCurrentPartyLeaderControl() }) }
     }
     var partyPanelOpen by remember(partySession) { mutableStateOf(false) }
+    val partyButtonFocus = remember { FocusRequester() }
+    var restorePartyFocus by remember(partySession) { mutableStateOf(false) }
+    LaunchedEffect(partyPanelOpen, restorePartyFocus) {
+        if (!partyPanelOpen && restorePartyFocus) {
+            restorePartyFocus = false
+            runCatching { partyButtonFocus.requestFocus() }
+        }
+    }
     DisposableEffect(partySession, partyPublisher) {
         val publish: (String, Long) -> Unit = { action, position -> partySession?.publish(action, position) }
         partyPublisher.set(publish)
@@ -1774,8 +1784,9 @@ fun PlayerScreen(
     val controlsAutoHideMs = if (isTvPlayer) TV_CONTROLS_AUTO_HIDE_MS else CONTROLS_AUTO_HIDE_MS
     LaunchedEffect(
         controlsVisible, controlsInteractionTick, playerState.isPaused, playerState.isBuffering,
-        effectiveError, tvControlSheetOpen, controlsAutoHideMs,
+        effectiveError, tvControlSheetOpen, controlsAutoHideMs, partyPanelOpen,
     ) {
+        if (partyPanelOpen) return@LaunchedEffect
         if (!controlsVisible || playerState.isPaused || playerState.isBuffering || effectiveError || tvControlSheetOpen) {
             return@LaunchedEffect
         }
@@ -3547,7 +3558,10 @@ fun PlayerScreen(
                 Row {
                     // Ships dark: the account service's party routes are not live yet. RemoteConfig turns it on.
                     if (com.vortx.android.config.RemoteConfig.isFeatureOn("watchParty", false)) {
-                        WatchPartyButton(partySession, open = { showControls(); partyPanelOpen = true })
+                        WatchPartyButton(partySession, Modifier.focusRequester(partyButtonFocus)) {
+                            showControls()
+                            partyPanelOpen = true
+                        }
                     }
                     if (castManager.isEnabled && streamCastable) {
                         CastButton(state = castState, emberAccent = emberAccent,
@@ -3746,7 +3760,13 @@ fun PlayerScreen(
         // is connected (the local video is paused underneath), naming the device and hosting the cast
         // transport (play/pause, +/-10s, seek, stop). Withheld in PiP, where the tiny window is video-only.
         if (partyPanelOpen && partySession != null && !pip.isInPip) {
-            WatchPartyPanel(partySession, onDismiss = { partyPanelOpen = false })
+            val localVideo = currentPlayable.playbackContext?.let { partyPlaybackLabel(it.title, it.season, it.episode) }
+                ?: currentPlayable.mediaRef.let { partyPlaybackLabel(it?.title, it?.season, it?.episode) }
+            WatchPartyPanel(partySession, localVideo) {
+                partyPanelOpen = false
+                showControls()
+                restorePartyFocus = isTvPlayer
+            }
         }
         if (castManager.isEnabled) {
             if (castChooserOpen) {
