@@ -1,0 +1,354 @@
+import { test, mock } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+
+// The web player's watch over a source that stops loading, and its call to prepare the next episode. A source that
+// sits buffering with no progress hands over, once per play and never in a load's first seconds, to a later source
+// at or above the picture playing that is not a P2P torrent, at the same place. Separately, the next episode is
+// asked for at forty percent and once more near the credits.
+const state = globalThis.__playerStallHop = { controls: [], toasts: [], outcomes: [], hls: [] };
+const mocks = {
+  "hls.js": `
+    export const ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
+    export default class Hls {
+      static Events = { MEDIA_ATTACHED: "attached", ERROR: "error" };
+      static isSupported() { return true; }
+      constructor() { this.handlers = new Map(); globalThis.__playerStallHop.hls.push(this); }
+      loadSource(url) { this.url = url; } attachMedia(video) { this.video = video; }
+      on(event, handler) { this.handlers.set(event, handler); } startLoad() {} recoverMediaError() {} destroy() {}
+    }`,
+  "./dom": "export const el = () => globalThis.__playerStallHop.host;",
+  "./store": "export const cwPosition = () => 0; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
+  "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
+  "./desktop": "export const nativePlaybackOwned = () => false;",
+  "./nativePlayer": "export const releaseNative = () => {};",
+  "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
+  "./playerControls": `export function mountControls(host, video, ctx) {
+    const s = globalThis.__playerStallHop;
+    const control = { ctx, video, setHls() {}, dispose() {}, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {},
+      consumeAutoMuted() { return false; }, toast(msg) { s.toasts.push(msg); }, timingNotice() {}, notice() {}, setSkipSegments() {},
+      dismissSurface() { return false; } };
+    s.controls.push(control); return control;
+  }`,
+};
+registerHooks({ resolve(specifier, context, next) {
+  if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|subtitleCues|subtitleFile|subtitleTiming)\.ts$/.test(context.parentURL ?? "")) {
+    return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+
+class Video extends EventTarget {
+  constructor() {
+    super();
+    Object.assign(this, { kind: "video", currentTime: 0, duration: 3600, muted: false, volume: 1, textTracks: [], paused: false,
+      ended: false, readyState: 0, videoWidth: 0, videoHeight: 0 });
+  }
+  setAttribute() {} removeAttribute() {} load() {} canPlayType() { return ""; }
+  appendChild() {} play() { this.paused = false; return Promise.resolve(); } pause() { this.paused = true; }
+}
+class Node {
+  constructor(tag) { this.tag = tag; this.textContent = ""; this.attributes = {}; this.style = {}; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+}
+const classes = new Set(["hidden"]);
+state.host = { children: [], classList: { add: (value) => classes.add(value), remove: (value) => classes.delete(value), contains: (value) => classes.has(value) },
+  setAttribute() {}, appendChild(child) { this.children.push(child); },
+  querySelector(selector) { return selector === "video" ? this.children.find((child) => child.kind === "video") ?? null : null; },
+  addEventListener() {}, removeEventListener() {}, set innerHTML(_html) { this.children = []; },
+};
+globalThis.HTMLElement = class extends EventTarget {};
+globalThis.document = new EventTarget();
+document.createElement = (tag) => {
+  if (tag === "track") return { track: { mode: "disabled" }, addEventListener() {} };
+  if (tag === "video") return new Video();
+  return new Node(tag);
+};
+// The player reads its timers through window; resolve them at call time so the mocked clock drives them.
+globalThis.window = new EventTarget();
+for (const name of ["setTimeout", "clearTimeout", "setInterval", "clearInterval"]) window[name] = (...args) => globalThis[name](...args);
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "Chrome" } });
+const player = await import("./player.ts");
+
+const S = 1000;
+const facts = (entries) => new Map(entries.map(([url, resolution, p2p = false]) => [url, { resolution, p2p }]));
+const current = () => state.controls.at(-1).video;
+const settle = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
+
+/** Play the current source for `seconds`, one second at a time, with data in hand. */
+function playFor(seconds) {
+  const video = current();
+  video.readyState = 4;
+  for (let i = 0; i < seconds; i++) {
+    video.currentTime += 1;
+    mock.timers.tick(S);
+  }
+}
+/** Hold the current source still, buffering, for `seconds`. */
+function stallFor(seconds) {
+  current().readyState = 2;
+  for (let i = 0; i < seconds; i++) mock.timers.tick(S);
+}
+
+function withClock(run) {
+  return async () => {
+    mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_000_000 });
+    state.toasts = [];
+    try {
+      await run();
+    } finally {
+      player.close();
+      mock.timers.reset();
+    }
+  };
+}
+
+const CHAIN = ["https://media.test/a-1080.mp4", "https://media.test/b-720.mp4", "https://media.test/c-1080.mp4", "https://media.test/d-2160.mp4"];
+const CHAIN_FACTS = facts([[CHAIN[0], 1080], [CHAIN[1], 720], [CHAIN[2], 1080], [CHAIN[3], 2160]]);
+
+test("a source buffering with no progress hands over to the next source at or above its picture, at the same place", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  playFor(120);
+  stallFor(29);
+  assert.equal(current(), first, "not before the stall time");
+  stallFor(1);
+  await settle();
+  const second = current();
+  assert.notEqual(second, first);
+  assert.equal(second.src, CHAIN[2], "the 720p source is passed over");
+  second.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(second.currentTime, 120, "playback picks up where it stopped");
+  assert.deepEqual(state.toasts, ["That source stopped loading. Switched to another source."]);
+  // The source passed over stays in the chain: a failure of the new one still falls back to it.
+  second.dispatchEvent(new Event("error"));
+  await settle();
+  assert.equal(current().src, CHAIN[1]);
+}));
+
+test("the switch is announced to screen readers", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  playFor(60);
+  stallFor(30);
+  await settle();
+  mock.timers.tick(S);
+  const region = state.host.children.find((child) => child.attributes?.role === "status");
+  assert.ok(region, "a polite status region is in the player");
+  assert.equal(region.attributes["aria-live"], "polite");
+  assert.equal(region.textContent, "That source stopped loading. Switched to another source.");
+}));
+
+test("a load gets its grace: a source that never starts is not left in its first seconds", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  stallFor(44);
+  await settle();
+  assert.equal(current(), first);
+  stallFor(1);
+  await settle();
+  assert.equal(current().src, CHAIN[2]);
+}));
+
+test("a seek is a new load with its own grace", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  playFor(300);
+  first.currentTime = 1800;
+  first.dispatchEvent(new Event("seeking"));
+  stallFor(44);
+  await settle();
+  assert.equal(current(), first);
+  stallFor(1);
+  await settle();
+  assert.notEqual(current(), first);
+}));
+
+test("at most one hop per play: a second stall keeps the source it moved to", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  playFor(60);
+  stallFor(30);
+  await settle();
+  const second = current();
+  second.dispatchEvent(new Event("loadedmetadata"));
+  playFor(60);
+  stallFor(300);
+  await settle();
+  assert.equal(current(), second);
+  assert.equal(state.toasts.length, 1);
+  // A new play is a new allowance.
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  playFor(60);
+  stallFor(30);
+  await settle();
+  assert.equal(current().src, CHAIN[2]);
+}));
+
+test("never to a P2P torrent, a lower picture or an unlabelled source: with none of those it keeps waiting", withClock(async () => {
+  const chain = ["https://media.test/a.mp4", "https://media.test/b.mp4", "https://media.test/c.mp4", "https://media.test/d.mp4"];
+  await player.play(chain[0], "Episode", {
+    fallbacks: chain,
+    sourceFacts: facts([[chain[0], 1080], [chain[1], 720], [chain[2], null], [chain[3], 2160, true]]),
+  });
+  const first = current();
+  playFor(60);
+  stallFor(300);
+  await settle();
+  assert.equal(current(), first);
+  assert.deepEqual(state.toasts, []);
+}));
+
+test("the decoded picture counts when the label is missing, and with nothing known there is no hop", withClock(async () => {
+  const chain = ["https://media.test/a.mp4", "https://media.test/b.mp4", "https://media.test/c.mp4"];
+  const sourceFacts = facts([[chain[0], null], [chain[1], 720], [chain[2], 1080]]);
+  await player.play(chain[0], "Episode", { fallbacks: chain, sourceFacts });
+  Object.assign(current(), { videoWidth: 1920, videoHeight: 800 });
+  playFor(60);
+  stallFor(30);
+  await settle();
+  assert.equal(current().src, chain[2], "a scope 1080p picture hands over to 1080p, not 720p");
+
+  await player.play(chain[0], "Episode", { fallbacks: chain, sourceFacts });
+  const blind = current();
+  playFor(60);
+  stallFor(300);
+  await settle();
+  assert.equal(current(), blind);
+}));
+
+test("a paused source and one still making progress are never left", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  playFor(60);
+  first.pause();
+  stallFor(600);
+  await settle();
+  assert.equal(current(), first);
+  first.paused = false;
+  first.readyState = 2;
+  for (let i = 0; i < 600; i++) {
+    first.currentTime += 0.5; // slow, but moving
+    mock.timers.tick(S);
+  }
+  await settle();
+  assert.equal(current(), first);
+}));
+
+test("an offline browser keeps its source, and a reconnect gets a fresh grace before any hand over", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  playFor(600);
+  navigator.onLine = false;
+  try {
+    stallFor(600);
+    await settle();
+    assert.equal(current(), first, "a dropped connection says nothing about the source, so it is kept");
+    assert.deepEqual(state.toasts, []);
+  } finally {
+    navigator.onLine = true;
+  }
+  stallFor(44);
+  await settle();
+  assert.equal(current(), first, "back online, the source gets a load's grace to pick up again");
+  stallFor(1);
+  await settle();
+  assert.equal(current().src, CHAIN[2], "a source still stuck after that hands over as usual");
+}));
+
+test("a stall in a source's last seconds keeps waiting rather than starting the episode again elsewhere", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  const first = current();
+  first.currentTime = 3480;
+  playFor(117); // three seconds left of an hour
+  stallFor(300);
+  await settle();
+  assert.equal(current(), first);
+  assert.deepEqual(state.toasts, []);
+
+  // Further from the end the hand over still happens, and the new source picks up at the same place.
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  current().currentTime = 3480;
+  playFor(109); // eleven seconds left
+  stallFor(30);
+  await settle();
+  const second = current();
+  assert.equal(second.src, CHAIN[2]);
+  second.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(second.currentTime, 3589);
+}));
+
+test("closing the player ends the watch", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
+  playFor(60);
+  const before = state.controls.length;
+  player.close();
+  stallFor(600);
+  await settle();
+  assert.equal(state.controls.length, before);
+  assert.deepEqual(state.toasts, []);
+}));
+
+test("without facts about its sources a play is never moved by a stall", withClock(async () => {
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN });
+  const first = current();
+  playFor(60);
+  stallFor(600);
+  await settle();
+  assert.equal(current(), first);
+}));
+
+test("the next episode is asked for once at forty percent and once more near the credits", withClock(async () => {
+  let calls = 0;
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, onPrepareNextEpisode: () => { calls += 1; } });
+  const video = current();
+  video.duration = 1000;
+  const at = (position) => { video.currentTime = position; video.dispatchEvent(new Event("timeupdate")); };
+  at(399);
+  assert.equal(calls, 0);
+  at(400);
+  at(450);
+  assert.equal(calls, 1);
+  // A fallback is the same play: it does not ask again.
+  video.dispatchEvent(new Event("error"));
+  await settle();
+  const fallback = current();
+  fallback.duration = 1000;
+  fallback.currentTime = 500;
+  fallback.dispatchEvent(new Event("timeupdate"));
+  assert.equal(calls, 1);
+  fallback.currentTime = 900;
+  fallback.dispatchEvent(new Event("timeupdate"));
+  fallback.currentTime = 950;
+  fallback.dispatchEvent(new Event("timeupdate"));
+  assert.equal(calls, 2);
+  // A new play asks again; an observer that throws never stops playback.
+  await player.play(CHAIN[0], "Episode", { onPrepareNextEpisode: () => { calls += 1; throw new Error("observer"); } });
+  current().duration = 1000;
+  current().currentTime = 400;
+  current().dispatchEvent(new Event("timeupdate"));
+  assert.equal(calls, 3);
+}));
+
+test("a seek straight to the credits asks once, not twice", withClock(async () => {
+  let calls = 0;
+  await player.play(CHAIN[0], "Episode", { onPrepareNextEpisode: () => { calls += 1; } });
+  current().duration = 1000;
+  current().currentTime = 950;
+  current().dispatchEvent(new Event("timeupdate"));
+  current().dispatchEvent(new Event("timeupdate"));
+  assert.equal(calls, 1);
+}));
+
+test("a file source reports its decoded picture with its first frame; an adaptive stream does not", withClock(async () => {
+  const outcomes = [];
+  const onSourceOutcome = (url, outcome) => outcomes.push({ url, outcome });
+  await player.play("https://media.test/file.mp4", "Episode", { onSourceOutcome });
+  Object.assign(current(), { videoWidth: 1920, videoHeight: 1080 });
+  current().dispatchEvent(new Event("playing"));
+  assert.deepEqual(outcomes.at(-1), { url: "https://media.test/file.mp4", outcome: { kind: "played", width: 1920, height: 1080 } });
+
+  await player.play("https://media.test/live.m3u8", "Episode", { onSourceOutcome });
+  Object.assign(current(), { videoWidth: 640, videoHeight: 360 });
+  current().dispatchEvent(new Event("playing"));
+  assert.deepEqual(outcomes.at(-1), { url: "https://media.test/live.m3u8", outcome: { kind: "played" } });
+}));

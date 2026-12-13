@@ -89,6 +89,7 @@ function httpSourcePlayer(played) {
     getSettings: () => ({ sourceOrder: ["debrid", "usenet", "torrent", "direct"] }),
     play: (...args) => { played.push(args); return Promise.resolve(); },
     currentPlayToken: () => 0,
+    useLinkOffer: () => undefined,
   }, "playStream");
 }
 
