@@ -151,6 +151,44 @@ test("a progress report that changes nothing leaves the label's spoken name alon
   });
 });
 
+/** Record every write of a node's text or accessible name. */
+function recordWrites(node) {
+  const writes = [];
+  const setAttribute = node.setAttribute.bind(node);
+  node.setAttribute = (name, value) => { writes.push(name); setAttribute(name, value); };
+  let proto = Object.getPrototypeOf(node);
+  while (proto && !Object.getOwnPropertyDescriptor(proto, "textContent")) proto = Object.getPrototypeOf(proto);
+  const text = Object.getOwnPropertyDescriptor(proto, "textContent");
+  Object.defineProperty(node, "textContent", {
+    configurable: true,
+    get() { return text.get.call(this); },
+    set(value) { writes.push("text"); text.set.call(this, value); },
+  });
+  return writes;
+}
+
+test("the overlay clock is rewritten only when the minute changes", async () => {
+  reset();
+  updateSettings({ showClock: true });
+  await withTimers(async ({ fire }) => {
+    const ui = await open();
+    const clock = ui.clock();
+    assert.equal(clock.textContent, at(21, 0));
+    const writes = recordWrites(clock);
+    for (let second = 0; second < 5; second += 1) {
+      now += 1000;
+      fire(1000);
+    }
+    assert.deepEqual(writes, [], "the same minute leaves the clock and its spoken name alone");
+    now += 60_000;
+    fire(1000);
+    assert.equal(clock.textContent, at(21, 1));
+    assert.equal(clock.getAttribute("aria-label"), `Current time ${at(21, 1)}`);
+    assert.deepEqual(writes, ["text", "aria-label"], "a new minute writes each once");
+    await ui.close();
+  });
+});
+
 test("paused, Ends at moves with the clock; the clock shows when it is on", async () => {
   reset();
   updateSettings({ timeLabelMode: "endsAt" });
