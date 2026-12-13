@@ -272,6 +272,8 @@ fun PlaybackSettingsScreen(
         ) {
             StreamingServerSettingsSection()
 
+            com.vortx.android.player.ProtectedReferenceControl()
+
             SettingsSection(
                 title = "Audio output",
                 footer = audioOutputFooter(),

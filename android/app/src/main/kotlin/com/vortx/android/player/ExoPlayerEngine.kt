@@ -91,6 +91,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+// DefaultMediaSourceFactory discovers the DASH module on the classpath. Keep every ordinary
+// factory on its previous formats. Only the dedicated reference test can build a DASH source.
+@UnstableApi
+internal fun isOrdinaryDash(url: String): Boolean =
+    androidx.media3.common.util.Util.inferContentTypeForUriAndMimeType(Uri.parse(url), null) == C.CONTENT_TYPE_DASH
+
 /** Media3 has no unambiguous hearing-impaired audio flag. Enhanced dialogue is a different role. */
 internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = TrackDisposition(
     described = type == C.TRACK_TYPE_AUDIO && roles and C.ROLE_FLAG_DESCRIBES_VIDEO != 0,
@@ -620,6 +626,15 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         // A server handle is not a URL. Never give its reader or credentials to adaptive
         // probing, manifests, sidecars, prepared redirects or another player.
         val server = playable.playbackLease as? MediaServerPlayback
+        val transport = media3TransportTarget(playable, MpvEngineFactory.transportUserAgent)
+        if (server == null && (isOrdinaryDash(playable.url) || transport?.let(::isOrdinaryDash) == true)) {
+            player.stop()
+            player.clearMediaItems()
+            reference.retire()
+            metadataInputs.fail()
+            _state.value = _state.value.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
+            return
+        }
         // Record this stream so the adaptive tuner can (when opted in, on an unmetered link) measure its
         // host in the background for the NEXT play. Fail-soft and gated inside noteStream.
         if (server == null) noteAdaptiveStreamIfTrusted(playable) { url, headers ->
@@ -708,7 +723,6 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val trailerUa = playable.userAgent?.takeIf { it.isNotEmpty() }
         // The binge final transport: a prepared next episode opens the final URL its probe captured, carrying
         // exactly the agent that probe sent, and reopens the add-on link once if that URL fails before playing.
-        val transport = media3TransportTarget(playable, MpvEngineFactory.transportUserAgent)
         transportOrigin = playable.takeIf { transport != null }
         if (transport != null) transportFallback.arm(metadataLoad) else transportFallback.clear()
         val videoDataSource = media3DataSourceFactory(transport ?: playable.url, requestHeaderPlan.videoHeaders(),

@@ -34,6 +34,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.player.isOrdinaryDash
 import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
@@ -117,6 +118,7 @@ internal fun TvHeroAmbientTrailer(
     reducedMotion: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    if (isOrdinaryDash(playable.url)) return
     val context = LocalContext.current
     val colors = VortXTheme.colors
     var showClip by remember(playable.url) { mutableStateOf(false) }
