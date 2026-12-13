@@ -1,6 +1,7 @@
 package com.vortx.android.ui.tv
 
 import android.Manifest
+import kotlin.math.roundToInt
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -104,6 +105,11 @@ import com.vortx.android.player.PerformanceMode
 import com.vortx.android.player.PlayerTimeChrome
 import com.vortx.android.player.PlayerTimeLabel
 import com.vortx.android.player.PlayerTimeLabelSettings
+import com.vortx.android.player.CaptionEditor
+import com.vortx.android.player.SubtitlePreview
+import com.vortx.android.player.captionGroups
+import com.vortx.android.player.rememberCaptionSettings
+import com.vortx.android.player.savedCaptionActions
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.profile.ProfileStore
@@ -176,7 +182,9 @@ fun TvSettingsScreen(
     var audioMode by remember { mutableStateOf(AudioOutputMode.current(appContext)) }
     var performance by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
     var autoAdd by remember { mutableStateOf(AutoAddLibrarySetting.isEnabled(appContext)) }
-    var subtitleStyle by remember { mutableStateOf(SubtitleStyle.current(appContext)) }
+    val captions = rememberCaptionSettings()
+    val subtitleStyle = captions.style
+    var editingCaptions by remember(captions.viewer) { mutableStateOf(false) }
     var subtitlesOnlyPreferred by remember { mutableStateOf(trackStore.subtitlesOnlyPreferred) }
     var preferAddonSubtitles by remember { mutableStateOf(trackStore.prefersAddonSubtitles) }
     var autoSubtitleTiming by remember { mutableStateOf(trackStore.autoSubtitleTiming) }
@@ -448,6 +456,62 @@ fun TvSettingsScreen(
         BackHandler { route = TvSettingsRoute.ROOT }
         TvDiagnosticsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)
         return
+    }
+
+    if (editingCaptions && captions.available) {
+        fun update(next: SubtitleStyle) {
+            captions.apply(next) { SubtitleStyle.save(appContext, next) }
+        }
+        CaptionEditor(
+            onClose = { editingCaptions = false },
+            preview = {
+                SubtitlePreview(style = subtitleStyle)
+                Text(stringResource(R.string.caption_limits), style = VortXTheme.type.label)
+                Text(stringResource(R.string.caption_local), style = VortXTheme.type.label)
+            },
+            controls = {
+                @Composable fun options(title: String, values: List<Pair<String, String>>, selected: String, pick: (String) -> Unit) {
+                    TvSettingsSection(title) {
+                        values.forEach { (id, label) -> TvOptionRow(label, null, selected == id) { pick(id) } }
+                    }
+                }
+                options("Subtitle font", SubtitleStyle.fonts, subtitleStyle.fontId) { update(subtitleStyle.copy(fontId = it)) }
+                options("Subtitle size", SubtitleStyle.sizes, subtitleStyle.sizeId) { update(subtitleStyle.copy(sizeId = it)) }
+                TvSettingsSection(stringResource(R.string.caption_size)) {
+                    val percent = "${(subtitleStyle.sizeScale * 100).roundToInt()}%"
+                    if (subtitleStyle.sizeScale > SubtitleStyle.SIZE_SCALE_RANGE.start) {
+                        TvSettingsNavigationRow(stringResource(R.string.player_subtitle_smaller), percent, onClick = {
+                            update(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale - SubtitleStyle.SIZE_SCALE_STEP))
+                        })
+                    }
+                    if (subtitleStyle.sizeScale < SubtitleStyle.SIZE_SCALE_RANGE.endInclusive) {
+                        TvSettingsNavigationRow(stringResource(R.string.player_subtitle_larger), percent, onClick = {
+                            update(subtitleStyle.copy(sizeScale = subtitleStyle.sizeScale + SubtitleStyle.SIZE_SCALE_STEP))
+                        })
+                    }
+                }
+                options("Subtitle color", SubtitleStyle.colors, subtitleStyle.colorId) { update(subtitleStyle.copy(colorId = it)) }
+                options("Subtitle brightness", SubtitleStyle.brightnessLevels.map { it.id to it.label }, subtitleStyle.brightnessId) {
+                    update(subtitleStyle.copy(brightnessId = it))
+                }
+                options("Subtitle background", SubtitleStyle.backgrounds, subtitleStyle.backgroundId) {
+                    update(subtitleStyle.copy(backgroundId = it))
+                }
+                captionGroups(subtitleStyle).forEach { group ->
+                    TvSettingsSection(group.title) {
+                        group.choices.forEach { choice ->
+                            TvOptionRow(choice.title, null, choice.selected) { update(choice.next) }
+                        }
+                    }
+                }
+                TvSettingsSection(stringResource(R.string.caption_saved)) {
+                    savedCaptionActions(captions, ::update).forEach { action ->
+                        TvSettingsNavigationRow(action.title, "", onClick = action.run)
+                    }
+                    TvSettingsNavigationRow(stringResource(R.string.caption_done), "", onClick = { editingCaptions = false })
+                }
+            },
+        )
     }
 
     // A section renders when the search field is blank, or when the query matches any of the section's terms
@@ -750,82 +814,15 @@ fun TvSettingsScreen(
                 }
             }
 
-            if (show("subtitle", "subtitles", "caption", "subtitle color")) item {
-                TvSettingsSection("Subtitle color") {
-                    SubtitleStyle.colors.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.colorId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(colorId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle brightness")) item {
-                TvSettingsSection("Subtitle brightness") {
-                    SubtitleStyle.brightnessLevels.forEach { level ->
-                        TvOptionRow(
-                            label = level.label,
-                            detail = null,
-                            selected = subtitleStyle.brightnessId == level.id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(brightnessId = level.id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle font")) item {
-                TvSettingsSection("Subtitle font") {
-                    SubtitleStyle.fonts.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.fontId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(fontId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle size")) item {
-                TvSettingsSection("Subtitle size") {
-                    SubtitleStyle.sizes.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.sizeId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(sizeId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
-                    }
-                }
-            }
-
-            if (show("subtitle", "subtitles", "caption", "subtitle background")) item {
-                TvSettingsSection("Subtitle background") {
-                    SubtitleStyle.backgrounds.forEach { (id, label) ->
-                        TvOptionRow(
-                            label = label,
-                            detail = null,
-                            selected = subtitleStyle.backgroundId == id,
-                            onClick = {
-                                subtitleStyle = subtitleStyle.copy(backgroundId = id)
-                                SubtitleStyle.save(appContext, subtitleStyle)
-                            },
-                        )
+            if (show("subtitle", "subtitles", "caption", "subtitle color", "subtitle brightness", "subtitle font",
+                    "subtitle size", "subtitle background", "position", "opacity", "bold", "outline", "saved styles")) item {
+                TvSettingsSection(stringResource(R.string.caption_preview)) {
+                    SubtitlePreview(style = subtitleStyle)
+                    if (captions.available) {
+                        TvSettingsNavigationRow(stringResource(R.string.caption_edit),
+                            stringResource(R.string.caption_limits), onClick = { editingCaptions = true })
+                    } else {
+                        Text(stringResource(R.string.caption_unavailable))
                     }
                 }
             }

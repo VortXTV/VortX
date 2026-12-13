@@ -235,7 +235,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             // outgoing callback's selection flags after an inner callback selected the exact file.
             publish(tracks = player.currentTracks)
         }
-        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) = publish()
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+            placeCaptions()
+            publish()
+        }
 
         // Surface an unrecoverable decode/network error so the chrome can fall back to the ranked source
         // list instead of leaving a dead black frame (error-to-sources fallback).
@@ -1115,28 +1118,44 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         player.volume = transition.outputVolume
     }
 
-    // Apply the persisted subtitle appearance to the hosted SubtitleView. `setApplyEmbeddedStyles(false)`
-    // makes our style win over the file's own cue styling, matching mpv where VortX's sub-* options
-    // override. No-op until the surface exists (re-applied from the AndroidView factory on creation).
+    private var captionStyle = SubtitleStyle.defaults()
+
+    // Recompute only the geometry on rotation, letterboxing and zoom. The native view can already be
+    // sized to the picture. The external overlay fills the entire host, including any letterbox bars.
+    private fun placeCaptions() {
+        val native = playerView ?: return
+        val video = player.videoSize
+        val aspect = video.width * video.pixelWidthHeightRatio / video.height.coerceAtLeast(1)
+        for (view in listOfNotNull(native.subtitleView, ownedSubtitleView)) {
+            val placement = captionStyle.placement(view.width, view.height, native.height, aspect,
+                native.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT)
+            view.setFractionalTextSize(placement.textFraction)
+            view.setBottomPaddingFraction(placement.bottomPadding)
+        }
+    }
+
+    private val captionLayout = View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+        if (!subtitleReleased && (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)) placeCaptions()
+    }
+
     override fun applySubtitleStyle() {
         val views = listOfNotNull(playerView?.subtitleView, ownedSubtitleView)
         val style = SubtitleStyle.current(appContext)
-        val edgeType =
-            if (style.isModern) CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE
-        for (view in views) {
-        view.setApplyEmbeddedStyles(view === ownedSubtitleView)
-        view.setStyle(
-            CaptionStyleCompat(
-                style.foregroundColorArgb,
-                style.backgroundColorArgb,
-                AndroidColor.TRANSPARENT, // window (full-width) background stays clear; box is the text bg
-                edgeType,
-                AndroidColor.BLACK,
-                null,
-            ),
-        )
-        view.setFractionalTextSize(style.exoTextSizeFraction)
+        captionStyle = style
+        val edgeType = when (style.edge) {
+            CaptionEdge.OFF -> CaptionStyleCompat.EDGE_TYPE_NONE
+            CaptionEdge.STRONG -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+            CaptionEdge.DEFAULT -> if (style.isModern) CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW else CaptionStyleCompat.EDGE_TYPE_OUTLINE
         }
+        val caption = CaptionStyleCompat(
+            style.foregroundColorArgb, style.backgroundColorArgb, AndroidColor.TRANSPARENT,
+            edgeType, AndroidColor.BLACK, if (style.adjustments.bold) android.graphics.Typeface.DEFAULT_BOLD else null,
+        )
+        for (view in views) {
+            view.setApplyEmbeddedStyles(view === ownedSubtitleView)
+            view.setStyle(caption)
+        }
+        placeCaptions()
     }
 
     // Live playback stats from the current formats (ExoPlayer's equivalent of mpv's property reads): only
@@ -1250,6 +1269,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 addView(nativeView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                 val captions = SubtitleView(ctx).apply { visibility = View.GONE }
                 ownedSubtitleView = captions
+                nativeView.subtitleView?.addOnLayoutChangeListener(captionLayout)
+                captions.addOnLayoutChangeListener(captionLayout)
                 addView(captions, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
                 this@ExoPlayerEngine.applySubtitleStyle()
                 val owned = ownedSubtitle
@@ -1264,13 +1285,18 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             },
             update = { _ ->
                 playerView?.applyEmberScrubber(emberArgb)
-                playerView?.resizeMode = scaleMode.toResizeMode()
+                if (playerView?.resizeMode != scaleMode.toResizeMode()) {
+                    playerView?.resizeMode = scaleMode.toResizeMode()
+                    placeCaptions()
+                }
             },
             onRelease = { host ->
                 val native = (0 until host.childCount).map { host.getChildAt(it) }.filterIsInstance<PlayerView>().singleOrNull()
+                native?.subtitleView?.removeOnLayoutChangeListener(captionLayout)
                 native?.player = null
                 if (playerView === native) playerView = null
                 val captions = (0 until host.childCount).map { host.getChildAt(it) }.filterIsInstance<SubtitleView>().singleOrNull()
+                captions?.removeOnLayoutChangeListener(captionLayout)
                 if (ownedSubtitleView === captions) {
                     ownedSubtitleView = null
                     mainHandler.removeCallbacks(ownedSubtitleTicker)
