@@ -42,11 +42,15 @@ class BingePrefetchHandoffTest {
         "append $next")
     private val optionsOff = listOf("set keep-open=no", "set prefetch-playlist=no")
 
-    @Test fun `one remote key, off on Android until a device check, with a 64 MiB cap`() {
-        assertEquals("bingePrefetchHandoff", BingePrefetchConfig.REMOTE_CONFIG_KEY)
+    @Test fun `Android's own remote key, off until a device check, with a 64 MiB cap`() {
+        assertEquals("bingePrefetchHandoffAndroid", BingePrefetchConfig.REMOTE_CONFIG_KEY)
         assertFalse(RemoteConfigDefaults.FEATURE_BINGE_PREFETCH_HANDOFF)
         assertFalse(BingePrefetchConfig.isEnabled { _, fallback -> fallback })
-        assertTrue(BingePrefetchConfig.isEnabled { key, fallback -> if (key == "bingePrefetchHandoff") true else fallback })
+        assertTrue(BingePrefetchConfig.isEnabled { key, fallback -> if (key == "bingePrefetchHandoffAndroid") true else fallback })
+        // Apple's key turns Apple TV on remotely. Its controller keeps mpv's own end seek out of a kept-open file's
+        // position; libmpv here does not yet, so that remote true must never turn Android on.
+        assertFalse("the Apple remote switch never turns on Android",
+            BingePrefetchConfig.isEnabled { key, fallback -> if (key == "bingePrefetchHandoff") true else fallback })
         assertEquals(64 * mib, BingePrefetchConfig.CAP_BYTES)
         assertEquals(1_500L, BingePrefetchConfig.USED_OPEN_CEILING_MS)
     }

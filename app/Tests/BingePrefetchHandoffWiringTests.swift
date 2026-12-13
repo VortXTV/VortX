@@ -48,6 +48,7 @@ private enum BingePrefetchHandoffWiringTests {
         let remote = source(root, "app/SourcesShared/RemoteConfig.swift")
         let policy = source(root, "app/SourcesShared/PreparedEpisodeRetentionPolicy.swift")
         let android = source(root, "android/app/src/main/kotlin/com/vortx/android/config/RemoteConfig.kt")
+        let androidHandoff = source(root, "android/app/src/main/kotlin/com/vortx/android/player/BingePrefetchHandoff.kt")
         let tv = source(root, "app/SourcesTV/TVPlayerView.swift")
         expect(!controller.isEmpty && !player.isEmpty && !snapshot.isEmpty, "the production sources were read")
 
@@ -236,7 +237,11 @@ private enum BingePrefetchHandoffWiringTests {
         expect(remote.contains("let bingePrefetchHandoff: Bool?") && remote.contains("put(\"bingePrefetchHandoff\""),
                "Apple RemoteConfig decodes the switch")
         expect(android.contains("FEATURE_BINGE_PREFETCH_HANDOFF"),
-               "Android carries the same key, with why it has no handoff yet")
+               "Android carries its own baked switch, with why it is off")
+        // Apple TV turns on only by a remote true of Apple's key. Android's libmpv has no kept-open position rule
+        // (MPVKeptOpenPositionPolicy), so that remote true must not reach it: Android reads a key of its own.
+        expect(androidHandoff.contains("const val REMOTE_CONFIG_KEY = \"bingePrefetchHandoffAndroid\""),
+               "Android's switch is its own key, never Apple's")
         expect(tv.contains("BingePrefetchConfig"),
                "Apple TV reads the same switch (baked off)")
 

@@ -126,6 +126,23 @@ class MpvPrefetchHandoffWiringTest {
         assertTrue("mpv's own END_FILE goes through the same gate", terminal.contains("val applied = terminalGate.onTerminal(event)"))
     }
 
+    @Test fun `while every time-pos reaches the state unfiltered, the switch is Android's own and stays baked off`() {
+        // With the next episode prefetched, keep-open holds the file at its end. A skip past what a truncated
+        // source can still serve leaves no frame, mpv seeks to the end by itself and time-pos reads the duration,
+        // so the end-of-file guard would take that early end for a finished episode. Apple drops that sample
+        // (MPVKeptOpenPositionPolicy); this player does not yet, so nothing may turn it on by accident.
+        val timePos = player.substringAfter("PROP_TIME_POS -> {").substringBefore("PROP_DURATION ->")
+        val unfiltered = timePos.contains("_state.update { it.copy(positionMs = (value * 1000).toLong().coerceAtLeast(0L)) }") &&
+            !player.contains("KeptOpenPosition")
+        assertTrue("the time-pos branch was found", timePos.contains("_state.update"))
+        if (unfiltered) {
+            assertFalse("no kept-open position rule: the switch stays baked off",
+                com.vortx.android.config.RemoteConfigDefaults.FEATURE_BINGE_PREFETCH_HANDOFF)
+            assertTrue("no kept-open position rule: Apple's remote key (Apple TV's switch) is not Android's",
+                com.vortx.android.player.BingePrefetchConfig.REMOTE_CONFIG_KEY != "bingePrefetchHandoff")
+        }
+    }
+
     @Test fun `mpv starting the appended entry by itself is removed, release forgets the handoff`() {
         val start = player.substringAfter("override fun eventStartFile(entryID: Long) {").substringBefore("\n        }\n")
         assertTrue(start.contains("removeUnexpectedPrefetchAdvance(entryID)"))
