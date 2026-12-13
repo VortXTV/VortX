@@ -62,6 +62,11 @@ final class MediaServerCatalogsModel: ObservableObject {
     private var lastRefresh: Date?
     private var loadTask: Task<Void, Never>?
 
+    #if MEDIA_SERVER_FIXTURES
+    func expireFixtureCache() { lastRefresh = nil }
+    var fixtureRefresh: Task<Void, Never>? { loadTask }
+    #endif
+
     /// The per-server auth snapshot the off-main fetch needs, captured on the main actor (Keychain read here).
     private struct ServerAuth: Sendable {
         let owner: MediaServerOwner
@@ -97,13 +102,21 @@ final class MediaServerCatalogsModel: ObservableObject {
         requestID = request
         loadTask = Task { [weak self] in
             defer { if self?.requestID == request { self?.loadTask = nil } }
-            var built = await Self.fetchAll(auth, owner: current)
-            guard let self, !Task.isCancelled, self.requestID == request, current == MediaServerOwner.current else { return }
-            let expired = built.notices.filter { $0.state == .reconnect }
+            var built = await Self.fetchAll(auth, owner: current) { [weak self] notice in
+                // The previous shelf stays visible during refresh. Withdraw just this server
+                // before waiting for the next one, even if it never returns.
+                guard let self, !Task.isCancelled, self.requestID == request,
+                      self.owner == current, current.allows(notice.id) else { return }
+                self.shelf = Shelf(rails: self.shelf.rails.filter { $0.serverID != notice.id },
+                                   notices: self.shelf.notices.filter { $0.id != notice.id } + [notice])
+                if notice.state == .reconnect { current.expired(notice.id) }
+            }
+            guard let self, !Task.isCancelled, self.requestID == request,
+                  self.owner == current, current == MediaServerOwner.current else { return }
+            built.rails.removeAll { !current.allows($0.serverID) }
             built.notices += missing
             self.lastRefresh = Date()
             self.shelf = built
-            for entry in expired { current.expired(entry.id) }
         }
     }
 
@@ -115,20 +128,23 @@ final class MediaServerCatalogsModel: ObservableObject {
         lastRefresh = nil
     }
 
-    private nonisolated static func fetchAll(_ auth: [ServerAuth], owner: MediaServerOwner) async -> Shelf {
+    private nonisolated static func fetchAll(_ auth: [ServerAuth], owner: MediaServerOwner,
+                                             onRefusal: @MainActor @Sendable (Notice) -> Void) async -> Shelf {
         var out = Shelf()
         for a in auth {
             guard !Task.isCancelled, await MediaServerOwner.current == owner else { break }
             do {
                 let (movies, shows) = try await recentlyAdded(a)
-                guard !Task.isCancelled, await MediaServerOwner.current == owner else { break }
+                guard !Task.isCancelled, await owner.allows(a.id) else { continue }
                 let count = out.rails.count
                 if let rail = await rail(server: a, kind: "movie", seeds: movies, suffix: "Movies") { out.rails.append(rail) }
-                guard !Task.isCancelled, await MediaServerOwner.current == owner else { break }
+                guard !Task.isCancelled, await owner.allows(a.id) else { continue }
                 if let rail = await rail(server: a, kind: "series", seeds: shows, suffix: "Shows") { out.rails.append(rail) }
                 if count == out.rails.count { throw movies.isEmpty && shows.isEmpty ? State.empty : State.noMatchingCards }
             } catch {
-                out.notices.append(Notice(id: a.id, name: a.name, state: error as? State ?? .unavailable))
+                let notice = Notice(id: a.id, name: a.name, state: error as? State ?? .unavailable)
+                if notice.state == .denied || notice.state == .reconnect { await onRefusal(notice) }
+                out.notices.append(notice)
             }
         }
         return out
@@ -144,9 +160,10 @@ final class MediaServerCatalogsModel: ObservableObject {
         let resolved: [(Int, MetaPreview)] = await withTaskGroup(of: (Int, MetaPreview?).self) { group in
             for (i, seed) in capped.enumerated() {
                 group.addTask {
-                    guard !Task.isCancelled,
+                    guard !Task.isCancelled, await a.owner.allows(a.id),
                           let card = await CinemetaPreviewResolver.preview(imdb: seed.imdb, type: kind,
                               fallbackTitle: MediaServerAuth.safeLabel(seed.title, token: a.token) ?? ""),
+                          !Task.isCancelled, await a.owner.allows(a.id),
                           card.id == seed.imdb, card.type == kind else { return (i, nil) }
                     return (i, card)
                 }
