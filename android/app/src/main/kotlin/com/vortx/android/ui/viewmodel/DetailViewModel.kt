@@ -852,7 +852,8 @@ class DetailViewModel(
      * This preflight is local. No NZB is submitted until the separate confirmation. */
     internal fun offerRecovery(source: StreamSource) {
         dismissServerDownload()
-        val runtime = com.vortx.android.engine.VortxServer.protectedRuntime ?: return
+        val permission = com.vortx.android.usenet.RepairOptIn.local.state.value ?: return
+        if (!com.vortx.android.usenet.RepairOptIn.local.current(permission)) return
         val native = repo as? NativeCatalogRepository ?: return
         val slot = source.sourceInstallation?.usenetRouteSlot ?: return
         val url = source.usenetUrls.singleOrNull()?.takeIf { it.startsWith("https://") } ?: return
@@ -873,12 +874,12 @@ class DetailViewModel(
             _downloadNotice.value = "Recovery needs a source that identifies one file."
             return
         }
-        val epoch = PlaybackOwnerEpoch.capture() ?: return
-        val account = debridKeys.ownerToken() ?: return
+        val epoch = permission.epoch
+        val account = permission.account
         val witness = usenetRoutes.witness(slot)
         val ticket = Any()
         recoveryTicket = ticket
-        fun selected() = recoveryTicket === ticket && PlaybackOwnerEpoch.isCurrent(epoch) && witness() &&
+        fun selected() = recoveryTicket === ticket && com.vortx.android.usenet.RepairOptIn.local.current(permission) && witness() &&
             sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
             _selectedEpisodeId.value == request.targetId && (_meta.value as? UiState.Success)?.data === detail &&
             isRouteAdmissionCurrent() && visiblePlayerGroups().any { source in it.streams }
@@ -888,13 +889,13 @@ class DetailViewModel(
                     val routes = usenetRoutes.capture(slot) ?: return@withContext null
                     val viewer = ServerDownloads.viewer() ?: return@withContext null
                     if (!routes.routes.saved || !selected() || !selection.admit { true }) return@withContext null
-                    val session = runtime.await() ?: return@withContext null
-                    val supported = session.recoveryWitness()
-                    fun current() = selected() && routes.current() && supported() &&
-                        session.authority.epoch === epoch && session.authority.account == account &&
-                        ServerDownloads.viewer() == viewer && selection.current()
-                    if (!current() || session.authority.saved().isEmpty()) return@withContext null
-                    RecoveryOffer(detail.name, id, episode?.id ?: id, viewer, url, file, session, selection, ::current)
+                    val authority = com.vortx.android.engine.VortxServer.captureNzbAuthority(app, debridKeys)
+                        ?: return@withContext null
+                    fun current() = selected() && routes.current() && authority.epoch === epoch &&
+                        authority.account == account && authority.valid() && authority.confirmed() &&
+                        viewer == permission.viewer && selection.current()
+                    if (!current()) return@withContext null
+                    RecoveryOffer(detail.name, id, episode?.id ?: id, viewer, url, file, authority, selection, ::current)
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -925,7 +926,7 @@ class DetailViewModel(
             recoveryTicket = null
             if (!current) return
             _downloadNotice.value = if (saved) "Verified copy saved in Downloads."
-                else "No copy saved. Check the selected files, checksum, server access and available space."
+                else "No copy saved. Check engine support, the selected files, checksum, server access and available space."
         }
     }
 

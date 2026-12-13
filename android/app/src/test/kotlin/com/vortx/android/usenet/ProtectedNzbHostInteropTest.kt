@@ -13,6 +13,23 @@ import org.junit.rules.TemporaryFolder
 class ProtectedNzbHostInteropTest {
     @get:Rule val directory = TemporaryFolder()
 
+    @Test fun dedicatedRepairStartsWithoutAnOriginAndExcludesASecondLaunch() = runBlocking {
+        assumeTrue("Requires a protected JNI test library", System.getenv("VORTX_JNI_PROTECTED") == "1")
+        System.load(requireNotNull(System.getenv("VORTX_JNI_LIBRARY")))
+        repeat(2) {
+            val commands = ProtectedNzbCommands()
+            val owner = requireNotNull(commands.startRecovery { true })
+            try {
+                assertTrue(owner.port == 0 && owner.launch.downloadRecovery && owner.launch.selectedGapBytes)
+                assertTrue(ProtectedNzbCommands().startRecovery { true } == null)
+                assertFalse(commands.forgetMemory(owner))
+                assertTrue(commands.retire(owner))
+            } finally {
+                assertTrue(commands.stop(owner))
+            }
+        }
+    }
+
     @Test fun protectedHostNegotiatesSavedRolesAndRetiresTheExactOwner() = runBlocking {
         assumeTrue("Requires a protected JNI test library", System.getenv("VORTX_JNI_PROTECTED") == "1")
         System.load(requireNotNull(System.getenv("VORTX_JNI_LIBRARY")))

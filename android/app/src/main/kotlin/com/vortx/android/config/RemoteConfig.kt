@@ -72,6 +72,8 @@ object RemoteConfig {
         val revokeLocal = snapshot.isFeatureOn("protectedUsenetControl", false) &&
             !next.isFeatureOn("protectedUsenetControl", false)
         snapshot = next
+        if (!next.isFeatureOn(com.vortx.android.usenet.RepairOptIn.FLAG, true))
+            com.vortx.android.usenet.RepairOptIn.local.revoke()
         if (revokeLocal) com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
         // Fence after the visible fact: an authorization issued during the write cannot miss closure.
         if (changed) com.vortx.android.singularity.SourceIndexLifecycle.invalidateDeferred()

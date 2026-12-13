@@ -1,0 +1,45 @@
+package com.vortx.android.usenet
+
+import com.vortx.android.config.RemoteConfig
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.downloads.ServerDownloads
+import com.vortx.android.engine.VortxServer
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.sync.SessionOwnerSnapshot
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Process-only permission to show the option. Each download still needs a fresh foreground confirmation. */
+internal object RepairOptIn {
+    const val FLAG = "usenetDownloadRepair"
+    class Grant(val account: DebridOwnerToken, val epoch: PlaybackOwnerToken, val viewer: String)
+
+    val local = Session { eligible(it.account, it.epoch, it.viewer) }
+
+    fun eligible(account: DebridOwnerToken?, epoch: PlaybackOwnerToken?, viewer: String?): Boolean {
+        if (account == null || epoch == null || viewer == null || VortxServer.protectedTrial ||
+            !RemoteConfig.isFeatureOn(FLAG, true) || !PlaybackOwnerEpoch.isCurrent(epoch)) return false
+        val id = (account.scope as? DebridOwnerScope.Account)?.id ?: return false
+        val roster = ProfileStore.sharedOrNull()?.pickerRoster?.value ?: return false
+        return roster.account == SessionOwnerSnapshot.Account(id, account.generation) &&
+            ServerDownloads.viewer() == viewer && PlaybackOwnerEpoch.isCurrent(epoch)
+    }
+
+    class Session(private val accepts: (Grant) -> Boolean) {
+        private val chosen = MutableStateFlow<Grant?>(null)
+        val state = chosen.asStateFlow()
+
+        fun current(grant: Grant?): Boolean = grant != null && chosen.value === grant &&
+            accepts(grant) && chosen.value === grant
+
+        fun change(previous: Grant?, next: Grant?) {
+            if (next != null && !accepts(next)) return
+            if (chosen.compareAndSet(previous, next) && next != null && !current(next)) chosen.compareAndSet(next, null)
+        }
+
+        fun revoke() { chosen.value = null }
+    }
+}

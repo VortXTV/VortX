@@ -32,11 +32,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
 import com.vortx.android.usenet.NativeNzbInputs
+import com.vortx.android.usenet.RepairOptIn
 import com.vortx.android.usenet.UsenetAutomaticUse
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderServer
@@ -64,6 +67,7 @@ internal fun UsenetServersSettingsScreen(
     store: UsenetProviderStore,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    showDownloadRepair: Boolean = false,
 ) {
     var read by remember { mutableStateOf<UsenetProviderRead>(UsenetProviderRead.UnavailableOrCorrupt(null, 0)) }
     val renderedRead = read
@@ -162,6 +166,29 @@ internal fun UsenetServersSettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(stringResource(R.string.usenet_usage_intro))
+            val grant = RepairOptIn.local.state.collectAsState().value
+            val viewer = com.vortx.android.downloads.ServerDownloads.viewer()
+            val epoch = com.vortx.android.player.PlaybackOwnerEpoch.capture()
+            if (showDownloadRepair && renderedOwner != null && epoch != null && viewer != null &&
+                RepairOptIn.eligible(renderedOwner, epoch, viewer)) {
+                val ready = remember(renderedServers) { NativeNzbInputs.lookupServers(renderedServers).isNotEmpty() }
+                val enabled = RepairOptIn.local.current(grant)
+                val label = "Allow download repair for this session"
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(label)
+                        Text("Off on restart or when you change viewer. Choose Repair from a source menu, " +
+                            "then confirm the local video, PAR2 file and original checksum. Leave the app to cancel.")
+                        if (!ready) Text("Use only unmetered, encrypted servers to enable repair.")
+                    }
+                    Switch(checked = enabled, enabled = enabled || ready,
+                        modifier = Modifier.semantics { contentDescription = label }, onCheckedChange = { checked ->
+                        if (isRenderedCurrent() && store.isCurrent(renderedOwner, renderedRead.revision)) {
+                            RepairOptIn.local.change(grant, if (checked && ready) RepairOptIn.Grant(renderedOwner, epoch, viewer) else null)
+                        }
+                    })
+                }
+            }
             if (remember(renderedServers) { NativeNzbInputs.needsBackupPrimary(renderedServers) }) {
                 Text(stringResource(R.string.usenet_usage_backup_primary), color = MaterialTheme.colorScheme.error)
             }

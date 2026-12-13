@@ -13,6 +13,34 @@ import org.junit.Test
 
 class DebridKeysScreenContractTest {
     @Test
+    fun onlyTheSourceMenuWithADocumentPickerEnablesTheSessionRepairSetting() {
+        val phone = readSource("../VortXApp.kt")
+        val tv = readSource("../tv/TvSettingsScreen.kt")
+        val adapter = readSource("ConfiguredUsenetSettings.kt")
+        assertTrue(phone.contains("ConfiguredUsenetServersSettingsScreen(onBack = { showUsenetServers = false }, showDownloadRepair = true)"))
+        assertFalse(tv.contains("showDownloadRepair = true"))
+        assertTrue(adapter.contains("showDownloadRepair: Boolean = false"))
+        assertTrue(adapter.contains("showDownloadRepair = showDownloadRepair"))
+        assertTrue(readSource("UsenetServersSettingsScreen.kt").contains("if (showDownloadRepair && renderedOwner != null"))
+        val detail = readSource("DetailScreen.kt")
+        assertTrue(detail.contains("onRecover = libraryModel::offerRecovery"))
+        assertTrue(detail.contains("viewModel.confirmRecovery(prompt, original, parity, digest)"))
+        val picker = readSource("RecoveryDialog.kt")
+        assertTrue(picker.contains("if (!busy && lifecycle.currentState == Lifecycle.State.RESUMED)"))
+        assertTrue(picker.contains("if (busy && (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP)) dismiss()"))
+        val offer = readSource("../viewmodel/DetailViewModel.kt")
+            .substringAfter("internal fun offerRecovery(").substringBefore("internal suspend fun confirmRecovery(")
+        assertTrue(offer.contains("captureNzbAuthority(app, debridKeys)"))
+        assertFalse(offer.contains(".saved()") || offer.contains(".ownerToken()") || offer.contains("runtime.await()"))
+        val authority = readSource("../../engine/VortxServer.kt").substringAfter("internal fun captureNzbAuthority(")
+            .substringBefore("private val worker")
+        assertTrue(authority.contains("keys.readDownloadOwner()"))
+        assertTrue(authority.contains("UsenetProviderStore.currentRevision(account)"))
+        assertFalse(authority.substringBefore("saved = {").contains("providers()"))
+        assertTrue(authority.substringAfter("saved = {").contains("providers().snapshot(account)"))
+    }
+
+    @Test
     fun phoneAndTvShareTheOwnerBoundServerUsageEditor() {
         val route = "ConfiguredUsenetServersSettingsScreen(onBack = "
         assertTrue(readSource("../VortXApp.kt").contains(route))

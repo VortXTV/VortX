@@ -118,6 +118,32 @@ internal class ProtectedNzbCommands(
             attempt { caps.integer("downloadRecovery") } == 1L)
     }
 
+    /** Dedicated Android capability. No bind address, server home, player endpoint or fallback. */
+    suspend fun startRecovery(isCurrent: () -> Boolean): Owner? = acquire(null, isCurrent) {
+        val bytes = ByteArray(32).also(SecureRandom()::nextBytes)
+        require(bytes.any { it != 0.toByte() })
+        val challenge = bytes.joinToString("") { "%02x".format(it) }
+        val receipt = exchange(command("startRecovery").number("version", 1).field("challenge", challenge))
+        require(receipt.text("kind") == "launched" && receipt.integer("version") == 1L &&
+            receipt.text("challenge") == challenge && receipt.integer("port") == 0L)
+        val runtime = receipt.identifier("runtime", 48)
+        // A matching, fresh no-listener receipt owns this shutdown, even if its advertised
+        // operations are incompatible. A foreign or missing receipt gives us no such authority.
+        try {
+            require(receipt.keys == setOf("kind", "version", "challenge", "runtime", "port", "operations", "capabilities"))
+            val operations = receipt.strings("operations")
+            val expected = setOf("attach", "retire", "stop", "submit", "poll", "abandon", "cancel", "remove")
+            require(operations.size == expected.size && operations.toSet() == expected)
+            val caps = receipt.obj("capabilities")
+            require(caps.keys == setOf("downloadRecovery", "selectedGapBytes") &&
+                caps.integer("downloadRecovery") == 1L && caps.integer("selectedGapBytes") == 1L)
+            Launch(runtime, 0, false, false, true, false, true)
+        } catch (failure: Throwable) {
+            stopLocked(runtime, null)
+            throw failure
+        }
+    }
+
     suspend fun attach(after: Owner, isCurrent: () -> Boolean): Owner? =
         acquire(after, isCurrent) { after.launch }
 
@@ -249,6 +275,7 @@ internal class ProtectedNzbCommands(
                     withContext(Dispatchers.IO) {
                         val create = Obj(input)
                         require(create.keys.all { it in CREATE_FIELDS } && "servers" in create.keys)
+                        require(recovery == (owner.port == 0))
                         if (recovery) {
                             require(owner.launch.downloadRecovery && owner.launch.selectedGapBytes &&
                                 route == Route.SAVED && restricted == null && requestedBytes == 0L && disk == null &&
@@ -343,7 +370,7 @@ internal class ProtectedNzbCommands(
         owner: Owner, body: ByteArray, input: RecoveryInput, disk: () -> Pair<Long?, Long?>,
         bind: (Lease?) -> Unit, permitted: () -> Boolean,
     ): ByteArray? {
-        fun allowed() = owner.launch.downloadRecovery && owner.launch.selectedGapBytes && current(owner) && permitted()
+        fun allowed() = owner.port == 0 && owner.launch.downloadRecovery && owner.launch.selectedGapBytes && current(owner) && permitted()
         if (!allowed() || !input.valid() || input.allowance(disk()) == null) return null
         val reply = submitOperation(owner, Route.SAVED, body, 0L, { null }, null, null,
             NativeNzbRouting.LocalBudget(), true, ::allowed) ?: return null

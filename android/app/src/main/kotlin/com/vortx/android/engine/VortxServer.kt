@@ -135,21 +135,29 @@ object VortxServer {
         protectedRuntime = ProtectedNzbRuntime(
             home = { File(app.cacheDir, SERVER_HOME_DIR).apply { check(isDirectory || mkdirs()) }.absolutePath },
             enabled = { RemoteConfig.isFeatureOn("protectedUsenetControl", false) },
-            capture = capture@{
-                val epoch = PlaybackOwnerEpoch.capture() ?: return@capture null
-                val account = keys.readDownloadOwner() ?: return@capture null
-                val revision = providers.revision(account)
-                val setting = UsenetDiskAllowance.stored(app)
-                ProtectedNzbRuntime.Authority(epoch, account, revision,
-                    valid = { providers.revision(account) == revision && UsenetDiskAllowance.stored(app) == setting },
-                    saved = {
-                        val read = providers.snapshot(account) as? UsenetProviderRead.Available
-                        if (read?.owner == account && read.revision == revision)
-                            NativeNzbInputs.lookupServers(read.servers.servers) else emptyList()
-                    },
-                    disk = { UsenetDiskAllowance.grant(app) },
-                    confirmed = { keys.isCurrent(account) })
-            })
+            capture = { captureNzbAuthority(app, keys) { providers } })
+    }
+
+    /** Only read ownership and revisions. A separate confirmation must precede reading saved logins. */
+    internal fun captureNzbAuthority(
+        app: Context, keys: DebridKeys,
+        providers: () -> UsenetProviderStore = {
+            UsenetProviderStore(app, keys::readDownloadOwner, keys::mutateCurrentUsenetOwner)
+        },
+    ): ProtectedNzbRuntime.Authority? {
+        val epoch = PlaybackOwnerEpoch.capture() ?: return null
+        val account = keys.readDownloadOwner() ?: return null
+        val revision = UsenetProviderStore.currentRevision(account)
+        val setting = UsenetDiskAllowance.stored(app)
+        return ProtectedNzbRuntime.Authority(epoch, account, revision,
+            valid = { UsenetProviderStore.currentRevision(account) == revision && UsenetDiskAllowance.stored(app) == setting },
+            saved = {
+                val read = providers().snapshot(account) as? UsenetProviderRead.Available
+                if (read?.owner == account && read.revision == revision)
+                    NativeNzbInputs.lookupServers(read.servers.servers) else emptyList()
+            },
+            disk = { UsenetDiskAllowance.grant(app) },
+            confirmed = { keys.isCurrent(account) })
     }
 
     /// Only the serial worker consumes a handle. Publication and invalidation never hold a JNI call.
@@ -239,6 +247,7 @@ object VortxServer {
 
     /// Unpublish synchronously. A successor must drain the previous handle before it can start.
     fun stop() {
+        com.vortx.android.usenet.RepairOptIn.local.revoke()
         protectedRuntime?.let { it.stop(); return }
         synchronized(this) {
             lifecycleGeneration++
