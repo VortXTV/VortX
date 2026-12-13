@@ -23,6 +23,7 @@ import {
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
 import { paginateSourceRows, sourceRows } from "../lib/sourcePaging";
+import { focusedControl, restoreControlFocus, tvFocusOn, type ControlData } from "./detailFocus";
 import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
 import {
   allHiddenNote,
@@ -323,12 +324,14 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       return true;
     case "picker-tier":
       state.pickerTier = hit.node.dataset.tier ?? null;
-      render();
+      renderFocusing({ action: "play-variant" }, { action: "picker-back" });
       return true;
-    case "picker-back":
+    case "picker-back": {
+      const tier = state.pickerTier;
       state.pickerTier = null;
-      render();
+      renderFocusing(...(tier ? [{ action: "picker-tier", tier }] : []));
       return true;
+    }
     case "filter":
       state.sourceFilter = hit.node.dataset.base || null;
       state.sourcePage = 0;
@@ -348,18 +351,20 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       const menu = quickMenuOf(hit.node.dataset.menu);
       if (menu) {
         state.quickMenu = state.quickMenu === menu ? null : menu;
-        render();
+        // Opening the choices lands the remote on the chosen one; closing them keeps the chip.
+        if (state.quickMenu) renderFocusing({ action: "quick-pick", menu, facet: state.quickFilters[menu] ?? "" });
+        else render();
       }
       return true;
     }
     case "quick-pick": {
       const menu = quickMenuOf(hit.node.dataset.menu);
       const next = menu ? pickQuickFacet(state.quickFilters, menu, hit.node.dataset.facet) : null;
-      if (next) {
+      if (next && menu) {
         state.quickFilters = next;
         state.quickMenu = null;
         state.sourcePage = 0;
-        render();
+        renderFocusing({ action: "quick-menu", menu }); // the choices close, so back to their chip
       }
       return true;
     }
@@ -367,7 +372,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       state.quickFilters = NO_QUICK_FILTERS;
       state.quickMenu = null;
       state.sourcePage = 0;
-      render();
+      renderFocusing({ action: "quick-menu", menu: "range" }); // Reset goes away with the filters
       return true;
     case "show-filtered":
       state.showFiltered = !state.showFiltered;
@@ -402,15 +407,27 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
 
 // ---- Render ------------------------------------------------------------------------------------
 
+// On the TV builds, the controls the next draw should focus when the pressed one goes away (see detailFocus).
+let focusWishes: readonly ControlData[] = [];
+
+/** Draw again, and on the TV land the remote on the first of `wishes` that is on screen. */
+function renderFocusing(...wishes: ControlData[]): void {
+  focusWishes = wishes;
+  render();
+}
+
 function render(): void {
   if (!hostEl || !state?.meta) return;
+  // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
+  const tv = tvFocusOn();
+  const before = tv ? focusedControl(hostEl) : null;
+  const wishes = focusWishes;
+  focusWishes = [];
   renderedReleases = releases();
   document.title = `${state.meta.name} · VortX`;
-  if (isSeries(state.type, state.meta)) {
-    renderSeries(hostEl, state.meta);
-    return;
-  }
-  renderMovie(hostEl, state.meta);
+  if (isSeries(state.type, state.meta)) renderSeries(hostEl, state.meta);
+  else renderMovie(hostEl, state.meta);
+  if (tv) restoreControlFocus(hostEl, before, wishes);
 }
 
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
