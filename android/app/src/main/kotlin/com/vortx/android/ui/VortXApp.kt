@@ -852,7 +852,8 @@ fun VortXApp(
             if (store.needsPicker || profile.id != token.owner.profileId ||
                 !queueOwnerIsSelected(token.owner) || !queue.accepts(token) ||
                 visibleQueueState?.let { it.ready && it.owner == token.owner && it.revision == token.revision &&
-                    it.entries.any { entry -> entry == token.entry } } != true || repo.continueWatchingOwner() != token.owner
+                    it.order.epoch == token.orderEpoch && it.entries.any { entry -> entry == token.entry } } != true ||
+                repo.continueWatchingOwner() != token.owner
             ) return@queuePlay false
             if (fileRecoveryPausedNow()) return@queuePlay false
             val gesture = if (automatic) null else captureProviderGesture()
@@ -893,7 +894,12 @@ fun VortXApp(
                     }
                 },
                 onPlay = { entry -> queueOwner?.let { owner ->
-                    if (queueOwnerIsSelected(owner)) playbackQueue?.capture(owner, entry.id)?.let { openQueuePlay(it, false) }
+                    if (showPlaybackQueue && queueOwnerIsSelected(owner)) {
+                        playbackQueue?.captureVisible(visibleQueue, entry)?.let { openQueuePlay(it, false) }
+                    }
+                } },
+                onOrder = { action -> queueOwner?.let { owner ->
+                    if (showPlaybackQueue && queueOwnerIsSelected(owner)) playbackQueue?.toggleOrder(visibleQueue, action)
                 } },
                 onMove = { id, delta -> queueOwner?.let { if (queueOwnerIsSelected(it)) playbackQueue?.move(it, id, delta) } },
                 onRemove = { id -> queueOwner?.let { if (queueOwnerIsSelected(it)) playbackQueue?.remove(it, id) } },
@@ -1016,6 +1022,12 @@ fun VortXApp(
                         queue = requireNotNull(playbackQueue),
                         owner = playlistOwner,
                         ownerIsCurrent = queueOwner == playlistOwner,
+                        onOpenQueue = {
+                            if (savedPlaylistOwner == playlistOwner && queueOwnerIsSelected(playlistOwner)) {
+                                savedPlaylistOwner = null
+                                showPlaybackQueue = true
+                            }
+                        },
                         onBack = { savedPlaylistOwner = null },
                     )
                 }
@@ -1216,6 +1228,8 @@ fun VortXApp(
                 }
             }
             Box {
+                val queueMount = remember(playable) { pendingQueueToken?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
+                DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
                 PlayerScreen(
                     playable = playable,
                     onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
@@ -1251,10 +1265,9 @@ fun VortXApp(
                     onShowQueue = queueOwner?.let { owner -> { if (queueOwnerIsSelected(owner)) showPlaybackQueue = true } },
                     onQueueNaturalEnd = {
                         val next = historyOwnerToken?.let { owner ->
-                            visibleQueueState?.takeIf { it.owner == owner && it.ready }?.entries?.firstOrNull()
-                                ?.let { playbackQueue?.capture(owner, it.id) }
+                            playbackQueue?.captureNext(visibleQueueState, owner, queueMount, historyIdentity.playable)
                         }
-                        if (playing !== playable || next == null || advanceVm == null || showForNext == null ||
+                        if (!ownsReplacement() || manualSourcePick || next == null || advanceVm == null || showForNext == null ||
                             playingMeta?.id != showForNext.id || playingMeta?.type != showForNext.type ||
                             retryingSource || episodeHandoffRequest != null ||
                             repo.continueWatchingOwner() != historyOwnerToken) {
@@ -2137,6 +2150,7 @@ fun VortXApp(
                             )
                             playingMeta = loadedMeta
                             detailVm.acceptPlayerMount(playable)
+                            if (firstQueueAcceptance) queued?.bindMount(playable)
                             playing = playable
                             autoAdvanceStreak[0] = if (firstQueueAcceptance && pendingQueueAutomatic) autoAdvanceStreak[0] + 1 else 0
                         } else playable.playbackLease?.close()
