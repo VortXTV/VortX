@@ -2723,7 +2723,10 @@ private fun StreamRowWithPinMenu(
             // The download create-path entry point (DownloadManager.CREATE_PATH_WIRED): save this source
             // for offline viewing. First item because it is the reason the menu most often gets opened now.
             DropdownMenuItem(
-                text = { Text("Download for offline") },
+                text = {
+                    Text(if (source.isMediaServer) "Why downloading is unavailable"
+                        else "Download for offline · " + StreamRanking.downloadSizeHint(source))
+                },
                 onClick = { onDismissMenu(); onDownload(source) },
             )
             DropdownMenuItem(

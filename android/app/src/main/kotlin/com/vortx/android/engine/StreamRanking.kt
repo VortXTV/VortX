@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.ResolvedPin
@@ -601,6 +602,52 @@ object StreamRanking {
         return null
     }
 
+    // A provider's file hint is never an observed transfer length. Do not parse a
+    // bitrate, a neighbouring variant, or a season/episode size conflict as a file.
+    private val advertisedSize = Regex(
+        """(?<![\p{L}\d.,+\-])(\d{1,12}(?:\.\d{1,6})?)\s*(GiB|MiB|GB|MB)(?![\p{L}\d]|\s*(?:/|per\s))""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val advertisedRange = Regex(
+        """\d\s*(?:[GM]i?B\s*)?(?:\p{Pd}|[~/−]|to|or)\s*\d{1,12}(?:\.\d{1,6})?\s*[GM]i?B\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun downloadSizeHint(source: StreamSource): String {
+        if (source.isMediaServer) return "Download unavailable"
+        if (source.isYouTubeTrailer || (!source.isTorrent && source.url?.let(DownloadManager::isHLSPlaylistURL) == true))
+            return "Size unknown"
+        source.videoSize?.let { bytes ->
+            if (bytes <= 0) return "Size unknown"
+            val unit = when {
+                bytes >= 1_000_000_000 -> 1_000_000_000L to "GB"
+                bytes >= 1_000_000 -> 1_000_000L to "MB"
+                bytes >= 1_000 -> 1_000L to "KB"
+                else -> 1L to "B"
+            }
+            val amount = bytes.toBigDecimal().divide(unit.first.toBigDecimal(), 2, java.math.RoundingMode.HALF_UP)
+            return "Est. " + amount.stripTrailingZeros().toPlainString() + " " + unit.second
+        }
+        val fields = listOfNotNull(source.title, source.description, source.quality, source.filename).distinct()
+        if (fields.any(advertisedRange::containsMatchIn)) return "Size unknown"
+        val candidates = fields.flatMap { field ->
+            advertisedSize.findAll(field).map { match ->
+                val amount = match.groupValues[1].toBigDecimal()
+                val unit = when (match.groupValues[2].lowercase()) {
+                    "gib" -> "GiB"
+                    "mib" -> "MiB"
+                    "gb" -> "GB"
+                    else -> "MB"
+                }
+                val scale = when (unit) { "GiB" -> 1L shl 30; "MiB" -> 1L shl 20; "GB" -> 1_000_000_000L; else -> 1_000_000L }
+                if (amount.signum() <= 0 || amount * scale.toBigDecimal() > Long.MAX_VALUE.toBigDecimal()) return@map null
+                amount.stripTrailingZeros().toPlainString() + " " + unit
+            }
+        }.distinct()
+        return candidates.singleOrNull()?.let { "Est. $it" } ?: "Size unknown"
+    }
+
     /// Everything a switcher row should say: the resolution label plus the flavor tags, and the file size
     /// when advertised. Mirrors Apple `sourceDetail`.
     fun sourceDetail(
@@ -800,9 +847,8 @@ object StreamRanking {
             best[label] = sc to s
         }
         return best.map { entry ->
-            val size = sourceDetail(entry.value.second).second
-            val label = if (size != null) "${entry.key}  ·  $size" else entry.key
-            label to entry.value.second
+            val selected = entry.value.second
+            (entry.key + "  ·  " + downloadSizeHint(selected)) to selected
         }
             .sortedByDescending { score(it.second) }
             .take(8)

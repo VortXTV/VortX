@@ -224,6 +224,16 @@ object VortxServer {
     /// read for code that only wants to KNOW, never to boot the server.
     fun baseUrlOrNull(): String? = if (protectedTrial) protectedRuntime?.current()?.origin else baseUrl
 
+    internal fun transferObservation(
+        origin: String, hash: String, file: Int, owner: com.vortx.android.player.PlaybackOwnerToken?,
+    ): LocalTorrentObservation? {
+        if (protectedTrial || protectedRuntime != null) return null
+        val generation = lifecycleGeneration
+        return LocalTorrentObservation.bind(origin, hash, file, owner, legacy) {
+            !protectedTrial && protectedRuntime == null && generation == lifecycleGeneration && baseUrlOrNull() == origin
+        }
+    }
+
     /// Unpublish synchronously. A successor must drain the previous handle before it can start.
     fun stop() {
         protectedRuntime?.let { it.stop(); return }

@@ -114,6 +114,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         }
     }
 
+    private var activity: DownloadActivity? = null
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         // Defensive: a worker can be revived by WorkManager into a fresh process. Application.onCreate runs first and
         // inits both, but that init is wrapped in runCatching (it must never break app start), so a failure there
@@ -122,6 +124,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         DownloadManager.init(applicationContext)
         val id = recordId ?: return@withContext Result.failure()
         val generation = transferGeneration ?: return@withContext Result.success()
+        val viewer = com.vortx.android.player.PlaybackOwnerEpoch.capture()
         when (DownloadManager.claimTransfer(id, generation)) {
             DownloadTransferAdmission.RETRY -> return@withContext Result.retry()
             DownloadTransferAdmission.REJECTED -> return@withContext Result.success()
@@ -135,6 +138,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         runCatching { setForeground(foregroundInfo(record.displayTitle, record.fractionComplete)) }
             .onFailure { Log.w(TAG, "could not enter foreground for ${record.id}", it) }
 
+        activity = DownloadActivity.begin(id, generation, viewer)
         try {
             val prepared = transfer(record, generation)
             // Cancellation between the last byte and here would otherwise report a completion for a transfer the user
@@ -172,6 +176,8 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 DownloadManager.FailureVerdict.TERMINAL -> Result.failure()
                 DownloadManager.FailureVerdict.IGNORED -> Result.success()
             }
+        } finally {
+            activity?.retire()
         }
     }
 
@@ -217,6 +223,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         var connection: HttpURLConnection? = null
         while (connection == null) {
             ensureTransferAccess(record.id, generation)
+            activity?.connecting()
             val candidate = openConnection(
                 record = record,
                 offset = requestedOffset,
@@ -328,6 +335,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 }
             }
 
+            activity?.waiting(android.os.SystemClock.elapsedRealtime())
             writeBody(
                 connection = activeConnection,
                 record = record,
@@ -506,6 +514,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                         }.requireAccess()
                         written += read
                         responseBytes += read
+                        if (read > 0) activity?.received(android.os.SystemClock.elapsedRealtime())
 
                         val now = System.currentTimeMillis()
                         if (written - lastPushBytes >= PROGRESS_MIN_BYTES || now - lastPushAt >= PROGRESS_MIN_INTERVAL_MS) {

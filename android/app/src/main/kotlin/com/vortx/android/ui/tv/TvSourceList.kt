@@ -1090,7 +1090,10 @@ private fun TvSourceDepthRow(
                 )
             }
             DropdownMenuItem(
-                text = { Text("Download for offline") },
+                text = {
+                    Text(if (source.isMediaServer) "Why downloading is unavailable"
+                        else "Download for offline · " + StreamRanking.downloadSizeHint(source))
+                },
                 onClick = { onDismissMenu(); onDownload(source) },
             )
             DropdownMenuItem(

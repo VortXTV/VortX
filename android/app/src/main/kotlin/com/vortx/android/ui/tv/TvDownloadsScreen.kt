@@ -22,6 +22,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -371,6 +372,7 @@ private fun tvDownloadStateIcon(state: DownloadState) = when (state) {
     else -> VortXIcons.download
 }
 
+@Composable
 private fun tvDownloadSubtitle(record: DownloadRecord): String {
     val parts = when (record.state) {
         DownloadState.COMPLETED -> listOfNotNull(
@@ -378,13 +380,7 @@ private fun tvDownloadSubtitle(record: DownloadRecord): String {
             record.qualityText,
             DownloadStore.formatBytes(maxOf(record.bytesDone, record.bytesTotal)),
         )
-        DownloadState.DOWNLOADING -> listOf(
-            if (record.bytesTotal > 0) {
-                "Downloading ${(record.fractionComplete * 100).toInt()}%"
-            } else {
-                "Downloading ${DownloadStore.formatBytes(record.bytesDone)}"
-            },
-        )
+        DownloadState.DOWNLOADING -> listOf(activeDownloadLine(record))
         DownloadState.PAUSED -> listOf(record.errorText ?: "Paused")
         DownloadState.FAILED -> listOf(record.errorText ?: "Failed")
         DownloadState.QUEUED -> listOf("Queued")

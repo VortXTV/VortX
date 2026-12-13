@@ -125,7 +125,7 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
         if (!isCurrent()) throw CancellationException("Playback owner changed")
         val guarded = VortxServer.protectedRuntime
-        val epoch = if (guarded != null) PlaybackOwnerEpoch.capture() else null
+        val epoch = if (guarded != null || source.isTorrent) PlaybackOwnerEpoch.capture() else null
         // Capture the user choice before debrid/network work. Never adopt a newer server after I/O.
         val selectedServer = if (source.isTorrent) StreamingServerSelectionStore.instance(context).capture() else null
         val direct = nativeDirectPlayable(source)
@@ -200,7 +200,9 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                         checkNotNull(base) { "Native torrent server is unavailable; configure debrid or choose a streaming server in Playback settings" }
                         if (guarded != null && (localAdmission?.invoke() != true ||
                                 !isCurrent() || !playbackIsCurrent())) throw CancellationException("Playback owner changed")
-                        Playable("$base/${target.infoHash.lowercase()}/${fallbackFileIdx}", source.title, viaStreamingServer = true, isTorrent = true)
+                        val hash = target.infoHash.lowercase()
+                        Playable("$base/$hash/$fallbackFileIdx", source.title, viaStreamingServer = true, isTorrent = true,
+                            torrentObservation = VortxServer.transferObservation(base, hash, fallbackFileIdx, epoch))
                     }
                 }
             }

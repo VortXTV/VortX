@@ -162,6 +162,7 @@ private val LocalPlayerChromeIsTv = staticCompositionLocalOf { false }
 internal fun PlayerChrome(
     playable: Playable,
     state: PlayerState,
+    torrentStatus: String? = null,
     /// Active input/decoded dynamic range for Playback Info, not a display/output guarantee.
     /// Null omits the row when the current engine has no unambiguous evidence.
     dynamicRange: String? = null,
@@ -1553,8 +1554,8 @@ internal fun PlayerChrome(
         // frame), an mpv `paused-for-cache` mid-stream stall, an ExoPlayer rebuffer. Before this, an
         // opening stream showed a bare black frame with a Pause glyph and an empty scrubber, which read
         // as a hang. Suppressed under the terminal overlays: an error must show the error, not a spinner.
-        // The "Connecting" label is only added before a duration is known (nothing demuxed yet); a
-        // mid-stream rebuffer keeps the plain spinner.
+        // The local torrent can report its current transfer during a rebuffer. Ordinary sources
+        // retain the connecting label only before a duration is known.
         if (state.isBuffering && !state.hasError && !state.hasEnded) {
             Column(
                 modifier = Modifier.align(Alignment.Center),
@@ -1562,9 +1563,10 @@ internal fun PlayerChrome(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 CircularProgressIndicator(color = emberAccent, modifier = Modifier.size(44.dp))
-                if (state.durationMs <= 0L) {
+                if (torrentStatus != null || state.durationMs <= 0L) {
                     Text(
-                        text = "Connecting...",
+                        text = torrentStatus ?: "Connecting...",
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                         color = Color.White.copy(alpha = 0.85f),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,

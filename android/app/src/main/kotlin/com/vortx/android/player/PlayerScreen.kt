@@ -3351,6 +3351,15 @@ fun PlayerScreen(
                 stallError -> playerState.copy(hasError = true)
                 else -> playerState
             },
+            torrentStatus = if (!effectiveError && !castOwned && !sourceSwitchState.isSwitching &&
+                !playerExitRequested && playerState.isBuffering && !playerState.hasEnded) {
+                com.vortx.android.ui.components.torrentWaitLine(currentPlayable, engine) {
+                    val live = engine.state.value
+                    originalPlaybackOwner?.isActive == true && engineHolder.get() === engine &&
+                        sourceSwitchState.sessionKey == playbackSessionKey && !sourceSwitchState.isSwitching &&
+                        !playerExitRequested && !castOwned && live.isBuffering && !live.hasError && !live.hasEnded
+                }
+            } else null,
             // Share the same active-media evidence as the badge row; unknown range stays absent.
             dynamicRange = playerState.metadata.dynamicRange.label,
             seekStepMs = seekStepMs,
@@ -3482,6 +3491,7 @@ fun PlayerScreen(
             errorDetail = when {
                 qualityMismatch -> BingeQualityAdmission.BELOW_FLOOR_MESSAGE
                 knownAudioMismatch -> "Could not confirm the requested audio. Choose another source."
+                stallError && currentPlayable.isTorrent -> "Torrent playback stalled. Try another source."
                 else -> null
             },
             sourceOptions = if (currentOnSwitchSource != null) sourceOptions else emptyList(),
