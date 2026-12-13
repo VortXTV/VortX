@@ -107,7 +107,7 @@ enum ProfileGlassControlRenderingTests {
 
         let shell = CinemaCompactNavigationShell {
             ScrollView { Color.blue.frame(height: 1200) }
-                .background(Color.magenta.ignoresSafeArea(.container, edges: .bottom))
+                .background(Color(.sRGB, red: 1, green: 0, blue: 1).ignoresSafeArea(.container, edges: .bottom))
         } navigation: { menu() }
         .frame(width: 390, height: 844).background(Color.black)
         let bitmap = render(shell, width: 390, height: 844)
@@ -120,7 +120,7 @@ enum ProfileGlassControlRenderingTests {
         // Negative control models the previous sibling strip. Its black margin proves the pixel probe
         // can distinguish the defect; it is explicitly not an extraction of shipping production code.
         let legacy = VStack(spacing: 0) {
-            ScrollView { Color.blue.frame(height: 1200) }.background(Color.magenta)
+            ScrollView { Color.blue.frame(height: 1200) }.background(Color(.sRGB, red: 1, green: 0, blue: 1))
             menu()
         }.frame(width: 390, height: 844).background(Color.black)
         let legacyMargin = rgb(render(legacy, width: 390, height: 844), 4, 815)
