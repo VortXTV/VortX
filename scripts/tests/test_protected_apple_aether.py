@@ -467,7 +467,7 @@ class TraitGatedTrueHDNeverLinks(unittest.TestCase):
         # TrueHDMajorSync.swift whatever the trait; only the package's archive is the decoder.
         _, _, text = self.inspect([
             "/d/Build/Intermediates.noindex/AetherEngine.build/Release-appletvos/AetherEngine.build/Objects-normal/"
-            "arm64/TrueHDObjectAudioDecoder.o",
+            + "arm64/TrueHDObjectAudioDecoder.o",
             "/d/Build/Products/Release-appletvos/libdovi.a(dovi-1.o)"])
         self.assertIn("TrueHDObjectAudioDecoder.o", text)
 
@@ -611,7 +611,7 @@ class PackagingLaneResolve(unittest.TestCase):
         # The stand-ins live apart from the synthetic data they read.
         for name, text in (("xcodebuild", "exit 0\n"),
                            ("git", '[ "$1" = -C ] && [ "$3 $4" = "rev-parse HEAD" ] || exit 97\n'
-                                   'cat "$2/test-head"\n')):
+                                   + 'cat "$2/test-head"\n')):
             tool = self.tools / name
             tool.write_text("#!/bin/bash\n" + text)
             tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
