@@ -1,6 +1,42 @@
 import CoreText
 import Foundation
 
+// Local stand-ins for the current player, profile and acknowledged navigation scope.
+// The preset adapter and the device slot check are extracted from production.
+typealias MPVMetalViewController = AudioPresetControllerFixture
+enum DevicePlaybackMemory {
+    static let ownerKey = "fixture.owner"
+    static let signedOutOwner = "fixture.guest"
+}
+enum PlaybackMutationTarget: Equatable {
+    enum Scope: Equatable { case signedOutDevice, account(UUID) }
+    struct Credential: Equatable { let scope: Scope }
+    struct Binding: Equatable { let profileID: UUID; let credential: Credential }
+    case native(Binding?)
+    @MainActor func stillOwnsCurrentContext(core: CoreBridge) -> Bool { core.viewer == self }
+}
+@MainActor final class CoreBridge {
+    var viewer = PlaybackMutationTarget.native(nil)
+    var revision = 1
+    func captureNativeNavigationTarget() -> Int? { revision }
+    func nativeNavigationTargetIsCurrent(_ previous: Int) -> Bool { previous == revision }
+}
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    struct Profile { let id: UUID }
+    var activeID: UUID?
+    var active: Profile? { activeID.map { Profile(id: $0) } }
+    var needsPicker = false
+    var pinChallenge: Profile?
+    func pickerPresentation() -> ProfileStore { self }
+}
+@MainActor final class VortXSyncManager {
+    static let shared = VortXSyncManager()
+    struct Account { let id: String }
+    var account: Account?
+    var isSignedIn: Bool { account != nil }
+}
+
 /// scripts/tests/fixtures/audio-recipes-v1.json: the one recipe table every copy is checked against.
 struct AudioRecipesFile: Decodable {
     struct Recipe: Decodable {
@@ -173,7 +209,116 @@ enum PresetPanelFit {
         precondition(engine.sessionAudioPresetUnavailableReason(for: .night) == State.notReady,
                      "the controller and the shared note say not ready in the same words")
         precondition(!engine.setSessionAudioPreset(.night) && engine.calls.isEmpty)
+        savedPresets()
         print("PASS actual session audio policy: fail-closed availability, native acceptance, no stacking, own-label Normal, exact rollback/unknown state, fresh session")
+    }
+
+    @MainActor private static func savedPresets() {
+        MPVPlaybackProfileOption.restoreStatus = 0
+        MPVPlaybackProfileOption.allowsSnapshot = true
+        let suite = "audio-presets-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let accountID = UUID(), profile = UUID(), other = UUID()
+        let profiles = ProfileStore.shared, sync = VortXSyncManager.shared, core = CoreBridge()
+        profiles.activeID = profile
+        sync.account = .init(id: accountID.uuidString.lowercased())
+        let viewer = PlaybackMutationTarget.native(.init(profileID: profile, credential: .init(scope: .account(accountID))))
+        core.viewer = viewer
+        var engine = AudioPresetControllerFixture()
+        func choices() -> [SavedPlayerAudioPreset.Choice] {
+            SavedPlayerAudioPreset.choices(viewer: core.viewer, core: core, defaults: defaults) { engine }
+        }
+        func item(_ intent: SavedPlayerAudioPreset.Intent) -> SavedPlayerAudioPreset.Choice {
+            choices().first { $0.intent == intent }!
+        }
+        let key = DeviceAudioPresetSlot.audioPresetPrefix + profile.uuidString
+        precondition(choices().isEmpty, "no device owner record cannot confer access")
+        defaults.set(accountID.uuidString.lowercased(), forKey: DevicePlaybackMemory.ownerKey)
+        precondition(!item(.save).enabled && defaults.object(forKey: key) == nil)
+        precondition(engine.setSessionAudioPreset(.night))
+        let staleSave = item(.save)
+        core.revision += 1
+        staleSave.perform()
+        precondition(defaults.object(forKey: key) == nil)
+        let save = item(.save)
+        engine.spdif = "ac3"
+        save.perform()
+        precondition(defaults.object(forKey: key) == nil && !item(.save).enabled)
+        engine.spdif = ""
+        save.perform()
+        precondition(defaults.string(forKey: key) == "night" && engine.calls.count == 1)
+        engine = AudioPresetControllerFixture()
+        let recall = item(.recall), forget = item(.forget)
+        precondition(engine.sessionAudioPreset.selected == .normal && engine.calls.isEmpty && recall.enabled,
+                     "reopening the player only offers recall")
+        engine.spdif = nil
+        recall.perform()
+        precondition(!item(.recall).enabled && engine.calls.isEmpty)
+        engine.spdif = ""
+        engine.loaded = false
+        recall.perform()
+        engine.loaded = true
+        profiles.needsPicker = true
+        recall.perform()
+        forget.perform()
+        profiles.needsPicker = false
+        profiles.pinChallenge = .init(id: profile)
+        recall.perform()
+        profiles.pinChallenge = nil
+        profiles.activeID = other
+        core.viewer = .native(.init(profileID: other, credential: .init(scope: .account(accountID))))
+        precondition(choices().allSatisfy { $0.intent == .save })
+        recall.perform()
+        forget.perform()
+        profiles.activeID = profile
+        core.viewer = viewer
+        core.revision += 1
+        recall.perform()
+        forget.perform()
+        precondition(engine.calls.isEmpty && defaults.string(forKey: key) == "night",
+                     "a held action cannot cross a picker, PIN or A to B to A")
+        let oldLoad = item(.recall)
+        engine.activeLoadToken = 2
+        oldLoad.perform()
+        let oldController = item(.recall)
+        let replaced = engine
+        engine = AudioPresetControllerFixture()
+        engine.activeLoadToken = 2
+        oldController.perform()
+        precondition(replaced.calls.isEmpty && engine.calls.isEmpty)
+        engine.statuses = [-1]
+        item(.recall).perform()
+        precondition(engine.sessionAudioPreset.selected == .normal && defaults.string(forKey: key) == "night")
+        item(.recall).perform()
+        precondition(engine.sessionAudioPreset.selected == .night && engine.calls.count == 2)
+        let staleForget = item(.forget)
+        precondition(engine.setSessionAudioPreset(.dialogue))
+        item(.save).perform()
+        staleForget.perform()
+        precondition(defaults.string(forKey: key) == "dialogue", "a stale clear cannot erase a replacement")
+        let heldForget = item(.forget)
+        defaults.set(DevicePlaybackMemory.signedOutOwner, forKey: DevicePlaybackMemory.ownerKey)
+        heldForget.perform()
+        precondition(choices().isEmpty && defaults.string(forKey: key) == "dialogue")
+        defaults.removeObject(forKey: key)
+        core.viewer = .native(.init(profileID: profile, credential: .init(scope: .signedOutDevice)))
+        precondition(choices().isEmpty, "the signed-in account has not yet left")
+        sync.account = nil
+        engine = AudioPresetControllerFixture()
+        precondition(engine.setSessionAudioPreset(.dialogue))
+        item(.save).perform()
+        let before = engine.calls
+        precondition(defaults.string(forKey: key) == "dialogue")
+        engine.spdif = "ac3"
+        item(.forget).perform()
+        precondition(defaults.object(forKey: key) == nil && engine.calls == before && engine.sessionAudioPreset.selected == .dialogue,
+                     "forget only clears local memory, even after the output changes")
+        for invalid in ["normal", "Night", "untrusted filter"] {
+            defaults.set(invalid, forKey: key)
+            precondition(choices().allSatisfy { $0.intent == .save })
+        }
+        print("PASS explicit saved audio preset, live output and load guards, viewer boundaries, stale actions and forget")
     }
 
     /// Today's recipes, byte for byte, are the table's recipes: same presets, order, labels and graphs.

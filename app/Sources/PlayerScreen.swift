@@ -14017,8 +14017,29 @@ struct PlayerScreen: View {
         if let message = engine?.sessionAudioPreset.message {
             rows.append(Row(label: Self.l10n(message), wraps: true, isEnabled: false))
         }
+        rows.append(contentsOf: savedAudioPresetRows)
         return rows
     }
+
+    private var savedAudioPresetRows: [Row] {
+        let viewer = playbackMutationTarget, session = playbackSessionID
+        let choices = SavedPlayerAudioPreset.choices(viewer: viewer, core: core) {
+            #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+            guard !googleCast.state.connecting, !googleCast.state.owned, !googleCast.state.suspended else { return nil }
+            #endif
+            guard !playbackExited, !switchingEpisode, !isTrailer, hasStartedPlaying,
+                  playbackSessionID == session, playbackMutationTarget == viewer,
+                  pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+                  let current = coordinator.player as? MPVMetalViewController,
+                  let load = current.activeLoadToken, assetSanityAttempt.isAccepted(owner: load) else { return nil }
+            return current
+        }.map { choice in
+            Row(label: choice.label, detail: choice.detail, wraps: true, isEnabled: choice.enabled) { choice.perform() }
+        }
+        guard !choices.isEmpty else { return [] }
+        return [Row(label: String(localized: "Saved preset · this device"), isHeader: true)] + choices
+    }
+
     private func rows(for p: Panel) -> [Row] {
         switch p {
         case .queue:

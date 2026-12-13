@@ -4147,8 +4147,28 @@ struct TVPlayerView: View {
             rows.append(OptionRow(accessibilityID: "audio.preset.status",
                                   label: Self.l10n(message), isEnabled: false))
         }
+        rows.append(contentsOf: savedAudioPresetRows)
         return rows
     }
+
+    private var savedAudioPresetRows: [OptionRow] {
+        let viewer = playbackMutationTarget, session = playbackSessionID
+        let choices = SavedPlayerAudioPreset.choices(viewer: viewer, core: core) {
+            guard !leftPlayback, !switchingEpisode, !isTrailer, hasStartedPlaying,
+                  playbackSessionID == session, playbackMutationTarget == viewer,
+                  pendingAdvance == nil, supersededAdvance == nil, !hasUncommittedIssuedMedia,
+                  let current = coordinator.player as? MPVMetalViewController,
+                  let load = current.activeLoadToken, assetSanityAttempt.isAccepted(owner: load) else { return nil }
+            return current
+        }.map { choice in
+            OptionRow(accessibilityID: "audio.preset.local.\(choice.intent.rawValue)",
+                      label: choice.label, detail: choice.detail, isEnabled: choice.enabled) { choice.perform() }
+        }
+        guard !choices.isEmpty else { return [] }
+        return [OptionRow(accessibilityID: "audio.preset.local.header",
+                          label: String(localized: "Saved preset · this device"), isHeader: true)] + choices
+    }
+
     /// Rows for the currently-open panel only, never mixed. Tracks are grouped by language; a "Settings"
     /// row drills into a dedicated sub-panel (sync / size / colour for subtitles, sync for audio).
     private var optionRows: [OptionRow] {
