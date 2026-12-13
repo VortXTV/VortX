@@ -9332,6 +9332,10 @@ struct PlayerScreen: View {
               canNextEpisode, let i = episodeIndex else { return }
         let nextID = allEpisodeRefs[i + 1].id
         let prepared = preparedEpisode?.meta.videoId == nextID ? preparedEpisode : nil
+        guard let held = prepared, held.debridRef == nil, preparedEpisodeSourceOwner?.isCurrent == true,
+              preparedEpisodeChoice == seriesStickyKey.map({ SeriesSourceSticky.currentSnapshot(for: $0) }),
+              let selection = EpisodePreparationSelection(held.stream),
+              selection.speculativeURL == held.url else { return }
         let finalEnabled = RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                              default: PreparedTransportPolicy.bakedDefault)
         let refreshes = prepared.map {
@@ -9465,8 +9469,7 @@ struct PlayerScreen: View {
             var rewarmOutcome: PreparedEpisodeRewarm?
             let result: PlayerEpisodeStream?
             if attempt.refreshesReadyValue {
-                // Same source only: a debrid value re-resolves its own ref, a raw torrent re-creates its own
-                // engine, and the same link gets the bounded warm. Add-on fetch and ranking never run here.
+                // A refresh cannot select another release or authorize provider work.
                 if let retained, let rewarm {
                     rewarmOutcome = await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
                         () async -> PreparedEpisodeRewarm in
@@ -9517,11 +9520,14 @@ struct PlayerScreen: View {
                     DiagnosticsLog.log("binge", "next prepare refresh rejected reason=identity target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence)")
                 }
             }
+            let completedAt = ProcessInfo.processInfo.systemUptime
             let completion = nextEpisodeAttemptPolicy.complete(
                 attempt,
-                succeeded: accepted && admitted,
-                now: ProcessInfo.processInfo.systemUptime
+                succeeded: accepted && admitted && completedAt < request.deadline,
+                now: completedAt
             )
+            // A late refusal cannot invalidate a retained value either.
+            if completedAt >= request.deadline { rewarmOutcome = nil }
             if case .rejectedTorrent? = rewarmOutcome {
                 nextEpisodeAttemptPolicy.retainedValueDied()
                 invalidatePreparedEpisode(reason: "raw torrent rewarm refused", resetAttemptPolicy: false)

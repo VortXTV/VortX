@@ -1379,7 +1379,9 @@ enum StreamRanking {
                                      sticky: (addon: String?, bingeGroup: String?)?,
                                      providerPenalty: (@Sendable (String) -> Bool)?,
                                      debridCachedHashes: Set<String>,
-                                     titleMatch: SourceTitleMatch.Target? = nil, titleMatchThreshold: Int = 0)
+                                     titleMatch: SourceTitleMatch.Target? = nil, titleMatchThreshold: Int = 0,
+                                     observeOrder: (([CoreStreamSourceGroup],
+                                         [(addon: String, groupID: String, stream: CoreStream)]) -> Void)? = nil)
         -> ([CoreStreamSourceGroup], CoreStream?, [String], [(label: String, stream: CoreStream)]) {
         let prefs = preferences.source
         let audio = canonicalAudioLanguagePreference(preferences.audioLanguages)
@@ -1422,7 +1424,9 @@ enum StreamRanking {
                     .first { $0.playableURL != nil && !$0.isYouTubeTrailer }
             }
         } else {
-            best = playablePairs(ranked).max { lhs, rhs in
+            let eligible = playablePairs(ranked)
+            observeOrder?(groups, eligible)
+            best = eligible.max { lhs, rhs in
                 (score(lhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
                     + releaseSink(lhs.stream, in: releases)

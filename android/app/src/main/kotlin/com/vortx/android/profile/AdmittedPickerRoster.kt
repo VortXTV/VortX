@@ -12,6 +12,16 @@ internal class AdmittedPickerRoster(
     val launchConfirmed: Boolean,
 ) {
     val needsSelection: Boolean get() = selectionPending || (profiles.size > 1 && !launchConfirmed)
+
+    // Each roster publication retires earlier comparisons, including a same-profile policy change.
+    // Only this opaque marker may outlive a publication in a detail screen.
+    private val comparisonIdentity = Any()
+
+    fun comparisonAccess(liveProfiles: List<UserProfile>, active: UserProfile?, needsPicker: Boolean,
+                         sourceProfileId: String): Any? = comparisonIdentity.takeIf {
+        !needsSelection && !needsPicker && profiles === liveProfiles &&
+            activeID == sourceProfileId && active?.id == activeID
+    }
 }
 
 /** Launch-local only. A persisted active profile is not a completed chooser handoff. */

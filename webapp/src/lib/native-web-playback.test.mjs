@@ -1,0 +1,434 @@
+import test, { afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
+
+// Exercise the real Detail, torrent lane, link parser and native player. All shell effects are local fakes.
+const fixture = globalThis.__nativeWeb = {};
+const mocks = {
+  "../lib/addon": `export const fetchMeta=async (_,type,id)=>({type,id,name:id,videos:type==="series"?
+    [1,2,3].map(episode=>({id:id+":1:"+episode,season:1,episode,title:"Part "+episode})):undefined});
+    export const fetchStreams=(_,type,id)=>{f.requests.push(id);return f.rows(id)};
+    export const fetchSimilar=async()=>[]; export const fetchSubtitles=async()=>[];`,
+  "../lib/player": `export const currentPlayToken=()=>f.token; export const setSkipSegments=()=>{};
+    export const close=()=>f.closePlayer();export const isPlayerOpen=()=>!f.player.classList.contains("hidden");
+    export const play=async(url,title,options)=>{f.token++;f.web.push({url,options});f.player.classList.remove("hidden");
+      f.player.innerHTML="<div>Web playback</div>";};`,
+  "../lib/profiles": `export const activeProfile=()=>f.profile;`,
+  "../lib/store": `export const cwPosition=()=>f.resume; export const cwProgress=()=>0;export const cwResumeId=()=>null;
+    export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
+    export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
+  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
+    export const updateSettings=()=>{};`,
+  "../lib/trailer": `export const resolveBackendTrailer=async()=>null;export const userTrailerLang=()=>"en";`,
+  "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
+  "./board": `export const posterCard=()=>"";`,
+};
+const tvMocks = {
+  "./player": mocks["../lib/player"] + "export const dismissPlayerSurface=()=>false;",
+  "./playerControls": "export const hidePlayerControls=()=>false;",
+};
+const nativeMocks = {
+  "./store": `export const captureProgressAdmission=()=>{const a=f.account;return ()=>a===f.account};
+    export const recordProgress=(item,t,d,admitted)=>{if(admitted())f.recorded.push(item.resumeId)};
+    export const cwPosition=()=>f.resume;`,
+  "./settings": `export const getSettings=()=>({timeLabelMode:"total",showClock:false});
+    export const onSettingsChange=()=>()=>{};export const updateSettings=()=>{};`,
+  "./dom": `export const el=()=>f.player;export const escapeHtml=String;`,
+};
+registerHooks({ resolve(specifier, context, next) {
+  const src = context.parentURL?.endsWith("/views/detail.ts") ? mocks[specifier] :
+    context.parentURL?.endsWith("/lib/tvnav.ts") ? tvMocks[specifier] :
+    context.parentURL?.endsWith("/lib/nativePlayer.ts") ? nativeMocks[specifier] : null;
+  if (src) return {url:"data:text/javascript,"+encodeURIComponent("const f=globalThis.__nativeWeb;"+src),shortCircuit:true};
+  if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+    return {url:new URL(specifier+".ts",context.parentURL).href,shortCircuit:true};
+  }
+  return next(specifier,context);
+} });
+globalThis.HTMLElement=class extends EventTarget {};
+const {document, FakeElement} = createFakeDom({Base:globalThis.HTMLElement});
+globalThis.document=document;
+globalThis.location={hash:"#/",href:"https://example.invalid/"};
+globalThis.history={replaceState(_s,_t,url){fixture.addresses.push(url);location.hash=url;}};
+const {openDetail,closeDetail,handleDetailClick}=await import("../views/detail.ts");
+const native=await import("./nativePlayer.ts");
+const desktop=await import("./desktop.ts");
+const torrent={name:"Release 1080p",infoHash:"a".repeat(40),fileIdx:1,behaviorHints:{bingeGroup:"edition"}};
+const direct={name:"Release 1080p",url:"https://media.invalid/a"};
+const rows=(stream=torrent)=>[{addonName:"A",transportUrl:"a",streams:[stream]}];
+const flush=()=>new Promise(resolve=>setImmediate(resolve));
+const timers=new Map();
+const real={setInterval,clearInterval,fetch: globalThis.fetch};
+const later=()=>{let release;const promise=new Promise(r=>{release=r});return {release,promise};};
+function element() {
+  const el=document.createElement("div");
+  document.body.appendChild(el);
+  return el;
+}
+async function open(hash="#/watch/series/tt9?s=1&e=1") {
+  location.hash=hash;
+  const series=hash.includes("series/");
+  await openDetail(fixture.detail,[],series?"series":"movie",series?"tt9":"tt5");
+  await flush();
+}
+async function setup(hash) {
+  const f=fixture;
+  Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
+    starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    progress:null,status:"playing",delayed:null,failed:false,stopped:false,pause:null});
+  f.player.classList.add("hidden");
+  f.closePlayer = () => {
+    if (desktop.nativePlaybackOwned()) native.releaseNative();
+    f.token++;
+    f.player.innerHTML = "";
+    f.player.classList.add("hidden");
+  };
+  globalThis.setInterval=(callback,delay)=>{timers.set(callback,delay);return callback;};
+  globalThis.clearInterval=id=>timers.delete(id);
+  globalThis.fetch=async (url,init)=>{
+    assert.match(String(url),/^http:\/\/127\.0\.0\.1:49152\/a{40}\/create$/);
+    assert.equal(init.method,"POST");return {ok:true};
+  };
+  globalThis.__TAURI__={core:{invoke:async(command,args)=>{
+    if(command==="server_base_url")return "http://127.0.0.1:49152";
+    if(command==="mpv_play"){f.starts.push(args.start);if(f.failed)throw new Error("fixture");}
+    if(command==="mpv_status")return {state:f.status};
+    if(command==="mpv_set_paused" && f.pause)await f.pause.promise;
+    if(command==="mpv_stop"&&f.delayed){f.stopped=true;await f.delayed.promise;}
+  }},event:{listen:async(_name,fn)=>{f.progress=fn;return()=>{if(f.progress===fn)f.progress=null;};}}};
+  assert.equal(await desktop.primeTorrentServer(),true);
+  await open(hash);
+  return f;
+}
+async function press(selector='[data-action="play-best"]') {
+  const button=fixture.detail.querySelector(selector);
+  assert.ok(button,selector);
+  await handleDetailClick(button);
+  await flush();
+}
+async function finish() {
+  const f=fixture;
+  f.progress({payload:{positionMs:98000,durationMs:100000}});
+  f.delayed=later();
+  f.status="idle";
+  const poll=[...timers.entries()].find(([,delay])=>delay===2000);
+  assert.ok(poll);
+  poll[0]();
+  await flush();
+  assert.ok(f.stopped);
+  assert.equal(desktop.nativePlaybackOwned(),false);
+  f.status="playing";
+}
+async function complete() {
+  fixture.delayed.release();
+  await flush();
+  await flush();
+}
+afterEach(async()=>{
+  fixture.delayed?.release();
+  closeDetail();
+  await native.closeNative();
+  fixture.player?.remove();fixture.detail?.remove();
+  timers.clear();
+  delete globalThis.__TAURI__;
+  Object.assign(globalThis,real);
+});
+
+test("the viewer's first desktop play spends even a short film link and later plays resume",async()=>{
+  const f=await setup("#/watch/movie/tt5?t=3&play=1");
+  assert.deepEqual(f.starts,[]);
+  assert.deepEqual(f.addresses,[]);
+  await press();
+  assert.deepEqual(f.starts,[3]);
+  assert.deepEqual(f.addresses,["#/detail/movie/tt5"]);
+  assert.doesNotMatch(f.detail.querySelector('[data-action="play-best"]').textContent,/Play from/);
+  await native.closeNative();await press();
+  assert.deepEqual(f.starts,[3,75]);
+});
+test("selecting a desktop source row spends the offer for that episode once",async()=>{
+  const f=await setup("#/watch/series/tt9?s=1&e=1&t=94");
+  await press('[data-action="toggle-sources"]');
+  await press('[data-action="play-stream"]');
+  assert.deepEqual(f.starts,[94]);
+  assert.deepEqual(f.addresses,["#/watch/series/tt9?s=1&e=1"]);
+});
+test("without a time the ordinary five-second resume threshold remains",async()=>{
+  const f=await setup("#/detail/movie/tt5"); f.resume=5;
+  await press();assert.deepEqual(f.starts,[null]);assert.deepEqual(f.addresses,[]);
+});
+test("another episode keeps the offer and natural rollover discards its time",async()=>{
+  const f=await setup("#/watch/series/tt9?s=1&e=2&t=99");
+  await press('[data-action="close-episode"]');
+  await press('[data-action="open-episode"][data-video-id="tt9:1:1"]');
+  await press();assert.deepEqual(f.starts,[75]);assert.deepEqual(f.addresses,[]);
+  await finish();await complete();
+  assert.deepEqual(f.starts,[75,75]);
+  assert.deepEqual(f.addresses,["#/watch/series/tt9?s=1&e=2"]);
+});
+test("an awaited native close cannot erase a replacement web overlay",async()=>{
+  const f=await setup(); await press(); f.delayed=later();
+  const closing=native.closeNative();
+  await flush();assert.ok(f.stopped);
+  f.token++;f.player.classList.remove("hidden");f.player.innerHTML="<div>New web session</div>";
+  await complete();await closing;
+  assert.equal(f.player.textContent,"New web session");
+  assert.equal(f.player.classList.contains("hidden"),false);
+});
+test("a web takeover during an awaited finish revokes next even when transport is idle",async()=>{
+  const f=await setup();await press();await finish();
+  f.token++;f.player.classList.remove("hidden");f.player.innerHTML="<div>Web takeover</div>";
+  await complete();
+  assert.deepEqual(f.requests,["tt9:1:1"]);
+  assert.equal(f.player.textContent,"Web takeover");
+});
+test("a new native generation retains both its overlay and right to advance",async()=>{
+  const f=await setup();await press();await finish();
+  const replacement=native.playNative(torrent,"New native session");
+  await complete();await replacement;
+  assert.deepEqual(f.requests,["tt9:1:1"]);
+  assert.match(f.player.textContent,/New native session/);
+});
+test("a delayed finish cannot treat a reopened detail page as the old owner",async()=>{
+  const f=await setup();await press();await finish();
+  closeDetail();await open();await complete();
+  assert.deepEqual(f.requests,["tt9:1:1","tt9:1:1"]);
+  assert.deepEqual(f.starts,[75]);
+});
+test("account replacement before stop completion cannot launch next",async()=>{
+  const f=await setup();await press();await finish();f.account++;
+  await complete();assert.deepEqual(f.requests,["tt9:1:1"]);
+});
+for (const selected of ["tt9:1:3", "tt9:1:1"]) {
+  test("a delayed finish respects a fresh episode selection of " + selected, async () => {
+    const f = await setup();
+    await press();
+    await finish();
+    await press('[data-action="close-episode"]');
+    await press('[data-action="open-episode"][data-video-id="' + selected + '"]');
+    await complete();
+    assert.deepEqual(f.requests, ["tt9:1:1", selected]);
+    assert.deepEqual(f.starts, [75]);
+  });
+}
+test("a delayed finish cannot play behind the viewer's badge chooser", async () => {
+  const f = await setup();
+  await press();
+  await finish();
+  globalThis.window = new EventTarget();
+  globalThis.HTMLDialogElement = FakeElement;
+  document.querySelector = selector => document.body.querySelector(selector);
+  FakeElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  FakeElement.prototype.close = function () { this.removeAttribute("open"); };
+  try {
+    await press('[data-action="toggle-sources"]');
+    const chooser = document.getElementById("source-badge-chooser");
+    assert.ok(chooser);
+    await complete();
+    assert.deepEqual(f.requests, ["tt9:1:1"]);
+    assert.deepEqual(f.starts, [75]);
+    assert.equal(document.getElementById("source-badge-chooser"), chooser);
+  } finally {
+    closeDetail();
+    delete FakeElement.prototype.showModal;
+    delete FakeElement.prototype.close;
+    delete document.querySelector;
+    delete globalThis.HTMLDialogElement;
+    delete globalThis.window;
+  }
+});
+
+test("a later native play revokes an in-flight manual Next lookup",async()=>{
+  const f=await setup();await press();
+  const lookup=later(); f.rows=()=>lookup.promise;
+  f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+  await flush();assert.deepEqual(f.requests,["tt9:1:1","tt9:1:2"]);
+  await native.playNative(torrent,"Replacement");
+  lookup.release(rows());await flush();
+  assert.equal(f.starts.length,2);
+  assert.match(f.player.textContent,/Replacement/);
+});
+test("a raw torrent cannot follow a direct source automatically",async()=>{
+  const f=await setup(); f.rows=async id=>rows(id.endsWith(":1")?direct:torrent);
+  await open();await press();
+  assert.equal(f.web.length,1);
+  f.web[0].options.onSourceOutcome(direct.url,{kind:"played",width:1920,height:1080});
+  f.web[0].options.onNextEpisode();await flush();
+  assert.deepEqual(f.starts,[]);
+  assert.equal(f.web.length,1);
+});
+
+test("the current manual Next still advances exactly one episode",async()=>{
+  const f=await setup();await press();
+  f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+  await flush();await flush();
+  assert.deepEqual(f.requests,["tt9:1:1","tt9:1:2"]);
+  assert.deepEqual(f.starts,[75,75]);
+});
+
+for (const action of ["finish", "close", "replace"]) {
+  test("a pending manual Next survives only its own natural stop: " + action, async () => {
+    const f = await setup();
+    await press();
+    const lookup = later();
+    f.rows = () => lookup.promise;
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"]);
+    await finish();
+    await complete();
+    if (action === "close") await native.closeNative();
+    if (action === "replace") await native.playNative(torrent, "Replacement");
+    lookup.release(rows());
+    await flush();
+    await flush();
+    assert.deepEqual(f.requests, ["tt9:1:1", "tt9:1:2"], "only one lookup for episode two");
+    if (action === "replace") {
+      assert.deepEqual(f.starts, [75, null]);
+      assert.match(f.player.textContent, /Replacement/);
+    } else {
+      assert.deepEqual(f.starts, action === "finish" ? [75, 75] : [75]);
+    }
+  });
+}
+
+test("a pending manual Next is cancelled on a profile rebind",async()=>{
+  const f=await setup();await press();
+  const lookup=later(); f.rows=()=>lookup.promise;
+  f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+  await flush();
+  f.profile={id:"A",nativeBinding:"new"};
+  lookup.release(rows());await flush();
+  assert.deepEqual(f.starts,[75]);
+  assert.equal(!!f.detail.querySelector('[data-action="play-best"]'),false,"retired rows stay unpublished");
+});
+test("a profile becoming restricted before completion cancels Next",async()=>{
+  const f=await setup();await press();await finish();f.profile={...f.profile,restricted:true};
+  await complete();assert.deepEqual(f.requests,["tt9:1:1"]);
+});
+test("a failed native start cannot claim Next",async()=>{
+  const f=await setup(); f.failed=true;await press();
+  f.player.onclick?.({target:f.player.querySelector('[data-native-action="next"]')});
+  await flush();
+  assert.deepEqual(f.requests,["tt9:1:1"]);
+});
+
+test("an HTTP play with no first frame cannot roll into a raw torrent", async () => {
+  const f = await setup();
+  f.rows = async id => rows(id.endsWith(":1") ? direct : torrent);
+  await open();
+  await press();
+  assert.equal(f.web.length, 1);
+  f.web[0].options.onNextEpisode();
+  await flush();
+  assert.deepEqual(f.starts, []);
+  assert.ok(f.detail.querySelector('[data-action="play-stream"]'), "the viewer can still pick a row");
+});
+
+for (const changed of ["add-on", "release"]) {
+  test("native rollover holds a raw torrent after a change of " + changed, async () => {
+    const f = await setup();
+    await press();
+    f.rows = async () => changed === "add-on"
+      ? [{ ...rows()[0], transportUrl: "other" }]
+      : rows({ ...torrent, behaviorHints: { bingeGroup: "other" } });
+    await finish();
+    await complete();
+    assert.deepEqual(f.starts, [75]);
+    assert.ok(f.detail.querySelector('[data-action="play-stream"]'));
+    await press('[data-action="play-stream"]');
+    assert.deepEqual(f.starts, [75, 75], "an explicit choice can re-anchor the series");
+  });
+}
+
+for (const [label, bingeGroup] of [["missing", undefined], ["blank", "   "], ["numeric", 7]]) {
+  test("a " + label + " release ID cannot authorise automatic torrent continuation", async () => {
+    const f = await setup();
+    f.rows = async () => rows({ ...torrent, behaviorHints: { bingeGroup } });
+    await open();
+    await press();
+    await finish();
+    await complete();
+    assert.deepEqual(f.starts, [75]);
+    assert.ok(f.detail.querySelector('[data-action="play-stream"]'), "explicit selection remains available");
+  });
+}
+
+test("retiring Detail cancels a pending next-episode lookup", async () => {
+  const f = await setup();
+  await press();
+  const lookup = later();
+  f.rows = () => lookup.promise;
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="next"]') });
+  await flush();
+  closeDetail();
+  lookup.release(rows());
+  await flush();
+  assert.deepEqual(f.starts, [75]);
+});
+
+test("a Kids transition cancels a delayed completion", async () => {
+  const f = await setup();
+  await press();
+  await finish();
+  f.profile = { ...f.profile, kids: true };
+  await complete();
+  assert.deepEqual(f.requests, ["tt9:1:1"]);
+});
+
+test("a delayed pause acknowledgement cannot touch a replacement overlay", async () => {
+  const f = await setup();
+  await press();
+  f.pause = later();
+  f.player.onclick({ target: f.player.querySelector('[data-native-action="pause"]') });
+  await flush();
+  await native.playNative(torrent, "New player");
+  const replacement = f.player.querySelector('[data-native-action="pause"]');
+  replacement.textContent = "New control";
+  f.pause.release();
+  await flush();
+  assert.equal(replacement.textContent, "New control");
+});
+
+for (const input of ["desktop", "TV"]) {
+  test(input + " Enter held from Next cannot accept another provider's torrent", async t => {
+    const f = await setup();
+    if (input === "TV") {
+      globalThis.window = Object.assign(new EventTarget(), { webOS: {} });
+      globalThis.MutationObserver = class { observe() {} };
+      globalThis.requestAnimationFrame = () => 0;
+      t.after(() => {
+        document.documentElement.classList.remove("tv");
+        delete globalThis.window;
+        delete globalThis.MutationObserver;
+        delete globalThis.requestAnimationFrame;
+      });
+      f.detail.id = "detail-host";
+      f.detail.classList.add("active");
+      const { initTvPlatform } = await import("./tvnav.ts");
+      initTvPlatform();
+      assert.ok(document.documentElement.classList.contains("tv"));
+    }
+    f.player.addEventListener("click", event => f.player.onclick?.(event));
+    f.detail.addEventListener("click", event => void handleDetailClick(event.target));
+    // Model the button's default Enter activation only when the keydown wasn't consumed.
+    const enter = async repeat => {
+      const button = document.activeElement;
+      assert.equal(button.tagName, "BUTTON");
+      if (button.dispatchEvent(keydown("Enter", { repeat }))) button.click();
+      await flush();
+      await flush();
+    };
+    await press();
+    f.rows = async () => [{ ...rows()[0], transportUrl: "other" }];
+    f.player.querySelector('[data-native-action="next"]').focus();
+    await enter(false);
+    assert.equal(document.activeElement.dataset.action, "play-stream");
+    assert.equal(document.activeElement.dataset.base, "other");
+    assert.deepEqual(f.starts, [75]);
+    await enter(true);
+    assert.deepEqual(f.starts, [75], "holding Next must not accept a different provider");
+    await enter(false);
+    assert.deepEqual(f.starts, [75, 75], "a fresh press can choose that source");
+  });
+}

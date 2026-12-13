@@ -19,6 +19,7 @@ import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
 import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
 import com.vortx.android.engine.SourceListModel
+import com.vortx.android.engine.VortxRankingShadow
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.engine.withBingeTransport
@@ -50,6 +51,7 @@ import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlayerSourceSwitchResolution
 import com.vortx.android.player.warm.PreparedTransportPolicy
+import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.trailer.TrailerCoordinator
@@ -608,6 +610,14 @@ class DetailViewModel(
     }
     private val trackPrefs = TrackPreferencesStore(app)
     private val sourceRequestFence = SourceRequestFence(sourceSticky.currentProfileId())
+    private var comparisonAccess: Pair<Long, Any>? = null
+
+    private fun currentComparisonAccess(token: SourceRequestFence.Token): Any? {
+        if (!VortxRankingShadow.shared.enabled()) return null
+        val store = ProfileStore.sharedOrNull() ?: return null
+        return store.pickerRoster.value?.comparisonAccess(store.profiles, store.active, store.needsPicker, token.profileId)
+    }
+
     private val sourcePublicationBridge = SourceIndexPublicationBridge(repo::isSourcePoolPublicationCurrent)
     private val sourceSwitchCommitGate = PlayerSourceSwitchCommitGate()
     private var sourceLoadJob: Job? = null
@@ -878,10 +888,12 @@ class DetailViewModel(
     private val warmNextLock = Any()
     private var warmNextGeneration = 0L
     private val preparedEpisodeSlot = PreparedEpisodeSlot<PreparedEpisodeAuthority>(::isCurrentWarmNextCapture,
-        // Probe a prepared link only for the engine that can open its final URL (libmpv), and only while the
-        // remote switch is on; the Play flavor has no such engine and never probes.
+        // Keep local staging available. Neither the engine nor a remote switch can authorize a media read.
+        warmTorrent = { false },
         transportUserAgent = {
-            com.vortx.android.player.MpvEngineFactory.transportUserAgent.takeIf { finalTransportEnabled() }
+            com.vortx.android.player.MpvEngineFactory.transportUserAgent.takeIf {
+                SourceWarmer.canReadMediaBeforePlay && finalTransportEnabled()
+            }
         })
 
     private fun finalTransportEnabled(): Boolean =
@@ -976,7 +988,22 @@ class DetailViewModel(
                     ) &&
                     sourceRequestFence.accepts(token, sourceSticky.currentProfileId())
                 ) {
-                    _streams.value = UiState.Success(sourcePublicationBridge.visibleGroups(token, st.groups))
+                    val visible = sourcePublicationBridge.visibleGroups(token, st.groups)
+                    _streams.value = UiState.Success(visible)
+                    val access = comparisonAccess
+                    if (visible === st.groups && access != null && access.first == token.generation) {
+                        // StateFlow keeps its existing instance when the immediate paint was already equal.
+                        val shown = _streams.value
+                        sourceModel.comparePublishedOrder(st) {
+                            sourcesReady && _streams.value === shown && isRouteAdmissionCurrent() &&
+                                currentComparisonAccess(token) === access.second &&
+                                sourceRequestFence.accepts(token, sourceSticky.currentProfileId()) &&
+                                acceptsDetailSourceSelection(
+                                    DetailSourceSelectionRevision(st.requestGeneration, _sourceAudioLanguageHint.value),
+                                    sourceSelectionRevision,
+                                ) && sourcePublicationBridge.visibleGroups(token, st.groups) === st.groups
+                        }
+                    }
                 }
             }
         }
@@ -1152,6 +1179,8 @@ class DetailViewModel(
         } else {
             sourceRequestFence.begin(profileId, episodeId)
         }
+        // Bind only a fresh load. A re-rank, restored context or prepared handoff cannot re-authorize old rows.
+        comparisonAccess = currentComparisonAccess(token)?.let { token.generation to it }
         sourcePublicationBridge.clear()
         sourceSelectionRevision = DetailSourceSelectionRevision(token.generation, _sourceAudioLanguageHint.value)
         // Install the witness before launch: an immediate cached source update may not suspend.
@@ -2957,6 +2986,7 @@ class DetailViewModel(
      * [holdMs] more. The slot keeps the value and its lease: the copy carries no lease and is never played.
      */
     fun preparedNextForPrefetch(episodeId: String, holdMs: Long): Playable? {
+        if (!SourceWarmer.canReadMediaBeforePlay) return null
         if (type != MediaType.SERIES) return null
         val peek = preparedEpisodeSlot.peekSettled(episodeId, holdMs) ?: return null
         if (!admitsPreparedEpisode(peek.episode, bingePreference())) return null
@@ -2978,6 +3008,7 @@ class DetailViewModel(
 
     /** Warms the prepared next episode again in place: never a new preparation, a new resolve or a debrid link. */
     suspend fun rewarmPreparedNextEpisode(episodeId: String): Boolean {
+        if (!SourceWarmer.canReadMediaBeforePlay) return false
         if (type != MediaType.SERIES) return false
         currentCoroutineContext().ensureActive()
         return preparedEpisodeSlot.rewarm(episodeId)
@@ -3038,6 +3069,7 @@ class DetailViewModel(
                         continuity = continuity, binge = binge, pin = pin, sticky = sticky,
                         providerPenalty = { it in unhealthy }, prefs = prefs,
                         keepInstantSource = instantOnly, automaticBinge = true)
+                        ?.takeIf(SourceWarmer::canStageLocally)
                 }, timeoutMs = attemptTimeoutMs,
                     selectionTimeoutMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs),
                     admitResolved = { !instantOnly || !it.isTorrent },

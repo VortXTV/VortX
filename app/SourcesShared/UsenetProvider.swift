@@ -314,7 +314,12 @@ enum UsenetLocalResolver {
             func create(_ chosen: UsenetNodeClient.Selection) async throws -> UsenetNodeClient.CreatedStream {
                 try await UsenetNodeClient.createStream(
                     endpoint: endpoint, nzbURLs: validNZBs, servers: attempt.servers, session: session, timeout: requestTimeout,
-                    selection: chosen, onRelease: hearRelease, ownerIsCurrent: ownerIsCurrent
+                    selection: chosen, onRelease: hearRelease,
+                    segmentHealth: .init(enabled: {
+                        RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: false)
+                    }, warn: { count in
+                        DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count)")
+                    }), ownerIsCurrent: ownerIsCurrent
                 )
             }
             do {

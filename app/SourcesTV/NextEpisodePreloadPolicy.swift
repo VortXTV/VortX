@@ -77,13 +77,6 @@ struct NextEpisodePreloadPolicy: Equatable {
         NextEpisodePreparationBudget.requestTimeout(addon: addon, wantedAddon: wantedAddon)
     }
 
-    /// NZBs are resolved by NNTP/cloud, not by a torrent info-hash cache. The caller still owns the
-    /// absolute preparation deadline; admitting an NZB must not remove the uncached-torrent gate.
-    static func shouldResolveCandidate(hasDirectURL: Bool, isUsenet: Bool,
-                                       hasCachedEpisodeTorrent: Bool) -> Bool {
-        hasDirectURL || isUsenet || hasCachedEpisodeTorrent
-    }
-
     private(set) var target: Target?
     private(set) var activeAttempt: Attempt?
     private(set) var ready = false
@@ -147,7 +140,7 @@ struct NextEpisodePreloadPolicy: Equatable {
     mutating func complete(_ attempt: Attempt, success: Bool, now: TimeInterval) -> Completion {
         guard target == attempt.target, activeAttempt == attempt else { return .stale }
         activeAttempt = nil
-        if success {
+        if success, now < attempt.deadline {
             ready = true
             nextRetryAt = nil
             return .ready

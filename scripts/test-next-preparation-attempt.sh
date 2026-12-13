@@ -44,7 +44,7 @@ git show f9c45518b:app/SourcesiOS/iOSNextEpisodePreparer.swift \
   >"$baseline_source"
 
 printf '%s\n' '--- baseline negative control (f9c45518b) ---'
-compile "$test_dir/baseline" "$baseline_source" "${shared_sources[@]}" "$test_source"
+compile "$test_dir/baseline" -D PREPARATION_OWNERSHIP_BASELINE "$baseline_source" "${shared_sources[@]}" "$test_source"
 if run_test "$test_dir/baseline"; then
   printf '%s\n' 'FAIL baseline unexpectedly passed the held-cancellation race'
   exit 1
@@ -57,6 +57,6 @@ fi
 printf '%s\n' 'PASS baseline fails the ownership regression as expected'
 
 printf '%s\n' '--- current production implementation ---'
-compile "$test_dir/current" "$owner_source" "$current_source" "${shared_sources[@]}" "$test_source"
+compile "$test_dir/current" "$owner_source" "$current_source" app/SourcesShared/EpisodePreparationSelection.swift "${shared_sources[@]}" "$test_source"
 run_test "$test_dir/current"
 printf 'Receipts: %s\n' "$test_dir"

@@ -277,6 +277,15 @@ struct RemoteConfigData: Decodable {
         // (BingePrefetchConfig.bakedDefault); a remote value turns it on or off per fleet without a build.
         // Android reads its own key (bingePrefetchHandoffAndroid), so this one never turns it on.
         let bingePrefetchHandoff: Bool?
+        // A malformed optional switch must not discard unrelated updates or a master shutdown.
+        struct OptionalSwitch: Decodable {
+            let value: Bool?
+            init(from decoder: Decoder) {
+                value = try? decoder.singleValueContainer().decode(Bool.self)
+            }
+        }
+        let sourceOrderComparison: OptionalSwitch?
+        let usenetSegmentHealth: OptionalSwitch?
         // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
         // Settings); a remote false stops it on every Apple TV without a build. Android reads the same key.
         let ambientScreen: Bool?
@@ -1110,6 +1119,8 @@ actor RemoteConfig {
             put("topShelfSpotlight", f.topShelfSpotlight)
             put("bingeFinalTransport", f.bingeFinalTransport)
             put("bingePrefetchHandoff", f.bingePrefetchHandoff)
+            put("sourceOrderComparison", f.sourceOrderComparison?.value)
+            put("usenetSegmentHealth", f.usenetSegmentHealth?.value)
             put("ambientScreen", f.ambientScreen)
         }
 
