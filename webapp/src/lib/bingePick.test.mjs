@@ -16,7 +16,7 @@ registerHooks({ resolve(specifier, context, next) {
 } });
 
 const { admittedGroups, bingePick, reanchor, sourceAnchor } = await import("./bingePick.ts");
-const { pickPreferred } = await import("./streamRanking.ts");
+const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
 
@@ -37,6 +37,17 @@ test("the watched installation and release are checked before the highest score"
     group("a", row("A 2160p BluRay", { behaviorHints: { bingeGroup: "another" } }), row("A 1080p WEB-DL")),
   ];
   assert.equal(pick(groups), "A 1080p WEB-DL");
+});
+
+test("the Instant filter retains a title word and explicit provider evidence for the next episode", () => {
+  for (const prefix of ["", "⚡ ", "(Instant RD) "]) {
+    const extra = prefix ? { infoHash: "a".repeat(40), fileIdx: 0 } : {};
+    const anchor = reanchor(proof(row(prefix + "Pilot 1080p", extra)), 1920, 1080);
+    const next = row(prefix + "The Waiting Game 1080p", prefix ? { ...extra, fileIdx: 1 } : extra);
+    const [allowed] = applyStreamFilters([{ transportUrl: "a", addonName: "Same name", streams: [next] }],
+      { hideWords: "", requireWords: "", safetyFilter: "off", instantOnly: true });
+    assert.equal(pick([group("a", ...(allowed?.streams ?? []))], anchor), next.name);
+  }
 });
 
 test("a different release on the same installation is manual only", () => {

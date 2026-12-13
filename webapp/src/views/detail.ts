@@ -90,7 +90,7 @@ interface DetailState {
   sourcePage: number;
   sourceSearch: SourceSearchQuery;
   renderedSources?: SourceListSnapshot;
-  presentations: WeakMap<Stream, { language: string; row: SourceRowFacts; summary: SourceRowFacts }>;
+  presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
   renderedVariants?: Stream[];
   sourcesCurrent?: () => boolean;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
@@ -1149,7 +1149,7 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   const rows = page.rows.map(({ group, stream, index: at }) => {
     const filtered = kept !== null && !kept.has(stream);
     const facts = presentation(owner, stream, language);
-    if (!filtered) snapshot.preview ??= facts.summary;
+    if (!filtered) snapshot.preview ??= facts.row;
     return streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint);
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
@@ -1176,7 +1176,7 @@ function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, r
     drawn?.quality ?? facts.quality ?? "",
     addon,
     isTorrent(stream) ? "Torrent" : "",
-    facts.showsCached ? "Cached" : "",
+    facts.linkLabel ?? "",
     release ?? "",
     hiddenByFilter ? "Hidden by your filters" : "",
     drawn?.speech ?? spokenRowFacts(facts),
@@ -1192,17 +1192,16 @@ function torrentMovie(owner: DetailState | null) {
 }
 
 // Cache only within this Detail. Sorting, previews and the playing source share the same parse.
-// The list's historical Cached shortcut includes plain links, so never repeat it as a reported fact.
 function presentation(owner: DetailState, stream: Stream, language: string) {
   const prior = owner.presentations.get(stream);
   if (prior?.language === language) return prior;
   const row = rowFacts(stream, language, { movie: torrentMovie(owner) });
-  const value = { language, row, summary: row.showsCached ? { ...row, showsCached: false } : row };
+  const value = { language, row };
   owner.presentations.set(stream, value);
   return value;
 }
 
-/** One source row: quality, add-on, TORRENT and cached pills, the remembered usenet release, Filtered when the
+/** One source row: quality, add-on, TORRENT and link pills, the remembered usenet release, Filtered when the
  *  Streams settings would hide it, then range and audio (or a plain junk word), a quiet facts line, and the
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
@@ -1211,7 +1210,7 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
-  const cached = facts.showsCached ? `<span class="qtag qtag-cached">Cached</span>` : "";
+  const link = facts.linkLabel ? `<span class="qtag">${escapeHtml(facts.linkLabel)}</span>` : "";
   // What this browser remembers about a usenet link: "Unavailable" (listed last) or "Played fine".
   const releaseText = releaseLabel(stream, shownReleases());
   const release = releaseText
@@ -1224,13 +1223,13 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
   const label = stream.name || stream.title;
   const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
   const desc = stream.description && !brief ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
-  const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, release + filtered) : undefined;
+  const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, link + release + filtered) : undefined;
   const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter, drawn));
   return `
     <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${spoken}">
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text${drawn ? " sb-row" : ""}">
-        <span class="stream-meta">${drawn?.meta ?? quality + badge + torrentBadge + cached + release + filtered + pills}</span>
+        <span class="stream-meta">${drawn?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}</span>
         ${drawn?.factsLine ?? factsLine}${name}${desc}
       </span>
     </button>`;
@@ -1607,7 +1606,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     sourcePresentation: owner && !kids ? url => {
       const selected = byUrl.get(url);
       if (!selected || !sourcesCurrent(owner) || !current() || (getSettings().audioLang ?? "") !== audio) return null;
-      return presentation(owner, selected, rowViewerLanguage(audio)).summary;
+      return presentation(owner, selected, rowViewerLanguage(audio)).row;
     } : undefined,
     continuity: owner ? {
       current, minimumHeight: minimum?.height ?? null, minimumFloor: minimum?.floor ?? null, automatic,

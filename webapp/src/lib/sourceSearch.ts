@@ -105,13 +105,12 @@ export function sourceSearchWords(texts: readonly string[]): SourceSearchDocumen
 /** The parsed facts a row adds: the quality label (Other adds nothing) and the flavour tags. */
 export function sourceSearchFacts(stream: Stream): string[] {
   const label = qualityLabel(stream);
-  return [...(label === "Other" ? [] : [label]), ...flavorTags(stream)];
+  return [...(label === "Other" ? [] : [label]), ...flavorTags(stream).filter(tag => tag !== "Cached")];
 }
 
 /** The row's add-on name, release text and parsed facts. */
 export function sourceSearchDocument(addon: string, stream: Stream, facts: readonly string[] = sourceSearchFacts(stream)): SourceSearchDocument {
-  const description = stream.description ?? stream.title ?? "";
-  return sourceSearchWords([addon, stream.name ?? "", description, stream.behaviorHints?.filename ?? "", ...facts]);
+  return sourceSearchWords([addon, stream.name ?? "", stream.title ?? "", stream.description ?? "", stream.behaviorHints?.filename ?? "", ...facts]);
 }
 
 /**

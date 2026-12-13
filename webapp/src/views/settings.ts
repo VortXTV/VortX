@@ -486,7 +486,8 @@ function streamsSection(s: Settings): string {
       patternsFollowAccount ? "Follows your VortX account, so your words mean the same on every device. Change it in the VortX app." : undefined) +
     row("Prefer words", textField("prefer-words", "prefer", s.preferKeywords, "remux, imax", "Prefer words"),
       "Sources with any of these words move up within their type. They are never hidden.") +
-    row("Instant sources only", toggle("toggle-instant", s.instantOnly)) +
+    row("Instant sources only", toggle("toggle-instant", s.instantOnly),
+      "Includes web links and links an add-on marks as instant. A link alone cannot confirm what is cached in your account.") +
     row("Hide dead torrents", toggle("toggle-dead", s.hideDeadTorrents)) +
     row("HDR sources only", toggle("toggle-hdr", s.hdrOnly)) +
     row("Hide AV1 sources", toggle("toggle-av1", s.hideAV1)) +
