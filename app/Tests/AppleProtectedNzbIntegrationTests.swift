@@ -58,6 +58,12 @@ enum MobileProbe {
         var launches = 0, stops = 0, retires = 0, forgotten = 0
         var routes: [String] = [], operations: [String] = [], cancels: [String] = []
         var replies: [Int] = []
+        var capability: String?
+        var gap: String?
+        var structural = #"{"missingParts":3}"#
+        var eligibility: [String]?
+        var accountCount = 0
+        var requestedHealth = false
         var linked = true, loseStop = false, held = "", active = false
         var pause = "", abandoned = 0, dropCancels = 0
     }
@@ -90,7 +96,11 @@ enum MobileProbe {
                 precondition((input["serverHome"] as! String).hasPrefix(ProcessInfo.processInfo.environment["VORTX_TEST_NATIVE_CACHES"]!))
                 state.withLock { precondition(!$0.active); $0.launches += 1; $0.active = true }
                 input["serverHome"] = "fixture"
-                return abi.answer(json(input), body)
+                let started = abi.answer(json(input), body)
+                guard let version = snapshot.capability else { return started }
+                let ack = String(decoding: started!, as: UTF8.self)
+                return Data(ack.replacingOccurrences(of: #""capabilities":{"#,
+                    with: #""capabilities":{"selectedGapBytes":\#(version),"savedProviderEligibility":\#(version),"#).utf8)
             }
             if op == "stop" {
                 let lost = state.withLock { s in
@@ -133,7 +143,17 @@ enum MobileProbe {
                 let route = input["route"] as! String
                 let id = payload["operationId"] as! String
                 precondition(submitted.withLock { $0.insert(id).inserted })
+                let policy = payload["savedProviderEligibility"] as? [String: Any]
+                if let policy {
+                    precondition(route == "saved" && policy.count == 2 && policy["version"] as? Int == 1)
+                }
+                let ordinals = policy?["byOrdinal"] as? [String]
+                let health = payload["segmentHealth"] as? Bool == true
+                let count = (payload["servers"] as? [String])?.count ?? 0
                 let status = state.withLock { s in
+                    s.eligibility = ordinals
+                    s.requestedHealth = health
+                    s.accountCount = count
                     s.routes.append(route)
                     s.operations.append(id)
                     return s.replies.isEmpty ? 200 : s.replies.removeFirst()
@@ -141,6 +161,9 @@ enum MobileProbe {
                 if status == 0 { return nil }
                 if status == 202 { return json(["kind": "pending", "ticket": Fixture.ticket]) }
                 if status == 200 {
+                    if let gap = snapshot.gap {
+                        return Data(#"{"kind":"reply","status":200,"body":{"key":"\#(Fixture.key)","segmentHealth":\#(snapshot.structural),"selectedGapBytes":\#(gap)}}"#.utf8)
+                    }
                     return json(["kind": "reply", "status": 200, "body": ["key": Fixture.key]])
                 }
                 return json(["kind": "reply", "status": status,
@@ -159,6 +182,114 @@ enum EmbeddedNzbIntegration {
             try await Task.sleep(for: .milliseconds(2))
         }
         preconditionFailure("lifecycle deadline")
+    }
+
+    static func usageChecks(saved: UsenetProviderServer, addon: FixtureStream) async throws {
+        func restricted(_ value: String) throws -> UsenetProviderServer {
+            var row = try JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as! [String: Any]
+            row["id"] = UUID().uuidString
+            row["automaticUse"] = value
+            return try JSONDecoder().decode(UsenetProviderServer.self, from: JSONSerialization.data(withJSONObject: row))
+        }
+        let blocked = try restricted("blocked")
+        let metered = try restricted("metered")
+        var disabled = saved
+        disabled.enabled = false
+        var updated = saved
+        updated.usage = .metered
+        let capture = CredentialScopeRegistry.shared.capture()
+        precondition(UsenetProviderStore.save(.init(servers: [blocked, updated]), ownerCapture: capture))
+        guard case .value(let raw) = Keychain.confirmedString("fixture") else { fatalError("save") }
+        let encoded = UsenetProviderServerList.decode(Data(raw.utf8))
+        precondition(encoded?.version == 3 && encoded?.enabledServers.map(\.usage) == [.blocked, .metered])
+        var ordinaryRows = encoded!.servers
+        for index in ordinaryRows.indices { ordinaryRows[index].usage = .unmetered }
+        Keychain.deny(true)
+        precondition(!UsenetProviderStore.save(.init(servers: ordinaryRows), ownerCapture: capture))
+        Keychain.deny(false)
+        guard case .value(let retained) = Keychain.confirmedString("fixture") else { fatalError("lost accounts") }
+        precondition(retained == raw, "a failed edit erased the restricted accounts")
+        precondition(UsenetProviderStore.save(.init(servers: ordinaryRows), ownerCapture: capture))
+        guard case .value(let restored) = Keychain.confirmedString("fixture") else { fatalError("restore") }
+        let compatible = UsenetProviderServerList.decode(Data(restored.utf8))
+        precondition(compatible?.version == 2 && compatible?.servers == ordinaryRows)
+        precondition(UsenetProviderStore.clear(ownerCapture: capture))
+        let mixed = CoordinatorFixture(savedServers: [blocked, disabled, saved, metered])
+        let ordinary = CoordinatorFixture(savedServers: [saved])
+        let local = FixtureStream(usenetURLs: addon.usenetURLs, usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let bytes = "9223372036854775807"
+        func resetWarnings() { DiagnosticsLog.warnings.withLock { $0.removeAll() } }
+        func warnings() -> [String] { DiagnosticsLog.warnings.withLock { $0.filter { $0.contains("Missing parts=") } } }
+        RemoteConfig.segment.withLock { $0 = true }
+        for version in ["1", nil, "null", "false", "true", "0", "2", "1.0", "1e0", "{}", "[]", #""1""#] {
+            MobileProbe.state.withLock { $0.capability = version; $0.gap = bytes }
+            VortxNativeServer.startIfNeeded()
+            try await waitFor { VortxNativeServer.publishedPort == 4123 }
+            resetWarnings()
+            let normal = await ordinary.resolvedPlaybackRef(for: local)
+            precondition(normal?.usenetRoute == .savedNNTP && MobileProbe.snapshot.eligibility == nil)
+            precondition(MobileProbe.snapshot.requestedHealth && warnings().count == 1)
+            precondition(warnings()[0].contains(bytes) == (version == "1"), "gap requires exact v1")
+            normal?.nativeUsenetLease?.close()
+            let before = MobileProbe.snapshot.routes.count
+            resetWarnings()
+            let opened = await mixed.resolvedPlaybackRef(for: local, permitsUsenetFallbackCreate: true)
+            if version == "1" {
+                let state = MobileProbe.snapshot
+                precondition(opened?.usenetRoute == .savedNNTP && state.accountCount == 3
+                             && state.eligibility == ["blocked", "unmetered", "metered"], "preserve all enabled ordinals")
+                precondition(!warnings().contains { $0.contains(bytes) })
+                opened?.nativeUsenetLease?.close()
+                let count = state.routes.count
+                let denied = await CoordinatorFixture(savedServers: [blocked, metered]).resolvedPlaybackRef(for: local)
+                precondition(denied == nil && MobileProbe.snapshot.routes.count == count)
+                var oversized = saved
+                oversized.password = String(repeating: "a", count: 1025)
+                let invalid = await CoordinatorFixture(savedServers: [blocked, saved, oversized]).resolvedPlaybackRef(for: local)
+                precondition(invalid == nil && MobileProbe.snapshot.routes.count == count)
+                let extra = await mixed.resolvedPlaybackRef(for: addon)
+                precondition(extra?.usenetRoute == .addonNNTP && MobileProbe.snapshot.eligibility == nil)
+                precondition(!warnings().contains { $0.contains(bytes) })
+                extra?.nativeUsenetLease?.close()
+                for gap in ["0", "-1", "true", "1e2", "1e999", "1.25", #""2""#, "9223372036854775808", "null", "[]"] {
+                    resetWarnings()
+                    MobileProbe.state.withLock { $0.gap = gap }
+                    let held = await ordinary.resolvedPlaybackRef(for: local)
+                    precondition(held != nil && warnings() == ["usenet Selected media may be incomplete. Missing parts=3"])
+                    held?.nativeUsenetLease?.close()
+                    await UsenetNodeClient.OperationLease.settleCancels()
+                }
+                for report in [#"{"missingParts":0}"#, #"{"missingParts":true}"#, #"{"missingParts":2,"extra":1}"#] {
+                    resetWarnings()
+                    MobileProbe.state.withLock { $0.gap = "8"; $0.structural = report }
+                    let held = await ordinary.resolvedPlaybackRef(for: local)
+                    precondition(held != nil && warnings().isEmpty, "nested health contract remains exact")
+                    held?.nativeUsenetLease?.close()
+                }
+                RemoteConfig.segment.withLock { $0 = false }
+                MobileProbe.state.withLock { $0.structural = #"{"missingParts":3}"# }
+                let off = await ordinary.resolvedPlaybackRef(for: local)
+                precondition(off != nil && !MobileProbe.snapshot.requestedHealth && warnings().isEmpty)
+                off?.nativeUsenetLease?.close()
+                RemoteConfig.segment.withLock { $0 = true }
+                await UsenetNodeClient.OperationLease.settleCancels()
+                MobileProbe.state.withLock { $0.held = ""; $0.pause = "submit" }
+                let late = Task { await ordinary.resolvedPlaybackRef(for: local) }
+                try await waitFor { MobileProbe.snapshot.held == "submit" }
+                LegacyWatchOwnership.epoch.withLock { $0 = UUID() }
+                MobileProbe.resume.signal()
+                let retired = await late.value
+                precondition(retired == nil && warnings().isEmpty, "retired owner published segment evidence")
+            } else {
+                precondition(opened == nil && MobileProbe.snapshot.routes.count == before,
+                             "unnegotiated engine received a restricted saved group")
+            }
+            await UsenetNodeClient.OperationLease.settleCancels()
+            VortxNativeServer.stopOnBackground()
+            try await waitFor { !MobileProbe.snapshot.active }
+        }
+        RemoteConfig.segment.withLock { $0 = false }
+        print("PASS saved account restrictions, protected capability versions and selected gap evidence")
     }
 
     static func main() async throws {
@@ -450,6 +581,7 @@ enum EmbeddedNzbIntegration {
         try await waitFor { VortxNativeServer.publishedPort == 4123 }
         VortxNativeServer.stopOnBackground()
         try await waitFor { !MobileProbe.snapshot.active }
+        try await usageChecks(saved: saved, addon: stream)
         MobileProbe.state.withLock { $0.linked = false }
         VortxNativeServer.startIfNeeded()
         try await waitFor { VortxNativeServer.statusDescription.contains("unavailable") }

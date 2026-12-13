@@ -70,7 +70,11 @@ enum UsenetProviderStore {
     }
 
     /// True when at least one enabled valid provider is configured for the current owner.
-    static var isConfigured: Bool { loadCredentials() != nil }
+    static var isConfigured: Bool {
+        let enabled = loadEnabledServers()
+        return enabled.contains { $0.canConnect && $0.usage == .unmetered }
+            && (UsenetLocalResolver.usesProtectedControl || enabled.allSatisfy { $0.usage == .unmetered })
+    }
 
     /// Persist the whole ordered server list (Keychain only, one JSON blob, one write). Returns false on
     /// an encoding failure or a Keychain write failure; a failed write leaves the previous value — old or
@@ -158,7 +162,8 @@ enum UsenetProviderStore {
 enum UsenetLocalResolver {
     /// Test the original membership before choosing the usable backups.
     /// One malformed slot must not disappear inside a later deduplication.
-    private static func providers(_ candidates: [String]) -> (usable: [String], complete: Bool) {
+    private static func providers(_ candidates: [String], preservingOrdinals: Bool = false)
+        -> (usable: [String], complete: Bool) {
         guard candidates.count <= UsenetNodeClient.providerLimit else { return ([], false) }
         var valid: [String] = []
         var seen = Set<String>()
@@ -169,7 +174,9 @@ enum UsenetLocalResolver {
                 complete = false
                 continue
             }
-            if seen.insert(UsenetRoutingPolicy.normalizedServerIdentity(server)).inserted { valid.append(server) }
+            if preservingOrdinals || seen.insert(UsenetRoutingPolicy.normalizedServerIdentity(server)).inserted {
+                valid.append(server)
+            }
         }
         return (valid, complete)
     }
@@ -387,14 +394,22 @@ enum UsenetLocalResolver {
         }
         let addon = providers(servers)
         let enabled = (savedServers ?? []).filter(\.enabled)
-        let saved = providers(enabled.filter(\.canConnect).map(\.nntpServerURL))
-        let complete = savedServers != nil && enabled.count <= UsenetNodeClient.providerLimit
-            && enabled.allSatisfy(\.canConnect) && addon.complete && saved.complete
+        let restricted = enabled.contains { $0.usage != .unmetered }
+        let saved = providers(enabled.filter(\.canConnect).map(\.nntpServerURL), preservingOrdinals: restricted)
+        let representable = enabled.count <= UsenetNodeClient.providerLimit && enabled.allSatisfy(\.canConnect) && saved.complete
+        let complete = savedServers != nil && !restricted && representable && addon.complete
             && (!excluding.contains(.addonNNTP) || servers.isEmpty)
             && (!excluding.contains(.savedNNTP) || enabled.isEmpty)
-        let attempts = UsenetRoutingPolicy.localAttempts(addonServers: addon.usable,
-                                                         savedServers: enabled.count <= UsenetNodeClient.providerLimit ? saved.usable : [],
+        let ordinary = !restricted && enabled.count <= UsenetNodeClient.providerLimit
+        var attempts = UsenetRoutingPolicy.localAttempts(addonServers: addon.usable,
+                                                         savedServers: ordinary ? saved.usable : [],
                                                          excluding: excluding)
+        // Eligibility addresses every enabled account in its original position,
+        // including duplicates. Never send a subset or an unlabelled retry.
+        if restricted, usesProtectedControl, representable, !excluding.contains(.savedNNTP),
+           enabled.contains(where: { $0.usage == .unmetered }) {
+            attempts.append(.init(route: .savedNNTP, servers: saved.usable))
+        }
         guard !validNZBs.isEmpty, !attempts.isEmpty else { throw ResolveError.unavailable }
         let generation = releaseMemory.engineGeneration
         let channel = try await channel(for: owner, wait: waitForNode)
@@ -418,13 +433,17 @@ enum UsenetLocalResolver {
                 releases.begin()
                 return try await UsenetNodeClient.createStream(
                     channel: channel, addon: attempt.route == .addonNNTP, nzbURLs: validNZBs,
-                    servers: attempt.servers, session: session, timeout: requestTimeout,
+                    servers: attempt.servers,
+                    savedEligibility: restricted && attempt.route == .savedNNTP ? enabled.map { $0.usage.rawValue } : nil,
+                    session: session, timeout: requestTimeout,
                     selection: chosen, onRelease: hearRelease,
                     segmentHealth: .init(enabled: {
                         RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: false)
                     }, warn: { count in
                         DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count)")
-                    }), ownerIsCurrent: playbackOwner
+                    }, warnBytes: { count, bytes in
+                        DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count), selected gap bytes=\(bytes)")
+                    }), complete: complete, ownerIsCurrent: playbackOwner
                 )
             }
             do {
@@ -561,6 +580,7 @@ struct UsenetProviderView: View {
 
     @State private var isAdding = false
     @State private var editingID: String?
+    @State private var usage: UsenetProviderServer.AutomaticUse = .unmetered
     @State private var confirmingDeleteID: String?
 
     // Editor form state (used by both Add and Edit).
@@ -721,6 +741,11 @@ struct UsenetProviderView: View {
                         .labelsHidden()
                 }
             }
+            if server.usage != .unmetered {
+                Text(server.usage == .metered ? "Metered · automatic use paused" : "Blocked · automatic use paused")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
             if !server.useSSL {
                 Text("Login paused. Edit this server to use its secure port.")
                     .font(Theme.Typography.label)
@@ -792,6 +817,15 @@ struct UsenetProviderView: View {
             .vortxSettingsCard()
 
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Picker("Server use", selection: $usage) {
+                    Text("Unrestricted").tag(UsenetProviderServer.AutomaticUse.unmetered)
+                    Text("Metered").tag(UsenetProviderServer.AutomaticUse.metered)
+                    Text("Blocked").tag(UsenetProviderServer.AutomaticUse.blocked)
+                }
+                Text("This device skips metered and blocked servers. Older playback engines pause all saved servers while an enabled server has a restriction.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+
                 fieldLabel("Port")
                 TextField("563", text: $portText)
                     .font(.system(size: 15, design: .monospaced))
@@ -890,6 +924,7 @@ struct UsenetProviderView: View {
         pendingUndo = nil
         closeEditor()
         editingID = server.id
+        usage = server.usage
         name = server.name
         host = server.host
         portText = String(server.suggestedSecurePort)
@@ -900,6 +935,7 @@ struct UsenetProviderView: View {
 
     private func closeEditor() {
         password = ""
+        usage = .unmetered
         isAdding = false
         editingID = nil
         confirmingDeleteID = nil
@@ -942,6 +978,7 @@ struct UsenetProviderView: View {
             if !password.isEmpty { edited.password = password }
             edited.maxConnections = maxConns
             edited.useSSL = true
+            edited.usage = usage
             servers[index] = edited
             if persist() {
                 closeEditor()
@@ -953,9 +990,10 @@ struct UsenetProviderView: View {
                 fail("Fill in the host, username, and password.")
                 return
             }
-            let added = UsenetProviderServer(name: name.isEmpty ? trimmedHost : name, host: trimmedHost,
+            var added = UsenetProviderServer(name: name.isEmpty ? trimmedHost : name, host: trimmedHost,
                                              port: port, username: username, password: password,
                                              maxConnections: maxConns, useSSL: true, enabled: true)
+            added.usage = usage
             servers.append(added)
             if persist() {
                 closeEditor()
@@ -1026,6 +1064,7 @@ struct UsenetProviderView: View {
         storedPasswordIDs = []
         pendingUndo = nil
         password = ""
+        usage = .unmetered
         isAdding = false
         editingID = nil
         ownerCapture = CredentialScopeRegistry.shared.capture()

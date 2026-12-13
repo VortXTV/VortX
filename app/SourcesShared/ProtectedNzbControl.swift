@@ -18,6 +18,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
     struct Reply: Sendable {
         let status: Int
         let body: Data
+        var selectedGapBytes: Int64?
     }
     struct Created: Sendable {
         let operation: UUID
@@ -44,6 +45,8 @@ final class ProtectedNzbControl: @unchecked Sendable {
     private let worker = DispatchQueue(label: "com.stremiox.protected-nzb", qos: .userInitiated)
     private let call: Call?
     private var runtime: String?
+    private var supportsEligibility = false
+    private var supportsGapBytes = false
     private var owner: Owner?
     private enum Phase { case fresh, active, retired, stopOnly, closed }
     private var phase = Phase.fresh
@@ -167,7 +170,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
         return result
     }
 
-    private static func checkCapabilities(_ bytes: Data) throws {
+    private static func checkCapabilities(_ bytes: Data) throws -> Object {
         let caps = try Object(bytes)
         let selection = try Object(caps.required("selection"))
         let outcomes = try Object(caps.required("outcomes"))
@@ -187,6 +190,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
               try outcomes.text("deadIdentity") == "sha256-playable-message-ids-v1",
               try outcomes.text("hint") == "deadHint", try outcomes.text("missingCode") == "missing_on_every_provider",
               outcomes["lookup"] == nil, outcomes["forget"] == nil else { throw Failure.invalid }
+        return caps
     }
 
     func start(home: String, isCurrent: @escaping Current) async throws -> Owner {
@@ -207,7 +211,9 @@ final class ProtectedNzbControl: @unchecked Sendable {
                   operations.count == 10, Set(operations) == ["attach", "retire", "stop", "submit", "poll",
                                                              "abandon", "cancel", "remove", "lookup", "forgetMemory"]
             else { throw Failure.invalid }
-            try Self.checkCapabilities(result.required("capabilities"))
+            let caps = try Self.checkCapabilities(result.required("capabilities"))
+            supportsEligibility = caps["savedProviderEligibility"] == Data("1".utf8)
+            supportsGapBytes = caps["selectedGapBytes"] == Data("1".utf8)
             // Never stop an unverified identifier from a rejected launch.
             runtime = identifier
             return try bind(runtime: identifier, expected: "0", port: port, isCurrent: isCurrent)
@@ -324,7 +330,8 @@ final class ProtectedNzbControl: @unchecked Sendable {
     private enum Step: Sendable { case pending(String), done(Reply) }
 
     func create(_ bound: Owner, route: Route, request: Data, requestedBytes: Int64?, freeBytes: Int64?,
-                retainLease: Bool = false, isCurrent: @escaping Current) async throws -> Created {
+                savedEligibility: [String]? = nil, retainLease: Bool = false,
+                isCurrent: @escaping Current) async throws -> Created {
         let operation = UUID()
         let payload = try await run { [self] in
             _ = try envelope("submit", bound)
@@ -333,10 +340,21 @@ final class ProtectedNzbControl: @unchecked Sendable {
             let allowed: Set<String> = ["servers", "nzbUrls", "nzbUrl", "episode", "fileIdx", "fileMustInclude", "segmentHealth"]
             guard Set(object.fields.keys).isSubset(of: allowed),
                   object["servers"] != nil, object["nzbUrls"] != nil || object["nzbUrl"] != nil else { throw Failure.invalid }
+            if let savedEligibility {
+                guard supportsEligibility, route == .saved, (1...16).contains(savedEligibility.count),
+                      savedEligibility.contains("unmetered"), savedEligibility.contains(where: { $0 != "unmetered" }),
+                      savedEligibility.allSatisfy({ ["unmetered", "metered", "blocked"].contains($0) }),
+                      try OwnerHistoryExactJSON.array(object.required("servers")).count == savedEligibility.count
+                else { throw Failure.invalid }
+                object.set("savedProviderEligibility", try JSONSerialization.data(withJSONObject: [
+                    "version": 1, "byOrdinal": savedEligibility
+                ]))
+            }
             object.set("operationId", try OwnerHistoryExactJSON.string(operation.uuidString.lowercased()))
             let bytes = try object.encoded()
             guard bytes.count <= Self.bodyLimit else { throw Failure.invalid }
-            return bytes
+            let requestedGap = supportsGapBytes && savedEligibility == nil && object["segmentHealth"] == Data("true".utf8)
+            return (bytes: bytes, requestedGap: requestedGap)
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(45))
         var ticket: String?
@@ -368,7 +386,7 @@ final class ProtectedNzbControl: @unchecked Sendable {
                         if let freeBytes { submit["freeBytes"] = freeBytes }
                         guard !cancelled() else { throw CancellationError() }
                         guard ContinuousClock.now < deadline else { throw Failure.expired }
-                        result = try send(submit, body: payload, submission: operation)
+                        result = try send(submit, body: payload.bytes, submission: operation)
                     }
                     if try result.text("kind") == "pending" {
                         let next = try result.text("ticket")
@@ -376,10 +394,19 @@ final class ProtectedNzbControl: @unchecked Sendable {
                               expected == nil || next == expected else { throw Failure.invalid }
                         return .pending(next)
                     }
-                    let reply = try Self.decode(result)
+                    var reply = try Self.decode(result)
                     if reply.status == 200 {
-                        let body = try Object(reply.body)
+                        var body = try Object(reply.body)
                         guard Self.hex(try body.text("key"), count: 32) else { throw Failure.invalid }
+                        if let raw = body["selectedGapBytes"] {
+                            // Even a numeric token outside Foundation's range must
+                            // leave a successful stream and its part count intact.
+                            body.remove("selectedGapBytes")
+                            reply = Reply(status: reply.status, body: try body.encoded())
+                            if payload.requestedGap, let value = try? Self.integer(raw), value > 0 {
+                                reply.selectedGapBytes = Int64(value)
+                            }
+                        }
                     } else if expected == nil {
                         submissions[operation] = nil
                     }

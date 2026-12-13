@@ -407,6 +407,40 @@ extension UsenetNodeClient {
               "a paused login does not prevent reuse of a verified cloud job")
         let secureBackup = UsenetProviderServer(name: "Backup", host: "secure.invalid", port: 563,
             username: "fixture", password: "synthetic", maxConnections: 2, useSSL: true)
+        let original = try JSONEncoder().encode(UsenetProviderServerList(servers: [secureBackup]))
+        let row = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+        check((row["servers"] as! [[String: Any]])[0]["automaticUse"] == nil,
+              "default saved servers retain the original local format")
+        for usage: Any in ["metered", "blocked", "unknown", false, NSNull()] {
+            var document = row
+            var items = row["servers"] as! [[String: Any]]
+            items[0]["automaticUse"] = usage
+            document["servers"] = items
+            let read = UsenetProviderServerList.decode(try JSONSerialization.data(withJSONObject: document))
+            guard let choice = usage as? String, ["metered", "blocked"].contains(choice) else {
+                check(read == nil, "malformed local usage cannot grant unrestricted access")
+                continue
+            }
+            let restricted = read!.enabledServers[0]
+            var duplicate = secureBackup
+            duplicate.id = UUID().uuidString
+            let policy = [duplicate, restricted]
+            let roundTrip = try JSONSerialization.jsonObject(with: JSONEncoder().encode(read!)) as! [String: Any]
+            check((roundTrip["servers"] as! [[String: Any]])[0]["automaticUse"] as? String == choice,
+                  "per-account restrictions survive a local save")
+            check(UsenetProviderServerList.lookupURLs(policy).isEmpty && read!.firstEnabledCredentials == nil,
+                  "a restricted provider grants no legacy credentials or lookup scope")
+            let count = try await creates().count
+            let coordinator = CoordinatorFixture(savedServers: policy)
+            _ = await coordinator.resolveExplicitUsenetPlayback(for: blockedOnly)
+            let after = try await creates().count
+            let paid = await FixtureCloudResolver.shared.lastAllowCreate
+            check(after == count && paid != true, "a partial saved group never goes to legacy create or paid fallback")
+            var disabled = restricted
+            disabled.enabled = false
+            check(UsenetProviderServerList.lookupURLs([disabled, duplicate]) == [duplicate.nntpServerURL],
+                  "a disabled restriction leaves the active set unchanged")
+        }
         let mixed = CoordinatorFixture(savedServers: [plainLogin, secureBackup])
         let backup = await mixed.resolvedPlaybackRef(for: blockedOnly)
         let sentToBackup = try await creates().last?["servers"] as? [String]
@@ -448,7 +482,11 @@ extension UsenetNodeClient {
         local.host = "192.168.1.2"
         var oversized = secureBackup
         oversized.password = String(repeating: "x", count: 1025)
+        var metered = secureBackup
+        metered.usage = .metered
         for (id, hints, saved, outcome, mayCreate) in [
+            ("metered-addon", [firstHint], [metered], "all-missing", false),
+            ("metered-addon-gap", [firstHint], [metered], "segment-gap", false),
             ("no-local", [], [], "failure", true),
             ("disabled", [], [paused], "failure", true),
             ("invalid", ["invalid"], [], "failure", false),
@@ -481,12 +519,25 @@ extension UsenetNodeClient {
             let played: Bool
             if case .ready(let ref) = answer { played = ref.usenetRoute == .torBoxCloud } else { played = false }
             check(allowed == mayCreate && played == mayCreate, "original provider coverage: " + id)
+            if id == "metered-addon" {
+                let known = UsenetReleaseMemory.shared.knownPostHashes(forNZBURLs: row.usenetURLs)
+                check(known == [nil], "a partial add-on failure cannot link a missing post to a restricted set")
+            }
             if outcome.contains("all-missing"), id != "all-missing" {
                 let reason = await tested.lastLocalUsenetFailure[row.usenetURLs[0]]
                 check(reason?.contains("missing_on_every_provider") != true,
                       "partial evidence cannot remember every provider as missing: " + id)
             }
         }
+        let cachedRestricted = CoordinatorFixture(savedServers: [metered])
+        let beforeRestricted = try await creates().count
+        await FixtureCloudResolver.shared.setExistingJob(true)
+        let existing = await cachedRestricted.resolvedPlaybackRef(for: blockedOnly)
+        let reusePaid = await FixtureCloudResolver.shared.lastAllowCreate
+        await FixtureCloudResolver.shared.setExistingJob(false)
+        let afterRestricted = try await creates().count
+        check(existing?.usenetRoute == .torBoxCloud && reusePaid == false && afterRestricted == beforeRestricted,
+              "a metered saved account leaves verified cloud reuse available without a new job")
         for hints in [[firstHint], ["invalid"], [blockedHint], [firstHint, "invalid"]] {
             let row = FixtureStream(usenetURLs: ["https://fixture.invalid/coverage/cached/ready"],
                                     usenetServers: hints, fileIdx: nil, fileMustInclude: nil)
