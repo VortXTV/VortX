@@ -8,6 +8,7 @@ import {
   hasOnlyUnplayable,
   isTorrent,
   isWebReady,
+  linkAvailability,
   pickPreferred,
   playbackFallbacks,
   rankedGroups,
@@ -24,7 +25,8 @@ import {
   type SourceRowFacts,
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
-import { paginateSourceRows, sourceRows } from "../lib/sourcePaging";
+import type { SourceSort } from "../lib/settings";
+import { firstPerAddon, paginateSourceRows, sourceRows, type SourceRow } from "../lib/sourcePaging";
 import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
 import { focusedControl, restoreControlFocus, tvFocusOn, type ControlData } from "./detailFocus";
 import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
@@ -88,6 +90,8 @@ interface DetailState {
   sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
   sourcePage: number;
+  separate: { links: SourceSort; others: SourceSort } | null;
+  limitPerAddon: boolean;
   sourceSearch: SourceSearchQuery;
   renderedSources?: SourceListSnapshot;
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts }>;
@@ -166,6 +170,8 @@ export async function openDetail(
     sourceListMode: null,
     sourceFilter: null,
     sourcePage: 0,
+    separate: null,
+    limitPerAddon: false,
     sourceSearch: EMPTY_SOURCE_SEARCH,
     quickFilters: NO_QUICK_FILTERS,
     quickMenu: null,
@@ -457,6 +463,8 @@ function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH)
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
   s.torrentRejected = false;
+  s.separate = null;
+  s.limitPerAddon = false;
   s.sourceSearch = EMPTY_SOURCE_SEARCH;
   s.quickFilters = NO_QUICK_FILTERS;
   s.quickMenu = null;
@@ -604,11 +612,23 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       state.sourcePage = 0;
       render();
       return true;
+    case "source-separate":
+      state.separate = state.separate ? null : { links: sourceSortOf(getSettings().defaultSourceSort) ?? "best", others: "seeders" };
+      state.sourcePage = 0;
+      render();
+      return true;
+    case "source-limit":
+      state.limitPerAddon = !state.limitPerAddon;
+      state.sourcePage = 0;
+      render();
+      return true;
+    case "source-other-sort":
     case "source-sort": {
       // Saved on this browser, as the apps do, so the next title opens in the same order.
       const sort = sourceSortOf(hit.node.dataset.sort);
       if (sort) {
-        updateSettings({ defaultSourceSort: sort });
+        if (state.separate) state.separate[hit.action === "source-sort" ? "links" : "others"] = sort;
+        else if (hit.action === "source-sort") updateSettings({ defaultSourceSort: sort });
         state.sourcePage = 0;
         render();
       }
@@ -1135,22 +1155,40 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   // The range and codec choices count what the list would show, so with one add-on chosen they count only its
   // sources; the add-on chips above keep counting every add-on.
   const scoped = state.sourceFilter === null ? index : new SourceQuickFilterIndex(listed.filter((g) => g.base === state!.sourceFilter));
-  const tools = sourceTools({ sort, filters: state.quickFilters, menu: state.quickMenu, index: scoped });
   const hidden = hiddenSourcesLine(snapshot.hidden, state.showFiltered);
   const visible = shown.filter((g) => state!.sourceFilter === null || g.base === state!.sourceFilter);
   snapshot.visible = visible;
-  const page = paginateSourceRows(sortedSourceRows(sourceRows(visible), sort), state.sourcePage);
+  // Keep the original group/index pairs for playback. Searching, selecting an add-on or
+  // revealing hidden sources always opens every matching row.
+  const all = sourceRows(visible);
+  const canLimit = !state.sourceSearch.terms.length && state.sourceFilter === null && !state.showFiltered;
+  const split = state.separate;
+  const links: SourceRow[] = [], others: SourceRow[] = [];
+  if (split) for (const row of all) (linkAvailability(row.stream) ? links : others).push(row);
+  const first = sortedSourceRows(split ? links : all, split?.links ?? sort);
+  const second = split ? sortedSourceRows(others, split.others) : [];
+  const limited = canLimit && state.limitPerAddon;
+  const top = canLimit ? firstPerAddon(first, 3) : first;
+  const rest = canLimit ? firstPerAddon(second, 3) : second;
+  const extra = all.length - top.length - rest.length;
+  const tools = sourceTools({ sort: split?.links ?? sort, otherSort: split?.others, extra, limited,
+    filters: state.quickFilters, menu: state.quickMenu, index: scoped });
+  const boundary = limited ? top.length : first.length;
+  const page = paginateSourceRows(limited ? top.concat(rest) : first.concat(second), state.sourcePage);
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = snapshot.kept;
   const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
   const owner = state;
   const language = rowViewerLanguage(settings.audioLang ?? "");
   snapshot.preview = undefined;
-  const rows = page.rows.map(({ group, stream, index: at }) => {
+  const rows = page.rows.map(({ group, stream, index: at }, i) => {
     const filtered = kept !== null && !kept.has(stream);
     const facts = presentation(owner, stream, language);
     if (!filtered) snapshot.preview ??= facts.row;
-    return streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint);
+    const position = page.first - 1 + i;
+    const heading = split && (i === 0 || position === boundary)
+      ? `<h3 class="quality-eyebrow">${position < boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
+    return heading + streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint);
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
   const empty = page.rows.length ? "" : state.sourceSearch.terms.length
@@ -1759,6 +1797,8 @@ async function playNextPick(owner: DetailState, watched: WatchedSource | null): 
 function holdSources(owner: DetailState, unresolved = false): void {
   if (state !== owner) return;
   owner.torrentRejected = unresolved;
+  owner.limitPerAddon = false;
+  owner.separate = null;
   const player = unresolved && isPlayerOpen() ? document.getElementById("player") : null;
   const keepPlaying = player && !player.querySelector<HTMLVideoElement>("video")?.ended;
   if (!keepPlaying) closePlayer();

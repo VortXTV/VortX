@@ -305,6 +305,88 @@ async function withSettings(patch, run) {
   try { await run(); } finally { delete globalThis.detailSettings; closeDetail(); }
 }
 
+test("separate link and waiting sorts change the list only, never Watch or the next title", async () => {
+  await withSettings({}, async () => {
+    const f = fixture(movie, async () => [titled("a", [
+      "Uncached 720p 6 GB 👤 20", "Film 720p 2 GB", "Uncached 720p 9 GB 👤 5", "Film 1080p 4 GB",
+    ])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    const normal = rowIds(host.innerHTML);
+    assert.deepEqual(normal, ["a/0", "a/1", "a/2", "a/3"]);
+    assert.match(host.innerHTML, /data-action="source-separate" aria-pressed="false"/);
+    await action("source-separate");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/1", "a/3", "a/0", "a/2"]);
+    await action("source-other-sort", { sort: "size" });
+    assert.deepEqual(rowIds(host.innerHTML), ["a/1", "a/3", "a/2", "a/0"]);
+    await action("source-sort", { sort: "size" });
+    await action("source-other-sort", { sort: "seeders" });
+    assert.deepEqual(rowIds(host.innerHTML), ["a/3", "a/1", "a/0", "a/2"]);
+    assert.equal(globalThis.detailSettings.defaultSourceSort, undefined);
+    await playRow(host, "a", "2");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/2");
+    await action("play-best");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/3");
+    await action("source-separate");
+    assert.deepEqual(rowIds(host.innerHTML), normal);
+    await action("source-separate");
+    closeDetail();
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await action("toggle-sources");
+    assert.deepEqual(rowIds(host.innerHTML), normal);
+  });
+});
+
+test("collapse applies after sorting per installation, keeps duplicates distinct and expands in one press", async () => {
+  await withSettings({ defaultSourceSort: "size" }, async () => {
+    const first = titled("a", ["1 GB", "4 GB", "3 GB", "2 GB"]);
+    const second = { ...titled("b", ["8 GB", "5 GB", "7 GB", "6 GB"]), addonName: "a" };
+    const f = fixture(movie, async () => [first, second, titled("c", ["900 MB"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    const normal = rowIds(host.innerHTML);
+    assert.equal(normal.length, 9);
+    await action("source-limit");
+    assert.deepEqual(rowIds(host.innerHTML), ["b/0", "b/2", "b/3", "a/1", "a/2", "a/3", "c/0"]);
+    assert.match(host.innerHTML, /Show 2 more/);
+    await action("source-limit");
+    assert.deepEqual(rowIds(host.innerHTML), normal);
+    await playRow(host, "a", "0");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/a/0");
+    await action("source-limit");
+    await action("filter", { base: "b" });
+    assert.deepEqual(rowIds(host.innerHTML), ["b/0", "b/2", "b/3", "b/1"], "choosing an add-on reveals every alternative");
+  });
+});
+
+test("a new title starts expanded, with stable boundaries across pages", async () => {
+  await withSettings({}, async () => {
+    const first = group("a", 40);
+    const second = titled("b", ["Uncached 720p", "Uncached 1080p"]);
+    const f = fixture(movie, async () => [first, second]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    await action("source-separate");
+    assert.equal(rowIds(host.innerHTML).length, 40);
+    await action("source-page", { page: "1" });
+    assert.match(host.innerHTML, /Torrents and other sources/);
+    assert.deepEqual(rowIds(host.innerHTML), ["b/0", "b/1"]);
+    await action("source-limit");
+    assert.equal(rowIds(host.innerHTML).length, 5);
+    assert.match(host.innerHTML, /Show 37 more/);
+    await playRow(host, "b", "1");
+    assert.equal(f.played.at(-1).url, second.streams[1].url);
+    closeDetail();
+    await openDetail(host, [], "movie", "tt2"); await flush();
+    await action("toggle-sources");
+    assert.equal(rowIds(host.innerHTML).length, 40);
+    assert.doesNotMatch(host.innerHTML, /Show 37 more/);
+  });
+});
+
 test("the sort control orders the rows across add-ons, starts from the saved choice and keeps click identity", async () => {
   await withSettings({}, async () => {
     const f = fixture(movie, async () => [titled("a", ["Film 1080p 2 GB 👤 50", "Film 1080p 9 GB 👤 3"]), titled("b", ["Film 1080p 5 GB 👤 9"])]);

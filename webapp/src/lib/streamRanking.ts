@@ -916,7 +916,7 @@ function instantTier(stream: Stream, text: string): "direct" | "cached" | null {
 const INSTANT_CLAIM = new RegExp(String.raw`⚡|\[(?:(?:${DEBRID_CODES}|putio)\+|instant|cached)\]|(?:^|\n)[ \t]*(?:cached|instant)[ \t]*(?:$|\n)`, "u");
 const PENDING_SERVICE = new RegExp(String.raw`\[(?:${DEBRID_CODES}|putio)(?:\s+u|🔄)\]`, "u");
 
-function linkAvailability(stream: Stream): "Web link" | "Instant per add-on" | null {
+export function linkAvailability(stream: Stream): "Web link" | "Instant per add-on" | null {
   if (!stream.url || stream.ytId || stream.externalUrl) return null;
   const text = qualityText(stream);
   if (!instantTier(stream, text) || text.includes("🎟") || PENDING_SERVICE.test(text) ||

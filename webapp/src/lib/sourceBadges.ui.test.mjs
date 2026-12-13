@@ -222,6 +222,28 @@ test("a held remote OK cannot choose Plain or play a source on the next key repe
   assert.equal(playClicks,1,"a fresh, deliberate press still selects a source");
   closeDetail();
 
+  const previous = globalThis.groups;
+  try {
+    globalThis.groups = [{ ...previous[0], streams: Array.from({ length: 6 }, (_, i) => ({
+      url: "https://media.invalid/" + i, name: i === 5 ? "Uncached 720p" : "1080p",
+    })) }];
+    await open();
+    await toggle();
+    for (const action of ["source-separate", "source-limit"]) {
+      host.querySelector('[data-action="' + action + '"]').focus();
+      enter(false);
+      enter(true);
+      assert.equal(document.activeElement.dataset.action, action);
+      assert.equal(document.activeElement.getAttribute("aria-pressed"), "true");
+    }
+    assert.equal(sourceIds().length, 4);
+    enter(false);
+    assert.equal(sourceIds().length, 6);
+  } finally {
+    closeDetail();
+    globalThis.groups = previous;
+  }
+
   updateSettings({...BADGE_DEFAULTS, hideWords:"episode"});
   try {
     await open();
