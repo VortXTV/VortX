@@ -22,7 +22,7 @@ Check the seven automatic hues and the final rounded plates. Keep more than 25 d
 
 ## Settings and first use
 
-The three values follow the active profile's VortX colour through profile switches, settings backup and any existing accent sync. A new profile starts with these defaults.
+Each profile has its own badge style, chooser answer and tints. A new profile starts with the defaults below and gets its own choice. Settings backup includes the three values on supported paths. The style does not yet follow the profile to another device. Only include these fields in sync where the existing settings contract accepts them.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
