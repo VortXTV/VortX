@@ -591,6 +591,27 @@ struct MPVSeekSettlementPolicy<Owner: Equatable> {
     }
 }
 
+/// The next-episode prefetch keeps the playing file open at its end (keep-open=always), so mpv sends no END_FILE
+/// for it. When no frame is left on screen there (a skip landed past what a truncated source can still serve),
+/// mpv seeks to the end by itself and time-pos reads the duration, though playback never got there. Without
+/// keep-open the same end is END_FILE and that seek never happens. While the file is kept open, a sample of a seek
+/// the app did not issue is therefore not delivered while it is unsettled, nor when it reads the end of the file:
+/// mpv can resume from its cache in the same instant, so that seek may already look settled when its sample is
+/// read. Neither progress nor the premature-end guard (`PlaybackCompletionEvidence`, issue 223) may read it. The
+/// app's own seek targets and every other sample are delivered as before.
+enum MPVKeptOpenPositionPolicy {
+    /// Well inside the premature-end guard's smallest tail tolerance (2 s), so a natural end still completes.
+    static let endWindowSeconds = 0.5
+
+    static func delivers(keptOpen: Bool, evidence: MPVSeekSettlementEvidence, lastCommandGeneration: UInt64?,
+                         position: Double, duration: Double?) -> Bool {
+        guard keptOpen, evidence.generation != lastCommandGeneration else { return true }
+        guard evidence.settled else { return false }
+        guard let duration, duration.isFinite, duration > 0, position.isFinite else { return true }
+        return position < duration - endWindowSeconds
+    }
+}
+
 /// A deferred resume seek is optimistic until a settled engine sample proves it landed. When its bounded watchdog gives
 /// up, presentation must return to the proven engine position, but persistence retains the requested floor:
 /// one source's failed seek must not erase an otherwise valid Continue Watching position.

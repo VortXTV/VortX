@@ -118,6 +118,88 @@ private enum PlaybackCompletionEvidenceTests {
         shortSource.recordDuration(5_400, owner: 2)
         expect(canWrite(shortSource.observedDuration(owner: 2)), "a replacement full stream regains title history")
 
+        // Instant binge keeps the playing file open at its end (keep-open=always), so mpv sends no END_FILE for
+        // it. When no frame is left on screen there (a skip landed past what a truncated source can still serve),
+        // mpv seeks to the end by itself and time-pos reads the duration (scripts/test-mpv-prefetch-handoff.sh,
+        // truncated-skip-end). Replay that event order through the controller's seek settlement and its rule.
+        typealias KeptOpen = MPVKeptOpenPositionPolicy
+        func keptOpenEnd(keptOpen: Bool, skipTarget: Double, mpvSeeksToEnd: Bool,
+                         settlesFirst: Bool = false, lastPlayed: Double = 2_580) -> Evidence.Decision {
+            var settlement = MPVSeekSettlementPolicy<Int>()
+            var completion = Evidence()
+            settlement.reset(owner: 9)
+            completion.begin(owner: 9, mountGeneration: 0)
+            completion.recordDuration(2_700, owner: 9)
+            func sample(_ seconds: Double, seeking: Bool, eof: Bool) {
+                let raw = settlement.evidence(owner: 9, seeking: seeking, eofReached: eof)
+                guard KeptOpen.delivers(keptOpen: keptOpen, evidence: raw,
+                                        lastCommandGeneration: settlement.lastAcceptedCommandGeneration,
+                                        position: seconds, duration: 2_700) else { return }
+                completion.recordPosition(seconds, owner: 9, transportSettled: raw.settled && raw.attributed)
+            }
+            sample(lastPlayed, seeking: false, eof: false)
+            if skipTarget.isFinite {
+                guard let skip = settlement.beginIssue(owner: 9, seeking: false) else { return .ignore }
+                settlement.completeIssue(skip, accepted: true)
+                settlement.observeSeek(owner: 9)
+                sample(skipTarget, seeking: true, eof: false)
+                settlement.observeRestart(owner: 9, seeking: false, eofReached: false)
+            }
+            if mpvSeeksToEnd {
+                settlement.observeSeek(owner: 9)
+                if settlesFirst {
+                    // mpv resumed from its cache in the same instant: the restart and the sample read as settled.
+                    settlement.observeRestart(owner: 9, seeking: false, eofReached: false)
+                    sample(2_700, seeking: false, eof: false)
+                } else {
+                    sample(2_700, seeking: true, eof: true)
+                }
+            } else {
+                sample(lastPlayed + 0.4, seeking: false, eof: true)
+            }
+            return completion.consumeEOF(owner: 9, isLive: false, isTrailer: false)
+        }
+        expect(keptOpenEnd(keptOpen: true, skipTarget: 2_610, mpvSeeksToEnd: true)
+               == .premature(position: 2_610, duration: 2_700),
+               "mpv's own seek to the end of a kept-open file is no position: the skip past the cut stays premature")
+        expect(keptOpenEnd(keptOpen: true, skipTarget: 2_610, mpvSeeksToEnd: true, settlesFirst: true)
+               == .premature(position: 2_610, duration: 2_700),
+               "mpv's own seek to the end stays no position when it already looks settled as its sample is read")
+        expect(keptOpenEnd(keptOpen: false, skipTarget: 2_610, mpvSeeksToEnd: true) == .allowCompletion,
+               "the same samples delivered unfiltered would read as a finished episode (the rule is load-bearing)")
+        expect(keptOpenEnd(keptOpen: true, skipTarget: .nan, mpvSeeksToEnd: true)
+               == .premature(position: 2_580, duration: 2_700),
+               "an end with no frame on screen and no skip keeps the last played position")
+        expect(keptOpenEnd(keptOpen: true, skipTarget: .nan, mpvSeeksToEnd: false, lastPlayed: 2_699)
+               == .allowCompletion, "a kept-open file that plays to its end still completes")
+        expect(keptOpenEnd(keptOpen: true, skipTarget: 2_695, mpvSeeksToEnd: true) == .allowCompletion,
+               "the viewer's own skip to the end still completes, exactly as without the prefetch")
+        expect(keptOpenEnd(keptOpen: true, skipTarget: .nan, mpvSeeksToEnd: false, lastPlayed: 1_200)
+               == .premature(position: 1_200, duration: 2_700),
+               "a truncated file that plays out to its cut is premature with or without the prefetch")
+        var keptOpenRule = MPVSeekSettlementPolicy<Int>()
+        keptOpenRule.reset(owner: 3)
+        let unsettled = keptOpenRule.evidence(owner: 3, seeking: true, eofReached: true)
+        let settled = keptOpenRule.evidence(owner: 3, seeking: false, eofReached: false)
+        func delivers(_ keptOpen: Bool, _ evidence: MPVSeekSettlementEvidence, command: UInt64? = nil,
+                      at position: Double = 1_000, of duration: Double? = 2_700) -> Bool {
+            KeptOpen.delivers(keptOpen: keptOpen, evidence: evidence, lastCommandGeneration: command,
+                              position: position, duration: duration)
+        }
+        expect(!delivers(true, unsettled), "an unsettled sample from no app seek is dropped while the file is kept open")
+        expect(delivers(false, unsettled) && delivers(false, settled, at: 2_700),
+               "without keep-open every sample is delivered as before")
+        expect(delivers(true, settled), "settled playback is delivered while kept open")
+        expect(!delivers(true, settled, at: 2_700) && !delivers(true, settled, at: 2_699.6),
+               "a settled-looking sample at the end from no app seek is dropped while kept open")
+        expect(delivers(true, settled, at: 2_699.4), "playback just short of the end window is delivered")
+        expect(delivers(true, settled, at: 2_700, of: nil) && delivers(true, settled, at: 2_700, of: .nan)
+               && delivers(true, settled, at: 2_700, of: 0), "with no known duration settled playback is delivered")
+        expect(delivers(true, unsettled, command: unsettled.generation, at: 2_700),
+               "the app's own seek target is delivered while kept open, the end included")
+        expect(KeptOpen.endWindowSeconds < min(30, max(2, 1 * 0.01)),
+               "the end window stays inside the guard's smallest tail tolerance")
+
         let root = FileManager.default.currentDirectoryPath
         for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"] {
             let source = try String(contentsOfFile: root + "/" + path, encoding: .utf8)

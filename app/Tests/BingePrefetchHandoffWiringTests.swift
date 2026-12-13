@@ -111,6 +111,32 @@ private enum BingePrefetchHandoffWiringTests {
         expect(precedes(synth, "case .disarm:", "disarmBingePrefetch(owner: owner, reason: \"eof-unaccepted\")")
                    && precedes(synth, "case .end:", "handleEndFileEOF(loadToken: owner, seekEvidence: seekEvidence)"),
                "the synthesized end of file reuses handleEndFileEOF (premature reopen policy unchanged)")
+        // The kept-open end has no route of its own: it reaches the players as the same endFileEof that mpv's
+        // END_FILE eof posts, so the premature-end guard (issue 223) runs on it first.
+        expect(!synth.contains("playDelegate") && !synth.contains("emitEndFileEOF(") && !synth.contains("propertyChange("),
+               "the kept-open end never posts around handleEndFileEOF")
+        let handleEOF = region(controller, from: "    private func handleEndFileEOF(", to: "\n    }\n")
+        expect(handleEOF.contains("emitEndFileEOF(loadToken: loadToken, seekEvidence: seekEvidence)"),
+               "handleEndFileEOF ends a file it does not reopen through emitEndFileEOF")
+        let emitEOF = region(controller, from: "    private func emitEndFileEOF(", to: "\n    }\n")
+        expect(count(emitEOF, "propertyName:") == 1 && emitEOF.contains("propertyName: MPVProperty.endFileEof,"),
+               "emitEndFileEOF posts exactly the endFileEof the players guard")
+        expect(precedes(endFile, "claimEndOfFile(loadToken)", "handleEndFileEOF(loadToken: loadToken"),
+               "mpv's own END_FILE eof runs through the same handleEndFileEOF")
+        // While the prefetch keeps the file open, mpv's own seek to its end (no frame on screen) reads the
+        // duration; that sample must never reach progress or the premature-end guard.
+        let emitter = region(controller, from: "    private nonisolated func emit(", to: "\n    }\n")
+        expect(precedes(emitter, "self.deliversKeptOpenPosition(position.seconds, evidence: evidence, owner: capturedToken)",
+                        "self.playDelegate?.propertyChange("),
+               "every time-pos sample passes the kept-open rule before the player sees it")
+        let keptOpenPosition = region(controller, from: "    private func deliversKeptOpenPosition(", to: "\n    }\n")
+        expect(keptOpenPosition.contains("guard bingePrefetch.keepsOpen(owner: owner) else { return true }")
+                   && keptOpenPosition.contains("MPVKeptOpenPositionPolicy.delivers(keptOpen: true, evidence: evidence, lastCommandGeneration: command,")
+                   && keptOpenPosition.contains("position: seconds, duration: getDouble(MPVProperty.duration))"),
+               "the rule reads the arm, the last accepted seek command, the sample and the file's duration")
+        expect(precedes(keptOpenPosition, "loadTokenLock.lock()", "seekSettlement.lastAcceptedCommandGeneration")
+                   && precedes(keptOpenPosition, "seekSettlement.lastAcceptedCommandGeneration", "loadTokenLock.unlock()"),
+               "the command generation is read under the lock that orders command admission and dequeue")
         expect(controller.contains("bingePrefetch.unexpectedAdvance(startedEntryID:"),
                "START_FILE of the appended entry that the app never replaced into is removed")
         let stop = region(controller, from: "    func stop() {", to: "\n    }\n")
@@ -148,6 +174,16 @@ private enum BingePrefetchHandoffWiringTests {
         let eof = region(player, from: "        case MPVProperty.endFileEof:", to: "        default: break")
         expect(precedes(eof, "defer", "disarmBingePrefetch("),
                "every end-of-episode branch that does not advance disarms")
+        let premature = "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,"
+        expect(count(eof, premature) == 1 && precedes(eof, "defer {", premature),
+               "the premature-end guard runs once, after the disarm is in place, so a premature end disarms")
+        for effect in ["terminalAction(for: loadToken, kind: .eof)", "core.markPlaybackWatched(",
+                       "ScrobbleCoordinator.shared.playbackStopped(", "BingeHandoff.recorder.armAtEOF()",
+                       "keepsBingePrefetch = true", "goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)",
+                       "onNext()"] {
+            expect(precedes(eof, premature, effect),
+                   "the premature-end guard runs before \(effect) on every end, the kept-open one included")
+        }
         expect(eof.contains("var keepsBingePrefetch = false\n"), "an end of file disarms unless it advances")
         expect(count(eof, "keepsBingePrefetch = true") == 1
                    && eof.contains("keepsBingePrefetch = true\n                    goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)"),
@@ -178,6 +214,13 @@ private enum BingePrefetchHandoffWiringTests {
         expect(tv.contains("BingePrefetchArmRecord.advanceTransport(\n                    bingePrefetchArm,"
                            + " reusableURL: (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL,"),
                "the Apple TV advance reuses the frozen URL only while mpv can and it is fresh")
+        let tvEOF = region(tv, from: "        case MPVProperty.endFileEof:", to: "        default: break")
+        let tvPremature = "if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,"
+        expect(count(tvEOF, tvPremature) == 1, "Apple TV guards its end of file once")
+        for effect in ["terminalAction(for: loadToken, kind: .eof)", "core.markPlaybackWatched(",
+                       "ScrobbleCoordinator.shared.playbackStopped(", "autoAdvance()"] {
+            expect(precedes(tvEOF, tvPremature, effect), "Apple TV's premature-end guard runs before \(effect)")
+        }
         let tvEndFileError = region(tv, from: "case MPVProperty.endFileError:", to: "case MPVProperty.endFileEof:")
         expect(tvEndFileError.contains(
             "if finalTransportFallback.takeFallback(failedOwner: loadToken, hasStartedPlaying: hasStartedPlaying) {"),
