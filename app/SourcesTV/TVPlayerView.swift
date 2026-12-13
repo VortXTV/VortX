@@ -8762,6 +8762,9 @@ struct TVPlayerView: View {
         case .ignore:
             return true
         case let .premature(position, duration):
+            // This end bypasses autoAdvance. Drop only its queued episode before recovery can replace the load.
+            (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: loadToken, reason: "premature-eof")
+            bingePrefetchArm = nil
             if let seekEOF,
                handleExhaustedSeekEOFRecovery(seekEOF, loadToken: loadToken,
                                              resumeOverride: position) { return true }
