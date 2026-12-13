@@ -10,6 +10,7 @@ import { BADGE_DEFAULTS, BADGE_KEYS, badgeSettings, type BadgeSettings } from ".
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile } from "./liveGuide";
+import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
 /** The subset of Settings a profile owns (its "look" + preferred languages). */
 type ProfileLook = BadgeSettings & Pick<Settings, "accentID" | "background" | "textScale" | "audioLang" | "subtitleLang" | "subtitlesMode">;
@@ -301,12 +302,32 @@ export function updateProfileMeta(id: string, patch: { name?: string; avatar?: s
   );
 }
 
+/** A deleted secondary may be reimported with the same id. Derive only its local overlay
+ *  key, even when another profile is selected. Keep other accounts and native bindings intact. */
+function forgetSavedMoments(id: string): void {
+  try {
+    const { session, revision, mode } = sessionOwner();
+    const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
+    if (!owns()) return;
+    // Mirror viewerLocal("saved-moments") with the non-owner slot from captionStyleProfile.
+    const digest = canonicalJSONHashSync([session?.account.id ?? null, id, null, `captions.${id}`], "saved-moments-v1");
+    const prefix = `vortx.web.saved-moments.${digest}.`;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(key.slice(prefix.length))) continue;
+      if (!owns()) return;
+      try { localStorage.removeItem(key); } catch { /* Other files may still be removable. */ }
+    }
+  } catch { /* Refused storage must not prevent profile deletion. */ }
+}
+
 /** Delete a profile. The owner (index 0) cannot be deleted; deleting the active one falls back to the owner. */
 export function deleteProfile(id: string): void {
   if (hasNativeProfiles()) return;
   if (isOwnerProfile(id) || profiles().length <= 1) return;
   const wasActive = activeProfileId() === id;
   const next = profiles().filter((p) => p.id !== id);
+  if (next.length + 1 === profiles().length) forgetSavedMoments(id);
   persist(next);
   // Its saved subtitle timing (device-local, under store.ts's `${base}.${scope}` key) goes with it.
   try { localStorage.removeItem(`${SUBTITLE_TIMING_STORE_KEY}.${id}`); } catch { /* storage unavailable */ }

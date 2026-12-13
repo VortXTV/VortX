@@ -8,6 +8,8 @@ import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./playbackSpeed";
 import { onSessionAuthority } from "./vault";
+import { onProfilesChange } from "./profiles";
+import { savedMoments, type MomentSource } from "./savedMoments";
 import { viewerStorageChanged } from "./viewerLocal";
 import { captionEditor, captionRows, sample } from "./captionStyle";
 import { mountCaptions } from "./captionRenderer";
@@ -108,6 +110,7 @@ export interface PlayerControlsCtx {
   speedMemory?: SpeedMemory;
   live?: boolean;
   sourcePresentation?: () => SourceRowFacts | null;
+  momentSource?: MomentSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
   /** Show a Next Episode affordance (series with a following episode). */
@@ -757,8 +760,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
 
   // ---- menus ----
+  const moments = ctx.momentSource && !ctx.live ? savedMoments(video, ctx.momentSource) : null;
+  let shownMoments: ReturnType<NonNullable<typeof moments>> = null;
+  let momentNotice = "";
   const closeMenus = () => {
     settingsMenu.hidden = true;
+    settingsMenu.querySelector(".pl-moments")?.remove();
+    shownMoments = null;
+    momentNotice = "";
     subsMenu.hidden = true;
     openMenu = null;
     timing.menuClosed();
@@ -783,6 +792,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (source) {
       sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
         <div class="sb-sample">${sourceBadgeSummary(getSettings(), source)}</div></div>`);
+    }
+    shownMoments = moments?.() ?? null;
+    if (shownMoments) {
+      const entries = shownMoments.times.map(ms => {
+        const label = fmt(ms / 1000) + (ms % 1000 ? "." + String(ms % 1000).padStart(3, "0") : "");
+        return `<button class="pl-menu-item" role="menuitem" data-action="player-moment-seek" data-value="${ms}">Go to ${label}</button>
+          <button class="pl-menu-item" role="menuitem" data-action="player-moment-remove" data-value="${ms}">Remove ${label}</button>`;
+      });
+      sections.push(`<div class="pl-moments"><div class="pl-menu-h">Saved moments · This device</div>
+        <button class="pl-menu-item" role="menuitem" data-action="player-moment-add">Save moment</button>
+        <div role="status">${explanation(momentNotice)}</div>${entries.join("")}</div>`);
     }
     // Quality (hls levels). -1 == Auto. levels[].height gives the resolution.
     const levels = (hls?.levels ?? []) as Array<{ height?: number; bitrate?: number }>;
@@ -989,6 +1009,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (e.defaultPrevented || e.isComposing) return;
     // Any key the remote layer has not already handled shows the bar and restarts the wait before it hides.
     show();
+    // Removal restores focus to Save. A held remote button must not activate that new target.
+    if (openMenu === "settings" && e.repeat && (e.key === "Enter" || e.key === " ") &&
+        e.target instanceof HTMLElement && settingsMenu.contains(e.target) && e.target.dataset.action?.startsWith("player-moment-")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     const typingTarget = e.target instanceof HTMLElement &&
       (e.target.isContentEditable || (typeof e.target.matches === "function" && e.target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
     if (e.key !== "Escape") {
@@ -1016,7 +1043,20 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const value = btn.dataset.value ?? "";
     // A keyboard or remote activation is a click with no pointer detail.
     if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
-    if (action === "player-quality" && hls) {
+    if (action === "player-moment-add" || action === "player-moment-seek" || action === "player-moment-remove") {
+      if (disposed || !shownMoments || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
+      const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
+      const success = shownMoments.act(kind, Number(value));
+      if (success && kind === "seek") {
+        closeMenus();
+        $("pl-settings-btn")?.focus();
+        return;
+      }
+      momentNotice = success ? (kind === "add" ? "Moment saved." : "Moment removed.") :
+        (kind === "add" ? "Could not save this moment." : "Moment unavailable.");
+      buildSettingsMenu();
+      (settingsMenu.querySelector<HTMLElement>('[data-action="player-moment-add"]') ?? $("pl-settings-btn"))?.focus();
+    } else if (action === "player-quality" && hls) {
       hls.currentLevel = Number(value);
       buildSettingsMenu();
     } else if (action === "player-audio") {
@@ -1426,13 +1466,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   video.addEventListener("timeupdate", onTime);
   video.addEventListener("progress", renderProgress);
   video.addEventListener("seeked", renderStay);
+  const refreshMoments = () => {
+    if (!disposed && moments && openMenu === "settings") {
+      momentNotice = "";
+      buildSettingsMenu();
+    }
+  };
+  const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    refreshMoments();
     const wasReady = speedReady;
     syncSpeed();
     // Live playback stays at the same rate on a profile switch, but the previous opt-in must disappear.
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
   };
   const refreshViewer = (event: StorageEvent) => {
+    if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
     if (!viewerStorageChanged(event)) return;
     retireRepair();
     refreshSpeed();
@@ -1445,6 +1494,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   window.addEventListener?.("vortx:profile-changed", refreshSpeed);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(refreshSpeed);
+  // The player validates the first picture and a required resume after mounting the controls.
+  const afterAdmission = () => queueMicrotask(refreshMoments);
+  const momentEvents = ["durationchange", "resize", "error", "emptied", "ended"];
+  if (moments) {
+    for (const event of momentEvents) video.addEventListener(event, refreshMoments);
+    video.addEventListener("playing", afterAdmission);
+    video.addEventListener("seeked", afterAdmission);
+  }
   video.addEventListener("durationchange", () => {
     syncSpeed();
     renderStay();
@@ -1548,6 +1605,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       document.removeEventListener("keydown", noteStillHere);
       endHold();
       offSpeed();
+      offMoments?.();
+      if (moments) {
+        for (const event of momentEvents) video.removeEventListener(event, refreshMoments);
+        video.removeEventListener("playing", afterAdmission);
+        video.removeEventListener("seeked", afterAdmission);
+      }
       window.removeEventListener?.("storage", refreshViewer);
       window.removeEventListener?.("vortx:profile-changed", refreshSpeed);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);

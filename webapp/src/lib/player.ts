@@ -88,6 +88,8 @@ export interface PlayOptions {
    *  that stops loading hands over, once per play, to a later source at or above the picture playing that is
    *  not P2P (see sourceStall). Without it a stall never moves the play. */
   sourceFacts?: ReadonlyMap<string, HopFacts>;
+  /** A single current source from Detail. Never persisted or displayed as text. */
+  momentSource?: (url: string) => { identity: string; current: () => boolean } | null;
   /** Optional display facts for the current source, requested only by the settings sheet. */
   sourcePresentation?: (url: string) => SourceRowFacts | null;
   /** Detail supplies a pre-filtered chain and the owner of this one selection. */
@@ -420,8 +422,16 @@ async function mountAndLoad(
     episodeAdvance = "requested";
     opts.onNextEpisode?.();
   } : undefined;
+  const item = opts.item;
+  const file = item && !opts.live && !isLiveType(item.type) && !/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(url)
+    ? opts.momentSource?.(url) : null;
   controller = mountControls(host, vid, {
     title,
+    momentSource: file && item ? {
+      url, identity: [item.type, item.id, item.resumeId ?? item.id, opts.subtitleEpisode?.season ?? null,
+        opts.subtitleEpisode?.episode ?? null, file.identity],
+      current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
+    } : undefined,
     canSeek: ownsPlay,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,

@@ -24,7 +24,7 @@ function observe(identity: string | null) {
 
 /** Device-only preferences share one positive profile selection, including the account projection's
  *  binding and storage slot. Keep the original caption digest intact, with a distinct domain for each preference. */
-export function viewerLocal(namespace: "caption-style" | "playback-rate" | "source-marks") {
+export function viewerLocal(namespace: "caption-style" | "playback-rate" | "source-marks" | "saved-moments") {
   const { session, revision, mode } = sessionOwner();
   if (mode === "blocked") { observe(null); return null; }
   const accountId = session?.account.id;

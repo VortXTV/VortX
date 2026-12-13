@@ -1842,6 +1842,35 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
     fallbacks,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
+    // A media address alone can belong to different rows. Keep the installation and file
+    // description private and require the same unique row throughout this play.
+    momentSource: owner && meta && !kids && !liveProgramme ? url => {
+      const row = byUrl.get(url);
+      if (!row || row.url !== url || isSchedule(row as Parameters<typeof isSchedule>[0]) ||
+          meta.type !== owner.type || meta.id !== owner.id ||
+          !(meta.type === "movie" || (meta.type === "series" && episode?.id && episode.id !== meta.id))) return null;
+      const base = owner.groups.find(g => g.streams.includes(row))?.transportUrl;
+      if (!base) return null;
+      const describe = () => JSON.stringify([base, row.infoHash, row.fileIdx, row.behaviorHints?.filename,
+        row.behaviorHints?.bingeGroup, row.name, row.title, row.description]);
+      const identity = describe();
+      // URL canonicalisation for a large listing belongs to the first menu open, not Play.
+      let unique: boolean | undefined;
+      const address = (link?: string) => {
+        if (!link) return null;
+        try { const u = new URL(link); u.hash = ""; return u.href; } catch { return null; }
+      };
+      return { identity, current: () => {
+        if (!current() || owner.meta !== meta || owner.groups !== groupsAtPlay || owner.streamsLoading ||
+            !owner.sourcesCurrent?.() || !owner.listingCurrent?.() || row.url !== url || describe() !== identity) return false;
+        if (unique === undefined) {
+          const mounted = address(url);
+          unique = !!mounted && owner.groups.filter(g => g.transportUrl === base).length === 1 &&
+            owner.groups.flatMap(g => g.streams).filter(s => address(s?.url) === mounted).length === 1;
+        }
+        return unique;
+      } };
+    } : undefined,
     sourcePresentation: owner && !kids ? url => {
       const selected = byUrl.get(url);
       if (!selected || !sourcesCurrent(owner) || !current() || (getSettings().audioLang ?? "") !== audio) return null;
