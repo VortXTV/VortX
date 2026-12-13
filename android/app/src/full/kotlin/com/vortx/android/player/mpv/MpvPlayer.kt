@@ -21,6 +21,16 @@ import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.player.AudioOutputMode
 import com.vortx.android.player.BingeHandoffMark
 import com.vortx.android.player.BingeHandoffTrace
+import com.vortx.android.player.BingePrefetchArmRecord
+import com.vortx.android.player.BingePrefetchConfig
+import com.vortx.android.player.BingePrefetchLabel
+import com.vortx.android.player.MpvDemuxerCacheState
+import com.vortx.android.player.MpvEofDedupe
+import com.vortx.android.player.MpvPrefetchCommandSink
+import com.vortx.android.player.MpvPrefetchHandoff
+import com.vortx.android.player.MpvPrefetchReplaceOutcome
+import com.vortx.android.player.freshPlayerStateForLoad
+import com.vortx.android.diagnostics.DiagnosticRedaction
 import com.vortx.android.player.PlayerLoadTimingLedger
 import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.EngineFallbackReason
@@ -172,7 +182,9 @@ class MpvPlayer private constructor(
     /// mpv_event_end_file payload, so EOF/ERROR/STOP/QUIT/REDIRECT are native facts; UNKNOWN remains
     /// reachable only for reason codes a future libmpv might add, and fails safe (error, no advance).
     /// The former eof-reached flag heuristic is GONE: it was a global, non-source-scoped property that
-    /// could stale-race across source generations; with real reasons there is nothing left to infer.
+    /// could stale-race across source generations; with real reasons there is nothing left to infer. Its one
+    /// remaining read is source-scoped: a file kept open by the next episode's prefetch arm sends no END_FILE,
+    /// so eof-reached ends exactly that armed load generation once ([synthesizeKeptOpenEof]).
     private val failureCoordinator = EngineFailureCoordinator<EngineTerminalVerdict>()
     // Read/written ONLY by publication callbacks under MpvTerminalGate's own lock. Pending verdicts
     // retain this original source generation; never rename old EOF using a later host load counter.
@@ -293,7 +305,175 @@ class MpvPlayer private constructor(
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
-    override fun opensFinalTransport(playable: Playable): Boolean = loadTarget(playable) != playable.url
+    override fun opensFinalTransport(playable: Playable): Boolean = prefetchTarget(playable) != playable.url
+
+    // The next episode's prefetch handoff (BingePrefetchHandoff.kt). Owned by [prefetchLock], which never takes
+    // another of this player's locks while held. A load generation is the handoff's owner of one file.
+    private val prefetchLock = Any()
+    private val prefetchHandoff = MpvPrefetchHandoff<Long>(BingePrefetchConfig.CAP_BYTES)
+    private val eofDedupe = MpvEofDedupe<Long>()
+    private var prefetchRecord: BingePrefetchArmRecord? = null
+    private var prefetchVerdict: Pair<Long, MpvPrefetchReplaceOutcome>? = null
+    private var prefetchCacheSampledAt = 0L
+    private var prefetchRefusalLogged: Long? = null
+    private var requestedDemuxerMaxBytes: Long? = null
+    /** The playable whose per-file request identity is set now; the prefetch opens with exactly that identity. */
+    @Volatile private var playingIdentity: Playable? = null
+    private var lastLoadedUrl: String? = null
+
+    private val prefetchCommands = object : MpvPrefetchCommandSink {
+        override fun setPrefetchOption(name: String, value: String): Boolean = runCatching {
+            mpv.setPropertyString(name, value)
+            mpv.getPropertyString(name) == value
+        }.getOrDefault(false)
+
+        override fun appendPrefetchEntry(url: String): Long? = runCatching {
+            val before = mpv.getPropertyInt("playlist-count") ?: return null
+            // argv form, so a signed URL's commas and colons stay one argument.
+            mpv.command(arrayOf("loadfile", url, "append"))
+            val index = before
+            if (mpv.getPropertyInt("playlist-count") != before + 1) return null
+            if (mpv.getPropertyString("playlist/$index/filename") != url) return null
+            mpv.getPropertyString("playlist/$index/id")?.toLongOrNull()
+        }.getOrNull()
+
+        override fun removePrefetchEntry(id: Long): Boolean = runCatching {
+            val count = mpv.getPropertyInt("playlist-count") ?: return false
+            val index = (0 until count).firstOrNull { mpv.getPropertyString("playlist/$it/id")?.toLongOrNull() == id }
+                ?: return false
+            mpv.command(arrayOf("playlist-remove", index.toString()))
+            true
+        }.getOrDefault(false)
+    }
+
+    override val supportsNextEpisodePrefetch: Boolean = true
+
+    override fun armNextEpisodePrefetch(next: Playable): Boolean {
+        val playing = playingIdentity
+        if (released.get() || !playbackStarted || playing == null || next.url == playing.url) return false
+        val owner = subtitleLoadGeneration.get()
+        val target = loadTarget(next)
+        val line = synchronized(prefetchLock) {
+            if (!prefetchHandoff.canArm(owner)) return false
+            val described = "host=${com.vortx.android.player.PlayerLoadDiagnostics.hostOf(target) ?: "-"} " +
+                "url=${DiagnosticRedaction.token("url", target)}"
+            when (val outcome = prefetchHandoff.arm(owner, target, prefetchRequestIdentityMatches(playing, next), prefetchCommands)) {
+                is MpvPrefetchHandoff.ArmOutcome.Armed -> {
+                    prefetchRecord = BingePrefetchArmRecord(next.watchPartyVideoId, next.url, target)
+                    prefetchCacheSampledAt = 0L
+                    "prefetch armed token=$owner entry=${outcome.entryId} final=${target != next.url} $described"
+                }
+                is MpvPrefetchHandoff.ArmOutcome.Refused -> {
+                    if (outcome.reason == "armed" || outcome.reason == "once" || prefetchRefusalLogged == owner) return false
+                    prefetchRefusalLogged = owner
+                    "prefetch refused token=$owner reason=${outcome.reason} $described"
+                }
+            }
+        }
+        DiagnosticsLog.log("binge", line)
+        return line.startsWith("prefetch armed")
+    }
+
+    override fun disarmNextEpisodePrefetch(reason: String) {
+        val bounded = synchronized(prefetchLock) {
+            if (!prefetchHandoff.disarm(null, prefetchCommands)) return
+            prefetchHandoff.capLowered
+        }
+        DiagnosticsLog.log("binge", "prefetch disarmed reason=$reason bounded=${if (bounded) "Y" else "N"}")
+    }
+
+    override fun adoptsNextEpisodePrefetch(next: Playable): Boolean {
+        val playing = playingIdentity ?: return false
+        if (released.get() || !prefetchRequestIdentityMatches(playing, next)) return false
+        return synchronized(prefetchLock) {
+            val record = prefetchRecord ?: return@synchronized false
+            val reusable = prefetchHandoff.armed?.url ?: prefetchHandoff.prefetchedUrl
+            record.episodeId == next.watchPartyVideoId && record.sourceUrl == next.url && reusable == record.armedUrl
+        }
+    }
+
+    /** What [load] opens: the frozen armed URL for the armed episode and link, else [loadTarget]. */
+    private fun prefetchTarget(playable: Playable): String {
+        return synchronized(prefetchLock) {
+            prefetchRecord?.target(playable.watchPartyVideoId, playable.url) { loadTarget(playable) }
+        } ?: loadTarget(playable)
+    }
+
+    /** At most once a second while armed: once the demuxer read the playing file to its end, mpv starts the
+     *  prefetch, and the global cap drops to the prefetch cap so the two demuxers stay bounded. */
+    private fun observePrefetchCache() {
+        val owner = subtitleLoadGeneration.get()
+        val now = SystemClock.elapsedRealtime()
+        val lowered = synchronized(prefetchLock) {
+            if (!prefetchHandoff.keepsOpen(owner) || prefetchHandoff.capLowered ||
+                now - prefetchCacheSampledAt < PREFETCH_CACHE_SAMPLE_MS) return
+            prefetchCacheSampledAt = now
+            val atEof = MpvDemuxerCacheState.atEof(mpv.getPropertyString(PROP_DEMUXER_CACHE_STATE))
+            prefetchHandoff.observeCache(owner, atEof) == MpvPrefetchHandoff.CapChange.LOWER
+        }
+        if (!lowered) return
+        reapplyDemuxerMaxBytes()
+        DiagnosticsLog.log("binge", "prefetch started token=$owner cap=${BingePrefetchConfig.CAP_BYTES}")
+    }
+
+    /** A seek before the cached range while the cap is held: the playing demuxer must read again, so its own cap
+     *  comes back. The next cache sample at its end lowers it again. */
+    private fun seekLeavesPrefetchCache(targetSeconds: Double) {
+        if (!targetSeconds.isFinite()) return
+        val restored = synchronized(prefetchLock) {
+            if (!prefetchHandoff.capLowered) return
+            val start = MpvDemuxerCacheState.seekableStart(mpv.getPropertyString(PROP_DEMUXER_CACHE_STATE))
+            targetSeconds < (start ?: Double.POSITIVE_INFINITY) &&
+                prefetchHandoff.observeSeekOutOfCache() == MpvPrefetchHandoff.CapChange.RESTORE
+        }
+        if (!restored) return
+        reapplyDemuxerMaxBytes()
+        DiagnosticsLog.log("binge", "prefetch cap restored for a seek out of cache")
+    }
+
+    /** The armed file is kept open at its end, so mpv sends no END_FILE eof for it: this is its one end. */
+    private fun synthesizeKeptOpenEof() {
+        val owner = subtitleLoadGeneration.get()
+        val claimed = synchronized(prefetchLock) {
+            MpvEofDedupe.synthesizes(eofReached = true, keptOpenOwner = prefetchHandoff.armed?.owner, owner = owner) &&
+                eofDedupe.claim(owner)
+        }
+        if (!claimed || released.get()) return
+        DiagnosticsLog.log("binge", "prefetch kept-open end token=$owner")
+        terminalGate.onTerminal(MpvTerminalEvent(MpvTerminalReason.EOF))
+    }
+
+    /** mpv started the appended entry itself (an error end, which keep-open does not hold): remove it, so nothing
+     *  plays that the app did not load. The app's own error handling continues for the old file. */
+    private fun removeUnexpectedPrefetchAdvance(entryID: Long) {
+        val removed = synchronized(prefetchLock) {
+            val id = prefetchHandoff.unexpectedAdvance(entryID) ?: return
+            prefetchCommands.removePrefetchEntry(id)
+            prefetchCommands.setPrefetchOption("keep-open", "no")
+            prefetchCommands.setPrefetchOption("prefetch-playlist", "no")
+            prefetchRecord = null
+            id
+        }
+        DiagnosticsLog.log("binge", "prefetch entry started by mpv; removed entry=$removed")
+    }
+
+    /** FILE_LOADED of the advanced file: whether its open was the prefetch, on the handoff line and the log. */
+    private fun notePrefetchVerdict() {
+        val generation = subtitleLoadGeneration.get()
+        val outcome = synchronized(prefetchLock) {
+            val verdict = prefetchVerdict?.takeIf { it.first == generation }
+            prefetchVerdict = null
+            verdict?.second
+        } ?: return
+        val openMs = loadTimingLedger.sinceIssueMs()
+        val label = BingePrefetchLabel.label(outcome, openMs)
+        loadTimingLedger.currentOwner()?.let { owner -> BingeHandoffTrace.recorder.notePrefetch(label, owner) }
+        DiagnosticsLog.log("binge", "prefetch verdict token=$generation prefetch=${label.wire} open=${openMs ?: "-"}ms")
+    }
+
+    private fun reapplyDemuxerMaxBytes() {
+        synchronized(prefetchLock) { requestedDemuxerMaxBytes }?.let(::applyReadAheadCap)
+    }
 
     override fun bindPlaybackOwner(original: PlaybackOwnerToken): Boolean =
         synchronized(subtitleGenerationGate) {
@@ -352,6 +532,7 @@ class MpvPlayer private constructor(
                     }
                     _state.update { it.copy(positionMs = (value * 1000).toLong().coerceAtLeast(0L)) }
                     sampleStartupPresentation() // Read fresh native facts; never trust this unowned event value.
+                    observePrefetchCache()
                 }
                 PROP_DURATION -> _state.update { it.copy(durationMs = (value * 1000).toLong().coerceAtLeast(0L)) }
                 // `demuxer-cache-time` is the ABSOLUTE timestamp (seconds) of the end of the forward cache,
@@ -381,6 +562,7 @@ class MpvPlayer private constructor(
                     if (value || playbackStarted) _state.update { it.copy(isBuffering = value) }
                 }
                 PROP_SUB_VISIBILITY -> refreshTracks(rearmHealth = false)
+                PROP_EOF_REACHED -> if (value) synthesizeKeptOpenEof()
             }
         }
 
@@ -410,6 +592,10 @@ class MpvPlayer private constructor(
                 mainHandler.post { load(origin.copy(transportUrl = null)) }
                 return
             }
+            // The kept-open file's end was already synthesized from eof-reached: its later real END_FILE eof
+            // (after a disarm turned keep-open off) is the same end and counts once.
+            if (event.reason == MpvTerminalReason.EOF &&
+                synchronized(prefetchLock) { eofDedupe.claimed == subtitleLoadGeneration.get() }) return
             val applied = terminalGate.onTerminal(event)
             if (applied?.nativeError != null) {
                 Log.e(TAG, "mpv terminal ${applied.reason}; native error=${applied.nativeError}")
@@ -417,6 +603,7 @@ class MpvPlayer private constructor(
         }
 
         override fun eventStartFile(entryID: Long) {
+            removeUnexpectedPrefetchAdvance(entryID)
             synchronized(subtitleGenerationGate) {
                 metadataLoadIdentity.started(entryID)
                 startupSample = null
@@ -467,6 +654,7 @@ class MpvPlayer private constructor(
                         if (owner != null) BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADED, owner)
                         DiagnosticsLog.log("player", line)
                     }
+                    notePrefetchVerdict()
                 }
                 MPVLib.Event.VIDEO_RECONFIG -> refreshTracks()
                 MPVLib.Event.AUDIO_RECONFIG -> {
@@ -552,6 +740,8 @@ class MpvPlayer private constructor(
         mpv.observeProperty(PROP_TRACK_LIST, MPVLib.Format.NONE)
         // Subtitle Off/On is a visibility switch, which track-list does not report: republish the selection.
         mpv.observeProperty(PROP_SUB_VISIBILITY, MPVLib.Format.FLAG)
+        // Read only for a file kept open by the next episode's prefetch arm; every other end is END_FILE's.
+        mpv.observeProperty(PROP_EOF_REACHED, MPVLib.Format.FLAG)
         mpv.observeProperty("video-params/gamma", MPVLib.Format.STRING)
         mpv.observeProperty("video-out-params/gamma", MPVLib.Format.STRING)
         mpv.addObserver(observer)
@@ -574,8 +764,15 @@ class MpvPlayer private constructor(
             startupSample = null
             sessionAudioPreset.loading()
             audioPresetReconciledRead = null
-            _state.update { it.copy(metadata = com.vortx.android.player.PlaybackMetadata(),
-                sessionAudioPreset = sessionAudioPreset.state, startupEvidence = PlaybackStartupEvidence.AWAITING) }
+            // A new file on a live player (the next episode on a carried engine) starts from a fresh state, as a
+            // new engine would: no position, duration, tracks or end left from the previous file.
+            val newFile = lastLoadedUrl != null && lastLoadedUrl != playable.url
+            lastLoadedUrl = playable.url
+            _state.update {
+                (if (newFile) freshPlayerStateForLoad().copy(isPaused = it.isPaused) else it).copy(
+                    metadata = com.vortx.android.player.PlaybackMetadata(),
+                    sessionAudioPreset = sessionAudioPreset.state, startupEvidence = PlaybackStartupEvidence.AWAITING)
+            }
             generation to original
         }
         retireAlignment?.invoke()
@@ -612,6 +809,7 @@ class MpvPlayer private constructor(
         for ((name, value) in streamHttpPropertyWrites(playable)) {
             mpv.setPropertyString(name, value)
         }
+        playingIdentity = playable
         // The player instance survives `loadfile replace`; pick up a Settings change for the next title and
         // clear the old filter when the toggle moved OFF.
         synchronized(subtitleGenerationGate) {
@@ -670,6 +868,7 @@ class MpvPlayer private constructor(
         }
 
         // loadfile as an argv array so a URL containing mpv's list/escape chars is one argument.
+        var opened: String? = null
         val issuedLine = synchronized(subtitleGenerationGate) {
             if (released.get() || subtitleLoadGeneration.get() != loadGeneration) return
             // `sub-visibility` is a global option: start each file visible, as before Off became a visibility
@@ -678,7 +877,8 @@ class MpvPlayer private constructor(
             // Stamped before the command: START_FILE and FILE_LOADED can arrive before it returns. A trailer
             // reloads often and is not narrated.
             // A prepared final URL is opened in place of the add-on link; the add-on link stays the identity.
-            val target = loadTarget(playable)
+            val target = prefetchTarget(playable)
+            opened = target
             if (target != playable.url) {
                 finalTransportOrigin = playable
                 finalTransportFallback.arm(loadGeneration)
@@ -696,6 +896,19 @@ class MpvPlayer private constructor(
             loadTimingLedger.issued(metadataEntryID)
         }
         issuedLine?.let { line -> DiagnosticsLog.log("player", line) }
+        // The replace already adopted or abandoned the prefetch: only now do keep-open and the playlist prefetch
+        // go off, and this file's own cap (written clamped above while a prefetch was bounded) comes back.
+        val target = opened ?: return
+        val replaced = synchronized(prefetchLock) {
+            val outcome = prefetchHandoff.completeReplace(target, prefetchCommands)
+            prefetchRecord = null
+            prefetchVerdict = if (outcome == MpvPrefetchReplaceOutcome.NotArmed) null else loadGeneration to outcome
+            outcome
+        }
+        if (replaced != MpvPrefetchReplaceOutcome.NotArmed) {
+            reapplyDemuxerMaxBytes()
+            DiagnosticsLog.log("binge", "prefetch replace token=$loadGeneration outcome=$replaced")
+        }
         // START/FILE_LOADED can precede command return. Reconcile both arrival orders without
         // republishing tracks, rearming audio health, or issuing another native load command.
         refreshTracks(rearmHealth = false, metadataOnly = true)
@@ -781,7 +994,12 @@ class MpvPlayer private constructor(
     }
 
     private fun applyReadAheadCap(bytes: Long) {
-        val value = bytes.toString()
+        // While a started prefetch can be reading, no write (memory shed, pause clamp, their restores) exceeds
+        // the prefetch cap; the requested value comes back once the handoff ends.
+        val value = synchronized(prefetchLock) {
+            requestedDemuxerMaxBytes = bytes
+            prefetchHandoff.clamp(bytes)
+        }.toString()
         // The second property is present on newer mpv cache backends. Older builds may reject it, so each
         // write is independent and fail-soft while demuxer-max-bytes remains the authoritative cap.
         runCatching { mpv.setPropertyString(OPT_DEMUXER_MAX_BYTES, value) }
@@ -796,10 +1014,12 @@ class MpvPlayer private constructor(
     }
 
     override fun seekTo(positionMs: Long) {
+        seekLeavesPrefetchCache(positionMs.coerceAtLeast(0L) / 1000.0)
         mpv.command(arrayOf("seek", (positionMs.coerceAtLeast(0L) / 1000.0).toString(), "absolute"))
     }
 
     override fun seekBy(deltaMs: Long) {
+        seekLeavesPrefetchCache(_state.value.positionMs / 1000.0 + deltaMs / 1000.0)
         // mpv's own relative seek: exact against mpv's true position (the observed time-pos can lag up
         // to a second behind) and natively clamped to [0, duration], so no state math here.
         mpv.command(arrayOf("seek", (deltaMs / 1000.0).toString(), "relative"))
@@ -1838,6 +2058,12 @@ class MpvPlayer private constructor(
         subtitleLoadScope.cancel()
         runtimePolicyScope.cancel()
         mpv.removeObserver(observer)
+        // The core goes, and every started prefetch with it.
+        synchronized(prefetchLock) {
+            prefetchHandoff.reset()
+            prefetchRecord = null
+            prefetchVerdict = null
+        }
         // Native destruction owns final cleanup of any still-attached surface. SurfaceHolder may deliver
         // surfaceDestroyed before or after this call; both paths are idempotent at the seam.
         // Retained subtitle files are deliberately collected only AFTER destroy returns successfully.
@@ -2096,6 +2322,9 @@ class MpvPlayer private constructor(
         private const val PROP_AID = "aid"
         private const val PROP_SID = "sid"
         private const val PROP_SUB_VISIBILITY = "sub-visibility"
+        private const val PROP_EOF_REACHED = "eof-reached"
+        /** The next episode's prefetch reads the demuxer cache state at most once a second while armed. */
+        private const val PREFETCH_CACHE_SAMPLE_MS = 1_000L
         private const val PROP_SECONDARY_SID = "secondary-sid"
         private const val PROP_SUB_DELAY = "sub-delay"
         private const val PROP_AUDIO_DELAY = "audio-delay"
@@ -2156,6 +2385,13 @@ class MpvPlayer private constructor(
         internal fun loadTarget(playable: Playable): String =
             playable.transportUrl?.takeIf { it.isNotBlank() && playable.headers.isEmpty() && playable.userAgent == null }
                 ?: playable.url
+
+        /**
+         * A prefetch opens with the request identity that is set while the playing file plays, so [next] may be
+         * prefetched only when its own per-file writes would set exactly that identity.
+         */
+        internal fun prefetchRequestIdentityMatches(playing: Playable, next: Playable): Boolean =
+            streamHttpPropertyWrites(playing) == streamHttpPropertyWrites(next)
 
         internal fun streamHttpPropertyWrites(playable: Playable): List<Pair<String, String>> = buildList {
             add(OPT_HTTP_HEADER_FIELDS to "")

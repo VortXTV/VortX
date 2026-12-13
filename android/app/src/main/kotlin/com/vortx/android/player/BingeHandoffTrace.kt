@@ -115,6 +115,10 @@ internal class PlayerLoadTimingLedger(private val nowMs: () -> Long = { System.n
 
     @Synchronized
     fun currentOwner(): String? = issue?.url
+
+    /** Milliseconds since the narrated load's loadfile, or null when no load is narrated. */
+    @Synchronized
+    fun sinceIssueMs(): Long? = issue?.let { nowMs() - it.atMs }
 }
 
 /** One point of a binge handoff, from the end of an episode to the next one's first frame and audio. */

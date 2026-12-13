@@ -38,6 +38,24 @@ interface PlayerEngine {
     /** Whether [load] would open [playable]'s prepared final URL. Only libmpv does; Media3 opens the add-on link. */
     fun opensFinalTransport(playable: com.vortx.android.model.Playable): Boolean = false
 
+    /**
+     * The next episode's prefetch handoff ([BingePrefetchConfig]): whether this engine can open the prepared next
+     * episode ahead of the advance. Off for an engine that cannot; the player screen's arm gate reads it.
+     */
+    val supportsNextEpisodePrefetch: Boolean get() = false
+
+    /** Opens [next] ahead of the advance, once per playing file. The caller already applied the arm gate. */
+    fun armNextEpisodePrefetch(next: com.vortx.android.model.Playable): Boolean = false
+
+    /** A non-advance end of the arm (sleep at the end, exit, error, an advance to anything else). */
+    fun disarmNextEpisodePrefetch(reason: String) {}
+
+    /**
+     * True when this engine armed or started exactly [next]'s open, so the accepted advance keeps this engine and
+     * loads [next] here, adopting the open, instead of building a new engine with a cold open.
+     */
+    fun adoptsNextEpisodePrefetch(next: com.vortx.android.model.Playable): Boolean = false
+
     /** True only when this engine can shift subtitle presentation time while playback is live. */
     val subtitleDelayAvailable: Boolean get() = false
 
