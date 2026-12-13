@@ -13,7 +13,8 @@ class PlayerSelectorUiSourceContractTest {
 
         val quality = block.indexOf("label = qualityTitle")
         val audio = block.indexOf("label = \"Audio language\"")
-        val sources = block.indexOf("add(SheetOption(sourcesTitle")
+        assertTrue(block.contains("title = sourcesTitle"))
+        val sources = block.indexOf("add(SheetOption(playerCount(R.plurals.player_source_count, sourceChoices.size)")
         val rows = block.indexOf("sourceChoices.forEach")
         assertTrue(quality >= 0 && quality < audio && audio < sources && sources < rows)
         assertTrue(chrome.contains("Release-name hint"))

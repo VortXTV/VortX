@@ -70,10 +70,11 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -3935,7 +3936,7 @@ private fun activeSkipSegment(segments: List<SkipSegment>, positionMs: Long): Sk
 /// on the whole SECOND (not the raw ms position) so it re-derives at most once per second, not per frame.
 /// A live countdown gets a separate, reachable 48dp X action; Off keeps the manual Skip pill without X.
 @Composable
-private fun androidx.compose.foundation.layout.BoxScope.SkipButton(
+internal fun androidx.compose.foundation.layout.BoxScope.SkipButton(
     segments: List<SkipSegment>,
     positionMs: Long,
     emberAccent: Color,
@@ -3959,7 +3960,10 @@ private fun androidx.compose.foundation.layout.BoxScope.SkipButton(
         ?.takeIf { it.segment == activeKey }
         ?.remainingSeconds
         ?.let { kotlin.math.ceil(it).toInt().coerceAtLeast(1) }
-    val displayLabel = remainingSeconds?.let { "${active.label} in ${it}s" } ?: active.label
+    val words = playerSkipWords(active.kind)
+    val displayLabel = if (remainingSeconds == null) stringResource(words.manual)
+        else stringResource(words.timer, remainingSeconds)
+    val spokenLabel = if (remainingSeconds == null) displayLabel else playerCount(words.spoken, remainingSeconds)
     val cancelActionSelected = remainingSeconds != null && cancelFocused
     val primaryActionSelected = !cancelActionSelected
 
@@ -3979,8 +3983,8 @@ private fun androidx.compose.foundation.layout.BoxScope.SkipButton(
                     tint = if (primaryActionSelected) emberAccent else emberAccent.copy(alpha = 0.45f),
                 )
                 .clickable(role = Role.Button) { onSkip(active) }
-                .semantics {
-                    contentDescription = displayLabel
+                .clearAndSetSemantics {
+                    contentDescription = spokenLabel
                     selected = primaryActionSelected
                 }
                 .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -4001,6 +4005,7 @@ private fun androidx.compose.foundation.layout.BoxScope.SkipButton(
             )
         }
         if (remainingSeconds != null) {
+            val cancelLabel = stringResource(words.cancel)
             Box(
                 modifier = Modifier
                     .size(48.dp)
@@ -4009,8 +4014,8 @@ private fun androidx.compose.foundation.layout.BoxScope.SkipButton(
                         tint = if (cancelActionSelected) emberAccent else emberAccent.copy(alpha = 0.45f),
                     )
                     .clickable(role = Role.Button) { onCancel(active) }
-                    .semantics {
-                        contentDescription = "Cancel automatic ${active.label.lowercase()}"
+                    .clearAndSetSemantics {
+                        contentDescription = cancelLabel
                         selected = cancelActionSelected
                     },
                 contentAlignment = Alignment.Center,

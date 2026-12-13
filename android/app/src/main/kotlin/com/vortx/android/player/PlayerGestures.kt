@@ -55,6 +55,7 @@ import androidx.compose.ui.input.pointer.isPrimaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -63,6 +64,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
 import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.ui.theme.vortxGlassProminent
 import kotlinx.coroutines.flow.StateFlow
@@ -387,12 +389,12 @@ internal fun BoxScope.UnlockHintPill(emberAccent: Color, onUnlock: () -> Unit) {
     ) {
         Icon(
             imageVector = Icons.Filled.Lock,
-            contentDescription = "Unlock player controls",
+            contentDescription = stringResource(R.string.player_gesture_unlock_action),
             tint = Color.White,
             modifier = Modifier.size(18.dp),
         )
         Text(
-            text = "Tap to unlock",
+            text = stringResource(R.string.player_gesture_unlock_hint),
             color = Color.White,
             fontWeight = FontWeight.SemiBold,
             fontSize = 14.sp,
@@ -749,7 +751,7 @@ internal fun Modifier.playerWheelSeek(
 @Composable
 internal fun BoxScope.HoldSpeedPill(speed: Double?, emberAccent: Color) {
     val held = speed ?: return
-    val pill = PlayerTimeLabel.holdPill(held)
+    val pill = PlayerTimeLabel.holdPill(held, playerTimeWords())
     Row(
         modifier = Modifier
             .align(Alignment.TopCenter)

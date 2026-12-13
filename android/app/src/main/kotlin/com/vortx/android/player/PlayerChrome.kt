@@ -659,10 +659,11 @@ internal fun PlayerChrome(
                             label = qualityTitle,
                             selected = false,
                             detail = when (qualityChoices.size) {
-                                0 -> "Unavailable"
-                                1 -> "${qualityChoices.first().label} only"
-                                else -> "${qualityChoices.size} options ›"
+                                0 -> stringResource(R.string.player_quality_unavailable)
+                                1 -> stringResource(R.string.player_quality_only, qualityChoices.first().label)
+                                else -> playerCount(R.plurals.player_quality_count, qualityChoices.size)
                             },
+                            showChevron = qualityChoices.size > 1,
                             enabled = qualityChoices.any { playerReplacementChoiceEnabled(it.selected, episodeSwitchPending) },
                             dismissOnPick = false,
                             onPick = { openSheet = ControlSheet.QUALITY },
@@ -678,9 +679,10 @@ internal fun PlayerChrome(
                             onPick = { openSheet = ControlSheet.SOURCE_AUDIO },
                         ),
                     )
-                    add(SheetOption(sourcesTitle, false, enabled = false, isHeader = true))
+                    add(SheetOption(playerCount(R.plurals.player_source_count, sourceChoices.size),
+                        false, enabled = false, isHeader = true))
                     if (sourceSwitching) {
-                        add(SheetOption(if (episodeSwitchPending) "Switching episode..." else switchingSource,
+                        add(SheetOption(if (episodeSwitchPending) stringResource(R.string.player_episode_switching) else switchingSource,
                             false, enabled = false, isStatus = true))
                     } else if (sourceSwitchError != null) {
                         add(
@@ -751,7 +753,7 @@ internal fun PlayerChrome(
                 title = qualityTitle,
                 options = buildList {
                     if (sourceSwitching) {
-                        add(SheetOption(if (episodeSwitchPending) "Switching episode..." else switchingSource,
+                        add(SheetOption(if (episodeSwitchPending) stringResource(R.string.player_episode_switching) else switchingSource,
                             false, enabled = false, isStatus = true))
                     } else if (sourceSwitchError != null) {
                         add(
@@ -781,21 +783,25 @@ internal fun PlayerChrome(
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
             ControlSheet.EPISODES -> ControlSelectionSheet(
-                title = "Episodes",
+                title = stringResource(R.string.player_episodes),
                 options = buildList {
                     if (sourceSwitching) {
-                        add(SheetOption("Switching episode...", false, enabled = false, isStatus = true))
+                        add(SheetOption(stringResource(R.string.player_episode_switching), false, enabled = false, isStatus = true))
                     } else if (sourceSwitchError != null) {
-                        add(SheetOption("Episode switch failed", false, enabled = false, isStatus = true))
+                        add(SheetOption(stringResource(R.string.player_episode_failed), false, enabled = false, isStatus = true))
                     }
                     failedEpisode?.let { failed ->
-                        add(SheetOption("Retry S${failed.season} · E${failed.episode}", false,
+                        add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
+                            spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
                             detail = failed.title, dismissOnPick = false, onPick = onRetryEpisode))
                     }
                     episodeChoices.forEach { choice ->
                         add(
                             SheetOption(
-                                label = choice.label,
+                                label = stringResource(R.string.player_episode_label,
+                                    choice.episode.season, choice.episode.episode, choice.episode.title),
+                                spokenLabel = stringResource(R.string.player_episode_spoken,
+                                    choice.episode.season, choice.episode.episode, choice.episode.title),
                                 selected = choice.selected,
                                 enabled = playerReplacementChoiceEnabled(choice.selected),
                                 isChoice = true,
@@ -1118,20 +1124,23 @@ internal fun PlayerChrome(
                 title = "More player controls",
                 options = buildList {
                     onShowQueue?.let { show ->
-                        add(SheetOption("Playback queue", false, detail = "$queueCount titles ›", onPick = {
-                            openSheet = ControlSheet.NONE
-                            show()
-                        }))
+                        add(SheetOption(stringResource(R.string.player_queue_title), false, showChevron = true,
+                            detail = playerCount(R.plurals.player_queue_count, queueCount), onPick = {
+                                openSheet = ControlSheet.NONE
+                                show()
+                            }))
                     }
                     if (PlayerChromeOverflowAction.QUALITY in overflowPlacement.overflow) {
-                        add(SheetOption(qualityTitle, false, detail = "${qualityChoices.size} options ›", onPick = {
-                            openMoreSubsheet(ControlSheet.QUALITY)
-                        }, dismissOnPick = false))
+                        add(SheetOption(qualityTitle, false, showChevron = true,
+                            detail = playerCount(R.plurals.player_quality_count, qualityChoices.size), onPick = {
+                                openMoreSubsheet(ControlSheet.QUALITY)
+                            }, dismissOnPick = false))
                     }
                     if (PlayerChromeOverflowAction.EPISODES in overflowPlacement.overflow) {
-                        add(SheetOption("Episodes", false, detail = "${episodeChoices.size} episodes ›", onPick = {
-                            openMoreSubsheet(ControlSheet.EPISODES)
-                        }, dismissOnPick = false))
+                        add(SheetOption(stringResource(R.string.player_episodes), false, showChevron = true,
+                            detail = playerCount(R.plurals.player_episode_count, episodeChoices.size), onPick = {
+                                openMoreSubsheet(ControlSheet.EPISODES)
+                            }, dismissOnPick = false))
                     }
                     add(
                         SheetOption(
@@ -1146,9 +1155,10 @@ internal fun PlayerChrome(
                         openMoreSubsheet(ControlSheet.SPEED)
                     }, dismissOnPick = false))
                     if (PlayerChromeOverflowAction.CHAPTERS in overflowPlacement.overflow) {
-                        add(SheetOption(chaptersTitle, false, detail = "${chapters.size} chapters ›", onPick = {
-                            openMoreSubsheet(ControlSheet.CHAPTERS)
-                        }, dismissOnPick = false))
+                        add(SheetOption(chaptersTitle, false, showChevron = true,
+                            detail = playerCount(R.plurals.player_chapter_count, chapters.size), onPick = {
+                                openMoreSubsheet(ControlSheet.CHAPTERS)
+                            }, dismissOnPick = false))
                     }
                     add(SheetOption("Aspect ratio", false, detail = videoScaleModeLabel(scaleMode), onPick = {
                         openMoreSubsheet(ControlSheet.VIDEO)
@@ -1192,7 +1202,7 @@ internal fun PlayerChrome(
                     )
                     add(
                         SheetOption(
-                            label = "Sleep Timer",
+                            label = stringResource(R.string.player_sleep_timer),
                             selected = false,
                             detail = sleepStatusDetail(sleepSelectionMinutes, sleepAtEpisodeEnd),
                             onPick = { openSheet = ControlSheet.SLEEP },
@@ -1325,11 +1335,11 @@ internal fun PlayerChrome(
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
             ControlSheet.SLEEP -> ControlSelectionSheet(
-                title = "Sleep Timer",
+                title = stringResource(R.string.player_sleep_timer),
                 options = buildList {
                     add(
                         SheetOption(
-                            label = "Off",
+                            label = stringResource(R.string.player_sleep_off),
                             selected = sleepSelectionMinutes == null && !sleepAtEpisodeEnd,
                             isChoice = true,
                             dismissOnPick = false,
@@ -1339,7 +1349,7 @@ internal fun PlayerChrome(
                     SLEEP_TIMER_MINUTES.forEach { minutes ->
                         add(
                             SheetOption(
-                                label = "$minutes minutes",
+                                label = playerCount(R.plurals.player_time_duration_minute, minutes),
                                 selected = sleepSelectionMinutes == minutes && !sleepAtEpisodeEnd,
                                 isChoice = true,
                                 dismissOnPick = false,
@@ -1351,7 +1361,7 @@ internal fun PlayerChrome(
                     if (sleepEndOfEpisodeAvailable) {
                         add(
                             SheetOption(
-                                label = "End of episode",
+                                label = stringResource(R.string.player_sleep_episode_end),
                                 selected = sleepAtEpisodeEnd,
                                 isChoice = true,
                                 dismissOnPick = false,
@@ -1738,6 +1748,8 @@ private data class SheetOption(
     val isChoice: Boolean = false,
     val dismissOnPick: Boolean = true,
     val sourceFacts: (() -> SourceRowFacts)? = null,
+    val showChevron: Boolean = false,
+    val spokenLabel: String? = null,
     val onPick: () -> Unit = {},
 )
 
@@ -1774,10 +1786,11 @@ private fun secondSubtitleLabel(tracks: List<PlayerTrack>, secondaryId: Int): St
 }
 
 /// The Sleep Timer row's right-aligned status shown in the Player Settings sheet.
+@Composable
 private fun sleepStatusDetail(minutes: Int?, atEpisodeEnd: Boolean): String = when {
-    atEpisodeEnd -> "End of episode"
-    minutes != null -> "$minutes min"
-    else -> "Off"
+    atEpisodeEnd -> stringResource(R.string.player_sleep_episode_end)
+    minutes != null -> playerCount(R.plurals.player_time_duration_minute, minutes)
+    else -> stringResource(R.string.player_sleep_off)
 }
 
 /// The right-aligned human label of the top preferred language (TV language rows), e.g. "English".
@@ -2356,6 +2369,9 @@ private fun ControlSelectionSheet(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = option.label,
+                            modifier = option.spokenLabel?.let { spoken ->
+                                Modifier.clearAndSetSemantics { contentDescription = spoken }
+                            } ?: Modifier,
                             color = when {
                                 option.selected -> emberAccent
                                 option.enabled -> Color.White
@@ -2382,6 +2398,10 @@ private fun ControlSelectionSheet(
                     }
                     if (option.detail.isNotEmpty() && !longDetail) {
                         Text(text = option.detail, color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                    }
+                    if (option.showChevron) {
+                        Text(" ›", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp,
+                            modifier = Modifier.clearAndSetSemantics { })
                     }
                     if (option.selected) {
                         Icon(
@@ -2693,6 +2713,10 @@ private fun TransportBar(
     var scrubValue by remember { mutableStateOf(0f) }
     // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
     val tvTimeLabelFocus = remember { FocusRequester() }
+    val toggleLabel = stringResource(R.string.player_transport_toggle)
+    val playbackState = stringResource(if (state.isPaused) R.string.player_transport_paused else R.string.player_transport_playing)
+    val backLabel = playerCount(R.plurals.player_seek_back, (backStepMs / 1000L).toInt())
+    val forwardLabel = playerCount(R.plurals.player_seek_forward, (seekStepMs / 1000L).toInt())
 
     val duration = state.durationMs.coerceAtLeast(0L)
     val position = state.positionMs.coerceIn(0L, if (duration > 0L) duration else Long.MAX_VALUE)
@@ -2743,12 +2767,12 @@ private fun TransportBar(
             // hunt through individually-labelled icon buttons.
             modifier = Modifier.semantics {
                 customActions = listOf(
-                    CustomAccessibilityAction("Play or pause") { onTogglePause(); true },
-                    CustomAccessibilityAction("Back ${backStepMs / 1000} seconds") {
+                    CustomAccessibilityAction(toggleLabel) { onTogglePause(); true },
+                    CustomAccessibilityAction(backLabel) {
                         if (duration > 0L) onSeekBy(-backStepMs)
                         true
                     },
-                    CustomAccessibilityAction("Forward $seekStepSeconds seconds") {
+                    CustomAccessibilityAction(forwardLabel) {
                         if (duration > 0L) onSeekBy(seekStepMs)
                         true
                     },
@@ -2766,12 +2790,12 @@ private fun TransportBar(
                         ),
                     )
                     .semantics {
-                        stateDescription = if (state.isPaused) "Paused" else "Playing"
+                        stateDescription = playbackState
                     },
             ) {
                 Icon(
                     imageVector = if (state.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                    contentDescription = if (state.isPaused) "Play" else "Pause",
+                    contentDescription = stringResource(if (state.isPaused) R.string.player_transport_play else R.string.player_transport_pause),
                     tint = Color.White,
                 )
             }
@@ -2788,7 +2812,7 @@ private fun TransportBar(
             ) {
                 Icon(
                     imageVector = backIcon,
-                    contentDescription = "Back ${backStepMs / 1000} seconds",
+                    contentDescription = backLabel,
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
                 )
             }
@@ -2799,7 +2823,7 @@ private fun TransportBar(
             ) {
                 Icon(
                     imageVector = forwardIcon,
-                    contentDescription = "Forward $seekStepSeconds seconds",
+                    contentDescription = forwardLabel,
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
                 )
             }
@@ -2817,7 +2841,7 @@ private fun TransportBar(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.SkipPrevious,
-                        contentDescription = "Previous chapter",
+                        contentDescription = stringResource(R.string.player_previous_chapter),
                         tint = if (prevTarget != null) Color.White else Color.White.copy(alpha = 0.4f),
                     )
                 }
@@ -2828,7 +2852,7 @@ private fun TransportBar(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.SkipNext,
-                        contentDescription = "Next chapter",
+                        contentDescription = stringResource(R.string.player_next_chapter),
                         tint = if (nextTarget != null) Color.White else Color.White.copy(alpha = 0.4f),
                     )
                 }

@@ -257,7 +257,6 @@ internal data class PlayerQualityChoice(
 
 internal data class PlayerEpisodeChoice(
     val episode: Episode,
-    val label: String,
     val selected: Boolean,
 )
 
@@ -307,7 +306,6 @@ internal fun playerEpisodeChoices(
         .map { episode ->
             PlayerEpisodeChoice(
                 episode = episode,
-                label = "S${episode.season} E${episode.episode} · ${episode.title}",
                 selected = episode.season == current.season && episode.episode == current.episode,
             )
         }

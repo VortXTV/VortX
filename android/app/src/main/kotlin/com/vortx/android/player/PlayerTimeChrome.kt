@@ -144,6 +144,7 @@ internal fun PlayerTimeLabelButton(
         PlayerTimeChrome.input(mode, positionMs, durationMs, rate, skipBands, nowMs),
         style,
         PlayerTimeLabel::deviceLocalTime,
+        playerTimeWords(),
     )
     if (label == null) {
         Text(text = formatTime(durationMs.coerceAtLeast(0L)), color = Color.White, fontSize = 12.sp,
@@ -193,7 +194,8 @@ internal fun PlayerClock(modifier: Modifier = Modifier) {
     val shown = remember { PlayerTimeLabelSettings.showClock(context) }
     if (!shown) return
     val nowMs = rememberWallClockMs(PlayerTimeChrome.CLOCK_TICK_MS)
-    val clock = PlayerTimeLabel.clockLabel(nowMs, rememberPlayerClockStyle(), PlayerTimeLabel::deviceLocalTime)
+    val clock = PlayerTimeLabel.clockLabel(nowMs, rememberPlayerClockStyle(), PlayerTimeLabel::deviceLocalTime,
+        playerTimeWords())
     Text(
         text = clock.text,
         color = Color.White.copy(alpha = 0.9f),
