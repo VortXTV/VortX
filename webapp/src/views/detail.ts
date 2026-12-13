@@ -7,6 +7,7 @@ import {
   applyStreamFilters,
   automaticQualityAllowed,
   continuityFacts,
+  countPlayableStreams,
   sizeForSort,
   type UnknownEffects,
   hasOnlyUnplayable,
@@ -463,11 +464,6 @@ function rankedUnfiltered(snapshot: ReleaseSnapshot): RankedGroup[] {
 }
 
 const streamCount = (groups: readonly RankedGroup[]): number => groups.reduce((n, g) => n + g.streams.length, 0);
-
-/** How many playable sources the Streams filters hide for this title. */
-function hiddenByFilters(snapshot: ReleaseSnapshot): number {
-  return state ? streamCount(rankedUnfiltered(snapshot)) - streamCount(rankedFiltered(snapshot)) : 0;
-}
 
 /** The groups the source list offers before its own filters: the filtered ones, or every playable source while
  *  the viewer has asked to see the ones their filters hide. */
@@ -1107,7 +1103,7 @@ function streamStatusNote(groups: RankedGroup[]): string {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
   }
   if (!groups.length && !state.streamsLoading) {
-    const hidden = hiddenByFilters(shownReleases());
+    const hidden = countPlayableStreams(state.groups);
     if (hidden > 0) return allHiddenNote(hidden, state.showFiltered);
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
     const explain = onlyTorrents
@@ -1177,12 +1173,13 @@ function sourceRules(s: ReturnType<typeof getSettings>): string {
  *  the chosen order, across add-ons. */
 function sourceList(filtered: RankedGroup[]): string {
   if (!state) return "";
-  const all = rankedUnfiltered(shownReleases());
-  const savedCount = streamCount(filtered), total = streamCount(all);
+  const listed = state.showFiltered ? rankedUnfiltered(shownReleases()) : filtered;
+  const savedCount = streamCount(filtered);
+  const total = state.showFiltered ? streamCount(listed) : countPlayableStreams(state.groups);
   const settings = getSettings();
   const snapshot: SourceListSnapshot = {
     rules: sourceRules(settings),
-    listed: state.showFiltered ? all : filtered,
+    listed,
     visible: [],
     kept: state.showFiltered ? new Set(filteredGroups().flatMap((g) => g.streams)) : null,
     hidden: total - savedCount,

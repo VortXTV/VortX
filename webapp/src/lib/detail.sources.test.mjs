@@ -455,6 +455,30 @@ test("sources hidden by the filters are counted and can be shown for this visit,
   });
 });
 
+test("hidden counts and revealed row identity use playable entries across installations", async () => {
+  await withSettings({ useAddonOrder: false, hideWords: "cam" }, async () => {
+    const a = titled("a", ["Film 1080p", "Film CAM"]);
+    const b = titled("b", ["Film CAM"]);
+    a.streams.push({ name: "Film CAM", externalUrl: "https://media.invalid/external" });
+    // A torrent may be playable after another desktop fixture primes its server.
+    b.streams.push({ name: "Film CAM", ytId: "clip" }, { ...a.streams[0] });
+    const f = fixture(movie, async () => [a, b]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    assert.match(host.innerHTML, /2 of 4 sources pass your saved filters/);
+    assert.match(host.innerHTML, /2 sources hidden by your filters/);
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "b/0"]);
+    await action("show-filtered");
+    assert.match(host.innerHTML, /Showing 2 sources your filters would hide/);
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "b/0", "b/1"]);
+    await playRow(host, "b", "1");
+    assert.equal(f.played.at(-1).url, "https://media.invalid/b/0");
+    await action("show-filtered");
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "b/0"]);
+  });
+});
+
 test("when the filters hide every source the title says so and offers Show anyway", async () => {
   await withSettings({ hideWords: "cam" }, async () => {
     fixture(movie, async () => [titled("a", ["Film CAM"])]);

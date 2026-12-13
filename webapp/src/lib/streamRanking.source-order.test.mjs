@@ -24,6 +24,22 @@ const groups = [{ transportUrl: "https://addon.invalid", addonName: "Add-on", st
 const debridFirst = ["debrid", "usenet", "torrent", "direct"];
 const usenetFirst = ["usenet", "debrid", "torrent", "direct"];
 
+test("counting playable rows agrees with ranking without reading quality or ordering the sources", () => {
+  const mixed = [
+    { ...groups[0], streams: [{ externalUrl: "https://media.invalid" }, debrid, debrid, { infoHash: "a".repeat(40) }] },
+    { transportUrl: "other", addonName: "Other", streams: [{ ytId: "clip" }, usenet, { url: "file:///movie" }] },
+  ];
+  const releases = { isEmpty: false, verdict: stream => stream === usenet ? "dead" : null };
+  assert.equal(ranking.countPlayableStreams(mixed), 3, "duplicate and known-dead playable rows still count");
+  for (const keepOrder of [true, false]) {
+    const listed = rankedGroups(mixed, keepOrder, debridFirst, releases, "imax");
+    assert.equal(ranking.countPlayableStreams(mixed), listed.flatMap(group => group.streams).length);
+  }
+  const row = { url: "https://media.invalid/no-ranking", get name() { assert.fail("ranking a count"); } };
+  assert.equal(ranking.countPlayableStreams([{ ...groups[0], streams: [row] }]), 1);
+  assert.equal(ranking.countPlayableStreams([]), 0);
+});
+
 test("streams are classified into the saved source types", () => {
   assert.equal(sourceTypeOf(debrid), "debrid");
   assert.equal(sourceTypeOf(usenet), "usenet");
