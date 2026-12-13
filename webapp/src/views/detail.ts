@@ -607,7 +607,7 @@ function streamPanel(groups: RankedGroup[]): string {
 function qualityPicker(groups: RankedGroup[]): string {
   if (!state?.pickerOpen) return "";
   if (state.pickerTier) {
-    const variants = variantOptions(groups, state.pickerTier, shownReleases());
+    const variants = variantOptions(groups, state.pickerTier, shownReleases(), getSettings().preferKeywords);
     const back = `<button class="chip" data-action="picker-back">${icon("back")}<span>${escapeHtml(state.pickerTier)}</span></button>`;
     const opts = variants
       .map(
@@ -1094,7 +1094,7 @@ async function playVariant(node: HTMLElement): Promise<boolean> {
   const index = Number(node.dataset.index);
   if (!tier || Number.isNaN(index)) return true;
   const shown = shownReleases();
-  const variants = variantOptions(rankedFiltered(shown), tier, shown);
+  const variants = variantOptions(rankedFiltered(shown), tier, shown, getSettings().preferKeywords);
   const stream = variants[index]?.stream;
   if (stream) await playStream(stream);
   return true;

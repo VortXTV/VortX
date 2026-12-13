@@ -492,10 +492,14 @@ export function variantOptions(
   groups: RankedGroup[],
   wanted: string,
   releases: ReleaseSnapshot = EMPTY_RELEASES,
+  preferKeywords = "",
 ): QualityOption[] {
   const playable = groups.flatMap((g) => g.streams).filter((s) => tierOf(s) === wanted);
-  // A known-dead usenet link only stands for its flavor when no other source of that flavor exists.
-  const rank = (s: Stream): number => score(s) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
+  const prefer = preferWords(preferKeywords);
+  // A known-dead usenet link only stands for its flavor when no other source of that flavor exists; a release
+  // with a Prefer word stands for its flavor over a plainer one.
+  const rank = (s: Stream): number =>
+    score(s) + preferLift(s, prefer) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
   const bestByKey: Record<string, { score: number; stream: Stream }> = {};
   for (const s of playable) {
     const t = qualityText(s);
