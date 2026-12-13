@@ -18,6 +18,7 @@ import com.vortx.android.debrid.TorBoxWaitShownOnRow
 import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.debrid.withProviderPlay
 import com.vortx.android.catalog.DetailMetaRecoveryPolicy
+import com.vortx.android.downloads.DownloadDiscovery
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
 import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
@@ -772,6 +773,7 @@ class DetailViewModel(
     /// separate from [_mutationError] (which is for watched/library writes) so a download message and a library
     /// message can never overwrite each other.
     private val _downloadNotice = MutableStateFlow<String?>(null)
+    private var preparingDownload: Any? = null
     val downloadNotice: StateFlow<String?> = _downloadNotice.asStateFlow()
 
     /// Pin state for the sources UI (#15): the resolved effective pin (entry-first, drives the per-row
@@ -2686,7 +2688,7 @@ class DetailViewModel(
 
     /// Save a chosen source for OFFLINE viewing. This is the download subsystem's create entry point (the one
     /// [DownloadManager.CREATE_PATH_WIRED] gates on): it resolves the source to a concrete URL through the SAME
-    /// [repo.resolve] the play path uses -- so a debrid torrent is unlocked to its direct link and a direct /
+    /// native resolver the play path uses -- so a debrid torrent is unlocked to its direct link and a direct /
     /// HTTP source passes straight through -- then hands that URL to [DownloadManager.download], which enqueues
     /// the [com.vortx.android.downloads.DownloadWorker]. A finished download plays from the local file with no
     /// network (see [com.vortx.android.ui.screens.DownloadsScreen]).
@@ -2706,22 +2708,38 @@ class DetailViewModel(
             _downloadNotice.value = "This server has not granted download permission. Choose another source."
             return
         }
+        val boundaryOwner = PlaybackOwnerEpoch.capture() ?: return
         val detail = (_meta.value as? UiState.Success)?.data ?: return
         if (detail.hasEpisodeChoices) {
             _downloadNotice.value = "Episode details are needed before downloading."
             return
         }
-        val episode = detail.videos.firstOrNull { it.id == _selectedEpisodeId.value }
+        val request = sourceRequestFence.currentToken() ?: return
+        val episode = detail.videos.firstOrNull { it.id == request.targetId }
         val actionOwner = debridKeys.ownerToken()
-        val boundaryOwner = PlaybackOwnerEpoch.capture()
-        _downloadNotice.value = "Preparing download…"
+        val revision = DebridKeys.credentialRevision.value
+        fun current() = PlaybackOwnerEpoch.isCurrent(boundaryOwner) && isActionOwnerCurrent(actionOwner) &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+            request.targetId == _selectedEpisodeId.value && request.targetId == episode?.id &&
+            DebridKeys.credentialRevision.value == revision
+        if (!current()) return
         viewModelScope.launch {
-            resolveForOwner(source, episode, actionOwner).fold(
+            val notice = Any()
+            preparingDownload = notice
+            _downloadNotice.value = "Preparing download…"
+            val resolved = try {
+                DownloadDiscovery.resolve(source, ::visiblePlayerGroups, ::current) {
+                    resolveForOwner(source, episode, actionOwner, download = true)
+                }
+            } finally {
+                if (preparingDownload === notice) {
+                    preparingDownload = null
+                    _downloadNotice.compareAndSet("Preparing download…", null)
+                }
+            } ?: return@launch
+            resolved.fold(
                 onSuccess = { playable ->
-                    if (!isActionOwnerCurrent(actionOwner)) {
-                        _downloadNotice.value = OWNER_CHANGED_MESSAGE
-                        return@fold
-                    }
+                    if (!current() || !playable.providerIsCurrent()) return@fold
                     val debridDownloadOwner = actionOwner?.takeIf {
                         (source.isTorrent || source.isUsenet) && !playable.viaStreamingServer
                     }
@@ -2753,7 +2771,7 @@ class DetailViewModel(
                         refreshOfflineSeasonBoundary(detail.id, boundaryOwner)
                     }
                 },
-                onFailure = { _downloadNotice.value = it.message ?: "Couldn't start this download." },
+                onFailure = { if (current()) _downloadNotice.value = it.message ?: "Couldn't start this download." },
             )
         }
     }
@@ -2976,17 +2994,20 @@ class DetailViewModel(
         owner: DebridOwnerToken?,
         // True only for the source row the viewer tapped on the detail page.
         explicitPick: Boolean = false,
+        download: Boolean = false,
     ): Result<Playable> {
         // A tapped NZB row on an account with TorBox waits for TorBox (up to ten minutes) with its own budget.
         val torBoxWait = if (explicitPick) beginTorBoxWait(source, owner) else null
         val budget = torBoxWait?.let(torBoxWaits::budget)
-            ?: automaticEpisodeBudget?.takeIf { it.first === sourceRequestFence.currentToken() }?.second ?: EpisodeResolutionBudget()
+            ?: automaticEpisodeBudget?.takeIf { !download && it.first === sourceRequestFence.currentToken() }?.second
+            ?: EpisodeResolutionBudget()
         return torBoxWaits.run(torBoxWait, discard = { it.getOrNull()?.playbackLease?.close() }) {
             budget.candidate(discard = { it.getOrNull()?.playbackLease?.close() }) {
                 com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission, discard = { it.playbackLease?.close() }) {
                     ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
                         discard = { it.playbackLease?.close() }) {
-                        if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                        if (download) repo.resolveForDownload(source, episode)
+                        else if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
                     }
                 }
             }

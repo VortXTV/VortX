@@ -74,6 +74,13 @@ internal object NativeNzbRouting {
         }
     }
 
+    // The common playback result requires a handle even when a cloud link has no local producer.
+    // Only these links can shed their placeholder when handed to an offline worker.
+    private class CloudLink(val url: String) : AutoCloseable {
+        override fun close() = Unit
+    }
+
+    fun isCloudPlaceholder(lease: AutoCloseable, url: String) = lease is CloudLink && lease.url == url
     /** Narrow an existing gesture through the existing-job read and the final create reservation.
      * Background callers never receive a new gesture, even on the cloud-only route. */
     suspend fun <T> cloud(allowCreate: Boolean, current: () -> Boolean, request: suspend (Boolean) -> T): T =
@@ -124,7 +131,7 @@ internal object NativeNzbRouting {
                             val result = cloud(cloudOnly, isCurrent) { torBox(cached, it) }
                             current()
                             DiagnosticsLog.log("usenet", "route=torbox_cached outcome=${if (result != null) "ready" else "none"}")
-                            if (result != null) return@async NativeNzbPlayback(result, AutoCloseable {}, isLocal = false)
+                            if (result != null) return@async NativeNzbPlayback(result, CloudLink(result), isLocal = false)
                             if (cloudOnly) return@async null
                         }
                         var failedLocal = false
@@ -198,7 +205,7 @@ internal object NativeNzbRouting {
                                 throw NativeNzbTransport.Unavailable(localReason,
                                     torBoxNotTried = complete && !allowCreate && !UsenetLocalFailure.isIndexerRefusal(localReason))
                             }
-                            return@async result?.let { NativeNzbPlayback(it, AutoCloseable {}, isLocal = false) }
+                            return@async result?.let { NativeNzbPlayback(it, CloudLink(it), isLocal = false) }
                         }
                         DiagnosticsLog.log("usenet", "route=none addon_servers=${addon.size} saved_servers=${saved.size} " +
                             "torbox=$torBoxConfigured local_failed=$failedLocal")

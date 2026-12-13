@@ -222,7 +222,14 @@ internal class NativeCatalogRepository(
         data object PoolRevoked : StreamEvent
         data object ProvidersFinished : StreamEvent
     }
+    // A foreground replacement (including adoption/rollback) retires pending downloads.
+    // Independent download lookups never advance the player's latest-wins sequence.
+    private val downloadSourceRevision = AtomicLong()
     private var foregroundSources: SourceContext? = null
+        set(value) {
+            field = value
+            downloadSourceRevision.incrementAndGet()
+        }
     private val sourcePublications = mutableMapOf<String, java.lang.ref.WeakReference<SourceContext>>()
     private data class SourceInvalidation(val sequence: Long, val publicationId: String)
     private var sourceInvalidationSequence = 0L
@@ -2020,10 +2027,12 @@ internal class NativeCatalogRepository(
     } }.getOrDefault(false)
     override suspend fun resolve(source: StreamSource, episode: Episode?): Result<Playable> =
         resolveForeground(source, episode, permitsUsenetFallbackCreate = false)
+    override suspend fun resolveForDownload(source: StreamSource, episode: Episode?): Result<Playable> =
+        resolveForeground(source, episode, permitsUsenetFallbackCreate = false, download = true)
     override suspend fun resolveExplicitPick(source: StreamSource, episode: Episode?): Result<Playable> =
         resolveForeground(source, episode, permitsUsenetFallbackCreate = true)
     private suspend fun resolveForeground(source: StreamSource, episode: Episode?,
-        permitsUsenetFallbackCreate: Boolean): Result<Playable> = resolveAttempt {
+        permitsUsenetFallbackCreate: Boolean, download: Boolean = false): Result<Playable> = resolveAttempt {
         val session = session(); val read = session.read()
         val context = synchronized(this) { foregroundSources }
         val binding = synchronized(this) { context?.bindings?.get(source.nativePlaybackToken) }
@@ -2033,19 +2042,21 @@ internal class NativeCatalogRepository(
         if (context?.prepared == false && context.episode != null)
             check(episode == context.episode) { "Episode selection changed" }
         resolveOwned(session, read, source, episode, binding, context,
-            permitsUsenetFallbackCreate = permitsUsenetFallbackCreate).copy(playbackContext = binding.context)
+            permitsUsenetFallbackCreate = permitsUsenetFallbackCreate, download = download).copy(playbackContext = binding.context)
     }
     private suspend fun resolveOwned(session: VortxNativeSession, read: VortxNativeRead, source: StreamSource,
         episode: Episode?, binding: SourceBinding? = null, context: SourceContext? = null,
-        sequenceOwner: AtomicLong = resolveSequence, permitsUsenetFallbackCreate: Boolean = false): Playable {
-        val sequence = sequenceOwner.incrementAndGet()
+        sequenceOwner: AtomicLong = resolveSequence, permitsUsenetFallbackCreate: Boolean = false,
+        download: Boolean = false): Playable {
+        val revision = if (download) downloadSourceRevision else sequenceOwner
+        val sequence = if (download) revision.get() else revision.incrementAndGet()
         val sourceToken = source.nativePlaybackToken
         val resolutionCoroutine = currentCoroutineContext()
         // The resolver may await local preparation. Its retirement probe uses the same captured
         // owner and selection checks as final admission, without capturing a newer session/owner.
         fun requireCurrent() {
             resolutionCoroutine.ensureActive()
-            check(sessionProvider() === session && sequenceOwner.get() == sequence) { "Native playback superseded" }
+            check(sessionProvider() === session && revision.get() == sequence) { "Native playback superseded" }
             if (binding != null) synchronized(this) {
                 check(context != null && context.isCurrent() && context.bindings[sourceToken] === binding &&
                     (sequenceOwner !== resolveSequence || foregroundSources === context)) { "Native source selection expired" }

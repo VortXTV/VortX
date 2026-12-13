@@ -449,6 +449,10 @@ interface CatalogRepository {
         episode: Episode? = null,
     ): Result<Playable>
 
+    /** Resolve a chosen download without granting Play authority or replacing a pending Play. */
+    suspend fun resolveForDownload(source: StreamSource, episode: Episode? = null): Result<Playable> =
+        resolve(source, episode)
+
     /// [resolve] for a source the viewer tapped in the source list. Only this entry may let a usenet play
     /// start the one cloud download its account gets per NZB after the viewer's own providers failed.
     /// Automatic picks, next-episode preparation, downloads and in-player switches use [resolve].
