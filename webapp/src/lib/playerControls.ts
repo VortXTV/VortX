@@ -241,7 +241,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
       <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
-      <div class="pl-rate-pill" id="pl-rate" role="status" aria-live="polite" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
+      <div class="pl-rate-pill" id="pl-rate" aria-hidden="true" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
+      <div id="pl-rate-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
@@ -855,7 +856,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // Holding the main button (or a finger) on the bare picture plays at the hold speed with a pill saying so;
   // letting go gives back the speed from before. Not on a live stream, while paused, or with a menu open, and a
   // pointer that moves away before the hold starts is left to the other gestures.
+  // The pill is for the eye; a screen reader hears the hold through a status that is always rendered (a live
+  // region announces a change to its text, not a region that appears with its text already in it).
   const ratePill = $("pl-rate")!;
+  const rateStatus = $("pl-rate-status")!;
   let holdTimer = 0;
   let holdFrom: { x: number; y: number } | null = null;
   let heldRate: number | null = null;
@@ -875,6 +879,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video.playbackRate = heldRate;
     heldRate = null;
     ratePill.hidden = true;
+    rateStatus.textContent = ""; // so the next hold is a change again and is announced
     suppressClick = true;
   };
   const onHoldDown = (e: PointerEvent) => {
@@ -900,8 +905,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       video.playbackRate = speed;
       const pill = holdPill(speed);
       ratePill.textContent = pill.text;
-      ratePill.setAttribute("aria-label", pill.accessibility);
       ratePill.hidden = false;
+      rateStatus.textContent = pill.accessibility;
     }, HOLD_DELAY_MS);
   };
   const onHoldMove = (e: PointerEvent) => {
