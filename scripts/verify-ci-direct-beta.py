@@ -275,6 +275,15 @@ BETA058_JNI_ADDED = {
 }
 BETA058_JNI_CLASSES = {**BETA12_JNI_CLASSES, **BETA058_JNI_ADDED}
 BETA058_JNI_SUBSET = {**BETA12_JNI_SUBSET, **BETA058_JNI_ADDED}
+# Build 304 adds three real repository mutations. Preserve the earlier class and subset counts.
+MUTATION_JNI_CLASS = "com.vortx.android.engine.NativeRepositoryMutationJniTest"
+BETA058_2_MUTATION_CASES = {
+    "saved poster keys follow live typed membership and retire on profile or parental change",
+    "TV series preview preserves a dismissed pause and existing watches with one exact undo",
+    "TV series cannot claim a standalone completed film with the same video key",
+}
+BETA058_2_JNI_CLASSES = {**BETA058_JNI_CLASSES, MUTATION_JNI_CLASS: 21}
+BETA058_2_JNI_SUBSET = {**BETA058_JNI_SUBSET, MUTATION_JNI_CLASS: 21}
 
 
 def require(ok, message):
@@ -451,8 +460,12 @@ def expected_engine(tag):
 
 def jni_tables(tag):
     """Exact hosted Android JNI roster for a protected tag: classes, real JNI subset, executed and real totals."""
-    classes, subset = ((BETA058_JNI_CLASSES, BETA058_JNI_SUBSET) if tag in NATIVE_058_TAGS
-                       else (BETA12_JNI_CLASSES, BETA12_JNI_SUBSET))
+    if tag == NATIVE_058_BETA2_TAG:
+        classes, subset = BETA058_2_JNI_CLASSES, BETA058_2_JNI_SUBSET
+    elif tag == NATIVE_058_BETA1_TAG:
+        classes, subset = BETA058_JNI_CLASSES, BETA058_JNI_SUBSET
+    else:
+        classes, subset = BETA12_JNI_CLASSES, BETA12_JNI_SUBSET
     return classes, subset, sum(classes.values()), sum(subset.values())
 
 
@@ -792,6 +805,8 @@ def protected_android_gate(contents, tag, source):
                 not any(node.tag in ("failure", "error", "skipped", "disabled") for node in suite.iter()) and
                 isinstance(required, list) and len(set(required)) == len(required) == subset.get(class_name, 0) and
                 set(required) <= cases, "Android JUnit exact roster or real JNI subset differs")
+        if tag == NATIVE_058_BETA2_TAG and class_name == MUTATION_JNI_CLASS:
+            require(BETA058_2_MUTATION_CASES <= set(required), "Android Beta 2 mutation cases missing")
         observed[class_name] = len(required)
         xml_hashes[name] = hashlib.sha256(raw).hexdigest()
     require(accepted.get("junitXmlSha256") == xml_hashes, "Android original JUnit bytes differ")

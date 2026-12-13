@@ -798,6 +798,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
     build = "303"
     version = "0.5.8"
     engine = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
+    jni_totals = (116, 61)
     preflight_mode = "beta058-1-candidate-preflight"
     rejected_candidates = ("1", "2", "4", "9")
 
@@ -1057,7 +1058,10 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
     def test_hosted_jni_roster_is_per_tag(self):
         classes, subset, executed, real = MODULE.jni_tables(self.tag)
-        self.assertEqual((len(classes), executed, real), (11, 116, 61))
+        self.assertEqual((len(classes), executed, real), (11, *self.jni_totals))
+        mutations = 21 if self.tag == "v0.5.8-beta.2" else 18
+        self.assertEqual(classes[MODULE.MUTATION_JNI_CLASS], mutations)
+        self.assertEqual(subset[MODULE.MUTATION_JNI_CLASS], mutations)
         self.assertEqual(classes["com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest"], 6)
         self.assertEqual(classes["com.vortx.android.sync.AppleShapedBackupReconcileJniTest"], 3)
         self.assertEqual(subset["com.vortx.android.sync.NativeAccountSyncTest"], 13)
@@ -1066,14 +1070,27 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertEqual((len(old_classes), old_executed, old_real), (9, 107, 52))
 
     def test_hosted_jni_roster_matches_the_release_host_script(self):
-        # The hosted gate's own expected roster is the source of truth for the checker table.
-        root = Path(__file__).resolve().parents[2]
-        script = (root / "scripts/test-android-native-sync-host.sh").read_text()
+        # Compare each tag with its own launchers and Kotlin declarations, including frozen Beta 1.
+        def source(path):
+            if self.frozen_source:
+                return frozen_file(self, self.candidate, self.frozen_source, path)
+            return (ROOT / path).read_text()
+        script = source("scripts/test-android-native-sync-host.sh")
         body = script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         scope = {}
         exec(compile(re.sub(r"^assert (os\.environ|pathlib\.Path\(os\.environ).*$", "", body.split(
             "assert all(names <= expected", 1)[0], flags=re.M), "native-sync-host", "exec"), scope)
         classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        gradle = source("android/native-sync-hosted.init.gradle")
+        counts = re.findall(r'^ +"(com[.]vortx[.]android[.][^"]+)": ([0-9]+)L,', gradle, re.M)
+        self.assertEqual(len(counts), len(classes))
+        self.assertEqual({name: int(count) for name, count in counts}, classes)
+        kotlin = source("android/app/src/test/kotlin/com/vortx/android/engine/NativeRepositoryMutationJniTest.kt")
+        methods = re.findall(r'@Test\s+fun\s+`([^`]+)`\(', kotlin)
+        self.assertCountEqual(methods, scope["expected"][MODULE.MUTATION_JNI_CLASS])
+        self.assertCountEqual(methods, scope["jni_required"][MODULE.MUTATION_JNI_CLASS])
+        additions = MODULE.BETA058_2_MUTATION_CASES
+        self.assertEqual(set(methods) & additions, additions if self.tag == "v0.5.8-beta.2" else set())
         self.assertEqual({name: len(cases) for name, cases in scope["expected"].items()}, classes)
         self.assertEqual({name: len(scope["jni_required"].get(name, ())) for name in classes},
                          {name: subset.get(name, 0) for name in classes})
@@ -1084,12 +1101,15 @@ class NativeBeta058Contract(NativeBeta12Contract):
             toolchain = "nightly-2026-12-13" if tag == "v0.5.8-beta.2" else "nightly-2026-07-19"
         contents, names, hashes = {}, {}, {}
         for class_name, count in classes.items():
-            cases = "".join(f'<testcase name="case {index}" classname="{class_name}" time="0"/>' for index in range(count))
+            case_names = [f"case {index}" for index in range(count)]
+            if tag == "v0.5.8-beta.2" and class_name == MODULE.MUTATION_JNI_CLASS and count == 21:
+                case_names[18:] = sorted(MODULE.BETA058_2_MUTATION_CASES)
+            cases = "".join(f'<testcase name="{name}" classname="{class_name}" time="0"/>' for name in case_names)
             raw = (f'<?xml version="1.0" encoding="UTF-8"?><testsuite name="{class_name}" tests="{count}" '
                    f'skipped="0" failures="0" errors="0">{cases}</testsuite>').encode()
             contents[f"test-results/testPlayDebugUnitTest/TEST-{class_name}.xml"] = raw
             hashes[f"TEST-{class_name}.xml"] = hashlib.sha256(raw).hexdigest()
-            names[class_name] = [f"case {index}" for index in range(subset.get(class_name, 0))]
+            names[class_name] = case_names[:subset.get(class_name, 0)]
         host = {"schema": 1, "appSource": source, "engineSource": engine, "features": "jni,server,resource-host",
                 "toolchain": toolchain, "hostTarget": "x86_64-unknown-linux-gnu",
                 "librarySha256": "1" * 64, "sourceInputsSha256": "2" * 64}
@@ -1105,7 +1125,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
         classes, subset, executed, real = MODULE.jni_tables(self.tag)
         contents = self.jni_contents(self.tag, self.source, classes, subset, self.engine)
         proof = MODULE.protected_android_gate(contents, self.tag, self.source)
-        self.assertEqual((proof["executed"], proof["realJniCases"], len(proof["junitXmlSha256"])), (116, 61, 11))
+        self.assertEqual((proof["executed"], proof["realJniCases"], len(proof["junitXmlSha256"])), (*self.jni_totals, 11))
         old_classes, old_subset, _, _ = MODULE.jni_tables(NativeBeta15Contract.tag)
         previous = MODULE.NATIVE_BETA7_ENGINE
         for label, changed, tag, message in (
@@ -1143,21 +1163,23 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 mock.patch.object(MODULE, "protected_gate_zip", side_effect=gate_zip), \
                 mock.patch.object(MODULE, "protected_android_gate", return_value={}):
             log = Path(directory) / "android.log"
-            log.write_text("\n".join([junit.format(116, 61), cas, *suites, total]) + "\n")
+            log.write_text("\n".join([junit.format(*self.jni_totals), cas, *suites, total]) + "\n")
             result = MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
                                                  {"steps": steps}, log, Path(directory))
             self.assertEqual(result["accountRegressions"]["cases"], 2 * len(MODULE.BETA058_ANDROID_SUITES))
             xml = {name for name in captured[0] if name.endswith(".xml")}
             self.assertEqual(len(xml), 11)
             self.assertIn("test-results/testPlayDebugUnitTest/TEST-com.vortx.android.sync.AppleShapedBackupReconcileJniTest.xml", xml)
-            for marker in (junit.format(107, 52), junit.format(116, 52)):
+            other = (116, 61) if self.tag == "v0.5.8-beta.2" else (119, 64)
+            for marker in (junit.format(107, 52), junit.format(116, 52), junit.format(*other),
+                           junit.format(self.jni_totals[0], other[1])):
                 log.write_text("\n".join([marker, cas, *suites, total]) + "\n")
                 with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "log marker"):
                     MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
                                                 {"steps": steps}, log, Path(directory))
             # Beta 15's regression set lacks the TV exit contract, so its total cannot satisfy this tag.
             short = [row for row in suites if "PlayerTvExitContractTest" not in row]
-            log.write_text("\n".join([junit.format(116, 61), cas, *short,
+            log.write_text("\n".join([junit.format(*self.jni_totals), cas, *short,
                                       total.replace(f"{2 * len(suites)} cases", f"{2 * len(short)} cases")]) + "\n")
             with self.assertRaisesRegex(ValueError, "log marker"):
                 MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
@@ -1340,8 +1362,30 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
     frozen_source = None
     build = "304"
     engine = "aec13c1ba9097b1b941c8d0bcc1d1b851b995318"
+    jni_totals = (119, 64)
     preflight_mode = "beta058-2-candidate-preflight"
     rejected_candidates = ("1", "3", "4", "9")
+
+    def test_beta_1_and_2_reject_exchanged_jni_rosters_even_with_the_correct_engine(self):
+        for current, other in ((self, NativeBeta058Contract), (NativeBeta058Contract, self)):
+            classes, subset, _, _ = MODULE.jni_tables(other.tag)
+            evidence = self.jni_contents(current.tag, self.source, classes, subset, current.engine)
+            with self.subTest(tag=current.tag), self.assertRaisesRegex(ValueError, "exact host JNI result"):
+                MODULE.protected_android_gate(evidence, current.tag, self.source)
+
+    def test_beta_2_rejects_replaced_mutation_even_when_counts_and_xml_hashes_match(self):
+        classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        xml = f"TEST-{MODULE.MUTATION_JNI_CLASS}.xml"
+        report = "reports/native-sync-host/host-jni-accepted.json"
+        for method in MODULE.BETA058_2_MUTATION_CASES:
+            evidence = self.jni_contents(self.tag, self.source, classes, subset, self.engine)
+            location = "test-results/testPlayDebugUnitTest/" + xml
+            evidence[location] = evidence[location].replace(method.encode(), b"replacement")
+            accepted = json.loads(evidence[report].replace(method.encode(), b"replacement"))
+            accepted["junitXmlSha256"][xml] = hashlib.sha256(evidence[location]).hexdigest()
+            evidence[report] = json.dumps(accepted).encode()
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "Beta 2 mutation cases missing"):
+                MODULE.protected_android_gate(evidence, self.tag, self.source)
 
     def test_beta_1_and_2_reject_exchanged_native_pins_and_host_compilers(self):
         self.assertEqual(MODULE.NATIVE_058_BETA2_ENGINE, self.engine)
