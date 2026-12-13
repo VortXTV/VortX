@@ -202,7 +202,7 @@ See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party notices. Cr
 
 ## License and independence
 
-The public application code is licensed under [GPL-3.0](LICENSE). The VortX engine and third-party components have their own access and licensing terms. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Contributions require the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+The public application code is covered by the [license in LICENSE](LICENSE). The [contributor engine licence](ENGINE-BINARY-LICENSE.md) covers the compiled engine supplied separately to contributors. Third-party components retain their own licences. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Contributions require the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 VortX is independent and is not affiliated with or endorsed by Stremio, Apple or any content provider. It is a client for sources you supply, not a content host. See the [legal and third-party add-on policy](docs/LEGAL.md).
 

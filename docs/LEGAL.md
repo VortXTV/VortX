@@ -35,4 +35,4 @@ For copyright concerns about **this repository's own contents** (its source code
 
 ## Licensing
 
-The public application code is released under GPL-3.0 (see [LICENSE](../LICENSE)). The VortX engine is not part of this repository and has its own terms. Third-party components retain their own licenses; see [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
+The public application code is covered by the [license in LICENSE](../LICENSE). The separately supplied contributor engine is covered by the [engine binary licence](../ENGINE-BINARY-LICENSE.md). Third-party components retain their own licenses; see [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
