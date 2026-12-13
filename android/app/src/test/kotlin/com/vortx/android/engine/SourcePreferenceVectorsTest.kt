@@ -13,7 +13,7 @@ import java.io.File
 /**
  * Runs the shared source list words and audio language vectors (`test/fixtures/source-preferences-v1.json`) that
  * the Apple and web runners also read, so every platform keeps, hides and orders the same sources for the same
- * Hide, Require and Prefer words and the same audio language.
+ * Hide, Require and Prefer words, the same audio language and the same resolution limits.
  */
 class SourcePreferenceVectorsTest {
     @Test
@@ -61,6 +61,9 @@ class SourcePreferenceVectorsTest {
             includeTerms = terms(include),
             preferTerms = terms(settings.optString("preferKeywords", "")),
             preferredAudioOnly = settings.optBoolean("preferredAudioOnly", false),
+            maxResolution = settings.optInt("maxResolution", 0),
+            minResolution = settings.optInt("minResolution", 0),
+            hideUnknownResolution = settings.optBoolean("hideUnknownResolution", false),
             audioLanguages = settings.optJSONArray("audioLanguages")?.let(::strings) ?: emptyList(),
         )
     }

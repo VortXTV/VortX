@@ -9,6 +9,9 @@
       "preferKeywords": "Prefer words: always comma separated plain words, never a pattern; any one lifts a source within its type and never hides it",
       "preferredAudioOnly": "Only my audio language: hides a release that clearly has one audio language other than the viewer's",
       "audioLanguages": "the viewer's audio languages (Apple TrackPreferences, Android SourcePrefsSnapshot.audioLanguages, web audioLang, which holds one)",
+      "maxResolution": "the highest resolution to show (web maxQuality); a source over it is hidden, judged on the resolution the add-on states",
+      "minResolution": "the lowest stated resolution to show; a source that states none is kept",
+      "hideUnknownResolution": "hide a source that states no resolution",
       "unset": "every other filter is off, Avoid behaviour is hide, the source type order is the default and the profile is not a Kids profile"
     },
     "streamMapping": {
@@ -18,7 +21,7 @@
     },
     "expect": {
       "kept": "ids of the streams that pass the Streams filters, in the given order",
-      "order": "ids of the kept streams best first, when given. Every stream in such a case is the same source type, so only the words, the audio language and quality decide"
+      "order": "ids of the kept streams best first, when given. Every stream in such a case is the same source type, so only the words, the audio language, quality and file size decide"
     }
   },
   "cases": [
@@ -743,6 +746,161 @@
         "order": [
           "plain-720p",
           "italian-1080p"
+        ]
+      }
+    },
+    {
+      "id": "max-resolution-reads-a-tiny-4k-tag-as-stated",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the quality cap judges the resolution the add-on states, so a 2160p tag on a file too small for it is still over a 1080p cap",
+      "settings": {
+        "maxResolution": 1080
+      },
+      "streams": [
+        {
+          "id": "tiny-2160p",
+          "stream": {
+            "url": "https://media.invalid/size/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.x264.AAC\n200 MB"
+          }
+        },
+        {
+          "id": "real-1080p",
+          "stream": {
+            "url": "https://media.invalid/size/2",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.AAC\n4.1 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "real-1080p"
+        ]
+      }
+    },
+    {
+      "id": "min-resolution-and-unstated-read-a-tiny-4k-tag-as-stated",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the resolution floor and Hide sources without a stated quality judge the stated resolution too, so the doubted 2160p file stays and the 720p and the unstated one go",
+      "settings": {
+        "minResolution": 1080,
+        "hideUnknownResolution": true
+      },
+      "streams": [
+        {
+          "id": "tiny-2160p",
+          "stream": {
+            "url": "https://media.invalid/size/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.x264.AAC\n200 MB"
+          }
+        },
+        {
+          "id": "real-720p",
+          "stream": {
+            "url": "https://media.invalid/size/3",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC\n1.2 GB"
+          }
+        },
+        {
+          "id": "no-resolution",
+          "stream": {
+            "url": "https://media.invalid/size/4",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.WEB-DL.x264.AAC\n2.3 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "tiny-2160p"
+        ]
+      }
+    },
+    {
+      "id": "tiny-4k-file-ranks-below-a-real-1080p",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a file far too small for the 4K it claims ranks below every real release, so Watch never picks it over a real 1080p",
+      "settings": {},
+      "streams": [
+        {
+          "id": "tiny-2160p",
+          "stream": {
+            "url": "https://media.invalid/size/1",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.2160p.WEB-DL.x264.AAC\n200 MB"
+          }
+        },
+        {
+          "id": "real-1080p",
+          "stream": {
+            "url": "https://media.invalid/size/2",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.AAC\n4.1 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "tiny-2160p",
+          "real-1080p"
+        ],
+        "order": [
+          "real-1080p",
+          "tiny-2160p"
+        ]
+      }
+    },
+    {
+      "id": "tiny-1080p-file-ranks-below-a-real-720p",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a 1080p tag on a file far too small for it ranks below a real lower resolution",
+      "settings": {},
+      "streams": [
+        {
+          "id": "tiny-1080p",
+          "stream": {
+            "url": "https://media.invalid/size/5",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.AAC\n90 MB"
+          }
+        },
+        {
+          "id": "real-720p",
+          "stream": {
+            "url": "https://media.invalid/size/6",
+            "name": "Lantern",
+            "description": "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC\n1.2 GB"
+          }
+        }
+      ],
+      "expect": {
+        "kept": [
+          "tiny-1080p",
+          "real-720p"
+        ],
+        "order": [
+          "real-720p",
+          "tiny-1080p"
         ]
       }
     }

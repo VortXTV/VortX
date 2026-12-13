@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 
 // The shared source list words and audio language vectors run against the real web ranker. The Apple and
 // Android runners read the same file (test/fixtures/source-preferences-v1.json), so all three keep, hide and
-// order the same sources for the same Hide, Require and Prefer words and the same audio language.
+// order the same sources for the same Hide, Require and Prefer words, the same audio language and the same
+// resolution limits.
 registerHooks({ resolve(specifier, context, next) {
   if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
     const url = new URL(specifier + ".ts", context.parentURL);
@@ -35,6 +36,9 @@ function webSettings(settings) {
     preferKeywords: settings.preferKeywords ?? "",
     preferredAudioOnly: settings.preferredAudioOnly === true,
     audioLang: settings.audioLanguages?.[0] ?? "",
+    maxQuality: settings.maxResolution ?? 0,
+    minResolution: settings.minResolution ?? 0,
+    hideUnknownResolution: settings.hideUnknownResolution === true,
   };
 }
 

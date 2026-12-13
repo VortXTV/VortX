@@ -12,6 +12,9 @@ private struct PreferenceVectors: Decodable {
         let preferKeywords: String?
         let preferredAudioOnly: Bool?
         let audioLanguages: [String]?
+        let maxResolution: Int?
+        let minResolution: Int?
+        let hideUnknownResolution: Bool?
     }
     struct Entry: Decodable {
         let id: String
@@ -94,15 +97,19 @@ enum SourcePreferenceVectors {
         let includeTerms = SourcePreferenceParsers.terms(include)
         let preferTerms = SourcePreferenceParsers.terms(settings.preferKeywords ?? "")
         let audioOnly = settings.preferredAudioOnly ?? false
+        let maxResolution = settings.maxResolution ?? 0, minResolution = settings.minResolution ?? 0
+        let hideUnknownResolution = settings.hideUnknownResolution ?? false
         // The same reading as SourcePreferences.noFiltersActive with every other filter off.
         let keywordFilterActive = regex ? (excludeRegex != nil || includeRegex != nil)
             : (!excludeTerms.isEmpty || !includeTerms.isEmpty)
+        let resolutionFilterActive = maxResolution != 0 || minResolution != 0 || hideUnknownResolution
         return SourcePreferences.Snapshot(useAddonOrder: false, typeOrder: SourceType.allCases,
-            noFiltersActive: !keywordFilterActive && preferTerms.isEmpty && !audioOnly,
+            noFiltersActive: !keywordFilterActive && preferTerms.isEmpty && !audioOnly && !resolutionFilterActive,
             keywordsAreRegex: regex, excludeRegex: excludeRegex, includeRegex: includeRegex,
             excludeTerms: excludeTerms, includeTerms: includeTerms, preferTerms: preferTerms,
             avoidBehavior: "hide", autoPickBest: false, safetyMode: "off", instantOnly: false,
-            hideDeadTorrents: false, excludeAV1: false, hdrOnly: false, maxResolution: 0, minResolution: 0,
-            hideUnknownResolution: false, preferredAudioOnly: audioOnly, maxFileSizeGB: 0)
+            hideDeadTorrents: false, excludeAV1: false, hdrOnly: false, maxResolution: maxResolution,
+            minResolution: minResolution, hideUnknownResolution: hideUnknownResolution,
+            preferredAudioOnly: audioOnly, maxFileSizeGB: 0)
     }
 }
