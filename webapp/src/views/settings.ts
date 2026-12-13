@@ -3,6 +3,7 @@ import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
 import { badgeStyleControls, badgeColours } from "./sourceBadgeControls";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
+import { sourcePreferenceEditor } from "../lib/sourcePreferences";
 import { exportBackup, importBackup } from "../lib/store";
 import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
@@ -134,12 +135,15 @@ let host: HTMLElement | null = null;
 let logoutNotice = "";
 let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
+let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 
 export function renderSettings(target: HTMLElement): void {
   host = target;
   const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
   const previous = target.querySelector<HTMLInputElement>("#settings-search");
   const active = activeProfile();
+  sourceEditor = sourcePreferenceEditor();
+  if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
   const s = getSettings();
   if (!previous || !captions?.current()) captions = captionEditor();
@@ -489,8 +493,14 @@ function streamsSection(s: Settings): string {
     row("Max quality", maxQ) +
     row("Minimum quality", minQ, "Hides sources that say they are below this. Sources that do not say are kept.") +
     row("Hide sources without a stated quality", toggle("toggle-unknown-quality", s.hideUnknownResolution)) +
+    row("Hide sources without a stated file size", toggle("toggle-unknown-size", !!sourceEditor?.values.hideUnknownSize, !sourceEditor),
+      "Keep only sources with a readable size in MB or GB, including MiB and GiB.") +
+    row("Hide sources without a stated audio language", toggle("toggle-unknown-audio", !!sourceEditor?.values.hideUnknownAudio, !sourceEditor),
+      "Keep recognized audio language labels. A subtitle or a multi-language label alone does not count.") +
+    row("Automatic quality check", toggle("toggle-auto-quality", !!sourceEditor?.values.guardAutoQuality, !sourceEditor),
+      "Skip recognized SD and cinema copies on Watch, Resume, Next and automatic retries. You can still pick them in Sources or Quality.") +
     row("Only my audio language", toggle("toggle-my-audio", s.preferredAudioOnly),
-      "Hides a release that clearly has one other audio language. Releases with several languages, or none stated, stay.") +
+      "Hides a release that clearly has one other audio language. Several languages or none stated pass this check.") +
     row("Max file size", maxS) +
     row("Sort sources by", sort, "How a title's source list starts. You can change it on the title too.") +
     row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
@@ -789,6 +799,15 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ keywordsAreRegex: !getSettings().keywordsAreRegex });
     case "toggle-unknown-quality":
       return commit({ hideUnknownResolution: !getSettings().hideUnknownResolution });
+    case "toggle-unknown-size":
+    case "toggle-unknown-audio":
+    case "toggle-auto-quality":
+      if (sourceEditor && host?.contains(hit.node)) {
+        sourceEditor.toggle(hit.action === "toggle-unknown-size" ? "hideUnknownSize" :
+          hit.action === "toggle-unknown-audio" ? "hideUnknownAudio" : "guardAutoQuality");
+        rerender();
+      }
+      return true;
     case "toggle-my-audio":
       return commit({ preferredAudioOnly: !getSettings().preferredAudioOnly });
     case "toggle-compact-rows":

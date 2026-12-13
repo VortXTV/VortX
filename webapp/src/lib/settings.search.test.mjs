@@ -27,6 +27,7 @@ globalThis.HTMLElement = class {};
 globalThis.document = createFakeDom({ Base: HTMLElement }).document;
 document.documentElement.style = { setProperty() {}, removeProperty() {} };
 globalThis.window = new EventTarget();
+globalThis.sessionStorage = { getItem: () => null };
 const values = new Map();
 globalThis.localStorage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
   removeItem: key => values.delete(key) };
@@ -164,6 +165,61 @@ test("saved source filters explain precedence, where they look and the active ma
       assert.match(hide, /Separate terms with commas/);
       assert.match(need, /Any one required term is enough/);
     }
+  }
+});
+
+test("uncertain or stale profile selection cannot reveal or edit the owner’s source checks", async () => {
+  const { sourcePreferences, sourcePreferenceEditor } = await import("./sourcePreferences.ts");
+  const owner = profiles.activeProfileId();
+  const guard = () => action("toggle-auto-quality");
+  guard().click();
+  assert.equal(sourcePreferences().guardAutoQuality, true);
+  const overlay = profiles.addProfile("Other", "moon").id;
+  renderSettings(host);
+  assert.equal(sourcePreferences().guardAutoQuality, false);
+  assert.equal(guard().disabled, false);
+  const stale = guard();
+  const getItem = localStorage.getItem;
+  const active = "vortx.web.activeProfile.v1";
+  const before = Array.from(values).filter(([k]) => k.startsWith("vortx.source-checks."));
+  try {
+    let reads = 0;
+    localStorage.getItem = key => {
+      if (key === active && ++reads > 1) throw Error("active key read twice");
+      return getItem(key);
+    };
+    assert.equal(sourcePreferences().guardAutoQuality, false);
+    assert.equal(reads, 1, "a single successful profile selection must prove the entire key");
+    localStorage.getItem = key => {
+      if (key === active) throw Error("active key unavailable");
+      return getItem(key);
+    };
+    assert.equal(sourcePreferences().guardAutoQuality, false, "unavailable does not inherit owner");
+    assert.equal(sourcePreferenceEditor(), null);
+    handleSettingsClick(stale);
+    renderSettings(host);
+    assert.equal(guard().disabled, true);
+    guard().click();
+    assert.deepEqual(Array.from(values).filter(([k]) => k.startsWith("vortx.source-checks.")), before);
+  } finally {
+    localStorage.getItem = getItem;
+  }
+  values.set(active, "deleted-profile");
+  assert.equal(sourcePreferenceEditor(), null);
+  values.set(active, overlay);
+  const rosterKey = "vortx.web.profiles.v1";
+  const oldRoster = values.get(rosterKey);
+  try {
+    const roster = JSON.parse(oldRoster);
+    roster.find(p => p.id === overlay).kids = true;
+    values.set(rosterKey, JSON.stringify(roster));
+    assert.equal(sourcePreferenceEditor(), null, "cached profile cannot override current restrictions");
+  } finally {
+    values.set(rosterKey, oldRoster);
+    profiles.setActiveProfile(owner);
+    profiles.deleteProfile(overlay);
+    renderSettings(host);
+    guard().click();
   }
 });
 
@@ -305,4 +361,107 @@ test("TV OK reaches the exact matching row and the return control survives an ed
   back.dispatchEvent(keydown("Enter"));
   assert.equal(document.activeElement, search());
   assert.equal(search().value, "source order");
+});
+
+test("source checks belong only to this browser and profile, even across a same-viewer return", () => {
+  const controls = ["toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"];
+  const owner = profiles.activeProfileId();
+  const before = JSON.stringify(getSettings());
+  for (const control of controls) {
+    assert.ok(action(control), control);
+    assert.equal(scope(`[data-action="${control}"]`), "This profile on this browser");
+    assert.equal(action(control).getAttribute("aria-checked"), "false");
+    action(control).click();
+    assert.equal(action(control).getAttribute("aria-checked"), "true");
+  }
+  assert.equal(JSON.stringify(getSettings()), before, "no settings sync or global preferences changed");
+  apply("automatic quality");
+  assert.deepEqual(visible(), ["Streams"]);
+  apply("");
+  const stale = action("toggle-auto-quality");
+  profiles.addProfile("Second", "moon");
+  profiles.setActiveProfile(owner);
+  handleSettingsClick(stale);
+  renderSettings(host);
+  assert.equal(action("toggle-auto-quality").getAttribute("aria-checked"), "true");
+  action("add-profile").click();
+  for (const control of controls) assert.equal(action(control).getAttribute("aria-checked"), "false");
+  profiles.setActiveProfile(owner);
+  renderSettings(host);
+  for (const control of controls) {
+    assert.equal(action(control).getAttribute("aria-checked"), "true");
+    action(control).click();
+  }
+  profiles.blockNativeProfiles("fixture");
+  renderSettings(host);
+  for (const control of controls) assert.ok(action(control).disabled);
+});
+
+test("local source checks isolate accounts with a shared profile, retired controls and failed writes", async () => {
+  const vault = await import("./vault.ts");
+  vault.startSessionAuthority();
+  const select = id => {
+    values.set("vortx.session.v1", JSON.stringify({ account: { id }, token: "fixture", dataKey: btoa("z".repeat(32)) }));
+    window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.session.v1" }));
+  };
+  select("first");
+  renderSettings(host);
+  const guard = () => action("toggle-auto-quality");
+  guard().click();
+  assert.equal(guard().getAttribute("aria-checked"), "true");
+  const first = guard();
+  select("other"); select("first");
+  handleSettingsClick(first);
+  assert.equal(guard().getAttribute("aria-checked"), "true");
+  select("other");
+  renderSettings(host);
+  assert.equal(guard().getAttribute("aria-checked"), "false");
+  const set = localStorage.setItem;
+  try {
+    localStorage.setItem = () => { throw Error("quota"); };
+    guard().click();
+    assert.equal(guard().getAttribute("aria-checked"), "false");
+  } finally { localStorage.setItem = set; }
+  select("first");
+  renderSettings(host);
+  assert.equal(guard().getAttribute("aria-checked"), "true");
+  for (const [key, value] of values) {
+    if (key.startsWith("vortx.source-checks.")) assert.doesNotMatch(key + value, /first|other|fixture|PrivateViewer/);
+  }
+});
+
+test("native source checks require the account scope and a unique permitted binding", async () => {
+  const vault = await import("./vault.ts");
+  const store = await import("./store.ts");
+  const { sourcePreferenceEditor } = await import("./sourcePreferences.ts");
+  vault.startSessionAuthority();
+  const accountId = "bound";
+  values.set("vortx.session.v1", JSON.stringify({ account: { id: accountId }, token: "fixture", dataKey: btoa("z".repeat(32)) }));
+  window.dispatchEvent(Object.assign(new Event("storage"), { key: "vortx.session.v1" }));
+  const scope = "account.bound";
+  const row = { id: "chosen", name: "Viewer", binding: "one", look: {}, restricted: false };
+  const set = (rows, id = scope) => store.setNativeAccountProjection({ scope: id, profiles: rows });
+  try {
+    profiles.setNativeProfiles(scope, [row]);
+    set([row]);
+    const editor = sourcePreferenceEditor();
+    assert.ok(editor);
+    for (const patch of [{ binding: "two" }, { pending: true }, { kids: true }, { locked: true }]) {
+      set([{ ...row, ...patch }]);
+      assert.equal(sourcePreferenceEditor(), null);
+      editor.toggle("guardAutoQuality");
+    }
+    set([row, row]);
+    assert.equal(sourcePreferenceEditor(), null);
+    set([row], "account.other");
+    assert.equal(sourcePreferenceEditor(), null);
+    set([row]);
+    store.blockNativeAccountProjection(scope);
+    assert.equal(sourcePreferenceEditor(), null);
+    set([row]);
+    assert.equal(sourcePreferenceEditor().values.guardAutoQuality, false);
+  } finally {
+    store.setNativeAccountProjection(null);
+    profiles.setNativeProfiles("", null);
+  }
 });

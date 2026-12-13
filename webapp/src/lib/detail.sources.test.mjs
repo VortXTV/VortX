@@ -585,7 +585,9 @@ test("the Quality picker offers and plays the preferred release for a flavour", 
     await action("toggle-picker");
     await action("picker-tier", { tier: "1080p" });
     assert.match(host.innerHTML, /data-action="play-variant" data-tier="1080p" data-index="0">WEB  ·  4 GB</);
-    await action("play-variant", { tier: "1080p", index: "0" });
+    const variant = new Element({ action: "play-variant", tier: "1080p", index: "0" });
+    variant.parentNode = host;
+    await handleDetailClick(variant);
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "the variant plays the release it names");
   });
 });

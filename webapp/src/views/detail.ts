@@ -3,7 +3,8 @@ import { fetchMeta, fetchSimilar, fetchStreams, fetchSubtitles, type StreamGroup
 import { posterCard } from "./board";
 import {
   applyStreamFilters,
-  best,
+  automaticQualityAllowed,
+  type UnknownEffects,
   hasOnlyUnplayable,
   isTorrent,
   isWebReady,
@@ -46,6 +47,7 @@ import { playNative, releaseNative } from "../lib/nativePlayer";
 import { captureProgressAdmission, installedUrls, cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
+import { sourcePreferences } from "../lib/sourcePreferences";
 import { activeProfile } from "../lib/profiles";
 import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
 import { badgePainter, sourceBadgeRow } from "../lib/sourceBadges";
@@ -89,6 +91,7 @@ interface DetailState {
   sourceSearch: SourceSearchQuery;
   renderedSources?: SourceListSnapshot;
   presentations: WeakMap<Stream, { language: string; row: SourceRowFacts; summary: SourceRowFacts }>;
+  renderedVariants?: Stream[];
   sourcesCurrent?: () => boolean;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
@@ -393,21 +396,34 @@ function imdbId(meta: MetaItem): string | undefined {
 }
 
 /** state.groups after the user's Streams filters (Hide/Require/Safety/HDR-only/Max-quality/size/...). */
-function filteredGroups(): StreamGroup[] {
-  return state ? applyStreamFilters(state.groups, getSettings()) : [];
+function filteredGroups(effects?: UnknownEffects): StreamGroup[] {
+  return state ? applyStreamFilters(state.groups, getSettings(), sourcePreferences(), effects) : [];
+}
+
+/** Leave manual rows and installation identity intact, even when an entire group fails the check. */
+function automaticGroups(groups: RankedGroup[]): RankedGroup[] {
+  return sourcePreferences().guardAutoQuality
+    ? groups.map(group => ({ ...group, streams: group.streams.filter(automaticQualityAllowed) }))
+    : groups;
+}
+
+function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot): Stream | undefined {
+  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+  return pickPreferred(automaticGroups(groups), preferredQuality, sourceOrder, snapshot, preferKeywords);
 }
 
 /** Keep rows separate until the automatic admission rule has checked every installation. */
 function continuityGroups(): RankedGroup[] {
-  return filteredGroups().map(({ transportUrl, addonName, streams }) => ({ base: transportUrl, addon: addonName, streams }));
+  return automaticGroups(filteredGroups().map(({ transportUrl, addonName, streams }) =>
+    ({ base: transportUrl, addon: addonName, streams })));
 }
 
 /** The filtered groups, ranked - honoring the "Use add-on ranking order" setting and the saved source-type
  *  order. Every stream list, the auto-pick, and the quality picker route through this so settings apply
  *  everywhere consistently. */
-function rankedFiltered(snapshot: ReleaseSnapshot = releases()): RankedGroup[] {
+function rankedFiltered(snapshot: ReleaseSnapshot = releases(), effects?: UnknownEffects): RankedGroup[] {
   const settings = getSettings();
-  return rankedGroups(filteredGroups(), settings.useAddonOrder, settings.sourceOrder, snapshot, settings.preferKeywords);
+  return rankedGroups(filteredGroups(effects), settings.useAddonOrder, settings.sourceOrder, snapshot, settings.preferKeywords);
 }
 
 /** Every playable source, ranked the same way, before the Streams filters. */
@@ -685,6 +701,7 @@ function render(): void {
   const wishes = focusWishes;
   focusWishes = [];
   state.renderedSources = undefined;
+  state.renderedVariants = undefined;
   renderedReleases = releases();
   document.title = `${state.meta.name} · VortX`;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
@@ -727,9 +744,32 @@ function offerBadges(host: HTMLElement): void {
   }, owner?.renderedSources?.preview);
 }
 
+/** Count only playable sources. Neither the query nor "Show anyway" changes Watch. */
+function titleSources() {
+  const effects = { before: 0, after: 0, quality: 0, size: 0, audio: 0 };
+  const groups = rankedFiltered(shownReleases(), effects);
+  const local = sourcePreferences();
+  const missing = [
+    getSettings().hideUnknownResolution && `quality ${effects.quality}`,
+    local.hideUnknownSize && `file size ${effects.size}`,
+    local.hideUnknownAudio && `audio language ${effects.audio}`,
+  ].filter(Boolean);
+  let note = "";
+  if (effects.before && missing.length) {
+    note = `After other filters, ${effects.after} of ${effects.before} pass the stated details filters. Missing details · ${missing.join(", ")}.`;
+    if (missing.length > 1) note += " Counts can overlap.";
+  }
+  if (local.guardAutoQuality && effects.after) {
+    const kept = streamCount(automaticGroups(groups));
+    note += kept ? ` ${kept} of ${effects.after} pass the automatic quality check. ${MANUAL_QUALITY_NOTE}`
+      : ` ${effects.after} checked. ${QUALITY_HELD_NOTE}`;
+  }
+  return { groups, preview: note ? `<p class="muted small source-help">${note.trim()}</p>` : "" };
+}
+
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
-  const groups = rankedFiltered(shownReleases());
+  const { groups, preview } = titleSources();
   const bg = httpUrl(meta.background) || httpUrl(meta.poster);
   const logo = httpUrl(meta.logo);
   const extra = `${hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${shareButton()}`;
@@ -738,7 +778,7 @@ function renderMovie(host: HTMLElement, meta: MetaItem): void {
     "",
     `${titleBlock(meta, logo)}
      ${heroActions(groups, extra)}
-     ${streamStatusNote(groups)}
+     ${streamStatusNote(groups)}${preview}
      ${meta.description ? `<p class="desc t-body">${escapeHtml(meta.description)}</p>` : ""}
      ${streamPanel(groups)}
      ${creditsRow(meta)}
@@ -758,14 +798,14 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
 
   if (open) {
     const bg = httpUrl(open.thumbnail) || httpUrl(meta.background) || httpUrl(meta.poster);
-    const groups = rankedFiltered(shownReleases());
+    const { groups, preview } = titleSources();
     const overview = open.overview || open.description;
     host.innerHTML = detailShell(
       bg,
       `<button class="back" data-action="close-episode">${icon("back")}<span>Episodes</span></button>`,
       `${titleBlock(meta, logo, open)}
        ${heroActions(groups, "")}
-       ${streamStatusNote(groups)}
+       ${streamStatusNote(groups)}${preview}
        ${overview ? `<p class="desc t-body">${escapeHtml(overview)}</p>` : ""}
        ${streamPanel(groups)}`,
     );
@@ -867,9 +907,16 @@ function episodeMetaRow(episode: Video, meta: MetaItem): string {
 function heroActions(groups: RankedGroup[], extraActions: string): string {
   if (!state) return "";
   const shownCount = streamCount(groups);
-  const settings = getSettings();
-  const top = best(groups, settings.sourceOrder, shownReleases(), settings.preferKeywords);
-
+  const top = watchPick(groups, shownReleases());
+  if (!top && shownCount) {
+    return `<div class="hero-actions">
+      <button class="btn-primary" data-action="toggle-sources">${icon("sources")}<span>${
+        state.sourceListMode ? "Hide sources" : `Choose a source · ${shownCount}`
+      }</span></button>
+      <button class="chip" data-action="toggle-picker" aria-expanded="${state.pickerOpen}">${icon("quality")}<span>Quality</span></button>
+      <button class="chip" data-action="refresh-sources" ${state.streamsLoading ? "disabled" : ""}>Refresh sources</button>
+      ${extraActions}</div>`;
+  }
   if (!top && !state.streamsLoading) {
     return `<div class="hero-actions">
       <button class="btn-primary is-disabled" disabled>${icon("play")}<span>No playable sources</span></button>
@@ -910,8 +957,7 @@ function refreshPrimaryWords(): void {
   const button = hostEl?.querySelector<HTMLElement>('[data-action="play-best"]');
   const label = button?.querySelector<HTMLElement>("span");
   if (!button || !label) return;
-  const settings = getSettings();
-  const top = best(rankedFiltered(shownReleases()), settings.sourceOrder, shownReleases(), settings.preferKeywords);
+  const top = watchPick(rankedFiltered(shownReleases()), shownReleases());
   if (!top) return;
   const words = primaryWords(top);
   label.textContent = words.text;
@@ -923,12 +969,10 @@ function refreshPrimaryWords(): void {
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
   if (state.torrentRejected) return `<p class="stream-note">${TORRENT_FILE_NOTE}</p>`;
-  if (state.bingeHeld && !state.streamsLoading) {
+  if (state.bingeHeld && !state.streamsLoading && !qualityHeld(groups)) {
     return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
   }
-  const settings = getSettings();
-  const top = best(groups, settings.sourceOrder, shownReleases(), settings.preferKeywords);
-  if (!top && !state.streamsLoading) {
+  if (!groups.length && !state.streamsLoading) {
     const hidden = hiddenByFilters(shownReleases());
     if (hidden > 0) return allHiddenNote(hidden, state.showFiltered);
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
@@ -940,8 +984,15 @@ function streamStatusNote(groups: RankedGroup[]): string {
          debrid links. The web app plays HTTP(S) and HLS sources.`;
     return `<p class="stream-note">${explain} <a class="inline-link" href="#/addons" data-action="nav-addons">Manage add-ons</a></p>`;
   }
-  if (top && state.streamsLoading) return `<p class="muted small">Still finding more sources…</p>`;
+  if (groups.length && state.streamsLoading) return `<p class="muted small">Still finding more sources…</p>`;
   return "";
+}
+
+const MANUAL_QUALITY_NOTE = "You can still choose SD and cinema copies in Sources or Quality.";
+const QUALITY_HELD_NOTE = `No source passes the automatic quality check. ${MANUAL_QUALITY_NOTE}`;
+
+function qualityHeld(groups: RankedGroup[]): boolean {
+  return streamCount(groups) > 0 && streamCount(automaticGroups(groups)) === 0;
 }
 
 const TORRENT_FILE_NOTE = "This torrent does not identify a playable file. Choose another source.";
@@ -962,6 +1013,7 @@ function qualityPicker(groups: RankedGroup[]): string {
   if (!state?.pickerOpen) return "";
   if (state.pickerTier) {
     const variants = variantOptions(groups, state.pickerTier, shownReleases(), getSettings().preferKeywords);
+    state.renderedVariants = variants.map(option => option.stream);
     const back = `<button class="chip" data-action="picker-back">${icon("back")}<span>${escapeHtml(state.pickerTier)}</span></button>`;
     const opts = variants
       .map(
@@ -984,7 +1036,7 @@ function sourceRules(s: ReturnType<typeof getSettings>): string {
   return JSON.stringify([s.directLinksOnly, s.instantOnly, s.hideDeadTorrents, s.hdrOnly, s.hideAV1,
     s.safetyFilter, s.maxQuality, s.maxFileSizeGB, s.minResolution, s.hideUnknownResolution,
     s.preferredAudioOnly, s.audioLang, s.keywordsAreRegex, s.hideWords, s.requireWords,
-    s.useAddonOrder, s.sourceOrder, s.preferKeywords]);
+    s.useAddonOrder, s.sourceOrder, s.preferKeywords, sourcePreferences()]);
 }
 
 /** The all-sources list: add-on chips, the order and list filters, the hidden count, then one page of rows in
@@ -1516,7 +1568,10 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   const chainGroups = admittedGroups(continuityGroups(), anchor, releases(), stream);
   const current = () => ownsSelection() && ownsProfile();
   let audioChanged = false;
-  const automatic = () => !kids && !audioChanged && allowAutomaticPlayback() && (getSettings().audioLang ?? "") === audio;
+  const checks = () => JSON.stringify([getSettings().hideUnknownResolution, sourcePreferences()]);
+  const initialChecks = checks();
+  const automatic = () => !kids && !audioChanged && allowAutomaticPlayback() && (getSettings().audioLang ?? "") === audio &&
+    checks() === initialChecks;
   // Keep the chosen row first. When several add-ons list the same URL, only the first admitted fallback
   // for that URL supplies its facts and identity, and it is tried only once.
   const byUrl = new Map<string, Stream>([[stream.url, stream]]);
@@ -1698,7 +1753,7 @@ async function playNextPick(owner: DetailState, watched: WatchedSource | null): 
   if (top && watched) return playStream(top, "binge", watched);
   const rows = desktop.isDesktop() ? displayedGroups(shownReleases()).flatMap(group => group.streams) : [];
   const unresolved = rows.length > 0 && rows.every(row => isTorrent(row) && !desktop.torrentFile(row));
-  if (!unresolved) useLinkOffer(owner.openEpisode?.id);
+  if (!unresolved && !qualityHeld(rankedFiltered())) useLinkOffer(owner.openEpisode?.id);
   holdSources(owner, unresolved);
 }
 
@@ -1733,7 +1788,8 @@ function holdSources(owner: DetailState, unresolved = false): void {
   renderFocusing({ action: "play-stream" });
   // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
   if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
-  announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE : BINGE_HELD_NOTE);
+  announceOnPage(owner.torrentRejected ? TORRENT_FILE_NOTE :
+    qualityHeld(rankedFiltered(shownReleases())) ? QUALITY_HELD_NOTE : BINGE_HELD_NOTE);
 }
 
 /** The next episode is no longer held: its note leaves the page, and the read-out a screen reader could still
@@ -1826,21 +1882,22 @@ async function playEpisodeById(episode: Video | "choose", owner: DetailState, to
 async function playBest(): Promise<boolean> {
   if (!state) return true;
   // Honor the user's preferred-quality cap (Settings): the best stream at or under it, else the absolute best.
-  const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder, releases(), preferKeywords);
+  const top = watchPick(rankedFiltered(), releases());
   if (top) await playStream(top);
+  else render(); // A newly enabled check may have retired the displayed choice.
   return true;
 }
 
 async function playVariant(node: HTMLElement): Promise<boolean> {
-  if (!state) return true;
+  if (!state || !hostEl?.contains(node)) return true;
   const tier = node.dataset.tier;
   const index = Number(node.dataset.index);
-  if (!tier || Number.isNaN(index)) return true;
+  const selected = state.renderedVariants?.[index];
+  if (!tier || tier !== state.pickerTier || !selected) return true;
   const shown = shownReleases();
   const variants = variantOptions(rankedFiltered(shown), tier, shown, getSettings().preferKeywords);
-  const stream = variants[index]?.stream;
-  if (stream) await playStream(stream);
+  if (variants[index]?.stream === selected) await playStream(selected);
+  else render(); // A changed filter must never substitute another release under the same button.
   return true;
 }
 
