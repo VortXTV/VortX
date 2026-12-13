@@ -42,9 +42,7 @@ internal data class ImportedListCatalog(
  * read from the viewer's own MDBList lists ([MdbListMyListsModel]). Live rows are memory only: never persisted,
  * never in a backup, and never painted on a Kids profile.
  */
-internal class ImportedCatalogs private constructor(context: Context) {
-    private val prefs = context.applicationContext
-        .getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
+internal class ImportedCatalogs internal constructor(private val prefs: SharedPreferences) {
     private val _catalogs = MutableStateFlow(read())
     private val _live = MutableStateFlow<List<ImportedListCatalog>>(emptyList())
     private val _visible = MutableStateFlow(_catalogs.value)
@@ -142,7 +140,9 @@ internal class ImportedCatalogs private constructor(context: Context) {
         fun shared(context: Context): ImportedCatalogs {
             instance?.let { return it }
             val created = synchronized(this) {
-                instance ?: ImportedCatalogs(context.applicationContext).also { instance = it }
+                instance ?: ImportedCatalogs(
+                    context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE),
+                ).also { instance = it }
             }
             // Paint the viewer's chosen MDBList lists (no request at all until one is chosen). Idempotent.
             MdbListMyListsModel.shared(context).start(com.vortx.android.metadata.MetadataProviderKeys.credentialRevision)
@@ -151,6 +151,10 @@ internal class ImportedCatalogs private constructor(context: Context) {
     }
 }
 
+/**
+ * The stored form of imported lists. Live MDBList rows ([ImportedCatalogs.isMdbListLive]) are never written and
+ * never read back: a stored payload cannot plant one, which only hiding its list could then remove.
+ */
 internal object ImportedCatalogCodec {
     private const val MAX_RAW_BYTES = 2 * 1024 * 1024
     private const val MAX_ITEMS = 150
@@ -161,6 +165,7 @@ internal object ImportedCatalogCodec {
         return buildList {
             for (index in 0 until array.length()) {
                 val decoded = array.optJSONObject(index)?.let(::decodeCatalog) ?: continue
+                if (ImportedCatalogs.isMdbListLive(decoded.id.trim())) continue
                 validate(decoded)?.takeUnless(ImportedListCatalog::requiresConnection)?.let(::add)
                 if (size == ImportedCatalogs.MAX_CATALOGS) break
             }
@@ -168,7 +173,8 @@ internal object ImportedCatalogCodec {
     }
 
     fun encode(catalogs: List<ImportedListCatalog>): String = JSONArray().apply {
-        catalogs.mapNotNull(::validate)
+        catalogs.filterNot { ImportedCatalogs.isMdbListLive(it.id.trim()) }
+            .mapNotNull(::validate)
             .filterNot(ImportedListCatalog::requiresConnection)
             .take(ImportedCatalogs.MAX_CATALOGS)
             .forEach { catalog ->
