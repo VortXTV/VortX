@@ -202,6 +202,49 @@ private let eightPM: Int64 = 1_797_192_000_000
             check("not a number is ignored", wheel.step(scrollingDeltaY: .nan, precise: true) == 0)
         }
 
+        group("a Mac click is a tap, a still press holds, and letting go of a hold is not a tap") {
+            var press = PlayerPressTracker()
+            _ = press.down()
+            check("a quick click is a tap", press.up() == .tap)
+
+            let held = press.down()
+            check("a still press is due to hold", press.holdDue(held))
+            press.holdStarted()
+            check("a hold is due once", !press.holdDue(held))
+            press.dragged(distance: 50)
+            check("moving during a hold keeps it", press.holding)
+            check("letting go ends the hold", press.up() == .holdEnded)
+
+            let wobble = press.down()
+            press.dragged(distance: PlayerHoldSpeed.allowedMovement - 1)
+            check("a small wobble may still hold", press.holdDue(wobble))
+            check("a hold the player turned down is a click", press.up() == .tap)
+
+            let moved = press.down()
+            press.dragged(distance: PlayerHoldSpeed.allowedMovement + 1)
+            check("a press that moved never holds", !press.holdDue(moved))
+            check("and is not a click", press.up() == .nothing)
+
+            let stale = press.down()
+            _ = press.up()
+            _ = press.down()
+            check("an old press's timer does nothing", !press.holdDue(stale))
+            check("no hold to cancel", !press.cancel())
+            let cancelled = press.down()
+            _ = press.holdDue(cancelled)
+            press.holdStarted()
+            check("cancelling a hold ends it", press.cancel())
+            check("nothing left after a cancel", press.up() == .nothing && !press.holding)
+        }
+
+        group("player words come from the shared copy") {
+            check("hint", PlayerTimeChrome.text("LABEL_HINT") == "Switches between total time, time left and the time it ends")
+            check("unknown key reads as itself", PlayerTimeChrome.text("NOT_A_KEY") == "NOT_A_KEY")
+            check("Total", PlayerTimeChrome.modeTitle(.total) == "Total")
+            check("Time left", PlayerTimeChrome.modeTitle(.remaining) == "Time left")
+            check("Ends at", PlayerTimeChrome.modeTitle(.endsAt) == "Ends at")
+        }
+
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
