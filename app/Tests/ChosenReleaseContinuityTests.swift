@@ -175,7 +175,8 @@ import Foundation
         precondition(preparer.contains("strictEpisode: true") && panel.contains("strictEpisode: true")
                      && detail.contains("strictEpisode: preserveChosenRelease")
                      && detail.contains("strictEpisode: true")
-                     && preparer.contains("requireInstant: choice.keepsInstantSource")
+                     && preparer.contains("EpisodePreparationSelection(best)")
+                     && !preparer.contains("iOSResolveRankedEpisodeCandidate(")
                      && preparer.contains("keepInstantSource: choice.keepsInstantSource")
                      && panel.contains("keepInstantSource: choice.keepsInstantSource"),
                      "the next-episode preparer and the tvOS episode panel keep the watched source class")

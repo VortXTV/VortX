@@ -12032,7 +12032,8 @@ struct TVPlayerView: View {
         let episodeID: String
         let generation: Int
         let stream: CoreStream
-        let url: URL
+        let selection: EpisodePreparationSelection
+        var url: URL { selection.url }
         let debridRef: DebridPlaybackRef?
         let signature: String
         let bingeGroup: String?
@@ -12066,7 +12067,8 @@ struct TVPlayerView: View {
 
     private struct PreloadResolution: Sendable {
         let stream: CoreStream
-        let url: URL
+        let selection: EpisodePreparationSelection
+        var url: URL { selection.url }
         let debridRef: DebridPlaybackRef?
         let addonBase: String?
         let addon: String?
@@ -12125,7 +12127,6 @@ struct TVPlayerView: View {
         let sticky = choice?.source
         let nextID = next.id
         let nextSeason = next.season
-        let nextEpisode = next.episodeNumber
         let currentMeta = curMeta ?? meta
         // The Kids content guard runs inside the ranking below; the Up next pick records which guard it passed.
         let kidsAtRank = ProfileStore.activeIsKids()
@@ -12164,7 +12165,18 @@ struct TVPlayerView: View {
         // replacing its task so its URLSession and debrid work do not continue in parallel.
         preloadTask?.cancel()
         preloadTask = Task(priority: .utility) { @MainActor in
-            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), preloadPolicy.accepts(attempt) else { return }
+            @MainActor func admitsPreload() -> Bool {
+                guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice),
+                      preloadPolicy.accepts(attempt) else { return false }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now < attempt.deadline else {
+                    _ = preloadPolicy.complete(attempt, success: false, now: now)
+                    preloadTask = nil
+                    return false
+                }
+                return true
+            }
+            guard admitsPreload() else { return }
             async let rawGroups = Self.fetchPreloadSourceGroups(
                 providers: providers,
                 attemptSequence: attempt.sequence,
@@ -12181,9 +12193,9 @@ struct TVPlayerView: View {
                         + NextEpisodePreloadPolicy.addonFetchBudget
                 )
             )
-            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), preloadPolicy.accepts(attempt) else { return }
+            guard admitsPreload() else { return }
             let fetchedRawGroups = await rawGroups
-            guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice), preloadPolicy.accepts(attempt) else { return }
+            guard admitsPreload() else { return }
             let torboxAuthorization = SourceIndexIdentity.mergeAuthorization(
                 published: preloadTorboxSearch.publishedTarget, page: target
             )
@@ -12222,8 +12234,6 @@ struct TVPlayerView: View {
             }
             let selected = await Self.resolvePreloadedEpisode(
                 groups: completeGroups,
-                season: nextSeason,
-                episodeNumber: nextEpisode,
                 continuityHint: hint,
                 bingeGroup: binge,
                 pin: pin,
@@ -12236,7 +12246,21 @@ struct TVPlayerView: View {
                 diagnosticTarget: episodeToken,
                 attemptSequence: attempt.sequence
             )
-            guard sourceOwner.isCurrent, choice == continuityChoice else { return }
+            guard admitsPreload(), choice == continuityChoice else { return }
+            let preparedMeta = selected == nil ? nil : currentMeta.map {
+                PlaybackMeta(
+                    libraryId: $0.libraryId,
+                    videoId: nextID,
+                    type: "series",
+                    name: $0.name,
+                    poster: $0.poster,
+                    season: nextSeason,
+                    episode: next.episode
+                )
+            }
+            let preparedResumeOrigin = preparedMeta.map {
+                localPreparedResumeOffset(for: $0)
+            } ?? 0
             let completion = preloadPolicy.complete(
                 attempt,
                 success: selected != nil,
@@ -12248,22 +12272,8 @@ struct TVPlayerView: View {
                 "binge",
                 "preload contributor settlement target=\(episodeToken) decision=\(String(describing: auxiliary.settlement)) groups=\(completeGroups.count)"
             )
-            if let selected {
+            if completion == .ready, let selected {
                 let best = selected.stream
-                let preparedMeta = currentMeta.map {
-                    PlaybackMeta(
-                        libraryId: $0.libraryId,
-                        videoId: nextID,
-                        type: "series",
-                        name: $0.name,
-                        poster: $0.poster,
-                        season: nextSeason,
-                        episode: next.episode
-                    )
-                }
-                let preparedResumeOrigin = preparedMeta.map {
-                    localPreparedResumeOffset(for: $0)
-                } ?? 0
                 DiagnosticsLog.log(
                     "binge",
                     "preload next ep: desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) groups=\(completeGroups.count)"
@@ -12277,7 +12287,7 @@ struct TVPlayerView: View {
                     episodeID: nextID,
                     generation: attempt.target.generation,
                     stream: best,
-                    url: selected.url,
+                    selection: selected.selection,
                     debridRef: selected.debridRef,
                     signature: StreamRanking.signature(best),
                     bingeGroup: best.behaviorHints?.bingeGroup,
@@ -12359,13 +12369,10 @@ struct TVPlayerView: View {
             wantedAddon: wantedAddonName, deadline: deadline, attemptSequence: attemptSequence)
     }
 
-    /// Rank and resolve only after raw and auxiliary contributor settlement produced one episode-scoped set.
-    /// The absolute attempt deadline started before any contributor work, so resolution cannot extend the
-    /// preparation beyond its generation owner.
+    /// Rank settled metadata only. The existing account cache may influence
+    /// ordering, but cannot authorize a provider call or an early media open.
     private nonisolated static func resolvePreloadedEpisode(
         groups: [CoreStreamSourceGroup],
-        season: Int?,
-        episodeNumber: Int,
         continuityHint: String?,
         bingeGroup: String?,
         pin: ResolvedPin?,
@@ -12378,45 +12385,12 @@ struct TVPlayerView: View {
         diagnosticTarget: String,
         attemptSequence: Int
     ) async -> PreloadResolution? {
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < attemptDeadline else { return nil }
 
         let allStreams = groups.flatMap(\.streams)
-        // Snapshot the cache status BEFORE ranking (Beta 26 A2): the old code derived the hash set from the
-        // already-rank-sliced `candidates`, so ranking ran cache-blind and the preload could warm a different
-        // provider than the on-screen list would pick (diag-21 / "wanted binge=X got=Y"). Query the whole
-        // episode-scoped raw-torrent set here, then feed the confirmed-cached set into rankedCandidates so a
-        // cached source gets its +8000 and wins before the settle window closes.
-        let episode = EpisodePlaybackIdentity.provenEpisodeNumbers(
-            season: season,
-            episode: episodeNumber
-        ).map { DebridEpisode(season: $0.season, episode: $0.episode) }
-        let hashes = Set(allStreams.compactMap { s -> String? in
-            guard s.isTorrent, s.url == nil else { return nil }
-            return s.infoHash?.lowercased()
-        })
-        guard !Task.isCancelled else { return nil }
-        let cacheResults: DebridCacheCheckResult? = await Self.valueBeforePreloadDeadline(
-            deadline: attemptDeadline
-        ) {
-            await DebridCoordinator.shared.cacheCheck(hashes: Array(hashes))
-        }
-        let cachedHashes: Set<String>
-        switch cacheResults {
-        case let .some(.success(results)):
-            cachedHashes = Set(results.keys)
-        case .some(.failure), .none:
-            cachedHashes = []
-        }
-        guard !Task.isCancelled else { return nil }
-
-        // Union the account-level snapshot the source list ranked with: it may know a hash this episode-scoped
-        // cacheCheck did not reach before the deadline, so the preload does not fall cache-blind when its own
-        // check came back empty (Beta 26 A2). The account set only ever contains confirmed-cached hashes, so
-        // the union is a strict superset of what the launch path already trusted.
-        let effectiveCachedHashes = cachedHashes.union(debridCachedHashes)
         if let rows = BingePickDiagnostics.chosenAddonRows(groups, chosenAddon: sticky?.addon,
                                                            desiredAudio: desiredAudioLanguage,
-                                                           debridCachedHashes: effectiveCachedHashes) {
+                                                           debridCachedHashes: debridCachedHashes) {
             DiagnosticsLog.log("binge", "preload chosen rows target=\(diagnosticTarget) attempt=\(attemptSequence) \(rows)")
         }
 
@@ -12437,47 +12411,22 @@ struct TVPlayerView: View {
             keepInstantSource: keepInstantSource,
             strictEpisode: true,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
-            debridCachedHashes: effectiveCachedHashes
+            debridCachedHashes: debridCachedHashes
         )
 
         for candidate in candidates where !StreamRanking.continuityLanguageMismatch(candidate, desired: desiredAudioLanguage) {
-            guard !Task.isCancelled else { return nil }
-            let ref: DebridPlaybackRef?
-            let hash = candidate.infoHash?.lowercased()
-            let canResolveCached = episode != nil && hash.map(effectiveCachedHashes.contains) == true
-            if !NextEpisodePreloadPolicy.shouldResolveCandidate(
-                hasDirectURL: candidate.url != nil,
-                isUsenet: candidate.isUsenet, hasCachedEpisodeTorrent: canResolveCached
-            ) {
-                ref = nil
-            } else {
-                ref = await Self.valueBeforePreloadDeadline(
-                    deadline: attemptDeadline
-                ) {
-                    await DebridCoordinator.shared.resolvedPlaybackRef(
-                        for: candidate,
-                        episode: episode,
-                        confirmedCachedHashes: effectiveCachedHashes,
-                        waitForLocalUsenetNode: candidate.isUsenet,
-                        usenetResolveTimeout: candidate.isUsenet ? .seconds(35) : .seconds(5)
-                    )
-                } ?? nil
-                guard !Task.isCancelled else { return nil }
-            }
-            if keepInstantSource, candidate.isTorrent, ref == nil { continue }
-            guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
-                isUsenet: candidate.isUsenet,
-                resolvedURL: ref?.url,
-                fallbackURL: candidate.playableURL(isEpisode: true)
-            ) else { continue }
+            guard !Task.isCancelled, ProcessInfo.processInfo.systemUptime < attemptDeadline else { return nil }
+            // A blocked winner defers to playback. Do not prepare another release.
+            guard let selection = EpisodePreparationSelection(candidate) else { return nil }
             let supplier = BingePickDiagnostics.supplyingAddon(of: candidate, in: groups, chosenAddon: sticky?.addon)
             return PreloadResolution(
                 stream: candidate,
-                url: url,
-                debridRef: ref,
+                selection: selection,
+                debridRef: nil,
                 addonBase: groups.first { $0.addon == supplier && $0.streams.contains(candidate) }?.id,
                 addon: supplier,
-                alternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: candidate),
+                alternatives: StreamRanking.episodeAlternatives(groups,
+                    ranked: candidates.filter { EpisodePreparationSelection($0) != nil }, selected: candidate),
                 streamCount: allStreams.count,
                 bingeStreamCount: allStreams.filter {
                     $0.behaviorHints?.bingeGroup?.isEmpty == false
@@ -12485,36 +12434,6 @@ struct TVPlayerView: View {
             )
         }
         return nil
-    }
-
-    /// Race one remaining preload phase against the attempt's absolute wall
-    /// clock deadline. Cancellation reaches the losing child.
-    private nonisolated static func valueBeforePreloadDeadline<Value: Sendable>(
-        deadline: TimeInterval,
-        operation: @escaping @Sendable () async -> Value
-    ) async -> Value? {
-        let remaining = deadline - ProcessInfo.processInfo.systemUptime
-        guard remaining > 0, !Task.isCancelled else { return nil }
-        return await withTaskGroup(of: (Bool, Value?).self) { group in
-            group.addTask {
-                guard !Task.isCancelled else { return (false, nil) }
-                return (true, await operation())
-            }
-            group.addTask {
-                do {
-                    try await Task<Never, Never>.sleep(
-                        nanoseconds: UInt64(remaining * 1_000_000_000)
-                    )
-                } catch {
-                    return (false, nil)
-                }
-                return (false, nil)
-            }
-            let first = await group.next()
-            group.cancelAll()
-            guard first?.0 == true else { return nil }
-            return first?.1
-        }
     }
 
     /// Keep the ready next episode for Continue Watching "Up next" once this player exits, the same record the
@@ -12690,7 +12609,7 @@ struct TVPlayerView: View {
             position: currentTime,
             duration: duration
         ) else { return }
-        guard var held = preloaded else { return }
+        guard var held = preloaded, held.selection.speculativeURL == held.url else { return }
         if warmedID == held.episodeID {
             // A refused warm left one retry behind it; run it once its backoff has passed.
             let now = ProcessInfo.processInfo.systemUptime
@@ -12905,7 +12824,7 @@ struct TVPlayerView: View {
     /// advance opens it. Once inside the near-credits window, read the held pick's head again and a bounded
     /// tail. The head must still meet the measured rate. A failed optional tail never discards the pick.
     private func keepPreparedTorrentWarmIfDue() {
-        guard let pre = preloaded,
+        guard let pre = preloaded, pre.selection.speculativeURL == pre.url,
               PreparedTorrentAdmissionPolicy.keepsWarmNow(
                 warmedRawTorrent: pre.torrentWarmed,
                 alreadyKeptWarm: pre.torrentKeptWarm,
@@ -12978,6 +12897,7 @@ struct TVPlayerView: View {
               BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
               PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: position, duration: duration),
               hasNextEpisode, let pre = preloaded, warmedID == pre.episodeID,
+              pre.selection.speculativeURL == pre.url,
               preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
         let target = NextEpisodePreloadPolicy.Target(episodeID: pre.episodeID, generation: preloadGeneration)
         let finalEnabled = RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
@@ -13027,6 +12947,7 @@ struct TVPlayerView: View {
     /// local links and raw torrents, and when the last warm or capture is under two minutes old.
     private func refreshPreparedTransportIfDue() {
         guard let pre = preloaded, !pre.transportRefreshed, warmedID == pre.episodeID,
+              pre.selection.speculativeURL == pre.url,
               PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: currentTime, duration: duration),
               RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
                                                 default: PreparedTransportPolicy.bakedDefault),
