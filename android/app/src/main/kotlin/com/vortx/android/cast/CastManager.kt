@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
@@ -16,6 +17,7 @@ import com.google.android.gms.cast.framework.CastState
 import com.google.android.gms.cast.framework.CastStateListener
 import com.google.android.gms.cast.framework.SessionManagerListener
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
+import com.vortx.android.R
 import com.vortx.android.model.Playable
 import com.vortx.android.player.canReportPlayerProgress
 import java.util.UUID
@@ -46,6 +48,24 @@ class CastManager(appContext: Context) {
     private var statusRequestInFlight = false
     private var lastStatusRequestMs = Long.MIN_VALUE
     private val handler = Handler(Looper.getMainLooper())
+    private val context = appContext.applicationContext
+
+    init {
+        coordinator.onFailure = ::explain
+    }
+
+    private fun explain(owner: String, failure: CastFailure) {
+        if (!attached || preservingExit || selectionOwner != owner || !selectionIsCurrent()) return
+        val message = when (failure) {
+            CastFailure.CONNECTION -> R.string.cast_connection_failed
+            CastFailure.MEDIA -> R.string.cast_media_failed
+            CastFailure.TIMEOUT -> R.string.cast_receiver_timeout
+            CastFailure.DISCONNECTED -> R.string.cast_session_lost
+            CastFailure.CAPTION -> R.string.cast_caption_changed
+        }
+        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+    }
+
     private val clock = object : Runnable {
         override fun run() {
             if (!attached) return
@@ -108,15 +128,15 @@ class CastManager(appContext: Context) {
             coordinator.suspended(session, client, now())
             syncCallback(); publish()
         }
-        override fun onSessionStartFailed(session: CastSession, error: Int) = ended(session)
-        override fun onSessionResumeFailed(session: CastSession, error: Int) = ended(session)
+        override fun onSessionStartFailed(session: CastSession, error: Int) = ended(session, failed = true)
+        override fun onSessionResumeFailed(session: CastSession, error: Int) = ended(session, failed = true)
         override fun onSessionEnding(session: CastSession) = Unit
-        override fun onSessionEnded(session: CastSession, error: Int) = ended(session)
+        override fun onSessionEnded(session: CastSession, error: Int) = ended(session, failed = error != 0)
     }
     private val availability = CastStateListener { applyAvailability(it) }
     private fun now() = SystemClock.elapsedRealtime()
-    private fun ended(session: CastSession) {
-        coordinator.ended(session)
+    private fun ended(session: CastSession, failed: Boolean) {
+        coordinator.ended(session, failed)
         syncCallback(); publish()
         castContext?.let { applyAvailability(it.castState) }
     }
@@ -156,19 +176,30 @@ class CastManager(appContext: Context) {
         syncCallback(); publish()
     }
     /** The device ID comes from the selected route's CastDevice extras, not from ambient connectivity. */
-    fun requestCast(deviceId: String, alreadySelected: Boolean) {
-        val owner = selectionOwner ?: return
+    internal fun requestCast(owner: String, deviceId: String?, alreadySelected: Boolean,
+        caption: CastCaptionApproval?, selectRoute: () -> Unit) {
         val playable = nowPlaying ?: return
-        if (preservingExit || !selectionIsCurrent() || !CastEligibility.isCastable(playable)) return
+        if (selectionOwner != owner || !attached || preservingExit || !selectionIsCurrent() ||
+            !CastEligibility.isCastable(playable)) return
+        if (deviceId.isNullOrBlank()) return explain(owner, CastFailure.CONNECTION)
+        if (caption != null && CastEligibility.permittedCaption(playable, caption.currentKey()) == null) {
+            return explain(owner, CastFailure.CAPTION)
+        }
         val session = castContext?.sessionManager?.currentCastSession
         if (alreadySelected && session?.castDevice?.deviceId == deviceId && ownsCurrentMedia()) return
-        if (!coordinator.chooseRoute(owner, deviceId, now())) return
-        if (alreadySelected && session != null && session.castDevice?.deviceId == deviceId) {
-            val client = session.remoteMediaClient ?: return
-            coordinator.starting(session, deviceId, now())
-            val ticket = coordinator.started(session, client, deviceId, now(), session)
-            syncCallback()
-            if (ticket != null) load(ticket)
+        if (!coordinator.chooseRoute(owner, deviceId, now(), caption)) return
+        if (alreadySelected) {
+            val client = session?.remoteMediaClient
+            if (session == null || client == null || session.castDevice?.deviceId != deviceId) {
+                coordinator.routeFailed(owner, deviceId)
+            } else {
+                coordinator.starting(session, deviceId, now())
+                val ticket = coordinator.started(session, client, deviceId, now(), session)
+                syncCallback()
+                if (ticket != null) load(ticket)
+            }
+        } else {
+            runCatching(selectRoute).onFailure { coordinator.routeFailed(owner, deviceId) }
         }
         publish()
     }
@@ -211,25 +242,42 @@ class CastManager(appContext: Context) {
         val session = binding.session as? CastSession ?: return false
         return !preservingExit && selectionIsCurrent() && coordinator.canControl &&
             session === castContext?.sessionManager?.currentCastSession && session.remoteMediaClient === binding.client &&
+            session.castDevice?.deviceId == binding.route &&
             client()?.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY) == coordinator.loadId
     }
     private fun load(ticket: CastSessionCoordinator.LoadTicket) {
         val playable = nowPlaying ?: return
         val client = ticket.binding.client as? RemoteMediaClient ?: return
-        if (!selectionIsCurrent() || !CastEligibility.isCastable(playable)) return
-        val start = positionProvider().coerceIn(0L, CastSessionCoordinator.MAX_POSITION_MS)
         val id = UUID.randomUUID().toString()
-        val request = CastMediaRequest.build(playable, start, id)
-        if (!selectionIsCurrent() || !CastEligibility.isCastable(playable) || !coordinator.begin(ticket, id, now())) return
-        runCatching { client.load(request) }.onSuccess { pending ->
-            pending.setResultCallback { result ->
-                // Reconnect keeps the media UUID but advances its binding. An old LOAD result
-                // must never retire or stop that resumed generation.
-                if (coordinator.loadId == id && ticket.binding.same(coordinator.binding) && !result.status.isSuccess) {
-                    handle(coordinator.retire(stopReceiver = true)); publish()
+        if (!coordinator.begin(ticket, id, now())) return
+        fun admitted(): Boolean {
+            val session = castContext?.sessionManager?.currentCastSession
+            return attached && !preservingExit && ticket.owner == selectionOwner && selectionIsCurrent() &&
+                session != null && session === ticket.binding.session && session.remoteMediaClient === client &&
+                session.castDevice?.deviceId == ticket.binding.route && CastEligibility.isCastable(playable)
+        }
+        if (!admitted()) { handle(coordinator.tick(false, now())); return }
+        val captionKey = ticket.caption?.currentKey()
+        if (ticket.caption != null && CastEligibility.permittedCaption(playable, captionKey) == null) {
+            handle(coordinator.failLoad(ticket.binding, id, CastFailure.CAPTION))
+            return
+        }
+        runCatching {
+            val start = positionProvider().coerceIn(0L, CastSessionCoordinator.MAX_POSITION_MS)
+            val request = CastMediaRequest.build(playable, start, id, captionKey)
+            if (!admitted()) { handle(coordinator.tick(false, now())); return }
+            if (ticket.caption?.currentKey() != captionKey) {
+                handle(coordinator.failLoad(ticket.binding, id, CastFailure.CAPTION))
+                return
+            }
+            client.load(request).setResultCallback { result ->
+                // Only the pending receipt in this exact SDK generation may fail the handoff.
+                if (!result.status.isSuccess) {
+                    handle(coordinator.failLoad(ticket.binding, id))
+                    publish()
                 }
             }
-        }.onFailure { if (coordinator.loadId == id && ticket.binding.same(coordinator.binding)) { coordinator.retire(false); publish() } }
+        }.onFailure { handle(coordinator.failLoad(ticket.binding, id)); publish() }
         requestStatus()
     }
     private fun handle(stop: CastSessionCoordinator.Stop?) {
@@ -237,7 +285,10 @@ class CastManager(appContext: Context) {
         val session = stop.binding.session as? CastSession ?: return
         val client = stop.binding.client as? RemoteMediaClient ?: return
         if (session === castContext?.sessionManager?.currentCastSession && session.remoteMediaClient === client &&
-            client.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY) == stop.loadId) client.stop()
+            session.castDevice?.deviceId == stop.binding.route &&
+            stop.claim(coordinator.binding, client.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY))) {
+            client.stop()
+        }
     }
     private fun syncCallback() {
         if (preservingExit) { removeCallback(); return }
@@ -253,17 +304,21 @@ class CastManager(appContext: Context) {
                 // CAF may replace its current session/client before lifecycle callbacks catch up.
                 // An old SDK callback must not publish progress for that retired connection.
                 val session = binding.session as? CastSession ?: return
-                if (session !== castContext?.sessionManager?.currentCastSession || session.remoteMediaClient !== client) return
-                handle(coordinator.tick(selectionIsCurrent(), now()))
+                if (session !== castContext?.sessionManager?.currentCastSession || session.remoteMediaClient !== client ||
+                    session.castDevice?.deviceId != binding.route) return
+                val receivedAt = now()
+                handle(coordinator.tick(selectionIsCurrent(), receivedAt))
                 val status = client.mediaStatus ?: return
-                coordinator.freshStatus(binding, CastSessionCoordinator.Status(
+                handle(coordinator.freshStatus(binding, CastSessionCoordinator.Status(
                     receipt = status.mediaInfo?.customData?.optString(CastMediaRequest.LOAD_ID_KEY),
                     positionMs = status.streamPosition,
                     durationMs = status.mediaInfo?.streamDuration ?: 0L,
                     playing = status.playerState == MediaStatus.PLAYER_STATE_PLAYING,
                     paused = status.playerState == MediaStatus.PLAYER_STATE_PAUSED,
                     buffering = status.playerState == MediaStatus.PLAYER_STATE_BUFFERING,
-                ), now())
+                    failed = status.playerState == MediaStatus.PLAYER_STATE_IDLE &&
+                        status.idleReason == MediaStatus.IDLE_REASON_ERROR,
+                ), receivedAt))
                 publish()
             }
         }

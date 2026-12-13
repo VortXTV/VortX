@@ -61,6 +61,7 @@ import com.vortx.android.player.subtitles.Media3ReferenceWait
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleReferencePresentationCore
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.player.subtitles.SubtitleReferencePresentation
@@ -1055,6 +1056,25 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         val intent = ExoSubtitleRemountIntent(player.currentPosition.coerceAtLeast(0L), player.playWhenReady)
         load(updated, playWhenReady = intent.playWhenReady, remountPositionMs = intent.positionMs)
         return true
+    }
+
+    /** Bind Cast consent to the selected Media3 format from this load, never a language or list index. */
+    override fun castSubtitleKey(trackId: Int): String? {
+        if (subtitleReleased || originalPlaybackOwner?.isActive != true || pendingSidecar != null ||
+            Looper.myLooper() !== player.applicationLooper) return null
+        val base = lastPlayable ?: return null
+        var formatId: String? = null
+        player.currentTracks.groups.forEachIndexed { groupIndex, group ->
+            if (group.type == C.TRACK_TYPE_TEXT) for (i in 0 until group.length) {
+                if (!group.isTrackSelected(i)) continue
+                if (formatId != null || encodeTrackId(groupIndex, i) != trackId) return null
+                formatId = group.getTrackFormat(i).id ?: return null
+            }
+        }
+        val selected = formatId ?: return null
+        val track = normalizedExternalSubtitles(base).singleOrNull { sidecarIdentities.existingId(it.url) == selected }
+            ?: return null
+        return if (track.headers.isEmpty()) SubtitleTimingMemory.addonSubtitleKey(track.url) else null
     }
 
     private fun selectPendingSidecar() {

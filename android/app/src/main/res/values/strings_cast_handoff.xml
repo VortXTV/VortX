@@ -1,0 +1,10 @@
+<resources>
+    <string name="cast_ineligible_source">This source needs local playback or a private connection. Choose another source to cast.</string>
+    <string name="cast_connection_failed">Could not connect to the receiver. Check that both devices are on the same network and try again.</string>
+    <string name="cast_media_failed">The receiver could not play this source. Try another source or cast without captions.</string>
+    <string name="cast_receiver_timeout">The receiver did not respond in time. Check the connection and try again.</string>
+    <string name="cast_session_lost">Lost the connection to the receiver. Select it again to reconnect.</string>
+    <string name="cast_share_caption">Share the selected WebVTT caption link with this receiver</string>
+    <string name="cast_caption_local_only">This caption cannot be shared. Only compatible public WebVTT links can be sent. The video will cast without it.</string>
+    <string name="cast_caption_changed">The selected caption changed. Choose the receiver again to confirm what to share.</string>
+</resources>

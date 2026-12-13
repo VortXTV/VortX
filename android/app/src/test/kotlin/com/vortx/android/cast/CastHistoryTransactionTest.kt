@@ -372,6 +372,25 @@ class CastHistoryTransactionTest {
         assertFalse(f.watched)
     }
 
+    @Test fun `pending receiver never takes the local cursor on phone or television`() = runTest {
+        for (tv in listOf(false, true)) {
+            val f = Fixture(this, tv)
+            f.begin(); runCurrent()
+            f.timeline.local(300_000L, DURATION)
+            f.start()
+            val binding = f.coordinator.binding!!
+            f.coordinator.freshStatus(binding,
+                CastSessionCoordinator.Status("load", 7_199_000L, DURATION, false, false, true), 20L)
+            f.timeline.local(301_000L, DURATION)
+            assertEquals(301_000L, f.last()!!.positionMs)
+            f.coordinator.failLoad(binding, "load")
+            f.timeline.finish(302_000L, DURATION)
+            f.end(); advanceUntilIdle()
+            assertEquals(302_000L to DURATION, f.final.single())
+            assertFalse(f.watched)
+        }
+    }
+
     @Test fun `owner cleanup at100ms revokes synchronously before the1sCast timer on both hosts`() = runTest {
         for (tv in listOf(false, true)) {
             val f = Fixture(this, tv)

@@ -1510,7 +1510,8 @@ fun PlayerScreen(
         castManager.setNowPlaying(owner = castOwner,
             playable = if (streamCastable) currentPlayable else null,
             positionProvider = { latestState.positionMs.coerceAtLeast(0L) },
-            isCurrent = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } },
+            isCurrent = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
+                currentPlayable.providerIsCurrent() && CastEligibility.isCastable(currentPlayable) },
             timeline = { point, active, resume -> progressTimeline.remote(point, active, resume) })
     }
     val latestFailure by rememberUpdatedState(effectiveError)
@@ -3549,7 +3550,7 @@ fun PlayerScreen(
                     if (com.vortx.android.config.RemoteConfig.isFeatureOn("watchParty", false)) {
                         WatchPartyButton(partySession, open = { showControls(); partyPanelOpen = true })
                     }
-                    if (castManager.isEnabled && streamCastable) {
+                    if (castManager.isEnabled) {
                         CastButton(state = castState, emberAccent = emberAccent,
                             onClick = { showControls(); castChooserOpen = true })
                     }
@@ -3751,8 +3752,11 @@ fun PlayerScreen(
         if (castManager.isEnabled) {
             if (castChooserOpen) {
                 CastRouteChooserSheet(
+                    manager = castManager, owner = castOwner, playable = currentPlayable, engine = engine,
+                    tracks = playerState.subtitleTracks,
+                    mounted = { engineHolder.get() === engine && currentCastOwner == castOwner &&
+                        withCurrentSubtitleOwnerState { true } },
                     onDismiss = { castChooserOpen = false },
-                    onRouteSelected = { deviceId, selected -> castManager.requestCast(deviceId, selected) },
                 )
             }
             if (castOwned && !pip.isInPip) {

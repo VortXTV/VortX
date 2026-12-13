@@ -335,15 +335,153 @@ class CastSessionCoordinatorTest {
         }
     }
 
+    @Test fun `buffering and load acceptance alone leave the local player and timeline untouched`() {
+        for (paused in listOf(false, true)) {
+            val f = Fixture().pending()
+            val binding = f.coordinator.binding!!
+            f.coordinator.freshStatus(binding, status("load-A", 1_990_000L).copy(playing = false, buffering = true), 4L)
+            assertFalse(f.coordinator.isOwned)
+            assertFalse(f.coordinator.canControl)
+            assertTrue(f.events.isEmpty())
+            f.coordinator.freshStatus(binding, status("load-A", 250L).copy(playing = !paused, paused = paused), 5L)
+            assertTrue(f.coordinator.isOwned)
+            assertEquals(paused, f.coordinator.isPaused)
+            assertEquals(250L, f.events.single().point!!.positionMs)
+            assertNull(f.coordinator.failLoad(binding, "load-A")) // stale SDK result after playback
+            assertTrue(f.failures.isEmpty())
+        }
+    }
+
+    @Test fun `route failure timeout and rejected media explain only the current attempt once`() {
+        val connect = Fixture()
+        assertTrue(connect.coordinator.chooseRoute("owner", "A", 0L))
+        connect.coordinator.starting(connect.a, "A", 1L)
+        connect.coordinator.ended(connect.b)
+        assertTrue(connect.failures.isEmpty())
+        connect.coordinator.ended(connect.a)
+        assertEquals(listOf("owner" to CastFailure.CONNECTION), connect.failures)
+        val timeout = Fixture()
+        assertTrue(timeout.coordinator.chooseRoute("owner", "A", 0L))
+        timeout.coordinator.tick(true, 60_001L)
+        assertEquals(listOf("owner" to CastFailure.TIMEOUT), timeout.failures)
+
+        for (mode in listOf("timeout", "callback", "idle-error", "exit", "revoked", "replacement")) {
+            val f = Fixture().pending()
+            val binding = f.coordinator.binding!!
+            val error = status("load-A", 0L).copy(playing = false, failed = true)
+            f.coordinator.freshStatus(binding, error.copy(receipt = "foreign"), 4L)
+            assertNull(f.coordinator.failLoad(binding.copy(epoch = 999L), "load-A"))
+            assertTrue(f.failures.isEmpty())
+            when (mode) {
+                "timeout" -> assertNotNull(f.coordinator.tick(true, 60_003L))
+                "callback" -> assertNotNull(f.coordinator.failLoad(binding, "load-A"))
+                "idle-error" -> f.coordinator.freshStatus(binding, error, 5L)
+                "exit" -> assertNotNull(f.coordinator.prepareExit("owner", true))
+                "revoked" -> f.coordinator.tick(false, 5L)
+                else -> f.coordinator.select("new-owner")
+            }
+            assertNull(f.coordinator.failLoad(binding, "load-A"))
+            f.coordinator.freshStatus(binding, status("load-A", 500L), 60_004L)
+            assertFalse(mode, f.coordinator.isOwned)
+            assertTrue(mode, f.events.isEmpty())
+            when (mode) {
+                "timeout" -> assertEquals(listOf("owner" to CastFailure.TIMEOUT), f.failures)
+                "callback", "idle-error" -> assertEquals(listOf("owner" to CastFailure.MEDIA), f.failures)
+                else -> assertTrue(mode, f.failures.isEmpty())
+            }
+        }
+    }
+
+    @Test fun `caption permission belongs to one chooser action and must still match at LOAD`() {
+        val f = Fixture()
+        var selected = "en"
+        val approval = CastCaptionApproval("en") { selected == "en" }
+        assertTrue(f.coordinator.chooseRoute("owner", "A", 0L, approval))
+        f.coordinator.starting(f.a, "A", 1L)
+        val first = f.coordinator.started(f.a, f.ca, "A", 2L, f.a)!!
+        assertEquals("en", first.caption?.currentKey())
+        selected = "es"
+        assertNull(first.caption?.currentKey())
+        assertTrue(f.coordinator.chooseRoute("owner", "B", 3L))
+        assertFalse(f.coordinator.begin(first, "stale", 4L))
+        f.coordinator.starting(f.b, "B", 5L)
+        assertNull(f.coordinator.started(f.b, f.cb, "B", 6L, f.b)!!.caption)
+    }
+
+    @Test fun `timed out LOAD stops its own late echo once without taking the player or history`() {
+        val f = Fixture().pending()
+        val binding = f.coordinator.binding!!
+        val expired = f.coordinator.tick(true, 60_003L)!!
+        assertFalse(expired.claim(binding, null))
+        assertFalse(expired.claim(binding, "other-media"))
+        val late = status("load-A", 1_999_000L)
+        assertNull(f.coordinator.freshStatus(binding, status("foreign", 100L), 60_004L))
+        for (other in listOf(binding.copy(session = Any()), binding.copy(client = Any()),
+            binding.copy(route = "B"), binding.copy(epoch = 900L))) {
+            assertFalse(expired.claim(other, "load-A"))
+            assertNull(f.coordinator.freshStatus(other, late, 60_005L))
+        }
+        val stop = f.coordinator.freshStatus(binding, late, 60_006L)!!
+        assertFalse(stop.claim(binding, "foreign")) // Media changed again before the SDK call.
+        assertTrue(f.coordinator.freshStatus(binding, late, 60_007L)!!.claim(binding, "load-A"))
+        assertFalse(expired.claim(binding, "load-A"))
+        assertNull(f.coordinator.freshStatus(binding, late, 60_008L))
+        assertFalse(f.coordinator.isOwned)
+        assertNull(f.coordinator.takeResume("owner"))
+        assertTrue(f.events.isEmpty())
+        assertEquals(listOf("owner" to CastFailure.TIMEOUT), f.failures)
+    }
+
+    @Test fun `late stop expires and cannot claim a replacement binding or a new load`() {
+        for (mode in listOf("expiry", "replacement", "retry", "immediate")) {
+            val f = Fixture().pending()
+            val binding = f.coordinator.binding!!
+            val stop = f.coordinator.tick(true, 60_003L)!!
+            val late = status("load-A", 1_999_000L)
+            when (mode) {
+                "expiry" -> assertNull(f.coordinator.freshStatus(binding, late, 120_003L))
+                "replacement" -> {
+                    f.coordinator.observe(f.b, f.cb, "B")
+                    assertNull(f.coordinator.freshStatus(binding, late, 60_004L))
+                    assertNull(f.coordinator.freshStatus(f.coordinator.binding!!, late, 60_004L))
+                }
+                "retry" -> {
+                    assertTrue(f.coordinator.chooseRoute("owner", "A", 60_004L))
+                    f.coordinator.starting(f.a, "A", 60_005L)
+                    val ticket = f.coordinator.started(f.a, f.ca, "A", 60_006L, f.a)!!
+                    assertTrue(f.coordinator.begin(ticket, "retry", 60_007L))
+                    val old = f.coordinator.freshStatus(binding, late, 60_008L)!!
+                    assertFalse(old.claim(binding, "retry"))
+                    assertTrue(old.claim(binding, "load-A"))
+                    f.status(binding, "retry", 400L, now = 60_009L)
+                    assertNull(f.coordinator.freshStatus(binding, late, 60_010L))
+                    assertTrue(f.coordinator.isOwned)
+                    assertEquals(400L, f.events.single().point!!.positionMs)
+                }
+                "immediate" -> {
+                    assertTrue(stop.claim(binding, "load-A"))
+                    assertNull(f.coordinator.freshStatus(binding, late, 60_004L))
+                }
+            }
+        }
+    }
+
     private class Fixture {
         val events = mutableListOf<CastTimelineUpdate>()
-        val coordinator = CastSessionCoordinator { events += it }
+        val failures = mutableListOf<Pair<String, CastFailure>>()
+        val coordinator = CastSessionCoordinator { events += it }.also { coordinator ->
+            coordinator.onFailure = { owner, reason -> failures += owner to reason }
+        }
         val a = Any(); val ca = Any(); val b = Any(); val cb = Any()
         init { coordinator.select("owner") }
-        fun active(): Fixture {
+        fun pending(): Fixture {
             check(coordinator.chooseRoute("owner", "A", 0L))
             coordinator.starting(a, "A", 1L)
             check(coordinator.begin(coordinator.started(a, ca, "A", 2L, a)!!, "load-A", 3L))
+            return this
+        }
+        fun active(): Fixture {
+            pending()
             status(coordinator.binding!!, "load-A", 300_000L, now = 4L)
             return this
         }
