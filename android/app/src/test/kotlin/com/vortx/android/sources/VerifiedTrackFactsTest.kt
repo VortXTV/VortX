@@ -361,7 +361,7 @@ class VerifiedTrackFactsTest {
 
     private fun fixture(): JSONObject = JSONObject(fixtureFile().readText())
 
-    private fun fixtureFile(): File = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+    private fun fixtureFile(): File = generateSequence(File(requireNotNull(System.getProperty("user.dir")))) { it.parentFile }
         .map { File(it, "test/fixtures/verified-track-facts-v1.json") }
         .firstOrNull(File::isFile) ?: error("Shared verified track facts fixture is unavailable")
 }

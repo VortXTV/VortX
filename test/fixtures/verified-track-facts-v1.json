@@ -316,6 +316,33 @@
       }
     },
     {
+      "id": "tracks keep the order they were first seen in",
+      "first": {
+        "at": 100,
+        "reading": { "audio": [{ "language": "jpn", "channels": 2, "immersive": null }], "subtitles": ["fre"], "dolbyVisionProfile": null }
+      },
+      "then": {
+        "at": 200,
+        "reading": {
+          "audio": [
+            { "language": "eng", "channels": 6, "immersive": null },
+            { "language": "jpn", "channels": 2, "immersive": null }
+          ],
+          "subtitles": ["eng", "fre"],
+          "dolbyVisionProfile": null
+        }
+      },
+      "expect": {
+        "audio": [
+          { "language": "ja", "channels": 2, "immersive": null },
+          { "language": "en", "channels": 6, "immersive": null }
+        ],
+        "subtitleLanguages": ["fr", "en"],
+        "dolbyVisionProfile": null,
+        "verifiedAt": 200
+      }
+    },
+    {
       "id": "the newer Dolby Vision profile wins",
       "first": {
         "at": 10,
