@@ -128,6 +128,12 @@ object SettingsBackup {
         // Settings > Game controller (ControllerActionTable.SETTING_KEY): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys (Apple twin lists the same).
         "vortx.input.controllerEnabled",
+        // The player time label, clock and hold speed (PlayerTimeLabel keys, shared with Apple and the web): chosen for
+        // THIS device's player, like the effects above. Apple's deviceLocalKeys takes the same three once its settings
+        // write them (scripts/tests/test_player_time_label_twins.py holds both lists to that).
+        "vortx.player.timeLabelMode",
+        "vortx.player.showClock",
+        "vortx.player.holdSpeed",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */
