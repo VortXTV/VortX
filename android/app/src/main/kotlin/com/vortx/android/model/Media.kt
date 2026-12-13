@@ -747,6 +747,9 @@ data class Playable(
     /// it fails before the first frame. [url] stays the identity for progress, scrobble, sticky source, history
     /// and subtitles. In memory only: never persisted, synced or logged, and left out of [toString].
     val transportUrl: String? = null,
+    /// When [transportUrl] was captured (the [com.vortx.android.player.warm.PreparedTransportPolicy] clock), so a
+    /// prefetch arm that froze it can age it out like any capture. In memory only, like [transportUrl].
+    val transportResolvedAtMs: Long? = null,
 ) {
     override fun toString(): String =
         "Playable(url=${redactedTransportUrl(url)}, title=$title, viaStreamingServer=$viaStreamingServer, " +

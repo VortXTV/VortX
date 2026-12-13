@@ -116,9 +116,14 @@ internal object PreparedTransportPolicy {
         if (!enabled || transport == null || transport.episodeId != episodeId || transport.sourceUrl != sourceUrl) {
             return null
         }
-        val age = nowMs - transport.resolvedAtMs
-        return transport.url.takeIf { age in 0 until MAX_AGE_MS }
+        return transport.url.takeIf { isFresh(transport.resolvedAtMs, nowMs) }
     }
+
+    /**
+     * A capture younger than [MAX_AGE_MS] on a clock that did not move backwards. The same rule holds for a capture
+     * adopted at the advance and for one frozen by a prefetch arm ([com.vortx.android.player.BingePrefetchArmRecord]).
+     */
+    fun isFresh(resolvedAtMs: Long, nowMs: Long): Boolean = nowMs - resolvedAtMs in 0 until MAX_AGE_MS
 
     /** Only a remote headerless http link, with no bound user agent, outside the streaming server, is probed. */
     fun probes(playable: Playable): Boolean =
@@ -173,6 +178,15 @@ internal class PreparedTransportFallback<Owner : Any> {
         armed = null
         return !hasStartedPlaying
     }
+
+    /**
+     * A terminal callback of [failedOwner]'s load: only its own error end ([fileStarted]: this load's START_FILE
+     * was seen, so the previous file's END_FILE queued before it never spends the arm) of a load that opened the
+     * final URL ([opensFinal]) spends it.
+     */
+    @Synchronized fun takeFallback(failedOwner: Owner, hasStartedPlaying: Boolean, errorEnd: Boolean,
+                                   opensFinal: Boolean, fileStarted: Boolean): Boolean =
+        errorEnd && opensFinal && fileStarted && takeFallback(failedOwner, hasStartedPlaying)
 }
 
 /**

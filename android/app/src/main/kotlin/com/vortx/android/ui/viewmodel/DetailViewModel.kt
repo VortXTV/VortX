@@ -2237,7 +2237,8 @@ class DetailViewModel(
                 watchPartyVideoId = target.id,
                 expectedDurationMs = expectedRuntimeMs(), posterUrl = nowPlayingPoster(target),
                 isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
-                bingeQualityFloor = preference?.resolution, transportUrl = adoptedTransport),
+                bingeQualityFloor = preference?.resolution, transportUrl = adoptedTransport,
+                transportResolvedAtMs = claimed.transport?.resolvedAtMs?.takeIf { adoptedTransport != null }),
             commitGate = sourceSwitchCommitGate,
             isCurrent = { preparedEpisodeSlot.accepts(claimed.ticket) },
             install = {
@@ -2823,7 +2824,7 @@ class DetailViewModel(
         val adopted = PreparedTransportPolicy.adoptedUrl(peek.transport, episodeId, peek.playable.url,
             finalTransportEnabled(), System.nanoTime() / 1_000_000L)
         return peek.playable.copy(startPositionMs = 0L, watchPartyVideoId = episodeId, transportUrl = adopted,
-            playbackLease = null)
+            transportResolvedAtMs = peek.transport?.resolvedAtMs?.takeIf { adopted != null }, playbackLease = null)
     }
 
     /// The next-episode preparation attempt this series admits: the longer wanted-add-on bound when the viewer

@@ -13,6 +13,12 @@ import java.util.Locale
  * libmpv: `prefetch-playlist`, `keep-open=always` and a `loadfile <url> append`; mpv opens the appended entry
  * once the playing demuxer reaches its end, and a same-URL `loadfile replace` adopts it.
  *
+ * A started prefetch cannot be cancelled. The global `demuxer-max-bytes`, read live by both demuxers, bounds it,
+ * so until the next `loadfile` or the core's destruction no write exceeds its bound: [BingePrefetchConfig.CAP_BYTES]
+ * while the playing file is read to its end, and half the request (never under that cap) after a seek out of
+ * cache makes the playing file read again while the prefetch keeps reading. With `cache-on-disk` the byte cap
+ * counts only metadata, so a core running the disk cache never arms.
+ *
  * Media3 does not arm yet ([PlayerEngine.supportsNextEpisodePrefetch] stays false on ExoPlayer): a queued next
  * MediaItem needs its own metadata load and embedded reference capture while the current episode still plays,
  * and [ExoMetadataInputs] tracks one load, so beginning the next one would drop the current episode's facts.
@@ -33,6 +39,10 @@ internal object BingePrefetchConfig {
     const val CAP_BYTES = 64L * 1024L * 1024L
 
     fun isEnabled(feature: (String, Boolean) -> Boolean): Boolean = feature(REMOTE_CONFIG_KEY, BAKED_DEFAULT)
+
+    /** The core was built with `cache-on-disk` armed, where `demuxer-max-bytes` no longer bounds a prefetch. */
+    fun diskCacheArmed(preInitOptions: List<Pair<String, String>>): Boolean =
+        preInitOptions.any { (name, value) -> name == "cache-on-disk" && value == "yes" }
 
     fun inArmWindow(positionMs: Long, durationMs: Long): Boolean =
         durationMs > 0L && positionMs >= 0L && durationMs - positionMs in 0L..ARM_WINDOW_MS
@@ -88,6 +98,10 @@ internal object BingePrefetchArmGate {
         return null
     }
 
+    /** The engine side: a live engine whose playing file showed its first frame, and a different next file. */
+    fun engineAdmits(released: Boolean, playbackStarted: Boolean, playingUrl: String?, nextUrl: String): Boolean =
+        !released && playbackStarted && playingUrl != null && nextUrl != playingUrl
+
     /** The end-of-episode branch counts this advance first, then compares (Apple `stillWatchingDue`). */
     fun stillWatchingDue(promptEnabled: Boolean, consecutiveAutoAdvances: Int, after: Int): Boolean =
         promptEnabled && consecutiveAutoAdvances + 1 >= maxOf(1, after)
@@ -98,6 +112,23 @@ internal object BingePrefetchArmGate {
 
 /** One arm check on the player's progress tick (Apple `armBingePrefetchIfEligible`). */
 internal object BingePrefetchArmTick {
+    /**
+     * Whether the end of this file takes the automatic advance: PlayerScreen's end-of-episode effect leaves on
+     * an error or a mismatch verdict, stops for the sleep timer, finishes a downloaded file through its own
+     * path, and a trailer or a cast session never advances here. The host's value already accounts for the queue.
+     */
+    fun autoplayAdvances(
+        sleepAtEpisodeEnd: Boolean,
+        localSession: Boolean,
+        trailer: Boolean,
+        castOwned: Boolean,
+        runtimeMismatch: Boolean,
+        knownAudioMismatch: Boolean,
+        qualityMismatch: Boolean,
+        hasError: Boolean,
+    ): Boolean = !sleepAtEpisodeEnd && !localSession && !trailer && !castOwned && !runtimeMismatch &&
+        !knownAudioMismatch && !qualityMismatch && !hasError
+
     /**
      * The prepared next episode to hand the engine on this tick, or null. [prepared] is the host's value, read
      * without claiming it and only once it stays settled for [BingePrefetchConfig.holdMs]; the gate judges the URL
@@ -132,16 +163,65 @@ internal object BingePrefetchArmTick {
 
 /**
  * What was armed for the advance, frozen: the advance of the armed episode and add-on link opens exactly
- * [armedUrl], even when a newer capture or an expired one would now choose another URL (Apple
- * `BingePrefetchArmRecord`). [armedUrl] is the final URL when one was adopted at arming, else the add-on link.
+ * [armedUrl], even when a newer capture would now choose another URL (Apple `BingePrefetchArmRecord`). [armedUrl]
+ * is the final URL when one was adopted at arming, else the add-on link. [resolvedAtMs] is when that final URL was
+ * captured (the [com.vortx.android.player.warm.PreparedTransportPolicy] clock), null for an add-on link arm.
  */
-internal data class BingePrefetchArmRecord(val episodeId: String?, val sourceUrl: String, val armedUrl: String) {
+internal data class BingePrefetchArmRecord(
+    val episodeId: String?,
+    val sourceUrl: String,
+    val armedUrl: String,
+    val resolvedAtMs: Long?,
+) {
     val opensFinal: Boolean get() = armedUrl != sourceUrl
 
-    fun target(episodeId: String?, sourceUrl: String, open: () -> String): String =
-        if (episodeId == this.episodeId && sourceUrl == this.sourceUrl) armedUrl else open()
+    /**
+     * The frozen URL only while mpv can still adopt its open ([reusableUrl] is the armed or orphaned prefetch
+     * URL), for exactly the armed episode and link, and while a frozen final URL is fresh: a stale signed URL
+     * would play from the prefetched buffer and then fail its first reconnect mid-episode. An add-on link arm
+     * keeps its link at any age.
+     */
+    fun adopts(episodeId: String?, sourceUrl: String, reusableUrl: String?, nowMs: Long): Boolean {
+        if (reusableUrl == null || reusableUrl != armedUrl) return false
+        if (episodeId != this.episodeId || sourceUrl != this.sourceUrl) return false
+        if (!opensFinal) return true
+        val captured = resolvedAtMs ?: return false
+        return com.vortx.android.player.warm.PreparedTransportPolicy.isFresh(captured, nowMs)
+    }
+
+    /** What the advance opens: [armedUrl] when [adopts], else [open]. */
+    fun target(episodeId: String?, sourceUrl: String, reusableUrl: String?, nowMs: Long, open: () -> String): String =
+        if (adopts(episodeId, sourceUrl, reusableUrl, nowMs)) armedUrl else open()
 
     override fun toString(): String = "armed host=${PlayerLoadDiagnostics.hostOf(armedUrl) ?: "-"} final=$opensFinal"
+}
+
+/**
+ * The engine an accepted advance parks for the next mount (PlayerScreen): Android builds a new engine for every
+ * accepted episode, so without the carry the prefetched open would be destroyed with the old engine.
+ */
+internal object BingePrefetchCarry {
+    /** Park only an engine that already opens the accepted episode, and only once [detach] took it from its holder. */
+    fun parks(adopts: Boolean, detach: () -> Boolean): Boolean = adopts && detach()
+
+    /**
+     * The next mount takes the parked engine only on its own route, never for an engine switch resume (which
+     * reopens at the live position), only while its download admission holds, and only if the engine adopts.
+     */
+    fun takes(routeMatches: Boolean, resumeAtMs: Long, admitted: Boolean, adopts: () -> Boolean): Boolean =
+        routeMatches && resumeAtMs < 0L && admitted && adopts()
+
+    /**
+     * A carried engine still holds the previous episode's speed, audio delay and decoder choice, while the new
+     * mount shows 1.0x, 0 s and Hardware and applies only what differs from those. Back to them first.
+     */
+    fun resetPlaybackState(engine: PlayerEngine) {
+        engine.setPlaybackSpeed(DEFAULT_SPEED)
+        if (engine.audioDelayAvailable) engine.setAudioDelay(0.0)
+        if (engine.hardwareDecodingAvailable) engine.setHardwareDecoding(true)
+    }
+
+    private const val DEFAULT_SPEED = 1.0f
 }
 
 /** The libmpv commands the handoff sends. The player runs them against the core; tests record them. */
@@ -169,14 +249,22 @@ internal class MpvPrefetchHandoff<Owner : Any>(val capBytes: Long) {
         data class Refused(val reason: String) : ArmOutcome
     }
 
-    enum class CapChange { LOWER, RESTORE }
+    enum class CapChange {
+        /** The playing file is read to its end and the prefetch starts: [capBytes]. */
+        LOWER,
+        /** A seek out of cache makes the playing file read again while the prefetch keeps reading: shared. */
+        SHARE,
+    }
 
     var armed: Armed<Owner>? = null
         private set
     /** `demuxer-max-bytes` is held at [capBytes] because a started prefetch may be reading. */
     var capLowered: Boolean = false
         private set
-    /** The URL whose prefetch mpv started, armed or orphaned by a disarm, until the next replace. */
+    /**
+     * The URL whose prefetch mpv started, armed or orphaned by a disarm, until the next replace. While set, no cap
+     * write exceeds the share ([clamp]).
+     */
     var prefetchedUrl: String? = null
         private set
     /** The load that spent its one arm. */
@@ -187,9 +275,18 @@ internal class MpvPrefetchHandoff<Owner : Any>(val capBytes: Long) {
     /** Nothing is armed and [owner] has not spent its one arm. */
     fun canArm(owner: Owner): Boolean = armed == null && spentOwner != owner
 
-    fun arm(owner: Owner, url: String, requestIdentityMatches: Boolean, sink: MpvPrefetchCommandSink): ArmOutcome {
+    /**
+     * [diskCacheArmed]: the core runs `cache-on-disk`, where `demuxer-max-bytes` no longer bounds the prefetch, so
+     * it refuses and spends the arm.
+     */
+    fun arm(owner: Owner, url: String, requestIdentityMatches: Boolean, diskCacheArmed: Boolean,
+            sink: MpvPrefetchCommandSink): ArmOutcome {
         if (armed != null) return ArmOutcome.Refused("armed")
         if (spentOwner == owner) return ArmOutcome.Refused("once")
+        if (diskCacheArmed) {
+            spentOwner = owner
+            return ArmOutcome.Refused("disk-cache")
+        }
         if (!requestIdentityMatches) return ArmOutcome.Refused("headers")
         spentOwner = owner
         if (!sink.setPrefetchOption("prefetch-playlist", "yes") || !sink.setPrefetchOption("keep-open", "always") ||
@@ -217,19 +314,33 @@ internal class MpvPrefetchHandoff<Owner : Any>(val capBytes: Long) {
         return CapChange.LOWER
     }
 
-    /** A seek before the cached range: the playing demuxer must read again, so its own cap comes back. */
-    fun observeSeekOutOfCache(): CapChange? {
-        if (!capLowered) return null
+    /**
+     * A seek to [targetSeconds] while the cap is held. [cachedStart] is the earliest start of the cached seekable
+     * ranges (null when mpv reports none). A seek before it leaves the cache: the playing demuxer must read again,
+     * but the started prefetch keeps reading, so the two share the cap instead of the playing file taking all of
+     * it back. A later end of its reading lowers the cap again while armed.
+     */
+    fun observeSeek(targetSeconds: Double, cachedStart: Double?): CapChange? {
+        if (!capLowered || !targetSeconds.isFinite() || targetSeconds >= (cachedStart ?: Double.POSITIVE_INFINITY)) {
+            return null
+        }
         capLowered = false
-        return CapChange.RESTORE
+        return CapChange.SHARE
     }
 
-    /** Every runtime `demuxer-max-bytes` write passes through here. */
-    fun clamp(requestedBytes: Long): Long = if (capLowered) minOf(requestedBytes, capBytes) else requestedBytes
+    /**
+     * Every runtime `demuxer-max-bytes` write passes through here. Held: [capBytes]. Shared with a started
+     * prefetch: half the request, never under [capBytes], so the two demuxers together stay within the request.
+     */
+    fun clamp(requestedBytes: Long): Long = when {
+        capLowered -> minOf(requestedBytes, capBytes)
+        prefetchedUrl != null -> minOf(requestedBytes, maxOf(capBytes, requestedBytes / 2))
+        else -> requestedBytes
+    }
 
     /**
      * A non-advance end of the arm. The entry goes FIRST: with it still queued, `keep-open=no` would let mpv
-     * advance into it. A started prefetch keeps its clamp (it cannot be cancelled). [owner] null disarms any.
+     * advance into it. A started prefetch keeps its bound (it cannot be cancelled). [owner] null disarms any.
      */
     fun disarm(owner: Owner?, sink: MpvPrefetchCommandSink): Boolean {
         val current = armed ?: return false
@@ -295,21 +406,32 @@ internal class MpvEofDedupe<Owner : Any> {
         return true
     }
 
-    companion object {
-        fun <Owner : Any> synthesizes(eofReached: Boolean, keptOpenOwner: Owner?, owner: Owner): Boolean =
-            eofReached && keptOpenOwner == owner
-    }
+    /**
+     * An `eof-reached` change of [owner]'s file. Only a set flag on the file the arm keeps open is its end, once:
+     * mpv sends no END_FILE eof for it.
+     */
+    fun keptOpenEnd(eofReached: Boolean, keptOpenOwner: Owner?, owner: Owner): Boolean =
+        eofReached && keptOpenOwner == owner && claim(owner)
+
+    /** The real END_FILE eof of a load whose kept-open end already ran (after a disarm) is the same end. */
+    fun swallowsTerminal(isEof: Boolean, owner: Owner): Boolean = isEof && claimed == owner
 }
 
-/** The two fields of mpv's `demuxer-cache-state` JSON map the handoff reads. */
+/**
+ * The two fields of mpv's `demuxer-cache-state` node, as mpv prints it, that the handoff reads: `eof`, and the
+ * earliest `start` in `seekable-ranges`. mpv sends no top-level seekable start.
+ */
 internal object MpvDemuxerCacheState {
     private val eofField = Regex("\"eof\"\\s*:\\s*true")
-    private val seekableStartField = Regex("\"seekable-start\"\\s*:\\s*(-?\\d{1,12}(?:\\.\\d{1,12})?)")
+    private val seekableRanges = Regex("\"seekable-ranges\"\\s*:\\s*\\[([^\\]]*)]")
+    private val rangeStart = Regex("\"start\"\\s*:\\s*(-?\\d{1,12}(?:\\.\\d{1,12})?(?:[eE][+-]?\\d{1,3})?)")
 
     fun atEof(cacheState: String?): Boolean = cacheState != null && eofField.containsMatchIn(cacheState)
 
-    fun seekableStart(cacheState: String?): Double? =
-        cacheState?.let { seekableStartField.find(it)?.groupValues?.get(1)?.toDoubleOrNull() }
+    fun seekableStart(cacheState: String?): Double? {
+        val ranges = cacheState?.let { seekableRanges.find(it)?.groupValues?.get(1) } ?: return null
+        return rangeStart.findAll(ranges).mapNotNull { it.groupValues[1].toDoubleOrNull() }.minOrNull()
+    }
 }
 
 internal object BingePrefetchLabel {

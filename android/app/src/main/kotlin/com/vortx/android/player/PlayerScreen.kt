@@ -699,8 +699,8 @@ fun PlayerScreen(
         // opens this episode (its prefetch arm). Only exactly this key, route and playable take it, still bound
         // and still owned by this mount; anything else is released here and this key builds its own engine.
         val carried = (resourceReleaseGate.claimParked(playbackSessionKey) as? PlayerEngine)?.let {
-            if ((it !is ExoPlayerEngine) == wantsMpv && resumeAt < 0L && downloadAdmissionCurrent() &&
-                it.adoptsNextEpisodePrefetch(currentPlayable)) it else {
+            if (BingePrefetchCarry.takes(routeMatches = (it !is ExoPlayerEngine) == wantsMpv, resumeAtMs = resumeAt,
+                    admitted = downloadAdmissionCurrent()) { it.adoptsNextEpisodePrefetch(currentPlayable) }) it else {
                 it.release()
                 resourceReleaseGate.decoderReleased()
                 null
@@ -709,6 +709,9 @@ fun PlayerScreen(
         val engine: PlayerEngine = if (carried != null) {
             engineHolder.set(carried)
             val loadCarried = {
+                // The carried engine still holds the previous episode's speed, audio delay and decoder; this mount
+                // shows 1.0x, 0 s and Hardware and applies only what differs, so it starts from those.
+                BingePrefetchCarry.resetPlaybackState(carried)
                 prepareAndLoadEngine(
                     carried,
                     playableForEngine,
@@ -1267,7 +1270,9 @@ fun PlayerScreen(
                 // The engine already opens exactly this episode (its prefetch arm): park it for the new key BEFORE
                 // the key changes, so the old key's release finds an empty holder and never destroys the open.
                 acceptedEpisodeReplacement(previous, accepted)?.let {
-                    if (engine.adoptsNextEpisodePrefetch(it.playable) && engineHolder.compareAndSet(engine, null)) {
+                    if (BingePrefetchCarry.parks(engine.adoptsNextEpisodePrefetch(it.playable)) {
+                        engineHolder.compareAndSet(engine, null)
+                    }) {
                         resourceReleaseGate.park(accepted.sessionKey, engine) { engine.release() }
                     }
                 }
@@ -2777,8 +2782,12 @@ fun PlayerScreen(
                         live = currentPlayable.isLive,
                         positionMs = s.positionMs,
                         durationMs = s.durationMs,
-                        autoplayAdvances = !sleepAtEpisodeEnd && !isLocalSession && !currentPlayable.isTrailer &&
-                            !castOwned && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && !s.hasError,
+                        autoplayAdvances = BingePrefetchArmTick.autoplayAdvances(
+                            sleepAtEpisodeEnd = sleepAtEpisodeEnd, localSession = isLocalSession,
+                            trailer = currentPlayable.isTrailer, castOwned = castOwned,
+                            runtimeMismatch = runtimeMismatch, knownAudioMismatch = knownAudioMismatch,
+                            qualityMismatch = qualityMismatch, hasError = s.hasError,
+                        ),
                         advanceInFlight = sourceSwitchState.isSwitching || playerExitRequested,
                         prepared = prepared,
                     )?.let(engine::armNextEpisodePrefetch)
