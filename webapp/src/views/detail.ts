@@ -371,7 +371,10 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       return true;
     case "show-filtered":
       state.showFiltered = !state.showFiltered;
-      if (state.showFiltered) state.showAllSources = true; // Show anyway opens the list it reveals
+      // Show anyway opens the list it reveals. Hiding them again closes it when the filters leave nothing to
+      // list, so no empty list stays open beside the note's own Show anyway.
+      if (state.showFiltered) state.showAllSources = true;
+      else if (streamCount(rankedFiltered(shownReleases())) === 0) state.showAllSources = false;
       state.sourcePage = 0;
       render();
       return true;
