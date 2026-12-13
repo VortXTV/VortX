@@ -518,6 +518,12 @@
    "outcome": "badSignature"
   },
   {
+   "id": "signature with S plus the group order",
+   "wire": "{\"box\":\"6RzYVsI4HrCtY7HcWmoW5dqMwwIff-_XdAyNtRjgNw\",\"from\":\"dos3c0ufn6Tt9xQVwGlnvw\",\"nonce\":\"JNYhRXqvzI23_Xqw\",\"sentAt\":1765432100000,\"seq\":7,\"sig\":\"ArLT0R6YhcVrshmuIZ8ucqWzMcjZQ0gi7iLVqwZhFZ6M-ntKGzPV3R5jwdtqt2oI-ustAziWw_s00SWFOoVXGQ\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
+   "receiver": "receiver",
+   "outcome": "badSignature"
+  },
+  {
    "id": "a device not on the account",
    "wire": "{\"box\":\"I2DRF0oPjk6LD_6p_cDDMHjaa9Q7BFVgSjyk7p7Ijw\",\"from\":\"8Kj2ORWc2rLGHsD3ga-Oqw\",\"nonce\":\"vcxzopRGPirDWvTS\",\"sentAt\":1765432100000,\"seq\":7,\"sig\":\"zSmsRZFylgCEhvhK46_StndHaqdH2NQIhhwHaAu2iZUxCEjxeFcSMcvrJGxRs2F-eJHUJDvtlUPoja2xjKy6Cw\",\"to\":\"eIuFcw1Wu56lpxmz-CwUPw\",\"v\":1}",
    "receiver": "receiver",

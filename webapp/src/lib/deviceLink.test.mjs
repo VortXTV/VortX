@@ -90,7 +90,8 @@ test("typed commands written by hand give the same bytes", () => {
   }
   assert.equal(link.encodeCommand({ type: "seek", positionMs: 1.5 }), null);
   assert.equal(link.encodeCommand({ type: "keyboardText", text: "\ud800", submit: false }), null);
-  assert.equal(link.encodeCommand({ type: "open", mediaId: "tt1", videoId: undefined }), null);
+  assert.equal(text(link.encodeCommand({ type: "open", mediaId: "tt1", videoId: undefined })), '{"mediaId":"tt1","type":"open"}');
+  assert.equal(link.encodeCommand({ type: "play", extra: 1 }), null);
 });
 
 test("sealing with the fixed nonce gives the shared wire, byte for byte", async () => {

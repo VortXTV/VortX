@@ -125,6 +125,14 @@ def flip_last_char(text):
     return text[:-1] + alphabet[(alphabet.index(text[-1]) + 1) % 64]
 
 
+def malleable(signature_text):
+    """The same signature with S + L: verifies on a lax checker, so every twin must refuse it."""
+    signature = o.unb64url(signature_text)
+    scalar = int.from_bytes(signature[32:], "little") + o.Q
+    assert scalar < 2 ** 256
+    return o.b64url(signature[:32] + scalar.to_bytes(32, "little"))
+
+
 def device_link_vectors():
     seals, opens = [], []
     picks = ["play", "seek", "open with the exact source", "subtitles off", "phone keyboard", "move playback here"]
@@ -163,6 +171,7 @@ def device_link_vectors():
     edited("box changed after signing", "badSignature", lambda e: e.update(box=flip_last_char(e["box"][:-2]) + e["box"][-2:]))
     edited("sequence changed after signing", "badSignature", lambda e: e.update(seq=e["seq"] + 1))
     edited("signature changed", "badSignature", lambda e: e.update(sig=flip_last_char(e["sig"][:1]) + e["sig"][1:]))
+    edited("signature with S plus the group order", "badSignature", lambda e: e.update(sig=malleable(e["sig"])))
     variant("a device not on the account", "unknownSender", seed="unlisted")
     variant("an id that is not its key's id", "unknownSender", sender_id=MISBOUND_ID)
     variant("a newer version", "unsupportedVersion", version=2)
