@@ -60,11 +60,11 @@ class DeviceLinkWireTest {
             "audioPresets" to DeviceLinkCommand.AudioPreset.Preset.entries.map { it.wire },
             "maxSafeInteger" to DeviceCodecSupport.MAX_SAFE_INTEGER,
         )
-        assertEquals(shared.keySet(), ours.keys)
+        assertEquals(keysOf(shared), ours.keys)
         for ((name, value) in ours) {
             val expected = shared.get(name)
             if (expected is JSONArray) {
-                assertEquals(name, expected.toList().map { if (it is Number) it.toLong() else it }, (value as List<*>).map {
+                assertEquals(name, elements(expected).map { if (it is Number) it.toLong() else it }, (value as List<*>).map {
                     if (it is Number) it.toLong() else it
                 })
             } else if (expected is Number) {
@@ -75,7 +75,7 @@ class DeviceLinkWireTest {
         }
         assertEquals(strings(vectors.getJSONArray("reasons")), DeviceLinkReason.entries.map { it.wire })
         val types = vectors.getJSONObject("commandTypes")
-        assertEquals(types.keySet(), DeviceLinkWire.COMMAND_FIELDS.keys)
+        assertEquals(keysOf(types), DeviceLinkWire.COMMAND_FIELDS.keys)
         for ((type, fields) in DeviceLinkWire.COMMAND_FIELDS) {
             assertEquals(type, strings(types.getJSONObject(type).getJSONArray("required")), fields.required)
             assertEquals(type, strings(types.getJSONObject(type).getJSONArray("optional")), fields.optional)
@@ -89,7 +89,7 @@ class DeviceLinkWireTest {
 
     @Test fun eachTestIdentityHasTheSharedPublicKeyAndADeviceIdBoundToIt() {
         val identities = vectors.getJSONObject("identities")
-        for (name in identities.keySet()) {
+        for (name in keysOf(identities)) {
             val expected = identities.getJSONObject(name)
             val id = identity(name)
             assertEquals(name, expected.getString("publicKey"), DeviceCodecSupport.b64url(id.publicKey))
@@ -250,11 +250,15 @@ class DeviceLinkWireTest {
 
         fun text(bytes: ByteArray?): String? = bytes?.toString(Charsets.UTF_8)
 
+        fun keysOf(value: JSONObject): Set<String> = value.keys().asSequence().toSet()
+
+        fun elements(array: JSONArray): List<Any?> = (0 until array.length()).map(array::get)
+
         fun objects(array: JSONArray): List<JSONObject> = (0 until array.length()).map(array::getJSONObject)
 
         fun strings(array: JSONArray): List<String> = (0 until array.length()).map(array::getString)
 
-        fun longs(value: JSONObject): Map<String, Long> = value.keySet().associateWith(value::getLong)
+        fun longs(value: JSONObject): Map<String, Long> = keysOf(value).associateWith(value::getLong)
 
         /** The shared fixtures live at the repository root; Gradle runs unit tests from the module directory. */
         fun sharedFixture(name: String): File {

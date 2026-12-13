@@ -55,7 +55,7 @@ class SendToTvEnvelopeTest {
             "maxFileNameBytes" to SendToTvEnvelope.MAX_FILE_NAME_BYTES, "maxConnections" to SendToTvEnvelope.MAX_CONNECTIONS,
             "apiKeyServices" to SendToTvEnvelope.API_KEY_SERVICES,
         )
-        assertEquals(shared.keySet(), ours.keys)
+        assertEquals(keysOf(shared), ours.keys)
         for ((name, value) in ours) {
             when (val expected = shared.get(name)) {
                 is JSONArray -> assertEquals(name, strings(expected), value)
@@ -65,7 +65,7 @@ class SendToTvEnvelopeTest {
         }
         assertEquals(strings(vectors.getJSONArray("reasons")), SendToTvReason.entries.map { it.wire })
         val types = vectors.getJSONObject("itemTypes")
-        assertEquals(types.keySet(), SendToTvEnvelope.ITEM_FIELDS.keys)
+        assertEquals(keysOf(types), SendToTvEnvelope.ITEM_FIELDS.keys)
         for ((type, fields) in SendToTvEnvelope.ITEM_FIELDS) {
             assertEquals(type, strings(types.getJSONObject(type).getJSONArray("required")), fields.required)
             assertEquals(type, strings(types.getJSONObject(type).getJSONArray("optional")), fields.optional)
@@ -74,7 +74,7 @@ class SendToTvEnvelopeTest {
 
     @Test fun eachTestKeyPairHasTheSharedPublicKeyAndNeverPrintsItsPrivateKey() {
         val keys = vectors.getJSONObject("keys")
-        for (name in keys.keySet()) {
+        for (name in keysOf(keys)) {
             val pair = pair(name)
             assertEquals(name, keys.getJSONObject(name).getString("publicKey"), pair.publicKey)
             assertFalse(name, pair.toString().contains(keys.getJSONObject(name).getString("privateKey")))
@@ -108,16 +108,19 @@ class SendToTvEnvelopeTest {
         assertTrue(subtitle.data.toString(Charsets.UTF_8).contains("Hello there."))
         assertEquals(null, subtitle.language)
         val everything = payloadOf(canonicalPayload("everything at once"))
-        val printed = everything.toString()
         for (item in everything.items) {
+            val printed = item.toString()
+            // A one letter password such as "x" turns up inside any text, so short secrets rely on the marker alone.
+            fun hidden(secret: String) = printed.contains("redacted") && (secret.length < 4 || !printed.contains(secret))
             when (item) {
-                is SendToTvItem.UsenetProvider -> assertFalse(printed.contains(item.password))
-                is SendToTvItem.Indexer -> assertFalse(printed.contains(item.apiKey))
-                is SendToTvItem.ApiKey -> assertFalse(printed.contains(item.key))
-                is SendToTvItem.Addon -> assertFalse(printed.contains(item.url))
-                is SendToTvItem.SubtitleFile -> Unit
+                is SendToTvItem.UsenetProvider -> assertTrue(printed, hidden(item.password) && hidden(item.username))
+                is SendToTvItem.Indexer -> assertTrue(printed, hidden(item.apiKey))
+                is SendToTvItem.ApiKey -> assertTrue(printed, hidden(item.key))
+                is SendToTvItem.Addon -> assertTrue(printed, hidden(item.url))
+                is SendToTvItem.SubtitleFile -> assertFalse(printed, printed.contains("Hello there."))
             }
         }
+        assertFalse(everything.toString().contains("0123456789abcdef"))
     }
 
     @Test fun sealingWithTheFixedKeysGivesTheSharedEnvelopeAndCode() {
@@ -190,6 +193,8 @@ class SendToTvEnvelopeTest {
 
     private companion object {
         fun bytes(text: String): ByteArray = requireNotNull(DeviceCodecSupport.unb64url(text)) { "fixture base64url" }
+
+        fun keysOf(value: JSONObject): Set<String> = value.keys().asSequence().toSet()
 
         fun objects(array: JSONArray): List<JSONObject> = (0 until array.length()).map(array::getJSONObject)
 
