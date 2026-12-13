@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "note": "Title language chips on Android. Codes are what the chips show, in order. Labels are checked separately. Apple's rules plus four Android rules: three letter codes fold into two letter ones, community counts fold regional codes into their base language, a language this device played is never dropped, and a claim both witnesses rule out is not brought back by the weak community mention that failed to save it.",
+  "note": "Title language chips on Android. Codes are what the chips show, in order. Labels are checked separately. Apple's rules plus four Android rules: three letter codes fold into two letter ones where a two letter code exists (and keep their own code where none does), community counts fold regional codes into their base language, a language this device played is never dropped, and a claim both witnesses rule out is not brought back by the weak community mention that failed to save it.",
   "cases": [
     {
       "name": "community weight leads, then the language name",
@@ -94,6 +94,34 @@
       "availability": {"audioLangs": {"en": 5, "fr": 4, "de": 3, "es": 2, "it": 1}, "subLangs": {}, "seenCount": 15},
       "tmdbSpoken": null, "minSeen": 1, "limit": 3,
       "expected": ["EN", "FR", "DE"]
+    },
+    {
+      "name": "three letter codes the shared table lacks keep their own language",
+      "claimedAudio": [], "claimedSub": [],
+      "availability": {"audioLangs": {"tat": 3, "yue": 2, "cmn": 1}, "subLangs": {}, "seenCount": 6},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["TT", "YUE", "CMN"]
+    },
+    {
+      "name": "a three letter code and its two letter code are one language",
+      "claimedAudio": ["ta"], "claimedSub": [],
+      "availability": {"audioLangs": {"tam": 2, "jav": 1}, "subLangs": {"fre": 1, "fr": 1}, "seenCount": 5},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["FR", "TA", "JV"]
+    },
+    {
+      "name": "a Tatar count never props up a Tamil claim",
+      "claimedAudio": ["ta"], "claimedSub": [],
+      "availability": {"audioLangs": {"tat": 9}, "subLangs": {}, "seenCount": 9},
+      "tmdbSpoken": ["tt"], "minSeen": 1, "limit": 8,
+      "expected": ["TT"]
+    },
+    {
+      "name": "the old and new codes for Hebrew are one language",
+      "claimedAudio": [], "claimedSub": ["iw"],
+      "availability": {"audioLangs": {"heb": 2}, "subLangs": {"he": 1}, "seenCount": 3},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["HE"]
     },
     {
       "name": "nothing known, nothing shown",

@@ -3,6 +3,11 @@ package com.vortx.android.singularity
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
@@ -11,6 +16,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /**
@@ -24,7 +30,7 @@ class LanguageIndexClientTest {
     private val open = LanguageIndexClient.Gates(enabled = true, contribute = true, consented = true, minSeen = 1)
 
     private class FakeHttp(
-        private val reply: (LanguageIndexClient.Request) -> LanguageIndexClient.Response?,
+        private val reply: suspend (LanguageIndexClient.Request) -> LanguageIndexClient.Response?,
     ) : LanguageIndexClient.Http {
         val requests = mutableListOf<LanguageIndexClient.Request>()
         override suspend fun send(request: LanguageIndexClient.Request): LanguageIndexClient.Response? {
@@ -140,9 +146,52 @@ class LanguageIndexClientTest {
         assertTrue(LanguageIndexClient.contribute(key, listOf("fr"), emptyList(), "name", open, base, ok, ledger))
         assertEquals(listOf("fr"), JSONObject(requireNotNull(ok.requests.last().body)).getJSONArray("audioLangs").strings())
 
+        // No reply at all is a send that did not land, so it is tried again too.
+        assertFalse(LanguageIndexClient.contribute(key, listOf("de"), emptyList(), "name", open, base, FakeHttp { null }, ledger))
+        assertTrue(LanguageIndexClient.contribute(key, listOf("de"), emptyList(), "name", open, base, ok, ledger))
+
         // Another title, or the same codes from the file itself, is a separate account.
         assertTrue(LanguageIndexClient.contribute("imdb:tt0068646", listOf("en"), emptyList(), "name", open, base, ok, ledger))
         assertTrue(LanguageIndexClient.contribute(key, listOf("en"), emptyList(), "container", open, base, ok, ledger))
+    }
+
+    @Test fun `a contribution cut off after it left is not told again`() = runTest {
+        val ledger = LanguageIndexClient.ContributionLedger()
+        // The page closed while the POST was on its way: the worker may well have counted it.
+        val cut = FakeHttp { throw CancellationException("the page closed") }
+        try {
+            LanguageIndexClient.contribute(key, listOf("en"), listOf("fr"), "name", open, base, cut, ledger)
+            fail("the cancellation reaches the caller")
+        } catch (_: CancellationException) {
+        }
+        assertEquals(1, cut.requests.size)
+
+        val ok = replying(204)
+        assertFalse(
+            "nothing is left to tell",
+            LanguageIndexClient.contribute(key, listOf("en"), listOf("fr"), "name", open, base, ok, ledger),
+        )
+        assertTrue("the same codes are not counted twice", ok.requests.isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `two overlapping contributions never carry the same code`() = runTest {
+        val ledger = LanguageIndexClient.ContributionLedger()
+        val landed = CompletableDeferred<Unit>()
+        val http = FakeHttp { landed.await(); LanguageIndexClient.Response(204, null) }
+
+        val first = async { LanguageIndexClient.contribute(key, listOf("en", "ko"), emptyList(), "name", open, base, http, ledger) }
+        runCurrent()
+        val second = async { LanguageIndexClient.contribute(key, listOf("en", "ko", "fr"), emptyList(), "name", open, base, http, ledger) }
+        runCurrent()
+        landed.complete(Unit)
+
+        assertTrue(first.await())
+        assertTrue(second.await())
+        assertEquals(
+            listOf(listOf("en", "ko"), listOf("fr")),
+            http.requests.map { JSONObject(requireNotNull(it.body)).getJSONArray("audioLangs").strings() },
+        )
     }
 
     @Test fun `nothing is contributed when a gate is shut or there is nothing to say`() = runTest {
@@ -219,6 +268,24 @@ class LanguageIndexClientTest {
         }
     }
 
+    @Test fun `a huge community count never wraps round into a contradiction`() = runTest {
+        val huge = FakeHttp {
+            LanguageIndexClient.Response(200, """{"audioLangs":{"en":2147483647},"subLangs":{"en":1,"eng":5},"seenCount":5}""")
+        }
+        val availability = LanguageIndexClient.fetch(key, open, base, huge)
+        assertNotNull(availability)
+
+        val chips = LanguageIndexClient.verifiedAvailabilityChips(
+            observedAudio = listOf("en"),
+            observedSub = emptyList(),
+            availability = availability,
+            tmdbSpoken = setOf("ko"),
+            minSeen = 3,
+            label = { LanguageIndexClient.displayLabel(it, Locale.ENGLISH) },
+        )
+        assertEquals("the community has seen English more than enough", listOf("EN"), chips.map { it.code })
+    }
+
     @Test fun `chips carry the viewer's own name for each language`() {
         val chips = LanguageIndexClient.availabilityChips(
             observedAudio = listOf("ko", "en"),
@@ -230,6 +297,20 @@ class LanguageIndexClientTest {
         assertEquals(listOf("English", "Korean", "Portuguese"), chips.map { it.label })
         assertEquals("Français", LanguageIndexClient.displayLabel("fr", Locale.FRENCH))
         assertEquals("ZZ", LanguageIndexClient.displayLabel("zz", Locale.ENGLISH))
+    }
+
+    @Test fun `a three letter code the shared table lacks keeps its own language's name`() {
+        val chips = LanguageIndexClient.availabilityChips(
+            observedAudio = emptyList(),
+            observedSub = emptyList(),
+            availability = LanguageIndexClient.LanguageAvailability(
+                audioLangs = mapOf("yue" to 3, "tat" to 2, "jav" to 1),
+                subLangs = emptyMap(),
+                seenCount = 6,
+            ),
+            label = { LanguageIndexClient.displayLabel(it, Locale.ENGLISH) },
+        )
+        assertEquals(listOf("Cantonese", "Tatar", "Javanese"), chips.map { it.label })
     }
 
     private fun availability(json: JSONObject) = LanguageIndexClient.LanguageAvailability(
