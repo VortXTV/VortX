@@ -1,4 +1,5 @@
 import type Hls from "hls.js";
+import { animationScale } from "./animationScale";
 import type { LiveChannelLookup } from "./liveGuide";
 import { icon } from "./icons";
 import { sourceBadgeSummary } from "./sourceBadges";
@@ -113,6 +114,7 @@ export interface PlayerControlsCtx {
   speedMemory?: SpeedMemory;
   live?: boolean;
   liveChannel?: LiveChannelLookup;
+  animationSource?: () => Hls | null;
   sourcePresentation?: () => SourceRowFacts | null;
   momentSource?: MomentSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
@@ -151,6 +153,7 @@ export interface PlayerController {
   gamepadTarget(): HTMLElement | null;
   gamepad(event: ControllerInputEvent): boolean;
   isPrompting(): boolean;
+  retireAnimation(): void;
   holdKey(event: KeyboardEvent): boolean;
   stepSpeed(direction: 1 | -1): boolean;
   seekKey(event: KeyboardEvent, delta: number): boolean;
@@ -807,7 +810,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const explanation = (reason?: string) => reason ? `<div class="pl-menu-empty">${escapeHtml(reason)}</div>` : "";
   // Remove only this read-only section. Rebuilding the menu would detach the focused TV control.
   let sourceRetired = false;
+  const scaling = ctx.animationSource && !ctx.live ? animationScale(host, video,
+    () => !disposed && !sourceRetired && getSettings().performance !== "reduced" &&
+      ctx.animationSource?.() === hls ? hls : null,
+    notice => {
+      if (disposed) return;
+      if (openMenu === "settings" && settingsMenu.querySelector('[data-action="player-animation"]')) buildSettingsMenu();
+      if (notice) {
+        flash(notice);
+        rateStatus.textContent = notice;
+      }
+    }) : null;
+  const allowScaling = (source: SourceRowFacts | null | false | undefined) => !!source &&
+    !source.pills.some(p => /HDR|^DV$/i.test(p)) && !!scaling?.available() && speed.current();
   const checkSource = () => {
+    scaling?.retire();
     const section = settingsMenu.querySelector(".pl-source-details");
     if (!section || ctx.sourcePresentation?.()) return;
     sourceRetired = true;
@@ -869,6 +886,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         !current || !speed.canSave() || (!remember && (!enabled || !normalSpeed(rate) || holdUnrestored)), remember)}
       ${control("reset", "Reset to 1× and forget", !current || (!enabled && !remember))}
       ${menuItems(speedRows, "player-speed", !enabled)}`);
+    if (scaling && (scaling.active() || allowScaling(source))) {
+      sections.push(`<div class="pl-menu-h">Picture</div>
+        <button type="button" class="pl-menu-item" data-action="player-animation" role="menuitemcheckbox"
+          aria-checked="${scaling.active()}">Animation upscaling · ${scaling.active() ? "On" : "Off"}</button>
+        ${explanation("For this source only. Returns to normal for subtitles, seeking or slow playback.")}`);
+    }
     // Aspect ratio / zoom (object-fit), mirroring the apps' Aspect Ratio panel.
     const fit = video.style.objectFit || "contain";
     const aspectRows = ASPECTS.map((a) => ({ label: a.label, value: a.value, active: fit === a.value }));
@@ -880,6 +903,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (focused?.action === "player-speed" && ((focused.value === "faster" && rate >= 2) ||
       (focused.value === "slower" && rate <= 0.5))) focused.value = String(rate);
     refocus(settingsMenu, focused);
+    if (focused?.action === "player-animation" && !settingsMenu.contains(document.activeElement)) $("pl-settings-btn")?.focus();
   };
   // The Timing snapshot identifies an app file. Only its exact, sole showing track is editable.
   let repair: ReturnType<typeof repairLegacyCaptions> = null;
@@ -1130,7 +1154,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         (kind === "add" ? "Could not save this moment." : "Moment unavailable.");
       buildSettingsMenu();
       (settingsMenu.querySelector<HTMLElement>('[data-action="player-moment-add"]') ?? $("pl-settings-btn"))?.focus();
+    } else if (action === "player-animation") {
+      if (disposed || !scaling || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
+      if (scaling.active() || allowScaling(ctx.sourcePresentation?.())) scaling.toggle();
+      buildSettingsMenu();
     } else if (action === "player-quality" && hls) {
+      scaling?.stop();
       hls.currentLevel = Number(value);
       buildSettingsMenu();
     } else if (action === "player-audio") {
@@ -1179,6 +1208,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       closeMenus();
       subtitleFileInput?.click();
     } else if (action === "player-aspect") {
+      scaling?.stop();
       const fit = value === "cover" || value === "fill" ? value : "contain";
       video.style.objectFit = fit;
       try {
@@ -1691,6 +1721,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
   };
   const refreshViewer = (event: StorageEvent) => {
+    if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||
+        event.key?.startsWith("vortx.web.addon-order.")) scaling?.retire();
     if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
     if (event.key?.startsWith("vortx.web.addons.v1") || event.key?.startsWith("vortx.web.addon-order.")) renderChannels();
     if (!viewerStorageChanged(event)) return;
@@ -1704,7 +1736,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   video.addEventListener("playing", () => syncSpeed(true), { once: true });
   window.addEventListener?.("vortx:profile-changed", refreshSpeed);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
-  const offSpeed = onSessionAuthority(refreshSpeed);
+  const offSpeed = onSessionAuthority(() => {
+    scaling?.retire();
+    refreshSpeed();
+  });
   // The player validates the first picture and a required resume after mounting the controls.
   const afterAdmission = () => queueMicrotask(refreshMoments);
   const momentEvents = ["durationchange", "resize", "error", "emptied", "ended"];
@@ -1837,7 +1872,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     holdKey,
     stepSpeed,
     seekKey: keys.press,
+    retireAnimation() { scaling?.retire(); },
     setHls(next: Hls | null) {
+      if (hls && next !== hls) scaling?.retire();
       hls = next;
       syncSpeed();
       if (openMenu === "settings") buildSettingsMenu();
@@ -1881,6 +1918,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     },
     dispose() {
       disposed = true;
+      scaling?.dispose();
       hideChannels();
       for (const release of releaseChannelButtons) release();
       video.removeEventListener("playing", showChannels);
