@@ -3,6 +3,16 @@ import { icon } from "./icons";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
+import {
+  advanceAutoSkip,
+  autoSkipState,
+  cancelAutoSkip,
+  cancelAutoSkipLabel,
+  completeAutoSkip,
+  invalidatePendingAutoSkip,
+  isAutoSkipSuppressed,
+  skipButtonView,
+} from "./autoSkip";
 import { skipLabel } from "./skip";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
@@ -194,6 +204,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
       <div class="pl-corner">
         <button class="pl-skipseg" id="pl-skipseg" hidden aria-keyshortcuts="S" title="Skip segment (S)"></button>
+        <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" hidden>${icon("close")}</button>
         ${ctx.hasNextEpisode ? `<button class="pl-next" id="pl-next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">${icon("fast-forward") || "⟳"}<span>Next Episode</span></button>` : ""}
       </div>
 
@@ -435,27 +446,67 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
 
   // ---- skip intro / outro ----
-  // The button is shown only while playback is inside a known segment; clicking it jumps past the segment.
+  // The button is shown only while playback is inside a known segment; clicking it jumps past the segment. With
+  // automatic skip on (Settings > Playback), it counts down through real playback only and then skips by itself;
+  // the cancel button beside it stops that for this segment (autoSkip.ts, the apps' countdown policy).
   const skipBtn = $("pl-skipseg");
+  const skipCancel = $("pl-skipseg-cancel");
   let activeSeg: SkipSegment | null = null;
+  let autoSkip = autoSkipState(ctx.title);
+  let shownSkip = "";
+  const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
     if (!skipBtn) return;
     const t = video.currentTime;
-    const seg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
-    if (seg === activeSeg) return;
-    activeSeg = seg;
-    if (seg) {
-      skipBtn.textContent = skipLabel(seg.kind);
-      skipBtn.setAttribute("aria-label", `${skipLabel(seg.kind)} (S)`);
-      skipBtn.title = `${skipLabel(seg.kind)} (S)`;
-      skipBtn.hidden = false;
-    } else {
-      skipBtn.hidden = true;
+    activeSeg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
+    const step = advanceAutoSkip(autoSkip, {
+      mediaId: ctx.title,
+      segment: activeSeg,
+      position: t,
+      duration: video.duration,
+      playbackActive: playbackActive(),
+      delaySeconds: getSettings().autoSkipDelaySeconds,
+    });
+    autoSkip = step.state;
+    if (step.decision.kind === "skip") {
+      video.currentTime = step.decision.targetSeconds;
+      activeSeg = null;
+    }
+    const view = activeSeg
+      ? skipButtonView(activeSeg, skipLabel(activeSeg.kind), step.decision, isAutoSkipSuppressed(autoSkip, activeSeg))
+      : skipButtonView(null, "", step.decision, false);
+    const shown = JSON.stringify(view);
+    if (shown === shownSkip) return;
+    shownSkip = shown;
+    skipBtn.hidden = view.hidden;
+    if (!view.hidden) {
+      skipBtn.textContent = view.text;
+      skipBtn.setAttribute("aria-label", view.ariaLabel);
+      skipBtn.title = view.ariaLabel;
+    }
+    if (skipCancel) {
+      skipCancel.hidden = !view.cancel;
+      if (view.cancel && activeSeg) {
+        skipCancel.setAttribute("aria-label", cancelAutoSkipLabel(activeSeg));
+        skipCancel.title = cancelAutoSkipLabel(activeSeg);
+      }
     }
   };
   skipBtn?.addEventListener("click", () => {
-    if (activeSeg) video.currentTime = activeSeg.end;
+    if (activeSeg) {
+      autoSkip = completeAutoSkip(autoSkip, activeSeg);
+      video.currentTime = activeSeg.end;
+    }
     renderSkip();
+  });
+  skipCancel?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (activeSeg) autoSkip = cancelAutoSkip(autoSkip, activeSeg);
+    renderSkip();
+  });
+  // A seek the viewer makes starts any countdown again from where playback lands.
+  video.addEventListener("seeking", () => {
+    autoSkip = invalidatePendingAutoSkip(autoSkip, video.currentTime);
   });
 
   // ---- tap-to-unmute pill (D6 autoplay) ----

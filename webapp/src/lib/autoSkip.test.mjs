@@ -96,7 +96,7 @@ test("the skip target never passes the end of the title", () => {
 test("Off keeps the manual button and never skips by itself", () => {
   const off = run(auto.autoSkipState(), steps(30, 60), { delay: 0 });
   assert.equal(off.decision.kind, "idle");
-  assert.deepEqual(auto.skipButtonView(intro, off.decision, false), { hidden: false, text: "Skip Intro", ariaLabel: "Skip Intro (S)", cancel: false });
+  assert.deepEqual(auto.skipButtonView(intro, "Skip Intro", off.decision, false), { hidden: false, text: "Skip Intro", ariaLabel: "Skip Intro (S)", cancel: false });
 });
 
 test("cancelling hides the prompt and the segment never fires again for this title, but does for the next one", () => {
@@ -105,7 +105,7 @@ test("cancelling hides the prompt and the segment never fires again for this tit
   assert.equal(auto.isAutoSkipSuppressed(cancelled, intro), true);
   const later = run(cancelled, steps(31.25, 40));
   assert.equal(later.decision.kind, "idle");
-  assert.equal(auto.skipButtonView(intro, later.decision, auto.isAutoSkipSuppressed(later.state, intro)).hidden, true);
+  assert.equal(auto.skipButtonView(intro, "Skip Intro", later.decision, auto.isAutoSkipSuppressed(later.state, intro)).hidden, true);
   const next = run(later.state, steps(30, 31), { media: "ep2" });
   assert.equal(next.decision.kind, "prompt", "a new title starts with no memory");
 });
@@ -134,11 +134,11 @@ test("a manual seek invalidates a pending countdown but keeps what was cancelled
 });
 
 test("the button counts down in whole seconds and offers a labelled cancel", () => {
-  assert.deepEqual(auto.skipButtonView(intro, { kind: "prompt", remainingSeconds: 4.2 }, false),
+  assert.deepEqual(auto.skipButtonView(intro, "Skip Intro", { kind: "prompt", remainingSeconds: 4.2 }, false),
     { hidden: false, text: "Skip Intro in 5s", ariaLabel: "Skip Intro now (S)", cancel: true });
-  assert.equal(auto.skipButtonView(intro, { kind: "prompt", remainingSeconds: 0.1 }, false).text, "Skip Intro in 1s");
-  assert.equal(auto.skipButtonView(credits, { kind: "prompt", remainingSeconds: 3 }, false).text, "Skip Credits in 3s");
-  assert.equal(auto.skipButtonView(null, { kind: "idle" }, false).hidden, true);
+  assert.equal(auto.skipButtonView(intro, "Skip Intro", { kind: "prompt", remainingSeconds: 0.1 }, false).text, "Skip Intro in 1s");
+  assert.equal(auto.skipButtonView(credits, "Skip Credits", { kind: "prompt", remainingSeconds: 3 }, false).text, "Skip Credits in 3s");
+  assert.equal(auto.skipButtonView(null, "", { kind: "idle" }, false).hidden, true);
   assert.equal(auto.cancelAutoSkipLabel(intro), "Cancel automatic skip for intro");
 });
 

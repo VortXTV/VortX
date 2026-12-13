@@ -6,6 +6,7 @@
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
+import { DEFAULT_AUTO_SKIP_DELAY_SECONDS, parseAutoSkipDelay } from "./autoSkip";
 import {
   DEFAULT_HOLD_SPEED,
   DEFAULT_SHOW_CLOCK,
@@ -64,6 +65,9 @@ export interface Settings {
   // Playback
   directLinksOnly: boolean; // hide torrent/magnet sources; only direct + debrid links play
   skipStep: number; // player skip granularity in seconds (10 | 15 | 30)
+  // The apps' "Auto-skip intro, recap & credits" (stremiox.autoSkipDelaySeconds): seconds of real playback before a
+  // known segment is skipped, 0 = Off. Device-local: never in the account sync lists.
+  autoSkipDelaySeconds: number;
   // Notifications
   episodeAlerts: boolean; // browser notification when a new episode of an opened series is about to air
   // Streams (filter + ranking, the web twin of iOSSettingsView's Streams group)
@@ -174,6 +178,7 @@ const DEFAULTS: Settings = {
   tmdbKey: "",
   directLinksOnly: false,
   skipStep: 10,
+  autoSkipDelaySeconds: DEFAULT_AUTO_SKIP_DELAY_SECONDS,
   episodeAlerts: false,
   useAddonOrder: false,
   sourceOrder: ["debrid", "usenet", "torrent", "direct"],
@@ -284,6 +289,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
     subBrightness: canonSubBrightness(s.subBrightness),
     trailerLanguage: canonTrailerLanguage(s.trailerLanguage),
+    autoSkipDelaySeconds: parseAutoSkipDelay(s.autoSkipDelaySeconds),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
     subOnlyPreferred: canonBool(s.subOnlyPreferred, DEFAULTS.subOnlyPreferred),

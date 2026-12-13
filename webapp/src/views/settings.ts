@@ -46,6 +46,7 @@ import {
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
+import { AUTO_SKIP_CHOICES, parseAutoSkipDelay } from "../lib/autoSkip";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
@@ -256,7 +257,7 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
 }
 
 /** The Playback fields the screen shows beyond the first four arguments. */
-type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "trailerLanguage">;
+type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "trailerLanguage" | "autoSkipDelaySeconds">;
 
 function playbackSection(
   directLinksOnly: boolean,
@@ -285,6 +286,7 @@ function playbackSection(
     row("Direct links only", toggle("toggle-direct", directLinksOnly), "Hide torrent and magnet sources; only direct and debrid links play") +
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
     row("Skip step", skip, "How far the player skip controls jump") +
+    autoSkipRow(player.autoSkipDelaySeconds) +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
     trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player);
@@ -314,6 +316,18 @@ function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "
     row(TIME_LABEL_COPY.SETTING_CLOCK, toggle("toggle-player-clock", player.showClock), TIME_LABEL_COPY.SETTING_CLOCK_DESCRIPTION) +
     row(TIME_LABEL_COPY.SETTING_HOLD_SPEED, speed, TIME_LABEL_COPY.SETTING_HOLD_SPEED_DESCRIPTION)
   );
+}
+
+/** The apps' automatic skip row: Off, or the seconds of real playback before a known intro, recap, preview or
+ *  credits segment is skipped. */
+function autoSkipRow(delay: number | undefined): string {
+  const choices = segmented(
+    AUTO_SKIP_CHOICES.map((n) => ({ value: String(n), label: n === 0 ? "Off" : `${n}s`, on: delay === n })),
+    "set-auto-skip",
+    "delay",
+  );
+  return row("Auto-skip intro, recap & credits", choices,
+    "Waits for this much playback in a known segment, then skips it. Pausing and buffering do not count down. Off keeps the Skip button.");
 }
 
 /** The apps' Trailer language row. Automatic (empty) follows the audio language, then the browser's language. */
@@ -669,6 +683,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredQuality: Number(d.q) || 0 });
     case "set-skip":
       return commit({ skipStep: Number(d.skip) || 10 });
+    case "set-auto-skip":
+      return commit({ autoSkipDelaySeconds: parseAutoSkipDelay(Number(d.delay)) });
     case "set-preset": {
       const preset = QUALITY_PRESETS[d.preset as keyof typeof QUALITY_PRESETS];
       return preset ? commit(preset) : false;

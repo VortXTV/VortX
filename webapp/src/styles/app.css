@@ -2641,6 +2641,29 @@ video::cue {
 .pl-skipseg:hover, .pl-next:hover { background: var(--accent, #f59e0b); color: var(--on-accent, #0f0d0a); border-color: transparent; }
 .pl-skipseg:active, .pl-next:active { transform: scale(0.96); }
 .pl-skipseg[hidden], .pl-next[hidden] { display: none; }
+/* The cancel beside a running automatic skip countdown: a round companion to the Skip pill, same glass. */
+.pl-skipseg-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 1px solid rgba(255,255,255,0.28);
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.82);
+  color: #fff;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
+}
+.pl-skipseg-cancel:hover { background: rgba(255,255,255,0.18); }
+.pl-skipseg-cancel:active { transform: scale(0.94); }
+.pl-skipseg-cancel:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
+.pl-skipseg-cancel[hidden] { display: none; }
+.pl-skipseg-cancel .ico { width: 1rem; height: 1rem; }
+/* A running countdown stays on screen with the rest of the chrome hidden, so a skip never comes unannounced. */
+.pl-stage.pl-hidden .pl-corner:has(.pl-skipseg-cancel:not([hidden])) { opacity: 1; pointer-events: auto; }
 .pl-next .ico { width: 1.2rem; height: 1.2rem; }
 
 /* Full-stage "Tap for sound" scrim (autoplay forced a muted start -> restore sound). Covers the whole player
