@@ -29,7 +29,7 @@ import {
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
 import type { SourceSort } from "../lib/settings";
-import { firstPerAddon, paginateSourceRows, sourceRows, type SourceRow } from "../lib/sourcePaging";
+import { fileAlternatives, firstPerAddon, paginateSourceRows, sourceRows, type SourceRow } from "../lib/sourcePaging";
 import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
 import { focusedControl, restoreControlFocus, tvFocusOn, type ControlData } from "./detailFocus";
 import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
@@ -603,6 +603,23 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (hit.action === "play-best") return playBest();
   if (hit.action === "play-variant") return playVariant(hit.node);
   if (hit.action === "play-stream") return playStreamRow(hit.node);
+  if (hit.action === "source-alternatives") {
+    const node = hit.node;
+    if (!hostEl?.contains(node) || !state.renderedSources) return true;
+    if (!alternativesCurrent(state, state.renderedSources)) {
+      render();
+      return true;
+    }
+    const panel = document.getElementById(node.getAttribute("aria-controls") ?? "");
+    if (!panel || !hostEl.contains(panel)) return true;
+    const open = panel.hidden === true;
+    panel.hidden = !open;
+    const choices = panel.querySelectorAll<HTMLButtonElement>("button");
+    choices.forEach(choice => { choice.disabled = !open; });
+    node.setAttribute("aria-expanded", String(open));
+    node.textContent = alternativesLabel(choices.length, open);
+    return true;
+  }
   ++detailActionToken;
   switch (hit.action) {
     case "refresh-sources":
@@ -1165,6 +1182,14 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
   });
 }
 
+function alternativesCurrent(owner: DetailState, snapshot: SourceListSnapshot): boolean {
+  return sourceRules(getSettings()) === snapshot.rules && !!owner.listingCurrent?.();
+}
+
+function alternativesLabel(count: number, open: boolean): string {
+  return `${open ? "Hide" : "Show"} ${count} ${count === 1 ? "alternative" : "alternatives"} for this file`;
+}
+
 function sourceResults(snapshot: SourceListSnapshot): { count: string; html: string } {
   if (!state) return { count: "", html: "" };
   const settings = getSettings();
@@ -1218,15 +1243,32 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   const owner = state;
   const language = rowViewerLanguage(settings.audioLang ?? "");
   snapshot.preview = undefined;
-  const rows = page.rows.map(({ group, stream, index: at }, i) => {
+  const draw = ({ group, stream, index: at }: SourceRow, alternative = 0) => {
     const filtered = kept !== null && !kept.has(stream);
     const facts = presentation(owner, stream, language);
     if (!filtered) snapshot.preview ??= facts.row;
+    return streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
+      marks ? personalBadges(marks, facts.row) : "", alternative);
+  };
+  const episode = owner.openEpisode;
+  const oneVideo = owner.meta && !isSchedule(owner.meta) && (torrentMovie(owner) ||
+    (owner.type === "series" && episode && !owner.liveEpisodes.has(episode)));
+  let currentListing: boolean | undefined;
+  const bundles = fileAlternatives(page.rows, stream => !!oneVideo && (!kept || kept.has(stream)) &&
+    !!linkAvailability(stream) && isWebReady(stream) && shownReleases().verdict(stream) !== "dead" &&
+    (currentListing ??= !!owner.listingCurrent?.()));
+  const rows = bundles.map(({ first, alternatives, position: i }) => {
     const position = page.first - 1 + i;
     const heading = split && (i === 0 || position === boundary)
       ? `<h3 class="quality-eyebrow">${position < boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
-    return heading + streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint,
-      marks ? personalBadges(marks, facts.row) : "");
+    const primary = heading + draw(first);
+    if (!alternatives.length) return primary;
+    const id = `file-options-${position}`;
+    return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives"
+      aria-expanded="false" aria-controls="${id}">${alternativesLabel(alternatives.length, false)}</button></div>
+      <div class="streams" id="${id}" role="group" aria-label="Alternatives for this file" hidden>
+        ${alternatives.map((row, n) => draw(row, n + 1)).join("")}
+      </div>`;
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
   const empty = page.rows.length ? "" : state.sourceSearch.terms.length
@@ -1282,7 +1324,7 @@ function presentation(owner: DetailState, stream: Stream, language: string) {
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
 function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
-  paint: ReturnType<typeof badgePainter> | null = null, personal = ""): string {
+  paint: ReturnType<typeof badgePainter> | null = null, personal = "", alternative = 0): string {
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
@@ -1300,14 +1342,15 @@ function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, in
   const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
   const desc = stream.description && !brief ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
   const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, link + release + filtered) : undefined;
+  const prefix = alternative ? `Alternative ${alternative}` : "";
   const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter, drawn));
   const markId = `source-marks-${slot}-${index}`;
   const marks = personal ? `<span class="sb-style" id="${markId}" data-row-marks>${personal}</span>` : "";
   return `
-    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${spoken}"${personal ? ` aria-describedby="${markId}"` : ""}>
+    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${prefix ? prefix + ", " : ""}${spoken}"${alternative ? ' data-alternative="true" disabled' : ""}${personal ? ` aria-describedby="${markId}"` : ""}>
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text${drawn ? " sb-row" : ""}">
-        <span class="stream-meta">${drawn?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${marks}</span>
+        <span class="stream-meta">${prefix ? `<span class="qtag">${prefix}</span>` : ""}${drawn?.meta ?? quality + badge + torrentBadge + link + release + filtered + pills}${marks}</span>
         ${drawn?.factsLine ?? factsLine}${name}${desc}
       </span>
     </button>`;
@@ -2053,7 +2096,12 @@ async function playVariant(node: HTMLElement): Promise<boolean> {
 
 async function playStreamRow(node: HTMLElement): Promise<boolean> {
   const snapshot = state?.renderedSources;
-  if (!state || !snapshot || !hostEl?.contains(node)) return true;
+  if (!state || !snapshot || !hostEl?.contains(node) || (node as HTMLButtonElement).disabled) return true;
+  // An open list can outlive an order or settings change. Require a fresh press after the redraw.
+  if (node.dataset.alternative === "true" && !alternativesCurrent(state, snapshot)) {
+    render();
+    return true;
+  }
   // A transport base can occur more than once. Resolve the exact displayed group and row,
   // then confirm the same stream still occupies that position under today's saved filters.
   const slot = Number(node.dataset.group), index = Number(node.dataset.index);

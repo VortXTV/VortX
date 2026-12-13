@@ -760,3 +760,58 @@ test("seeder evidence cannot span source fields, split numbers or ranges", async
     assert.deepEqual(displayed.filter(row => /\d+ seeders?\b/.test(row)).map(row => row.match(/data-index="(\d+)"/)[1]),[]);
   });
 });
+
+const identified = (i, changes = {}) => ({
+  url: "https://media.invalid/path/" + i + ".mp4",
+  infoHash: "0123456789abcdef0123456789abcdef01234567", fileIdx: 0,
+  title: "Episode S01E01 1080p", description: "English AAC", name: "[RD+] WEB-DL",
+  behaviorHints: { filename: "episode.S01E01.mp4", bingeGroup: "standard" }, ...changes,
+});
+const alternativeCount = host => (host.innerHTML.match(/data-action="source-alternatives"/g) ?? []).length;
+test("only an exact file and matching release details group on the visible page", async () => {
+  const original = identified(0);
+  const alternate = identified(1);
+  const rejected = [
+    { infoHash: undefined }, { infoHash: "not a hash" }, { infoHash: "f".repeat(40) }, { fileIdx: undefined },
+    { fileIdx: 1 }, { fileIdx: -1 }, { fileIdx: "0" }, { fileIdx: 0.2 }, { fileIdx: 2 ** 32 },
+    { title: "Episode S01E02 1080p" }, { title: "Episode S01E01 extended 1080p" }, { description: "French AAC" },
+    { behaviorHints: { ...original.behaviorHints, filename: "other.mkv" } },
+    { behaviorHints: { ...original.behaviorHints, bingeGroup: "extended" } },
+    { behaviorHints: { ...original.behaviorHints, notWebReady: true } },
+    { behaviorHints: { ...original.behaviorHints, proxyHeaders: {} } }, { drm: {} }, { subtitles: [] },
+    { url: original.url }, { url: original.url + "#section" }, { url: "https://media.invalid/adaptive.m3u8" },
+    { url: alternate.url + "?audio=2" }, { behaviorHints: { ...original.behaviorHints, notWebReady: 0 } },
+    { externalUrl: "https://external.invalid/" }, { ytId: "another" },
+  ];
+  for (const changes of [{}, ...rejected]) {
+    fixture(movie, async () => [{ ...group("a"), streams: [original, { ...alternate, ...changes }] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    assert.equal(alternativeCount(host), Object.keys(changes).length ? 0 : 1, JSON.stringify(changes));
+    assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1"]);
+    closeDetail();
+  }
+});
+
+test("a display group cannot straddle a page, exceed an add-on limit, or change a live listing", async () => {
+  const host = new Element();
+  const items = Array.from({ length: 42 }, (_, index) => identified(index));
+  fixture(movie, async () => [{ ...group("a"), streams: items }]);
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("toggle-sources");
+  assert.equal(alternativeCount(host), 1);
+  assert.equal(rowIds(host.innerHTML).length, 40);
+  assert.match(host.innerHTML, /Sources 1–40 of 42/);
+  await action("source-page", { page: "1" });
+  assert.deepEqual(rowIds(host.innerHTML), ["a/40", "a/41"]);
+  assert.equal(alternativeCount(host), 1);
+  await action("source-limit");
+  assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1", "a/2"]);
+  closeDetail();
+  fixture(id => ({ ...movie(id), isLive: true }), async () => [{ ...group("a"), streams: items.slice(0, 2) }]);
+  await openDetail(host, [], "movie", "tt1"); await flush();
+  await action("toggle-sources");
+  assert.equal(alternativeCount(host), 0);
+  closeDetail();
+});
