@@ -10,6 +10,7 @@ import {
   type NativeProgress,
 } from "./desktop";
 import type { Stream } from "./types";
+import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import {
   TIME_LABEL_COPY,
@@ -94,7 +95,7 @@ function setStatus(host: HTMLElement, text: string): void {
 function renderTime(host: HTMLElement): void {
   const positionNode = host.querySelector<HTMLElement>("[data-native-position]");
   const labelNode = host.querySelector<HTMLElement>('[data-native-action="time-label"]');
-  if (positionNode) positionNode.textContent = formatMediaTime(position?.seconds ?? 0);
+  if (positionNode) setText(positionNode, formatMediaTime(position?.seconds ?? 0));
   if (!labelNode) return;
   const label = timeLabel(
     {
@@ -108,12 +109,8 @@ function renderTime(host: HTMLElement): void {
     deviceLocalTime,
   );
   // Written only on a change, so a screen reader does not read the focused label out again on every report.
-  const text = label?.text ?? "0:00";
-  if (labelNode.textContent !== text) labelNode.textContent = text;
-  const spoken = label?.accessibility ?? null;
-  if (labelNode.getAttribute("aria-label") === spoken) return;
-  if (spoken === null) labelNode.removeAttribute("aria-label");
-  else labelNode.setAttribute("aria-label", spoken);
+  setText(labelNode, label?.text ?? "0:00");
+  setLabel(labelNode, label?.accessibility ?? null);
 }
 
 function renderClock(host: HTMLElement): void {
@@ -123,8 +120,9 @@ function renderClock(host: HTMLElement): void {
   node.hidden = !on;
   if (!on) return;
   const clock = clockLabel(Date.now(), clockStyle ?? clockStyleFor(), deviceLocalTime);
-  node.textContent = clock.text;
-  node.setAttribute("aria-label", clock.accessibility);
+  // Redrawn every second, but written only when the minute changes.
+  setText(node, clock.text);
+  setLabel(node, clock.accessibility);
 }
 
 /** While Ends at or the clock shows, redraw them every second (the shell stops reporting while paused). */

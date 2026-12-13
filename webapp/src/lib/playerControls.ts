@@ -1,6 +1,7 @@
 import type Hls from "hls.js";
 import { icon } from "./icons";
 import { escapeHtml } from "./dom";
+import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import { skipLabel } from "./skip";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
@@ -142,18 +143,6 @@ function refocus(menu: HTMLElement, item: { action: string; value: string } | nu
   Array.from(menu.querySelectorAll<HTMLElement>("[data-action]"))
     .find((candidate) => candidate.dataset.action === item.action && (candidate.dataset.value ?? "") === item.value)
     ?.focus({ preventScroll: true });
-}
-
-/** Set an element's text only when it changed. */
-function setText(node: HTMLElement, text: string): void {
-  if (node.textContent !== text) node.textContent = text;
-}
-
-/** Set (or, for null, remove) an element's accessible name only when it changed. */
-function setLabel(node: HTMLElement, label: string | null): void {
-  if (node.getAttribute("aria-label") === label) return;
-  if (label === null) node.removeAttribute("aria-label");
-  else node.setAttribute("aria-label", label);
 }
 
 /** mm:ss, or h:mm:ss past an hour. NaN/Infinity render as a stable placeholder. */

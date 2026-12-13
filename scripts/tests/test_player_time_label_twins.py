@@ -35,7 +35,8 @@ APPLE_BACKUP = ROOT / "app/SourcesShared/SettingsBackup.swift"
 ANDROID_BACKUP = ROOT / "android/app/src/main/kotlin/com/vortx/android/backup/SettingsBackup.kt"
 NEW_FILES = [VECTORS, SWIFT, KOTLIN, WEB, SWIFT_TEST, KOTLIN_TEST, WEB_TEST, RUNNER, Path(__file__).resolve(),
              ROOT / "webapp/src/lib/playerControls.keys.test.mjs", ROOT / "webapp/src/lib/tvnav.back.test.mjs",
-             ROOT / "webapp/src/lib/nativePlayer.time.test.mjs", ROOT / "webapp/src/lib/settings.player-time.test.mjs"]
+             ROOT / "webapp/src/lib/nativePlayer.time.test.mjs", ROOT / "webapp/src/lib/settings.player-time.test.mjs",
+             ROOT / "webapp/src/lib/domText.ts"]
 
 # Every helper the contract names, in each twin's spelling of a function declaration.
 HELPERS = [
