@@ -1,6 +1,8 @@
 package com.vortx.android.cast
 
+import com.vortx.android.model.ExternalSubtitle
 import com.vortx.android.model.Playable
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import java.net.URI
 
 /// Pure, engine-free gating logic that decides whether a [Playable] can be handed to a Google Cast
@@ -25,6 +27,33 @@ object CastEligibility {
             if (!playable.viaStreamingServer || route.contentType == null || !route.permits(playable.url)) return false
         }
         return true
+    }
+
+    // The receiver fetches this independently. Only share conventional public sidecar paths, never
+    // arbitrary directories, signed links, embedded tracks or a private add-on transport.
+    private val captionPath = Regex(
+        "/(?:(?:subs|subtitles|captions)/)?(?:[a-z]{2,3}(?:[-_][a-z]{2,4})?|captions|subtitles)(?:[.-](?:forced|sdh|cc))?[.]vtt",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun permittedCaption(playable: Playable, selectedKey: String?): String? {
+        if (selectedKey == null || playable.communityJsTransport || !playable.providerIsCurrent() ||
+            !isCastable(playable)) return null
+        val candidates = playable.externalSubtitleTracks.ifEmpty {
+            playable.externalSubtitles.map { ExternalSubtitle(it) }
+        }
+        val track = candidates.singleOrNull { SubtitleTimingMemory.addonSubtitleKey(it.url) == selectedKey }
+            ?: return null
+        if (track.headers.isNotEmpty() || track.url != track.url.trim()) return null
+        val url = parse(track.url) ?: return null
+        val media = parse(playable.url) ?: return null
+        val host = url.host.lowercase()
+        if (!media.scheme.equals("https", true) || !url.scheme.equals("https", true) ||
+            !media.host.equals(host, true) || (media.port != -1 && media.port != 443) ||
+            (url.port != -1 && url.port != 443) || url.rawQuery != null || !captionPath.matches(url.rawPath)) return null
+        if (host.last() !in 'a'..'z' || host.endsWith(".lan") || host.endsWith(".home") ||
+            host.endsWith(".arpa") || host.endsWith(".ts.net") || hostScope(host) != Scope.PUBLIC) return null
+        return track.url
     }
 
     /** Receiver URL policy only. A selected streaming server is required by the torrent branch above. */

@@ -242,6 +242,9 @@ interface PlayerEngine {
     /** The timing key of a subtitle track the app mounted in this load, or null for a track of the file itself. */
     fun mountedSubtitleKey(trackId: Int): String? = null
 
+    /** Only a sidecar provably bound to this load may be considered for receiver handoff. */
+    fun castSubtitleKey(trackId: Int): String? = mountedSubtitleKey(trackId)
+
     /// Mount and select the exact additional external subtitle file. Re-selecting a mounted file
     /// must not depend on inventory growth or its order. Subtitle timing is a separate command.
     fun addExternalSubtitle(url: String)
