@@ -22,6 +22,7 @@ class SkipTimestampServiceCompositionTest {
         SkipTimestampService.init(Context())
         cache.reset()
         SkipHttp.reset()
+        android.util.Log.messages.clear()
         SkipConfig.reset()
         CustomSkipProvider.reset()
         AniSkipService.reset()
@@ -113,6 +114,127 @@ class SkipTimestampServiceCompositionTest {
         AniSkipService.result = listOf(candidate(SkipSegment.Kind.RECAP, 0.0, 8.0, 0.92))
     }
 
+    private val mirrorHash = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
+
+    @Test fun `different cuts are dropped and adjusted times and evidence survive a warm read`() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        CustomSkipProvider.base = "https://mirror.example"
+        CustomSkipProvider.hostname = "mirror.example"
+        SkipHttp.reply(community, 200, """{"segments":{
+            "intro":{"start_ms":1000,"end_ms":21000,"match":"exact","confidence":0.95},
+            "recap":{"start_ms":-2000,"end_ms":16000,"match":"shifted","offset_ms":-4000,"adjusted":true,"confidence":0.42},
+            "outro":{"start_ms":3000000,"end_ms":null,"match":"agnostic","confidence":0},
+            "preview":{"start_ms":3200000,"end_ms":3300000,"match":"out-of-range","confidence":1}
+        },"intro_length_estimate_ms":{"bad":true}}""")
+        SkipHttp.reply(custom, 200, """{"segments":{
+            "intro":{"start_ms":1000,"end_ms":49000,"match":"out-of-range"},
+            "recap":{"start_ms":2000,"end_ms":39000,"confidence":0.22},
+            "preview":{"start_ms":3300000,"end_ms":3350000}
+        }}""")
+        // Proxy responses use a different contract, even with similarly named fields.
+        SkipHttp.reply(vortx, 200, """{"segments":{"intro":{"start_ms":0,"end_ms":20000,"match":"out-of-range","confidence":0}}}""")
+        val expected = listOf(candidate(SkipSegment.Kind.INTRO, 0.0, 20.0, 0.95),
+            candidate(SkipSegment.Kind.INTRO, 1.0, 21.0), candidate(SkipSegment.Kind.RECAP, -2.0, 16.0, 0.42),
+            candidate(SkipSegment.Kind.CREDITS, 3000.0, 3600.0, 0.0), candidate(SkipSegment.Kind.RECAP, 2.0, 39.0, 0.22),
+            candidate(SkipSegment.Kind.PREVIEW, 3300.0, 3350.0))
+        repeat(2) { assertEquals(expected, SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0)) }
+        assertEquals(1, count(community))
+        assertEquals(1, count(custom))
+        assertEquals(null, cache.snapshot().getValue("skipdb:v2:tt1234567:1:2:3600").introEstimateMs)
+    }
+
+    @Test fun `malformed evidence is isolated and cannot create a negative cache entry`() = runBlocking {
+        val invalid = listOf(
+            "\"match\":null", "\"match\":0", "\"match\":true", "\"match\":{}", "\"match\":\"EXACT\"",
+            "\"match\":\"new-cut\"", "\"confidence\":null", "\"confidence\":true", "\"confidence\":\"0.5\"",
+            "\"confidence\":[]", "\"confidence\":-0.1", "\"confidence\":1.01", "\"confidence\":1e999",
+            "\"confidence\":1.00000000000000001", "\"confidence\":-1e-999",
+            "\"match\":\"out-of-range\",\"confidence\":false",
+        )
+        for (evidence in invalid) {
+            reset()
+            SkipConfig.provider = "skipdb"
+            val bad = """{"start_ms":1200,"end_ms":30000,$evidence}"""
+            SkipHttp.reply(community, 200, """{"segments":{"intro":$bad}}""")
+            assertTrue(evidence, SkipTimestampService.candidates("tt1234567", null, null, 3600.0).isEmpty())
+            assertTrue(evidence, cache.snapshot().isEmpty())
+            SkipHttp.reply(community, 200, """{"segments":{"intro":$bad,"recap":{"start_ms":0,"end_ms":8000,"match":"exact"}}}""")
+            repeat(2) {
+                assertEquals(evidence, listOf(candidate(SkipSegment.Kind.RECAP, 0.0, 8.0)),
+                    SkipTimestampService.candidates("tt1234567", null, null, 3600.0))
+            }
+            assertEquals(2, count(community))
+        }
+    }
+
+    @Test fun `invalid direct payloads retry while genuine misses and excluded cuts cache`() = runBlocking {
+        val tooDeep = "[".repeat(128) + "]".repeat(128)
+        for (body in listOf("""{"segments":{"intro":false}}""", """{"segments":{"intro":{}}}""",
+                """{"segments":{"intro":{"start_ms":"5","end_ms":9000}}}""",
+                """{"segments":{"intro":{"start_ms":1,"end_ms":false}}}""",
+                """{"segments":{"intro":{"start_ms":1,"start_ms":2}}}""",
+                """{"segments":{},"extra":$tooDeep}""",
+                """{"segments":{},"intro_length_estimate_ms":"bad"}""",
+                """{"segments":{}}garbage""", """{"segments":null}""")) {
+            reset()
+            SkipConfig.provider = "skipdb"
+            SkipHttp.reply(community, 200, body)
+            repeat(2) { assertTrue(SkipTimestampService.candidates("tt1234567", 1, 2, 3800.0).isEmpty()) }
+            assertEquals(body, 2, count(community))
+            assertTrue(cache.snapshot().isEmpty())
+        }
+        for ((status, body) in listOf(404 to "", 200 to """{"segments":{}}""", 200 to """{"segments":{"intro":null}}""",
+                200 to """{"segments":{"intro":{"start_ms":100,"match":"out-of-range","confidence":0.8}}}""")) {
+            reset()
+            SkipConfig.provider = "skipdb"
+            SkipHttp.reply(community, status, body)
+            repeat(2) { assertTrue(SkipTimestampService.candidates("tt1234567", 1, 2, 3800.0).isEmpty()) }
+            assertEquals(1, count(community))
+            assertTrue(cache.writes.single().second.spans.isEmpty())
+        }
+    }
+
+    @Test fun `cache uses request seconds and distinguishes omitted duration or coordinates from zero`() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        SkipHttp.reply(community, 200, """{"segments":{}}""")
+        val stale = "skipdb:tt1234567:0:0:3600"
+        cache.seed(stale, SkipTimestampStore.Entry(System.currentTimeMillis(), listOf(StoredSpan("intro", 0, 9000))))
+        for (duration in listOf(3600.1, 3600.9, 3601.0, 0.0, -1.0, 0.5, 2147483647.75,
+                Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 2147483648.0, Double.MAX_VALUE)) {
+            assertTrue(SkipTimestampService.candidates("tt1234567", null, null, duration).isEmpty())
+        }
+        SkipTimestampService.candidates("tt1234567", 0, 0, 3600.0)
+        val root = "skipdb:v2:tt1234567:"
+        assertEquals(listOf("none:none:3600","none:none:3601","none:none:none","none:none:0","none:none:2147483647","0:0:3600")
+            .map { root + it }, cache.writes.map { it.first })
+        assertEquals(listOf("&duration=3600", "&duration=3601", "", "&duration=0", "&duration=2147483647",
+            "&season=0&episode=0&duration=3600").map { community + "imdb_id=tt1234567" + it },
+            SkipHttp.requests.filter { it.url.startsWith(community) }.map { it.url })
+    }
+
+    @Test fun `custom mirrors partition paths and ports without exposing endpoint or media in logs`() = runBlocking {
+        SkipConfig.provider = "skipdb"
+        CustomSkipProvider.hostname = "mirror.example"
+        SkipConfig.customKey = "fixture-auth"
+        val legacy = "customskip:mirror.example:tt1234567:1:2:3600"
+        cache.seed(legacy, SkipTimestampStore.Entry.miss())
+        for ((index, base) in listOf("https://mirror.example","https://MIRROR.example:443",
+                "https://mirror.example:443/private-path","https://mirror.example:8443/private-path").withIndex()) {
+            CustomSkipProvider.base = base
+            SkipHttp.reply("$base/api/segments?", 200, """{"segments":{"intro":{"start_ms":0,"end_ms":10000,"confidence":0.3}}}""")
+            assertEquals(listOf(candidate(SkipSegment.Kind.INTRO, 0.0, 10.0, 0.3)),
+                SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0))
+            assertEquals(if (index == 1) 0 else 1, count("$base/api/segments?"))
+        }
+        val keys = cache.writes.map { it.first }
+        assertEquals(3, keys.distinct().size)
+        assertEquals("customskip:v2:$mirrorHash:tt1234567:1:2:3600", keys.first())
+        assertTrue(keys.all { it.matches(Regex("customskip:v2:[0-9a-f]{64}:tt1234567:1:2:3600")) })
+        assertFalse(android.util.Log.messages.any { line ->
+            listOf("mirror.example", "private-path", "fixture-auth", "tt1234567", "start_ms").any(line::contains)
+        })
+    }
+
     @Test fun `both preserves VortX IntroDB SkipDB custom and AniSkip contributions in service order`() = runBlocking {
         otherProviders()
         SkipHttp.reply(intro, 200, """{"tvdb_id":101,"type":"tv","intro":[{"start_ms":30000,"end_ms":50000}]}""")
@@ -121,9 +243,9 @@ class SkipTimestampServiceCompositionTest {
             candidate(SkipSegment.Kind.PREVIEW, 3500.0, 3550.0), candidate(SkipSegment.Kind.RECAP, 0.0, 8.0, 0.92))
         assertEquals(expected, SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0))
         val expectedKeys = setOf("vortx:tt1234567:1:2:3600", "introdb:v4:imdb_id=tt1234567:tv:1:2:3600000",
-                                 "skipdb:tt1234567:1:2:3600", "customskip:mirror.example:tt1234567:1:2:3600")
+                                 "skipdb:v2:tt1234567:1:2:3600", "customskip:v2:$mirrorHash:tt1234567:1:2:3600")
         assertEquals(expectedKeys, cache.snapshot().keys)
-        assertEquals(12345, cache.snapshot().getValue("skipdb:tt1234567:1:2:3600").introEstimateMs)
+        assertEquals(12345, cache.snapshot().getValue("skipdb:v2:tt1234567:1:2:3600").introEstimateMs)
         assertEquals(mapOf("Authorization" to "Bearer synthetic-community-key"),
                      SkipHttp.requests.single { it.url.startsWith(community) }.headers)
         assertEquals(mapOf("Authorization" to "Bearer synthetic-custom-key"),

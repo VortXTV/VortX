@@ -28,7 +28,12 @@ mkdir -p "$build_root"
 run_dir="$(mktemp -d "$build_root/run.XXXXXX")"
 jvm_env="$(mktemp -d "$build_root/jvm-env.XXXXXX")"
 mkdir -p "$jvm_env/home" "$jvm_env/tmp"
-shasum -a 256 "${sources[@]}" > "$run_dir/source-manifest.txt"
+# Include the complete production raw-number reader without compiling unrelated account classes.
+reader="$main/../engine/NativeOwnerHistoryAccount.kt"
+sed -n '1,/^}$/p' "$reader" > "$run_dir/OHJson.kt"
+grep -q '^internal object OHJson {' "$run_dir/OHJson.kt"
+sources+=("$run_dir/OHJson.kt")
+shasum -a 256 "$reader" "${sources[@]}" > "$run_dir/source-manifest.txt"
 toolchain=("$java_bin")
 for name in "${compiler_jars[@]}"; do toolchain+=("$kotlin_lib/$name"); done
 for name in json-20240303.jar junit-4.13.2.jar hamcrest-core-1.3.jar; do toolchain+=("$deps/$name"); done
