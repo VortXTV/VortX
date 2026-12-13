@@ -575,6 +575,13 @@ extension UsenetNodeClient {
             for: stream, usenetResolveTimeout: .milliseconds(10))
         check(deadlineResult == nil && deadlineStarted.duration(to: .now) < .seconds(1),
               "actual coordinator deadline cancels cloud polling within caller budget")
+        // A viewer's TorBox wait is not cut off at the caller's budget: the TorBox leg gets the wait's own limit.
+        await FixtureCloudResolver.shared.setDelay(.milliseconds(300))
+        let outlastingWait = TorBoxUsenetWait(limit: .seconds(2), onUpdate: { _ in })
+        let outlasted = await CoordinatorFixture().resolvedPlaybackRef(
+            for: stream, usenetResolveTimeout: .milliseconds(10), usenetWait: outlastingWait)
+        check(outlasted?.usenetRoute == .torBoxCloud,
+              "a viewer's TorBox wait outlasts the caller's budget and plays the same job")
         await FixtureCloudResolver.shared.setDelay(nil)
         await FixtureCloudResolver.shared.setError(.notReady)
         let explicitPending = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: stream)

@@ -2108,6 +2108,8 @@ extension DebridCoordinator {
     ///   - permitsUsenetFallbackCreate: an explicit tap only. When the viewer's own providers fail in a way
     ///     TorBox can fix, TorBox may start one download for this NZB (once per account, never for an
     ///     indexer refusal). Unattended picks and recovery never start one.
+    ///   - usenetWait: an explicit tap only. A viewer waiting for an uncached NZB on TorBox, which gives the
+    ///     TorBox leg the wait's own limit instead of `usenetResolveTimeout`. Unattended picks never pass one.
     @MainActor func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil,
                              confirmedCachedHashes: Set<String>? = nil,
                              confirmedUsenetURLs: Set<String>? = nil,
@@ -2115,14 +2117,15 @@ extension DebridCoordinator {
                              waitForLocalUsenetNode: Bool = false,
                              usenetResolveTimeout: Duration = DebridCoordinator.resolveTimeout,
                              excludingUsenetRoutes: Set<DebridUsenetRoute> = [],
-                             permitsUsenetFallbackCreate: Bool = false) async -> DebridPlaybackRef? {
+                             permitsUsenetFallbackCreate: Bool = false,
+                             usenetWait: TorBoxUsenetWait? = nil) async -> DebridPlaybackRef? {
         let nativeOwner = UsenetLocalResolver.captureNativeOwner()
         return await resolvePlaybackRef(for: stream, episode: episode,
             confirmedCachedHashes: confirmedCachedHashes, confirmedUsenetURLs: confirmedUsenetURLs,
             torBoxCachedUsenetURLs: torBoxCachedUsenetURLs,
             waitForLocalUsenetNode: waitForLocalUsenetNode, usenetResolveTimeout: usenetResolveTimeout,
             excludingUsenetRoutes: excludingUsenetRoutes, nativeOwner: nativeOwner,
-            permitsUsenetFallbackCreate: permitsUsenetFallbackCreate)
+            permitsUsenetFallbackCreate: permitsUsenetFallbackCreate, usenetWait: usenetWait)
     }
 
     /// Provider/cache work stays on this actor. Only immutable authority crosses from the entry.
