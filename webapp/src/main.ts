@@ -27,7 +27,7 @@ import { closeDetail, handleDetailClick, openDetail } from "./views/detail";
 import { handleSettingsClick, renderSettings } from "./views/settings";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
-import { applySettings } from "./lib/settings";
+import { initLocalTheme } from "./lib/localTheme";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
 import { sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
 import { initTvPlatform } from "./lib/tvnav";
@@ -388,7 +388,7 @@ async function start(): Promise<void> {
   if (!app) return;
   normalizeApproveEntry(); // rescue the legacy /approve?c=..&k=.. path form into the hash route (#153)
   adoptWatchPath(location, history); // a shared vortx.tv/watch/... link opens its title page
-  applySettings(); // theme + text size live before first paint (overrides the default :root tokens)
+  initLocalTheme(); // Apply presets and this viewer's local colours before first paint.
   dismissSplash();
   app.innerHTML = APP_SHELL;
   wireGlobalClicks();

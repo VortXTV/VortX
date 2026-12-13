@@ -19,6 +19,7 @@ const aliases: Record<string, string> = {
   "set-sub-size": "font text",
   "set-bg": "dark oled",
   "set-accent": "color colour",
+  "import-theme": "palette color colour file preview apply reset",
   "badge-style": "source badges colours colors tints",
   "source-marks": "custom badges symbols star heart diamond preview rules",
   "set-skip": "seek jump seconds",
@@ -49,7 +50,7 @@ const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"
 
 function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
   if (!key) return "";
-  if (["source-marks", "caption-style", "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"].includes(key)) return "This profile on this browser";
+  if (["import-theme", "source-marks", "caption-style", "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"].includes(key)) return "This profile on this browser";
   if (profile.has(key)) return "This profile";
   if (signedIn && (key === "set-preset" || key === "account-sync")) return "Account and this browser";
   if (signedIn && (shared.has(key) || (accountProfiles && accountOverrides.has(key)))) return "Account";

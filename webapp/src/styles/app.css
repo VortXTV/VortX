@@ -1750,6 +1750,19 @@ input:focus-visible {
   display: flex;
   align-items: center;
 }
+.settings-theme {
+  display: grid;
+  gap: .5rem;
+  width: min(22rem, 72vw);
+  overflow-wrap: anywhere;
+}
+.settings-theme-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+}
+.settings-theme-actions button { white-space: normal; }
+.settings-theme #theme-status { margin: 0; }
 .settings-footer {
   margin: 0;
   padding: 0 0.2rem;
