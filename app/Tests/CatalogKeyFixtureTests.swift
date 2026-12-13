@@ -80,9 +80,11 @@ private enum CatalogKeyFixtureTests {
 
         // Copying another profile's layout writes only the two existing synced fields, through the same store the
         // profile capture reads back, so hidden and order can never land in each other's key.
-        let suite = "vortx.catalog-key-fixture.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suite) else {
-            print("FAIL: a scratch defaults suite could not be opened")
+        // The runner names a scratch defaults file in its own work folder, never the user's preferences.
+        let suite = ProcessInfo.processInfo.environment["CATALOG_KEY_FIXTURE_DEFAULTS"] ?? ""
+        let userPreferences = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences").path
+        guard suite.hasPrefix("/"), !suite.hasPrefix(userPreferences), let defaults = UserDefaults(suiteName: suite) else {
+            print("FAIL: the runner names a private defaults file (CATALOG_KEY_FIXTURE_DEFAULTS)")
             exit(1)
         }
         ProfileDiscoveryPreferencesStore.setHiddenHubCategories(["kept"], in: defaults)

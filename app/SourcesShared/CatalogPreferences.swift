@@ -70,16 +70,6 @@ enum CatalogLayoutContract {
         }.map(\.element)
     }
 
-    /// Another profile's layout, ready to copy: repeated keys dropped (the first copy wins), and a profile that
-    /// never saved a layout reads as the add-on order with nothing hidden.
-    static func copiedLayout(hidden: [String]?, order: [String]?) -> (hidden: [String], order: [String]) {
-        func unique(_ keys: [String]?) -> [String] {
-            var seen = Set<String>()
-            return (keys ?? []).filter { seen.insert($0).inserted }
-        }
-        return (unique(hidden), unique(order))
-    }
-
     /// Each add-on's catalogs together in add-on order; catalogs of an add-on that is gone keep their order last.
     static func groupedByAddon(_ keys: [String], bases: [String]) -> [String] {
         keys.enumerated().sorted { lhs, rhs in
@@ -322,10 +312,9 @@ enum CatalogPrefsStore {
         ProfileDiscoveryPreferencesStore.setCatalogOrder(keys)
         ProfileStore.shared.captureDiscovery()
     }
-    /// Replace the whole Home catalog layout (a copy from another profile) with one profile capture.
-    @MainActor static func setLayout(hidden: [String], order: [String]) {
-        ProfileDiscoveryPreferencesStore.setHiddenCatalogs(hidden)
-        ProfileDiscoveryPreferencesStore.setCatalogOrder(order)
+    /// Make another profile's Home layout this profile's, with one profile capture.
+    @MainActor static func copyLayout(from source: ProfileDiscoveryPreferences?) {
+        ProfileDiscoveryPreferencesStore.copyCatalogLayout(from: source)
         ProfileStore.shared.captureDiscovery()
     }
 }
@@ -788,9 +777,7 @@ struct CatalogManagerView: View {
     /// synced fields change, so every device and the pinned engine already understand the result. The reload
     /// republishes both and widens the board when the copied order promotes a catalog not loaded yet.
     private func copyLayout(from profile: UserProfile) {
-        let layout = CatalogLayoutContract.copiedLayout(hidden: profile.discovery?.hiddenCatalogs,
-                                                        order: profile.discovery?.catalogOrder)
-        CatalogPrefsStore.setLayout(hidden: layout.hidden, order: layout.order)
+        CatalogPrefsStore.copyLayout(from: profile.discovery)
         prefs.reloadFromDefaults()
     }
 

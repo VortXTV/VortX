@@ -11,4 +11,4 @@ xcrun swiftc -parse-as-library -warnings-as-errors -D PORTRAIT_ADAPTIVE_LAYOUT_C
     app/SourcesShared/ContinueWatchingPreferences.swift app/SourcesShared/TabBarPrefs.swift \
     app/Tests/CatalogKeyFixtureTests.swift \
     -o "$work/catalog-key-fixture"
-"$work/catalog-key-fixture"
+CATALOG_KEY_FIXTURE_DEFAULTS="$work/defaults" "$work/catalog-key-fixture"

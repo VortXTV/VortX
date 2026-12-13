@@ -186,8 +186,17 @@ enum ProfileDiscoveryPreferencesStore {
     static func setCatalogOrder(_ keys: [String], in defaults: UserDefaults = .standard) {
         defaults.set(keys, forKey: Key.catalogOrder)
     }
-    /// Make `source`'s Home catalog layout the active one: its hidden catalogs and their order.
-    static func copyCatalogLayout(from source: ProfileDiscoveryPreferences?, to defaults: UserDefaults = .standard) {}
+    /// Make `source`'s Home catalog layout the active one: its hidden catalogs and their order, with repeated
+    /// keys dropped (the first copy wins). A profile that never saved a layout copies as the add-on order with
+    /// nothing hidden. Only these two existing synced fields change; every other discovery choice stays.
+    static func copyCatalogLayout(from source: ProfileDiscoveryPreferences?, to defaults: UserDefaults = .standard) {
+        func unique(_ keys: [String]?) -> [String] {
+            var seen = Set<String>()
+            return (keys ?? []).filter { seen.insert($0).inserted }
+        }
+        setHiddenCatalogs(unique(source?.hiddenCatalogs), in: defaults)
+        setCatalogOrder(unique(source?.catalogOrder), in: defaults)
+    }
     static func hiddenHubCategories(from defaults: UserDefaults = .standard) -> [String] {
         defaults.stringArray(forKey: Key.hiddenHubCategories) ?? []
     }
