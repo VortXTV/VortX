@@ -220,11 +220,14 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             "Limit" to "50",
         ).filter { q.matches(it, allowAbsent = false) }
         if (matches.isEmpty()) return onMiss()
+        val exact = matches.singleOrNull()?.takeIf {
+            it.progressIds?.hasProgressProvider(providerId) == true
+        }
         if (season == null || episode == null) return editions(matches.filter {
             it.type == null || it.type.equals("Movie", true)
-        })
+        }).map { if (exact?.type == "Movie") it.copy(progressTitle = providerId) else it }
         val show = matches.singleOrNull { it.type.equals("Series", true) } ?: return emptyList()
-        return episode(show.id, season, episode)
+        return episode(show.id, season, episode, providerId.takeIf { exact === show })
     }
 
     override suspend fun editionsByTitle(title: String, year: Int?, season: Int?, episode: Int?,
@@ -250,7 +253,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             else episode(match.id, season, episode)
     }
 
-    private suspend fun episode(seriesId: String, season: Int, episode: Int): List<MediaServerHit> {
+    private suspend fun episode(seriesId: String, season: Int, episode: Int, progressTitle: String? = null): List<MediaServerHit> {
         val items = queryItems(
             "ParentId" to seriesId,
             "Recursive" to "true",
@@ -259,7 +262,14 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             "Limit" to "1000",
         ).filter { it.type.equals("Episode", true) }
         val scores = items.groupBy { MediaServerResolve.episodeMatchScore(it.parentIndex, it.index, season, episode) }
-        return editions(scores[2] ?: listOfNotNull(scores[1]?.singleOrNull()))
+        val selected = scores[2] ?: listOfNotNull(scores[1]?.singleOrNull())
+        val exact = selected.singleOrNull()?.takeIf {
+            it.progressSeries == seriesId && it.parentIndex == season && it.index == episode
+        }
+        val hits = editions(selected)
+        if (progressTitle == null || exact == null) return hits
+        return hits.map { it.copy(progressTitle = progressTitle, progressSeries = seriesId,
+            progressSeason = season, progressEpisode = episode) }
     }
 
     private fun editions(items: List<Item>): List<MediaServerHit> {
@@ -347,7 +357,9 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         if (!resp.isSuccess) throw MediaServerProviderException.ProviderError("Server lookup failed.")
         val arr = runCatching { JSONObject(resp.body).getJSONArray("Items") }.getOrNull()
             ?: throw MediaServerProviderException.ProviderError("Invalid server response.")
-        return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::parseItem) }
+        val strict = kind == MediaServerKind.JELLYFIN &&
+            runCatching { com.vortx.android.engine.OHJson.Obj(resp.body.toByteArray()) }.isSuccess
+        return (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let { parseItem(it, strict) } }
     }
 
     private fun authHeaders(): Map<String, String> = config.accessHeaders()
@@ -364,9 +376,11 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val mediaSources: List<JSONObject>,
         val canDownload: Boolean?,
         val etag: String?,
+        val progressIds: JSONObject?,
+        val progressSeries: String?,
     )
 
-    private fun parseItem(o: JSONObject): Item? {
+    private fun parseItem(o: JSONObject, strict: Boolean): Item? {
         val id = (o.opt("Id") as? String)?.takeIf { it == o.serverId("Id") } ?: return null
         val providerIds = o.optJSONObject("ProviderIds")?.let { p ->
             p.keys().asSequence().associateWith { p.optString(it) }
@@ -379,6 +393,8 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             name = o.opt("Name") as? String,
             type = o.opt("Type") as? String,
             parentIndex = o.serverIndex("ParentIndexNumber"),
+            progressIds = if (strict) o.optJSONObject("ProviderIds") else null,
+            progressSeries = if (strict) o.opt("SeriesId") as? String else null,
             index = o.serverIndex("IndexNumber"),
             providerIds = providerIds,
             year = o.serverIndex("ProductionYear"),

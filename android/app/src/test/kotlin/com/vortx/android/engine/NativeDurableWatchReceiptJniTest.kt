@@ -5,7 +5,21 @@ import com.vortx.android.data.DurableWatchedPlaybackReceipt
 import com.vortx.android.data.PlayerResourceReleaseGate
 import com.vortx.android.downloads.WatchedDownloadReclaimRequest
 import com.vortx.android.downloads.DownloadAutoDeleteWatchedAdmission
+import com.vortx.android.mediaserver.JellyfinProvider
+import com.vortx.android.mediaserver.MediaServerConfig
+import com.vortx.android.mediaserver.MediaServerHit
+import com.vortx.android.mediaserver.MediaServerHttp
+import com.vortx.android.mediaserver.MediaServerKind
+import com.vortx.android.mediaserver.MediaServerPlayback
+import com.vortx.android.mediaserver.MediaServerSelection
+import com.vortx.android.model.Episode
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.StreamSource
+import com.vortx.android.player.JellyfinProgressChoice
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.PlayerState
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.sync.SessionOwnerSnapshot
 import java.io.File
@@ -15,6 +29,9 @@ import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.collect
+import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -57,6 +74,147 @@ class NativeDurableWatchReceiptJniTest {
     private fun context(video: String = "movie", series: Boolean = false) = PlaybackContext(
         PlaybackContext.Owner("owner", true), if (series) "series" else video, video, if (series) "series" else "movie",
         if (series) 1 else null, if (series) 2 else null, "Local fixture", null, PlaybackContext.Provenance(null, null, false, null, null))
+    /** Real resolution and native persistence with a single synthetic file, never a live request. */
+    private class CheckedFile(val episode: Episode?) {
+        val duration = 7200000L
+        private val title = "tt123456"
+        private val item = "3".repeat(32)
+        private val series = "4".repeat(32)
+        val user = "1".repeat(32)
+        private val config = MediaServerConfig(MediaServerKind.JELLYFIN, "https://server.invalid", "fixture", user,
+            java.util.UUID.randomUUID(), "Server", emptyList())
+        var reads = 0
+        var played = true
+        var current = true
+        var responseUser = user
+        lateinit var context: PlaybackContext
+        private val calls = MediaServerHttp.client.newBuilder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = error("No DNS for fixture")
+        }).addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("GET", request.method)
+            assertNull(request.body)
+            assertEquals("/Items", request.url.encodedPath)
+            assertEquals(user, request.url.queryParameter("UserId"))
+            assertEquals(item, request.url.queryParameter("Ids"))
+            reads++
+            val data = JSONObject().put("Played", played).put("ItemId", item).put("UserId", responseUser)
+                .put("PlaybackPositionTicks", 0)
+            val source = JSONObject().put("Id", item).put("Size", 5000000).put("RunTimeTicks", duration * 10000)
+            val row = JSONObject().put("Id", item).put("Type", if (episode == null) "Movie" else "Episode")
+                .put("PlayAccess", "Full").put("Etag", "v1").put("UserData", data)
+                .put("MediaSources", JSONArray().put(source))
+            if (episode == null) row.put("ProviderIds", JSONObject().put("Imdb", title))
+            else row.put("SeriesId", series).put("ParentIndexNumber", 1).put("IndexNumber", 2)
+            val body = JSONObject().put("TotalRecordCount", 1).put("Items", JSONArray().put(row))
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("fixture").body(body.toString().toResponseBody()).build()
+        }.build()
+
+        suspend fun play(repo: NativeCatalogRepository): MediaServerPlayback {
+            val file = MediaServerHit(config.kind, item, "Film", if (episode == null) "movie" else "episode",
+                null, 1080, requireNotNull(JellyfinProvider(config).streamUrl(item, item, null)), config.id,
+                config.displayName, 5000000L, null, mediaSourceId = item, editionId = item, partId = item,
+                mediaSourceCount = 1, durationMs = duration, itemVersion = "v1", progressTitle = title,
+                progressSeries = episode?.let { series }, progressSeason = episode?.season, progressEpisode = episode?.episode)
+            val selection = MediaServerSelection(config, file, { current }, { error("No playback refusal") }, calls)
+            val detail = MetaDetail(title, if (episode == null) MediaType.MOVIE else MediaType.SERIES,
+                "Film", videos = listOfNotNull(episode))
+            var rows = emptyList<StreamSource>()
+            repo.mediaServerStreams(detail, episode?.id) { _, _, _, _, _ -> listOf(selection) }
+                .collect { rows = it.groups.flatMap { group -> group.streams } }
+            val playable = repo.resolveExplicitPick(rows.single { it.isMediaServer }, episode).getOrThrow()
+            context = requireNotNull(playable.playbackContext)
+            return playable.playbackLease as MediaServerPlayback
+        }
+    }
+
+    @Test fun onlyConfirmedFreshJellyfinImportsChangeHistoryAndNeverIssueReclaim() = runBlocking {
+        for (episode in listOf(null, Episode("tt123456:1:2", "Two", 1, 2))) {
+            val store = Store()
+            open(store).use { session ->
+                val repo = NativeCatalogRepository(editionResume = EditionFixture().gate { false }) { session }
+                val server = CheckedFile(episode)
+                server.play(repo).use { lease ->
+                    val context = server.context
+                    val token = repo.beginPlaybackSession(context, repo.continueWatchingOwner()).getOrThrow()
+                    repo.reportProgress(token, 600000, server.duration).getOrThrow()
+                    val state = PlayerState(positionMs = 600000, durationMs = server.duration,
+                        startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+                    val menu = JellyfinProgressChoice(lease, { state }, { { true } }, { error("No seek") }, context, repo)
+                    suspend fun read() = coroutineScope {
+                        menu.dismiss()
+                        assertTrue(menu.check(this))
+                    }
+                    suspend fun confirm() = coroutineScope {
+                        val preview = checkNotNull(menu.preview())
+                        menu.reviewImport(preview)
+                        repeat(2) { menu.confirmImport(this, preview) }
+                    }
+                    val prior = checkNotNull(store.value)
+                    read()
+                    val offer = checkNotNull(menu.preview())
+                    assertTrue(offer.exactTitle)
+                    val local = checkNotNull(menu.localReview(offer))
+                    assertEquals(600000L, local.positionMs)
+                    assertFalse(local.watched)
+                    menu.confirmImport(this, offer)
+                    assertEquals(JellyfinProgressChoice.Import.OFFER, menu.importState)
+                    assertEquals(1, server.reads)
+                    assertEquals(prior, store.value)
+                    server.played = false
+                    confirm()
+                    assertEquals(JellyfinProgressChoice.Import.UNCONFIRMED, menu.importState)
+                    assertEquals(2, server.reads)
+                    assertEquals(prior, store.value)
+                    server.played = true
+                    read()
+                    server.responseUser = "2".repeat(32)
+                    confirm()
+                    assertEquals(JellyfinProgressChoice.Import.UNCONFIRMED, menu.importState)
+                    assertEquals(prior, store.value)
+                    server.responseUser = server.user
+                    read()
+                    repo.reportProgress(token, 655000, server.duration).getOrThrow()
+                    val changed = checkNotNull(store.value)
+                    confirm()
+                    assertEquals(JellyfinProgressChoice.Import.UNCONFIRMED, menu.importState)
+                    assertEquals(changed, store.value)
+                    read()
+                    val calls = server.reads
+                    confirm()
+                    assertEquals(calls + 1, server.reads)
+                    assertEquals(JellyfinProgressChoice.Import.SAVED, menu.importState)
+                    val committed = checkNotNull(store.value)
+                    assertNotEquals(changed, committed)
+                    val after = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "owner"))
+                    assertEquals(1, after.getJSONArray("history").length())
+                    assertEquals(0, after.getJSONArray("continueWatching").length())
+                    if (episode != null) assertEquals(episode.id,
+                        after.getJSONObject("watchedVideoIdsByTitle").getJSONArray(context.contentId).getString(0))
+                    else assertEquals(1, after.getJSONObject("watchedTitles").getInt(context.contentId))
+                    read()
+                    assertTrue(checkNotNull(menu.localReview(checkNotNull(menu.preview()))).watched)
+                    val count = server.reads
+                    confirm()
+                    assertEquals(count, server.reads)
+                    assertEquals(JellyfinProgressChoice.Import.OFFER, menu.importState)
+                    repo.reportProgress(token, 700000, server.duration).getOrThrow()
+                    assertNull(repo.endPlaybackSessionWithDurableWatchReceipt(token, 710000, server.duration).getOrThrow())
+                    assertEquals(committed, store.value)
+                    val next = repo.beginPlaybackSession(context, repo.continueWatchingOwner()).getOrThrow()
+                    repo.reportProgress(next, 900000, server.duration).getOrThrow()
+                    assertNotEquals(committed, store.value)
+                    val proof = requireNotNull(repo.reviewJellyfinWatch(lease, context, server.duration) { true })
+                    assertNotEquals(token, proof.token)
+                    assertNull(repo.reviewJellyfinWatch(lease, context.copy(), server.duration) { true })
+                    server.current = false
+                    assertNull(repo.reviewJellyfinWatch(lease, context, server.duration) { true })
+                }
+            }
+        }
+    }
+
     private suspend fun finish(repository: NativeCatalogRepository, context: PlaybackContext = context(), position: Long = 95_000): DurableWatchedPlaybackReceipt? {
         val token = repository.beginPlaybackSession(context, repository.continueWatchingOwner()).getOrThrow()
         return repository.endPlaybackSessionWithDurableWatchReceipt(token, position, 100_000).getOrThrow()

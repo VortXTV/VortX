@@ -1,6 +1,7 @@
 package com.vortx.android.mediaserver
 
 import android.net.Uri
+import com.vortx.android.model.PlaybackContext
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
@@ -54,6 +55,13 @@ internal class MediaServerPlayback(
     internal val segmentReader: ServerSegmentReader? = null,
     private val progressTarget: JellyfinProgressTarget? = null,
 ) : AutoCloseable {
+    // Only a foreground resolution pairs a history context with this specific mounted file.
+    @Volatile private var historyContext: PlaybackContext? = null
+    internal fun bindProgress(context: PlaybackContext) {
+        if (progressTarget?.matchesContext(context) == true && historyContext == null) historyContext = context
+    }
+    internal fun ownsProgress(context: PlaybackContext) = historyContext === context
+
     internal fun canCheckProgress(durationMs: Long) = kind == MediaServerKind.JELLYFIN &&
         editionHandle != null && authorization != null && progressTarget?.matchesDuration(durationMs) == true && active()
 

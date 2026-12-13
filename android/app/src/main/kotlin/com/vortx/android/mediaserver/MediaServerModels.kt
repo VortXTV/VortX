@@ -76,6 +76,11 @@ data class MediaServerHit(
     val canDownload: Boolean? = null,
     val itemVersion: String? = null,
     val durationTicks: Long? = null, // 100 ns units for exact file-rate filters
+    // Transient only. A playable name match is insufficient to reconcile two histories.
+    internal val progressTitle: String? = null,
+    internal val progressSeries: String? = null,
+    internal val progressSeason: Int? = null,
+    internal val progressEpisode: Int? = null,
 ) {
     override fun toString() = "MediaServerHit($kind)"
 }

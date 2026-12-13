@@ -3102,15 +3102,47 @@ fun PlayerScreen(
         serverLease?.let { lease ->
             JellyfinProgressChoice(lease, playback = { jellyfinPlayback(lease) }, captureSource = {
                 val witness = sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)
-                if (witness == null || jellyfinPlayback(lease) == null) null else {
-                    { witness() && engineHolder.get() === engine && originalPlaybackOwner?.isActive == true }
+                val duration = jellyfinPlayback(lease)?.durationMs
+                val reader = engine as? ExoPlayerEngine
+                val load = reader?.captureServerLoad(lease)
+                val lifecycle = lifecycleOwner.lifecycle.currentStateFlow
+                if (witness == null || duration == null || reader == null || load == null) null else {
+                    {
+                        val phase = partySession?.state?.value?.phase
+                        val cast = castManager.state.value
+                        witness() && load() && engineHolder.get() === reader && originalPlaybackOwner?.isActive == true &&
+                            lifecycle.value.isAtLeast(Lifecycle.State.RESUMED) && !(cast.isConnected && cast.owner == castOwner) &&
+                            phase != WatchPartyClientSession.UiState.Phase.CONNECTED &&
+                            phase != WatchPartyClientSession.UiState.Phase.CONNECTING &&
+                            reader.state.value.let { it.durationMs == duration && it.admitsProgressChoice() }
+                    }
                 }
             }, seek = { target ->
                 if (jellyfinPlayback(lease) != null && lease.active()) {
                     showControls()
                     seekLocalTo(target)
                 }
-            })
+            }, context = currentPlayable.playbackContext,
+                repository = subtitleApplication?.catalogRepository as? com.vortx.android.engine.NativeCatalogRepository)
+        }
+    }
+
+    if (jellyfinProgress != null) DisposableEffect(jellyfinProgress, lifecycleOwner, hostActivity) {
+        fun retire() {
+            jellyfinProgress.dismiss()
+            if (controlSheet.value == ControlSheet.JELLYFIN_PROGRESS) controlSheet.value = ControlSheet.NONE
+        }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) retire() }
+        val host = hostActivity as? androidx.activity.ComponentActivity
+        val listener = androidx.core.util.Consumer<androidx.core.app.PictureInPictureModeChangedInfo> {
+            if (it.isInPictureInPictureMode) retire()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        host?.addOnPictureInPictureModeChangedListener(listener)
+        onDispose {
+            jellyfinProgress.dismiss()
+            host?.removeOnPictureInPictureModeChangedListener(listener)
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
