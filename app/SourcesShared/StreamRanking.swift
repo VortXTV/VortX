@@ -1567,7 +1567,7 @@ enum StreamRanking {
         // Source / encode
         if t.contains("remux") { tags.append("Remux") }
         else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-        else if t.contains("web") { tags.append("WEB") }
+        else if boundedMatch(t, webClass) { tags.append("WEB") }
         // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so they're additive
         // rather than exclusive, mirrors Stremio's "HDR10 | DV | HDR" line.
         // The DV tag uses the display test, not the router's wide `isDolbyVision`, so a bare profile token
@@ -1585,13 +1585,15 @@ enum StreamRanking {
         else if t.contains("eac3") || t.contains("e-ac3") || t.contains("ddp") || t.contains("dd+") { tags.append("DD+") }
         // "DD5.1": the channel digits right after DD defeat a word boundary, so DD is bounded by hand.
         else if t.contains("ac3") || matches(t, #"(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))"#) { tags.append("DD") }
-        else if t.contains("aac") { tags.append("AAC") }
+        // No letter on either side: "AAC2.0" and "HE-AAC" read AAC, a name such as Isaac does not.
+        else if matches(t, #"(?<![a-z])aac(?![a-z])"#) { tags.append("AAC") }
         // Channel layout. Bounded so a size ("17.1 GB", "7.1 GB") or "p7.1080p" is not read as channels.
         if matches(t, #"(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("7.1") }
         else if matches(t, #"(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("5.1") }
         // Video codec
         if t.contains("hevc") || t.contains("x265") || t.contains("h265") || t.contains("h.265") { tags.append("HEVC") }
-        else if t.contains("av1") { tags.append("AV1") }
+        // A whole token, as ranking and Hide AV1 read it: "SVT-AV1" is AV1, the dav1d decoder's name is not.
+        else if boundedMatch(t, "av1") { tags.append("AV1") }
         else if t.contains("x264") || t.contains("h264") || t.contains("h.264") || boundedMatch(t, "avc") {
             tags.append("H.264")
         }
@@ -1602,6 +1604,9 @@ enum StreamRanking {
         if let junk = junkClass(t) { tags.append(junk) }
         return tags
     }
+
+    /// WEB, WEB-DL, WEBRip, WEBHD or WEBCap as a whole token, so a name such as Webster is not a WEB release.
+    private static let webClass = #"web[ .\-_]?(dl|rip|hd|cap)?"#
 
     /// The parsed file size ("12.4 GB" / "850 MB"), or nil when the add-on didn't advertise one.
     static func sizeText(_ s: CoreStream) -> String? {
@@ -1824,7 +1829,7 @@ enum StreamRanking {
         else if t.contains("hdr") { tags.append("HDR") }
         if t.contains("remux") { tags.append("Remux") }
         else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
-        else if boundedMatch(t, #"web[ .\-_]?(dl|rip)?"#) { tags.append("WEB") }
+        else if boundedMatch(t, webClass) { tags.append("WEB") }
         return tags.joined(separator: " · ")
     }
 

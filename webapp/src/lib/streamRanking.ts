@@ -467,7 +467,7 @@ export function watchLabel(s: Stream): string {
   else if (t.includes("hdr")) tags.push("HDR");
   if (t.includes("remux")) tags.push("Remux");
   else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-  else if (bounded(t, "web[ .\\-_]?(dl|rip)?")) tags.push("WEB");
+  else if (WEB_CLASS_RE.test(t)) tags.push("WEB");
   return tags.join(" · ");
 }
 
@@ -588,6 +588,12 @@ const DOLBY_DIGITAL_RE = /(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))/;
 const CHANNELS_7_1_RE = /(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
 const CHANNELS_5_1_RE = /(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
 const AVC_RE = boundedPattern("avc");
+/** WEB, WEB-DL, WEBRip, WEBHD or WEBCap as a whole token, so a name such as Webster is not a WEB release. */
+const WEB_CLASS_RE = boundedPattern(String.raw`web[ .\-_]?(dl|rip|hd|cap)?`);
+/** No letter on either side: "AAC2.0" and "HE-AAC" read AAC, a name such as Isaac does not. */
+const AAC_RE = /(?<![a-z])aac(?![a-z])/;
+/** A whole token, as the Hide AV1 filter reads it: "SVT-AV1" is AV1, the dav1d decoder's name is not. */
+const AV1_RE = boundedPattern("av1");
 
 function audioFormatTag(t: string): string | null {
   if (t.includes("atmos")) return "Atmos";
@@ -597,7 +603,7 @@ function audioFormatTag(t: string): string | null {
   if (t.includes("dts")) return "DTS";
   if (t.includes("eac3") || t.includes("e-ac3") || t.includes("ddp") || t.includes("dd+")) return "DD+";
   if (t.includes("ac3") || DOLBY_DIGITAL_RE.test(t)) return "DD";
-  if (t.includes("aac")) return "AAC";
+  if (AAC_RE.test(t)) return "AAC";
   return null;
 }
 
@@ -609,7 +615,7 @@ function channelTag(t: string): string | null {
 
 function videoCodecTag(t: string): string | null {
   if (t.includes("hevc") || t.includes("x265") || t.includes("h265") || t.includes("h.265")) return "HEVC";
-  if (t.includes("av1")) return "AV1";
+  if (AV1_RE.test(t)) return "AV1";
   if (t.includes("x264") || t.includes("h264") || t.includes("h.264") || AVC_RE.test(t)) return "H.264";
   return null;
 }
@@ -654,7 +660,7 @@ function flavorTagsIn(s: Stream, t: string): string[] {
   const tags: string[] = [];
   if (t.includes("remux")) tags.push("Remux");
   else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-  else if (t.includes("web")) tags.push("WEB");
+  else if (WEB_CLASS_RE.test(t)) tags.push("WEB");
   // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so DV is additive.
   if (isDolbyVisionDisplay(t)) tags.push("DV");
   if (t.includes("hdr10+") || t.includes("hdr10plus") || HDR10_PLUS_SHORT_RE.test(t)) tags.push("HDR10+");
