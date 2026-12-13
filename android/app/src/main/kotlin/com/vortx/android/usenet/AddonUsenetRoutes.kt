@@ -35,6 +35,7 @@ internal class AddonUsenetSelection(
     val slot: String,
     val routes: AddonUsenetRoutes,
     val current: () -> Boolean,
+    val replacingDamagedRecord: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<AddonUsenetSelection>
     fun admitsCloud() = routes.torBox && current()
@@ -66,10 +67,26 @@ internal class AddonUsenetStore(
         return AddonUsenetSelection(slot, routes, witness(slot))
     }
 
+    // Only an explicit edit can replace malformed bytes. An I/O failure is never consent to reset.
+    private fun damaged(slot: String) = try { AddonUsenetRoutes.decode(read(slot)) == null }
+        catch (_: Exception) { false }
+
+    @Synchronized fun edit(slot: String): AddonUsenetSelection? {
+        capture(slot)?.let { return it }
+        if (!damaged(slot)) return null
+        return AddonUsenetSelection(slot, AddonUsenetRoutes(false, false, false), witness(slot),
+            replacingDamagedRecord = true)
+    }
+
     @Synchronized fun save(expected: AddonUsenetSelection, routes: AddonUsenetRoutes): Boolean {
         val slot = expected.slot
-        if (!expected.current() || capture(slot)?.routes != expected.routes) return false
-        if (slot !in uncertain && expected.routes == routes) return true
+        if (!expected.current()) return false
+        if (expected.replacingDamagedRecord) {
+            if (!damaged(slot)) return false
+        } else {
+            if (capture(slot)?.routes != expected.routes) return false
+            if (slot !in uncertain && expected.routes == routes) return true
+        }
         // A failed write can still mutate storage. Bar this slot until an explicit, verified retry.
         generations.remove(slot)
         uncertain.add(slot)
@@ -103,8 +120,8 @@ internal class AddonUsenetStore(
                     !Files.isDirectory(file.parent, LinkOption.NOFOLLOW_LINKS) -> error("Route directory unavailable")
                     Files.notExists(file, LinkOption.NOFOLLOW_LINKS) -> null
                     else -> {
-                        check(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) == 3L)
-                        Files.readAllBytes(file).toString(Charsets.US_ASCII)
+                        check(Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+                        if (Files.size(file) != 3L) "" else Files.readAllBytes(file).toString(Charsets.US_ASCII)
                     }
                 }
             }) { slot, value ->

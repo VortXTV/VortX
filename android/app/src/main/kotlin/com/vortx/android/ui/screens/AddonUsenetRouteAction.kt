@@ -52,7 +52,7 @@ internal fun AddonUsenetRouteAction(viewModel: AddonsViewModel, addon: Installed
                 val read = withContext(Dispatchers.IO) {
                     var captured: AddonUsenetSelection? = null
                     val accepted = viewModel.withUsenetRouteSlot(snapshot, addon) { key ->
-                        captured = store.capture(key)
+                        captured = store.edit(key)
                         captured != null
                     }
                     captured.takeIf { accepted }
@@ -71,7 +71,7 @@ internal fun AddonUsenetRouteAction(viewModel: AddonsViewModel, addon: Installed
         AlertDialog(
             onDismissRequest = { error = false },
             title = { Text("Usenet settings unavailable") },
-            text = { Text("Reopen this add-on and save the routes again. If saving failed, all routes stay off for this session until you retry.") },
+            text = { Text("Check device storage and reopen this add-on. If saving failed, all routes stay off for this session until you retry.") },
             confirmButton = { TextButton(onClick = { error = false }) { Text("Close") } },
         )
         return
@@ -83,6 +83,9 @@ internal fun AddonUsenetRouteAction(viewModel: AddonsViewModel, addon: Installed
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("For NZB links from this add-on, on this device and profile. Changing its URL creates a separate setting.")
+                if (selected.replacingDamagedRecord) {
+                    Text("The saved settings are damaged. All routes are off. Save to replace these settings or cancel to leave them unchanged.")
+                }
                 RouteToggle("Add-on servers", draft.addon, !saving) { draft = draft.copy(addon = it) }
                 RouteToggle("My saved servers and backups", draft.saved, !saving) { draft = draft.copy(saved = it) }
                 RouteToggle("TorBox", draft.torBox, !saving) { draft = draft.copy(torBox = it) }
