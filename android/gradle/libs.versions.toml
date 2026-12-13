@@ -1,10 +1,10 @@
 # One Android version catalog for both app flavors and :mpv-seam.
 # Coordinated stable candidate: AGP built-in Kotlin + matching Compose compiler plugin.
-# Gradle 9.9.4 is the first release that fixes GHSA-3cfg-jpcr-gfp3 and GHSA-586q-8676-p43g (both
-# critical). It is newer than KGP 2.4.21's fully-tested Gradle maximum (9.7.0; no released KGP is
-# tested past 9.8.1), and AGP 9.5.3 is newer than KGP's fully-tested AGP maximum (9.3.1), so the
-# hosted composition gate is required.
-# compileSdk 37 satisfies current Core/Lifecycle AAR metadata; targetSdk 36 / minSdk 26 stay fixed.
+# Keep Gradle 9.9.4 or newer for GHSA-3cfg-jpcr-gfp3 and GHSA-586q-8676-p43g.
+# AGP 9.5.3 uses built-in Kotlin. The Compose plugin selects KGP 2.5.0 on its classpath.
+# KGP's published Gradle 9.6 variant does not certify this Gradle and AGP combination.
+# Keep the hosted composition gate for both variants.
+# Compile against API 37.2 for Compose. Keep targetSdk 36 and minSdk 26 fixed.
 # Media3 1.11.1 is already selected independently; this wave does not change it.
 # The libmpv AAR is still full-only. Updating the source-built seam's NDK does not rebuild its
 # precompiled FFmpeg/mbedTLS payload. Security Crypto 1.1.0 is deprecated but remains the latest
@@ -16,8 +16,8 @@
 
 [versions]
 agp = "9.5.3"
-kotlin = "2.4.21"
-composeBom = "2026.09.00"
+kotlin = "2.5.0"
+composeBom = "2026.12.00"
 activityCompose = "1.13.0"
 coreKtx = "1.19.1"
 coreSplashscreen = "1.2.0"
@@ -28,7 +28,7 @@ securityCrypto = "1.1.0"
 tink = "1.24.0"
 tvMaterial = "1.1.0"
 tvProvider = "1.1.0"
-coil = "3.6.3"
+coil = "3.7.0"
 work = "2.12.0"
 okhttp = "5.5.1"
 smbj = "0.15.0"
