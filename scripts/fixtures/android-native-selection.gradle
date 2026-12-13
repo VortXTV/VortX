@@ -1,30 +1,68 @@
 // Inspect the real configured Android model and Cargo task without compiling or assembling.
 gradle.projectsEvaluated {
     def app = gradle.rootProject.project(':app')
-    app.tasks.register('verifyNativeSelectionFixture') {
-        doLast {
-            def android = app.extensions.getByName('android')
-            assert !android.defaultConfig.buildConfigFields.containsKey('NATIVE_ENGINE_ENABLED'):
-                'Removed engine-selection BuildConfig field returned'
-            assert app.tasks.findByName('cargoNdkBuild') == null:
-                'Removed legacy engine producer returned'
+    def verifySelection = {
+        def android = app.extensions.getByName('android')
+        assert !android.defaultConfig.buildConfigFields.containsKey('NATIVE_ENGINE_ENABLED'):
+            'Removed engine-selection BuildConfig field returned'
+        assert app.tasks.findByName('cargoNdkBuild') == null:
+            'Removed legacy engine producer returned'
 
-            def cargo = app.tasks.named('cargoNdkBuildVortxFfi').get().commandLine
-            def featureIndex = cargo.indexOf('--features')
-            assert featureIndex >= 0 && featureIndex + 1 < cargo.size(): 'Cargo features are missing'
-            def features = cargo[featureIndex + 1]
-            assert features == 'jni,server,resource-host': "Cargo features mismatch: ${features}"
-            assert cargo.contains('--locked'): 'Native dependency resolution must stay locked'
-            assert cargo.contains('--no-default-features'): 'Native feature set must stay explicit'
-
-            ['Full', 'Play'].each { flavor ->
-                def merge = app.tasks.named("merge${flavor}DebugJniLibFolders").get()
-                def dependencies = merge.taskDependencies.getDependencies(merge)*.name
-                assert dependencies.contains('cargoNdkBuildVortxFfi'): 'Native VortX task is missing'
-                assert !dependencies.contains('cargoNdkBuild'):
-                    "${flavor} retained a legacy producer: ${dependencies}"
+        def producer = app.tasks.named('cargoNdkBuildVortxFfi').get()
+        def cargo = producer.commandLine
+        def featureIndex = cargo.indexOf('--features')
+        assert featureIndex >= 0 && featureIndex + 1 < cargo.size(): 'Cargo features are missing'
+        def features = cargo[featureIndex + 1]
+        assert features == 'jni,server,resource-host': "Cargo features mismatch: ${features}"
+        assert cargo.contains('--locked'): 'Native dependency resolution must stay locked'
+        assert cargo.contains('--no-default-features'): 'Native feature set must stay explicit'
+        assert cargo.contains('--release') && cargo[cargo.indexOf('--platform') + 1] == '26'
+        assert cargo[cargo.indexOf('-p') + 1] == 'vortx-ffi'
+        assert cargo.findAll { it == '-t' }.size() == 3
+        assert ['arm64-v8a', 'armeabi-v7a', 'x86_64'].every { cargo.contains(it) }
+        if (gradle.startParameter.dryRun) {
+            def expected = System.getenv('FIXTURE_EXPECTED_RUSTFLAGS')
+            assert expected
+            def engine = new File(System.getenv('VORTX_ENGINE_CORE_DIR'))
+            assert producer.workingDir == engine
+            def output = new File(cargo[cargo.indexOf('-o') + 1])
+            if (app.findProperty('vortx.engine.recipe') == '1') {
+                assert !producer.environment.containsKey('CARGO_ENCODED_RUSTFLAGS')
+                assert !producer.environment.containsKey('FIXTURE_PRIVATE_SENTINEL')
+                assert producer.environment['CARGO_NET_OFFLINE'] == 'true'
+                assert producer.environment['RUSTUP_AUTO_INSTALL'] == '0'
+                assert producer.environment['CARGO_BUILD_JOBS'] == '1'
+                assert output.name == 'cargo-jni'
+                assert output.parentFile.parentFile == app.layout.buildDirectory.dir('contributor-engine').get().asFile
+                assert producer.environment['CARGO_TARGET_DIR'] == new File(output.parentFile, 'target').absolutePath
+                assert producer.environment['RUSTFLAGS'] == expected + ' --remap-path-prefix=' +
+                    producer.environment['CARGO_TARGET_DIR'] + '=/vortx-build': 'cargo-ndk task carries recipe rustflags'
+                assert !output.parentFile.exists(): 'recipe cannot reuse a previous build or stage during configuration'
+            } else {
+                assert producer.environment['RUSTFLAGS'] == expected
+                assert output == app.file('src/main/jniLibs')
+                assert producer.environment['CARGO_TARGET_DIR'] == new File(engine, 'target-andx').absolutePath
             }
-            println "native-selection: native-only, features=${features}, legacy=false"
         }
+
+        ['Full', 'Play'].each { flavor ->
+            def merge = app.tasks.named("merge${flavor}DebugJniLibFolders").get()
+            def dependencies = merge.taskDependencies.getDependencies(merge)*.name
+            assert dependencies.contains('cargoNdkBuildVortxFfi'): 'Native VortX task is missing'
+            assert !dependencies.contains('cargoNdkBuild'):
+                "${flavor} retained a legacy producer: ${dependencies}"
+        }
+        println "native-selection: native-only, features=${features}, legacy=false"
+    }
+    if (gradle.startParameter.dryRun) {
+        verifySelection()
+    } else {
+        app.tasks.register('verifyNativeSelectionFixture') { doLast { verifySelection() } }
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    if (!gradle.startParameter.dryRun && graph.hasTask(':app:cargoNdkBuildVortxFfi')) {
+        throw new GradleException('This fixture may inspect but never execute cargo-ndk')
     }
 }
