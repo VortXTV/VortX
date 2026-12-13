@@ -521,8 +521,18 @@ class NativeAccountSyncTest {
             // Controlled equal-plaintext encrypted-file replacement, not a natural device repro.
             // It keeps original scalar identity while forcing the REAL Session CAS uncertainty.
             val scope = session.scope
-            fixture.disk.commit(scope, checkNotNull(fixture.disk.captureCheckpoint(scope).plaintext))
-            assertTrue(runCatching { session.dispatch(emptyList(), session.read().owner, progressOnly = true) }.isFailure)
+            val sent = session.rawHostPreferences()
+            val originalFile = fixture.disk.captureCheckpoint(scope)
+            val attempts = fixture.checkpointAttempts
+            try {
+                fixture.disk.commit(scope, checkNotNull(originalFile.plaintext))
+                val replaced = fixture.disk.captureCheckpoint(scope)
+                assertEquals(originalFile.plaintext, replaced.plaintext)
+                val failure = runCatching { session.acknowledgeRawHostDocument(sent) { true } }.exceptionOrNull()
+                assertEquals("Native checkpoint changed", failure?.message)
+                assertEquals(attempts, fixture.checkpointAttempts)
+                fixture.disk.requireCurrentCheckpoint(scope, replaced)
+            } finally { sent.fill(0) }
             assertTrue(session.requiresRecovery())
             assertTrue(currency.isCurrent()) // Deliberately not cached health.
             assertNull(currency.withCurrentSession { fail("Recovering Session admitted") })
@@ -571,6 +581,7 @@ class NativeAccountSyncTest {
             }
             val opening = fixture.runtime.captureXperienceProfile().getOrThrow()
             val old = com.vortx.android.xperience.XperienceImportNamespace.read(append.field, opening.registers().getValue(append.field))
+            assertArrayEquals(event, old.register())
             val changed = fixture.runtime.writeXperience(opening.target,
                 old.replacement(document("Pending A", "2.0"), old.label, old.bindings)).getOrThrow()
             val pendingA = changed.registers().getValue(append.field)

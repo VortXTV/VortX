@@ -1,5 +1,6 @@
 package com.vortx.android.xperience
 
+import com.vortx.android.engine.NativeRawHostPreferences
 import com.vortx.android.engine.OHJson
 import java.io.ByteArrayOutputStream
 import java.util.UUID
@@ -103,7 +104,7 @@ internal object XperienceImportNamespace {
                 val index = SliceIndex(stable, XperienceImportNamespace.MAX_INDEX_WORKSPACE_BYTES, retainedBudget)
                 val registerFields = index.rootObjectFields()
                 if (registerFields.keys != setOf("clock", "actor", "value")) XperienceImportNamespace.invalid()
-                val clock = index.long(registerFields.getValue("clock"), 20) ?: XperienceImportNamespace.invalid()
+                val clock = index.clock(registerFields.getValue("clock")) ?: XperienceImportNamespace.invalid()
                 if (clock !in 0..XperienceImportNamespace.MAX_CLOCK) XperienceImportNamespace.invalid()
                 val actor = index.text(registerFields.getValue("actor"), 256) ?: XperienceImportNamespace.invalid()
                 if (XperienceImportNamespace.canonicalUUID(actor) == null) XperienceImportNamespace.invalid()
@@ -205,12 +206,22 @@ internal object XperienceImportNamespace {
             return runCatching { OHJson.text(raw.copyOfRange(member.start, member.end)) }.getOrNull()
         }
 
-        fun long(member: Member?, maxTokenBytes: Int = 20): Long? {
+        // Only host clocks allow integral decimal/exponent spellings. Preserve the unsigned
+        // register boundary even for negative zero, which the shared numeric reader maps to zero.
+        fun clock(member: Member): Long? {
+            if (raw[member.start] == '-'.code.toByte()) return null
+            return number(member, 20, NativeRawHostPreferences::exactClock)
+        }
+
+        fun long(member: Member?, maxTokenBytes: Int = 20): Long? =
+            number(member, maxTokenBytes, OHJson::integer)
+
+        private fun number(member: Member?, maxTokenBytes: Int, decode: (ByteArray) -> Long): Long? {
             if (member == null) return null
             val size = member.end - member.start
             if (size > maxTokenBytes) return null
             reserve(8L * size + 64L)
-            return runCatching { OHJson.integer(raw.copyOfRange(member.start, member.end)) }.getOrNull()
+            return runCatching { decode(raw.copyOfRange(member.start, member.end)) }.getOrNull()
         }
 
         fun isNull(member: Member): Boolean = member.end - member.start == 4 &&
