@@ -991,6 +991,49 @@ class NativeNzbSourcesTest {
         }
     }
 
+    @Test fun downloadAndPlaybackDoNotSupersedeEachOtherButBothRetireWithTheirSource() = runBlocking {
+        for (retire in listOf(false, true)) {
+            val entered = Channel<() -> Boolean>(Channel.UNLIMITED)
+            val release = CompletableDeferred<Unit>()
+            val closed = AtomicInteger()
+            val resolver = object : NativePlaybackResolver {
+                override suspend fun resolve(source: StreamSource, episode: Episode?): Playable = error("missing admission")
+                override suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
+                    playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
+                    assertFalse(permitsUsenetFallbackCreate)
+                    entered.send(isCurrent)
+                    release.await()
+                    return Playable(source.url!!, source.title, playbackLease = AutoCloseable { closed.incrementAndGet() })
+                }
+            }
+            open().use { session ->
+                val repo = NativeCatalogRepository(playbackResolver = resolver, sessionProvider = { session })
+                val source = repo.streams(MediaType.SERIES, "tt123456", "tt123456:1:2").getOrThrow().single().streams.single()
+                withTimeout(5_000) {
+                    val play = async { repo.resolve(source) }
+                    val playing = entered.receive()
+                    val file = async { repo.resolveForDownload(source) }
+                    val saving = entered.receive()
+                    assertTrue(playing() && saving())
+                    val nextPlay = async { repo.resolve(source) }
+                    val replacement = entered.receive()
+                    assertFalse(playing())
+                    assertTrue(saving() && replacement())
+                    if (retire) repo.streams(MediaType.SERIES, "tt123456", "tt123456:1:2", forceRefresh = true).getOrThrow()
+                    assertEquals(!retire, saving())
+                    assertEquals(!retire, replacement())
+                    release.complete(Unit)
+                    assertTrue(play.await().isFailure)
+                    for (result in listOf(file.await(), nextPlay.await())) {
+                        assertEquals(!retire, result.isSuccess)
+                        result.getOrNull()?.playbackLease?.close()
+                    }
+                    assertEquals(3, closed.get())
+                }
+            }
+        }
+    }
+
     @Test fun preparationProbeRetiresForProfileAccountSourceAndNewerResolveBeforeAwaitCompletes() = runBlocking {
         for (retirement in listOf("profile", "account", "source", "resolve")) {
             val entered = CompletableDeferred<() -> Boolean>(); val unblock = CompletableDeferred<Unit>()

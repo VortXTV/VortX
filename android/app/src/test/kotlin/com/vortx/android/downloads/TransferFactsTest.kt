@@ -228,7 +228,10 @@ class TransferFactsTest {
         }
         val download = read("ui/viewmodel/DetailViewModel").substringAfter("fun download(source: StreamSource)")
             .substringBefore("private fun downloadNoticeFor(")
-        assertTrue(download.contains("resolveForOwner(source, episode, actionOwner)"))
+        assertTrue(download.contains("resolveForOwner(source, episode, actionOwner, download = true)"))
+        assertTrue(read("ui/viewmodel/DetailViewModel").contains("if (download) repo.resolveForDownload(source, episode)"))
+        assertTrue(read("engine/NativeCatalogRepository").contains(
+            "resolveForeground(source, episode, permitsUsenetFallbackCreate = false, download = true)"))
         assertFalse(download.contains("withProviderPlay") || download.contains("resolvePlaybackChoice"))
         val line = read("ui/components/TransferStatus").substringAfter("fun activeDownloadLine(")
         assertTrue(line.contains("Peer stats unavailable"))
