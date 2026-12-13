@@ -29,6 +29,28 @@ class NzbIndexerClientCapsTest {
     private val bodies = fixture.getJSONObject("bodies")
     private val defaults = fixture.getJSONObject("defaults")
 
+    @Test fun untrustedExtensionsAndContradictoryDeclarationsCannotEnableOverrides() {
+        val xml = """<caps><extension><search available="yes" supportedParams="q"/></extension>
+            <searching xmlns:other="https://example.invalid"><other:tv-search available="yes" supportedParams="imdbid,season,ep"/>
+            <movie-search available="no"/><movie-search available="yes" supportedParams="imdbid"/>
+            </searching></caps>"""
+        val caps = NzbIndexerClient().parseCaps(xml.toByteArray()) as NzbIndexerClient.CapsResponse.Caps
+        assertEquals(NzbSearchSupport(), caps.capabilities.support)
+    }
+
+    @Test fun testDoesNotSendAfterTheSavedRevisionChanges() = runBlocking {
+        var requests = 0
+        val test = NzbIndexerConnectionTest(transport = { _, _ ->
+            requests++
+            NzbTestReply.Http(200, bodies.getString("capsBoth").toByteArray())
+        })
+        repeat(2) {
+            val report = test.run("https://indexer.example/api", "fixture") { requests == 0 }
+            assertEquals(NzbIndexerTestOutcome.ProfileChanged, report.outcome)
+        }
+        assertEquals(1, requests)
+    }
+
     @Test fun everyFixtureScenarioReachesTheSameOutcomeAsApple() = runBlocking {
         val scenarios = fixture.getJSONArray("scenarios")
         for (index in 0 until scenarios.length()) {
@@ -104,7 +126,8 @@ class NzbIndexerClientCapsTest {
     @Test fun capsParserReadsSearchesAndRefusesEverythingElse() {
         val client = NzbIndexerClient()
         fun caps(name: String) = client.parseCaps(bodies.getString(name).toByteArray())
-        assertEquals(NzbIndexerClient.CapsResponse.Caps(NzbIndexerCapabilities(true, true)), caps("capsBoth"))
+        assertEquals(NzbIndexerClient.CapsResponse.Caps(NzbIndexerCapabilities(true, true,
+            NzbSearchSupport(title = true, movieId = true))), caps("capsBoth"))
         assertEquals(NzbIndexerClient.CapsResponse.Caps(NzbIndexerCapabilities(true, false)), caps("capsMovieOnly"))
         assertEquals(NzbIndexerClient.CapsResponse.Caps(NzbIndexerCapabilities(false, false)), caps("capsBare"))
         assertEquals(NzbIndexerClient.CapsResponse.Error(100), caps("error100"))

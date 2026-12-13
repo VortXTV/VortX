@@ -25,7 +25,12 @@ struct NZBIndexerSettingsView: View {
                 }
                 .onDelete { offsets in
                     guard NZBIndexerStore.isCurrent(scope) else { return }
-                    for offset in offsets { _ = NZBIndexerStore.remove(indexerID: document.indexers[offset].id, scope: scope) }
+                    var revision = document.revision
+                    for offset in offsets {
+                        guard let next = NZBIndexerStore.remove(indexerID: document.indexers[offset].id, scope: scope,
+                                                               expectedRevision: revision) else { break }
+                        revision = next.revision
+                    }
                     reload(); CoreBridge.shared.nzbIndexerConfigurationDidChange()
                 }
                 Button { editing = NZBIndexerConfig(name: "NZBGeek", endpoint: "https://api.nzbgeek.info/api") } label: { Label("Add Newznab indexer", systemImage: "plus") }
@@ -34,8 +39,8 @@ struct NZBIndexerSettingsView: View {
         .navigationTitle("NZB indexers")
         // Item-driven, so the sheet always receives the indexer it was opened for. A flag plus a separately
         // set optional could present before the value landed: an empty sheet with no way to cancel.
-        .sheet(item: $editing) { config in
-            NZBIndexerEditor(config: config, scope: scope) { reload(); editing = nil }
+        .sheet(item: $editing, onDismiss: reload) { config in
+            NZBIndexerEditor(config: config, scope: scope, revision: document.revision) { reload(); editing = nil }
         }
         .onAppear { scope = NZBIndexerStore.captureScope(); reload() }
     }
@@ -44,18 +49,39 @@ struct NZBIndexerSettingsView: View {
 
 /// Internal rather than private so app/Tests/NZBIndexerSettingsViewChecks.swift can read its real view tree.
 struct NZBIndexerEditor: View {
-    let scope: NZBIndexerStore.Scope
+    @State private var scope: NZBIndexerStore.Scope
+    @State private var revision: Int
     let config: NZBIndexerConfig; let saved: () -> Void
     @State private var name = ""; @State private var endpoint = ""; @State private var apiKey = ""; @State private var enabled = true; @State private var error: String?
     @State private var testing = false
+    @State private var mode: NZBSearchMode
     @State private var testReport: NZBIndexerConnectionTest.Report?
-    @State private var testedDraft: TestedDraft?
+    @State private var draftRevision = 0
     @State private var testTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
-    /// What a shown result was measured against. Editing the address or key hides a result that no longer applies;
-    /// the key is kept only as its in-memory hash.
-    private struct TestedDraft: Equatable { let endpoint: String; let typedKey: Int }
-    init(config: NZBIndexerConfig, scope: NZBIndexerStore.Scope, saved: @escaping () -> Void) { self.config = config; self.scope = scope; self.saved = saved; _name = State(initialValue: config.name); _endpoint = State(initialValue: config.endpoint); _enabled = State(initialValue: config.enabled) }
+    init(config: NZBIndexerConfig, scope: NZBIndexerStore.Scope, revision: Int, saved: @escaping () -> Void) {
+        self.config = config; self.saved = saved
+        _scope = State(initialValue: scope); _revision = State(initialValue: revision)
+        _name = State(initialValue: config.name); _endpoint = State(initialValue: config.endpoint)
+        _enabled = State(initialValue: config.enabled); _mode = State(initialValue: config.searchPlan?.mode ?? .auto)
+    }
+    private func tracked(_ field: Binding<String>) -> Binding<String> {
+        Binding(get: { field.wrappedValue }, set: { value in
+            guard field.wrappedValue != value else { return }
+            testTask?.cancel()
+            draftRevision += 1
+            testReport = nil
+            field.wrappedValue = value
+        })
+    }
+    private var support: NZBSearchSupport {
+        if let testReport {
+            guard testReport.outcome.isSuccess else { return .init() }
+            return testReport.outcome.capabilities?.support ?? .init()
+        }
+        guard draftRevision == 0, !testing else { return .init() }
+        return config.searchPlan?.support ?? .init()
+    }
     var body: some View {
         NavigationStack { Form {
             TextField("Name", text: $name); endpointField; apiKeyField
@@ -63,12 +89,35 @@ struct NZBIndexerEditor: View {
             Toggle("Enabled", isOn: $enabled)
             if let error { Text(error).foregroundStyle(.red) }
             testSection
+            Section {
+                Picker("Search mode", selection: $mode) {
+                    Text("Auto").tag(NZBSearchMode.auto)
+                    Text("IMDb ID only").tag(NZBSearchMode.id).disabled(!support.permits(.id))
+                    Text("Title only").tag(NZBSearchMode.title).disabled(!support.permits(.title))
+                    Text("Both").tag(NZBSearchMode.both).disabled(!support.permits(.both))
+                }
+            } footer: {
+                if !support.permits(mode) || support == NZBSearchSupport() {
+                    Text("Auto uses the default search. Test the connection to unlock supported modes.")
+                } else {
+                    switch mode {
+                    case .auto: Text("Try a movie or episode search first, then a title search if needed.")
+                    case .title: Text("Search by title once. Episodes include the season and episode number.")
+                    case .id: Text("Skip titles without a supported IMDb ID.")
+                    case .both: Text("Search by IMDb ID when supported and by title. Uses up to two searches.")
+                    }
+                    if mode == .id || mode == .both {
+                        if !support.movieID { Text("IMDb search is available for episodes only.") }
+                        if !support.episodeID { Text("IMDb search is available for movies only.") }
+                    }
+                }
+            }
             if NZBIndexerStore.load(scope: scope).indexers.contains(where: { $0.id == config.id }) {
-                Button("Remove indexer", role: .destructive) { guard NZBIndexerStore.isCurrent(scope), NZBIndexerStore.remove(indexerID: config.id, scope: scope) != nil else { error = "Could not remove this indexer."; return }; apiKey = ""; CoreBridge.shared.nzbIndexerConfigurationDidChange(); saved(); dismiss() }
+                Button("Remove indexer", role: .destructive) { guard NZBIndexerStore.remove(indexerID: config.id, scope: scope, expectedRevision: revision) != nil else { error = "Could not remove this indexer."; return }; apiKey = ""; CoreBridge.shared.nzbIndexerConfigurationDidChange(); saved(); dismiss() }
             }
         }.navigationTitle("Indexer").toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { apiKey = ""; dismiss() } }
-            ToolbarItem(placement: .confirmationAction) { Button("Save") { save() } }
+            ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.disabled(!support.permits(mode)) }
         }}
         // Closing the editor (Cancel, Save, Remove or a swipe) stops a test that is still waiting on the indexer.
         .onDisappear { testTask?.cancel() }
@@ -80,10 +129,16 @@ struct NZBIndexerEditor: View {
     }
     private func save() {
         guard NZBIndexerStore.isCurrent(scope) else { apiKey = ""; dismiss(); return }
+        guard NZBIndexerStore.isCurrent(scope, revision: revision) else {
+            error = String(localized: "Indexer settings changed. Close and reopen the editor.")
+            return
+        }
         guard case .success = NZBIndexerEndpointPolicy.validate(endpoint) else { error = "Enter a valid HTTPS endpoint without credentials or a fragment."; return }
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { error = "Enter a name."; return }
-        let next = NZBIndexerConfig(id: config.id, name: name.trimmingCharacters(in: .whitespacesAndNewlines), endpoint: endpoint, enabled: enabled)
-        guard NZBIndexerStore.save(next, apiKey: apiKey.isEmpty ? nil : apiKey, scope: scope) != nil else { error = "Could not securely save this indexer."; return }
+        guard support.permits(mode) else { return }
+        var next = NZBIndexerConfig(id: config.id, name: name.trimmingCharacters(in: .whitespacesAndNewlines), endpoint: endpoint, enabled: enabled)
+        if mode != .auto { next.searchPlan = NZBSearchPlan(mode: mode, support: support) }
+        guard NZBIndexerStore.save(next, apiKey: apiKey.isEmpty ? nil : apiKey, scope: scope, expectedRevision: revision) != nil else { error = "Could not securely save this indexer."; return }
         apiKey = ""; CoreBridge.shared.nzbIndexerConfigurationDidChange(); saved(); dismiss()
     }
     /// Test connection: never disabled while running, so Apple TV focus stays on it; a second press is ignored.
@@ -97,22 +152,21 @@ struct NZBIndexerEditor: View {
                 }
             }
             .accessibilityHint(NZBIndexerConnectionTest.buttonHint)
-            if let testReport, testedDraft == currentDraft { NZBIndexerTestResultRow(report: testReport) }
+            if let testReport { NZBIndexerTestResultRow(report: testReport) }
         } footer: {
             Text(NZBIndexerConnectionTest.requestNote)
         }
     }
-    private var currentDraft: TestedDraft { TestedDraft(endpoint: endpoint, typedKey: apiKey.hashValue) }
     private func startTest() {
         guard !testing else { return }
         let address = endpoint
-        let draft = currentDraft
+        let draft = draftRevision
         // The shared rule picks the key (as on Android). A saved key is read for the request only, never shown or
         // kept, and only for the saved indexer's own site and the account and profile this page was opened under.
         let start = NZBIndexerConnectionTest.start(
-            profileCurrent: NZBIndexerStore.isCurrent(scope), endpoint: address, typedKey: apiKey,
+            profileCurrent: NZBIndexerStore.isCurrent(scope, revision: revision), endpoint: address, typedKey: apiKey,
             savedEndpoint: NZBIndexerStore.load(scope: scope).indexers.first { $0.id == config.id }?.endpoint,
-            savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope) })
+            savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope, expectedRevision: revision) })
         error = nil
         switch start {
         case .settle(let outcome):
@@ -121,13 +175,16 @@ struct NZBIndexerEditor: View {
             testing = true; testReport = nil
             testTask = Task { @MainActor in
                 defer { testing = false }
-                guard let report = try? await NZBIndexerConnectionTest.run(endpoint: address, apiKey: key) else { return }
+                guard let report = try? await NZBIndexerConnectionTest.run(endpoint: address, apiKey: key, isCurrent: {
+                    NZBIndexerStore.isCurrent(scope, revision: revision) && draft == draftRevision
+                }), NZBIndexerStore.isCurrent(scope, revision: revision) else { return }
                 show(report, for: draft)
             }
         }
     }
-    private func show(_ report: NZBIndexerConnectionTest.Report, for draft: TestedDraft) {
-        testReport = report; testedDraft = draft
+    private func show(_ report: NZBIndexerConnectionTest.Report, for draft: Int) {
+        guard draft == draftRevision, NZBIndexerStore.isCurrent(scope) else { return }
+        testReport = report
         Self.announce(NZBIndexerConnectionTest.spokenSummary(report))
     }
     /// VoiceOver reads the result as soon as it arrives, wherever focus is.
@@ -141,16 +198,16 @@ struct NZBIndexerEditor: View {
     }
     @ViewBuilder private var endpointField: some View {
         #if os(iOS) || os(tvOS)
-        TextField("HTTPS API endpoint", text: $endpoint).textInputAutocapitalization(.never).autocorrectionDisabled()
+        TextField("HTTPS API endpoint", text: tracked($endpoint)).textInputAutocapitalization(.never).autocorrectionDisabled()
         #else
-        TextField("HTTPS API endpoint", text: $endpoint)
+        TextField("HTTPS API endpoint", text: tracked($endpoint))
         #endif
     }
     @ViewBuilder private var apiKeyField: some View {
         #if os(iOS) || os(tvOS)
-        SecureField("API key", text: $apiKey).textInputAutocapitalization(.never).autocorrectionDisabled()
+        SecureField("API key", text: tracked($apiKey)).textInputAutocapitalization(.never).autocorrectionDisabled()
         #else
-        SecureField("API key", text: $apiKey)
+        SecureField("API key", text: tracked($apiKey))
         #endif
     }
 }

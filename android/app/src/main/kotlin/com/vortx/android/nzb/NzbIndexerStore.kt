@@ -90,6 +90,11 @@ internal class NzbIndexerStore(
         if (key.isNotEmpty() && (key.toByteArray().size > MAX_KEY_BYTES || key.any(Char::isISOControl))) return false
         if (old == null && document.indexers.size >= MAX_INDEXERS) return false
         val normalized = config.copy(name = config.name.trim(), endpoint = NzbIndexerEndpointPolicy.validate(config.endpoint).getOrThrow().toString())
+        if (key.isEmpty() && old != null) {
+            val saved = NzbIndexerEndpointPolicy.validate(old.endpoint).getOrNull() ?: return false
+            val next = NzbIndexerEndpointPolicy.validate(normalized.endpoint).getOrNull() ?: return false
+            if (!saved.host.equals(next.host, ignoreCase = true) || saved.effectivePort() != next.effectivePort()) return false
+        }
         val next = document.indexers.toMutableList().also { list ->
             val index = list.indexOfFirst { it.id == normalized.id }
             if (index >= 0) list[index] = normalized else list += normalized
@@ -130,10 +135,14 @@ internal class NzbIndexerStore(
     }
 
     /** Exposes a captured key only to the request adapter, never to UI callers. */
-    internal fun keyFor(id: String, scope: Scope): String? {
-        val ready = read(scope) as? Read.Ready ?: return null
-        if (ready.document.indexers.none { it.id == id }) return null
-        return decodeKeys(storageKey(scope))?.get(id)?.takeIf { it.isNotBlank() && isCurrent(scope) }
+    internal fun keyFor(id: String, scope: Scope, expectedRevision: Long): String? {
+        if (!isCurrent(scope)) return null
+        val key = storageKey(scope)
+        val snapshot = secure.confirmedSnapshot(key)
+        if (snapshot.availability != PersistentCredentialAvailability.AVAILABLE) return null
+        val (document, keys) = decodeRaw(snapshot.values[key] ?: return null) ?: return null
+        if (document.revision != expectedRevision || document.indexers.none { it.id == id }) return null
+        return keys[id]?.takeIf { isCurrent(scope) }
     }
 
     private fun storageKey(scope: Scope): String = "$PREFIX${scope.storageIdentity}"
@@ -161,6 +170,7 @@ internal class NzbIndexerStore(
                 val config = NzbIndexerConfig(
                     id = item.optString("id"), name = item.optString("name"),
                     endpoint = item.optString("endpoint"), enabled = item.optBoolean("enabled", true),
+                    searchPlan = decodeNzbSearchPlan(item),
                 )
                 if (!config.isValidMetadata()) return null
                 add(config)
@@ -181,7 +191,9 @@ internal class NzbIndexerStore(
         document.indexers.forEach { config ->
             require(config.isValidMetadata())
             require(!keys[config.id].isNullOrBlank())
-            indexers.put(JSONObject().put("id", config.id).put("name", config.name).put("endpoint", config.endpoint).put("enabled", config.enabled))
+            val item = JSONObject().put("id", config.id).put("name", config.name).put("endpoint", config.endpoint).put("enabled", config.enabled)
+            config.searchPlan?.let { item.put("searchPlan", it.toJson()) }
+            indexers.put(item)
         }
         val keyObject = JSONObject()
         document.indexers.forEach { config -> keyObject.put(config.id, keys.getValue(config.id)) }
@@ -198,6 +210,24 @@ internal class NzbIndexerStore(
         const val MAX_KEY_BYTES = 4_096
         const val MAX_DOCUMENT_BYTES = 128 * 1024
     }
+}
+
+private fun java.net.URI.effectivePort(): Int = if (port == -1) 443 else port
+
+internal fun NzbSearchPlan.toJson(): JSONObject = JSONObject()
+    .put("mode", mode.name.lowercase())
+    .put("title", support.title)
+    .put("movieId", support.movieId)
+    .put("episodeId", support.episodeId)
+
+/** Unknown or malformed overrides fail the surrounding secure document read, never widen to Auto. */
+internal fun decodeNzbSearchPlan(item: JSONObject): NzbSearchPlan? {
+    if (!item.has("searchPlan")) return null
+    val saved = item.getJSONObject("searchPlan")
+    val mode = NzbSearchMode.valueOf(saved.getString("mode").uppercase())
+    val support = NzbSearchSupport(saved.get("title") as Boolean, saved.get("movieId") as Boolean, saved.get("episodeId") as Boolean)
+    require(support.permits(mode))
+    return NzbSearchPlan(mode, support)
 }
 
 /** Testable owner/profile fence shared by secure reads, mutations, and late search admission. */

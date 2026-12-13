@@ -29,9 +29,9 @@ import kotlin.coroutines.coroutineContext
 internal class NzbSourceAggregator(
     private val captureScope: () -> NzbIndexerStore.Scope?,
     private val readScope: (NzbIndexerStore.Scope) -> NzbIndexerStore.Read,
-    private val keyFor: (String, NzbIndexerStore.Scope) -> String?,
+    private val keyFor: (String, NzbIndexerStore.Scope, Long) -> String?,
     private val scopeCurrent: (NzbIndexerStore.Scope) -> Boolean,
-    private val searchReleases: suspend (NzbIndexerConfig, String, NzbSearch) -> Result<List<NzbRelease>>,
+    private val searchReleases: suspend (NzbIndexerConfig, String, NzbSearch, () -> Boolean) -> Result<List<NzbRelease>>,
 ) {
     constructor(store: NzbIndexerStore, client: NzbIndexerClient = NzbIndexerClient()) :
         this(store::captureScope, store::read, store::keyFor, store::isCurrent, client::search)
@@ -55,8 +55,13 @@ internal class NzbSourceAggregator(
         val indexed = document.indexers.filter { it.enabled }.map { config ->
             async {
                 try {
-                    val key = keyFor(config.id, scope) ?: return@async null
-                    val releases = searchReleases(config, key, search).getOrNull() ?: return@async null
+                    val key = keyFor(config.id, scope, revision) ?: return@async null
+                    fun current(): Boolean {
+                        val saved = (readScope(scope) as? NzbIndexerStore.Read.Ready)?.document
+                        return saved?.revision == revision && config in saved.indexers && scopeCurrent(scope)
+                    }
+                    if (!current()) return@async null
+                    val releases = searchReleases(config, key, search, ::current).getOrNull() ?: return@async null
                     config to releases
                 } catch (cancelled: CancellationException) {
                     throw cancelled

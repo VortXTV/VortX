@@ -108781,6 +108781,18 @@
         }
       }
     },
+    "Auto uses the default search. Test the connection to unlock supported modes.": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Auto uses the default search. Test the connection to unlock supported modes."}}}},
+    "Both": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Both"}}}},
+    "IMDb ID only": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "IMDb ID only"}}}},
+    "IMDb search is available for episodes only.": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "IMDb search is available for episodes only."}}}},
+    "IMDb search is available for movies only.": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "IMDb search is available for movies only."}}}},
+    "Search by IMDb ID when supported and by title. Uses up to two searches.": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Search by IMDb ID when supported and by title. Uses up to two searches."}}}},
+    "Search by title once. Episodes include the season and episode number.": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Search by title once. Episodes include the season and episode number."}}}},
+    "Search mode": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Search mode"}}}},
+    "Skip titles without a supported IMDb ID.": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Skip titles without a supported IMDb ID."}}}},
+    "Title only": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Title only"}}}},
+    "Try a movie or episode search first, then a title search if needed.": {"comment": "Usenet indexer search mode setting and explanation.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Try a movie or episode search first, then a title search if needed."}}}},
+    "Indexer settings changed. Close and reopen the editor.": {"comment": "A concurrent edit changed the saved Usenet indexer.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Indexer settings changed. Close and reopen the editor."}}}},
     "Search": {
       "localizations": {
         "af": {

@@ -54,9 +54,10 @@ run_check 'the indexer transport checks' "$work_dir/session"
 # the saved key only for a blank field on the saved site, and only for the account and profile on screen), and
 # cancels a running test when the editor closes.
 editor=app/SourcesShared/NZBIndexerSettingsView.swift
-for needle in 'NZBIndexerConnectionTest.start(' 'profileCurrent: NZBIndexerStore.isCurrent(scope)' \
-  'savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope) }' \
-  'NZBIndexerConnectionTest.run(endpoint: address, apiKey: key)' '.onDisappear { testTask?.cancel() }' \
+for needle in 'NZBIndexerConnectionTest.start(' 'profileCurrent: NZBIndexerStore.isCurrent(scope, revision: revision)' \
+  'savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope, expectedRevision: revision) }' \
+  'NZBIndexerConnectionTest.run(endpoint: address, apiKey: key, isCurrent:' '.onDisappear { testTask?.cancel() }' \
+  'NZBIndexerStore.isCurrent(scope, revision: revision) && draft == draftRevision' \
   'NZBIndexerConnectionTest.buttonTitle' 'NZBIndexerConnectionTest.spokenSummary(report)'; do
   if ! grep -qF -- "$needle" "$editor"; then printf 'FAIL: the indexer editor is missing: %s\n' "$needle" >&2; exit 1; fi
 done
