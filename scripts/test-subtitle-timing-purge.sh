@@ -40,6 +40,8 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -parse-as-library \
   app/SourcesShared/UsenetReleaseMemory.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/SourcesShared/SeriesSubtitleMemory.swift \
+  app/SourcesShared/LiveGuide.swift \
+  app/SourcesShared/LiveTVPreferences.swift \
   app/Tests/SubtitleTimingPurgeTests.swift -o "$purge_dir/purge"
 SUBTITLE_TIMING_PURGE_DEFAULTS="$PWD/$purge_dir/purge-defaults" "$purge_dir/purge"
 echo "subtitle timing purge: PASS"

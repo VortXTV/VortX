@@ -2,9 +2,11 @@ import Foundation
 
 /// Live TV memory for the list and guide screens: favourite channels, the last ten channels opened, the previous
 /// channel, typed channel numbers and programme reminders. Everything here is per profile and stays on this
-/// device for now (the synced per-profile record comes later), so it lives in its own defaults suite that the
-/// settings backup and the account sync never read. Android `LiveTVPreferences.kt` and the web `liveGuide.ts`
-/// implement the same rules, keys and stored shapes.
+/// device for now (the synced per-profile record comes later): the settings backup and the account sync skip its
+/// keys (`SettingsBackup.deviceLocalKeyPrefixes`). The owner profile has the same id in every account, so the
+/// memory is device playback memory and goes with the rest of that class at sign-out, when another account
+/// adopts the device, at launch and when a profile is deleted (`DevicePlaybackMemory`). Android
+/// `LiveTVPreferences.kt` and the web `liveGuide.ts` implement the same rules, keys and stored shapes.
 
 /// A channel's identity across the Live screens: the add-on type and id joined like the guide's de-duplication,
 /// so the same channel listed by two catalogs is one favourite.
@@ -203,8 +205,8 @@ enum LiveTVJSON {
     }
 }
 
-/// Where the Live TV memory is kept. The device store is its own defaults suite: the settings backup and the
-/// account settings sync read only the app's main domain, so nothing here leaves the device.
+/// Where the Live TV memory is kept. The device store is the app's own defaults, beside the rest of this device's
+/// playback memory, where the account boundary purges it; settings sync and the backup leave its keys out.
 @MainActor
 protocol LiveTVStorage: AnyObject {
     func data(forKey key: String) -> Data?
@@ -213,9 +215,9 @@ protocol LiveTVStorage: AnyObject {
 
 @MainActor
 final class LiveTVDeviceStorage: LiveTVStorage {
-    static let suiteName = "tv.vortx.live"
-    // A suite name is only refused when it is the app's own bundle id or the global domain; this is neither.
-    private let defaults = UserDefaults(suiteName: LiveTVDeviceStorage.suiteName) ?? UserDefaults()
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
     func data(forKey key: String) -> Data? { defaults.data(forKey: key) }
 
@@ -232,6 +234,8 @@ final class LiveTVPreferences: ObservableObject {
     static let favouritesKey = "vortx.live.favorites"
     static let recentsKey = "vortx.live.recents"
     static let remindersKey = "vortx.live.reminders"
+    /// Each list is saved under `<key>.<profile id>`; the account boundary forgets every profile's by these.
+    static let profileKeyPrefixes = [favouritesKey, recentsKey, remindersKey].map { $0 + "." }
 
     @Published private(set) var profileID: String
     @Published private(set) var favourites: [String] = []
@@ -250,6 +254,12 @@ final class LiveTVPreferences: ObservableObject {
     func bind(profileID: String, now: Date = Date()) {
         guard profileID != self.profileID else { return }
         self.profileID = profileID
+        load(now: now)
+    }
+
+    /// Reads the active profile's memory again. The account boundary calls this after it forgets the memory, so
+    /// nothing it removed is shown, or written back by the next change, from what this store still held.
+    func reload(now: Date = Date()) {
         load(now: now)
     }
 

@@ -1,9 +1,10 @@
 import Foundation
 
 /// Playback material that only this device remembers: the stream each title last played, the prepared
-/// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series and
-/// the pending external player handoffs. An entry can carry a resolved address, the request headers its add-on
-/// requires and debrid identifiers, all obtained with one account's own keys.
+/// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series, the
+/// Live TV favourites, recent channels and reminders, and the pending external player handoffs. An entry can
+/// carry a resolved address, the request headers its add-on requires and debrid identifiers, all obtained with
+/// one account's own keys; the Live TV memory names the channels and programmes one account's viewers chose.
 ///
 /// The owner profile id is the same fixed value in every account (`UserProfile.ownerID`), so a per-profile
 /// key alone does not keep two accounts on one device apart. This is the one purge for the whole class:
@@ -28,7 +29,7 @@ enum DevicePlaybackMemory {
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
         SeriesSubtitleMemory.keyPrefix,
-    ]
+    ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, and the usenet releases
     /// this device remembers as missing everywhere or played.
     static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey]
@@ -113,6 +114,9 @@ enum DevicePlaybackMemory {
         // answer from it and the next write would restore what was purged.
         LastStreamStore.invalidateCache()
         SeriesSubtitleMemory.invalidateCache()
+        // The Live TV store publishes the active profile's lists to the Live screens and saves a whole list on each
+        // change, so it reads them again: the next account's owner profile sees, and extends, only its own.
+        LiveTVPreferences.shared.reload()
         // The release memory writes its whole value back the same way, from its own save queue. Forgetting
         // through it orders that save after any it already queued, so an older save cannot put back what this
         // removed. The local engine's device-wide book of releases goes too, asked off the main thread.
