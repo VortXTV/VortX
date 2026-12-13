@@ -15,7 +15,7 @@ import org.junit.Test
  */
 class ThemeFileCopyTest {
     private val copy = JSONObject(ThemeFileTest.fixtureFile().readText()).getJSONObject("copy")
-    private val resources = Regex("""<string name="(theme_file_[a-z_]+)"[^>]*>(.*?)</string>""", RegexOption.DOT_MATCHES_ALL)
+    private val resources = Regex("""<string name="(theme_file_[a-z0-9_]+)"[^>]*>(.*?)</string>""", RegexOption.DOT_MATCHES_ALL)
         .findAll(source("src/main/res/values/strings_theme_file.xml"))
         .associate { it.groupValues[1] to unescape(it.groupValues[2]) }
 
