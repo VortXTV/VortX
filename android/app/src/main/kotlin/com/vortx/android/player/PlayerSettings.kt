@@ -676,12 +676,9 @@ object PlaybackBehaviorSettings {
 // ---------------------------------------------------------------------------------------------------
 
 /**
- * Kill switch for the bad-source AUTO-RETRY ladder (the playback-routing half of the trust fix): when a
- * source is judged bad in the player (dead link, stall, or a runtime-mismatch junk file), the phone
- * shell automatically tries the next ranked source, and after 3 failed sources surfaces manual
- * selection. DEFAULT ON. Flipping it off restores the pre-ladder recovery (the error overlay's manual
- * "Choose another source"), for the same reason [com.vortx.android.engine.VortxServer.FLAG_KEY] exists:
- * a routing change this material needs a settings-level kill that requires no new build.
+ * On phone, tablet and TV, the player can retry a failed stream, then try another matching source.
+ * After three failed sources the viewer can choose manually. Enabled by default. Turning it off leaves
+ * "Choose another source" available in the error overlay.
  *
  * DELIBERATELY NOT GATED by this flag: the runtime-mismatch CORRECTNESS itself -- never marking a
  * junk-length file watched, never firing auto-advance off its EOF, never scrobbling it as watched.
@@ -694,7 +691,7 @@ object BadSourceAutoRetrySetting {
     /** Whether the auto-retry ladder is armed. Read when the player is wired, per play. */
     fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY, true)
 
-    /** Persist the choice (no Settings UI yet; the key is flippable via the shared settings file). */
+    /** Persist the choice from either Playback settings surface. */
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY, enabled).apply()
     }
