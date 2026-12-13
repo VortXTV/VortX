@@ -57,6 +57,7 @@ import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
 import { wireSettingsSearch } from "./settingsSearch";
+import { playbackSample } from "../lib/playbackSample";
 import { captionEditor, captionRows, sample } from "../lib/captionStyle";
 import {
   HOLD_SPEED_CHOICES,
@@ -138,6 +139,7 @@ let releasesNotice = "";
 let captions: ReturnType<typeof captionEditor>;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
+let diagnostic: ReturnType<typeof playbackSample>;
 
 onMarkChange(() => {
   const panel = host?.querySelector<HTMLElement>("[data-mark-editor]");
@@ -145,6 +147,7 @@ onMarkChange(() => {
 });
 
 export function renderSettings(target: HTMLElement): void {
+  diagnostic?.dispose();
   host = target;
   const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
   const previous = target.querySelector<HTMLInputElement>("#settings-search");
@@ -195,6 +198,7 @@ export function renderSettings(target: HTMLElement): void {
   wireMarkControls(target, markEditor, s);
   const owner = JSON.stringify([sessionOwner().revision, active.id, active.nativeBinding, unavailable]);
   wireSettingsSearch(target, previous, owner, !!currentSession(), hasNativeProfiles());
+  diagnostic = playbackSample(target, active);
 }
 
 // Playback can keep the page mounted after a rejected account update. Retire those controls
@@ -343,7 +347,12 @@ function playbackSection(
     stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
     trailerLanguageRow(player.trailerLanguage) +
-    playerTimeRows(player);
+    playerTimeRows(player) +
+    row("Video playback test",
+      '<button type="button" class="chip" data-action="playback-sample" aria-describedby="playback-sample-status">Test video</button>' +
+      '<button type="button" class="chip" data-action="restart-sample" hidden>Restart</button>',
+      "Play a silent four-second H.264 clip on this device. Nothing goes into watch history.") +
+    '<div id="playback-sample-screen"></div><p class="settings-footer" id="playback-sample-status" role="status"></p>';
   return group("Playback", body);
 }
 
@@ -765,6 +774,10 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   if (!hit) return false;
   const d = hit.node.dataset;
   switch (hit.action) {
+    case "playback-sample":
+    case "restart-sample":
+      diagnostic?.click(hit.node);
+      return true;
     case "badge-style":
       return commit(chooseBadgeStyle(d.style ?? ""));
     case "badge-tint":
