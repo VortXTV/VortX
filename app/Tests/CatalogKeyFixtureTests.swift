@@ -1,6 +1,7 @@
 // Compile with the production CatalogPreferences.swift under -D PORTRAIT_ADAPTIVE_LAYOUT_CONTRACT_ONLY
-// (its Foundation-only contracts). Android reads the same test-fixtures/catalog-key.json in
-// CatalogKeyFixtureTest.kt, so both platforms name, hide and order Home catalogs identically.
+// (its Foundation-only contracts) and the production ProfileDiscoveryPreferences.swift store. Android reads the
+// same test-fixtures/catalog-key.json in CatalogKeyFixtureTest.kt, so both platforms name, hide and order Home
+// catalogs identically.
 import Foundation
 
 private struct Fixture: Decodable {
@@ -77,24 +78,60 @@ private enum CatalogKeyFixtureTests {
         expect(preferences.contains("CatalogLayoutContract.groupedByAddon("),
                "the catalog editor groups through the shared contract")
 
-        // Copying another profile's layout writes only the two existing synced fields. A profile that never
-        // saved a layout copies as the add-on order with nothing hidden.
-        let copied = CatalogLayoutContract.copiedLayout(hidden: ["b", "a", "b"], order: ["c", "a", "c"])
-        expect(copied.hidden == ["b", "a"] && copied.order == ["c", "a"], "a copied layout drops repeated keys, first copy wins")
-        let blank = CatalogLayoutContract.copiedLayout(hidden: nil, order: nil)
-        expect(blank.hidden.isEmpty && blank.order.isEmpty, "a profile with no saved layout copies as the add-on order")
+        // Copying another profile's layout writes only the two existing synced fields, through the same store the
+        // profile capture reads back, so hidden and order can never land in each other's key.
+        let suite = "vortx.catalog-key-fixture.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            print("FAIL: a scratch defaults suite could not be opened")
+            exit(1)
+        }
+        ProfileDiscoveryPreferencesStore.setHiddenHubCategories(["kept"], in: defaults)
+        ProfileDiscoveryPreferencesStore.copyCatalogLayout(
+            from: ProfileDiscoveryPreferences(hiddenCatalogs: ["b", "a", "b"], catalogOrder: ["c", "a", "c"]), to: defaults)
+        let copied = ProfileDiscoveryPreferencesStore.capture(from: defaults)
+        expect(copied.hiddenCatalogs == ["b", "a"], "a copied layout hides the chosen profile's catalogs, first copy wins")
+        expect(copied.catalogOrder == ["c", "a"], "a copied layout takes the chosen profile's order, first copy wins")
+        expect(copied.hiddenHubCategories == ["kept"], "copying a layout leaves every other discovery choice alone")
+        ProfileDiscoveryPreferencesStore.copyCatalogLayout(
+            from: ProfileDiscoveryPreferences(hiddenCatalogs: ["x"], catalogOrder: nil), to: defaults)
+        let partial = ProfileDiscoveryPreferencesStore.capture(from: defaults)
+        expect(partial.hiddenCatalogs == ["x"] && partial.catalogOrder == [],
+               "a profile that only hid catalogs copies with the add-on order")
+        ProfileDiscoveryPreferencesStore.copyCatalogLayout(from: nil, to: defaults)
+        let blank = ProfileDiscoveryPreferencesStore.capture(from: defaults)
+        expect(blank.hiddenCatalogs == [] && blank.catalogOrder == [],
+               "a profile with no saved layout copies as the add-on order with nothing hidden")
+        defaults.removePersistentDomain(forName: suite)
 
-        // Reset and copy live in the shared editor on every Apple platform and write the existing fields once.
+        // Reset and copy live in the shared editor on every Apple platform. SwiftUI cannot run here, so pin the
+        // exact wiring: each button calls its action, reset is offered only when there is an order to clear, and
+        // a copy writes through the tested store, captures the profile once and repaints Home.
         expect(preferences.contains("layoutChip(\"Reset to add-on order\""), "the editor offers Reset to add-on order")
         expect(preferences.contains("layoutChip(\"Copy layout from another profile\""), "the editor offers Copy layout from another profile")
-        expect(preferences.contains("prefs.reorder([])"), "reset clears only the saved order")
+        func squeezed(_ text: String) -> String {
+            text.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        expect(squeezed(preferences).contains("{ confirmingReset = true } .disabled(prefs.order.isEmpty)"),
+               "Reset asks first, and only when there is a saved order to clear")
+        expect(preferences.contains("Button(\"Reset\", role: .destructive) { prefs.reorder([]) }"),
+               "confirming Reset clears only the saved order")
+        expect(preferences.contains("choosingLayoutSource = true"), "Copy layout opens the profile chooser")
+        expect(preferences.contains("Button(\"Copy from \\(profile.name)\") { copyLayout(from: profile) }"),
+               "choosing a profile copies its layout")
         expect(preferences.contains("guard profileStore.active?.isKids != true else { return [] }"),
                "a Kids profile is never offered another profile's layout")
         expect(preferences.contains("""
-            ProfileDiscoveryPreferencesStore.setHiddenCatalogs(hidden)
-                    ProfileDiscoveryPreferencesStore.setCatalogOrder(order)
+            private func copyLayout(from profile: UserProfile) {
+                    CatalogPrefsStore.copyLayout(from: profile.discovery)
+                    prefs.reloadFromDefaults()
+                }
+            """), "the editor copies the chosen profile's layout and repaints Home")
+        expect(preferences.contains("""
+            @MainActor static func copyLayout(from source: ProfileDiscoveryPreferences?) {
+                    ProfileDiscoveryPreferencesStore.copyCatalogLayout(from: source)
                     ProfileStore.shared.captureDiscovery()
-            """), "a copied layout writes hidden and order together and captures the profile once")
+                }
+            """), "a copied layout writes through the tested store and captures the profile once")
 
         print("\(checks - failures)/\(checks) checks passed")
         if failures > 0 { exit(1) }

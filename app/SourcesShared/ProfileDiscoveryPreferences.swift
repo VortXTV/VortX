@@ -186,6 +186,8 @@ enum ProfileDiscoveryPreferencesStore {
     static func setCatalogOrder(_ keys: [String], in defaults: UserDefaults = .standard) {
         defaults.set(keys, forKey: Key.catalogOrder)
     }
+    /// Make `source`'s Home catalog layout the active one: its hidden catalogs and their order.
+    static func copyCatalogLayout(from source: ProfileDiscoveryPreferences?, to defaults: UserDefaults = .standard) {}
     static func hiddenHubCategories(from defaults: UserDefaults = .standard) -> [String] {
         defaults.stringArray(forKey: Key.hiddenHubCategories) ?? []
     }

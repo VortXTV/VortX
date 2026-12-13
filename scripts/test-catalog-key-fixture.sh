@@ -7,6 +7,8 @@ mkdir -p app/build
 work=$(mktemp -d "$PWD/app/build/catalog-key-fixture.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 xcrun swiftc -parse-as-library -warnings-as-errors -D PORTRAIT_ADAPTIVE_LAYOUT_CONTRACT_ONLY \
-    app/SourcesShared/CatalogPreferences.swift app/Tests/CatalogKeyFixtureTests.swift \
+    app/SourcesShared/CatalogPreferences.swift app/SourcesShared/ProfileDiscoveryPreferences.swift \
+    app/SourcesShared/ContinueWatchingPreferences.swift app/SourcesShared/TabBarPrefs.swift \
+    app/Tests/CatalogKeyFixtureTests.swift \
     -o "$work/catalog-key-fixture"
 "$work/catalog-key-fixture"
