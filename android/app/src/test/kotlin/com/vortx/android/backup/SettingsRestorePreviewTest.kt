@@ -108,7 +108,7 @@ class SettingsRestorePreviewTest {
         val raw = BinaryPlist.decode(java.util.Base64.getDecoder().decode(
             JSONObject(String(bytes)).getString("payloadBase64"))) as Map<*, *>
         assertEquals(setOf("stremiox.playerMuted", mine.style, SettingsBackup.BACKUP_TYPES_KEY), raw.keys)
-        assertEquals(setOf("stremiox.playerMuted"), JSONObject(raw[SettingsBackup.BACKUP_TYPES_KEY] as String).keySet())
+        assertEquals(setOf("stremiox.playerMuted"), JSONObject(raw[SettingsBackup.BACKUP_TYPES_KEY] as String).keys().asSequence().toSet())
         assertFalse(raw.toString().contains("private"))
         assertEquals(2, request().review { bytes }!!.accepted)
     }
