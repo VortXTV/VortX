@@ -235,6 +235,23 @@ class SkipTimestampServiceCompositionTest {
         })
     }
 
+    @Test fun `successful cached and failed lookups never log the requested title or private response`() = runBlocking {
+        otherProviders()
+        val marked = """{"segments":{"intro":{"start_ms":1000,"end_ms":11000}},"marker":"private-response-marker"}"""
+        SkipHttp.reply(intro, 404)
+        for (url in listOf(vortx, community, custom)) SkipHttp.reply(url, 200, marked)
+        repeat(2) { assertEquals(4, SkipTimestampService.candidates("tt1234567", 1, 2, 3600.0).size) }
+        for (url in listOf(vortx, intro, community, custom)) SkipHttp.reply(url, 503, "private-error-marker")
+        assertEquals(AniSkipService.result, SkipTimestampService.candidates("tt1234567", 1, 3, 3600.0))
+        val messages = android.util.Log.messages
+        assertTrue(messages.any { it.contains("cache hit") })
+        assertTrue(messages.any { it.contains("503") })
+        for (marker in listOf("tt1234567", "imdb_id", "duration=", "mirror.example", "synthetic-custom-key",
+                "synthetic-community-key", "private-response-marker", "start_ms", "private-error-marker")) {
+            assertFalse(marker, messages.any { it.contains(marker) })
+        }
+    }
+
     @Test fun `both preserves VortX IntroDB SkipDB custom and AniSkip contributions in service order`() = runBlocking {
         otherProviders()
         SkipHttp.reply(intro, 200, """{"tvdb_id":101,"type":"tv","intro":[{"start_ms":30000,"end_ms":50000}]}""")

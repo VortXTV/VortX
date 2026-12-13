@@ -11,6 +11,28 @@ import org.junit.rules.TemporaryFolder
 class SkipTimestampStoreTest {
     @get:Rule val directory = TemporaryFolder()
 
+    @Test fun estimatesExpireWithTheirEntriesEvenWithoutAProcessRestart() = runBlocking {
+        val file = directory.newFile()
+        val store = SkipTimestampStore(file)
+        val now = System.currentTimeMillis()
+        val day = 86_400_000L
+        val hit = listOf(StoredSpan("intro", 1000, 11000, 0.35))
+        val entries = listOf(
+            SkipTimestampStore.Entry(now - 13 * day, hit, 10000) to 10000,
+            SkipTimestampStore.Entry(now - 14 * day, hit, 11000) to null,
+            SkipTimestampStore.Entry(now, emptyList(), 12000) to 12000,
+            SkipTimestampStore.Entry(now - day, emptyList(), 13000) to null,
+        )
+        for ((index, pair) in entries.withIndex()) {
+            val key = "skipdb:v2:tt1234567:1:2:${3600 + index}"
+            val (entry, expected) = pair
+            store.store(entry, key)
+            assertEquals(expected, store.entry(key)?.introEstimateMs)
+            assertEquals(expected, store.introEstimate(key))
+            assertEquals(expected, SkipTimestampStore(file).introEstimate(key))
+        }
+    }
+
     @Test fun compatibleSpansRetainEvidenceAcrossReopenAndLegacyRowsKeepTheirShape() = runBlocking {
         val file = directory.newFile()
         val direct = "skipdb:v2:tt1234567:1:2:3600"

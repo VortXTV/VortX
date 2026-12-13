@@ -2,6 +2,20 @@ import Foundation
 import os
 
 // Test-only substitutions keep the complete provider composition offline and its real disk cache isolated.
+// Capture even explicitly public interpolations so the tests can check the actual values.
+struct Logger {
+    static let messages = OSAllocatedUnfairLock(initialState: [String]())
+    enum Privacy { case `public` }
+    init(subsystem: String, category: String) {}
+    func info(_ message: String) { Self.messages.withLock { $0.append(message) } }
+}
+
+extension DefaultStringInterpolation {
+    mutating func appendInterpolation<T>(_ value: T, privacy: Logger.Privacy) {
+        appendInterpolation(value)
+    }
+}
+
 struct FileManager {
     static let `default` = FileManager()
     func urls(for directory: Foundation.FileManager.SearchPathDirectory,
@@ -36,6 +50,10 @@ actor URLSession {
         directRequests = []
     }
 
+    struct Failure: Error, CustomStringConvertible {
+        let description = "private-transport-marker"
+    }
+
     func data(for request: URLRequest) throws -> (Data, URLResponse) {
         let url = request.url!
         let payload: String
@@ -44,12 +62,16 @@ actor URLSession {
             directRequests.append(url)
             payload = body
             code = status
+        } else if url.host == "api.aniskip.com" {
+            payload = "private-response-marker"
+            code = 200
         } else if url.path == "/skip", let proxy {
             payload = proxy
             code = 200
         } else {
-            throw URLError(.notConnectedToInternet)
+            throw Failure()
         }
+        if code == 0 { throw Failure() }
         return (Data(payload.utf8), HTTPURLResponse(url: url, statusCode: code,
                                                    httpVersion: nil, headerFields: nil)!)
     }
@@ -88,6 +110,28 @@ enum SkipDBCompatibleTests {
             expect(duration == (seconds > 0 ? whole.map(String.init) : nil), "duration query at \(seconds)")
         }
         return rows
+    }
+
+    static func lookupPrivacy() async {
+        Logger.messages.withLock { $0.removeAll() }
+        let mirror = "https://private-lookup.example/private-path"
+        let marked = #"{"segments":{"intro":{"start_ms":1000,"end_ms":12000}},"marker":"private-response-marker"}"#
+        let intro = TheIntroDBV4.lookup(metaId: "tt1234567", season: 1, episode: 2, durationSeconds: 5200)!
+        await SkipTimestampStore.shared.store(.miss(), for: intro.cacheKey)
+        expect(await read(marked, 5200, custom: mirror, proxy: marked).count == 2, "marked cold providers")
+        expect(await read("", 5200, custom: mirror, requests: 0).count == 2, "marked cached providers")
+        expect(await read("", 5210, custom: mirror, status: 0).isEmpty, "failed mirror and primary")
+        expect(await AniSkipService.candidates(metaId: "mal:7654321", episode: 843, durationSeconds: 5200).isEmpty,
+               "malformed anime response")
+        let messages = Logger.messages.withLock { $0 }
+        expect(messages.contains { $0.contains("cache hit") }, "captured cache diagnostics")
+        expect(messages.contains { $0.contains("failure") }, "captured failure diagnostics")
+        expect(messages.contains { $0.lowercased().contains("aniskip") }, "captured anime diagnostics")
+        for marker in ["tt1234567", "7654321", "843", "imdb_id", "duration=", "private-lookup.example",
+                       "private-path", "private-response-marker", "private-transport-marker", "start_ms",
+                       "DecodingError", "dataCorrupted"] {
+            expect(!messages.contains { $0.contains(marker) }, "private lookup detail omitted: \(marker)")
+        }
     }
 
     static func damagedCache() async throws {
@@ -268,6 +312,7 @@ enum SkipDBCompatibleTests {
         expect(proxy.count == 1 && proxy.first?.confidence == 0.95, "proxy retains independent contract")
         expect(await SkipTimestampStore().entry(for: "vortx:tt1234567:1:2:4900")?.spans.count == 1,
                "proxy key and disk row unchanged")
+        await lookupPrivacy()
         print("Apple direct SkipDB \(checks - failures)/\(checks) passed")
         if failures > 0 { exit(1) }
     }
