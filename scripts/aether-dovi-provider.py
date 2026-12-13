@@ -143,6 +143,12 @@ def patched_clean(patched):
     # The copy keeps the pristine commit as HEAD and carries exactly the reviewed patch in its index.
     need(git(patched,'rev-parse','HEAD') == SOURCE, 'patched source base differs')
     need(git(patched,'write-tree') == PATCHED_TREE, 'patched source tree differs')
+    # write-tree reuses the index's cached tree for every directory the patch leaves alone and never reads
+    # the blobs under it, and the worktree checks below hash files without reading objects. So the copy
+    # must also hold every object of its base commit and of the reviewed tree.
+    missing = [line for line in git(patched,'rev-list','--objects','--missing=print','HEAD',PATCHED_TREE).splitlines()
+               if line.startswith('?')]
+    need(not missing, 'patched source is missing objects: '+' '.join(missing))
     need(git(patched,'diff','--cached','--name-only') == PATCHED_FILES, 'patch changed unreviewed files')
     need(not git(patched,'diff','--name-only'), 'patched source differs from its reviewed index')
     need(not git(patched,'ls-files','--others','--exclude-standard'), 'untracked patched source inputs')
@@ -155,7 +161,8 @@ def copy_checkout(source, destination):
     # A git lock file only marks a write in progress and holds no repository content. Background git can
     # create or remove one between the copy's listing and its read, and a copied index.lock would refuse
     # the copy's own index refresh, so no lock file in the checkout's .git is copied. Everything else is
-    # copied as before, and every object the checks below read must still be present in the copy.
+    # copied as before. A file that vanishes mid-copy fails the copy, and patched_clean requires every
+    # object of the base commit and of the reviewed tree in the copy.
     def git_locks(directory, names):
         if Path(directory).relative_to(source).parts[:1] != ('.git',):
             return ()

@@ -294,6 +294,9 @@ class PatchedSourceTests(unittest.TestCase):
         (self.source / "dolby_vision/src").mkdir(parents=True)
         (self.source / "dolby_vision/Cargo.lock").write_text("# fixture lock\n")
         (self.source / "dolby_vision/src/capi.rs").write_text(CAPI)
+        # Like the real checkout's command line sources: a directory the patch never touches.
+        (self.source / "src").mkdir()
+        (self.source / "src/main.rs").write_text("fn main() {}\n")
         git(self.source, "init", "-q")
         git(self.source, "add", "-A")
         git(self.source, "commit", "-q", "-m", "fixture")
@@ -388,8 +391,9 @@ class PatchedSourceTests(unittest.TestCase):
         self.assert_bound_copy_without_git_locks()
 
     def test_an_object_missing_from_the_copy_still_fails_closed(self):
-        # Only lock files are left behind. An object that vanishes mid-copy, or that the copy never sees,
-        # still stops preparation: the copy itself, or the reviewed tree check after it.
+        # Only lock files are left behind. An object that vanishes mid-copy fails the copy itself. One the
+        # copy never lists fails the first check that reads it: here write-tree, because the patch touches
+        # this blob's directory. The next test covers an object no earlier check reads.
         blob = git(self.source, "rev-parse", "HEAD:dolby_vision/Cargo.lock")
         stored = self.source / ".git/objects" / blob[:2] / blob[2:]
         self.assertTrue(stored.is_file())
@@ -412,6 +416,30 @@ class PatchedSourceTests(unittest.TestCase):
                     stored.write_bytes(saved)
                 shutil.rmtree(self.patched)
         provider.source_clean(self.source)
+
+    def test_an_object_no_other_check_reads_must_still_be_in_the_copy(self):
+        # write-tree reuses the index's cached tree for a directory the patch leaves alone and never reads
+        # its blobs, and the worktree checks hash files without reading objects. So the copy is checked for
+        # every object of its base commit and of the reviewed tree.
+        blob = git(self.source, "rev-parse", "HEAD:src/main.rs")
+        stored = self.source / ".git/objects" / blob[:2] / blob[2:]
+        copied = self.patched / ".git/objects" / blob[:2] / blob[2:]
+        self.assertTrue(stored.is_file())
+
+        def unseen(entries):
+            return [entry for entry in entries if entry.name != stored.name]
+
+        with mock.patch.object(provider.shutil.os, "scandir", scandir_then(stored.parent, unseen)), \
+                self.assertRaisesRegex(ValueError, "patched source is missing objects"):
+            provider.prepare_patched(self.source, self.package, self.patched, self.root)
+        self.assertFalse(os.path.lexists(copied))
+        shutil.rmtree(self.patched)
+        provider.source_clean(self.source)
+        # A prepared copy that loses such an object later fails the check-patched pass the same way.
+        provider.prepare_patched(self.source, self.package, self.patched, self.root)
+        copied.unlink()
+        with self.assertRaisesRegex(ValueError, "patched source is missing objects"):
+            provider.patched_clean(self.patched)
 
     def test_every_provider_git_command_keeps_background_maintenance_off(self):
         calls = []
@@ -440,7 +468,8 @@ class PatchedSourceTests(unittest.TestCase):
             commands.add(argv[position])
             if not NO_BACKGROUND_MAINTENANCE <= settings:
                 unguarded.append(" ".join(argv[position:]))
-        self.assertLessEqual({"rev-parse", "status", "ls-files", "update-index", "apply", "write-tree", "diff"}, commands)
+        self.assertLessEqual({"rev-parse", "status", "ls-files", "update-index", "apply", "write-tree", "diff", "rev-list"},
+                             commands)
         self.assertEqual([], unguarded)
 
 
