@@ -28,6 +28,7 @@ import Foundation
         keys(vectors)
         actionWords()
         tickets()
+        rowCarriesMessage()
         print("RESULT \(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -155,5 +156,54 @@ import Foundation
         check(!older.stoppedByViewer, "a replaced wait was not stopped by the viewer")
         newer.leavePage()
         check(newer.stoppedByViewer, "the newer wait stops on its own page leaving")
+
+        let accounts = TorBoxUsenetWaitBoard()
+        _ = TorBoxUsenetWaitTicket.begin(key: "one", owner: owner, torBoxConfigured: true, board: accounts)
+        _ = TorBoxUsenetWaitTicket.begin(key: "two", owner: owner, torBoxConfigured: true, board: accounts)
+        check(accounts.statuses(owner: owner) == ["one": .waiting(nil), "two": .waiting(nil)],
+              "the announcer sees every row of the account")
+        check(accounts.statuses(owner: "owner-b").isEmpty, "another account sees none of them")
+        pages(owner: owner)
+    }
+
+    static func pages(owner: String) {
+        let board = TorBoxUsenetWaitBoard()
+        var first = TorBoxUsenetWaitPage()
+        var second = TorBoxUsenetWaitPage()
+        check(first.begin(key: "a", owner: owner, torBoxConfigured: false, board: board) == nil && first.tickets.isEmpty,
+              "a page without TorBox begins no wait")
+        let a = first.begin(key: "a", owner: owner, torBoxConfigured: true, board: board)
+        _ = first.begin(key: "b", owner: owner, torBoxConfigured: true, board: board)
+        _ = second.begin(key: "c", owner: owner, torBoxConfigured: true, board: board)
+        check(first.isWaiting(key: "a") && !second.isWaiting(key: "a") && !first.isWaiting(key: nil),
+              "a page knows which of its rows are still resolving")
+        first.finished(a)
+        check(first.tickets.keys.sorted() == ["b"], "a resolve that returned leaves the page's list")
+        check(!first.isWaiting(key: "a"), "a row whose resolve returned can be played again")
+        board.apply(.ready, key: "a", token: a!.wait.token, sequence: 1)
+        first.leave()
+        check(board.status("a", owner: owner) == .ready, "leaving keeps a ready offer")
+        check(board.status("b", owner: owner) == .stopped, "leaving stops the page's running wait")
+        check(board.status("c", owner: owner) == .waiting(nil), "leaving never stops another page's wait")
+        check(first.tickets.isEmpty, "a page that left holds nothing")
+        let older = second.begin(key: "c", owner: owner, torBoxConfigured: true, board: board)
+        let newer = second.begin(key: "c", owner: owner, torBoxConfigured: true, board: board)
+        second.finished(older)
+        check(second.tickets["c"]?.isSame(as: newer) == true, "an older resolve returning keeps the newer wait")
+    }
+
+    // MARK: - The message a failed play would show
+
+    static func rowCarriesMessage() {
+        check(TorBoxUsenetWaitPresentation.rowCarries(TorBoxUsenetWait.stoppedMessage, waited: true),
+              "a viewer who stopped waiting sees the row, not an error")
+        check(TorBoxUsenetWaitPresentation.rowCarries(TorBoxUsenetWait.stoppedBeforeJobMessage, waited: true),
+              "stopping before TorBox held a job shows the row, not an error")
+        check(TorBoxUsenetWaitPresentation.rowCarries(TorBoxUsenetWait.stillPreparingMessage, waited: true),
+              "the wait limit shows on the row, not as an error")
+        check(!TorBoxUsenetWaitPresentation.rowCarries("This NZB source could not be started.", waited: true),
+              "a real failure still shows its message")
+        check(!TorBoxUsenetWaitPresentation.rowCarries(TorBoxUsenetWait.stillPreparingMessage, waited: false),
+              "a play that never waited has no row, so it shows its message")
     }
 }

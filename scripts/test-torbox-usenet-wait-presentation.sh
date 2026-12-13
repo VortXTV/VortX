@@ -49,6 +49,7 @@ wired "$tv" 'wait: torBoxWait?.wait' 'Apple TV and Lite: the explicit NZB play w
 wired "$tv" 'TorBoxUsenetWaitStrip(' 'Apple TV and Lite: the usenet row shows the wait'
 wired "$tv" 'leaveTorBoxWaits()' 'Apple TV and Lite: leaving the page stops waiting'
 wired "$tv" 'TorBoxUsenetWaitAnnouncer(' 'Apple TV and Lite: VoiceOver hears each new stage'
+wired "$tv" 'torBoxWait?.wait.token.isStopped == true' 'Apple TV and Lite: nothing plays after Stop waiting'
 [[ $(grep -Fc -- 'wait: torBoxWait?.wait' "$ios") -ge 2 ]] \
   || fail "iPhone, iPad and Mac: the movie row and the episode row both wait for TorBox ($ios)"
 printf 'wired: %s\n' 'iPhone, iPad and Mac: the movie row and the episode row wait for TorBox'
@@ -57,4 +58,7 @@ wired "$ios" 'TorBoxUsenetWaitStrip(' 'iPhone, iPad and Mac: the usenet row show
   || fail "iPhone, iPad and Mac: leaving the movie page or the episode page stops waiting ($ios)"
 printf 'wired: %s\n' 'iPhone, iPad and Mac: leaving either page stops waiting'
 wired "$ios" 'TorBoxUsenetWaitAnnouncer(' 'iPhone, iPad and Mac: VoiceOver hears each new stage'
+[[ $(grep -Fc -- 'torBoxWait?.wait.token.isStopped == true' "$ios") -ge 2 ]] \
+  || fail "iPhone, iPad and Mac: nothing plays after Stop waiting on the movie page or the episode page ($ios)"
+printf 'wired: %s\n' 'iPhone, iPad and Mac: nothing plays after Stop waiting'
 echo "TorBox wait rows: vectors replayed, ticket checked, type-checked on tvOS, tvOS Lite, iOS and macOS, screens wired"
