@@ -101,7 +101,9 @@ export interface Settings {
 }
 
 /** The accent palette, ported 1:1 from ThemeManager.accents (the app's source of truth). base/bright are
- *  the fill + hover/glow; onAccent is the ink drawn ON the fill (per ThemeManager.onAccent). */
+ *  the fill + hover/glow; onAccent is the ink drawn ON the fill (per ThemeManager.onAccent): VortX and Ember
+ *  keep their brand inks, every other accent takes #1a1a1c or #f7f7f5, whichever reads better by the WCAG
+ *  contrast ratio, dark on a tie, so the BEST, Instant and Pinned pills read at 4.5:1 or better. */
 export interface Accent {
   id: string;
   label: string;
@@ -116,7 +118,7 @@ export const ACCENTS: Accent[] = [
   { id: "ocean", label: "Ocean", base: "#4c90e2", bright: "#6fb0fb", onAccent: "#1a1a1c" },
   { id: "forest", label: "Forest", base: "#60b471", bright: "#7ad48d", onAccent: "#1a1a1c" },
   { id: "royal", label: "Royal", base: "#9473e6", bright: "#b18ffb", onAccent: "#1a1a1c" },
-  { id: "crimson", label: "Crimson", base: "#e24f5b", bright: "#fb6b76", onAccent: "#f7f7f5" },
+  { id: "crimson", label: "Crimson", base: "#e24f5b", bright: "#fb6b76", onAccent: "#1a1a1c" },
   { id: "gold", label: "Gold", base: "#e2b44a", bright: "#facd66", onAccent: "#1a1a1c" },
   { id: "rose", label: "Rose", base: "#ed739e", bright: "#ff8fb5", onAccent: "#1a1a1c" },
   { id: "mono", label: "Mono", base: "#d1ccc2", bright: "#ebe8e1", onAccent: "#1a1a1c" },

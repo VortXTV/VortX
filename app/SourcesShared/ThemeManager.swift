@@ -124,32 +124,52 @@ final class ThemeManager: ObservableObject {
     }
 
     /// Ink that sits ON the accent fill, primary-button labels (Watch/Play/Save/Sign In), on-accent
-    /// spinners, the profile "current" check. It was a hardcoded warm-brown literal, so it kept an
-    /// orange cast on top of ANY accent, the "still looks orange after switching to pink" report.
-    /// Now derived from the accent's luminance: Ember keeps its signature warm-brown; every other
-    /// accent gets a neutral near-black on light/mid fills or near-white on dark fills (max contrast,
-    /// no stale hue). Re-reads live when the accent changes, like `accent` itself.
+    /// spinners, the profile "current" check, the BEST, Instant and Pinned pills. It was a hardcoded
+    /// warm-brown literal, so it kept an orange cast on top of ANY accent, the "still looks orange after
+    /// switching to pink" report. Re-reads live when the accent changes, like `accent` itself.
     var onAccent: Color { Self.onAccent(for: option) }
 
     /// The ink for one accent, pure so every accent can be checked without touching the saved choice.
+    /// VortX and Ember keep their brand inks. Any other accent takes the neutral near-black or near-white
+    /// ink, whichever reads better on it by the WCAG contrast ratio, near-black on a tie: the same rule a
+    /// theme file's ink follows. A plain brightness cut-off gave Crimson the near-white ink at 3.6:1.
     nonisolated static func onAccent(for option: AccentOption) -> Color {
         if option.id == "vortx" { return themeRGB(0.059, 0.051, 0.039) }   // brand obsidian ink on VortX gold
         if option.id == "ember" { return themeRGB(0.106, 0.067, 0.043) }   // signature warm ink on ember
-        return luminance(option.base) > 0.5 ? themeRGB(0.10, 0.10, 0.11) : themeRGB(0.97, 0.97, 0.96)
+        let dark = themeRGB(darkInk.r, darkInk.g, darkInk.b)
+        guard let accent = relativeLuminance(option.base) else { return dark }
+        let onDark = contrast(accent, relativeLuminance(darkInk.r, darkInk.g, darkInk.b))
+        let onLight = contrast(accent, relativeLuminance(lightInk.r, lightInk.g, lightInk.b))
+        return onDark >= onLight ? dark : themeRGB(lightInk.r, lightInk.g, lightInk.b)
     }
 
-    /// Perceived (Rec. 709) luminance of an accent, for picking the on-accent ink.
-    nonisolated private static func luminance(_ accent: Color) -> Double {
+    /// The neutral inks, #1A1A1C and #F7F7F5, the same as on Android and the web.
+    nonisolated private static let darkInk = (r: 26.0 / 255, g: 26.0 / 255, b: 28.0 / 255)
+    nonisolated private static let lightInk = (r: 247.0 / 255, g: 247.0 / 255, b: 245.0 / 255)
+
+    /// The WCAG relative luminance of a colour, or nil when it has no sRGB form.
+    nonisolated private static func relativeLuminance(_ color: Color) -> Double? {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         #if canImport(UIKit)
-        UIColor(accent).getRed(&r, green: &g, blue: &b, alpha: &a)
+        guard UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
         #else
-        // Guard the sRGB conversion (matches tintedDark): without it a nil conversion leaves r/g/b at
-        // 0, luminance reads 0, and every macOS accent would wrongly get the near-white ink.
-        guard let srgb = NSColor(accent).usingColorSpace(.sRGB) else { return 0.55 }   // mid → neutral-dark ink
+        // Without the sRGB conversion the channels would stay 0 and every accent would read as black.
+        guard let srgb = NSColor(color).usingColorSpace(.sRGB) else { return nil }
         srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
         #endif
-        return 0.2126 * Double(r) + 0.7152 * Double(g) + 0.0722 * Double(b)
+        return relativeLuminance(Double(r), Double(g), Double(b))
+    }
+
+    nonisolated private static func relativeLuminance(_ r: Double, _ g: Double, _ b: Double) -> Double {
+        func linear(_ v: Double) -> Double {
+            let s = min(max(v, 0), 1)
+            return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    nonisolated private static func contrast(_ a: Double, _ b: Double) -> Double {
+        (max(a, b) + 0.05) / (min(a, b) + 0.05)
     }
 
     // Chrome: a dark near-black tinted toward the accent's hue (so "Warm" now follows the accent:
