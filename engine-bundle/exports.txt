@@ -1,0 +1,52 @@
+# List each public C function called directly by the app on its own line.
+# Use LF line endings. The parser skips blank lines and lines starting with #.
+# iOS and tvOS include the in-process server. macOS runs it separately.
+# Keep this list, the declarations and the Swift calls in sync.
+# Run python3 -IB scripts/tests/test_engine_bundle.py to check both sections.
+[ios-tvos]
+vortx_init_runtime
+vortx_init_from_state_json
+vortx_dispatch_json
+vortx_resolve_json
+vortx_get_state_json
+vortx_get_state_delta_json
+vortx_string_free
+vortx_engine_free
+vortx_resource_host_abi_version
+vortx_resource_host_new
+vortx_resource_host_load_json
+vortx_resource_host_free
+vortx_cancel_new
+vortx_cancel_cancel
+vortx_cancel_free
+vortx_owner_history_canonicalize_evidence_json
+vortx_owner_history_session_open
+vortx_owner_history_session_fork
+vortx_owner_history_session_json
+vortx_owner_history_session_free
+vortx_server_start
+vortx_server_port
+vortx_server_base_url
+vortx_server_stop
+
+[macos]
+vortx_init_runtime
+vortx_init_from_state_json
+vortx_dispatch_json
+vortx_resolve_json
+vortx_get_state_json
+vortx_get_state_delta_json
+vortx_string_free
+vortx_engine_free
+vortx_resource_host_abi_version
+vortx_resource_host_new
+vortx_resource_host_load_json
+vortx_resource_host_free
+vortx_cancel_new
+vortx_cancel_cancel
+vortx_cancel_free
+vortx_owner_history_canonicalize_evidence_json
+vortx_owner_history_session_open
+vortx_owner_history_session_fork
+vortx_owner_history_session_json
+vortx_owner_history_session_free
