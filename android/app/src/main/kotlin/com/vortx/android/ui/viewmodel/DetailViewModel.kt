@@ -1863,7 +1863,7 @@ class DetailViewModel(
     /// silently doing nothing.
     fun play(source: StreamSource) {
         clearRandomEpisodePick()
-        play(source, manualPick = true, startPositionOverrideMs = null)
+        play(source, manualPick = true, startPositionOverrideMs = linkStartOverrideMs())
     }
 
     private fun playAutomatically(source: StreamSource, startPositionOverrideMs: Long? = null,
@@ -2444,7 +2444,7 @@ class DetailViewModel(
     /// three legs below by not reading [resumeOffsetMs]; nothing engine/account state is written.
     fun playBest(fromStart: Boolean = false) {
         clearRandomEpisodePick()
-        playBest(fromStart, startPositionOverrideMs = null)
+        playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart })
     }
 
     /** A queued Library Play carries its immutable route/profile witness into the real resolver. */
@@ -2664,7 +2664,37 @@ class DetailViewModel(
     /// Whether the source about to play has a saved resume position (DET-14): true only when
     /// [resumeOffsetMs] would seek forward, so the "Play from start" secondary action is offered for a
     /// resumed title and hidden for a fresh one. Read-only; mirrors Apple's `movieResumeSeconds != nil`.
-    fun resumeAvailable(): Boolean = resumeOffsetMs() > 0L
+    fun resumeAvailable(): Boolean = linkStartOverrideMs() != null || resumeOffsetMs() > 0L
+
+    // ---- The time a VortX link names ----
+
+    /** The time the VortX link that opened this page names, for its movie or linked episode. Main thread only. */
+    private var linkStart: com.vortx.android.deeplink.VortXLinkStart? = null
+
+    /**
+     * Offers the time [link] names as the start of this page's movie or linked episode, the Android twin of Apple's
+     * link `initialResumeSeconds`. Nothing plays here: Play and Watch stay the viewer's tap, and "Play from start"
+     * still starts at 0:00. A link for another title, or a second offer, changes nothing. The progress the page first
+     * loads with is the offer's starting point, so the offer ends once the title's own progress moves.
+     */
+    internal fun offerLinkStart(link: com.vortx.android.deeplink.VortXDeepLink) {
+        if (link.type != type || link.id != id || linkStart != null) return
+        val offer = com.vortx.android.deeplink.VortXLinkStart.of(link) ?: return
+        linkStart = offer
+        viewModelScope.launch {
+            val loaded = _meta.first { it is UiState.Success } as? UiState.Success ?: return@launch
+            offer.settle(com.vortx.android.deeplink.VortXLinkStart.progressOf(loaded.data.libraryItem))
+        }
+    }
+
+    /** Where Play would start the movie or episode on screen because of a link's time, or null for no link time. */
+    private fun linkStartOverrideMs(): Long? {
+        val offer = linkStart ?: return null
+        val detail = (_meta.value as? UiState.Success)?.data ?: return null
+        val episode = currentModelEpisode()
+        return offer.startMs(episode?.season, episode?.episode,
+            com.vortx.android.deeplink.VortXLinkStart.progressOf(detail.libraryItem))
+    }
 
     /** WHY audit R01: Home's first CW hero restores the persisted exact source through CWResume. */
     fun playLastStream(expectedEpisode: PreferredEpisode? = null): Boolean {
