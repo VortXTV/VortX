@@ -91,6 +91,9 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     // The binge final transport (libmpv opens the prepared next episode's resolved media URL). Baked ON;
     // false sends every advance back through the add-on link without shipping a build.
     ("bingeFinalTransport",       true,  "PreparedTransportPolicy.swift"),
+    // The libmpv prefetch handoff (the next episode opens while the current one ends). Baked ON for Mac,
+    // iPhone and iPad and OFF for Apple TV (BingePrefetchConfig.bakedDefault); a remote value flips any of them.
+    ("bingePrefetchHandoff",      true,  "BingePrefetchHandoff.swift"),
 ]
 
 /// A LITERAL transcription of the set-vs-absent idiom in `PlayerEngineRouter.plainRemuxEnabled` /
@@ -246,7 +249,7 @@ struct RemoteConfigValidationTests {
         {"features":{"tvosSpdif":false,"dvWindowConsumptionAnchor":false,"dvRemuxMultiAudio":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
         "languageIndexContribute":false,
-        "bingeFinalTransport":false}}
+        "bingeFinalTransport":false,"bingePrefetchHandoff":false}}
         """#
         expect(fingerprint(resolved(allOff)) != emptyFingerprint,
                "REGRESSION GUARD: a config turning every one of these switches OFF is no longer identical to an empty config")
@@ -260,7 +263,7 @@ struct RemoteConfigValidationTests {
         {"features":{"tvosSpdif":true,"dvWindowConsumptionAnchor":true,"dvRemuxMultiAudio":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
         "languageIndexContribute":true,
-        "bingeFinalTransport":true}}
+        "bingeFinalTransport":true,"bingePrefetchHandoff":true}}
         """#
         for hatch in escapeHatches {
             expect(resolved(allOn).isFeatureOn(hatch.key, default: false) == true,
