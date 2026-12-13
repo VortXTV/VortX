@@ -1,0 +1,105 @@
+package com.vortx.android.player
+
+import java.io.File
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Where the Android player screen arms the next episode's prefetch and keeps the engine that holds it across the
+ * advance (Apple `BingePrefetchHandoffWiringTests`, the screen half). Android builds a new engine for every
+ * accepted episode, so without the carry the prefetched open would be destroyed with the old engine.
+ *
+ * PlayerScreen's composable body sits within a few hundred bytes of the JVM's 64 KiB method limit, so the
+ * wiring lives inside effects that already exist (their lambdas compile to their own classes) and in the
+ * mount's release gate, never in new composable-level state.
+ */
+class BingePrefetchScreenWiringTest {
+    private val screen = File("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt").readText()
+    private val phone = File("src/main/kotlin/com/vortx/android/ui/VortXApp.kt").readText()
+    private val tv = File("src/main/kotlin/com/vortx/android/ui/tv/TvApp.kt").readText()
+    private val config = File("src/main/kotlin/com/vortx/android/config/RemoteConfig.kt").readText()
+
+    @Test fun `the progress tick arms the value the warm hook returns through the shared gate`() {
+        val loop = screen.substringAfter("// Periodic progress writeback while playing")
+            .substringBefore("// Save-on-exit")
+        assertTrue(loop.contains("val prepared = currentOnWarmNext(s.positionMs, s.durationMs)"))
+        val tick = loop.substringAfter("// NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt)")
+        assertTrue(tick.contains("BingePrefetchArmTick.nextToArm("))
+        assertTrue(tick.contains("BingePrefetchConfig.isEnabled(RemoteConfig::isFeatureOn)"))
+        assertTrue(tick.contains("engine.supportsNextEpisodePrefetch"))
+        assertTrue(tick.contains("currentPlayable.isLive"))
+        assertTrue(tick.contains("sourceSwitchState.isSwitching || playerExitRequested"))
+        assertTrue(tick.contains("prepared = prepared"))
+        assertTrue(tick.contains("?.let(engine::armNextEpisodePrefetch)"))
+    }
+
+    @Test fun `the advance input mirrors the end-of-episode branch, the host owning the queue and the resolver`() {
+        val tick = screen.substringAfter("// NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt)").substringBefore("\n            }\n")
+        listOf("!sleepAtEpisodeEnd", "!isLocalSession", "!currentPlayable.isTrailer", "!castOwned", "!runtimeMismatch",
+            "!knownAudioMismatch", "!qualityMismatch", "!s.hasError").forEach { assertTrue(it, tick.contains(it)) }
+        // Android's binge boundary prompt pauses the next episode after it opened, so it never stops the advance.
+        val gate = File("src/main/kotlin/com/vortx/android/player/BingePrefetchHandoff.kt").readText()
+            .substringAfter("object BingePrefetchArmTick")
+        assertTrue(gate.contains("stillWatchingDue = false"))
+        // A queue that would take this end, or no in-player episode resolver, means no value from the host; a tick
+        // that launches a warm attempt returns none either, since that value may still change.
+        for ((name, host) in listOf("phone" to phone, "tv" to tv)) {
+            val warm = host.substringAfter("onWarmNext = onWarmNext@").substringBefore("onBack =")
+            assertTrue(name, warm.contains("BingePrefetchConfig.holdMs(") && warm.contains("RemoteConfig::isFeatureOn"))
+            assertTrue(name, warm.contains("visibleQueueState?.entries.isNullOrEmpty()"))
+            assertTrue(name, warm.contains("vm.preparedNextForPrefetch(next.id, it)"))
+            assertTrue(name, warm.contains(") ?: return@onWarmNext prefetch"))
+            assertTrue("$name: a tick that launches a warm arms nothing",
+                Regex("""preloadTaskOwner\.launch\([\s\S]*\)\s*\n(\s*//[^\n]*\n)*\s*null\s*\n\s*},\s*$""").containsMatchIn(warm))
+        }
+    }
+
+    @Test fun `every non-advance natural end disarms before it leaves`() {
+        val ended = screen.substringAfter("var queueCompletionAttempted by remember(playbackSessionKey)")
+            .substringBefore("// Periodic progress writeback while playing")
+        assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"sleep\")"))
+        assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"queue\")"))
+        assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"junk\")"))
+    }
+
+    @Test fun `an accepted episode the engine already opens parks the engine before the new session key`() {
+        val accept = screen.substringAfter("publishState = { accepted, acknowledgePublished ->")
+            .substringBefore("acknowledgePublished()")
+        val carry = accept.indexOf("engine.adoptsNextEpisodePrefetch(it.playable)")
+        assertTrue(carry >= 0)
+        assertTrue(accept.contains("engineHolder.compareAndSet(engine, null)"))
+        assertTrue(accept.contains("resourceReleaseGate.park(accepted.sessionKey, engine) { engine.release() }"))
+        assertTrue("the holder is emptied before the old key's release runs",
+            carry < accept.indexOf("sourceSwitchState = accepted"))
+    }
+
+    @Test fun `the next build claims the parked engine for exactly its key and this playable, without a new decoder`() {
+        val build = screen.substringAfter("LaunchedEffect(playbackSessionKey, forceExoPlayer, enginePreference) {")
+            .substringBefore("DisposableEffect(playbackSessionKey, forceExoPlayer, enginePreference)")
+        assertTrue("the claim sits inside the construction reservation",
+            build.indexOf("resourceReleaseGate.beginConstruction()") < build.indexOf("resourceReleaseGate.claimParked(playbackSessionKey)"))
+        val claim = build.substringAfter("resourceReleaseGate.claimParked(playbackSessionKey)").substringBefore("} else if (wantsMpv)")
+        assertTrue(claim.contains("(it !is ExoPlayerEngine) == wantsMpv"))
+        assertTrue(claim.contains("resumeAt < 0L"))
+        assertTrue(claim.contains("it.adoptsNextEpisodePrefetch(currentPlayable)"))
+        assertTrue("a stale carry is released and accounted", claim.contains("resourceReleaseGate.decoderReleased()"))
+        assertFalse("the carried decoder is already bound", claim.contains("decoderBound()"))
+        assertFalse("the carried engine keeps its mount's owner", claim.contains("bindPlaybackOwner"))
+        assertTrue(claim.contains("engineHolder.set(carried)"))
+        assertTrue(claim.contains("prepareAndLoadEngine("))
+        assertTrue(claim.contains("withContext(Dispatchers.Default + NonCancellable)"))
+    }
+
+    @Test fun `the warm hook returns the settled prepared next episode, with no new composable parameter`() {
+        assertTrue(screen.contains("onWarmNext: (positionMs: Long, durationMs: Long) -> Playable? = { _, _ -> null },"))
+        assertFalse(screen.contains("preparedNextForPrefetch:"))
+    }
+
+    @Test fun `the switch stays baked off on Android until a device check`() {
+        val pinned = config.substringAfter("// The libmpv prefetch handoff").substringBefore("const val FEATURE_BINGE_PREFETCH_HANDOFF")
+        assertFalse(pinned.contains("nothing reads this key"))
+        assertTrue(pinned.contains("device check"))
+        assertTrue(config.contains("const val FEATURE_BINGE_PREFETCH_HANDOFF = false"))
+    }
+}
