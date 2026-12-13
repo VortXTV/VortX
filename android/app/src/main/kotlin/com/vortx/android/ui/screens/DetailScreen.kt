@@ -57,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
@@ -103,6 +104,10 @@ import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.sortedSources
+import com.vortx.android.sources.AnimeReleaseAccess
+import com.vortx.android.sources.SourcePressKey
+import com.vortx.android.ui.components.rememberAnimeOrder
+import com.vortx.android.ui.components.rememberAnimeReleasePicker
 import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
 import com.vortx.android.ui.components.rememberSourcePicker
@@ -865,6 +870,7 @@ fun DetailScreen(
                                     onLibraryCheck = onAutoWatchCancelled,
                                     releases = releaseMemory,
                                     quickFilterScope = viewModel to selectedEpisodeId,
+                                    animeAccess = viewModel.animeReleaseAccess(streamsState, selectedEpisodeId),
                                     currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
                                     resolving = resolving,
                                     failure = (playback as? Playback.Failed)?.message,
@@ -2359,6 +2365,7 @@ private fun SourcesSection(
     onLibraryCheck: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
+    animeAccess: AnimeReleaseAccess?,
     currentCacheRevision: Long,
     resolving: Boolean,
     failure: String?,
@@ -2398,7 +2405,8 @@ private fun SourcesSection(
     // Compact source rows (SET-10, Apple `vortx.streams.compactLabels`). Read live off SharedPreferences so
     // returning from the Sources settings screen recomposes this and reflects the new density immediately;
     // NOT remembered, deliberately, exactly like the Settings summary rows do (OtherScreens.kt).
-    val compactRows = SourcePreferencesStore(LocalContext.current.applicationContext).compactStreamLabels
+    val displayPrefs = SourcePreferencesStore(LocalContext.current.applicationContext)
+    val compactRows = displayPrefs.compactStreamLabels
     Column(
         modifier = Modifier.padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -2408,6 +2416,7 @@ private fun SourcesSection(
             is UiState.Error -> Text(state.message, style = VortXTheme.type.body)
             is UiState.Success -> {
                 val groups = state.data
+                val anime = rememberAnimeReleasePicker(animeAccess, groups)
                 val total = groups.sumOf { it.streams.size }
                 val effectiveSourceFilter = sourceFilter?.takeIf { id -> groups.any { it.sourceInstanceId == id } }
                 val filteredGroups = sourceGroupsMatchingInstance(groups, effectiveSourceFilter)
@@ -2504,6 +2513,9 @@ private fun SourcesSection(
                                 onClick = { onSortChange(key) },
                             )
                         }
+                        if (anime != null) Chip(
+                            label = "Anime list", selected = anime.matches != null, enabled = !resolving, onClick = anime.open,
+                        )
                         // DET-2 two-level Quality menu: resolution tier (4K / 1080p / 720p / Others) then the
                         // flavour variants inside it (Dolby Vision · Remux, HDR · Atmos, …). A second nested
                         // DropdownMenu is the Compose idiom for the tvOS two-step quality dialog. Plays the
@@ -2644,6 +2656,8 @@ private fun SourcesSection(
                 var budget = renderLimit
                 var shownRows = 0
                 val reading = StreamRanking.reading()
+                val useAddonOrder = displayPrefs.useAddonOrder || reading.useAddonOrder
+                val animeOrder = rememberAnimeOrder(anime, pinMenuFor != null)
                 var previewFacts: SourceRowFacts? = null
                 val anchoredAddons = HashSet<String>()
                 filtered.forEach { group ->
@@ -2663,6 +2677,7 @@ private fun SourcesSection(
                     )
                     if (!isCollapsed && budget > 0) {
                         val sorted = sortedStreamsInGroup(group.streams, sort)
+                            .let { animeOrder?.order(it, sort, pin.resolved != null, useAddonOrder) ?: it }
                         val take = minOf(sorted.size, budget)
                         budget -= take
                         shownRows += take
@@ -2675,7 +2690,7 @@ private fun SourcesSection(
                                 source = source,
                                 route = torrentLabel(source),
                                 facts = facts,
-                                release = StreamRanking.releaseLabel(source, releases),
+                                release = StreamRanking.releaseLabel(source, releases) ?: anime?.matches?.label(source),
                                 pinned = pinned,
                                 resolving = resolving,
                                 pin = pin,
@@ -2787,7 +2802,7 @@ private fun StreamRowWithPinMenu(
     onUnpin: (SourcePinScope) -> Unit,
     // SET-10: compact source rows (Apple `vortx.streams.compactLabels`). Additive default keeps callers unchanged.
     compact: Boolean = false,
-) {
+) = key(SourcePressKey(source)) {
     val spokenFacts = remember(facts) { StreamRanking.spokenRowFacts(facts) }
     Box {
         SourceRow(

@@ -1476,6 +1476,7 @@ internal class NativeCatalogRepository(
                         // admission identity or revoke a resolver that already captured that exact object.
                         if (detail != null) binding.context = playbackContext
                         source.copy(nativePlaybackToken = token, sourceInstallation = installation)
+                            .withIndexedTorrentEvidence(source)
                     })
                 }
             }
