@@ -45,20 +45,65 @@ class NativeNzbSourcesTest {
         var revision = 1L
         var configs = emptyList<NzbIndexerConfig>()
         var beforeRead: (() -> Unit)? = null
+        var beforeKey: (() -> Unit)? = null
         val calls = AtomicInteger()
         var search: suspend (NzbIndexerConfig, String, NzbSearch) -> Result<List<NzbRelease>> = { _, _, _ -> Result.success(emptyList()) }
         fun scope() = profile?.let { NzbIndexerStore.Scope(owner, it) }
-        fun aggregator() = NzbSourceAggregator(
+        fun aggregator(client: NzbIndexerClient? = null) = NzbSourceAggregator(
             captureScope = ::scope,
             readScope = { captured ->
                 beforeRead?.invoke()
                 if (captured == scope()) NzbIndexerStore.Read.Ready(NzbIndexerStore.Document(revision, configs)) else NzbIndexerStore.Read.Stale
             },
-            keyFor = { _, captured -> "synthetic-key".takeIf { captured == scope() } },
+            keyFor = { _, captured, _ -> beforeKey?.invoke(); "synthetic-key".takeIf { captured == scope() } },
             scopeCurrent = { it == scope() },
-            searchReleases = { config, key, search -> calls.incrementAndGet(); this.search(config, key, search) },
+            searchReleases = { config, key, search, current ->
+                calls.incrementAndGet()
+                client?.search(config, key, search, current) ?: this.search(config, key, search)
+            },
         )
     }
+    @Test fun replacedHostBetweenSnapshotAndKeyLookupCannotReceiveTheNewKey() = runBlocking {
+        val source = ConfigSource(account)
+        val first = config("one")
+        source.configs = listOf(first)
+        source.beforeKey = {
+            source.configs = listOf(first.copy(endpoint = "https://replacement.invalid/api"))
+            source.revision++
+        }
+        source.aggregator().aggregate(NzbSearch("Movie"))
+        assertEquals(0, source.calls.get())
+    }
+
+    @Test fun everySearchLegRequiresTheSameOwnerProfileAndSavedRevision() = runBlocking {
+        for (mode in listOf(NzbSearchMode.AUTO, NzbSearchMode.BOTH)) {
+            for (change in listOf("host", "port", "path", "key", "mode", "removed", "owner", "profile")) {
+                val source = ConfigSource(account)
+                val initial = config("one").copy(searchPlan = NzbSearchPlan(mode, NzbSearchSupport(title = true, movieId = true)))
+                source.configs = listOf(initial)
+                var requests = 0
+                val client = NzbIndexerClient { _, _ ->
+                    requests++
+                    when (change) {
+                        "owner" -> source.owner = DebridOwnerToken(DebridOwnerScope.Account(account), 2)
+                        "profile" -> source.profile = "guest"
+                        "host" -> source.configs = listOf(initial.copy(endpoint = "https://replacement.invalid/api"))
+                        "port" -> source.configs = listOf(initial.copy(endpoint = "https://one.invalid:8443/api"))
+                        "path" -> source.configs = listOf(initial.copy(endpoint = "https://one.invalid/other"))
+                        "mode" -> source.configs = listOf(initial.copy(searchPlan = null))
+                        "removed" -> source.configs = emptyList()
+                    }
+                    if (change !in setOf("owner", "profile")) source.revision++
+                    val xml = if (mode == NzbSearchMode.AUTO) """<error code="203"/>""" else "<rss><channel/></rss>"
+                    NzbHttpResponse(200, xml.toByteArray())
+                }
+                val result = source.aggregator(client).aggregate(NzbSearch("Movie", movieImdbId = "tt123"))
+                assertEquals("$mode $change", 1, requests)
+                assertTrue(result.groups.isEmpty())
+            }
+        }
+    }
+
     private class Store : VortxCheckpointStore {
         var snapshot: String? = null
         override fun read(scope: VortxAccountScope) = snapshot

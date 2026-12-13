@@ -3,12 +3,32 @@ package com.vortx.android.nzb
 import java.net.URI
 import java.util.UUID
 
+enum class NzbSearchMode { AUTO, ID, TITLE, BOTH }
+
+/** Only operations explicitly advertised by this indexer's successful connection test. */
+data class NzbSearchSupport(
+    val title: Boolean = false,
+    val movieId: Boolean = false,
+    val episodeId: Boolean = false,
+) {
+    fun permits(mode: NzbSearchMode): Boolean = when (mode) {
+        NzbSearchMode.AUTO -> true
+        NzbSearchMode.ID -> movieId || episodeId
+        NzbSearchMode.TITLE -> title
+        NzbSearchMode.BOTH -> title && (movieId || episodeId)
+    }
+}
+
+data class NzbSearchPlan(val mode: NzbSearchMode, val support: NzbSearchSupport)
+
 /** Public, non-secret metadata for a direct Newznab indexer. API keys never leave the secure document. */
 data class NzbIndexerConfig(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val endpoint: String,
     val enabled: Boolean = true,
+    // Absent in older documents. Auto retains the original typed search and 203 fallback.
+    val searchPlan: NzbSearchPlan? = null,
 )
 
 /** Immutable input for Newznab's typed movie/tv endpoints. */
@@ -91,5 +111,6 @@ object NzbIndexerEndpointPolicy {
 }
 
 internal fun NzbIndexerConfig.isValidMetadata(): Boolean =
+    (searchPlan == null || searchPlan.support.permits(searchPlan.mode)) &&
     id.isNotBlank() && id.length <= 128 && name.trim().isNotEmpty() && name.toByteArray().size <= 100 &&
         endpoint.toByteArray().size <= 4_096 && NzbIndexerEndpointPolicy.validate(endpoint).isSuccess

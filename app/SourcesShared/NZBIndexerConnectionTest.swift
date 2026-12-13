@@ -138,19 +138,20 @@ enum NZBIndexerConnectionTest {
     // MARK: - Running
 
     /// The live test against the saved or typed address.
-    static func run(endpoint: String, apiKey: String) async throws -> Report {
+    static func run(endpoint: String, apiKey: String, isCurrent: @MainActor @Sendable () -> Bool) async throws -> Report {
         // An address the policy refuses settles the test before any request, so its fetch is never called.
         guard case .success(let origin) = NZBIndexerEndpointPolicy.validate(endpoint) else {
             return try await run(endpoint: endpoint, apiKey: apiKey) { _, _ in .failed(.unreachable) }
         }
         let live = NZBIndexerTestSession(origin: origin)
         defer { live.close() }
-        return try await run(endpoint: endpoint, apiKey: apiKey) { url, timeLeft in
+        return try await run(endpoint: endpoint, apiKey: apiKey, isCurrent: isCurrent) { url, timeLeft in
             try await live.fetch(url, timeout: timeLeft)
         }
     }
 
-    static func run(endpoint: String, apiKey: String, timeout: TimeInterval = timeout, fetch: @escaping Fetch) async throws -> Report {
+    static func run(endpoint: String, apiKey: String, timeout: TimeInterval = timeout,
+                    isCurrent: @MainActor @Sendable () -> Bool = { true }, fetch: @escaping Fetch) async throws -> Report {
         guard case .success(let url) = NZBIndexerEndpointPolicy.validate(endpoint) else {
             return Report(outcome: .invalidAddress, elapsedMilliseconds: nil, requests: [])
         }
@@ -167,6 +168,8 @@ enum NZBIndexerConnectionTest {
             return Int(elapsed.seconds) * 1000 + Int(elapsed.attoseconds / 1_000_000_000_000_000)
         }
         func send(_ step: Step, _ url: URL) async throws -> Answer {
+            guard await isCurrent() else { throw CancellationError() }
+            try Task.checkCancellation()
             let timeLeft = timeout - Double(elapsedMilliseconds()) / 1000
             guard timeLeft > 0 else { return .transport(.timedOut) }
             requests.append(step)

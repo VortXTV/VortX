@@ -8181,7 +8181,7 @@ extension CoreBridge {
         // Do not terminalize an episode whose inventory has not arrived yet.
         if query.isSeries, query.season == nil || query.episode == nil { return }
         let configs = document.enabled.compactMap { config -> (NZBIndexerConfig, String)? in
-            NZBIndexerStore.apiKey(for: config.id, scope: scope).map { (config, $0) }
+            NZBIndexerStore.apiKey(for: config.id, scope: scope, expectedRevision: document.revision).map { (config, $0) }
         }
         guard !configs.isEmpty, isCurrent(), lifecycleIsCurrent(),
               nzbIndexerGeneration == beforeCancellation else { return }
@@ -8214,7 +8214,9 @@ extension CoreBridge {
                     group.addTask {
                         guard !Task.isCancelled,
                               let releases = try? await NZBIndexerClient.search(config: config,
-                                  apiKey: apiKey, search: query) else { return nil }
+                                  apiKey: apiKey, search: query, isCurrent: {
+                                      ownsIndexer() && NZBIndexerStore.isCurrent(scope, revision: document.revision)
+                                  }) else { return nil }
                         let streams = releases.compactMap { Self.nzbIndexerStream($0, indexerName: config.name) }
                         return streams.isEmpty ? nil : (index, CoreStreamSourceGroup(
                             id: "nzbindexer:" + config.id, addon: config.name, streams: streams))

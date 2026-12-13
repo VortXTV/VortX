@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -45,11 +49,15 @@ import com.vortx.android.nzb.NzbIndexerConfig
 import com.vortx.android.nzb.NzbIndexerEndpointPolicy
 import com.vortx.android.nzb.NzbIndexerStore
 import com.vortx.android.nzb.NzbIndexerTestReport
+import com.vortx.android.nzb.NzbSearchMode
+import com.vortx.android.nzb.NzbSearchPlan
+import com.vortx.android.nzb.NzbSearchSupport
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 
 /**
  * Reusable phone/TV-ready Newznab editor. Hosts own navigation and construct the owner-scoped [store].
@@ -66,7 +74,7 @@ internal fun NzbIndexerSettingsScreen(
      * (blank means "test the saved key") and the scope this page read, so a host resolves a saved key only for
      * the account and profile on screen. Stored keys never enter Compose state.
      */
-    testIndexer: (suspend (draft: NzbIndexerConfig, typedKey: String, scope: NzbIndexerStore.Scope?) -> NzbIndexerTestReport)? = null,
+    testIndexer: (suspend (draft: NzbIndexerConfig, typedKey: String, scope: NzbIndexerStore.Scope?, revision: Long?) -> NzbIndexerTestReport)? = null,
 ) {
     var revision by remember { mutableStateOf(0) }
     var editing by remember { mutableStateOf<NzbIndexerConfig?>(null) }
@@ -128,6 +136,7 @@ internal fun NzbIndexerSettingsScreen(
             isNew = document?.indexers?.none { it.id == initial.id } != false,
             testIndexer = testIndexer,
             testScope = readScope,
+            testRevision = readRevision,
             onDismiss = { editing = null },
             onSave = { config, key ->
                 val saved = readScope?.let { scope -> store.saveFromRead(config, key, scope, readRevision) } == true
@@ -158,8 +167,9 @@ internal fun NzbIndexerSettingsScreen(
 private fun NzbIndexerEditor(
     initial: NzbIndexerConfig,
     isNew: Boolean,
-    testIndexer: (suspend (NzbIndexerConfig, String, NzbIndexerStore.Scope?) -> NzbIndexerTestReport)?,
+    testIndexer: (suspend (NzbIndexerConfig, String, NzbIndexerStore.Scope?, Long?) -> NzbIndexerTestReport)?,
     testScope: NzbIndexerStore.Scope?,
+    testRevision: Long?,
     onDismiss: () -> Unit,
     onSave: (NzbIndexerConfig, String) -> Unit,
 ) {
@@ -169,13 +179,22 @@ private fun NzbIndexerEditor(
     var endpoint by remember(initial.id) { mutableStateOf(initial.endpoint) }
     var key by remember(initial.id) { mutableStateOf("") }
     var enabled by remember(initial.id) { mutableStateOf(initial.enabled) }
+    var mode by remember(initial.id) { mutableStateOf(initial.searchPlan?.mode ?: NzbSearchMode.AUTO) }
     var testing by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<NzbIndexerTestReport?>(null) }
-    // What a shown result was measured against; editing the address or key hides a result that no longer applies.
-    // The key is kept only as its in-memory hash.
-    var tested by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    // Even an edit back to the previous value retires a pending test. No key or key hash in its receipt.
+    var draftRevision by remember(initial.id) { mutableStateOf(0) }
+    var pendingTest by remember(initial.id) { mutableStateOf<Job?>(null) }
+    fun changed() { pendingTest?.cancel(); testing = false; draftRevision++; report = null }
+    val support = when {
+        testing -> NzbSearchSupport()
+        report != null -> report?.outcome?.takeIf { it.isSuccess }?.capabilities?.support ?: NzbSearchSupport()
+        draftRevision == 0 -> initial.searchPlan?.support ?: NzbSearchSupport()
+        else -> NzbSearchSupport()
+    }
     val resultAnchor = remember { BringIntoViewRequester() }
-    val draft = NzbIndexerConfig(id = initial.id, name = name, endpoint = endpoint, enabled = enabled)
+    val draft = NzbIndexerConfig(id = initial.id, name = name, endpoint = endpoint, enabled = enabled,
+        searchPlan = if (mode == NzbSearchMode.AUTO) null else NzbSearchPlan(mode, support))
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (isNew) "Add Newznab indexer" else "Edit Newznab indexer") },
@@ -184,9 +203,9 @@ private fun NzbIndexerEditor(
             // Test button and its result are taller than that, so the body scrolls itself.
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(endpoint, { endpoint = it }, label = { Text("HTTPS API endpoint") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(endpoint, { if (endpoint != it) changed(); endpoint = it }, label = { Text("HTTPS API endpoint") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(
-                    key, { key = it }, label = { Text(if (isNew) "API key" else "New API key (leave blank to keep current)") },
+                    key, { if (key != it) changed(); key = it }, label = { Text(if (isNew) "API key" else "New API key (leave blank to keep current)") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(enabled, { enabled = it }); Text("Enabled") }
@@ -199,13 +218,14 @@ private fun NzbIndexerEditor(
                             if (testing) return@OutlinedButton
                             testing = true
                             report = null
-                            val measured = endpoint to key.hashCode()
-                            scope.launch {
+                            val measured = draftRevision
+                            val typedKey = key
+                            pendingTest = scope.launch {
                                 try {
-                                    report = test(draft, key, testScope)
-                                    tested = measured
+                                    val result = test(draft, typedKey, testScope, testRevision)
+                                    if (measured == draftRevision) report = result
                                 } finally {
-                                    testing = false
+                                    if (measured == draftRevision) testing = false
                                 }
                             }
                         },
@@ -219,7 +239,7 @@ private fun NzbIndexerEditor(
                     }
                     // Directly under the button, where the viewer is looking, and scrolled into view as it arrives
                     // in case the button sat at the bottom edge of the dialog.
-                    report?.takeIf { tested == (endpoint to key.hashCode()) }?.let { shown ->
+                    report?.let { shown ->
                         NzbIndexerTestResult(shown, Modifier.bringIntoViewRequester(resultAnchor))
                         LaunchedEffect(shown) {
                             withFrameNanos { }
@@ -228,11 +248,50 @@ private fun NzbIndexerEditor(
                     }
                     Text(stringResource(R.string.usenet_test_note), style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
                 }
+                IndexerSearchMode(mode, support) { mode = it }
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(draft, key) }) { Text("Save") }
+            TextButton(enabled = support.permits(mode), onClick = { onSave(draft, key) }) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+@Composable
+private fun IndexerSearchMode(mode: NzbSearchMode, support: NzbSearchSupport, choose: (NzbSearchMode) -> Unit) {
+    Text(stringResource(R.string.usenet_mode_heading), style = VortXTheme.type.cardTitle)
+    Column(Modifier.selectableGroup()) {
+        NzbSearchMode.entries.forEach { choice ->
+            val allowed = support.permits(choice)
+            val label = when (choice) {
+                NzbSearchMode.AUTO -> R.string.usenet_mode_auto
+                NzbSearchMode.ID -> R.string.usenet_mode_id
+                NzbSearchMode.TITLE -> R.string.usenet_mode_title
+                NzbSearchMode.BOTH -> R.string.usenet_mode_both
+            }
+            Row(
+                Modifier.fillMaxWidth().selectable(
+                    selected = choice == mode, enabled = allowed, role = Role.RadioButton, onClick = { choose(choice) },
+                ).padding(vertical = VortXTheme.spacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = choice == mode, onClick = null, enabled = allowed)
+                Spacer(Modifier.width(VortXTheme.spacing.sm))
+                Text(stringResource(label), color = if (allowed) VortXTheme.colors.textPrimary else VortXTheme.colors.textSecondary)
+            }
+        }
+    }
+    val hint = when {
+        !support.permits(mode) || support == NzbSearchSupport() -> R.string.usenet_mode_test
+        mode == NzbSearchMode.ID -> R.string.usenet_mode_id_hint
+        mode == NzbSearchMode.TITLE -> R.string.usenet_mode_title_hint
+        mode == NzbSearchMode.BOTH -> R.string.usenet_mode_both_hint
+        else -> R.string.usenet_mode_auto_hint
+    }
+    Text(stringResource(hint), style = VortXTheme.type.label)
+    if (support.permits(mode) && (mode == NzbSearchMode.ID || mode == NzbSearchMode.BOTH) && support.movieId != support.episodeId) {
+        Text(stringResource(if (support.movieId) R.string.usenet_mode_movies else R.string.usenet_mode_episodes),
+            style = VortXTheme.type.label)
+    }
 }

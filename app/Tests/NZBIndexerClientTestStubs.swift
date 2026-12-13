@@ -19,13 +19,14 @@ struct CredentialScope: Equatable, Sendable { var storageNamespace = "test" }
 @MainActor final class CredentialScopeRegistry {
     static let shared = CredentialScopeRegistry()
     var generation: UInt64 = 0
+    var owner = CredentialScope()
     struct Capture: Equatable, Sendable {
-        let scope = CredentialScope()
+        let scope: CredentialScope
         let generation: UInt64
         var namespace: String { scope.storageNamespace }
     }
-    func capture() -> Capture { .init(generation: generation) }
-    func isCurrent(_ capture: Capture) -> Bool { capture.generation == generation }
+    func capture() -> Capture { .init(scope: owner, generation: generation) }
+    func isCurrent(_ capture: Capture) -> Bool { capture.generation == generation && capture.scope == owner }
 }
 @MainActor final class ProfileStore { static let shared = ProfileStore(); var activeID: UUID? = nil }
 enum UserProfile { static let ownerID = UUID() }

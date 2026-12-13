@@ -67,10 +67,11 @@ class NzbIndexerTestCopyTest {
 
     @Test fun phoneAndTvSettingsPassTheTestAndTheEditorShowsIt() {
         val configured = source("src/main/kotlin/com/vortx/android/ui/screens/ConfiguredUsenetSettings.kt")
-        assertTrue("the configured screen passes a test", configured.contains("testIndexer = { draft, typedKey, scope ->"))
+        assertTrue("the configured screen passes a revision-bound test", configured.contains("testIndexer = { draft, typedKey, scope, revision ->"))
         assertTrue("the shared rule picks the key", configured.contains("NzbIndexerConnectionTest.start("))
         assertTrue("a changed account or profile stops the test", configured.contains("store.isCurrent(scope)"))
-        assertTrue("a blank key tests the saved key", configured.contains("store.keyFor(draft.id, scope)"))
+        assertTrue("a blank key tests the saved key from the displayed revision", configured.contains("store.keyFor(draft.id, scope, revision)"))
+        assertTrue("each test request rechecks the displayed revision", configured.contains("nzbReadMatchesRevision(store.read(scope), revision)"))
         assertTrue(configured.contains("NzbIndexerConnectionTest()"))
         assertTrue(source("src/main/kotlin/com/vortx/android/ui/VortXApp.kt").contains("ConfiguredNzbIndexerSettingsScreen("))
         assertTrue(source("src/main/kotlin/com/vortx/android/ui/tv/TvSettingsScreen.kt").contains("ConfiguredNzbIndexerSettingsScreen("))
