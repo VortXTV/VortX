@@ -4,7 +4,11 @@ const paths = {
   policy: 'app/SourcesShared/SourceQuickFilterPolicy.swift', model: 'app/SourcesShared/SourceListModel.swift',
   controls: 'app/SourcesShared/SourceQuickFilterControls.swift', ios: 'app/SourcesiOS/iOSDetailView.swift',
   tv: 'app/SourcesTV/DetailView.swift', ranking: 'app/SourcesShared/StreamRanking.swift',
-  cache: 'app/SourcesShared/DebridResolver.swift', project: 'app/project.yml'
+  cache: 'app/SourcesShared/DebridResolver.swift', project: 'app/project.yml',
+  memory: 'app/SourcesShared/SourceQuickFilterMemory.swift', search: 'app/SourcesShared/SourceSearch.swift',
+  sort: 'app/SourcesShared/SourceSortPolicy.swift', tvSearch: 'app/SourcesTV/TVSourceSearchControls.swift',
+  tvSettings: 'app/SourcesTV/SettingsView.swift', iosSettings: 'app/SourcesiOS/iOSSettingsView.swift',
+  backup: 'app/SourcesShared/SettingsBackup.swift'
 };
 const sources = Object.fromEntries(Object.entries(paths).map(([key, path]) => [key, fs.readFileSync(root + '/' + path, 'utf8')]));
 function need(ok, message) { if (!ok) throw Error(message); }
@@ -16,7 +20,7 @@ function has(text, tokens, message) { for (const token of tokens) need(text.incl
 function contract(s) {
   const rebuild = between(s.model, 'private func rebuild()', 'func sourceIndexLifecycleDidClose(');
   has(rebuild, ['let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,',
-    'reportedTags: StreamRanking.flavorTags', 'quickFilterSession.index : .empty',
+    'reportedTags: StreamRanking.flavorTags', 'searchLabel: StreamRanking.qualityLabel', 'quickFilterSession.index : .empty',
     'publicationOwner.installQuickFilterIndex(quickFilterIndex)', 'publicationOwner.publishedGroups = ranked', 'publicationOwner.publishedBest = rankedBest'], 'real ranked/display split');
   need(rebuild.indexOf('let quickFilterIndex =') < rebuild.indexOf('await MainActor.run'), 'tag parsing stays detached');
   has(rebuild, ['let owner = self', 'let originalCoreIdentity = ObjectIdentifier(core)',
@@ -40,6 +44,24 @@ function contract(s) {
     'quickFilterIdentity != identity || quickFilterProfileID != profileID',
     'quickFilterSession.displayed(', 'scopeIsCurrent: publishedIdentity == outputIdentity(for: context) && quickFilterIdentity == publishedIdentity',
     'cacheIsCurrent: quickFilterCacheCapture.map { CredentialScopeRegistry.shared.isCurrent($0) } == true'], 'actual shared display lifecycle and cache-only gate');
+  // Remember filters: the display region persists only through SourceQuickFilterMemory, writes on a viewer's
+  // choice, and restores only when the scope resets (new title, profile or account), never mid-title.
+  has(selection, ['SourceQuickFilterMemory.remember(selection, profile: quickFilterProfileID)'], 'remembered chips follow the viewer choice');
+  has(display, ['let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()',
+    'quickFilterSession.install(index, resetSelection: reset, restoring: restoring,'], 'remembered chips restore on a scope reset only');
+  need(!/SourceQuickFilterMemory/.test(projection), 'a cache refresh never reads or writes remembered chips');
+  has(s.memory, ['static let enabledKey = "vortx.streams.rememberQuickFilters"', 'static let savedKey = "vortx.streams.savedQuickFilters"',
+    'guard isEnabled(defaults: defaults), let saved', 'guard isEnabled(defaults: defaults) else { return }',
+    'let pills = selection.pills', 'defaults.removeObject(forKey: savedKey)'], 'remembered chips are opt-in, per profile and chips only');
+  need(!/\.search\b/.test(s.memory), 'the search text is never stored');
+  need(!/StreamRanking|UserDefaults|SourcePreferences|SourceQuickFilterMemory/.test(s.search), 'the matcher is pure');
+  need(!/StreamRanking|UserDefaults|SourcePreferences/.test(s.sort), 'the sort policy is pure');
+  const backupLocal = between(s.backup, 'static let deviceLocalKeys: Set<String> = [', '    ]');
+  has(backupLocal, ['"vortx.streams.rememberQuickFilters"', '"vortx.streams.savedQuickFilters"'], 'both keys stay on the device');
+  for (const settings of [s.tvSettings, s.iosSettings]) {
+    has(settings, ['@AppStorage(SourceQuickFilterMemory.enabledKey)', 'SourceQuickFilterMemory.forgetAll()', 'Remember filters'],
+      'Remember filters row on every Apple settings screen');
+  }
   need(!/NativeAccepted|nativeAccepted|registryGeneration|quickFilterOwner/.test(display + rebuild), 'optional facets cannot add a native registry availability gate');
   const retired = s.model.slice(s.model.indexOf('func sourceIndexLifecycleDidClose('));
   has(retired, ['quickFilterSession.invalidate()', 'quickFilterIdentity = nil', 'quickFilterProfileID = nil',
@@ -66,7 +88,11 @@ function contract(s) {
   need(s.policy.indexOf('let occurrence =') < s.policy.indexOf('func project('), 'duplicate identity allocated before filtering');
   const identity = between(s.policy, 'var priorIDs:', '        func project(');
   need(!/firstIndex|removeFirst|remove\(at:|contains\(.*\.id|usedIDs/.test(identity), 'duplicate buckets use O(1) cursor consumption, never repeated scans or shifts');
-  need(!/UserDefaults|SourcePreferences|TrackPreferences|StreamRanking\.isCached|playableURL|JSONEncoder|JSONSerialization/.test(s.policy), 'policy cannot persist/rank/resolve/serialize or treat URL as cache proof');
+  need(!/UserDefaults|SourcePreferences|TrackPreferences|StreamRanking\.isCached|playableURL|JSONEncoder|JSONSerialization|SourceQuickFilterMemory/.test(s.policy), 'policy cannot persist/rank/resolve/serialize or treat URL as cache proof');
+  has(s.policy, ['codec != nil || search.isActive }', 'if resetSelection { selection = restoring.pills }',
+    '&& (!selection.search.isActive || SourceSearch.matches(selection.search, row.search))',
+    'search: SourceSearch.document(addon: group.addon, stream: stream,', 'qualityLabel: searchLabel(stream), tags: reported))'],
+    'search is a list filter over parse-once rows, and a reset never restores it');
   const projected = between(s.policy, 'func project(', '    /// The actual model');
   need(!/\.sort(?:ed)?\(/.test(projected), 'projection preserves admitted source order');
   has(s.policy, ['struct Session: Sendable', 'groups = index.project(selection,', 'mutating func invalidate() { self = Session() }',
@@ -88,6 +114,12 @@ function contract(s) {
     'filterBarOwnsUpEscape(groupsCount: groups.count, hasQuickFilters: true)',
     'sourceRowOwnsUpEscape(at: index, groupsCount: groups.count, hasQuickFilters: true)',
     'No sources match these list filters.'], 'TV source projection/focus wiring');
+  has(s.tv, ['TVSourceSearchControls(selection: sourceList.quickFilters, change: sourceList.setQuickFilters, sort: $sourceSort)',
+    'if sourceSort == .best {', String.raw`SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,`,
+    'SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue',
+    'sourceSort = SourceSortPolicy.Mode(key: SourcePreferences.shared.defaultSourceSort)'], 'TV search and sort order rows only');
+  has(s.tvSearch, ['next.search = SourceSearch.Query(text)', 'next.search = .empty',
+    'let change: @MainActor (SourceQuickFilterPolicy.Selection) -> Void', 'Search sources'], 'TV search field is a list filter');
   const tags = between(s.ranking, 'static func flavorTags(', '    /// The parsed file size');
   has(tags, ['let t = qualityText(s)', 'tags.append("DV")', 'tags.append("HDR10+")',
     'tags.append("HEVC")', 'tags.append("H.264")', 'tags.append("AV1")'], 'actual provider-text tag origin');
@@ -131,7 +163,20 @@ const mutations = [
   ['ios', 'lhs.quickFilters == rhs.quickFilters', 'true'],
   ['ios', 'sourceRows.filter { sourceFilter == nil || $0.group.id == sourceFilter }', 'sourceRows.filter { sourceFilter == nil || $0.group.addon == sourceFilter }'],
   ['tv', 'let visible = sourceList.quickFilterGroups.filter', 'let visible = sourceList.groups.filter'],
-  ['tv', 'filterBarOwnsUpEscape(groupsCount: groups.count, hasQuickFilters: true)', 'filterBarOwnsUpEscape(groupsCount: groups.count)']
+  ['tv', 'filterBarOwnsUpEscape(groupsCount: groups.count, hasQuickFilters: true)', 'filterBarOwnsUpEscape(groupsCount: groups.count)'],
+  ['model', 'searchLabel: StreamRanking.qualityLabel', 'searchLabel: { _ in "Other" }'],
+  ['model', 'SourceQuickFilterMemory.remember(selection, profile: quickFilterProfileID)', ''],
+  ['model', 'let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()', 'let restoring = SourceQuickFilterMemory.restored(profile: profileID)'],
+  ['policy', 'if resetSelection { selection = restoring.pills }', 'if resetSelection { selection = restoring }'],
+  ['policy', '|| SourceSearch.matches(selection.search, row.search))', '|| true)'],
+  ['policy', 'codec != nil || search.isActive }', 'codec != nil }'],
+  ['memory', 'guard isEnabled(defaults: defaults) else { return }', ''],
+  ['memory', 'let pills = selection.pills', 'let pills = selection'],
+  ['search', 'enum SourceSearch {', 'enum SourceSearch { static let ranking = StreamRanking.self'],
+  ['tv', 'if sourceSort == .best {', 'if true {'],
+  ['tvSearch', 'next.search = SourceSearch.Query(text)', 'next.search = .empty'],
+  ['backup', '"vortx.streams.savedQuickFilters",', ''],
+  ['tvSettings', 'SourceQuickFilterMemory.forgetAll()', '']
 ];
 for (const [key, from, to] of mutations) {
   need(sources[key].includes(from), 'missing negative-control site');
