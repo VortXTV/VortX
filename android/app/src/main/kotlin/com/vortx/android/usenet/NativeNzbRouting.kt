@@ -33,6 +33,8 @@ internal object NativeNzbRouting {
         claimFallbackCreate: (url: String) -> Boolean = { false },
         /** Gives back a claim the TorBox leg did not spend (its create failed, was refused, or never ran). */
         releaseFallbackCreate: (url: String) -> Unit = {},
+        /** Why the encrypted store could not supply every enabled login, if any. */
+        savedLoginBlock: UsenetLoginBlock? = null,
     ): NativeNzbPlayback? {
         var retained: NativeNzbPlayback? = null
         var transferred = false
@@ -40,8 +42,12 @@ internal object NativeNzbRouting {
             val result = withTimeout(timeoutMs) {
                 val urls = NativeNzbInputs.mirrors(null, mirrors)
                 require(urls.isNotEmpty()) { "NZB mirrors are missing" }
-                val addon = NativeNzbInputs.servers(addonServers)
-                val saved = NativeNzbInputs.servers(savedServers)
+                val addon = NativeNzbInputs.eligibleServers(addonServers)
+                val saved = NativeNzbInputs.eligibleServers(savedServers)
+                val loginBlock = savedLoginBlock ?: UsenetLoginBlock.TLS_REQUIRED.takeIf {
+                    addon.size != addonServers.size || saved.size != savedServers.size
+                }
+                val complete = loginBlock == null
                 coroutineScope {
                     val work = async {
                         suspend fun current() {
@@ -49,23 +55,32 @@ internal object NativeNzbRouting {
                             if (!isCurrent()) throw CancellationException("Usenet playback owner changed")
                         }
                         current()
-                        // A positively cached TorBox mirror is an intentional cloud selection; do not start NNTP.
+                        // A cache hint is not proof of an existing job. When a login was blocked, a
+                        // reuse miss must leave the ordered eligible servers available to play.
                         val cached = urls.firstOrNull { confirmedCached?.contains(it) == true }
                         if (cached != null && torBoxConfigured) {
-                            val result = torBox(cached, true)
+                            val result = torBox(cached, complete)
                             current()
                             DiagnosticsLog.log("usenet", "route=torbox_cached outcome=${if (result != null) "ready" else "none"}")
-                            return@async result?.let { NativeNzbPlayback(it, AutoCloseable {}, isLocal = false) }
+                            if (result != null) return@async NativeNzbPlayback(result, AutoCloseable {}, isLocal = false)
+                            if (complete) return@async null
                         }
                         var failedLocal = false
-                        var localReason: String? = null
+                        var localReason = loginBlock?.reason
                         for ((route, servers) in listOf("addon" to addon, "saved" to saved).filter { it.second.isNotEmpty() }) {
                             current()
                             val value = try { local(urls, servers) }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) {
                                 failedLocal = true
-                                localReason = (error as? NativeNzbTransport.Unavailable)?.reason ?: localReason
+                                // A failed subset cannot prove absence everywhere. Keep the repair action or
+                                // a more specific failure (for example, an indexer refusal) in that case.
+                                val reason = (error as? NativeNzbTransport.Unavailable)?.reason
+                                val kind = UsenetLocalFailure.of(reason)
+                                if (complete || (kind != UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER &&
+                                    kind != UsenetLocalFailure.OTHER && !UsenetLocalFailure.isIndexerRefusal(localReason))) {
+                                    localReason = reason ?: localReason
+                                }
                                 DiagnosticsLog.log("usenet", "route=$route servers=${servers.size} outcome=failed reason=${
                                     if (error is NativeNzbTransport.SelectionUnmatched) "selection_unmatched" else "unavailable"}")
                                 continue
@@ -76,14 +91,14 @@ internal object NativeNzbRouting {
                             return@async value
                         }
                         current()
-                        if (torBoxConfigured && (confirmedCached == null || cached != null)) {
+                        if (torBoxConfigured && confirmedCached == null) {
                             // With their own providers saved, a play starts no TorBox download beyond the one per
                             // NZB below; an existing or finished TorBox job for this NZB is still used.
-                            val url = cached ?: urls.first()
-                            var allowCreate = saved.isEmpty()
+                            val url = urls.first()
+                            var allowCreate = complete && saved.isEmpty()
                             var claimed = false
                             // Never for an indexer refusal: TorBox would fetch the same refused link.
-                            if (!allowCreate && failedLocal && UsenetLocalFailure.cloudCanRecover(localReason) &&
+                            if (complete && !allowCreate && failedLocal && UsenetLocalFailure.cloudCanRecover(localReason) &&
                                 claimFallbackCreate(url)) {
                                 allowCreate = true
                                 claimed = true
@@ -96,15 +111,15 @@ internal object NativeNzbRouting {
                                 "outcome=${if (result != null) "ready" else "none"}")
                             // No TorBox job and none started: report the own providers' actual failure. An indexer
                             // refusal never mentions TorBox (it would fetch the same refused link).
-                            if (result == null && failedLocal) {
+                            if (result == null && (failedLocal || !complete)) {
                                 throw NativeNzbTransport.Unavailable(localReason,
-                                    torBoxNotTried = !allowCreate && !UsenetLocalFailure.isIndexerRefusal(localReason))
+                                    torBoxNotTried = complete && !allowCreate && !UsenetLocalFailure.isIndexerRefusal(localReason))
                             }
                             return@async result?.let { NativeNzbPlayback(it, AutoCloseable {}, isLocal = false) }
                         }
                         DiagnosticsLog.log("usenet", "route=none addon_servers=${addon.size} saved_servers=${saved.size} " +
                             "torbox=$torBoxConfigured local_failed=$failedLocal")
-                        if (failedLocal) throw NativeNzbTransport.Unavailable(localReason)
+                        if (failedLocal || !complete) throw NativeNzbTransport.Unavailable(localReason)
                         null
                     }
                     val monitor = launch {

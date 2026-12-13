@@ -207,6 +207,20 @@ class UsenetOutcomeContractTest {
         assertNull("forgetting clears the engine's answers too", memory.verdict(listOf(playedLink)))
     }
 
+    @Test fun `incomplete provider coverage asks nothing and learns no dead verdict`() = runBlocking {
+        val link = "https://indexer.example/release.nzb"
+        val good = "nntps://viewer:secret@secure.example:563/4"
+        for (bad in listOf("nntp://viewer:secret@old.example:119/4", "malformed")) {
+            val memory = memory()
+            var queries = 0
+            val engine = UsenetOutcomeEngine { request -> queries++; deadAnswer(request) }
+            val lookups = UsenetOutcomeLookups(memory, engine, servers = { listOf(good, bad) })
+            lookups.ask(listOf(link), "film", this)?.join()
+            assertEquals(0, queries)
+            assertNull(memory.verdict(listOf(link)))
+        }
+    }
+
     @Test fun `one source list asks once, marks rows before playback, and asks again only when needed`() = runBlocking {
         val memory = memory()
         val asked = ArrayList<NativeNzbTransport.OutcomeLookup>()

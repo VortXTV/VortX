@@ -255,6 +255,33 @@ class TorBoxUsenetWaitTest {
         resolveUsenet(nzb, hash, allowCreate = allowCreate, wait = wait, onCreateAcknowledged = onCreateAcknowledged)
     }
 
+    @Test fun blockedAddonLoginCannotTurnExplicitPlayOrACacheHintIntoANewJob() = runBlocking {
+        for (native in listOf(true, false)) {
+            fixture.reset()
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native)
+            val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash,
+                usenetServers = listOf("nntp://viewer:secret@old.invalid:119/4"))
+            fixture.readyAt = 1
+            for (cached in listOf(null, setOf(fixture.nzb))) {
+                val outcome = runCatching {
+                    withProviderPlay({ true }) {
+                        coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = cached, permitsUsenetFallbackCreate = true)
+                    }
+                }
+                assertNull(outcome.getOrNull())
+                val error = outcome.exceptionOrNull() as? NativeNzbTransport.Unavailable
+                assertEquals("secure_login_required", error?.reason)
+                assertFalse(fixture.paths.any { it.startsWith("create") || it.startsWith("requestdl") })
+            }
+            fixture.listed = true
+            val existing = withProviderPlay({ true }) {
+                coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = setOf(fixture.nzb), permitsUsenetFallbackCreate = true)
+            }
+            assertEquals("https://cdn.fixture.invalid/video.mkv", existing?.url)
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
     @Test fun automaticCloudPicksOnlyReuseAnExistingJobEvenWithACacheHint() = runBlocking {
         val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys)
         val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash)
