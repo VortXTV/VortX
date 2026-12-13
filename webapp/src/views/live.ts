@@ -1,3 +1,4 @@
+import { addonOrder } from "../lib/addonOrder";
 import "../styles/live.css";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, fetchCatalog } from "../lib/addon";
@@ -74,7 +75,7 @@ export function renderLive(host: HTMLElement, addons: Addon[]): void {
   bannerShown = "";
   entry = LiveNumberEntry.empty;
   missing = null;
-  if (!liveRefs(addons).length) {
+  if (!liveRefs(addonOrder(addons, "catalog").addons).length) {
     host.innerHTML = `
       <div class="discover">
         <div class="discover-head"><h1 class="page-title">Live</h1></div>
@@ -99,11 +100,12 @@ export function renderLive(host: HTMLElement, addons: Addon[]): void {
 
 /** Fetch the live catalogs, then paint and wire the page. */
 export async function loadLive(addons: Addon[]): Promise<void> {
-  const refs = liveRefs(addons);
+  const order = addonOrder(addons, "catalog");
+  const refs = liveRefs(order.addons);
   const root = document.getElementById("live-root");
   if (!refs.length || !root) return;
   const pages = await Promise.all(refs.map((ref) => fetchCatalog(ref, 0)));
-  if (!root.isConnected) return;
+  if (!root.isConnected || !order.current()) return;
   channels = channelsFrom(refs.map((ref, i) => ({ addonBase: ref.addon.transportUrl, items: pages[i] })));
   memory().bind(activeProfileId());
   wire(root);

@@ -1,3 +1,4 @@
+import { Storage } from "./auth-adoption.fixtures.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -45,6 +46,9 @@ registerHooks({ resolve(specifier, context, next) {
 globalThis.HTMLElement = class extends EventTarget {};
 const dom = createFakeDom({ Base: globalThis.HTMLElement });
 globalThis.document = dom.document;
+// Real provider-order admission needs an empty browser tab, distinct from inaccessible storage.
+globalThis.sessionStorage = new Storage();
+globalThis.localStorage = new Storage();
 // The address bar: the router reads the hash, and a used link's time leaves it through replaceState.
 const addressChanges = [];
 globalThis.location = { hash: "#/", href: "https://web.vortx.test/" };

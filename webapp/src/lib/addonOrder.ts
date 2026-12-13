@@ -1,0 +1,111 @@
+import type { Addon } from "./types";
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { sourcePreferenceProfile, installedUrls, hasNativeAccountProjection, captureProgressAdmission } from "./store";
+import { profiles, temporaryGuestProfile, activeProfile, hasNativeProfiles } from "./profiles";
+import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
+
+export type AddonTask = "catalog" | "search" | "stream";
+
+let generation = 0;
+if (typeof window !== "undefined") {
+  window.addEventListener?.("vortx:profile-changed", () => generation++);
+  window.addEventListener?.("vortx:addons-changed", () => generation++);
+  window.addEventListener?.("storage", ({ key }) => {
+    if (!key || key.startsWith("vortx.web.activeProfile.v1") || key === "vortx.web.profiles.v1" ||
+        key.startsWith("vortx.web.addons.v1")) generation++;
+  });
+}
+
+function enabled(): string[] {
+  return installedUrls().map(url => url.trim().replace(/^stremio:\/\//i, "https://"));
+}
+
+/** A saved preference can only rearrange supplied, enabled installations. Neither the list nor
+ *  an installation's address is written to account settings, profiles or portable backups. */
+export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover") {
+  const denied = { addons: [] as Addon[], custom: false, editable: false, bound: false,
+    current: () => false, save: (_next: Addon[] | null) => false };
+  try {
+    const urls = enabled();
+    const allowed = new Set(urls);
+    // Consume each enabled URL once, keeping the supplied manifest and its original position.
+    const addons = input.filter(addon => allowed.delete(addon.transportUrl));
+    const { session, mode, revision } = sessionOwner();
+    if (mode === "blocked") return denied;
+    const captured = generation;
+    const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
+    const account = session?.account.id;
+    if (!owns()) return denied;
+    // Only initialise an empty first visit. A missing selection must never fall back to Owner.
+    if (!session && !hasNativeAccountProjection() && localStorage.getItem("vortx.web.profiles.v1") === null &&
+        localStorage.getItem("vortx.web.activeProfile.v1") === null) profiles();
+    const profile = sourcePreferenceProfile(account);
+    const stamp = JSON.stringify(urls);
+    function guard(matches: () => boolean) {
+      let retired = false;
+      return () => {
+        if (retired) return false;
+        try {
+          retired = !matches() || sessionOwner().revision !== revision || generation !== captured ||
+            !owns() || JSON.stringify(enabled()) !== stamp;
+        } catch { retired = true; }
+        return !retired;
+      };
+    }
+    if (!profile) {
+      const guest = !session && !hasNativeAccountProjection() && temporaryGuestProfile();
+      if (guest) {
+        const current = guard(() => !hasNativeAccountProjection() && temporaryGuestProfile() === guest);
+        return current() ? { ...denied, addons, current } : denied;
+      }
+      // Discover also serves ordinary public posters to protected local viewers and an admitted
+      // native roster. This exception never admits seeds, search text, streams or saved priorities.
+      if (surface !== "discover" || task !== "catalog" || hasNativeAccountProjection()) return denied;
+      const native = hasNativeProfiles();
+      const viewer = activeProfile();
+      const admitted = captureProgressAdmission();
+      const current = guard(() => {
+        if (hasNativeAccountProjection() || !admitted() || activeProfile() !== viewer) return false;
+        if (native) return !!session && hasNativeProfiles() && !!viewer.nativeBinding;
+        if (!viewer.kids && !viewer.restricted) return false;
+        const roster = JSON.parse(localStorage.getItem("vortx.web.profiles.v1") ?? "null");
+        const id = localStorage.getItem("vortx.web.activeProfile.v1") ?? roster?.[0]?.id;
+        return Array.isArray(roster) && id === viewer.id && roster.filter(row => row?.id === id).length === 1;
+      });
+      return current() ? { ...denied, addons, current } : denied;
+    }
+    const binding = canonicalJSONHashSync([account ?? null, profile.id, profile.binding ?? null], "addon-order-viewer-v1");
+    const key = `vortx.web.addon-order.${binding}.${task}`;
+    const raw = localStorage.getItem(key);
+    const current = guard(() => {
+      const active = sourcePreferenceProfile(account);
+      return active?.id === profile.id && active.binding === profile.binding && localStorage.getItem(key) === raw;
+    });
+    if (!current()) return denied;
+    const unreadable = { ...denied, addons, bound: true, current };
+    let custom = false;
+    const identity = (addon: Addon) => canonicalJSONHashSync([binding, addon.transportUrl], "addon-order-install-v1");
+    if (raw !== null) {
+      if (raw.length > 65536) return unreadable;
+      let saved: unknown;
+      try { saved = JSON.parse(raw); } catch { return unreadable; }
+      if (!Array.isArray(saved) || !saved.every(id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)) ||
+          new Set(saved).size !== saved.length) return unreadable;
+      const ranks = new Map(saved.map((id, i) => [id, i]));
+      const rank = new Map(addons.map(addon => [addon, ranks.get(identity(addon)) ?? saved.length]));
+      custom = addons.some(addon => rank.get(addon)! < saved.length);
+      addons.sort((a, b) => rank.get(a)! - rank.get(b)!);
+    }
+    function save(next: Addon[] | null): boolean {
+      if (!current()) return false;
+      try {
+        const value = next && JSON.stringify(next.map(identity));
+        if (value === null) localStorage.removeItem(key);
+        else if (value.length <= 65536) localStorage.setItem(key, value);
+        else return false;
+        return localStorage.getItem(key) === value;
+      } catch { return false; }
+    }
+    return { addons, custom, editable: true, bound: true, current, save };
+  } catch { return denied; }
+}

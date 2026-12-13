@@ -59,6 +59,7 @@ export function retireNativeLookIntent(scope: string, profileId: string, binding
   } catch { /* A live newer edit must never be retired by this receipt. */ }
 }
 let cache: Profile[] | null = null;
+let temporaryGuest: Profile | undefined;
 let nativeRoster: Profile[] | null = null;
 let nativeScope = "";
 const activeKey = (): string => nativeRoster ? `${ACTIVE_KEY}.${nativeScope}` : ACTIVE_KEY;
@@ -126,6 +127,7 @@ function persist(profiles: Profile[]): void {
   cache = profiles;
   try {
     localStorage.setItem(KEY, JSON.stringify(profiles));
+    temporaryGuest = undefined;
   } catch {
     /* private mode / quota: keep the in-memory roster for this session */
   }
@@ -150,8 +152,10 @@ export function profiles(): Profile[] {
   if (nativeRoster) return nativeRoster;
   if (cache) return cache;
   let parsed: Profile[] = [];
+  let firstVisit = false;
   try {
     const raw = localStorage.getItem(KEY);
+    firstVisit = raw === null;
     parsed = raw ? (JSON.parse(raw) as Profile[]) : [];
   } catch {
     parsed = [];
@@ -160,6 +164,7 @@ export function profiles(): Profile[] {
   if (!valid.length) {
     const def: Profile = { id: randomId(), name: "You", avatar: PROFILE_AVATARS[0], look: lookFromSettings() };
     cache = [def];
+    if (firstVisit) temporaryGuest = def;
     persist(cache);
     return cache;
   }
@@ -211,6 +216,19 @@ export function canPreviewDiscover(profile: Profile): boolean {
 export function activeScope(): string {
   const id = activeProfileId();
   return isOwnerProfile(id) ? "" : id;
+}
+
+/** Only the default created in this tab on an empty first visit may keep
+ *  browsing after its roster write failed. This never supplies a storage key. */
+export function temporaryGuestProfile(): Profile | null {
+  const guest = temporaryGuest;
+  if (!guest || nativeScope || nativeRoster || cache?.length !== 1 || cache[0] !== guest ||
+      guest.kids || guest.restricted || guest.badgeAccount || guest.nativeBinding) return null;
+  try {
+    return localStorage.getItem(KEY) === null && localStorage.getItem(ACTIVE_KEY) === null ? guest : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Read the active key once. Unlike navigation, a failed or stale profile selection

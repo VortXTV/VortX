@@ -1,3 +1,4 @@
+import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, fetchCatalog, fetchTopPicks, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
@@ -19,7 +20,7 @@ function railKey(ref: CatalogRef): string {
 
 /** Render the static Home shell; rails are filled in by loadBoard as catalogs resolve. */
 export function renderBoardShell(host: HTMLElement, addons: Addon[]): void {
-  const refs = catalogRefs(addons);
+  const refs = catalogRefs(addonOrder(addons, "catalog").addons);
   if (!refs.length) {
     host.innerHTML = emptyBoard();
     return;
@@ -70,15 +71,16 @@ function topPicksPlaceholder(): string {
 
 /** Fill the Top Picks rail from genre-similar recommendations off the user's seeds; removes the section
  *  on cold start / no results. Fail-soft, async (does not block the catalog rails). */
-async function loadTopPicks(addons: Addon[], generation: number): Promise<void> {
+async function loadTopPicks(addons: Addon[], generation: number, permitted: () => boolean): Promise<void> {
   const section = document.getElementById("top-picks");
   const body = document.getElementById("top-picks-body");
   if (!section || !body) return;
   const seeds = topPicksSeeds();
   const exclude = new Set(seeds.map((s) => s.id));
-  const picks = await fetchTopPicks(addons, seeds, exclude);
-  if (generation !== boardGeneration || document.getElementById("top-picks") !== section
-    || document.getElementById("top-picks-body") !== body) return;
+  const current = () => generation === boardGeneration && document.getElementById("top-picks") === section &&
+    document.getElementById("top-picks-body") === body && permitted();
+  const picks = await fetchTopPicks(addons, seeds, exclude, current);
+  if (!current()) return;
   if (!picks.length) {
     section.remove();
     return;
@@ -111,14 +113,17 @@ function continueWatchingRail(): string {
 /** Fetch each catalog and paint its rail; bad add-ons leave an empty rail rather than failing Home. */
 export async function loadBoard(addons: Addon[]): Promise<void> {
   const generation = ++boardGeneration;
-  void loadTopPicks(addons, generation); // personalized rail; fills/removes itself, never blocks the catalog rails
-  const refs = catalogRefs(addons);
+  const order = addonOrder(addons, "catalog");
+  // Keep metadata in installation order. Only the eligible catalogue rails are rearranged.
+  const enabled = new Set(order.addons);
+  if (order.bound) void loadTopPicks(addons.filter(addon => enabled.has(addon)), generation, order.current);
+  const refs = catalogRefs(order.addons);
   let heroSeeded = false;
   await Promise.all(
     refs.map(async (ref, i) => {
       const body = document.getElementById(`rail-body-${i}`);
       const metas = await fetchCatalog(ref);
-      if (generation !== boardGeneration || !body || document.getElementById(`rail-body-${i}`) !== body) return;
+      if (generation !== boardGeneration || !body || document.getElementById(`rail-body-${i}`) !== body || !order.current()) return;
       const section = body.closest(".rail-section");
       if (!metas.length) {
         section?.classList.add("rail-empty");

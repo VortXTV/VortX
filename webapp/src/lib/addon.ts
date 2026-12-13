@@ -207,11 +207,13 @@ export async function fetchTopPicks(
   addons: Addon[],
   seeds: MetaItem[],
   excludeIds: Set<string>,
+  current?: (seed: MetaItem) => boolean,
 ): Promise<MetaItem[]> {
   const top = seeds.slice(0, 3);
   if (!top.length) return [];
-  const metas = await Promise.all(top.map((s) => fetchMeta(addons, s.type, s.id)));
-  const lists = await Promise.all(metas.map((m) => (m ? fetchSimilar(m) : Promise.resolve([]))));
+  const metas = await Promise.all(top.map((s) => fetchMeta(addons, s.type, s.id,
+    current ? { current: () => current(s) } : undefined)));
+  const lists = await Promise.all(metas.map((m, i) => (m && (!current || current(top[i])) ? fetchSimilar(m) : Promise.resolve([]))));
   const seen = new Set(excludeIds);
   const out: MetaItem[] = [];
   const maxLen = lists.reduce((n, l) => Math.max(n, l.length), 0);

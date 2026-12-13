@@ -1,3 +1,4 @@
+import { Storage } from "./auth-adoption.fixtures.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -48,6 +49,10 @@ class Element {
 }
 globalThis.HTMLElement = Element;
 globalThis.document = { title: "" };
+// Real provider-order admission needs an empty browser tab, distinct from inaccessible storage.
+globalThis.sessionStorage = new Storage();
+const browserStorage = globalThis.localStorage = new Storage();
+browserStorage.setItem("vortx.web.profiles.v1", JSON.stringify([{ id: "local", name: "Viewer", look: {} }]));
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const action = (name, data = {}) => handleDetailClick(new Element({ action: name, ...data }));
@@ -166,7 +171,7 @@ test("source rows show quality, add-on, TORRENT, cached, range and audio pills, 
 });
 test("a usenet link that failed twice before playing is remembered, labelled, listed last and skipped by Watch", async () => {
   const saved = new Map();
-  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : null,
+  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : browserStorage.getItem(key),
     setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key) };
   try {
     const missing = "https://media.invalid/nzb/missing?apikey=KEY", works = "https://media.invalid/nzb/works?apikey=KEY";
@@ -196,12 +201,12 @@ test("a usenet link that failed twice before playing is remembered, labelled, li
     assert.deepEqual(f.played[3].options.fallbacks, [works], "dead rows remain manual only");
     closeDetail();
   } finally {
-    delete globalThis.localStorage;
+    globalThis.localStorage = browserStorage;
   }
 });
 test("a network error or an offline browser never marks a usenet link unavailable", async () => {
   const saved = new Map();
-  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : null,
+  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : browserStorage.getItem(key),
     setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key) };
   const navigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   try {
@@ -228,13 +233,13 @@ test("a network error or an offline browser never marks a usenet link unavailabl
   } finally {
     if (navigator) Object.defineProperty(globalThis, "navigator", navigator);
     else delete globalThis.navigator;
-    delete globalThis.localStorage;
+    globalThis.localStorage = browserStorage;
   }
 });
 
 test("a row click plays the row the viewer saw, even after a verdict learned since the last render", async () => {
   const saved = new Map();
-  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : null,
+  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : browserStorage.getItem(key),
     setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key) };
   try {
     const missing = "https://media.invalid/nzb/missing?apikey=KEY", works = "https://media.invalid/nzb/works?apikey=KEY";
@@ -255,7 +260,7 @@ test("a row click plays the row the viewer saw, even after a verdict learned sin
     assert.equal(f.played[1].url, missing, "the first row the viewer saw is the one that plays");
     closeDetail();
   } finally {
-    delete globalThis.localStorage;
+    globalThis.localStorage = browserStorage;
   }
 });
 

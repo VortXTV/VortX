@@ -1,4 +1,5 @@
 import type { Addon } from "../lib/types";
+import { mountAddonOrder } from "./addonOrderControls";
 import { CINEMETA_URL } from "../lib/addon";
 import { AddonEditUnavailable, addAddon, addonEditNotice, installedUrls, removeAddon } from "../lib/store";
 import { actionOf, escapeHtml, httpUrl } from "../lib/dom";
@@ -62,10 +63,13 @@ export function renderAddons(host: HTMLElement, addons: Addon[], onChange: () =>
         <button class="chip" type="submit"${notice ? " disabled" : ""}>Install</button>
       </form>
       <p class="addon-error" id="addon-error" role="alert"${notice ? "" : " hidden"}>${escapeHtml(notice ?? "")}</p>
+      ${notice ? "" : '<section id="addon-order" aria-label="Add-on priority"></section>'}
       <div class="addon-list">${rows}</div>
     </div>`;
   const input = host.querySelector<HTMLInputElement>("#addon-url");
   if (input && draft !== undefined) input.value = draft;
+  const order = host.querySelector<HTMLElement>("#addon-order");
+  if (order) mountAddonOrder(order, addons);
   if (!notice) void runHealthChecks(host);
 }
 
