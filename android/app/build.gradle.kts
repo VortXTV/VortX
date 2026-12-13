@@ -551,7 +551,14 @@ val cargoNdkBuildVortxFfi = tasks.register<Exec>("cargoNdkBuildVortxFfi") {
             add("--platform"); add(nativeApiLevel.toString())
             add("-o"); add(vortxJniLibsDir.asFile.absolutePath)
             add("build"); add("-p"); add("vortx-ffi")
-            add("--no-default-features"); add("--features"); add("jni,server,resource-host")
+            if (contributorRecipe) {
+                // Remove tracing callsite paths at compile time, before static linking.
+                add("-p"); add("vortx-streaming-server"); add("--lib")
+                add("--no-default-features"); add("--features")
+                add("vortx-ffi/jni,vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off")
+            } else {
+                add("--no-default-features"); add("--features"); add("jni,server,resource-host")
+            }
             add("--release"); add("--locked")
         },
     )

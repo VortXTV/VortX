@@ -13,7 +13,15 @@ gradle.projectsEvaluated {
         def featureIndex = cargo.indexOf('--features')
         assert featureIndex >= 0 && featureIndex + 1 < cargo.size(): 'Cargo features are missing'
         def features = cargo[featureIndex + 1]
-        assert features == 'jni,server,resource-host': "Cargo features mismatch: ${features}"
+        assert cargo.count('--features') == 1
+        if (app.findProperty('vortx.engine.recipe') == '1') {
+            assert cargo.count('-p') == 2 && cargo.count('--lib') == 1
+            assert cargo[cargo.lastIndexOf('-p') + 1] == 'vortx-streaming-server'
+            assert features == 'vortx-ffi/jni,vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off'
+        } else {
+            assert features == 'jni,server,resource-host': "Cargo features mismatch: ${features}"
+            assert cargo.count('-p') == 1 && !cargo.contains('--lib')
+        }
         assert cargo.contains('--locked'): 'Native dependency resolution must stay locked'
         assert cargo.contains('--no-default-features'): 'Native feature set must stay explicit'
         assert cargo.contains('--release') && cargo[cargo.indexOf('--platform') + 1] == '26'
