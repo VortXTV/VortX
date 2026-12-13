@@ -12,10 +12,10 @@ import { test } from 'node:test';
 const root = new URL('../../', import.meta.url);
 const read = path => readFileSync(new URL(path, root), 'utf8');
 const SCRIPT = 'scripts/install-pinned-ripgrep.sh';
-const VERSION = '15.2.0';
+const VERSION = '16.0.0';
 const PINS = {
-  'x86_64-apple-darwin': 'af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1',
-  'aarch64-apple-darwin': '3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4',
+  'x86_64-apple-darwin': 'aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa',
+  'aarch64-apple-darwin': '5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1',
 };
 const workflowDir = new URL('.github/workflows/', root);
 const workflows = Object.fromEntries(readdirSync(workflowDir).filter(name => /\.ya?ml$/.test(name))
@@ -67,7 +67,7 @@ test('the contract rejects every way back to an unpinned or unverified ripgrep',
   assert.throws(() => assertPinnedInstall(withWorkflow('desktop.yml', /^jobs:\n/m,
     'jobs:\n  tools:\n    runs-on: macos-26-intel\n    steps:\n      - run: brew install jq ripgrep\n')), 'brew elsewhere');
   assert.throws(() => assertPinnedInstall(workflows, withScript(PINS['x86_64-apple-darwin'], '0'.repeat(64))), 'digest');
-  assert.throws(() => assertPinnedInstall(workflows, withScript(`RIPGREP_VERSION="${VERSION}"`, 'RIPGREP_VERSION="16.0.0"')), 'version');
+  assert.throws(() => assertPinnedInstall(workflows, withScript(`RIPGREP_VERSION="${VERSION}"`, 'RIPGREP_VERSION="15.2.0"')), 'version');
   assert.throws(() => assertPinnedInstall(workflows, withScript(/^shasum -a 256 -c[^\n]*\n/m, '')), 'no verification');
   assert.throws(() => assertPinnedInstall(workflows,
     withScript(/^(shasum -a 256 -c[^\n]*)\n/m, '$1 || true\n')), 'ignored verification');

@@ -36,7 +36,7 @@ concurrency:
 
 jobs:
   watch:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Report runs stopped on an approval
         env:
