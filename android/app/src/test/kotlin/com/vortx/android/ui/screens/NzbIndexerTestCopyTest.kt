@@ -49,6 +49,7 @@ class NzbIndexerTestCopyTest {
             NzbIndexerTestOutcome.ServerTrouble(502), NzbIndexerTestOutcome.UnexpectedAnswer(418), NzbIndexerTestOutcome.Blocked(403),
             NzbIndexerTestOutcome.Unreachable, NzbIndexerTestOutcome.TimedOut, NzbIndexerTestOutcome.Insecure,
             NzbIndexerTestOutcome.Redirected, NzbIndexerTestOutcome.InvalidAddress, NzbIndexerTestOutcome.MissingKey,
+            NzbIndexerTestOutcome.SavedKeyOtherSite, NzbIndexerTestOutcome.ProfileChanged,
         )
         for (outcome in outcomes) {
             assertEquals(outcome.key, stringId(resourceName(outcome.key)), NzbIndexerTestCopy.headline(outcome))
@@ -67,7 +68,9 @@ class NzbIndexerTestCopyTest {
     @Test fun phoneAndTvSettingsPassTheTestAndTheEditorShowsIt() {
         val configured = source("src/main/kotlin/com/vortx/android/ui/screens/ConfiguredUsenetSettings.kt")
         assertTrue("the configured screen passes a test", configured.contains("testIndexer = { draft, typedKey, scope ->"))
-        assertTrue("a blank key tests the saved key", configured.contains("store.keyFor(draft.id, it)"))
+        assertTrue("the shared rule picks the key", configured.contains("NzbIndexerConnectionTest.start("))
+        assertTrue("a changed account or profile stops the test", configured.contains("store.isCurrent(scope)"))
+        assertTrue("a blank key tests the saved key", configured.contains("store.keyFor(draft.id, scope)"))
         assertTrue(configured.contains("NzbIndexerConnectionTest()"))
         assertTrue(source("src/main/kotlin/com/vortx/android/ui/VortXApp.kt").contains("ConfiguredNzbIndexerSettingsScreen("))
         assertTrue(source("src/main/kotlin/com/vortx/android/ui/tv/TvSettingsScreen.kt").contains("ConfiguredNzbIndexerSettingsScreen("))

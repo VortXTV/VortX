@@ -44,15 +44,17 @@ nice -n 15 xcrun swiftc "${common_flags[@]}" -target "$host_arch-apple-macosx14.
   "${client_sources[@]}" app/Tests/NZBIndexerConnectionTestChecks.swift -o "$work_dir/connection"
 run_check 'the indexer Test button checks' "$work_dir/connection" scripts/fixtures/nzb-indexer-test-v1.json
 
-# The editor offers the test, tests a saved indexer's stored key when the key field is blank (without ever
-# showing it), and cancels a running test when the editor closes.
+# The editor offers the test, decides the key through NZBIndexerConnectionTest.start (the fixture's keyChoices:
+# the saved key only for a blank field on the saved site, and only for the account and profile on screen), and
+# cancels a running test when the editor closes.
 editor=app/SourcesShared/NZBIndexerSettingsView.swift
-for needle in 'NZBIndexerConnectionTest.run(endpoint: address, apiKey: key)' \
-  'NZBIndexerStore.apiKey(for: config.id, scope: scope)' '.onDisappear { testTask?.cancel() }' \
+for needle in 'NZBIndexerConnectionTest.start(' 'profileCurrent: NZBIndexerStore.isCurrent(scope)' \
+  'savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope) }' \
+  'NZBIndexerConnectionTest.run(endpoint: address, apiKey: key)' '.onDisappear { testTask?.cancel() }' \
   'NZBIndexerConnectionTest.buttonTitle' 'NZBIndexerConnectionTest.spokenSummary(report)'; do
   if ! grep -qF -- "$needle" "$editor"; then printf 'FAIL: the indexer editor is missing: %s\n' "$needle" >&2; exit 1; fi
 done
-printf '%s\n' 'PASS: the indexer editor runs the test, uses the saved key when the field is blank and cancels on close'
+printf '%s\n' 'PASS: the indexer editor runs the test, picks the key the shared rule allows and cancels on close'
 
 # The editor itself, with only CoreBridge stood in. Each platform the app ships the editor on, at its floor.
 typecheck() {

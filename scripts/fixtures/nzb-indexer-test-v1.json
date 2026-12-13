@@ -70,6 +70,25 @@
     { "name": "a blank key is refused before any request", "apiKey": "   ", "replies": [], "requests": [], "outcome": "missingKey" },
     { "name": "a key pasted with spaces around it is sent without them", "apiKey": "  fixture-key \n", "replies": [{ "status": 200, "body": "capsBoth" }, { "status": 200, "body": "rssOne" }], "requests": ["caps", "search"], "outcome": "working", "capabilities": "both", "sentKey": "fixture-key" }
   ],
+  "keyChoices": {
+    "about": "What a press of Test sends before any request, decided by the editor. A typed key is always sent, trimmed. A blank key on a saved indexer tests the saved key, but only while the address is still on the saved indexer's site (same scheme, host and port), the same rule that stops the test following a redirect off that site. saved is the saved indexer's address (null for a new one); savedKeyReadable false means the saved key could not be read; profileCurrent false means the account or profile changed after the page opened. send names the key sent; outcome names the line shown instead, with nothing sent and the saved key never read.",
+    "savedKey": "saved-fixture-key",
+    "cases": [
+      { "name": "a typed key is sent, trimmed, wherever the address points", "saved": "https://indexer.example/api", "endpoint": "https://other.example/api", "typedKey": "  typed-key ", "send": "typed-key" },
+      { "name": "a blank key on a saved indexer tests the saved key", "saved": "https://indexer.example/api", "endpoint": "https://indexer.example/api", "typedKey": "", "send": "saved-fixture-key" },
+      { "name": "spaces alone count as a blank key", "saved": "https://indexer.example/api", "endpoint": "https://indexer.example/api", "typedKey": "  \n", "send": "saved-fixture-key" },
+      { "name": "a new path on the saved site keeps the saved key", "saved": "https://indexer.example/api", "endpoint": "https://indexer.example/newznab/api", "typedKey": "", "send": "saved-fixture-key" },
+      { "name": "letter case and the default port are the same site", "saved": "https://indexer.example/api", "endpoint": "HTTPS://Indexer.Example:443/api", "typedKey": "", "send": "saved-fixture-key" },
+      { "name": "a bare site address is the same site", "saved": "https://indexer.example/api", "endpoint": "indexer.example", "typedKey": "", "send": "saved-fixture-key" },
+      { "name": "a different site never gets the saved key", "saved": "https://indexer.example/api", "endpoint": "https://other.example/api", "typedKey": "", "outcome": "savedKeyOtherSite" },
+      { "name": "a subdomain is a different site", "saved": "https://indexer.example/api", "endpoint": "https://api.indexer.example/api", "typedKey": "", "outcome": "savedKeyOtherSite" },
+      { "name": "a different port is a different site", "saved": "https://indexer.example/api", "endpoint": "https://indexer.example:8443/api", "typedKey": "", "outcome": "savedKeyOtherSite" },
+      { "name": "a new indexer with no key typed", "saved": null, "endpoint": "https://indexer.example/api", "typedKey": "", "outcome": "missingKey" },
+      { "name": "a saved key that cannot be read", "saved": "https://indexer.example/api", "savedKeyReadable": false, "endpoint": "https://indexer.example/api", "typedKey": "", "outcome": "missingKey" },
+      { "name": "an address the policy refuses is reported before any key is chosen", "saved": "https://indexer.example/api", "endpoint": "http://indexer.example/api", "typedKey": "", "outcome": "invalidAddress" },
+      { "name": "a changed account or profile stops the test first, typed key or not", "profileCurrent": false, "saved": "https://indexer.example/api", "endpoint": "https://indexer.example/api", "typedKey": "typed-key", "outcome": "profileChanged" }
+    ]
+  },
   "copy": {
     "working": "Connected. Your API key works.",
     "searchRefused": "Connected, but the indexer turned down a test search (code {code}), so searches may come back empty.",
@@ -90,6 +109,8 @@
     "redirected": "This address sends VortX somewhere else. Enter the indexer's API address instead; it usually ends in /api.",
     "invalidAddress": "Enter a valid HTTPS address for the indexer first.",
     "missingKey": "Enter the indexer's API key first.",
+    "savedKeyOtherSite": "This address is on a different site from the saved one, so VortX won't send the saved API key there. Enter the API key for this address.",
+    "profileChanged": "The active account or profile changed. Reopen this page.",
     "capabilitiesBoth": "Movie and TV searches are supported.",
     "capabilitiesMovieOnly": "Movie searches are supported, but TV searches aren't listed.",
     "capabilitiesTvOnly": "TV searches are supported, but movie searches aren't listed.",

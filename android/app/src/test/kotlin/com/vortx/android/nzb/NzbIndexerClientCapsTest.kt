@@ -58,6 +58,30 @@ class NzbIndexerClientCapsTest {
         }
     }
 
+    @Test fun aPressOfTestSendsTheKeyTheSharedRuleAllows() {
+        val section = fixture.getJSONObject("keyChoices")
+        val savedKey = section.getString("savedKey")
+        for (item in section.getJSONArray("cases").objects()) {
+            val name = item.getString("name")
+            val readable = item.optBoolean("savedKeyReadable", true)
+            var reads = 0
+            val start = NzbIndexerConnectionTest.start(
+                profileCurrent = item.optBoolean("profileCurrent", true),
+                endpoint = item.getString("endpoint"),
+                typedKey = item.optString("typedKey", ""),
+                savedEndpoint = if (item.isNull("saved")) null else item.getString("saved"),
+            ) { reads++; savedKey.takeIf { readable } }
+            if (item.has("send")) {
+                assertEquals("$name: sends", NzbTestStart.Send(item.getString("send")), start)
+            } else {
+                assertEquals("$name: shows", item.getString("outcome"), (start as? NzbTestStart.Settle)?.outcome?.key)
+            }
+            // The saved key is read only when it is about to be sent (or turns out unreadable), never otherwise.
+            val expectedReads = if (item.optString("send") == savedKey || !readable) 1 else 0
+            assertEquals("$name: saved key reads", expectedReads, reads)
+        }
+    }
+
     @Test fun capsAndTheKeyCheckAskForTheRightThings() {
         val client = NzbIndexerClient()
         val endpoint = URI("https://indexer.example/newznab/api")

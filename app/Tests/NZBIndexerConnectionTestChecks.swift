@@ -28,6 +28,7 @@ private actor FixtureIndexer {
         let copy = try object(fixture["copy"])
 
         try await replayScenarios(try list(fixture["scenarios"]), bodies: bodies, defaults: defaults)
+        try keyChoices(try object(fixture["keyChoices"]))
         requestShapes()
         capsParsing(bodies: bodies)
         try wording(copy: copy, durations: try list(fixture["durations"]))
@@ -79,6 +80,35 @@ private actor FixtureIndexer {
             throw FixtureError.bad("\(raw)")
         }
         return .http(status: status, body: Data(body.utf8))
+    }
+
+    // MARK: - Which key a press of Test sends
+
+    static func keyChoices(_ section: [String: Any]) throws {
+        let savedKey = section["savedKey"] as? String ?? ""
+        for raw in try list(section["cases"]) {
+            let item = try object(raw)
+            let name = item["name"] as? String ?? "?"
+            let readable = item["savedKeyReadable"] as? Bool ?? true
+            var reads = 0
+            let start = NZBIndexerConnectionTest.start(
+                profileCurrent: item["profileCurrent"] as? Bool ?? true,
+                endpoint: item["endpoint"] as? String ?? "",
+                typedKey: item["typedKey"] as? String ?? "",
+                savedEndpoint: item["saved"] as? String,
+                savedKey: { reads += 1; return readable ? savedKey : nil }
+            )
+            if let send = item["send"] as? String {
+                check(start == .send(apiKey: send), "\(name): sends \(send) (got \(start))")
+            } else if case .settle(let outcome) = start {
+                check(outcome.key == item["outcome"] as? String, "\(name): shows \(item["outcome"] ?? "?") (got \(outcome.key))")
+            } else {
+                check(false, "\(name): shows \(item["outcome"] ?? "?") and sends nothing (got \(start))")
+            }
+            // The saved key is read only when it is about to be sent (or turns out unreadable), never otherwise.
+            let expectedReads = (item["send"] as? String == savedKey || !readable) ? 1 : 0
+            check(reads == expectedReads, "\(name): reads the saved key \(expectedReads) time(s) (got \(reads))")
+        }
     }
 
     // MARK: - Requests
@@ -134,7 +164,7 @@ private actor FixtureIndexer {
             .working(both), .searchRefused(code: 201, both), .refused(.key), .refused(.suspended), .refused(.notAllowed),
             .refused(.apiDisabled), .refused(.requestLimit), .refused(.downloadLimit), .refused(.other(code: 900)),
             .notNewznab, .serverTrouble(status: 502), .unexpectedAnswer(status: 418), .blocked(status: 403), .unreachable, .timedOut, .insecure,
-            .redirected, .invalidAddress, .missingKey,
+            .redirected, .invalidAddress, .missingKey, .savedKeyOtherSite, .profileChanged,
         ]
         for outcome in outcomes {
             let expected = (copy[outcome.key] as? String ?? "<missing \(outcome.key)>")
