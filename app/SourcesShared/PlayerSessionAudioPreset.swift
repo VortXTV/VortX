@@ -37,13 +37,42 @@ enum PlayerSessionAudioPreset: String, CaseIterable, Sendable {
     }
 }
 
+/// The player a source is playing on, named the way the Player Engine menu names it. Session presets run only
+/// on the VortX Player (libmpv); a preset row on any other player says which player that is.
+enum PlayerSessionAudioLane: String, CaseIterable, Sendable {
+    case vortxPlayer, avPlayer, aetherEngine
+
+    var playerName: String {
+        switch self {
+        case .vortxPlayer: "VortX Player"
+        case .avPlayer: "AVPlayer"
+        case .aetherEngine: "AetherEngine"
+        }
+    }
+}
+
 /// Main-actor-owned by the concrete MPV controller. Pure command policy is independently testable.
 /// The native adapter snapshots the complete typed `af` node before a mutation and restores that
 /// exact node on rejection; it never rebuilds custom filters from a lossy string representation.
 struct PlayerSessionAudioPresetState: Sendable {
     static let filterLabel = "@vortx-session-audio-preset"
-    static let avPlayerUnavailable = "Audio presets aren't available on the Dolby Vision player"
     static let unknownState = "Audio processing state is unavailable. Close and reopen the player."
+    static let notReady = "Audio processing isn't ready"
+    /// For a preset row when the player is not the VortX Player and the caller cannot say which one it is.
+    /// It names no player rather than risk naming the wrong one.
+    static let otherPlayerNote = "Audio presets work on the VortX Player. This source is playing on another player."
+    /// The name both player menus use today. It carries the honest lane-free note until they pass their lane
+    /// to `unavailableNote(on:)`.
+    static let avPlayerUnavailable = otherPlayerNote
+
+    /// The note for a preset row when no VortX Player controller is mounted. `lane` is the player the source
+    /// is on (nil when unknown). A source routed to the VortX Player whose controller has not mounted yet is
+    /// simply not ready, never "on another player".
+    static func unavailableNote(on lane: PlayerSessionAudioLane?) -> String {
+        guard let lane else { return otherPlayerNote }
+        if lane == .vortxPlayer { return notReady }
+        return "Audio presets work on the VortX Player. This source is playing on \(lane.playerName)."
+    }
 
     /// A checkmark means native command acceptance, not measured/audible effect. nil is unknown after
     /// a failed rollback; do not claim either the requested or previous preset then.
