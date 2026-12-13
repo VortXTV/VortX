@@ -1,23 +1,38 @@
 #!/usr/bin/env bash
 # Main-actor budget of one account-file sync of a 1.9 MB document. Checks every main-actor step reports an
-# Instruments interval (Points of Interest), then times the production code of each step and prints the
-# numbers. SDK-free: no engine, no network, no simulator.
+# Instruments interval (Points of Interest) where the sync runs it, then times the production code of each step
+# and prints the numbers. SDK-free: no engine, no network, no simulator.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Each step marks itself, so a profile of a real device shows which one holds the main thread.
-check_interval() {
-    local file=$1 name=$2
-    grep -q "signposter.withIntervalSignpost(\"$name\")" "app/SourcesShared/$file" || {
-        echo "missing $name interval in $file" >&2
+# Each step is marked where the sync runs it, so a profile of a real device shows which one holds the main thread.
+check_step() {
+    local file=$1 pattern=$2 expected=$3 found
+    found=$(grep -cF -- "$pattern" "app/SourcesShared/$file" || true)
+    [[ $found -eq $expected ]] || {
+        echo "expected $expected of $pattern in $file, found $found" >&2
         exit 1
     }
 }
-check_interval VortXSyncCrypto.swift SyncOpen
-check_interval VortXSyncCrypto.swift SyncSeal
-check_interval VortxProfileOverlayWitness.swift SyncParse
-check_interval OwnerHistoryExactJSON.swift SyncExactParse
-check_interval VortxNativeProfileEditHost.swift SyncBaselines
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncOpen")' 1
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncParse")' 1
+# The nativeSync and nativeHostPreferences carriers of the receive, legacy conversion, restore and export merges.
+check_step VortXSyncManager.swift 'VortxSyncSignpost.carrier(' 7
+check_step VortXSyncCrypto.swift 'interval("SyncConvert")' 1
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncExactParse")' 3
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncSeal"' 1
+# Profile baselines only ever run for a sync merge, so that step marks itself.
+check_step VortxNativeProfileEditHost.swift 'withIntervalSignpost("SyncBaselines", id: signposter.makeSignpostID())' 1
+# Shared helpers also serve restore, repair and owner history work, some of it off the main actor, so they carry no
+# sync interval. Every interval has its own ID: the shared exclusive ID can pair intervals that overlap on two
+# threads wrongly.
+for shared in VortXSyncCrypto.swift VortxProfileOverlayWitness.swift OwnerHistoryExactJSON.swift; do
+    for name in SyncOpen SyncSeal SyncParse SyncExactParse SyncBaselines; do
+        check_step "$shared" "\"$name\"" 0
+    done
+done
+unpaired=$(grep -rn 'withIntervalSignpost(' app/SourcesShared | grep -v 'id: signposter.makeSignpostID()' || true)
+[[ -z $unpaired ]] || { echo "intervals without their own ID:" >&2; echo "$unpaired" >&2; exit 1; }
 
 mkdir -p app/build
 budget_dir=$(mktemp -d "$PWD/app/build/sync-main-actor-budget.XXXXXX")

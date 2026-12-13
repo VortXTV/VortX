@@ -49,8 +49,8 @@ struct SyncMainActorBudget {
         }
         precondition(parsed.count == document.count, "the strict decode keeps every top-level field")
         try measure("convert (engine carriers to VortxJSON)") {
-            let remote = try parsed["nativeSync"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
-            let host = try parsed["nativeHostPreferences"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
+            let remote = try VortxSyncSignpost.carrier(parsed["nativeSync"], as: VortxJSON.self)
+            let host = try VortxSyncSignpost.carrier(parsed["nativeHostPreferences"], as: VortxJSON.self)
             precondition(remote != nil && host != nil, "both carriers convert")
         }
         try measure("exact parse (provenance slices)") {
