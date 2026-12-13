@@ -78,6 +78,61 @@ struct MediaServerHit: Sendable, Equatable {
     let sizeBytes: Int64?
     /// The source file name, when the server reports it (feeds the quality parser: remux / HDR / codec tags).
     let fileName: String?
+    let editionID: String
+    let editionName: String?
+    let durationMS: Int64?
+    let externalSubtitleCount: Int
+    let formatDetails: [String]
+    var editionKey: String { "\(kind.rawValue)|\(itemId)|\(editionID)" }
+}
+
+/// No title match permits the usual fallback. A matched but inaccessible or
+/// split edition never authorises a different title search or a first-part URL.
+struct MediaServerMatches: Sendable {
+    var hits: [MediaServerHit] = []
+    var omitted = false
+    var matchedSeries = false
+    var matched: Bool { matchedSeries || omitted || !hits.isEmpty }
+    var declarations: [String: [String: Int]] = [:]
+
+    /// Count declarations before filtering. A broken body or denied copy
+    /// with the same item and edition id still makes that id ambiguous.
+    mutating func record<T: Decodable>(_ entries: [MediaServerEntry<T>]?, itemID: String) {
+        for entry in entries ?? [] {
+            for id in entry.identifiers { declarations[itemID, default: [:]][id, default: 0] += 1 }
+        }
+    }
+
+    mutating func include(_ hit: MediaServerHit?) {
+        if let hit { hits.append(hit) } else { omitted = true }
+    }
+
+    mutating func rejectAmbiguous() {
+        let counts = declarations
+        let count = hits.count
+        hits.removeAll { counts[$0.itemId]?[$0.editionID] != 1 }
+        if hits.count != count { omitted = true }
+        hits.sort { $0.editionKey < $1.editionKey }
+    }
+}
+
+/// An invalid rendition (for instance an overflowing size) cannot suppress
+/// independently valid alternatives. Parts themselves always decode as a unit.
+struct MediaServerEntry<Value: Decodable>: Decodable {
+    private enum Key: String, CodingKey, CaseIterable { case source = "Id", media = "id" }
+    let identifiers: Set<String>
+    let value: Value?
+    init(from decoder: Decoder) throws {
+        var ids = Set<String>()
+        if let fields = try? decoder.container(keyedBy: Key.self) {
+            for key in Key.allCases {
+                if let value = try? fields.decode(String.self, forKey: key) { ids.insert(value) }
+                else if let number = try? fields.decode(Int64.self, forKey: key) { ids.insert(String(number)) }
+            }
+        }
+        identifiers = ids
+        value = ids.count == 1 ? (try? Value(from: decoder)) : nil
+    }
 }
 
 enum MediaServerError: Error, Equatable {
@@ -97,13 +152,14 @@ protocol MediaServerProviding: Sendable {
     var kind: MediaServerKind { get }
 
     /// Find by IMDb id. For series, pass `season`/`episode` to resolve the SxEy episode item (the series is
-    /// resolved first, then its child episode). Returns nil on a clean no-match; throws `MediaServerError`
+    /// resolved first, then its child episode). Returns empty matches on a clean no-match; throws `MediaServerError`
     /// on auth/network failure.
-    func findByImdb(_ ttId: String, season: Int?, episode: Int?) async throws -> MediaServerHit?
+    func findByImdb(_ ttId: String, season: Int?, episode: Int?) async throws -> MediaServerMatches
 
     /// Title+year fallback when no IMDb id is available (or it did not match). For series, `season`/`episode`
     /// resolve the episode within the matched series.
-    func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?) async throws -> MediaServerHit?
+    func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?,
+                     expectedID: String?) async throws -> MediaServerMatches
 }
 
 // MARK: - Shared helpers
@@ -121,6 +177,41 @@ enum MediaServerResolve {
         !id.isEmpty && id.utf8.count <= 128 && id.utf8.allSatisfy {
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45
         }
+    }
+
+    static func label(_ raw: String?, token: String) -> String? {
+        guard let text = MediaServerAuth.safeLabel(raw, token: token)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, text.utf8.count <= 192,
+              text.rangeOfCharacter(from: .controlCharacters) == nil,
+              !text.contains("/"), !text.contains("\\") else { return nil }
+        return text
+    }
+
+    /// The player's width buckets also recognise a cropped scope frame.
+    static func resolution(_ width: Int?, _ height: Int?) -> Int? {
+        let w = width.flatMap { (1...32768).contains($0) ? $0 : nil } ?? 0
+        let h = height.flatMap { (1...32768).contains($0) ? $0 : nil } ?? 0
+        let lines = max(h, w >= 3200 ? 2160 : w >= 1800 ? 1080 : w >= 1200 ? 720 : 0)
+        return [2160, 1440, 1080, 720, 576, 540, 480, 360, 240].first { lines + lines / 20 >= $0 }
+    }
+
+    static func format(width: Int?, height: Int?, range: String?, profile: String?,
+                       bitrate: Int64?, subtitles: Int, token: String) -> [String] {
+        var result: [String] = []
+        if let width, let height, (1...32768).contains(width), (1...32768).contains(height) {
+            result.append("\(width)×\(height)")
+        }
+        if let value = label(range, token: token) { result.append(value) }
+        if let value = label(profile, token: token) { result.append(value) }
+        if let bitrate, bitrate > 0 { result.append(String(format: "%.1f Mbps", Double(bitrate) / 1_000_000)) }
+        if subtitles > 0 { result.append(String(localized: "External subtitles: \(subtitles)")) }
+        return result
+    }
+
+    static func usableContainer(_ text: String?) -> Bool {
+        guard let text else { return true }
+        let value = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return !["iso", "dvd", "bluray", "bdmv", "img", "m3u8", "mpd", "mpls", "ifo"].contains(value)
     }
 
     /// Normalize a user-pasted base URL: trim, drop a trailing slash, require an http(s) scheme. Returns nil
@@ -179,7 +270,7 @@ actor JellyfinProvider: MediaServerProviding {
         self.apiKey = config.apiKey
         self.userId = config.userId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.serverId = config.id
-        self.serverName = MediaServerAuth.safeLabel(config.displayName, token: config.apiKey) ?? config.kind.rawValue
+        self.serverName = MediaServerResolve.label(config.displayName, token: config.apiKey) ?? config.kind.rawValue
         self.session = MediaServerAuth.client
     }
 
@@ -194,19 +285,26 @@ actor JellyfinProvider: MediaServerProviding {
         let type: String?               // "Movie", "Episode", "Series", ...
         let parentIndexNumber: Int?     // season number for an Episode
         let indexNumber: Int?           // episode number for an Episode
+        let seriesID: String?
         let providerIds: [String: String]?
-        let mediaSources: [MediaSource]?
+        let mediaSources: [MediaServerEntry<MediaSource>]?
+        let year: Int?
+        let partCount: Int?
+        let videoType: String?
+        let isPlaceHolder: Bool?
+        let playAccess: String?
         enum CodingKeys: String, CodingKey {
             case id = "Id", name = "Name", type = "Type"
-            case parentIndexNumber = "ParentIndexNumber", indexNumber = "IndexNumber"
-            case providerIds = "ProviderIds", mediaSources = "MediaSources"
+            case parentIndexNumber = "ParentIndexNumber", indexNumber = "IndexNumber", seriesID = "SeriesId"
+            case providerIds = "ProviderIds", mediaSources = "MediaSources", year = "ProductionYear"
+            case partCount = "PartCount", videoType = "VideoType", isPlaceHolder = "IsPlaceHolder", playAccess = "PlayAccess"
         }
 
         /// A provider id by key, case-insensitively ("Imdb"/"Tmdb" are canonical; be lenient).
         func providerId(_ key: String) -> String? {
             guard let ids = providerIds else { return nil }
-            for (k, v) in ids where k.lowercased() == key.lowercased() { return v }
-            return nil
+            let values = Set(ids.filter { $0.key.lowercased() == key.lowercased() }.values)
+            return values.count == 1 ? values.first : nil
         }
         var imdbId: String? { providerId("imdb") }
     }
@@ -226,27 +324,36 @@ actor JellyfinProvider: MediaServerProviding {
     }
 
     private struct MediaSource: Decodable {
-        let id: String?
-        let container: String?
-        let path: String?
-        let size: Int64?
+        let id, name, container, path, videoType, isoType: String?
+        let size, bitrate, ticks: Int64?
+        let partCount: Int?
+        let direct, opening, closing: Bool?
+        let requiredHeaders: [String: String]?
         let mediaStreams: [MediaStream]?
         enum CodingKeys: String, CodingKey {
-            case id = "Id", container = "Container", path = "Path", size = "Size", mediaStreams = "MediaStreams"
+            case id = "Id", name = "Name", container = "Container", path = "Path", size = "Size"
+            case mediaStreams = "MediaStreams", bitrate = "Bitrate", ticks = "RunTimeTicks"
+            case videoType = "VideoType", partCount = "PartCount", isoType = "IsoType"
+            case direct = "SupportsDirectPlay", opening = "RequiresOpening", closing = "RequiresClosing"
+            case requiredHeaders = "RequiredHttpHeaders"
         }
     }
     private struct MediaStream: Decodable {
-        let type: String?   // "Video", "Audio", "Subtitle"
-        let height: Int?
-        enum CodingKeys: String, CodingKey { case type = "Type", height = "Height" }
+        let type, range, rangeType, profile: String?
+        let width, height: Int?
+        let external: Bool?
+        enum CodingKeys: String, CodingKey {
+            case type = "Type", width = "Width", height = "Height", range = "VideoRange"
+            case rangeType = "VideoRangeType", profile = "Profile", external = "IsExternal"
+        }
     }
 
     // MARK: Lookup
 
     /// Find by a VortX provider id (imdb `tt...` or tmdb `tmdb:123`). The name is kept for the protocol; both
     /// schemes are supported so a tmdb-only detail page still resolves against a tmdb-tagged library.
-    func findByImdb(_ ttId: String, season: Int?, episode: Int?) async throws -> MediaServerHit? {
-        guard let q = Self.providerQuery(for: ttId) else { return nil }
+    func findByImdb(_ ttId: String, season: Int?, episode: Int?) async throws -> MediaServerMatches {
+        guard let q = Self.providerQuery(for: ttId) else { return .init() }
 
         // Movie / standalone: query Movie+Episode by the provider id and keep only the real match.
         if season == nil || episode == nil {
@@ -257,8 +364,7 @@ actor JellyfinProvider: MediaServerProviding {
                 URLQueryItem(name: "AnyProviderIdEquals", value: q.equals),
                 URLQueryItem(name: "Limit", value: "50"),
             ])
-            guard let match = items.first(where: q.verify) else { return nil }
-            return try hit(for: match)
+            return hits(for: items.filter { $0.type == "Movie" && q.verify($0) })
         }
 
         // Series: resolve the SERIES by its provider id, then its SxEy episode child.
@@ -269,14 +375,24 @@ actor JellyfinProvider: MediaServerProviding {
             URLQueryItem(name: "AnyProviderIdEquals", value: q.equals),
             URLQueryItem(name: "Limit", value: "50"),
         ])
-        guard let series = seriesItems.first(where: q.verify) else { return nil }
+        let matches = seriesItems.filter { $0.type == "Series" && q.verify($0) }
+        guard matches.count == 1, let series = matches.first else { return .init(omitted: !matches.isEmpty) }
         // `self.` disambiguates the episode(inSeries:season:episode:) method from the `episode` Int? param.
         return try await self.episode(inSeries: series.id, season: season!, episode: episode!)
     }
 
-    func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?) async throws -> MediaServerHit? {
+    func findByTitle(_ title: String, year: Int?, season: Int?, episode: Int?,
+                     expectedID: String?) async throws -> MediaServerMatches {
         let term = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return nil }
+        guard !term.isEmpty else { return .init() }
+        func sameTitle(_ item: Item) -> Bool {
+            guard item.name?.caseInsensitiveCompare(term) == .orderedSame,
+                  year == nil || item.year == year else { return false }
+            guard let expectedID, let expected = Self.providerQuery(for: expectedID),
+                  let namespace = expected.equals.split(separator: ".").first else { return true }
+            let hasID = item.providerIds?.keys.contains { $0.lowercased() == namespace } == true
+            return !hasID || expected.verify(item)
+        }
 
         if season == nil || episode == nil {
             var q = [
@@ -288,8 +404,9 @@ actor JellyfinProvider: MediaServerProviding {
             ]
             if let year { q.append(URLQueryItem(name: "Years", value: String(year))) }
             let items = try await queryItems(q)
-            guard let match = items.first else { return nil }   // SearchTerm is server-ranked; take the top
-            return try hit(for: match)
+            let matches = items.filter { $0.type == "Movie" && sameTitle($0) }
+            guard matches.count <= 1 else { return .init(omitted: true) }
+            return hits(for: matches)
         }
 
         // Series by title -> SxEy episode.
@@ -302,12 +419,14 @@ actor JellyfinProvider: MediaServerProviding {
         ]
         if let year { q.append(URLQueryItem(name: "Years", value: String(year))) }
         let seriesItems = try await queryItems(q)
-        guard let series = seriesItems.first else { return nil }
+        let matches = seriesItems.filter { $0.type == "Series" && sameTitle($0) }
+        guard matches.count == 1, let series = matches.first else { return .init(omitted: !matches.isEmpty) }
         return try await self.episode(inSeries: series.id, season: season!, episode: episode!)
     }
 
     /// Find the SxEy episode inside a resolved series and build its hit.
-    private func episode(inSeries seriesId: String, season: Int, episode: Int) async throws -> MediaServerHit? {
+    private func episode(inSeries seriesId: String, season: Int, episode: Int) async throws -> MediaServerMatches {
+        guard MediaServerResolve.validID(seriesId), !seriesId.contains(apiKey) else { return .init(omitted: true) }
         let items = try await queryItems([
             URLQueryItem(name: "ParentId", value: seriesId),
             URLQueryItem(name: "Recursive", value: "true"),
@@ -315,32 +434,53 @@ actor JellyfinProvider: MediaServerProviding {
             URLQueryItem(name: "Fields", value: "ProviderIds,Path,MediaSources"),
             URLQueryItem(name: "Limit", value: "1000"),
         ])
-        let scored = items.compactMap { item -> (Item, Int)? in
-            let s = MediaServerResolve.episodeMatchScore(parentIndex: item.parentIndexNumber,
-                                                         index: item.indexNumber, season: season, episode: episode)
-            return s > 0 ? (item, s) : nil
-        }
-        guard let best = scored.max(by: { $0.1 < $1.1 })?.0 else { return nil }
-        return try hit(for: best)
+        var result = hits(for: items.filter {
+            $0.type == "Episode" && $0.parentIndexNumber == season && $0.indexNumber == episode
+                && ($0.seriesID == nil || $0.seriesID == seriesId)
+        })
+        result.matchedSeries = true
+        return result
     }
 
-    // MARK: Hit assembly
-
-    /// Build a `MediaServerHit` from a matched item: read container/resolution off the first MediaSource and
-    /// build the static direct-play URL.
-    private func hit(for item: Item) throws -> MediaServerHit {
-        let source = item.mediaSources?.first
-        let container = MediaServerAuth.safeLabel(source?.container, token: apiKey)
-        let resolution = source?.mediaStreams?.first(where: { $0.type?.lowercased() == "video" })?.height
-        guard let url = streamURL(itemId: item.id, mediaSourceId: source?.id, container: container) else {
-            throw MediaServerError.providerError("bad stream url")
+    private func hits(for items: [Item]) -> MediaServerMatches {
+        var matches = MediaServerMatches()
+        for item in items {
+            matches.record(item.mediaSources, itemID: item.id)
+            guard item.isPlaceHolder != true, item.playAccess == nil || item.playAccess == "Full",
+                  item.videoType == nil || item.videoType == "VideoFile", (item.partCount ?? 1) == 1,
+                  let sources = item.mediaSources, !sources.isEmpty else { matches.omitted = true; continue }
+            for candidate in sources {
+                guard let source = candidate.value else { matches.omitted = true; continue }
+                matches.include(hit(item, source))
+            }
         }
-        let coarseType = (item.type?.lowercased() == "episode") ? "episode" : "movie"
-        // File name from the source Path (last component), so the quality parser sees remux / HDR / codec tags.
-        let fileName = MediaServerAuth.safeLabel(source?.path.map { ($0 as NSString).lastPathComponent }, token: apiKey)
-        return MediaServerHit(kind: kind, itemId: item.id, name: item.name ?? item.id, type: coarseType,
-                              container: container, resolution: resolution, streamURL: url,
-                              serverId: serverId, serverName: serverName, sizeBytes: source?.size, fileName: fileName)
+        matches.rejectAmbiguous()
+        return matches
+    }
+
+    private func hit(_ item: Item, _ source: MediaSource) -> MediaServerHit? {
+        guard let id = source.id, MediaServerResolve.validID(id),
+              source.direct != false, source.opening != true, source.closing != true,
+              source.requiredHeaders?.isEmpty != false,
+              source.isoType == nil, source.videoType == nil || source.videoType == "VideoFile",
+              (source.partCount ?? 1) == 1, (source.size ?? 1) > 0, (source.bitrate ?? 0) >= 0,
+              (source.ticks ?? 0) >= 0, MediaServerResolve.usableContainer(source.container),
+              MediaServerResolve.usableContainer(source.path.map { ($0 as NSString).pathExtension })
+        else { return nil }
+        let container = MediaServerResolve.label(source.container, token: apiKey)
+        guard let url = streamURL(itemId: item.id, mediaSourceId: id, container: container) else { return nil }
+        let video = source.mediaStreams?.first { $0.type == "Video" }
+        let subtitles = source.mediaStreams?.filter { $0.type == "Subtitle" && $0.external == true }.count ?? 0
+        let filename = MediaServerResolve.label(source.path.map { ($0 as NSString).lastPathComponent }, token: apiKey)
+        return MediaServerHit(kind: kind, itemId: item.id, name: MediaServerResolve.label(item.name, token: apiKey) ?? "",
+            type: item.type == "Episode" ? "episode" : "movie", container: container,
+            resolution: MediaServerResolve.resolution(video?.width, video?.height), streamURL: url,
+            serverId: serverId, serverName: serverName, sizeBytes: source.size, fileName: filename, editionID: id,
+            editionName: MediaServerResolve.label(source.name, token: apiKey),
+            durationMS: source.ticks.flatMap { $0 >= 10000 ? $0 / 10000 : nil }, externalSubtitleCount: subtitles,
+            formatDetails: MediaServerResolve.format(width: video?.width, height: video?.height,
+                range: video?.rangeType ?? video?.range, profile: video?.profile, bitrate: source.bitrate,
+                subtitles: subtitles, token: apiKey))
     }
 
     /// The Jellyfin locator carries no credential, including before route registration.
@@ -466,41 +606,44 @@ final class MediaServerCoordinator {
     /// per provider, then falls back to title+year on a clean no-match. Returns `[]` with no providers. Each
     /// provider fails soft: a thrown error from one server is dropped, not propagated, so one bad server can't
     /// sink the others.
-    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?) async -> [MediaServerHit] {
-        guard let owner = MediaServerOwner.current else { return [] }
+    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?,
+              onOmission: (() -> Void)? = nil) async -> [MediaServerHit] {
+        guard let owner = MediaServerOwner.current, (season == nil) == (episode == nil),
+              (season ?? 0) >= 0, (episode ?? 0) >= 0 else { return [] }
         let configs = MediaServerStore.shared.configs()
         if installedConfiguration != configs { reload(configs: configs) }
         guard !providers.isEmpty else { return [] }
         let snapshot = providers
-        let found = await withTaskGroup(of: MediaServerHit?.self) { group in
+        let found = await withTaskGroup(of: (UUID, MediaServerMatches).self) { group in
             for (serverID, provider) in snapshot {
                 group.addTask {
-                    await Self.$admission.withValue({ owner.allows(serverID) }) {
+                    let result: MediaServerMatches = await Self.$admission.withValue({ owner.allows(serverID) }) {
                         do {
-                            if let imdb, !imdb.isEmpty,
-                               let hit = try await provider.findByImdb(imdb, season: season, episode: episode) {
-                                return hit
+                            if let imdb, !imdb.isEmpty {
+                                let match = try await provider.findByImdb(imdb, season: season, episode: episode)
+                                // A TMDB-only page uses its single request for the
+                                // exact provider id instead of an unverified title.
+                                if match.matched || imdb.hasPrefix("tmdb:") { return match }
                             }
-                            guard !Task.isCancelled, await MediaServerOwner.current == owner else { return nil }
-                            if let title, !title.isEmpty {
-                                return try await provider.findByTitle(title, year: year, season: season, episode: episode)
-                            }
-                            return nil
+                            guard !Task.isCancelled, await owner.allows(serverID), let title, !title.isEmpty else { return .init() }
+                            return try await provider.findByTitle(title, year: year, season: season, episode: episode, expectedID: imdb)
                         } catch MediaServerError.authFailed {
                             await owner.expired(serverID)
-                            return nil
-                        } catch {
-                            return nil   // fail soft: a flaky/unreachable server never breaks the others
-                        }
+                            return .init()
+                        } catch { return .init() }
                     }
+                    return (serverID, result)
                 }
             }
-            var hits: [MediaServerHit] = []
-            for await hit in group { if let hit { hits.append(hit) } }
-            return hits
+            var results: [UUID: MediaServerMatches] = [:]
+            for await (id, result) in group { results[id] = result }
+            return results
         }
+        guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
+        let matches = snapshot.compactMap { owner.allows($0.0) ? found[$0.0] : nil }
+        if matches.contains(where: { $0.omitted }) { onOmission?() }
         var ready: [MediaServerHit] = []
-        for var hit in found {
+        for var hit in matches.flatMap(\.hits) {
             guard owner == MediaServerOwner.current, !Task.isCancelled else { return [] }
             guard owner.allows(hit.serverId) else { continue }
             if hit.kind == .jellyfin {
@@ -508,7 +651,7 @@ final class MediaServerCoordinator {
                 guard let config = installedConfiguration.first(where: { $0.id == id && $0.kind == .jellyfin }),
                       let root = MediaServerResolve.normalizedBase(config.baseURL),
                       let file = try? await PinnedHTTPClient.jellyfinFile(base: root, itemID: hit.itemId, url: hit.streamURL),
-                      owner == MediaServerOwner.current, !Task.isCancelled else { continue }
+                      owner.allows(id), !Task.isCancelled else { onOmission?(); continue }
                 let linked = CommunityStreamGateway.LinkedFile(file: file, current: { owner.allows(id) },
                     credential: {
                         guard owner.allows(id), let token = MediaServerStore.shared.token(for: id) else { return nil }
@@ -516,11 +659,12 @@ final class MediaServerCoordinator {
                     }, report: { status in
                         if status == 401 { owner.expired(id) }
                     })
-                guard let route = try? await CommunityStreamGateway.shared.registerJellyfin(linked) else { continue }
+                guard let route = try? await CommunityStreamGateway.shared.registerJellyfin(linked),
+                      owner.allows(id), !Task.isCancelled else { onOmission?(); continue }
                 hit.playbackRoute = route
             }
             ready.append(hit)
         }
-        return owner == MediaServerOwner.current && !Task.isCancelled ? ready : []
+        return owner == MediaServerOwner.current && !Task.isCancelled ? ready.filter { owner.allows($0.serverId) } : []
     }
 }

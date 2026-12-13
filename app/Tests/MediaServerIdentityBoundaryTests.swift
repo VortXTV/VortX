@@ -19,6 +19,13 @@ struct CoreStream: Codable, Equatable, Sendable {
     var vortxProvider: String?
     var behaviorHints: [String: String]?
     var mediaServerPlaybackURL: URL?
+    var mediaServerSelectionID: UUID?
+    var mediaServerLinkedFile: Bool?
+}
+
+struct CommunityStreamGateway: Sendable {
+    static let shared = Self()
+    func isCurrentJellyfinRoute(_ url: URL) -> Bool { url.lastPathComponent != "retired" }
 }
 
 struct CoreStreamSourceGroup: Equatable, Sendable {
@@ -36,6 +43,9 @@ struct MediaServerHit: Sendable, Equatable {
     let sizeBytes: Int64?
     let streamURL: URL
     var playbackRoute: URL?
+    var editionKey = "jellyfin|movie|one"
+    var editionName: String?
+    var formatDetails: [String] = []
 }
 
 struct MediaServerOwner: Hashable, Sendable {
@@ -62,6 +72,8 @@ final class MediaServerCoordinator {
     static let shared = MediaServerCoordinator()
     var hits: [MediaServerHit] = []
     var calls = 0
+    var lastLookupID: String?
+    var unavailable = false
     var hold = false
     private var continuation: CheckedContinuation<[MediaServerHit], Never>?
     private var scriptedMode = false
@@ -70,9 +82,11 @@ final class MediaServerCoordinator {
     private var scriptedPending: [Int: CheckedContinuation<[MediaServerHit], Never>] = [:]
     private var scriptedCancellations: Set<Int> = []
 
-    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?) async
+    func find(imdb: String?, season: Int?, episode: Int?, title: String?, year: Int?, onOmission: (() -> Void)? = nil) async
         -> [MediaServerHit] {
         calls += 1
+        lastLookupID = imdb
+        if unavailable { onOmission?() }
         if scriptedMode {
             let request = (id: nextScriptedID,
                            key: "\(imdb ?? "")|\(season ?? -1)|\(episode ?? -1)|\(title ?? "")|\(year ?? -1)")
@@ -198,6 +212,96 @@ struct MediaServerIdentityBoundaryTests {
         )
         expect(denied.isEmpty && !authorized.isEmpty,
                "media-server merge requires the exact target capability")
+
+        // Same role resolution, sealed target, nil IMDb and refresh used by
+        // both Detail callers. The shared pool must stay IMDb-only.
+        let tmdb = MediaServerSource()
+        let roles = SourceIndexIdentity.Roles(catalogID: "tmdb:94997", defaultVideoID: nil,
+                                              currentVideoID: "tmdb:94997:1:2", kind: .series)
+        let page = SourceIndexIdentity.publicationTarget(roles, season: 1, episode: 2)
+        let media = SourceIndexIdentity.mediaServerTarget(preferring: page, metaID: roles.catalogID,
+                                                         videoID: roles.currentVideoID)
+        let primary = SourceIndexIdentity.resolve(roles).titleID
+        expect(page == .absent && primary == nil && media != nil,
+               "TMDB has a sealed media page and no shared-pool identity")
+        tmdb.refresh(imdb: primary, season: 1, episode: 2, title: "Example", publicationTarget: media)
+        for _ in 0..<1_000 where tmdb.groups.isEmpty { await Task.yield() }
+        expect(MediaServerCoordinator.shared.lastLookupID == "tmdb:94997" && !tmdb.groups.isEmpty,
+               "TMDB-only episode sends its series id to the actual coordinator boundary")
+        let movie = SourceIndexIdentity.mediaServerTarget(preferring: .absent, metaID: "tmdb:movie:11")
+        tmdb.refresh(imdb: nil, publicationTarget: movie)
+        for _ in 0..<1_000 where tmdb.groups.isEmpty { await Task.yield() }
+        expect(MediaServerCoordinator.shared.lastLookupID == "tmdb:11" && !tmdb.groups.isEmpty,
+               "typed movie id is usable without free text")
+        let alternateRoles = SourceIndexIdentity.Roles(catalogID: "kitsu:123", defaultVideoID: nil,
+                                                        currentVideoID: "tmdb:94997:1:2", kind: .series)
+        let alternate = SourceIndexIdentity.mediaServerTarget(
+            preferring: SourceIndexIdentity.publicationTarget(alternateRoles, season: 1, episode: 2),
+            metaID: alternateRoles.catalogID, videoID: alternateRoles.currentVideoID)
+        tmdb.refresh(imdb: SourceIndexIdentity.resolve(alternateRoles).titleID, season: 1, episode: 2,
+                     title: "Example", publicationTarget: alternate)
+        for _ in 0..<1_000 where tmdb.groups.isEmpty { await Task.yield() }
+        expect(MediaServerCoordinator.shared.lastLookupID == "tmdb:94997" && !tmdb.groups.isEmpty,
+               "the selected TMDB episode identifies its series even under a different catalogue namespace")
+        let count = MediaServerCoordinator.shared.calls
+        for (meta, video) in [("tmdb:94997", "tmdb:777:1:2"), ("tmdb:94997", "tmdb:94997:1:3"),
+                              ("tmdb:movie:94997", "tmdb:94997:1:2"), ("tmdb:0", "unknown"),
+                              ("kitsu:123", "tmdb:94997:1:3"), ("kitsu:123", "tmdb:movie:94997"),
+                              ("kitsu:123", "tmdb:0"), ("kitsu:123", "tmdb:tv:94997:1")] {
+            let target = SourceIndexIdentity.mediaServerTarget(preferring: .absent, metaID: meta, videoID: video)
+            tmdb.refresh(imdb: nil, season: 1, episode: 2, title: "Example", publicationTarget: target)
+            await Task.yield()
+            expect(MediaServerCoordinator.shared.calls == count && tmdb.groups.isEmpty &&
+                   !tmdb.ownerStateForTesting.hasTask, "bad TMDB title, kind or coordinates cannot degrade to text")
+        }
+
+        let cuts = MediaServerSource()
+        let original = MediaServerCoordinator.shared.hits[0]
+        var cinema = original
+        cinema.editionName = "Cinema"
+        cinema.formatDetails = ["1920×800", "HLG"]
+        var longer = original
+        longer.editionName = "Extended"
+        longer.editionKey = "jellyfin|movie|two"
+        longer.playbackRoute = URL(string: "http://127.0.0.1:18000/jellyfin/another-ticket")!
+        let sibling = MediaServerHit(serverId: UUID(), serverName: cinema.serverName,
+            fileName: nil, container: nil, resolution: 1080, sizeBytes: nil, streamURL: original.streamURL)
+        MediaServerCoordinator.shared.hits = [longer, sibling, cinema]
+        MediaServerCoordinator.shared.unavailable = true
+        cuts.refresh(imdb: "tt0903747", season: 1, episode: 1, publicationTarget: validMedia)
+        for _ in 0..<1_000 where cuts.groups.isEmpty { await Task.yield() }
+        let first = cuts.groups.flatMap(\.streams)
+        expect(first.count == 3 && Set(first.compactMap(\.url)).count == 3 && Set(cuts.groups.map(\.addon)).count == 2,
+               "identical server names and paths still give distinct servers and cuts")
+        expect(first[0].name?.contains("Cinema") == true && first[0].description?.contains("HLG") == true &&
+               first[1].name?.contains("Extended") == true && first[1].url?.contains("ticket") == false &&
+               first[1].mediaServerPlaybackURL == longer.playbackRoute && cuts.needsVersionChoice(first[1]),
+               "server labels and exact private routes survive quality ties without granting automatic selection")
+        expect(cuts.admits(first[1], for: validMedia, url: longer.playbackRoute) &&
+               !cuts.admits(first[1], for: validMedia, url: cinema.playbackRoute) &&
+               !cuts.admits(first[1], for: fallback) && cuts.unavailableMessage(for: validMedia) != nil &&
+               cuts.unavailableMessage(for: fallback) == nil, "exact target, route and scoped unavailable reason")
+        cuts.clearResults()
+        cuts.refresh(imdb: "tt0903747", season: 1, episode: 1, publicationTarget: validMedia)
+        let restored = cuts.groups[0].streams[1]
+        expect(first[1].url == restored.url && !cuts.admits(first[1], for: validMedia) &&
+               cuts.admits(restored, for: validMedia), "returning to cached A cannot revive an old tap")
+        cuts.invalidateCache()
+        longer.playbackRoute = URL(string: "http://127.0.0.1:18000/jellyfin/retired")!
+        MediaServerCoordinator.shared.hits = [cinema, longer, sibling]
+        MediaServerCoordinator.shared.unavailable = false
+        cuts.refresh(imdb: "tt0903747", season: 1, episode: 1, publicationTarget: validMedia)
+        for _ in 0..<1_000 where cuts.groups.isEmpty { await Task.yield() }
+        expect(cuts.groups.flatMap(\.streams).compactMap(\.url) == first.compactMap(\.url) &&
+               !cuts.admits(cuts.groups[0].streams[1], for: validMedia) && !cuts.admits(restored, for: validMedia) &&
+               cuts.unavailableMessage(for: validMedia) == nil,
+               "identities outlive response shuffle and route replacement, grants and notices do not")
+        let current = cuts.groups[0].streams[0]
+        MediaServerOwner.current?.expired(original.serverId)
+        expect(!cuts.admits(current, for: validMedia) && cuts.groups.count == 1,
+               "a revoked server withdraws its exact playable rows")
+        MediaServerOwner.rejected.remove(original.serverId)
+        MediaServerCoordinator.shared.hits = [original]
 
         MediaServerCoordinator.shared.hold = true
         let nextMedia = SourceIndexIdentity.mediaServerTarget(

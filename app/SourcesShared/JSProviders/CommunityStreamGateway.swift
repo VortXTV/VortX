@@ -208,6 +208,17 @@ final class CommunityStreamGateway: @unchecked Sendable {
         return try register(upstream: file.file.url, headers: [:], providerID: nil, scope: .jellyfin, linkedFile: file)
     }
 
+    /// A chooser inspection never renews a ticket. The transfer itself still
+    /// checks the linked owner, credential and route on every request.
+    func isCurrentJellyfinRoute(_ url: URL, now: Date = Date()) -> Bool {
+        lock.withLock {
+            let key = url.lastPathComponent
+            guard let port, url.absoluteString == "http://127.0.0.1:\(port)/jellyfin/\(key)",
+                  let route = routes[key], route.scope == .jellyfin, route.linkedFile != nil else { return false }
+            return route.expiresAt > now && route.hardExpiresAt > now
+        }
+    }
+
     #if MEDIA_SERVER_FIXTURES
     func linkedFileForFixture(_ url: URL) -> LinkedFile? { route(for: url.lastPathComponent)?.linkedFile }
     #endif

@@ -35,6 +35,7 @@ final class MediaServerSource: ObservableObject {
     private var inFlightKey: String?
     /// Session cache keyed by "id|season|episode|title|year"; a hit re-publishes with no network.
     private var cache: [String: [CoreStreamSourceGroup]] = [:]
+    private var omitted = Set<String>()
     private var task: Task<Void, Never>?
     private var expiry: AnyCancellable?
 
@@ -49,6 +50,32 @@ final class MediaServerSource: ObservableObject {
                 self.groups.removeAll { $0.id == key }
             }
         }
+    }
+
+    static var staleSelectionMessage: String {
+        String(localized: "This server version has changed or expired. Refresh sources and choose it again.")
+    }
+
+    func needsVersionChoice(_ stream: CoreStream) -> Bool {
+        stream.mediaServerSelectionID != nil && (groups.count > 1 || (groups.first?.streams.count ?? 0) > 1)
+    }
+
+    func unavailableMessage(for target: SourceIndexIdentity.MediaServerTarget?) -> String? {
+        guard let target, publishedTarget == target, let shownKey, omitted.contains(shownKey) else { return nil }
+        return String(localized: "Some server versions are unavailable. Choose a single playable file. Multi-part and disc copies are unsupported.")
+    }
+
+    /// A stable edition id is for focus and deduplication only. Authorise
+    /// the precise live row again after any wait and before launching it.
+    func admits(_ stream: CoreStream, for target: SourceIndexIdentity.MediaServerTarget?, url: URL? = nil) -> Bool {
+        guard let route = stream.mediaServerPlaybackURL else {
+            return stream.mediaServerSelectionID == nil && stream.url?.hasPrefix("vortx-media://") != true
+        }
+        guard let target, target == publishedTarget, stream.mediaServerSelectionID != nil,
+              let provider = stream.vortxProvider, let id = UUID(uuidString: provider), owner?.allows(id) == true,
+              url == nil || route.absoluteString == url?.absoluteString,
+              groups.contains(where: { $0.streams.contains(stream) }) else { return false }
+        return stream.mediaServerLinkedFile != true || CommunityStreamGateway.shared.isCurrentJellyfinRoute(route)
     }
 
     func settlementState(for contentID: String?) -> SourceContributorSettlement {
@@ -86,16 +113,13 @@ final class MediaServerSource: ObservableObject {
             clearResults(settlementTarget: publicationTarget)
             return
         }
-        let idKey = imdb ?? ""
-        guard !idKey.isEmpty || !(title ?? "").isEmpty else {
+        guard let target = publicationTarget,
+              let lookup = target.lookup(imdb: imdb, season: season, episode: episode),
+              lookup.providerID != nil || !(title ?? "").isEmpty else {
             clearResults(settlementTarget: publicationTarget)
             return
         }
-
-        guard let target = publicationTarget else {
-            clearResults(settlementTarget: nil)
-            return
-        }
+        let idKey = lookup.providerID ?? ""
         let fetchKey = "\(idKey)|\(season ?? -1)|\(episode ?? -1)|\(title ?? "")|\(year ?? -1)|\(target.token)"
         if fetchKey != shownKey {
             task?.cancel()
@@ -103,7 +127,15 @@ final class MediaServerSource: ObservableObject {
             inFlightKey = nil
             shownKey = fetchKey
             targetForOwner = target
-            groups = cache[fetchKey] ?? []
+            // A delayed tap on A must not revive after A → B → cached A.
+            groups = (cache[fetchKey] ?? []).map { group in
+                let streams = group.streams.map { value in
+                    var copy = value
+                    copy.mediaServerSelectionID = UUID()
+                    return copy
+                }
+                return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: streams)
+            }
             publishSettlement(contentID: target.token, active: true, terminal: cache[fetchKey] != nil)
         }
         if cache[fetchKey] != nil {
@@ -116,8 +148,9 @@ final class MediaServerSource: ObservableObject {
         publishSettlement(contentID: target.token, active: true, terminal: false)
         task = Task { [weak self] in
             guard !Task.isCancelled, current == MediaServerOwner.current else { return }
-            let hits = await MediaServerCoordinator.shared.find(imdb: imdb, season: season, episode: episode,
-                                                                title: title, year: year)
+            var unavailable = false
+            let hits = await MediaServerCoordinator.shared.find(imdb: lookup.providerID, season: season, episode: episode,
+                                                                title: title, year: year, onOmission: { unavailable = true })
             guard !Task.isCancelled, let self,
                   self.shownKey == fetchKey,
                   self.inFlightKey == fetchKey else { return }
@@ -128,6 +161,7 @@ final class MediaServerSource: ObservableObject {
             self.inFlightKey = nil
             self.task = nil
             let built = Self.buildGroups(from: hits.filter { current.allows($0.serverId) })
+            if unavailable { self.omitted.insert(fetchKey) }
             self.cache[fetchKey] = built
             self.groups = built
             self.publishSettlement(contentID: target.token, active: true, terminal: true)
@@ -153,6 +187,7 @@ final class MediaServerSource: ObservableObject {
     /// other protection are untouched. Only the per-title result cache is invalidated.
     func invalidateCache() {
         cache.removeAll()
+        omitted.removeAll()
         clearResults()
     }
 
@@ -170,47 +205,55 @@ final class MediaServerSource: ObservableObject {
 
     /// One `CoreStreamSourceGroup` per server from the hits. `nonisolated` so it can run off the main actor.
     private nonisolated static func buildGroups(from hits: [MediaServerHit]) -> [CoreStreamSourceGroup] {
-        var order: [UUID] = []
-        var byServer: [UUID: (name: String, streams: [CoreStream])] = [:]
-        for hit in hits {
-            guard let stream = synthetic(from: hit) else { continue }
-            if byServer[hit.serverId] == nil { byServer[hit.serverId] = (hit.serverName, []); order.append(hit.serverId) }
-            byServer[hit.serverId]?.streams.append(stream)
-        }
+        var seen = Set<UUID>()
+        let order = hits.map(\.serverId).filter { seen.insert($0).inserted }
+        let byServer = Dictionary(grouping: hits, by: \.serverId)
+        let names = Dictionary(grouping: order, by: { byServer[$0]?.first?.serverName ?? "" })
         return order.compactMap { id in
-            guard let val = byServer[id], !val.streams.isEmpty else { return nil }
-            return CoreStreamSourceGroup(id: "mediaserver:\(id.uuidString)",
-                                         addon: val.name.isEmpty ? "My Server" : val.name, streams: val.streams)
+            guard let copies = byServer[id], let first = copies.first else { return nil }
+            var name = first.serverName.isEmpty ? "My Server" : first.serverName
+            if let siblings = names[first.serverName], siblings.count > 1,
+               let index = siblings.sorted(by: { $0.uuidString < $1.uuidString }).firstIndex(of: id) {
+                name += " \(index + 1)"
+            }
+            let streams = copies.sorted { $0.editionKey < $1.editionKey }.enumerated().compactMap { index, hit in
+                var labels = [name]
+                if copies.count > 1 { labels.append(String(localized: "Version \(index + 1)")) }
+                if let cut = hit.editionName { labels.append(cut) }
+                return synthetic(from: hit, label: labels.joined(separator: " · "))
+            }
+            guard !streams.isEmpty else { return nil }
+            return CoreStreamSourceGroup(id: "mediaserver:\(id.uuidString)", addon: name, streams: streams)
         }
     }
 
     /// Map a hit to a synthetic `CoreStream` via JSON round-trip (mirrors `TorBoxSearch.make`, so it tracks the
     /// struct's optional field set with no manual memberwise init). Sets the `vortxProvider` provenance marker.
-    private nonisolated static func synthetic(from hit: MediaServerHit) -> CoreStream? {
+    private nonisolated static func synthetic(from hit: MediaServerHit, label: String) -> CoreStream? {
         var descParts = ["Direct Play"]
         if let f = hit.fileName, !f.isEmpty { descParts.append(f) }
         if let c = hit.container, !c.isEmpty { descParts.append(c) }
         if let r = hit.resolution { descParts.append("\(r)p") }
         if let s = hit.sizeBytes { descParts.append(byteSize(s)) }
+        descParts.append(contentsOf: hit.formatDetails)
         var behaviorHints: [String: Any] = ["bingeGroup": "vortx-ms-\(hit.serverId.uuidString)"]
         if let f = hit.fileName, !f.isEmpty { behaviorHints["filename"] = f }
+        if let bytes = hit.sizeBytes { behaviorHints["videoSize"] = String(bytes) }
         // Keep both credentials and the temporary loopback capability out of stable
         // identity, persistence and the JSON round-trip. Only playback needs them.
-        guard var locator = URLComponents(url: hit.streamURL, resolvingAgainstBaseURL: false) else { return nil }
-        locator.query = nil
-        locator.fragment = nil
-        guard let canonical = locator.url?.absoluteString else { return nil }
-        let digest = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: Data(hit.editionKey.utf8)).map { String(format: "%02x", $0) }.joined()
         let identity = "vortx-media://\(hit.serverId.uuidString)/\(digest)"
         let json: [String: Any] = [
             "url": identity,
-            "name": hit.serverName.isEmpty ? "My Server" : hit.serverName,
+            "name": label,
             "description": descParts.joined(separator: " · "),
             "vortxProvider": hit.serverId.uuidString,
             "behaviorHints": behaviorHints,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
         guard var stream = try? JSONDecoder().decode(CoreStream.self, from: data) else { return nil }
+        stream.mediaServerSelectionID = UUID()
+        stream.mediaServerLinkedFile = hit.playbackRoute != nil
         stream.mediaServerPlaybackURL = hit.playbackRoute ?? hit.streamURL
         return stream
     }

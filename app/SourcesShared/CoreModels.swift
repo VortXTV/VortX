@@ -1667,12 +1667,17 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     /// Native-only playback handoff from MediaServerSource. This is deliberately
     /// absent from CodingKeys, stream identity, and any source a remote add-on can set.
     var mediaServerPlaybackURL: URL?
+    var mediaServerSelectionID: UUID?
+    var mediaServerLinkedFile: Bool?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.
     var isCommunityJavaScriptProvider: Bool { vortxProvider?.hasPrefix("jsplugin:") == true }
 
-    var id: String { UsenetStreamValidation.streamIdentity(url: url, externalURL: externalUrl, infoHash: infoHash, singular: nzbUrl, plural: nzbUrls) + "#" + (name ?? "") + (description ?? "") }
+    var id: String {
+        if mediaServerSelectionID != nil, let url { return url }
+        return UsenetStreamValidation.streamIdentity(url: url, externalURL: externalUrl, infoHash: infoHash, singular: nzbUrl, plural: nzbUrls) + "#" + (name ?? "") + (description ?? "")
+    }
     var isTorrent: Bool { UsenetStreamValidation.isTorrent(url: url, infoHash: infoHash, singular: nzbUrl, plural: nzbUrls) }
 
     /// A USENET stream: no direct `url` yet, but an `.nzb` link to resolve through a usenet-capable debrid
