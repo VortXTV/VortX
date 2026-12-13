@@ -271,6 +271,17 @@ internal class DebridResolver(
         fileIdx: Int? = null,
     ): String? {
         val owner = keys.ownerToken() ?: throw DebridException.OwnerChanged
+        val preference = if (service == null) currentCoroutineContext()[TorrentRoutePreference] else null
+        if (preference != null) {
+            val play = currentCoroutineContext()[ProviderPlay] ?: throw DebridException.OwnerChanged
+            fun admitted() = play.current() && preference.accepts(owner, keys.currentCredentialRevision(), play.profile, infoHash)
+            if (play.spent.get() || !admitted()) throw DebridException.OwnerChanged
+            // Narrow the original gesture, sharing its one-use claim. A stale winner cannot fall
+            // through to another service or to a peer download.
+            return withContext(ProviderPlay(::admitted, play.spent, play.profile)) {
+                resolveWithIds(preference.service, infoHash, magnet, fileIdx, episode, trackers, owner).url
+            }
+        }
         val chosen = service ?: keys.configuredServices(owner).firstOrNull() ?: return null
         return resolveWithIds(chosen, infoHash, magnet, fileIdx, episode, trackers, owner).url
     }

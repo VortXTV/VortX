@@ -54,4 +54,5 @@
     <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
     <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
     <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+    <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
 </full-backup-content>

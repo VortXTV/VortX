@@ -77,6 +77,7 @@ import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
 import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
+import com.vortx.android.ui.components.rememberTorrentLabels
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.TorBoxWaitAnnouncer
 import com.vortx.android.ui.components.rememberTorBoxWaitRows
@@ -433,6 +434,7 @@ private fun TvDetailContent(
     val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by com.vortx.android.debrid.DebridKeys.credentialRevision.collectAsStateWithLifecycle()
+    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision)
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
 
     // View-local Person overlay + TMDB cast enrichment, mirroring the phone [DetailScreen] (held in the view,
@@ -622,6 +624,9 @@ private fun TvDetailContent(
                     }
                 }
 
+                viewModel.bestSource()?.let(torrentLabel)?.let { route ->
+                    Text(route, style = VortXTheme.type.label)
+                }
                 // Keep the primary Watch CTA in its own fixed row. Secondary actions can outgrow the
                 // standard 52% TV pane, so they live in a focus-aware LazyRow that D-pad scrolls instead
                 // of clipping the trailing Save/Watchlist actions off-screen.
@@ -751,6 +756,7 @@ private fun TvDetailContent(
                 }
                 TvSourceList(
                     streamsState = streamsState,
+                    torrentLabel = torrentLabel,
                     releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,
                     currentCacheRevision = maxOf(cacheDisplayRevision, com.vortx.android.debrid.DebridKeys.credentialRevision.value),

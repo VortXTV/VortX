@@ -40,6 +40,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.ui.components.TorrentCacheOrderEditor
 import com.vortx.android.debrid.DebridKeyStatus
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.DebridOwnerToken
@@ -170,6 +171,7 @@ fun DebridKeysScreen(
                 "Add a provider API key to play cached torrents through your own debrid account.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
+            TorrentCacheOrderEditor(keys, renderedOwner, tv = false)
             DebridService.entries.forEach { service ->
                 val editorStateKey = debridEditorStateKey(service, renderedIdentity)
                 val initialState = remember(keys, editorStateKey) {

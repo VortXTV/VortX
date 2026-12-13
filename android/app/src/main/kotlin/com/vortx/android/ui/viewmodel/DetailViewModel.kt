@@ -14,6 +14,11 @@ import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.ProviderRenewal
 import com.vortx.android.debrid.DebridService
+import com.vortx.android.debrid.TorrentCacheOrder
+import com.vortx.android.debrid.TorrentRoutePlan
+import com.vortx.android.debrid.TorrentRoutePreference
+import com.vortx.android.debrid.providerPlayIsCurrent
+import com.vortx.android.debrid.torrentRouteHash
 import com.vortx.android.debrid.TorBoxWaitShownOnRow
 import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.debrid.withProviderPlay
@@ -299,7 +304,12 @@ internal data class DebridCacheEvidence(
     val credentialRevision: Long,
     val torrentServices: Map<String, DebridService>,
     val usenetUrls: Set<String>,
+    val competing: Map<String, Set<DebridService>> = emptyMap(),
+    val request: SourceRequestFence.Token? = null,
+    val eventRevision: Long = -1,
+    val playbackOwner: com.vortx.android.player.PlaybackOwnerToken? = null,
 ) {
+    override fun toString(): String = "DebridCacheEvidence(<transient>)"
     val hashes: Set<String> get() = torrentServices.keys
 }
 
@@ -707,7 +717,12 @@ class DetailViewModel(
 
     /// Account-confirmed cache evidence is one atomic, owner-tagged value. A different generation can never
     /// consume or decorate from it, even before Compose recreates this ViewModel under its owner-epoch key.
-    @Volatile private var debridCacheEvidence: DebridCacheEvidence? = null
+    private val torrentOrder = TorrentCacheOrder(app)
+    private val _cacheEvidence = MutableStateFlow<DebridCacheEvidence?>(null)
+    internal val cacheEvidence = _cacheEvidence.asStateFlow()
+    private var debridCacheEvidence: DebridCacheEvidence?
+        get() = _cacheEvidence.value
+        set(value) { _cacheEvidence.value = value }
 
     /// In-session record of the last natively-resolved debrid source per play target (episode id, or the movie
     /// id), so a re-play of the SAME target within [DebridCoordinator.FRESH_LINK_WINDOW_MS] replays the exact
@@ -1958,6 +1973,7 @@ class DetailViewModel(
         val owner = debridKeys.ownerToken() ?: return
         val credentialRevision = debridKeys.currentCredentialRevision()
         val cacheDisplayRevision = DebridKeys.credentialRevision.value
+        val playbackOwner = PlaybackOwnerEpoch.capture()
         val cacheGeneration = cacheCheckGate.begin()
         cacheCheckJob?.cancel()
         cacheCheckJob = viewModelScope.launch {
@@ -1993,6 +2009,10 @@ class DetailViewModel(
                 credentialRevision = credentialRevision,
                 torrentServices = torrentServices,
                 usenetUrls = cachedUsenetUrls,
+                competing = hits.filterValues { it.confirmed.size > 1 }.mapValues { it.value.confirmed },
+                request = request,
+                eventRevision = cacheDisplayRevision,
+                playbackOwner = playbackOwner,
             )
             // Badge + rank up any account-cached add-on torrent the add-on itself did not tag.
             val decorated = com.vortx.android.sources.markAccountConfirmedCache(
@@ -2988,6 +3008,57 @@ class DetailViewModel(
         return { current() && isActionOwnerCurrent(owner) && debridKeys.currentCredentialRevision() == revision }
     }
 
+    /** UI and deliberate playback share the same choice. A stale proof is never a provider hint. */
+    internal val torrentRouteGeneration: Long? get() = sourceRequestFence.currentToken()?.generation
+
+    internal fun torrentRoutePlan(): TorrentRoutePlan? {
+        val epoch = PlaybackOwnerEpoch.capture() ?: return null
+        val request = sourceRequestFence.currentToken() ?: return null
+        val profile = request.profileId
+        val owner = debridKeys.readDownloadOwner() ?: return null
+        val event = DebridKeys.credentialRevision.value
+        val orderRevision = TorrentCacheOrder.changes.value
+        val (revision, configured) = debridKeys.torrentServices(owner) ?: return null
+        val evidence = debridCacheEvidence
+        val proof = evidence.forOwner(owner, revision)?.takeIf {
+            revision >= 0 && it.request === request && it.playbackOwner === epoch && it.eventRevision == event
+        }
+        val order = torrentOrder.read(owner, profile)
+        // Read the server choice when the label renders. Never retain its endpoint or substitute
+        // the movie /0 fallback for a series, including manually selected supplemental episodes.
+        fun peerRoute(): TorrentRoutePlan.PeerRoute? = try {
+            when {
+                com.vortx.android.engine.StreamingServerSelectionStore.instance(app).capture() != null ->
+                    TorrentRoutePlan.PeerRoute.SELECTED
+                com.vortx.android.engine.VortxServer.streamingEnabled(app) -> TorrentRoutePlan.PeerRoute.EMBEDDED
+                else -> TorrentRoutePlan.PeerRoute.DISABLED
+            }
+        } catch (_: Exception) { null }
+        return TorrentRoutePlan(configured, proof?.competing.orEmpty(), order, type == MediaType.SERIES, ::peerRoute) {
+            val profiles = ProfileStore.sharedOrNull()
+            PlaybackOwnerEpoch.isCurrent(epoch) && DebridKeys.credentialRevision.value == event &&
+                TorrentCacheOrder.changes.value == orderRevision && debridCacheEvidence === evidence &&
+                sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+                request.targetId == _selectedEpisodeId.value && profiles != null &&
+                !profiles.needsPicker && profiles.active?.id == profile
+        }.takeIf { it.isCurrent() && debridKeys.isCurrent(owner) }
+    }
+
+    private suspend fun <T> withTorrentPreference(source: StreamSource, owner: DebridOwnerToken?,
+                                                 action: suspend () -> T): T {
+        val hash = source.torrentRouteHash() ?: return action()
+        val evidence = debridCacheEvidence ?: return action()
+        if (owner == null || evidence.owner != owner || hash !in evidence.competing ||
+            currentCoroutineContext()[ProviderRenewal] != null || !providerPlayIsCurrent()) return action()
+        val plan = torrentRoutePlan() ?: return action()
+        val preferred = plan.preferred(hash) ?: return action()
+        val profile = evidence.request?.profileId ?: return action()
+        val preference = TorrentRoutePreference(preferred, owner, evidence.credentialRevision, profile, hash) {
+            debridCacheEvidence === evidence && plan.isCurrent()
+        }
+        return kotlinx.coroutines.withContext(preference) { action() }
+    }
+
     private suspend fun resolveForOwner(
         source: StreamSource,
         episode: Episode?,
@@ -3007,7 +3078,9 @@ class DetailViewModel(
                     ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
                         discard = { it.playbackLease?.close() }) {
                         if (download) repo.resolveForDownload(source, episode)
-                        else if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                        else withTorrentPreference(source, owner) {
+                            if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                        }
                     }
                 }
             }

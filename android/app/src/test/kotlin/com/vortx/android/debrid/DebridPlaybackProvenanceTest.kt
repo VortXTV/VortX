@@ -637,6 +637,68 @@ class DebridPlaybackProvenanceTest {
         assertFalse(fresh.redirects.any { it })
     }
 
+    @Test fun confirmedTorrentPreferenceChangesTheLiveResolverWithoutSpendingAnotherPlay() = runBlocking {
+        val fake = TorrentFixture().apply { listed = false }
+        check(fake.keys.setKey(DebridService.ALL_DEBRID, "fixture-ad"))
+        val preferred = TorrentRoutePreference(DebridService.TOR_BOX, fake.owner,
+            fake.keys.currentCredentialRevision(), "profile", fake.hash) { true }
+        val link = withProviderPlay({ true }) {
+            withProviderSource({ true }, "profile") {
+                val result = kotlinx.coroutines.withContext(preferred) {
+                    fake.resolver.resolve(fake.hash, episode = fake.episode)
+                }
+                assertFalse(claimProviderPlay())
+                result
+            }
+        }
+        assertEquals(fake.link, link)
+        assertEquals(listOf("mylist", "createtorrent", "mylist", "requestdl"), fake.calls)
+    }
+
+    @Test fun preferenceCannotGrantAPermissionOrTransferAfterRevocationAndExplicitChoiceWins() = runBlocking {
+        val fake = TorrentFixture()
+        val stale = TorrentRoutePreference(DebridService.ALL_DEBRID, fake.owner, fake.revision,
+            "profile", fake.hash) { false }
+        suspend fun runHint(hint: TorrentRoutePreference, profile: String = "profile") =
+            withProviderSource({ true }, profile) {
+                kotlinx.coroutines.withContext(hint) { fake.resolver.resolve(fake.hash, episode = fake.episode) }
+            }
+        val hint = TorrentRoutePreference(DebridService.TOR_BOX, fake.owner, fake.revision,
+            "profile", fake.hash) { true }
+        assertTrue(runCatching { runHint(hint) }.isFailure)
+        withProviderPlay({ true }) {
+            assertTrue(runCatching { runHint(hint, "other") }.isFailure)
+            assertTrue(runCatching { runHint(stale) }.isFailure)
+            check(fake.keys.setKey(DebridService.TOR_BOX, "replacement"))
+            assertTrue(runCatching { runHint(hint) }.isFailure)
+            assertTrue(fake.calls.isEmpty())
+            val link = withProviderSource({ true }, "profile") {
+                kotlinx.coroutines.withContext(stale) {
+                    fake.resolver.resolve(fake.hash, service = DebridService.TOR_BOX, episode = fake.episode)
+                }
+            }
+            assertEquals(fake.link, link)
+            assertEquals(listOf("mylist", "requestdl"), fake.calls)
+        }
+    }
+
+    @Test fun revokingATieDuringTheFirstReadCannotDispatchTheCreateOrAnotherService() = runBlocking {
+        var live = true
+        val fake = TorrentFixture().apply {
+            listed = false
+            onRequest = { live = false }
+        }
+        val hint = TorrentRoutePreference(DebridService.TOR_BOX, fake.owner, fake.revision, "profile", fake.hash) { live }
+        withProviderPlay({ true }) {
+            withProviderSource({ true }, "profile") {
+                assertTrue(runCatching {
+                    kotlinx.coroutines.withContext(hint) { fake.resolver.resolve(fake.hash, episode = fake.episode) }
+                }.isFailure)
+            }
+        }
+        assertEquals(listOf("mylist"), fake.calls)
+    }
+
     @Test fun oneActionCannotSubmitAgainAfterAnUncertainResponseOrRedirect() = runBlocking {
         for (status in listOf(307, 503, 0)) {
             val contenders = List(4) { TorrentFixture().apply {
