@@ -26,6 +26,7 @@ input=app/SourcesShared/GameControllerInput.swift
 keyboard=app/SourcesShared/PlayerKeyboardShortcuts.swift
 policy=app/Sources/Player/PlayerGameController.swift
 pad=app/Sources/Player/PlayerControllerPad.swift
+menu=app/SourcesiOS/ControllerMenu.swift
 flags=(-parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 -num-threads 1
   -module-cache-path "$dir/mc")
 
@@ -47,12 +48,12 @@ check() {
 }
 check appletvos arm64-apple-tvos18.0
 check appletvos arm64-apple-tvos18.0 -D VORTX_NO_EMBEDDED_SERVER
-check iphoneos arm64-apple-ios16.0
-check macosx arm64-apple-macos14.0
+check iphoneos arm64-apple-ios16.0 app/SourcesShared/ValueChangeObservation.swift "$menu"
+check macosx arm64-apple-macos14.0 app/SourcesShared/ValueChangeObservation.swift "$menu"
 
 # Xcode 26.6 rejects closures whose type it has to infer from a ternary or a nil-coalescing default.
-if grep -nE '\? nil : \{|\?\? \{' "$policy" "$pad"; then fail 'untyped closure after "? nil :" or "??"'; fi
-python3 - "$policy" "$pad" app/Tests/PlayerGameControllerTests.swift scripts/check-player-game-controller-wiring.mjs "$0" <<'PY'
+if grep -nE '\? nil : \{|\?\? \{' "$policy" "$pad" "$menu"; then fail 'untyped closure after "? nil :" or "??"'; fi
+python3 - "$policy" "$pad" "$menu" app/Tests/PlayerGameControllerTests.swift scripts/check-player-game-controller-wiring.mjs "$0" <<'PY'
 import sys
 dashes = ("\u2013", "\u2014")
 found = [path for path in sys.argv[1:] if any(dash in open(path, encoding="utf-8").read() for dash in dashes)]

@@ -88,6 +88,9 @@ struct iOSRootView: View {
     }
 
     @State private var tab: Tab = .home
+    @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
+    @Environment(\.scenePhase) private var controllerScenePhase
+    @State private var controllerMenuOpen = false
     @State private var homeBrowse = false
     @State private var homeHasDestination = false
     @StateObject private var quickViewPresenter = CinemaQuickViewPresenter()
@@ -208,9 +211,56 @@ struct iOSRootView: View {
             .modifier(iOSDeepLinkHost(pickerOwed: pickerOwed))
     }
 
-    /// Keeps the base presentation subtree in its own inferred type so the root's long-lived
-    /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
-    private var shellPresentation: some View {
+    private var controllerMenuAllowed: Bool {
+        guard controllerEnabled, controllerScenePhase == .active, launchReady, shellVisible,
+              !playbackGate.playerActive, !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              quickViewPresenter.presentation == nil, updates.prompt == nil, !showSeedingNag else { return false }
+        #if os(macOS)
+        return !macSearchPresented && !macSearchFocused && updateCheckFeedback == nil
+        #else
+        return true
+        #endif
+    }
+
+    /// Discover remains reachable from Home when the two share a tab. A folded Search stays
+    /// inside Discover. Include overflow destinations without manufacturing a second route owner.
+    private var controllerTabs: [Tab] {
+        var items = visibleTabs
+        if mergeHomeDiscover, !hideDiscoverTab { items.insert(.discover, at: 1) }
+        return items
+    }
+
+    private var controllerCurrentTab: Tab {
+        if tab == .home, mergeHomeDiscover, homeBrowse, !hideDiscoverTab { return .discover }
+        return tab
+    }
+
+    private func openControllerMenu() {
+        guard !controllerMenuOpen, controllerMenuAllowed, ControllerActionTable.isEnabled() else { return }
+        controllerMenuOpen = true
+    }
+
+    private func chooseControllerTab(_ id: Int) {
+        guard controllerMenuOpen, controllerMenuAllowed, ControllerActionTable.isEnabled(),
+              let destination = Tab(rawValue: id), controllerTabs.contains(destination) else { return }
+        controllerMenuOpen = false
+        selectTab(destination)
+    }
+
+    /// Also reachable by touch or mouse from a tab that owns its own input, such as a search field.
+    private var controllerMenuButton: some View {
+        Button(action: openControllerMenu) {
+            Image(systemName: "gamecontroller")
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!controllerMenuAllowed)
+        .accessibilityLabel("Open controller navigation")
+    }
+
+    private var controllerNavigationShell: some View {
         VStack(spacing: 0) {
             #if os(macOS)
             macDesktopShell
@@ -218,6 +268,29 @@ struct iOSRootView: View {
             mobileCinematicShell
             #endif
         }
+        .backgroundPreferenceValue(ControllerMenuShortcutKey.self) { available in
+            if available && controllerMenuAllowed && !controllerMenuOpen {
+                ControllerMenuOpener(open: openControllerMenu)
+            }
+        }
+        .sheet(isPresented: $controllerMenuOpen) {
+            if controllerMenuAllowed && controllerMenuOpen {
+                ControllerDestinationMenu(
+                    items: controllerTabs.map { .init(id: $0.rawValue, title: $0.title, icon: $0.inactiveIcon) },
+                    current: controllerCurrentTab.rawValue, choose: chooseControllerTab,
+                    cancel: { controllerMenuOpen = false })
+            }
+        }
+        .onValueChange(of: controllerMenuAllowed) { if !$0 { controllerMenuOpen = false } }
+        .onValueChange(of: profiles.activeID) { _ in controllerMenuOpen = false }
+        .onValueChange(of: controllerCurrentTab) { _ in controllerMenuOpen = false }
+        .onValueChange(of: controllerTabs) { _ in controllerMenuOpen = false }
+    }
+
+    /// Keeps the base presentation subtree in its own inferred type so the root's long-lived
+    /// observation and presentation modifiers do not all participate in one SwiftUI type-check.
+    private var shellPresentation: some View {
+        controllerNavigationShell
         .environment(\.cinemaQuickViewPresenter, quickViewPresenter)
         .vortxNativeNavigationAppearance()
         .allowsHitTesting(quickViewPresenter.presentation == nil)
@@ -610,6 +683,7 @@ struct iOSRootView: View {
         HStack(spacing: Theme.Space.sm) {
             VortXWordmark(fontSize: 22).fixedSize()
             horizontalTabBar
+            if controllerEnabled { controllerMenuButton }
             profileSwitchButton
             #if os(macOS)
             Button { macSearchPresented = true } label: {
@@ -782,12 +856,14 @@ struct iOSRootView: View {
                     tabButton(item)
                 }
                 if !compactTabLayout.overflow.isEmpty { overflowTabMenu }
+                if controllerEnabled { controllerMenuButton }
             }
         }
     }
 
     private var compactTabLayout: (primary: [Tab], overflow: [Tab]) {
-        TabBarPrefs.compactLayout(visible: visibleTabs, preferred: [.home, .discover, .library, .search])
+        TabBarPrefs.compactLayout(visible: visibleTabs, preferred: [.home, .discover, .library, .search],
+                                  maximumItems: controllerEnabled ? 4 : 5)
     }
 
     private var overflowTabMenu: some View {
@@ -1759,6 +1835,9 @@ struct iOSHomeView: View {
         // Re-tapping the active Home tab pops any pushed detail back to root (#22); the scroll-to-top
         // above then lands on the root anchor. Switching tabs never bumps, so pushes survive switches.
         .popToRootOnBump(TabScrollKeys.home, path: pathBinding)
+        .controllerMenuShortcut(when: isActive && path.isEmpty && homeSurpriseRoute == nil
+            && !showSignIn && !showCustomizeHome && interestsPresentation == nil
+            && player == nil && unavailableContinueWatching == nil && continueWatchingRequestID == nil)
         .onValueChange(of: path.count) { depth in
             onNavigationDepthChanged?(depth)
             // The Mac shell always passes isActive: true, so the isActive observer below never fires there.
@@ -3073,6 +3152,9 @@ struct iOSLibraryView: View {
         // END RANDOM PICK LIBRARY LIFECYCLE
         // Re-tapping the active Library tab pops any pushed detail/Downloads back to root (#22).
         .popToRootOnBump(TabScrollKeys.library, path: pathBinding)
+        .controllerMenuShortcut(when: isActive && path.isEmpty && !showAccountRecovery
+            && randomLibraryPreview == nil && randomLibraryRoute == nil
+            && downloadPlayer == nil && continueWatchingRequestID == nil)
         // Quiet the ambient hero while this tab is hidden (mounted but opacity 0, so onDisappear never
         // fires); re-arm on return. Reseeds below are gated the same way so re-emits can't re-arm it.
         .onValueChange(of: isActive) { active in
@@ -4459,6 +4541,7 @@ struct iOSDiscoverView: View {
     /// swaps the catalog browse for grouped search results. OFF = Discover is unchanged and Search is its own tab.
     @AppStorage("vortx.mergeDiscoverSearch") private var mergeDiscoverSearch = false
     @State private var searchQuery = ""
+    @FocusState private var controllerSearchFocused: Bool
     @State private var submittedSuggestion: String?
     @State private var searchTask: Task<Void, Never>?
     @State private var searchDebouncePending = false
@@ -4600,6 +4683,8 @@ struct iOSDiscoverView: View {
         }
         // Re-tapping the active Discover tab pops a pushed detail/category browse back to root (#22).
         .popToRootOnBump(TabScrollKeys.discover, path: $path)
+        .controllerMenuShortcut(when: isActive && path.isEmpty
+            && !showFilters && !controllerSearchFocused && searchQuery.isEmpty)
         .onValueChange(of: path.count) { onNavigationDepthChanged?($0) }
         .onAppear { onNavigationDepthChanged?(path.count) }
         // Keep the filtered grid full: when a page settles or the filter set changes, pull the next page
@@ -4684,6 +4769,7 @@ struct iOSDiscoverView: View {
             TextField(text: $searchQuery) {
                 Text("Search movies or series").foregroundStyle(Theme.Palette.textTertiary)
             }
+            .focused($controllerSearchFocused)
             .textFieldStyle(.plain)
             .font(Theme.Typography.body)
             .foregroundStyle(Theme.Palette.textPrimary)
