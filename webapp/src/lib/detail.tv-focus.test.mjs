@@ -121,10 +121,10 @@ test("on a TV the page buttons keep their place, and a disabled one hands focus 
     await openDetail(host, [], "movie", "tt1"); await flush();
     await press(host, '[data-action="toggle-sources"]');
     await press(host, '[data-action="source-page"][data-page="1"]');
-    assert.match(host.innerHTML, /Sources 41–80 of 90/);
+    assert.match(host.innerHTML, /Sources 41\u201380 of 90/);
     assert.deepEqual(focused(host), { action: "source-page", page: "2" }, "Next stays focused for the next press");
     await press(host, '[data-action="source-page"][data-page="2"]');
-    assert.match(host.innerHTML, /Sources 81–90 of 90/);
+    assert.match(host.innerHTML, /Sources 81\u201390 of 90/);
     assert.deepEqual(focused(host), { action: "source-page", page: "1" }, "the last page disables Next, so Previous takes focus");
   } finally {
     cleanUp(host);
