@@ -811,8 +811,8 @@ private struct PlayerLiveIndicator: View {
 
 private struct PlayerBottomTimeline: View {
     let clock: TimePosClock
-    let durationText: String
-    let endsAtText: String?
+    /// The cycling time label's inputs; its own leaf observes the clock, so a tick never redraws this row.
+    let readout: PlayerTimeReadout
     /// Observed here (not by PlayerScreen) so a decoded preview frame only re-renders the timeline.
     @ObservedObject var thumbnails: ScrubThumbnailsStore
     let track: (CGSize) -> PlayerSeekTimelineTrack
@@ -827,13 +827,7 @@ private struct PlayerBottomTimeline: View {
             HStack(spacing: 12) {
                 PlayerTimeLabel(clock: clock)
                 Spacer(minLength: 8)
-                if let endsAtText {
-                    Text(endsAtText).font(.caption2.monospacedDigit()).foregroundStyle(.white)
-                        .vortxPlayerTimeLabelProtection()
-                }
-                Spacer(minLength: 8)
-                Text(durationText).font(.caption.monospacedDigit()).foregroundStyle(.white)
-                    .vortxPlayerTimeLabelProtection()
+                PlayerCyclingTimeLabel(clock: clock, readout: readout)
             }
             .padding(.horizontal, 10)
         }
@@ -847,16 +841,109 @@ private struct PlayerBottomTimeline: View {
                 .frame(height: 24)
                 #endif
                 .animation(.easeOut(duration: 0.12), value: hasThumbnail)
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(durationText).font(.caption.monospacedDigit()).foregroundStyle(.white)
-                    .vortxPlayerTimeLabelProtection()
-                if let ends = endsAtText {
-                    Text(ends).font(.caption2.monospacedDigit()).foregroundStyle(.white)
-                        .vortxPlayerTimeLabelProtection()
-                }
-            }
+            PlayerCyclingTimeLabel(clock: clock, readout: readout)
         }
         #endif
+    }
+}
+
+/// What the cycling time label needs besides the position, which it observes itself.
+private struct PlayerTimeReadout {
+    let duration: Double
+    /// The playback speed, so Time left and Ends at count real minutes.
+    let rate: Double
+    let segments: [PlayerTimeLabelCore.Segment]
+    /// A tap on the label is player input: it keeps the controls up for a full wait.
+    let touched: () -> Void
+}
+
+/// The time beside the iPhone, iPad and Mac progress bar: Total, Time left or Ends at at the playback speed, with
+/// the credits time beside it when a credits segment lies ahead (PlayerTimeLabelCore). It observes the playback
+/// clock itself, so a position tick redraws only this leaf, and it redraws once a second only while it shows a
+/// time of day, so Ends at keeps moving while the picture is paused. A tap or a click moves it to the next mode,
+/// kept for next time on this device.
+private struct PlayerCyclingTimeLabel: View {
+    @ObservedObject var clock: TimePosClock
+    let readout: PlayerTimeReadout
+    @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var modeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+
+    private var mode: PlayerTimeLabelCore.Mode { PlayerTimeLabelCore.parseTimeLabelMode(modeRaw) }
+
+    var body: some View {
+        if PlayerTimeChrome.needsWallClockTick(mode: mode, showClock: false) {
+            TimelineView(.periodic(from: .now, by: 1)) { context in content(now: context.date) }
+        } else {
+            content(now: Date())
+        }
+    }
+
+    @ViewBuilder private func content(now: Date) -> some View {
+        if let label = PlayerTimeChrome.deviceLabel(mode: mode, position: clock.position, duration: readout.duration,
+                                                    rate: readout.rate, segments: readout.segments, now: now) {
+            #if os(iOS)
+            HStack(spacing: 8) {
+                credits(label)
+                cycle(label)
+            }
+            #else
+            VStack(alignment: .trailing, spacing: 1) {
+                cycle(label)
+                credits(label)
+            }
+            #endif
+        }
+    }
+
+    private func cycle(_ label: PlayerTimeLabelCore.LabelText) -> some View {
+        Button { PlayerTimeChrome.cycleMode(); readout.touched() } label: {
+            Text(label.text).font(.caption.monospacedDigit()).foregroundStyle(.white)
+                .vortxPlayerTimeLabelProtection()
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .help(PlayerTimeChrome.text("LABEL_HINT"))
+        #endif
+        .accessibilityLabel(label.accessibility)
+        .accessibilityHint(PlayerTimeChrome.text("LABEL_HINT"))
+    }
+
+    @ViewBuilder private func credits(_ label: PlayerTimeLabelCore.LabelText) -> some View {
+        if let credits = label.credits {
+            Text(credits).font(.caption2.monospacedDigit()).foregroundStyle(.white)
+                .vortxPlayerTimeLabelProtection()
+                .accessibilityLabel(label.creditsAccessibility ?? credits)
+        }
+    }
+}
+
+/// The time of day under the player's top bar when Settings > Show clock is on, in the device's 12 or 24 hour
+/// style. The controls stay up while paused, so the paused picture shows it too. Redraws at each new minute.
+private struct PlayerClockReadout: View {
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let clock = PlayerTimeChrome.deviceClock(now: context.date)
+            Text(clock.text).font(.subheadline.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.white)
+                .vortxPlayerTimeLabelProtection()
+                .accessibilityLabel(clock.accessibility)
+        }
+    }
+}
+
+/// The speed a press and hold plays at, shown at the top of the picture while the hold lasts.
+private struct PlayerHoldSpeedPill: View {
+    let hold: PlayerHoldSpeed
+
+    var body: some View {
+        Label(hold.pill.text, systemImage: "forward.fill")
+            .font(.subheadline.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Capsule().fill(.black.opacity(0.6)))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(hold.pill.accessibility)
     }
 }
 
@@ -1070,8 +1157,12 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
 @MainActor private struct PlayerVideoInteractionSurface: UIViewRepresentable {
     let locked: Bool
     let pinchEnabled: Bool
+    /// Press and hold for speed is listened for only where a hold can start (PlayerHoldSpeed.Conditions).
+    let holdEnabled: Bool
     let onTap: () -> Void
     let onPinch: (CGFloat) -> Void
+    /// True when a hold begins, false when it ends; the player decides the speeds.
+    let onHold: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -1084,7 +1175,15 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         tap.numberOfTapsRequired = 1
         tap.numberOfTouchesRequired = 1
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinched(_:)))
-        for recognizer in [tap as UIGestureRecognizer, pinch] {
+        // Press and hold: the same wait and wobble allowance as the web player. A finger, a pencil or the iPad
+        // pointer's click and hold all count.
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
+        hold.minimumPressDuration = PlayerHoldSpeed.pressSeconds
+        hold.allowableMovement = PlayerHoldSpeed.allowedMovement
+        hold.numberOfTouchesRequired = 1
+        hold.allowedTouchTypes = [UITouch.TouchType.direct, UITouch.TouchType.pencil, UITouch.TouchType.indirectPointer]
+            .map { NSNumber(value: $0.rawValue) }
+        for recognizer in [tap as UIGestureRecognizer, pinch, hold] {
             recognizer.delegate = context.coordinator
             recognizer.cancelsTouchesInView = false
             recognizer.delaysTouchesBegan = false
@@ -1093,6 +1192,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         }
         context.coordinator.tap = tap
         context.coordinator.pinch = pinch
+        context.coordinator.hold = hold
         view.began = { [weak coordinator = context.coordinator] touches in
             guard let coordinator else { return }
             coordinator.tapCycle = coordinator.ownership.began(touches)
@@ -1114,10 +1214,13 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         let coordinator = context.coordinator
         coordinator.onTap = onTap
         coordinator.onPinch = onPinch
+        coordinator.onHold = onHold
         coordinator.locked = locked
         coordinator.pinchEnabled = pinchEnabled
         coordinator.attached = true
         coordinator.pinch?.isEnabled = pinchEnabled && !locked
+        // Turning the hold off mid press (a pause, a menu) cancels it, which ends the hold and restores the speed.
+        coordinator.hold?.isEnabled = holdEnabled && !locked
         view.isAccessibilityElement = true
         view.accessibilityTraits = .button
         view.accessibilityLabel = locked ? "Unlock player controls" : "Show player controls"
@@ -1127,8 +1230,11 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         coordinator.attached = false
         coordinator.ownership.invalidate()
         coordinator.pinchCycle = nil
+        if coordinator.holdCycle != nil { coordinator.onHold(false) }
+        coordinator.holdCycle = nil
         coordinator.onTap = {}
         coordinator.onPinch = { _ in }
+        coordinator.onHold = { _ in }
         view.began = nil
         view.finished = nil
         view.activate = nil
@@ -1155,17 +1261,38 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
         var ownership = PlayerVideoTouchPolicy<ObjectIdentifier>()
         var tapCycle: UInt64 = 0
         var pinchCycle: UInt64?
+        var holdCycle: UInt64?
         weak var tap: UITapGestureRecognizer?
         weak var pinch: UIPinchGestureRecognizer?
+        weak var hold: UILongPressGestureRecognizer?
         var attached = false
         var locked = false
         var pinchEnabled = false
         var onTap: () -> Void = {}
         var onPinch: (CGFloat) -> Void = { _ in }
+        var onHold: (Bool) -> Void = { _ in }
 
+        /// The three recognizers run side by side; the touch policy, not a failure dependency, decides which
+        /// one acts for a touch cycle.
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-            (gestureRecognizer === tap && other === pinch) || (gestureRecognizer === pinch && other === tap)
+            let mine: [UIGestureRecognizer?] = [tap, pinch, hold]
+            return mine.contains { $0 === gestureRecognizer } && mine.contains { $0 === other }
+        }
+
+        @objc func held(_ recognizer: UILongPressGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                guard attached, !locked else { return }
+                holdCycle = ownership.claimHold()
+                if holdCycle != nil { onHold(true) }
+            case .ended, .cancelled, .failed:
+                guard holdCycle != nil else { return }
+                holdCycle = nil // The cycle stays owned: letting go is not a tap.
+                onHold(false)
+            default:
+                break
+            }
         }
 
         @objc func tapped(_ recognizer: UITapGestureRecognizer) {
@@ -1258,6 +1385,136 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             case 126: return .volumeUp
             default: return PlayerKeyboardAction(character: characters)
             }
+        }
+    }
+}
+
+/// The Mac picture under the controls. A click shows or hides the controls as before; a press kept still for the
+/// hold wait plays at the hold speed until the mouse button comes up (PlayerPressTracker). The press is only
+/// timed where a hold can start; elsewhere every click is a click, however long.
+@MainActor private struct MacPlayerPressSurface: View {
+    let holdEnabled: Bool
+    let onTap: () -> Void
+    /// Returns false when the player turned the hold down, so the press stays a click.
+    let onHoldBegan: () -> Bool
+    let onHoldEnded: () -> Void
+    @State private var tracker = PlayerPressTracker()
+    /// The mouse button is down. Stays set through a cancelled hold, so the rest of that press is not a new one.
+    @State private var pressed = false
+    @State private var holdTimer: Task<Void, Never>?
+
+    var body: some View {
+        Color.clear.contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    if !pressed { pressed = true; pressBegan() }
+                    tracker.dragged(distance: Double(hypot(value.translation.width, value.translation.height)))
+                }
+                .onEnded { _ in pressEnded() })
+            .onValueChange(of: holdEnabled) { enabled in
+                if !enabled { cancelHold() }
+            }
+            .onDisappear { cancelHold() }
+    }
+
+    private func pressBegan() {
+        let press = tracker.down()
+        guard holdEnabled else { return }
+        holdTimer = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(PlayerHoldSpeed.pressSeconds))
+            guard !Task.isCancelled, tracker.holdDue(press), onHoldBegan() else { return }
+            tracker.holdStarted()
+        }
+    }
+
+    private func pressEnded() {
+        pressed = false
+        holdTimer?.cancel()
+        holdTimer = nil
+        switch tracker.up() {
+        case .tap: onTap()
+        case .holdEnded: onHoldEnded()
+        case .nothing: break
+        }
+    }
+
+    /// A pause, a menu or the picture going away ends a hold at once and puts the speed back. The rest of that
+    /// press does nothing, not even a click.
+    private func cancelHold() {
+        holdTimer?.cancel()
+        holdTimer = nil
+        if tracker.cancel() { onHoldEnded() }
+    }
+}
+
+/// Scroll over the Mac picture or the bar to seek by the skip step: up is forward, a wheel notch is one step, and
+/// a trackpad has to travel a little before each step (PlayerWheelSeek). The coasting that follows a trackpad
+/// flick is ignored, so one flick never runs away, and a scroll over a list or a panel scrolls that list.
+@MainActor private struct MacPlayerWheelSeek: NSViewRepresentable {
+    let enabled: Bool
+    /// Seek one step forward (1) or back (-1). Returns whether the player took it.
+    let seek: @MainActor (Int) -> Bool
+
+    func makeNSView(context: Context) -> WheelView {
+        let view = WheelView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ view: WheelView, context: Context) { update(view) }
+
+    static func dismantleNSView(_ view: WheelView, coordinator: ()) { view.retire() }
+
+    private func update(_ view: WheelView) {
+        view.enabled = enabled
+        view.seek = seek
+        if !enabled { view.reset() }
+    }
+
+    final class WheelView: NSView {
+        var enabled = false
+        var seek: ((Int) -> Bool)?
+        private var wheel = PlayerWheelSeek()
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self, self.enabled, let window = self.window, event.window === window,
+                      event.momentumPhase.isEmpty,
+                      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                      abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
+                      !Self.overScrollView(event, in: window) else { return event }
+                let step = self.wheel.step(scrollingDeltaY: Double(event.scrollingDeltaY),
+                                           precise: event.hasPreciseScrollingDeltas)
+                guard step != 0 else { return nil }
+                return self.seek?(step) == true ? nil : event
+            }
+        }
+
+        func reset() { wheel = PlayerWheelSeek() }
+
+        func retire() {
+            seek = nil
+            enabled = false
+            removeMonitor()
+        }
+
+        private func removeMonitor() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+
+        /// A scroll that lands on a list or any other scrolling view belongs to it, not to the seek.
+        private static func overScrollView(_ event: NSEvent, in window: NSWindow) -> Bool {
+            var view = window.contentView?.hitTest(event.locationInWindow)
+            while let current = view {
+                if current is NSScrollView { return true }
+                view = current.superview
+            }
+            return false
         }
     }
 }
@@ -1875,6 +2132,12 @@ struct PlayerScreen: View {
     @State private var lastReported = -1.0     // last whole-second progress pushed to stremio-core
     @State private var isPaused = false
     @State private var speed = 1.0
+    /// The press and hold under way, if any: the speed it plays at and the speed to put back (PlayerHoldSpeed).
+    @State private var holdSpeedPress: PlayerHoldSpeed?
+    /// Settings > Playback, kept on this device: the hold speed and the clock under the top bar. The label mode
+    /// is read by the label's own leaf (PlayerCyclingTimeLabel), so a change redraws only the label.
+    @AppStorage(PlayerTimeLabelCore.Keys.holdSpeed) private var storedHoldSpeed = PlayerTimeLabelCore.defaultHoldSpeed
+    @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
     @State private var audioTracks: [MPVTrack] = []
     @State private var subtitleTracks: [MPVTrack] = []
     @State private var appliedAutoTracks = false
@@ -2938,13 +3201,17 @@ struct PlayerScreen: View {
             // buttons/panels remain above it; decorative buffering must not steal its hit tests.
             #if os(iOS)
             PlayerVideoInteractionSurface(locked: isLocked, pinchEnabled: touchPinchEnabled,
+                holdEnabled: holdSpeedConditions.allowsHold,
                 onTap: { if isLocked { revealUnlockChip() } else { toggleControls() } },
-                onPinch: handleVideoPinch)
+                onPinch: handleVideoPinch,
+                onHold: { began in if began { _ = beginHoldSpeed() } else { endHoldSpeed() } })
                 .modifier(PlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction))
                 .ignoresSafeArea()
             #else
-            Color.clear.contentShape(Rectangle())
-                .onTapGesture { if isLocked { revealUnlockChip() } else { toggleControls() } }
+            MacPlayerPressSurface(holdEnabled: holdSpeedConditions.allowsHold,
+                onTap: { if isLocked { revealUnlockChip() } else { toggleControls() } },
+                onHoldBegan: { beginHoldSpeed() },
+                onHoldEnded: { endHoldSpeed() })
                 .ignoresSafeArea()
                 .accessibilityLabel(isLocked ? "Unlock player controls" : "Show player controls")
                 .accessibilityAction { if isLocked { revealUnlockChip() } else { toggleControls() } }
@@ -2959,6 +3226,16 @@ struct PlayerScreen: View {
             #endif
 
             if (buffering || reconnecting) && !loadFailed { bufferingOverlay }
+
+            // Press and hold for speed: the pill stays at the top of the picture for as long as the hold lasts.
+            if let hold = holdSpeedPress {
+                PlayerHoldSpeedPill(hold: hold)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .padding(.top, 28)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                    .zIndex(41)
+            }
 
             // On Mac, pointer movement reveals chrome: keep manual Skip available and lift it above the
             // measured bar. Automatic countdown eligibility remains separate while the viewer uses controls.
@@ -3062,6 +3339,13 @@ struct PlayerScreen: View {
         }
         #if os(macOS)
         .background { MacPlayerKeyboardShortcuts(handle: handlePlayerKeyboardAction).allowsHitTesting(false) }
+        .background {
+            // Scroll over the picture or the bar to seek by the skip step, up for forward.
+            MacPlayerWheelSeek(enabled: wheelSeekEnabled) { step in
+                handlePlayerKeyboardAction(step > 0 ? .seekForward : .seekBackward, false)
+            }
+            .allowsHitTesting(false)
+        }
         #endif
         .animation(.easeOut(duration: 0.3), value: upNextRemaining != nil)
         #if os(iOS)
@@ -8795,14 +9079,6 @@ struct PlayerScreen: View {
         return allEpisodeRefs[i + 1].label
     }
 
-    /// Wall-clock time the title will finish ("Ends 10:45 PM"), from the remaining runtime. Tracks the
-    /// scrub position while scrubbing. nil for live / before the duration is known.
-    private var endsAtClock: String? {
-        guard duration > 0 else { return nil }
-        let remaining = max(0, duration - (scrubbing ? scrubTarget : currentTime))
-        return "Ends \(Date().addingTimeInterval(remaining).formatted(date: .omitted, time: .shortened))"
-    }
-
     /// The end-of-episode Up Next card: next-episode title, a countdown to auto-advance, and Play Now /
     /// Watch Credits. Shown bottom-trailing in the final stretch; touch/click, so no focus wiring needed.
     private var upNextBand: some View {
@@ -10020,6 +10296,12 @@ struct PlayerScreen: View {
 
             VStack(spacing: 0) {
                 topBar
+                if showPlayerClock {
+                    PlayerClockReadout()
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 4)
+                }
                 Spacer()
                 centerTransport
                 Spacer()
@@ -10241,6 +10523,48 @@ struct PlayerScreen: View {
         speed = value
         coordinator.player?.setSpeed(value)
     }
+
+    /// When a press and hold may start: a playing, local, non-live picture with nothing else in charge of input.
+    private var holdSpeedConditions: PlayerHoldSpeed.Conditions {
+        var playsHere = hasStartedPlaying && !isPaused && !loadFailed && !switchingEpisode
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        if googleCast.state.owned { playsHere = false }   // the receiver plays; its speed is not ours to hold
+        #endif
+        return PlayerHoldSpeed.Conditions(
+            playing: playsHere,
+            live: effectivelyLive,
+            voiceOverRunning: PlayerAssistiveTechnology.voiceOverRunning,
+            locked: isLocked,
+            menuOpen: panel != nil || touchOptionsVisible || stillWatchingPrompt || skipEditActive,
+            scrubbing: scrubbing)
+    }
+
+    /// The hold began: play at the hold speed with a light tap of haptics (iPhone only), and show the pill. The
+    /// speed stays on this device; a Watch Party keeps its own pace. Returns false when no hold started.
+    private func beginHoldSpeed() -> Bool {
+        guard holdSpeedPress == nil,
+              let hold = PlayerHoldSpeed.begin(holdSpeedConditions, currentRate: speed, storedSpeed: storedHoldSpeed)
+        else { return false }
+        Haptics.tap()
+        withAnimation(.easeOut(duration: 0.15)) { holdSpeedPress = hold }
+        setPlaybackSpeed(hold.holdRate)
+        noteInteraction()
+        return true
+    }
+
+    /// The hold ended: put the speed from before back, unless the viewer picked another speed during the hold.
+    private func endHoldSpeed() {
+        guard let hold = holdSpeedPress else { return }
+        withAnimation(.easeOut(duration: 0.15)) { holdSpeedPress = nil }
+        if let restore = hold.release(currentRate: speed) { setPlaybackSpeed(restore) }
+    }
+
+    #if os(macOS)
+    /// Scroll to seek listens only where the arrow keys would seek.
+    private var wheelSeekEnabled: Bool {
+        acceptsPlayerKeyboardTransport && !effectivelyLive && duration.isFinite && duration > 0
+    }
+    #endif
 
     private func applyVideoSize(_ mode: String) {
         guard ["original", "fill", "stretch"].contains(mode) else { return }
@@ -10531,8 +10855,11 @@ struct PlayerScreen: View {
     }
 
     private var bottomTimeline: PlayerBottomTimeline {
-        PlayerBottomTimeline(clock: timePosClock, durationText: timeString(duration),
-                             endsAtText: endsAtClock, thumbnails: scrubThumbnails) { size in
+        PlayerBottomTimeline(clock: timePosClock,
+                             readout: PlayerTimeReadout(duration: duration, rate: speed, segments: skipSegments.map {
+                                 PlayerTimeLabelCore.Segment(kind: $0.kind.rawValue, start: $0.start)
+                             }, touched: { scheduleHide() }),
+                             thumbnails: scrubThumbnails) { size in
             PlayerSeekTimelineTrack(
                 clock: timePosClock,
                 scrubbing: $scrubbing,
