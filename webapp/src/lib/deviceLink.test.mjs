@@ -94,6 +94,14 @@ test("typed commands written by hand give the same bytes", () => {
   assert.equal(link.encodeCommand({ type: "play", extra: 1 }), null);
 });
 
+test("only a command's own members count, and a member named __proto__ is refused like any unknown member", () => {
+  assert.equal(link.encodeCommand(JSON.parse('{"__proto__":1,"type":"play"}')), null);
+  assert.equal(link.encodeCommand(Object.create({ type: "play" })), null);
+  const inherited = Object.assign(Object.create({ sourceKey: "x" }), { type: "open", mediaId: "tt1" });
+  assert.equal(text(link.encodeCommand(inherited)), '{"mediaId":"tt1","type":"open"}');
+  assert.equal(link.parseCommand(utf8('{"__proto__":{"sourceKey":"x"},"mediaId":"tt1","type":"open"}')), null);
+});
+
 test("sealing with the fixed nonce gives the shared wire, byte for byte", async () => {
   const sender = await identity("sender");
   for (const vector of vectors.seal) {

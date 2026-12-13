@@ -82,6 +82,14 @@ test("a payload written by hand gives the same bytes", () => {
   assert.equal(subtitle.language, undefined);
 });
 
+test("only an item's own members count, and a member named __proto__ is refused like any unknown member", () => {
+  const addon = '{"type":"addon","url":"https://addon.example/manifest.json"}';
+  const withProto = JSON.parse('{"__proto__":1,' + addon.slice(1));
+  assert.deepEqual(tv.encodePayload({ items: [withProto] }), { ok: false, reason: "invalidPayload" });
+  const inherited = Object.create(JSON.parse(addon));
+  assert.deepEqual(tv.encodePayload({ items: [inherited] }), { ok: false, reason: "invalidPayload" });
+});
+
 test("sealing with the fixed keys gives the shared envelope and code", async () => {
   for (const vector of vectors.seal) {
     const sealed = await tv.sealForTvUsingFixedKeys(
