@@ -2032,11 +2032,14 @@ internal class VortxNativeSession private constructor(
         val slot = begin(name, owner)
         var completed = false
         try {
+            val observeRows = NativeStreamRows.enabled() &&
+                legs.count { it.request.resource == VortxResourceRequest.Resource.STREAM } in 1..32
             collectNativeProviderBatch(legs, load = { leg ->
                 val bridge = bridge(name, slot)
                 try {
                     bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request, listOf(leg.addon),
-                        budgetMs = nativeProviderBudgetMs(leg.request.resource), maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES).also {
+                        budgetMs = nativeProviderBudgetMs(leg.request.resource), maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES,
+                        observeStreamRows = observeRows && NativeStreamRows.enabled()).also {
                         check(current(name, slot) && bridge.accepts(it)) { "Native request superseded" }
                     }
                 } finally { retire(slot, bridge) }

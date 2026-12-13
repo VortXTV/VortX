@@ -2666,7 +2666,18 @@ actor VortxNativeSession {
     /// Also reaches an authenticated mount that has opened a checkpoint but has not yet installed
     /// its facade. Owner/profile boundaries therefore revoke writes during every bootstrap await.
     nonisolated static func revokeAllForOwnerBoundary() { VortxScopeWriter.revokeAll() }
+    #if DEBUG
+    private var observedStreamRows = VortxResourceSnapshot.StreamRows()
+    var streamRowCounts: VortxResourceSnapshot.StreamRows {
+        guard VXProbe.enabled else { return .init() }
+        return (try? lease.withActive { observedStreamRows }) ?? .init()
+    }
+    #endif
+
     private func invalidateScreens() {
+        #if DEBUG
+        observedStreamRows = .init()
+        #endif
         epoch = UUID(); bridges.values.forEach { $0.invalidate() }
         resourceBatchBridges.values.flatMap { $0 }.forEach { $0.invalidate() }
         resourceBatchBridges.removeAll(); catalogPlans.removeAll()
@@ -3421,7 +3432,16 @@ actor VortxNativeSession {
         let jobs = addons.indices.flatMap { index -> [(Int, VortxResourceRequest)] in
             [(index, request)] + (stream.map { [(index, $0)] } ?? [])
         }
+        #if DEBUG
+        // Local scheme only: VORTX_STREAM_ROWS=1 plus diagnostic logging. No application setting.
+        let observe = stream != nil && (1...32).contains(addons.count) &&
+            ProcessInfo.processInfo.environment["VORTX_STREAM_ROWS"] == "1" && VXProbe.enabled
+        observedStreamRows = .init()
+        var acceptedRows = VortxResourceSnapshot.StreamRows()
+        let workers = jobs.map { _ in VortxResourceBridge(transport: transport, observeStreamRows: { observe && VXProbe.enabled }) }
+        #else
         let workers = jobs.map { _ in VortxResourceBridge(transport: transport) }
+        #endif
         resourceBatchBridges[name] = workers
         defer {
             workers.forEach { $0.invalidate() }
@@ -3529,6 +3549,17 @@ actor VortxNativeSession {
                 // No await separates these ownership checks from submitting the redacted receipt.
                 try Task.checkCancellation()
                 guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
+                #if DEBUG
+                // Each wire registry contains one installation. Its slot zero belongs to this
+                // exact worker/job, even if another generation-one worker completed first.
+                if observe, job.1.resource == .stream, case .success(let page) = result,
+                   let counts = page.streamRows, page.ownerID == profile, page.request == job.1,
+                   page.sourceURLs[addon.id] == addon.transportUrl, page.groups.first?.addonId == addon.id,
+                   page.groups.first?.status == value.status,
+                   page.groups.first?.error?.code == value.error?.code, VXProbe.enabled {
+                    acceptedRows.add(counts)
+                }
+                #endif
                 VXProbe.log("native-addon", value.terminalDiagnostic(requestID: ticket,
                     request: job.1, sourceOrdinal: job.0 + 1))
                 if job.1.resource == .meta, scheduledMeta < addons.count {
@@ -3537,7 +3568,14 @@ actor VortxNativeSession {
                     schedule(streamOrder[scheduledStreams] * 2 + 1); scheduledStreams += 1
                 }
             }
-            return try publish(logStreams: true, settled: true)
+            let settled = try publish(logStreams: true, settled: true)
+            #if DEBUG
+            if observe, acceptedRows.groups.values.reduce(0, +) == addons.count, acceptedRows.original <= 1024,
+               !Task.isCancelled, current(name, ticket, capturedEpoch), VXProbe.enabled {
+                observedStreamRows = acceptedRows
+            }
+            #endif
+            return settled
         }
     }
     /// Independent, non-UI metadata lookup for a deliberate library add. It cannot replace the
