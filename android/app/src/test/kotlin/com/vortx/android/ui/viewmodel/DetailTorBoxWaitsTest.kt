@@ -106,6 +106,43 @@ class DetailTorBoxWaitsTest {
         assertEquals(TorBoxUsenetWaitBoard.Status.Stopped, board.status(key, owner))
     }
 
+    @Test fun anAnswerThatLandsJustAsTheViewerStopsIsReleasedAndNeverPlays() = runBlocking {
+        waits.show()
+        val ticket = requireNotNull(waits.begin(nzb, owner) { true })
+        val released = mutableListOf<String>()
+        val play = async(start = CoroutineStart.UNDISPATCHED) {
+            waits.run<String>(ticket, discard = { released += it.getOrThrow() }) {
+                Result.success("https://cdn.invalid/edge.mkv")
+            }
+        }
+        // The resolve runs and answers in full; Stop waiting lands before the page reads that answer.
+        yield()
+        waits.stop(key, owner)
+        val result = requireNotNull(play.await())
+        assertTrue(result.exceptionOrNull() is TorBoxWaitShownOnRow)
+        assertEquals("the answer's usenet lease is released, not left open", listOf("https://cdn.invalid/edge.mkv"), released)
+        assertEquals(TorBoxUsenetWaitBoard.Status.Stopped, board.status(key, owner))
+    }
+
+    @Test fun anAnswerThatLandsAsANewerWaitTakesOverIsReleasedAndLeavesTheNewerWait() = runBlocking {
+        waits.show()
+        val older = requireNotNull(waits.begin(nzb, owner) { true })
+        val released = mutableListOf<String>()
+        val play = async(start = CoroutineStart.UNDISPATCHED) {
+            waits.run<String>(older, discard = { released += it.getOrThrow() }) {
+                Result.success("https://cdn.invalid/older.mkv")
+            }
+        }
+        // The older resolve answers; a newer tap on the same release begins its own wait before the page reads it.
+        yield()
+        val newer = requireNotNull(waits.begin(nzb, owner) { true })
+        val result = requireNotNull(play.await())
+        assertTrue(result.exceptionOrNull() is TorBoxWaitShownOnRow)
+        assertEquals(listOf("https://cdn.invalid/older.mkv"), released)
+        assertEquals("the newer wait keeps its row", TorBoxUsenetWaitBoard.Status.Waiting(null), board.status(key, owner))
+        assertFalse(newer.wait.token.isStopped)
+    }
+
     @Test fun theLimitShowsOnTheRowAndARealFailureStillShowsItsMessage() = runBlocking {
         waits.show()
         val limit = requireNotNull(waits.begin(nzb, owner) { true })
