@@ -976,6 +976,95 @@ class PlayerSourceSwitchingTest {
     private fun PlayerSourceSwitchCoordinator.request(outerSessionId: Long): PlayerSourceSwitchAuthority =
         requireNotNull(beginRequest(outerSessionId))
 
+    private fun audioHintRows(): List<StreamSource> = List(60) { index ->
+        // Handles repeat across releases. Cache decoration must not merge different rows.
+        val row = source("source-" + index % 23, "Episode $index 1080p WEB-DL")
+        when (index % 10) {
+            0 -> row.copy(description = "English 5.1")
+            1 -> row.copy(filename = "Episode.$index.Japanese.HEVC.mkv")
+            2 -> row.copy(title = "French\n1080p")
+            3 -> row.copy(quality = "2160p Dual Audio")
+            4 -> row.copy(description = "🇯🇵 🇺🇸")
+            5 -> row.copy(description = "German French")
+            6 -> row.copy(filename = "Episode.$index.日本語.mkv")
+            7 -> row.copy(title = "", quality = "English Japanese")
+            8 -> row.copy(description = "MULTI")
+            else -> row
+        }
+    }.shuffled(kotlin.random.Random(80))
+
+    /** Previous comparator, kept test-only so order and timing use the original metadata work. */
+    private fun previousAudioHintOrder(rows: List<StreamSource>, hint: String?): List<StreamSource> {
+        val wanted = TrackSelector.canonical(hint).takeIf(String::isNotEmpty) ?: return rows
+        fun priority(source: StreamSource): Int {
+            val text = listOfNotNull(source.title, source.description, source.filename, source.quality)
+                .joinToString(" ").lowercase()
+            val advertised = StreamRanking.languageCodesAdvertised(text).map(TrackSelector::canonical)
+            return when {
+                wanted in advertised -> 2
+                StreamRanking.isMultiLanguage(text) || advertised.isEmpty() -> 1
+                else -> 0
+            }
+        }
+        return rows.withIndex()
+            .sortedWith(compareByDescending<IndexedValue<StreamSource>> { priority(it.value) }
+                .thenBy(IndexedValue<StreamSource>::index))
+            .map(IndexedValue<StreamSource>::value)
+    }
+
+    @Test
+    fun audioHintOrderingPreservesEveryOccurrenceAndCurrentCheckmark() {
+        val rows = audioHintRows()
+        val current = rows.first().copy(id = rows.first().id + "#mounted")
+        val duplicates = listOf(rows.first(), rows.first().copy(), rows.last(), rows.first(),
+            rows.first().copy(id = rows.first().id + "\u0000cached", description = "French"))
+        for (input in listOf(emptyList(), listOf(current), duplicates, rows, rows.reversed())) {
+            for (hint in listOf(null, "", "en-US", "jpn", "fre", "hi")) {
+                val expected = previousAudioHintOrder(input, hint)
+                val choices = playerSourceChoices(input, current, hint)
+                assertEquals(expected.size, choices.size)
+                for (i in expected.indices) {
+                    assertSame(expected[i], choices[i].source)
+                    assertEquals(playerSourceIsCurrent(expected[i], current), choices[i].selected)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun benchmarkAudioHintOrdering() {
+        org.junit.Assume.assumeTrue(System.getenv("VORTX_BENCH_SOURCE_HINT") == "1")
+        val rows = audioHintRows()
+        val previousNs = mutableListOf<Long>()
+        val currentNs = mutableListOf<Long>()
+        val warmups = 12
+        val samples = 25
+        repeat(warmups + samples) { round ->
+            // Balance which implementation runs first independently of the selected language.
+            val hint = if (round % 4 < 2) "en" else "ja"
+            fun timed(previous: Boolean): List<StreamSource> {
+                val start = System.nanoTime()
+                val ordered = if (previous) previousAudioHintOrder(rows, hint) else playerSourcesRankedByAudioHint(rows, hint)
+                val elapsed = System.nanoTime() - start
+                if (round >= warmups) (if (previous) previousNs else currentNs).add(elapsed)
+                return ordered
+            }
+            val first = timed(round % 2 == 0)
+            val second = timed(round % 2 != 0)
+            assertEquals(rows.size, first.size)
+            assertEquals(rows.size, second.size)
+            for (i in first.indices) assertSame(first[i], second[i])
+        }
+        fun summary(times: List<Long>): String {
+            val sorted = times.sorted()
+            val median = sorted[samples / 2]
+            val p95 = sorted[(95 * samples + 99) / 100 - 1]
+            return "median_ns=$median p95_ns=$p95"
+        }
+        println("VORTX_PERF_AUDIO_HINT rows=60 warmups=$warmups samples=$samples previous " +
+            summary(previousNs) + " current " + summary(currentNs))
+    }
+
     private fun source(id: String, title: String): StreamSource = StreamSource(
         id = id,
         addon = "Provider",
