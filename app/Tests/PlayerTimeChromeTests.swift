@@ -187,8 +187,15 @@ private let eightPM: Int64 = 1_797_192_000_000
 
         group("scroll to seek: up is forward, small movements add up, one step an event at most") {
             var wheel = PlayerWheelSeek()
-            check("a wheel notch up", wheel.step(scrollingDeltaY: 3, precise: false) == 1)
-            check("a wheel notch down", wheel.step(scrollingDeltaY: -3, precise: false) == -1)
+            // AppKit reports a notched wheel in lines, not points: one slow notch is about 1 line, and its
+            // acceleration can make a gentle notch a fraction of a line or a quick one several lines.
+            check("a wheel notch up", wheel.step(scrollingDeltaY: 1, precise: false) == 1)
+            check("a wheel notch down", wheel.step(scrollingDeltaY: -1, precise: false) == -1)
+            check("a gentle notch still steps", wheel.step(scrollingDeltaY: 0.1, precise: false) == 1)
+            check("a quick notch steps once", wheel.step(scrollingDeltaY: 3, precise: false) == 1)
+            _ = wheel.step(scrollingDeltaY: 60, precise: true)
+            check("a notch after some trackpad travel steps once", wheel.step(scrollingDeltaY: 1, precise: false) == 1)
+            check("and leaves nothing over", wheel.pending == 0)
             check("trackpad 30", wheel.step(scrollingDeltaY: 30, precise: true) == 0)
             check("trackpad 60", wheel.step(scrollingDeltaY: 30, precise: true) == 0)
             check("trackpad 90", wheel.step(scrollingDeltaY: 30, precise: true) == 0)
