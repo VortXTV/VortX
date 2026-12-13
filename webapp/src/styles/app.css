@@ -2499,6 +2499,7 @@ video::cue {
 }
 .pl-title {
   font-weight: 600;
+  margin-inline-end: auto;
   text-shadow: 0 1px 6px rgba(0,0,0,0.8);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2541,7 +2542,6 @@ video::cue {
 .pl-icon:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
 .pl-channel { flex: none; width: 3rem; font-weight: 600; background: rgba(0,0,0,0.52); }
 .pl-channel[hidden] { display: none; }
-.pl-title:has(+ .pl-channel) { margin-inline-end: auto; }
 #pl-channel-preview {
   position: absolute;
   inset-inline-end: 1rem;

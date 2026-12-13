@@ -395,7 +395,7 @@ test("a link opens through the same title page path as any other open, for the a
   const opens = main.match(/openDetail\(/g) ?? [];
   assert.equal(opens.length, 1, "one way onto the title page");
   const detailCase = main.slice(main.indexOf('case "detail": {'));
-  assert.match(detailCase.slice(0, 300), /await openDetail\(host, addons, route\.type, route\.id\);/);
+  assert.match(detailCase.slice(0, 300), /await openDetail\(host, addons, route\.type, route\.id, undefined, liveChannelLookup\(route\.type, route\.id\)\);/);
 });
 
 test("a guarded link lands on the manual chooser and retains its time until a viewer picks a source", async () => {
