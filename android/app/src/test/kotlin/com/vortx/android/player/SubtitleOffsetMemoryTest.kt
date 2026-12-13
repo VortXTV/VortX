@@ -290,10 +290,21 @@ class SubtitleOffsetMemoryTest {
             subtitlePlayerIntegrationIsComplete(
                 screen,
                 chrome,
-                switching.replace(".copy(userForcedSource = !pending.automatic || resolution.playable.userForcedSource)", ".copy(userForcedSource = false)"),
+                switching.replace(forcedSourceAssignment, "userForcedSource = false"),
+            ),
+        )
+        assertFalse(
+            "only an automatic switch may carry forward the watched quality floor",
+            subtitlePlayerIntegrationIsComplete(
+                screen,
+                chrome,
+                switching.replace(qualityFloorAssignment, "bingeQualityFloor = null"),
             ),
         )
     }
+
+    private val forcedSourceAssignment = "userForcedSource = !pending.automatic || resolution.playable.userForcedSource"
+    private val qualityFloorAssignment = "bingeQualityFloor = if (pending.automatic) state.playable.bingeQualityFloor else null"
 
     private fun subtitlePlayerIntegrationIsComplete(
         screen: String,
@@ -322,9 +333,18 @@ class SubtitleOffsetMemoryTest {
             "SubtitleStyle.brightnessLevels.forEach",
             "SubtitleStyle.backgrounds.forEach",
         )
+        val replacement = switching.substringAfter("val replacement = resolution.playable", "")
+            .substringBefore("PlayerSourceSwitchCompletion(")
+            .trimIndent()
         return screenRequirements.all(screen::contains) &&
             chromeRequirements.all(chrome::contains) &&
-            switching.contains(".copy(userForcedSource = !pending.automatic || resolution.playable.userForcedSource)")
+            replacement == """
+                .atSourceSwitchPosition(latestPositionMs)
+                .copy(
+                    $forcedSourceAssignment,
+                    $qualityFloorAssignment,
+                )
+            """.trimIndent()
     }
 
     private fun readProjectFile(relativePath: String): String {
