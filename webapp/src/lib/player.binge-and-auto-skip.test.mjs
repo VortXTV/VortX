@@ -288,6 +288,20 @@ test("the cancel button stops the countdown for that intro", async () => {
   assert.equal(v.currentTime, 52, "never skipped by itself");
 });
 
+test("after the Skip button, seeking back into the intro never skips it by itself again", async () => {
+  const v = await intoIntro();
+  $("pl-skipseg").click();
+  assert.equal(v.currentTime, INTRO.end, "Skip jumps to the end of the intro");
+  v.currentTime = 35;
+  v.seeking = true;
+  v.dispatchEvent(new FakeEvent("seeking"));
+  v.seeking = false;
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+  playFor(10, v);
+  assert.equal(v.currentTime, 45, "the viewer went back to watch it");
+  assert.equal($("pl-skipseg").hidden, true);
+});
+
 test("a seek starts the countdown again from where playback lands", async () => {
   const v = await intoIntro();
   playFor(4);
