@@ -682,3 +682,24 @@ for (const event of ["vortx:profile-changed","vortx:addons-changed"]) {
     assert.equal(reads,final);
   });
 }
+
+test("the subtitle picker remembers and forgets a series without accepting retired buttons", () => {
+  const track = { label: "English", language: "en", mode: "showing", kind: "subtitles" };
+  const actions = [];
+  let remembered = false;
+  const ui = mount({ context: {
+    subtitleMenu: () => ({ tracks: [track], reason: "Your choice", series: remembered
+      ? { forget() { actions.push("forget"); remembered = false; return true; } }
+      : { remember() { actions.push("remember"); remembered = true; return true; } } }),
+  } });
+  try {
+    ui.video.textTracks = [track];
+    ui.host.querySelector("#pl-subs-btn").click();
+    const remember = ui.host.querySelector('[data-action="player-series-remember"]');
+    remember.click();
+    remember.click();
+    assert.deepEqual(actions, ["remember"]);
+    ui.host.querySelector('[data-action="player-series-forget"]').click();
+    assert.deepEqual(actions, ["remember", "forget"]);
+  } finally { ui.dispose(); }
+});

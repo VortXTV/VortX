@@ -41,6 +41,7 @@ registerHooks({
 });
 
 const values = new Map([["vortx.web.settings.v1", JSON.stringify({ subtitleLang: "fr", subtitlesMode: "always" })]]);
+globalThis.sessionStorage = { getItem: () => null };
 globalThis.localStorage = {
   get length() { return values.size; },
   key: (index) => [...values.keys()][index] ?? null,
@@ -1150,4 +1151,108 @@ test("manual ZIP members survive reordering past the cap, then stay off on a cha
       assert.equal(last.video.textTracks[0].mode, "showing");
     } finally { player.close(); }
   }
+});
+
+test("an explicit series choice uses exact embedded facts across episodes and forgets without changing global settings", async t => {
+  const { profiles } = await import("./profiles.ts");
+  profiles();
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitleLang: "fr", subtitlesMode: "always", subOnlyPreferred: false });
+  const profile = "vortx.web.activeProfile.v1";
+  const before = values.get(profile);
+  t.after(() => { player.close(); if (before == null) values.delete(profile); else values.set(profile, before); });
+  const episode = async (n, labels, id = "tt0123456") => {
+    await player.play("https://media.test/private-signed.mp4", "Test", {
+      item: { type: "series", id, resumeId: id + ":1:" + n, name: "Test" },
+      subtitleEpisode: { season: 1, episode: n }, seriesSubtitleCurrent: () => true,
+    });
+    const { video, ctx } = state.controls.at(-1);
+    const tracks = labels.map(([language, label]) => Object.assign(new FakeTextTrack("subtitles", language), { label }));
+    video.builtins.push(...tracks);
+    video.dispatchEvent(new Event("loadedmetadata"));
+    return { tracks, ctx, video };
+  };
+  const en = ["en", "Private release text"], fr = ["fr", "FR"];
+  const initial = await episode(1, [fr, en]);
+  initial.ctx.onSelectSubtitle(initial.tracks[1]);
+  const records = () => [...values].filter(([key]) => key.startsWith("vortx.web.series-subs.v1."));
+  assert.equal(records().length, 0, "the normal picker is a one-play choice");
+  const originalAction = initial.ctx.subtitleMenu().series.remember;
+  initial.tracks[0].mode = "showing";
+  assert.equal(initial.ctx.subtitleMenu().series, undefined, "two showing tracks cannot identify the chosen subtitle");
+  assert.equal(originalAction(), false, "the current selection is rechecked on click");
+  initial.tracks[0].mode = "disabled";
+  assert.equal(initial.ctx.subtitleMenu().series.remember(), true);
+  assert.equal(records().length, 1);
+  assert.doesNotMatch(JSON.stringify(records()), /tt0123456|Private|private-signed|Test|https:/);
+  const second = await episode(2, [en, fr]);
+  assert.equal(second.tracks[0].mode, "showing");
+  assert.equal(second.ctx.subtitleMenu().reason, "Series choice");
+  const late = await episode(3, [en]);
+  assert.equal(late.tracks[0].mode, "showing");
+  late.video.builtins.push(Object.assign(new FakeTextTrack("subtitles", "en"), { label: en[1] }));
+  late.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.ok(late.video.textTracks.every(track => track.mode !== "showing"), "a late duplicate retires a series pick, even with no preferred match");
+  assert.equal((await episode(3, [en, en, fr])).tracks[2].mode, "showing", "ambiguous labels use preferences");
+  assert.equal((await episode(4, [["en", "Other"], fr])).tracks[1].mode, "showing");
+  assert.equal((await episode(1, [en, fr], "tt7654321")).tracks[1].mode, "showing");
+  assert.equal((await episode(1, [en, fr], "https://private.invalid/")).ctx.subtitleMenu().series, undefined);
+  const restored = await episode(5, [en, fr]);
+  const stale = restored.ctx.subtitleMenu().series;
+  values.set(profile, "missing");
+  assert.equal(stale.forget(), false);
+  assert.equal(records().length, 1);
+  if (before == null) values.delete(profile); else values.set(profile, before);
+  const last = await episode(6, [en, fr]);
+  assert.equal(last.ctx.subtitleMenu().series.forget(), true);
+  assert.equal((await episode(7, [en, fr])).tracks[1].mode, "showing");
+});
+
+test("series add-on choice follows the exact installation, never a list position or a self-reported subtitle ID", async t => {
+  t.after(() => player.close());
+  const { profiles } = await import("./profiles.ts");
+  profiles();
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings({ subtitleLang: "fr", subtitlesMode: "always", subOnlyPreferred: false });
+  const { fetchSubtitles } = await import("./addon.ts");
+  let granted = true;
+  const episode = async (n, sources) => {
+    const id = "tt1234567", resumeId = id + ":1:" + n;
+    const addons = sources.map(([installation, langs]) => {
+      const base = "https://private.test/config-" + installation;
+      const subtitles = langs.map((lang, i) => {
+        const url = base + "/" + n + "/" + i + ".srt";
+        serve(url, FILE_CUES);
+        return { lang, url, id: "same", sourceNumber: 12, installation: "forged" };
+      });
+      routes.set(base + "/subtitles/series/" + resumeId + ".json", () => new Response(JSON.stringify({ subtitles })));
+      return { transportUrl: base + "/manifest.json", manifest: { id: "same", resources: ["subtitles"], types: ["series"] } };
+    });
+    const subs = await fetchSubtitles(addons, "series", resumeId);
+    await player.play("https://media.test/sub.mp4", "Test", { item: { id, type: "series", name: "Test", resumeId },
+      subtitleEpisode: { season: 1, episode: n }, seriesSubtitleCurrent: () => granted, subtitles: Promise.resolve(subs) });
+    const { video, ctx } = state.controls.at(-1);
+    await waitFor(() => video.children.length === subs.length, "all provider files arrive");
+    return { video, ctx };
+  };
+  const a = ["A", ["fr", "en"]], b = ["B", ["en"]];
+  const first = await episode(1, [a, b]);
+  first.ctx.onSelectSubtitle(first.video.textTracks[2]);
+  assert.equal(first.ctx.subtitleMenu().series.remember(), true);
+  const second = await episode(2, [b, a]);
+  assert.equal(second.video.textTracks[0].mode, "showing");
+  assert.equal(second.ctx.subtitleMenu().reason, "Series choice");
+  const revoke = second.ctx.subtitleMenu().series.forget;
+  granted = false;
+  assert.equal(revoke(), false, "a revoked installation cannot change the preference");
+  second.video.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(second.video.textTracks[1].mode, "showing");
+  granted = true;
+  const moved = await episode(3, [["C", ["en"]], a]);
+  assert.equal(moved.video.textTracks[1].mode, "showing", "unavailable provider uses preferred French");
+  const ambiguous = await episode(4, [a, ["B", ["en", "en", "en"]]]);
+  assert.equal(ambiguous.video.textTracks[0].mode, "showing");
+  ambiguous.ctx.onSelectSubtitle(ambiguous.video.textTracks[2]);
+  assert.equal(ambiguous.ctx.subtitleMenu().series.remember, undefined, "truncated duplicate results are not a stable choice");
+  assert.equal(ambiguous.ctx.subtitleMenu().series.forget(), true);
 });

@@ -11,7 +11,7 @@ export interface NativeAddonMember { identity: string; addon: ObjectValue | null
 export interface NativeSyncProjection {
   scope: string;
   globals: ObjectValue;
-  profiles: { id: string; name: string; main: boolean; avatar?: string; settings: ObjectValue; binding: string; pending: boolean; locked: boolean; kids: boolean }[];
+  profiles: { id: string; name: string; main: boolean; avatar?: string; settings: ObjectValue; catalogLayout?: CatalogLayout; binding: string; pending: boolean; locked: boolean; kids: boolean }[];
   addonsByProfile: Record<string, NativeAddonMember[]>;
   addonOrderByProfile: Record<string, string[]>;
   watchlistByProfile: Record<string, NativeMediaItem[]>;
@@ -282,6 +282,23 @@ function playback(raw: unknown, saved: NativeMediaItem[]): NativeMediaItem[] {
   return rows.slice(0, 30);
 }
 
+interface CatalogLayout { order: string[]; hidden: string[] }
+
+/** Exact native transportUrl|type|id. Only digests cross into the presentation projection. */
+export function catalogLayoutDigest(value: string): string {
+  return canonicalJSONHashSync(["home-layout-v1", value]);
+}
+
+function receivedLayout(raw: unknown): CatalogLayout | undefined {
+  const layout = object(raw);
+  if (!layout || (layout.catalogOrder == null && layout.hiddenCatalogs == null)) return;
+  const order = layout.catalogOrder ?? [], hidden = layout.hiddenCatalogs ?? [];
+  if (![order, hidden].every(list => Array.isArray(list) && list.length <= 512 &&
+    list.every(key => typeof key === "string" && key.length > 0 && key.length <= 4096)) ||
+    order.join("").length + hidden.join("").length > 131072) return;
+  return { order: order.map(catalogLayoutDigest), hidden: hidden.map(catalogLayoutDigest) };
+}
+
 export function projectNativeSync(doc: ObjectValue, expectedScope?: string): NativeSyncProjection | null {
   if (!Object.prototype.hasOwnProperty.call(doc, "nativeSync")) return null;
   const native = object(doc.nativeSync) ?? error();
@@ -337,6 +354,7 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
       const value = register(hostFields.playback).value;
       settings.playback = value === null ? {} : object(value) ?? error();
     }
+    const catalogLayout = hostFields.discovery === undefined ? undefined : receivedLayout(register(hostFields.discovery).value);
     const avatarValue = hostFields.avatar === undefined ? undefined : register(hostFields.avatar).value;
     if (avatarValue != null && typeof avatarValue !== "string") error();
     if (typeof profile.name !== "string" || !profile.name || (profile.owner !== undefined && typeof profile.owner !== "boolean")) error();
@@ -345,7 +363,7 @@ export function projectNativeSync(doc: ObjectValue, expectedScope?: string): Nat
     for (const key of ["kids", "familyEdit"]) if (parental[key] !== undefined && typeof parental[key] !== "boolean") error();
     const bound = nativeProfileAccountBindingState(doc, profileId).current;
     projectedProfiles.push({ id: profileId, name: profile.name, main: profileId === ownerProfileId,
-      avatar: avatarValue === null ? "🍿" : avatarValue, settings,
+      avatar: avatarValue === null ? "🍿" : avatarValue, settings, ...(catalogLayout ? { catalogLayout } : {}),
       binding: canonicalJSON(bound), pending: buckets.pending, locked: typeof profile.pin === "string" && !!profile.pin,
       kids: parental.kids === true });
     if (projectedProfiles[projectedProfiles.length - 1].locked || projectedProfiles[projectedProfiles.length - 1].kids) unsupported = true;

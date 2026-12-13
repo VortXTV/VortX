@@ -406,6 +406,7 @@ export function homeProfile(accountId?: string) {
   const { key, profile } = target;
   return {
     identity: [accountId ?? null, selected.id, selected.binding ?? null],
+    catalogLayout: profile?.catalogLayout,
     saves(): MetaItem[] {
       const slot = key(LIBRARY_KEY);
       const rows = browserLibraryRows(slot);

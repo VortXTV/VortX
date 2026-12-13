@@ -9,6 +9,8 @@ import type {
   Stream,
   StreamResponse,
 } from "./types";
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { baseLanguage } from "./subtitleLanguageFilter";
 import { isNativeAddonManifest } from "./nativeSyncProjection";
 import { readCappedBytes } from "./subtitleCues";
 import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
@@ -501,6 +503,15 @@ export interface SubtitleTrack {
   label?: string;
 }
 
+// Only an installation with one result for this language can be a stable series choice.
+// Track IDs, result positions and URLs can change on every episode. A listing cannot
+// assert its own origin, including when another result was dropped by the display cap.
+const subtitleOrigins = new WeakMap<SubtitleTrack, { episode: string; installation: string }>();
+export function subtitleInstallation(track: SubtitleTrack, episode: string): string | undefined {
+  const origin = subtitleOrigins.get(track);
+  return origin?.episode === episode ? origin.installation : undefined;
+}
+
 /** Keep up to WEB_MAX_PER_LANGUAGE files per language and WEB_MAX_TRACKS in total, in the order given, as
  *  fresh objects carrying only the known fields. Each is labelled by its language and, when several files
  *  of that language are kept, its number in the list ("EN", or "FR 1", "FR 2"). */
@@ -517,13 +528,16 @@ export function keepSubtitleTracks(tracks: SubtitleTrack[], sourceNumber?: (trac
   }
   return kept.map(({ track, key, number }) => {
     const language = track.lang.toUpperCase();
-    return {
+    const result = {
       id: typeof track.id === "string" ? track.id : track.url,
       ...(sourceNumber ? { sourceNumber: sourceNumber(track) } : {}),
       url: track.url,
       lang: track.lang,
       label: (perLanguage.get(key) ?? 0) > 1 ? `${language} ${number}` : language,
     };
+    const origin = subtitleOrigins.get(track);
+    if (origin) subtitleOrigins.set(result, origin);
+    return result;
   });
 }
 
@@ -539,9 +553,21 @@ export async function fetchSubtitles(addons: Addon[], type: string, id: string):
       const url = `${base}/subtitles/${encodeURIComponent(type)}/${encodeId(id)}.json`;
       try {
         const data = await fetchJson<{ subtitles?: SubtitleTrack[] }>(url);
-        return (data.subtitles ?? []).filter(
+        const tracks = (data.subtitles ?? []).filter(
           (s) => s && typeof s.url === "string" && typeof s.lang === "string" && /^https?:\/\//i.test(s.url),
         );
+        if (type === "series" && tracks.length && tracks.length <= 512 && addon.transportUrl.length <= 4096 &&
+            typeof addon.manifest.id === "string" && addon.manifest.id.trim() && addon.manifest.id.length <= 256 &&
+            !/[\uD800-\uDFFF]/u.test(addon.manifest.id + addon.transportUrl)) {
+          const installation = canonicalJSONHashSync([addon.transportUrl, addon.manifest.id], "series-installation-v1");
+          const seen = new Map<string, SubtitleTrack | null>();
+          for (const track of tracks) {
+            const lang = baseLanguage(track.lang);
+            seen.set(lang, seen.has(lang) ? null : track);
+          }
+          for (const track of seen.values()) if (track) subtitleOrigins.set(track, { episode: id, installation });
+        }
+        return tracks;
       } catch {
         return [];
       }

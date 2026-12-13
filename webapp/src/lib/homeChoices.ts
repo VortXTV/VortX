@@ -24,18 +24,26 @@ function validList(value: unknown, limit: number): value is string[] {
     value.every(key => typeof key === "string" && /^[a-f0-9]{64}$/.test(key));
 }
 
-export function openHomeChoices() {
+export function openHomeViewer() {
   const { session, revision } = sessionOwner();
   const accountId = session?.account.id;
   const viewer = () => canDisplaySavedPosters(revision) ? homeProfile(accountId) : null;
   const initial = viewer();
   if (!initial || initial.identity.some(part => part !== null && !libraryText(part))) return null;
   const identity = JSON.stringify(initial.identity);
-  const key = "vortx.web.home.v1." + canonicalJSONHashSync(initial.identity, "home-viewer-v1");
+  const binding = canonicalJSONHashSync(initial.identity, "home-viewer-v1");
   const current = () => {
     const active = viewer();
     return active && JSON.stringify(active.identity) === identity ? active : null;
   };
+  return { binding, current, catalogLayout: initial.catalogLayout };
+}
+
+export function openHomeChoices() {
+  const viewer = openHomeViewer();
+  if (!viewer) return null;
+  const { current, binding } = viewer;
+  const key = "vortx.web.home.v1." + binding;
   let raw: string | null;
   let choices: HomeChoices;
   function reload(): boolean {

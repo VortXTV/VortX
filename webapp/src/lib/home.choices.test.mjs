@@ -480,3 +480,84 @@ test("a local Kids profile retains its own play without authorising a Home reque
   assert.deepEqual(f.store.continueWatching(), []);
   assert.ok(!f.requests.some(url => url.includes("/meta/")));
 });
+
+test("Edit rows keeps the installation and loaded posters, local names and inactive positions", async () => {
+  const f = await setup(["one", "two", "three"]);
+  await f.load();
+  const titles = () => document.body.querySelectorAll(".rail-title").filter(el => /^rail-\d+$/.test(el.id)).map(el => el.textContent);
+  const original = titles();
+  f.el("edit-catalogs").click();
+  f.el("catalog-name-1").value = "Me & <mine>";
+  f.el("catalog-save-1").click();
+  f.el("catalog-up-1").click();
+  assert.deepEqual(titles(), ["Me & <mine>", original[0], original[2]]);
+  assert.match(f.el("rail-body-1").textContent, /two/);
+  assert.match(f.pin(1).getAttribute("aria-label"), /Me & <mine>/);
+  assert.equal(f.requests.length, 3, "moving or renaming reuses the loaded rail");
+  const record = [...f.local.values].filter(([key]) => key.startsWith("vortx.web.catalog-layout.v1."));
+  assert.equal(record.length, 1);
+  assert.doesNotMatch(JSON.stringify(record), /private-|test\.invalid/);
+  await f.load([f.addons[2], f.addons[0]]);
+  assert.deepEqual(titles(), [original[0], original[2]]);
+  await f.load();
+  assert.deepEqual(titles(), ["Me & <mine>", original[0], original[2]]);
+  f.el("edit-catalogs").click();
+  f.el("catalog-name-1").value = "https://private.invalid/secret";
+  f.el("catalog-save-1").click();
+  assert.equal(titles()[0], "Me & <mine>");
+  const stale = f.el("catalog-down-1");
+  f.local.values.set(active, "other");
+  const writes = f.local.writes.length;
+  stale.click();
+  assert.equal(f.local.writes.length, writes);
+  await f.load();
+  assert.deepEqual(titles(), original);
+  f.local.values.set(active, "owner");
+  await f.load();
+  f.el("edit-catalogs").click();
+  f.el("catalog-reset").click();
+  assert.deepEqual(titles(), original);
+});
+
+test("received discovery order and visibility are read-only, bound to the exact native installations", async () => {
+  const f = await setup(["one", "two", "three"]);
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const user = session("account-a");
+  seedOwned(user);
+  storageEvent();
+  const scope = "account." + user.account.id;
+  const { nativeAddonIdentity, catalogLayoutDigest } = await import("./nativeSyncProjection.ts?auth-fixture=home" + realm);
+  const entries = f.addons.map(addon => ({ addon, identity: nativeAddonIdentity(addon.transportUrl) }));
+  const key = i => catalogLayoutDigest(f.addons[i].transportUrl + "|movie|row");
+  const profile = { ...roster[0], main: true, binding: "bound", look: {}, settings: { disabledAddons: [] },
+    catalogLayout: { order: [key(2), key(0)], hidden: [key(1)] } };
+  profiles.setNativeProfiles(scope, [profile]);
+  f.store.setNativeAccountProjection({ scope, profiles: [profile], libraryByProfile: {}, continueByProfile: {}, watchRemovalsByProfile: {},
+    addonsByProfile: { owner: entries }, addonOrderByProfile: { owner: entries.map(entry => entry.identity) } });
+  await f.load();
+  assert.deepEqual(document.body.querySelectorAll("[data-feature]").map(n => n.id), ["feature-2", "feature-0"]);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.el("rail-body-1"), null);
+  f.el("edit-catalogs").click();
+  f.el("catalog-up-0").click();
+  assert.deepEqual(profile.catalogLayout.order, [key(2), key(0)]);
+  assert.doesNotMatch(JSON.stringify(f.local.writes), /private-|test\.invalid/);
+
+  f.el("catalog-reset").click();
+  f.pin(0).click();
+  const spotlight = [...f.local.values.keys()].find(key => key.startsWith("vortx.web.home.v1."));
+  assert.ok(spotlight);
+  f.local.values.set(spotlight, "{invalid");
+  f.requests.length = 0;
+  await f.load();
+  assert.deepEqual(document.body.querySelectorAll("[data-feature]").map(n => n.id), ["feature-2", "feature-0"]);
+  assert.equal(f.requests.length, 2, "a corrupt spotlight cannot unhide an account catalogue");
+  assert.equal(f.el("edit-catalogs").hidden, false, "the layout remains independently editable");
+  f.addons[1].manifest.catalogs.push({ ...f.addons[1].manifest.catalogs[0] });
+  f.requests.length = 0;
+  await f.load();
+  assert.deepEqual(document.body.querySelectorAll("[data-feature]").map(n => n.id), ["feature-3", "feature-0"]);
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests.every(url => !url.includes("private-two/")), "both copies of the hidden row stay unfetched");
+  assert.equal(f.local.values.get(spotlight), "{invalid");
+});
