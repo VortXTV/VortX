@@ -9,6 +9,9 @@ registerHooks({ resolve(name, context, next) {
   if (/\/player\.ts/.test(context.parentURL ?? "") && ["./desktop", "./nativePlayer"].includes(name)) {
     return { url: "data:text/javascript,export const nativePlaybackOwned=()=>false,releaseNative=()=>{}", shortCircuit: true };
   }
+  if (name === "hls.js" && globalThis.TestAnimationHls) {
+    return { url: "data:text/javascript,export default globalThis.TestAnimationHls#" + realm, shortCircuit: true };
+  }
   return next(name, context);
 } });
 let realm = 0;
@@ -656,3 +659,102 @@ for (const key of ["vortx.web.addons.v1", "vortx.web.addon-order.viewer.catalog"
     next.click();
   });
 }
+
+test("animation upscaling reaches Settings only on an eligible current HLS movie, clears on key or account changes", async t => {
+  const ui = await fixture(t);
+  const selector = '[data-action="player-animation"]';
+  let stream, pending = 0, releases = 0;
+  const oldLocation = globalThis.location;
+  t.after(() => { delete globalThis.TestAnimationHls; globalThis.location = oldLocation; });
+  globalThis.location = { origin: "https://app.invalid" };
+  document.pictureInPictureElement = null;
+  Object.assign(window, {
+    WebGL2RenderingContext: class {}, devicePixelRatio: 1,
+    getComputedStyle: () => ({ objectFit: "contain", objectPosition: "50% 50%" }),
+  });
+  const create = document.createElement.bind(document);
+  document.createElement = tag => {
+    const element = create(tag);
+    if (tag === "canvas") element.getContext = () => ({
+      getExtension: () => ({ loseContext() { releases++; } }),
+      createProgram: () => ({}), createShader: () => ({}), createTexture: () => ({}),
+      getShaderParameter: () => true, getProgramParameter: () => true,
+      shaderSource() {}, compileShader() {}, attachShader() {}, deleteShader() {},
+      linkProgram() {}, useProgram() {}, bindTexture() {}, texParameteri() {}, texStorage2D() {},
+    });
+    return element;
+  };
+  globalThis.TestAnimationHls = class {
+    static isSupported() { return true; }
+    static Events = { MANIFEST_LOADED: "master", KEY_LOADING: "key", AUDIO_TRACKS_UPDATED: "tracks",
+      MEDIA_ATTACHED: "attached", ERROR: "error" };
+    handlers = new Map();
+    config = { emeEnabled: false };
+    latestLevelDetails = { live: false, fragments: [{ encrypted: false }], encryptedFragments: [], m3u8: "#EXTM3U\n#EXT-X-ENDLIST" };
+    levels = [{ attrs: { "HDCP-LEVEL": "NONE" }, _attrs: [{}], videoRange: "SDR", videoCodec: "avc1.4d401f", width: 1280, height: 720, details: this.latestLevelDetails }];
+    currentLevel = 0;
+    audioTracks = [];
+    on(type, handler) { this.handlers.set(type, handler); }
+    loadSource(url) {
+      this.handlers.get("master")?.("master", { sessionKeys: null, url, levels: this.levels, iframeVariants: [],
+        networkDetails: { responseText: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1," + declaration + "\nlevel.m3u8" } });
+    }
+    attachMedia(video) {
+      stream = this;
+      this.media = video;
+      ui.host.clientWidth = 1920;
+      ui.host.clientHeight = 1080;
+      Object.assign(video, {
+        clientWidth: 1920, clientHeight: 1080, duration: 600, paused: false,
+        src: "blob:https://app.invalid/asset", currentSrc: "blob:https://app.invalid/asset", mediaKeys: null, srcObject: null,
+        requestVideoFrameCallback() { return ++pending; }, cancelVideoFrameCallback() { pending--; },
+        getVideoPlaybackQuality: () => ({ totalVideoFrames: 1, droppedVideoFrames: 0 }),
+      });
+    }
+    destroy() {}
+  };
+  let declaration = "HDCP-LEVEL=NONE";
+  const play = async (live = false, permitted = true) => {
+    await ui.player.play("https://media.invalid/movie.m3u8", "Film", {
+      live, item: { id: "film", type: "movie", resumeId: "film", name: "Film" },
+      animationEligible: () => permitted,
+      sourcePresentation: () => ({ quality: "720p", pills: [], facts: [], factsLine: "", showsCached: false }),
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        choose() {}, measured() {}, audioChanged() {} },
+    });
+    ui.video().dispatchEvent(new FakeEvent("loadedmetadata"));
+    ui.video().dispatchEvent(new FakeEvent("playing"));
+    return ui.open().querySelector(selector);
+  };
+  await ui.play("direct");
+  assert.equal(ui.open().querySelector(selector), null);
+  assert.equal(await play(true), null);
+  assert.equal(await play(false, false), null);
+  for (const bad of ["HDCP-LEVEL=TYPE-1,HDCP-LEVEL=NONE", "HDCP-LEVEL=UNKNOWN", "VIDEO-RANGE=HLG",
+    "HDCP-LEVEL=TYPE-0", 'SUPPLEMENTAL-CODECS="dvh1.08.06/db4h"']) {
+    declaration = bad;
+    assert.equal(!!(await play()), false, bad);
+  }
+  declaration = "HDCP-LEVEL=NONE";
+  const off = await play();
+  assert.equal(off?.getAttribute("role"), "menuitemcheckbox");
+  assert.equal(off.getAttribute("aria-checked"), "false");
+  assert.equal(pending, 0);
+  off.focus();
+  stream.handlers.get("key")();
+  assert.equal(ui.open().querySelector(selector), null);
+  assert.equal(document.activeElement, ui.find("#pl-settings-btn"));
+  off.click();
+  assert.equal(pending, 0);
+  const toggle = await play();
+  toggle.focus();
+  toggle.click();
+  assert.equal(pending, 1);
+  assert.equal(ui.open().querySelector(selector).getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, ui.open().querySelector(selector));
+  ui.profiles.setActiveProfile("second");
+  assert.equal(ui.open().querySelector(selector), null);
+  assert.equal(pending, 0);
+  assert.equal(releases, 1);
+  assert.equal(ui.video().paused, false);
+});

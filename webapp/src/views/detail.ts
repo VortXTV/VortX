@@ -1899,6 +1899,15 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
       if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
       return true;
     } : undefined,
+    // A source can advertise HLG or hybrid log-gamma without a display badge or VIDEO-RANGE.
+    // Never pass the private filename, label or URL text to the renderer.
+    animationEligible: owner && !kids && !liveProgramme ? url => {
+      const selected = byUrl.get(url);
+      if (!selected || !current() || !sourcesCurrent(owner)) return false;
+      const text = [selected.name, selected.title, selected.description, selected.behaviorHints?.filename,
+        selected.behaviorHints?.bingeGroup, selected.url].join(" ");
+      return !/hlg|hybrid[ ._-]*log[ ._-]*gamma|hdr|dolby[ ._-]*vision|dovi|dvh[1e]|(?:^|[^a-z0-9])(?:dv|pq)(?:[^a-z0-9]|$)/i.test(text);
+    } : undefined,
     sourcePresentation: owner && !kids ? url => {
       const selected = byUrl.get(url);
       if (!selected || !sourcesCurrent(owner) || !current() || (getSettings().audioLang ?? "") !== audio) return null;

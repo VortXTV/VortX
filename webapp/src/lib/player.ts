@@ -1,4 +1,5 @@
 import type Hls from "hls.js";
+import { clearAnimationManifest } from "./animationScale";
 import type { ErrorData } from "hls.js";
 import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
@@ -96,6 +97,8 @@ export interface PlayOptions {
   sourceFacts?: ReadonlyMap<string, HopFacts>;
   /** A single current source from Detail. Never persisted or displayed as text. */
   momentSource?: (url: string) => { identity: string; current: () => boolean } | null;
+  /** Non-display veto from the selected source, independent of badges. */
+  animationEligible?: (url: string) => boolean;
   /** Optional display facts for the current source, requested only by the settings sheet. */
   sourcePresentation?: (url: string) => SourceRowFacts | null;
   /** Reopen the current title's source list without trying another stream. */
@@ -477,6 +480,11 @@ async function mountAndLoad(
     opts.onNextEpisode?.();
   } : undefined;
   const item = opts.item;
+  // Only a clear, browser-loaded MediaSource rendition can opt in. Leave every direct URL,
+  // native playlist, trailer, protected player and live channel on its normal presentation path.
+  const animationRoute = item && (item.type === "movie" || item.type === "series") &&
+    !opts.live && opts.sourcePresentation && guard && isHls(url) && /^https:\/\//i.test(url) && opts.animationEligible?.(url);
+  let animationStream: Hls | null = null;
   const file = item && !opts.live && !isLiveType(item.type) && !/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(url)
     ? opts.momentSource?.(url) : null;
   controller = mountControls(host, vid, {
@@ -487,6 +495,8 @@ async function mountAndLoad(
       current: () => ownsPlay() && credited() && playedHeight !== null && file.current(),
     } : undefined,
     canSeek: ownsPlay,
+    animationSource: animationRoute ? () => animationStream && animationStream === hls && !dismissLower &&
+      playedHeight !== null && credited() && ownsPlay() ? animationStream : null : undefined,
     onShowSources: opts.onShowSources ? () => ownsPlay() && !!opts.onShowSources?.() : undefined,
     sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
@@ -758,6 +768,17 @@ async function mountAndLoad(
       const instance = new HlsCtor({ enableWorker: true, lowLatencyMode: false });
       hls = instance;
       instance.on(HlsCtor.Events.AUDIO_TRACKS_UPDATED, audio.select);
+      if (animationRoute) {
+        const deny = () => {
+          animationStream = null;
+          if (isCurrentSource() && hls === instance) controller?.retireAnimation();
+        };
+        instance.on(HlsCtor.Events.MANIFEST_LOADED, (_, data) => {
+          if (clearAnimationManifest(data)) animationStream = instance;
+          else deny();
+        });
+        instance.on(HlsCtor.Events.KEY_LOADING, deny);
+      }
       instance.loadSource(url);
       instance.attachMedia(vid);
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels

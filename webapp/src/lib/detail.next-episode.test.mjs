@@ -889,3 +889,21 @@ test("TV remote mode retains ordinary recovery without a keyboard-only offer", a
     assert.equal(f.played[0].options.continuity.reviewLower, undefined);
   } finally { document.documentElement.classList.remove("tv"); closeDetail(); }
 });
+
+test("Detail vetoes animation upscaling from original range evidence without changing badges", async () => {
+  for (const [label, extra, allowed] of [
+    ["A 720p WEB-DL", {}, true], ["A 720p HLG WEB-DL", {}, false],
+    ["A 720p WEB-DL", { title: "Hybrid Log-Gamma" }, false],
+    ["A 720p WEB-DL", { description: "HDR10+" }, false],
+    ["A 720p WEB-DL", { behaviorHints: { filename: "Harbour.S01E01.HLG10.mkv" } }, false],
+  ]) {
+    const f = fixture(id => [addon("a", row(id, label, { url: "https://media.invalid/episode.m3u8", ...extra }))]);
+    try {
+      await watchEpisode(newHost(), 1);
+      const { url, options } = f.played[0];
+      assert.equal(options.animationEligible(url), allowed, label);
+      assert.equal(options.animationEligible("https://media.invalid/unknown.m3u8"), false);
+      if (label.includes("HLG")) assert.ok(!options.sourcePresentation(url).pills.includes("HLG"));
+    } finally { closeDetail(); }
+  }
+});
