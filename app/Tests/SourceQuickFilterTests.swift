@@ -149,6 +149,7 @@ enum SourceQuickFilterTests {
         expect(searchSession.selection.search == .init("same"), "a same-title rebuild keeps the typed search")
         searchSession.install(index, resetSelection: true, restoring: searchSession.selection, cachedHashes: [], cachedUsenetURLs: [])
         expect(searchSession.selection == .init(codec: .hevc), "a new title restores remembered chips but never the search")
+        searchWordsAreBuiltOnlyOnceASearchIsTyped(groups: groups, extra: unlabelled)
         expect(!TVDetailSourceColumnFocusPolicy.filterBarOwnsUpEscape(groupsCount: 1), "legacy single-group focus unchanged")
         expect(TVDetailSourceColumnFocusPolicy.filterBarOwnsUpEscape(groupsCount: 1, hasQuickFilters: true),
                "quick filters own the single-group top boundary")
@@ -157,5 +158,71 @@ enum SourceQuickFilterTests {
         expect(!TVDetailSourceColumnFocusPolicy.sourceRowOwnsUpEscape(at: 3, groupsCount: 2, hasQuickFilters: true),
                "deeper source rows retain native Up")
         print("Source quick-filter production policy and focus tests PASS")
+    }
+
+    /// Counts the search label reads, which happen only while a row's search words are built.
+    final class LabelReads: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reads = 0
+        var count: Int { lock.withLock { reads } }
+        func label(_ stream: CoreStream) -> String {
+            lock.withLock { reads += 1 }
+            return stream.behaviorHints?.filename?.contains("DV") == true ? "4K" : "Other"
+        }
+    }
+
+    /// The rank rebuild runs on every source that arrives, so it builds no search words while nobody searches.
+    /// The words are built once per list, the first time a search is typed, and a rebuild keeps the words of
+    /// every row it keeps (the same Android case: "search words are built once per snapshot and only once a
+    /// search is typed").
+    static func searchWordsAreBuiltOnlyOnceASearchIsTyped(groups: [CoreStreamSourceGroup], extra: CoreStream) {
+        let reads = LabelReads()
+        let rowCount = groups.reduce(0) { $0 + $1.streams.count }
+        let tags: (CoreStream) -> [String] = { $0.behaviorHints?.filename?.components(separatedBy: " ") ?? [] }
+        let index = SourceQuickFilterPolicy.Index(groups: groups, reportedTags: tags,
+                                                  searchLabel: { reads.label($0) })
+        expect(reads.count == 0, "a rank rebuild builds no search words while nobody searches")
+        _ = index.project(.init(confirmedCacheOnly: true, range: .dv, codec: .hevc), cachedHashes: ["abc"], cachedUsenetURLs: [])
+        _ = index.project(.init(), cachedHashes: [], cachedUsenetURLs: [])
+        expect(reads.count == 0, "the chips and Reset never build search words")
+        let fourK = index.project(.init(search: .init("4k")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(reads.count == rowCount, "the first typed search builds each row's words once")
+        expect(fourK.map(\.id) == ["one", "two"] && fourK.allSatisfy { $0.rows.allSatisfy { $0.stream.behaviorHints?.filename == "DV HEVC" } },
+               "words built late still hold the quality label and the reported tags")
+        _ = index.project(.init(search: .init("hevc")), cachedHashes: [], cachedUsenetURLs: [])
+        _ = index.project(.init(range: .hdr10, search: .init("same")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(reads.count == rowCount, "every later keystroke reads the words already built")
+
+        // Sources keep arriving while a search is typed: a rebuild keeps the words of every row it keeps and
+        // builds only the new row's words, also when the list in between was never searched.
+        let grown = groups.map { group in
+            group.id == "two" ? CoreStreamSourceGroup(id: "two", addon: "Two", streams: group.streams + [extra]) : group
+        }
+        let rebuilt = SourceQuickFilterPolicy.Index(groups: grown, previous: index, reportedTags: tags,
+                                                    searchLabel: { reads.label($0) })
+        let unsearched = SourceQuickFilterPolicy.Index(groups: grown, previous: rebuilt, reportedTags: tags,
+                                                       searchLabel: { reads.label($0) })
+        let searchedAgain = SourceQuickFilterPolicy.Index(groups: grown, previous: unsearched, reportedTags: tags,
+                                                          searchLabel: { reads.label($0) })
+        expect(reads.count == rowCount, "a rebuild builds no words of its own")
+        let plain = searchedAgain.project(.init(search: .init("unknown")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(reads.count == rowCount + 1, "a rebuild during a search builds only the new row's words")
+        expect(plain.map(\.id) == ["one", "two"] && plain.allSatisfy { $0.group.streams == [extra] },
+               "the new row is searchable and the kept rows still match")
+        let freshAfterTitle = SourceQuickFilterPolicy.Index(groups: grown, reportedTags: tags, searchLabel: { reads.label($0) })
+        _ = freshAfterTitle.project(.init(search: .init("same")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(reads.count == rowCount * 2 + 2, "a new title or profile starts its words afresh")
+
+        // While a search is typed the rank rebuild builds the words off the main actor, ahead of the projection.
+        let prepared = SourceQuickFilterPolicy.Index(groups: groups, reportedTags: tags, searchLabel: { reads.label($0) })
+        prepared.prepareSearch()
+        let before = reads.count
+        expect(before == rowCount * 3 + 2, "prepareSearch builds every row's words once")
+        prepared.prepareSearch()
+        var session = SourceQuickFilterPolicy.Session()
+        session.install(prepared, resetSelection: true, cachedHashes: [], cachedUsenetURLs: [])
+        session.select(.init(search: .init("dolby vision")), cachedHashes: [], cachedUsenetURLs: [])
+        expect(reads.count == before && session.groups.map(\.id) == ["one", "two"],
+               "a prepared list answers the search without building again")
     }
 }
