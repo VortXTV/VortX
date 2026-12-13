@@ -38,3 +38,36 @@ check appletvsimulator arm64-apple-tvos18.0-simulator -D VORTX_NO_EMBEDDED_SERVE
 check iphonesimulator arm64-apple-ios16.0-simulator "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift
 check macosx arm64-apple-macos14.0 "${shared[@]}" app/SourcesiOS/iOSLiveGuideView.swift app/SourcesiOS/iOSLiveView.swift
 echo "TV guide and Live TV views: type-checked on tvOS (and Lite), iOS and macOS"
+# The screens' wiring the type check cannot see.
+node - <<'NODE'
+const fs = require('node:fs');
+const read = (file) => fs.readFileSync(file, 'utf8');
+const failures = [];
+const check = (condition, message) => { if (!condition) failures.push(message); };
+function slice(text, start, end) {
+  const a = text.indexOf(start);
+  const b = a < 0 ? -1 : text.indexOf(end, a + start.length);
+  if (a < 0 || b < 0) { failures.push(`missing marker: ${start.trim()}`); return ''; }
+  return text.slice(a, b);
+}
+
+// A reminder's Watch finds the channel first: a channel that is not listed right now gets no Watch, and the
+// reminder is used up only once its channel opens.
+const banner = slice(read('app/SourcesShared/LiveTVControls.swift'), 'struct LiveReminderBanner: View {', '\n}\n');
+check(banner.includes('let canWatch: (String) -> Bool'), 'the banner is told which channels can open');
+check(banner.includes('if canWatch(reminder.channelKey) {'), 'Watch shows only for a channel that is listed right now');
+check(!/dismissReminder\(reminder\)\s*onWatch\(reminder\)/.test(banner), 'Watch never forgets the reminder before its channel opens');
+for (const file of ['app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift',
+                    'app/SourcesiOS/iOSLiveView.swift', 'app/SourcesiOS/iOSLiveGuideView.swift']) {
+  const text = read(file);
+  check(text.includes('LiveReminderBanner(canWatch:'), `${file} tells the banner which channels can open`);
+  const watch = slice(text, 'private func watch(_ reminder: LiveReminder) {', '\n    }\n');
+  check(watch.includes('.watchReminder(reminder'), `${file} opens the channel before the reminder is used up`);
+}
+
+if (failures.length) {
+  for (const failure of failures) console.error('FAIL ' + failure);
+  process.exit(1);
+}
+console.log('Live TV screen wiring: checked');
+NODE

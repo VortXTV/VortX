@@ -191,6 +191,16 @@ enum LiveTVPreferencesTests {
         check("taking out the last favourite removes its saved key",
               prefs.favourites.isEmpty && storage.values["vortx.live.favorites.A"] == nil)
 
+        // Watch on a reminder banner: the channel is found first, and only a channel that opens uses the reminder up.
+        prefs.toggleReminder(reminder, now: now)
+        let unlisted: String? = prefs.watchReminder(reminder) { _ in nil }
+        check("Watch on a channel that is not listed right now opens nothing and keeps the reminder",
+              unlisted == nil && prefs.hasReminder(channelKey: "tv|1", start: reminder.start))
+        let opened = prefs.watchReminder(reminder) { key in key == "tv|1" ? "One" : nil }
+        check("Watch on a listed channel opens it and the reminder is done",
+              opened == "One" && !prefs.hasReminder(channelKey: "tv|1", start: reminder.start)
+                  && storage.values["vortx.live.reminders.A"] == nil)
+
         storage.values["vortx.live.reminders.A"] = LiveReminderPolicy.encode([reminder])
         let reopened = LiveTVPreferences(storage: storage, profileID: "A", now: now.addingTimeInterval(5000))
         check("a reminder for a finished programme is dropped on load", reopened.reminders.isEmpty)
