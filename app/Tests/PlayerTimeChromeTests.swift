@@ -140,6 +140,13 @@ private let eightPM: Int64 = 1_797_192_000_000
             check("scrubbing", PlayerHoldSpeed.begin(scrub, currentRate: 1, storedSpeed: 2) == nil)
             check("already at the hold speed", PlayerHoldSpeed.begin(playing, currentRate: 2, storedSpeed: 2) == nil)
             check("already faster", PlayerHoldSpeed.begin(playing, currentRate: 3, storedSpeed: 2) == nil)
+            // The press is listened for only where a hold could start. The speed is left out on purpose: the hold
+            // itself changes it, and a press that stopped being listened for mid hold would end at once.
+            check("listens while playing", playing.allowsHold)
+            for (name, blocked) in [("paused", paused), ("live", live), ("VoiceOver", spoken), ("locked", locked),
+                                    ("menu", menu), ("scrubbing", scrub)] {
+                check("does not listen: \(name)", !blocked.allowsHold)
+            }
         }
 
         group("the Apple TV bar hides on its timer, but never while paused or while VoiceOver runs") {
