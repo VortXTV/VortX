@@ -38,7 +38,8 @@ final class VortXLinkInbox: ObservableObject {
 /// Shows a parked VortX link's title page as a sheet over the shell, the same way the playback queue shows its
 /// titles. The page opens on the episode and time the link names and never starts playback by itself: Play is
 /// ready, and the viewer presses it. The link waits behind the profile picker and a PIN, never interrupts a playing
-/// title, and a Kids profile only opens titles in its own Continue Watching, as on Apple TV.
+/// title, and a Kids profile only opens titles in its own Continue Watching, as on Apple TV. When it may show is
+/// decided by `VortXLinkAdmission`, and the hand-over between links by `VortXLinkSheet`, both tested without a view.
 @MainActor
 struct iOSDeepLinkHost: ViewModifier {
     /// True while the profile picker, or the PIN behind it, is still owed. A link waits until both are done.
@@ -48,14 +49,17 @@ struct iOSDeepLinkHost: ViewModifier {
     /// looked at again meanwhile. The same limits as Apple TV.
     private static let holdLimit: TimeInterval = 10
     private static let holdPoll: TimeInterval = 1
+    /// How long a page may take to appear before it counts as refused because another sheet holds the screen, and
+    /// how soon a refused page is offered again.
+    private static let appearLimit: TimeInterval = 2
+    private static let offerAgain: TimeInterval = 1
 
     @ObservedObject private var inbox = VortXLinkInbox.shared
     @ObservedObject private var queue = PlaybackTitleQueue.shared
     @ObservedObject private var gate = FullscreenPlaybackGate.shared
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var core: CoreBridge
-    @State private var presented: VortXLinkInbox.Parked?
-    @State private var dismissing: VortXLinkInbox.Parked?
+    @State private var sheet: VortXLinkSheet<VortXLinkInbox.Parked> = .init()
     @State private var hold: (link: VortXLinkInbox.Parked, since: Date)?
 
     func body(content: Content) -> some View {
@@ -67,6 +71,7 @@ struct iOSDeepLinkHost: ViewModifier {
                                   linkEpisode: parked.link.episode)
                 }
                 .interactiveDismissDisabled(gate.playerActive)
+                .onAppear { sheet.didAppear(parked.id) }
                 #if os(macOS)
                 .frame(minWidth: 760, minHeight: 600)
                 #endif
@@ -81,55 +86,57 @@ struct iOSDeepLinkHost: ViewModifier {
     }
 
     private var presentation: Binding<VortXLinkInbox.Parked?> {
-        let expected = presented?.id
-        return Binding(get: { presented }, set: { value in
-            // SwiftUI writes nil for an interactive dismissal; only this presentation is acknowledged.
-            guard case nil = value, let current = presented, current.id == expected else { return }
-            dismissing = current
-            presented = nil
-            inbox.clear(current)
+        let expected = sheet.presented?.id
+        return Binding(get: { sheet.presented }, set: { value in
+            // SwiftUI writes nil when the viewer closes the page; only this presentation is acknowledged.
+            guard case nil = value, let expected else { return }
+            if let closed = sheet.viewerClosed(expected) {
+                inbox.clear(closed)
+            } else {
+                offerAgainSoon()
+            }
         })
     }
 
+    /// Looks at the parked link with what the shell knows now, and moves the sheet toward the answer.
     private func synchronize() {
-        // A playing title keeps its page; the link shows once the player closes.
-        guard !gate.playerActive else { return }
-        let desired = waitingForTheShell ? nil : decided()
-        if let current = presented {
-            guard current.id != desired?.id else { return }
-            dismissing = current
-            presented = nil
-            return
+        guard let parked = inbox.parked else { return }
+        let outcome = VortXLinkAdmission.decide(pickerOwed: pickerOwed, needsPicker: profiles.needsPicker,
+                                                playerActive: gate.playerActive,
+                                                queueBusy: queue.route != nil || queue.editorID != nil,
+                                                isKids: profiles.active?.isKids == true) {
+            () -> (loaded: Bool, contains: Bool) in kidsContinueWatching(parked.link)
         }
-        guard case nil = dismissing else { return }
-        presented = desired
-    }
-
-    /// The picker and PIN run first, and the playback queue's own title page keeps the one sheet slot.
-    private var waitingForTheShell: Bool {
-        pickerOwed || profiles.needsPicker || queue.route != nil || queue.editorID != nil
-    }
-
-    /// The parked link if it may show now. Decided here, once the profile is settled, because the link may have
-    /// arrived before the picker or a PIN ran. Waits for a Kids profile's Continue Watching, then drops a title
-    /// that is not in it.
-    private func decided() -> VortXLinkInbox.Parked? {
-        guard let parked = inbox.parked else { return nil }
-        let isKids = profiles.active?.isKids == true
-        let kids = isKids ? kidsContinueWatching(parked.link) : (loaded: false, contains: false)
-        switch TopShelfPlan.linkDecision(requested: .open, isKids: isKids, selectionLoaded: kids.loaded,
-                                         isInContinueWatching: kids.contains, isPublishedRecommendation: false,
-                                         trailersEnabled: false) {
+        switch outcome {
+        case .unchanged:
+            return
+        case .wait:
+            show(nil)
         case .present:
             hold = nil
-            return parked
+            show(parked)
         case .hold:
             holdLink(parked)
-            return nil
+            show(nil)
         case .drop:
             dropLink(parked)
-            return nil
+            show(nil)
         }
+    }
+
+    /// Asks the sheet for `page`, then checks a moment later that it appeared: a page another sheet refused is let
+    /// go and offered again, so the link shows once that sheet closes.
+    private func show(_ page: VortXLinkInbox.Parked?) {
+        guard let asked = sheet.show(page) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.appearLimit) {
+            guard sheet.letGoIfNotShown(asked.id) else { return }
+            DiagnosticsLog.log("deeplink", "page waits for another sheet")
+            offerAgainSoon()
+        }
+    }
+
+    private func offerAgainSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.offerAgain) { synchronize() }
     }
 
     /// Whether the active Kids profile's own Continue Watching has loaded, and whether it holds the link's title. One
@@ -170,11 +177,10 @@ struct iOSDeepLinkHost: ViewModifier {
         inbox.clear(link)
     }
 
-    /// The viewer's own dismissal already forgot the link (see `presentation`). A dismissal by the shell, for the
-    /// picker or a newer link, keeps it parked, so it shows again once the profile is settled.
+    /// The viewer's own close already forgot the link (see `presentation`). A close by the shell, for the picker or
+    /// a newer link, keeps it parked, so it shows again once the profile is settled.
     private func didDismiss() {
-        guard dismissing != nil else { return }
-        dismissing = nil
+        guard sheet.didDismiss() else { return }
         synchronize()
     }
 }
