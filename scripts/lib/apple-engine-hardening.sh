@@ -52,16 +52,34 @@ apple_check_exports() { # Mach-O object or archive, exact linker names
     [[ -n "$expected" && "$found" == "$expected" ]]
 }
 
+# nm -m -p preserves nlist order. Darwin writes anonymous local anchors
+# using the one-based entry number and marks some former private definitions.
+# That marker is valid only on these exact non-external object rows.
+apple_check_symbol_rows() {
+    awk -v kind="$1" '
+        /non-external/ {
+            if ($3 != "non-external" || length($1) != 16 || $1 !~ /^[0-9a-fA-F]+$/ ||
+                $2 !~ /^\([_a-zA-Z0-9]+,[_a-zA-Z0-9]+\)$/) exit 1
+            if (NF == 4 && $NF ~ /^[Ll](tmp|BB|BE)[0-9_]+$/) next
+            if (kind != "object") exit 1
+            note = ""
+            for (i = 4; i < NF; i++) note = note " " $i
+            former = " (was a private external)"
+            keep = " [no dead strip]"
+            if ($NF == sprintf("LC%03d", NR)) {
+                if ($2 != "(__TEXT,__cstring)" || note != former) exit 1
+            } else if ($NF != sprintf("l%03d", NR) ||
+                       (note != "" && note != former && note != keep && note != (former keep))) exit 1
+            next
+        }
+        /private external/ {exit 1}
+    '
+}
+
 apple_check_stripped() {
     xcrun nm -ap "$1" | awk '/ (OSO|SO) / {exit 1}' || return 1
-    # Darwin strip retains anonymous relocation anchors such as l001 in
-    # relocatable objects. Never accept a named local or a private external.
-    xcrun nm -m "$1" | awk -v kind="${2:-executable}" '
-        /private external/ {exit 1}
-        /non-external / && $NF !~ /^[Ll](tmp|BB|BE)[0-9_]+$/ {
-            if (kind != "object" || $NF !~ /^l[0-9][0-9][0-9]+$/) exit 1
-        }
-    ' || { echo 'Unexpected symbol in stripped Apple input.' >&2; return 1; }
+    xcrun nm -m -p "$1" | apple_check_symbol_rows "${2:-executable}" ||
+        { echo 'Unexpected symbol in stripped Apple input.' >&2; return 1; }
     xcrun otool -l "$1" | awk '$1=="cmd" && $2=="LC_CODE_SIGNATURE" {exit 1} $1=="segname" && $2=="__DWARF" {exit 1}'
 }
 
@@ -130,6 +148,27 @@ PY
     done < <(apple_engine_slices "$mac" "$kernel")
     [[ "$count" == 5 && "$mac" == 0 || "$count" == 1 && "$mac" == 1 ]]
 }
+
+# Give tentative C definitions their own zeroed storage before ld -r. The
+# target-specific cc-rs variable never affects host tools or another slice.
+apple_target_cargo() ( # Rust target, slice mode, Cargo arguments
+    export "CFLAGS_${1//-/_}=-fno-common"
+    mode="$2"
+    shift 2
+    # Compile out server trace metadata only in the contributor artifacts.
+    # The kernel does not link the server or inherit its feature selection.
+    case "$mode" in
+        ios-tvos)
+            cargo "$@" --no-default-features --lib -p vortx-ffi -p vortx-streaming-server \
+                --features vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off ;;
+        macos)
+            cargo "$@" --no-default-features -p vortx-ffi --features resource-host ;;
+        daemon)
+            cargo "$@" --features tracing/release_max_level_off -- \
+                -C link-arg=-Wl,-no_adhoc_codesign -C link-arg=-Wl,-exported_symbol,_main ;;
+        *) return 1 ;;
+    esac
+)
 
 # Run only from the clean environment set up by the explicit CLI.
 apple_contributor_build() {
@@ -213,14 +252,11 @@ apple_contributor_build() {
     libraries=()
     while read -r triple sdk platform floor slice section; do
         phase="$slice compilation"
-        features=resource-host
-        [[ "$section" == macos ]] || features=server,resource-host
         sdkroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
         version="$(xcrun --sdk "$sdk" --show-sdk-version)"
         CARGO_PROFILE_RELEASE_PANIC=abort DYLD_LIBRARY_PATH="$llvm" SDKROOT="$sdkroot" \
-            cargo "+$toolchain" build --offline --locked -Z build-std=std,panic_abort \
-            --manifest-path "$engine/Cargo.toml" --target "$triple" --target-dir "$target" --release \
-            -p vortx-ffi --no-default-features --features "$features"
+            apple_target_cargo "$triple" "$section" "+$toolchain" build --offline --locked -Z build-std=std,panic_abort \
+            --manifest-path "$engine/Cargo.toml" --target "$triple" --target-dir "$target" --release
         phase="$slice localization"
         out="$work/VortxEngine/$triple"
         mkdir -p "$out"
@@ -234,9 +270,10 @@ apple_contributor_build() {
     phase=daemon
     sdkroot="$(xcrun --sdk macosx --show-sdk-path)"
     daemon=vortx-streaming-server
-    DYLD_LIBRARY_PATH="$llvm" SDKROOT="$sdkroot" cargo "+$toolchain" rustc --offline --locked \
-        --manifest-path "$engine/Cargo.toml" --target aarch64-apple-darwin --target-dir "$target" --release \
-        -p "$daemon" --bin "$daemon" -- -C link-arg=-Wl,-no_adhoc_codesign -C link-arg=-Wl,-exported_symbol,_main
+    DYLD_LIBRARY_PATH="$llvm" SDKROOT="$sdkroot" \
+        apple_target_cargo aarch64-apple-darwin daemon "+$toolchain" rustc --offline --locked \
+            --manifest-path "$engine/Cargo.toml" --target aarch64-apple-darwin --target-dir "$target" --release \
+            -p "$daemon" --bin "$daemon"
     apple_strip_daemon "$target/aarch64-apple-darwin/release/$daemon" "$kit/$daemon" "$work/$daemon.unstripped"
     phase=validation
     check_engine

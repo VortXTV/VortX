@@ -45,6 +45,22 @@ env recipe=1 bash "$scripts/build-contributor-apple-engine.sh" \
     --prelocalize-root "$root/pre" --target-dir "$root/target" >/dev/null 2>&1 || status=$?
 [[ "$status" == 2 ]]
 
+# Former-private annotations on anonymous locals are distinct from a
+# private external. Both the section and the unsorted ordinal matter.
+apple_check_symbol_rows object <<'NM'
+0000000000000000 (__TEXT,__text) non-external l001
+0000000000000004 (__TEXT,__cstring) non-external (was a private external) LC002
+0000000000000008 (__TEXT,__text) non-external [no dead strip] l003
+000000000000000c (__TEXT,__text) non-external (was a private external) [no dead strip] l004
+NM
+row='0000000000000000 (__TEXT,__text)'
+reject apple_check_symbol_rows object <<< "$row private external l001"
+reject apple_check_symbol_rows object <<< "$row non-external (was a private external) LC001"
+reject apple_check_symbol_rows object <<< "$row non-external (was a private external) l002"
+reject apple_check_symbol_rows object <<< "$row non-external (was a private external) named"
+reject apple_check_symbol_rows object <<< "$row non-external unexpected l001"
+reject apple_check_symbol_rows executable <<< "$row non-external (was a private external) l001"
+
 # Use the production symbol spellings with trivial bodies. Include a real
 # unlisted function, a local function and a non-ABI global in every input.
 exports="$scripts/../engine-bundle/exports.txt"
@@ -61,7 +77,8 @@ reject apple_prepare_abi "$scripts" "$exports" "$root/input/fixture.h" "$root/in
 
 {
     echo 'static __attribute__((noinline)) int fixture_local(void) { return 9; }'
-    echo 'int fixture_other(void) { return fixture_local(); }'
+    echo 'int fixture_storage;'
+    echo 'int fixture_other(void) { return fixture_storage + fixture_local(); }'
     echo 'int vortx_fixture_unlisted(void) { return fixture_local(); }'
     awk '{print "int " $0 "(void) { return fixture_local(); }"}' "$root/names"
 } > "$root/input/source.c"
@@ -71,8 +88,23 @@ while read -r triple sdk platform floor slice section; do
     mkdir -p "$out"
     target="arm64-apple-${platform%-simulator}$floor"
     [[ "$platform" != *-simulator ]] || target+="-simulator"
-    xcrun --sdk "$sdk" clang -g -O0 -target "$target" \
-        -c "$root/input/source.c" -o "$out/fixture.o"
+    # Exercise the same per-target environment as Cargo without invoking Rust.
+    (
+        key="CFLAGS_${triple//-/_}"
+        export "$key=-fcommon"
+        cargo() {
+            [[ "${!key}" == -fno-common ]] || return 1
+            if [[ "$section" == ios-tvos ]]; then
+                [[ "$*" == "build --offline --locked --no-default-features --lib -p vortx-ffi -p vortx-streaming-server --features vortx-ffi/server,vortx-ffi/resource-host,tracing/release_max_level_off" ]] || return 1
+            else
+                [[ "$*" == "build --offline --locked --no-default-features -p vortx-ffi --features resource-host" ]] || return 1
+            fi
+            xcrun --sdk "$sdk" clang -g -O0 -target "$target" "${!key}" \
+                -c "$root/input/source.c" -o "$out/fixture.o"
+        }
+        apple_target_cargo "$triple" "$section" build --offline --locked
+        [[ "${!key}" == -fcommon ]]
+    )
     xcrun libtool -static -o "$out/input.a" "$out/fixture.o"
     apple_engine_localize "$out/input.a" "$out" "$root/private/$section.exports" \
         -arch arm64 -platform_version "$platform" "$floor" "$(xcrun --sdk "$sdk" --show-sdk-version)"
@@ -82,9 +114,13 @@ while read -r triple sdk platform floor slice section; do
     xcrun nm -ap "$before" > "$out/before.nm"
     grep -q '_fixture_local' "$out/before.nm"
     xcrun nm -ap "$after" > "$out/after.nm"
-    if grep -Eq ' (OSO|SO) |fixture_(local|unlisted|other)' "$out/after.nm"; then exit 1; fi
+    if grep -Eq ' (OSO|SO) |fixture_(local|unlisted|other|storage)' "$out/after.nm"; then exit 1; fi
     reject apple_check_stripped "$before" object
-    xcrun nm -m "$after" | awk '/non-external / && $NF !~ /^([Ll](tmp|BB|BE)[0-9_]+|l[0-9][0-9][0-9]+)$/ {exit 1}'
+    xcrun nm -m -p "$after" | awk '
+        / private external / {exit 1}
+        / non-external / && $NF !~ /^[Ll](tmp|BB|BE)[0-9_]+$/ &&
+            $NF != sprintf("l%03d", NR) && $NF != sprintf("LC%03d", NR) {exit 1}
+    '
     xcrun nm -gjU "$after" | sort > "$out/actual"
     sort "$root/private/$section.exports" > "$out/expected"
     cmp "$out/expected" "$out/actual"
@@ -97,6 +133,13 @@ done < <(apple_engine_slices 0 0)
 [[ "$(apple_engine_slices 1 0 | awk '{print $5, $6}')" == "macos-arm64 macos" ]]
 apple_engine_framework "$root/private" "$root/kit" 0 0 "${libraries[@]}"
 reject apple_check_exports "$after" "$root/private/ios-tvos.exports"
+(
+    cargo() {
+        [[ "$CFLAGS_aarch64_apple_darwin" == -fno-common &&
+           "$*" == "rustc --offline --locked --features tracing/release_max_level_off -- -C link-arg=-Wl,-no_adhoc_codesign -C link-arg=-Wl,-exported_symbol,_main" ]]
+    }
+    apple_target_cargo aarch64-apple-darwin daemon rustc --offline --locked
+)
 cat > "$root/input/daemon.c" <<'C'
 static __attribute__((noinline)) int fixture_local(void) { return 0; }
 int main(void) { return fixture_local(); }
