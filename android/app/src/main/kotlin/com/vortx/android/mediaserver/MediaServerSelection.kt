@@ -3,8 +3,22 @@ package com.vortx.android.mediaserver
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import java.security.MessageDigest
 import java.util.UUID
+import org.json.JSONArray
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+/** Process-only evidence for rechecking the original against the current server and its download policy. */
+internal class MediaServerOriginal(
+    val config: MediaServerConfig,
+    val hit: MediaServerHit,
+    val rowId: String,
+    val current: () -> Boolean,
+    val refusal: (Int) -> Unit,
+) {
+    override fun toString() = "MediaServerOriginal(<private>)"
+}
 
 /** Lives only in the original foreground native binding. Rows contain no transport authority. */
 internal class MediaServerSelection(
@@ -12,29 +26,69 @@ internal class MediaServerSelection(
     private val hit: MediaServerHit,
     val current: () -> Boolean,
     private val refusal: (Int) -> Unit,
+    private val calls: Call.Factory = MediaServerHttp.client,
 ) {
     val row = MediaServerRepository.synthetic(hit)
-    fun resolve(source: StreamSource, mounted: () -> Boolean): Playable {
-        check(source.nativePlaybackToken != null && source == row.copy(nativePlaybackToken = source.nativePlaybackToken) &&
-            config.id == hit.serverId && config.kind == hit.kind && current() && mounted()) {
-            "Server source changed. Reload sources."
+    val requiresEditionResume = hit.hasAlternateCuts
+
+    /** Row identity alone cannot prove an unchanged timeline after a file replacement or user change. */
+    internal val editionDigest: String? by lazy {
+        if (config.id != hit.serverId || config.kind != hit.kind || config.userId.isBlank() ||
+            hit.itemId.isBlank() || hit.editionId.isNullOrBlank() || hit.partId.isNullOrBlank() ||
+            hit.partCount != 1 || (hit.sizeBytes ?: 0L) <= 0L || (hit.durationMs ?: 0L) <= 0L ||
+            (hit.kind != MediaServerKind.PLEX && (hit.mediaSourceId != hit.editionId || hit.partId != hit.editionId))) {
+            null
+        } else {
+            val identity = JSONArray(listOf("server-edition-v1", config.id.toString(), config.kind.wire,
+                config.userId, hit.type, hit.itemId, hit.editionId, hit.partId, hit.sizeBytes, hit.durationMs,
+                hit.itemVersion, hit.container, serverFileLabel(hit.fileName)))
+            MessageDigest.getInstance("SHA-256").digest(identity.toString().toByteArray(Charsets.UTF_8))
+                .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
         }
+    }
+
+    private fun accepts(source: StreamSource, mounted: () -> Boolean): Boolean =
+        !source.nativePlaybackToken.isNullOrBlank() && source == row.copy(nativePlaybackToken = source.nativePlaybackToken) &&
+            config.id == hit.serverId && config.kind == hit.kind && hit.partCount == 1 && current() && mounted()
+
+    fun originalDownload(source: StreamSource, mounted: () -> Boolean): MediaServerOriginal? {
+        if (!accepts(source, mounted) || config.kind != MediaServerKind.JELLYFIN ||
+            hit.canDownload != true || hit.mediaSourceCount != 1 || hit.sizeBytes == null || hit.sizeBytes <= 0 ||
+            hit.itemId != hit.mediaSourceId || hit.itemId != hit.editionId || hit.itemId != hit.partId ||
+            hit.streamUrl != JellyfinProvider(config).streamUrl(hit.itemId, hit.mediaSourceId, hit.container)) return null
+        return MediaServerOriginal(config, hit, row.id, { current() && mounted() }, refusal)
+    }
+
+    fun resolve(source: StreamSource, mounted: () -> Boolean): Playable {
+        check(accepts(source, mounted)) { "Server source changed. Reload sources." }
         val active = { current() && mounted() }
         val target = when (config.kind) {
-            MediaServerKind.JELLYFIN, MediaServerKind.EMBY ->
+            MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> {
+                check(hit.editionId == hit.mediaSourceId && hit.partId == hit.mediaSourceId) {
+                    "Server version changed. Reload sources."
+                }
                 JellyfinProvider(config).streamUrl(hit.itemId, hit.mediaSourceId, hit.container)
+            }
             MediaServerKind.PLEX -> {
                 val bases = config.urls.ifEmpty { listOf(config.baseUrl) }.mapNotNull(MediaServerResolve::normalizedBase)
                 val parsed = hit.streamUrl.toHttpUrlOrNull()
                 hit.streamUrl.takeIf { value ->
-                    bases.any { value.startsWith("$it/") } && parsed != null &&
-                        parsed.queryParameterValues("X-Plex-Token") == listOf(config.apiKey)
+                    parsed != null && parsed.querySize == 1 && parsed.fragment == null &&
+                        parsed.queryParameterValues("X-Plex-Token") == listOf(config.apiKey) &&
+                        bases.any { base ->
+                            value.startsWith("$base/") && when {
+                                hit.editionId == null && hit.partId == null -> true
+                                hit.editionId == null || hit.partId == null -> false
+                                else -> validPlexPart(value.removePrefix(base).substringBefore('?'), hit.partId)
+                            }
+                        }
                 }
             }
         }
         check(target != null && target == hit.streamUrl) { "Server file changed. Reload sources." }
         val auth = if (config.kind == MediaServerKind.JELLYFIN) config.accessHeaders().getValue("Authorization") else null
-        val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal, kind = config.kind)
+        val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal, calls,
+            kind = config.kind, editionHandle = editionDigest)
         return Playable(lease.handle, source.title,
             isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
             playbackLease = lease, providerAdmission = lease::active)

@@ -61,6 +61,20 @@ data class MediaServerHit(
     val sizeBytes: Long?,
     val fileName: String?,
     val mediaSourceId: String? = null,
+    val editionId: String? = null,
+    val partId: String? = null,
+    val partCount: Int = 1,
+    val mediaSourceCount: Int? = null,
+    val editionLabel: String? = null,
+    val hasAlternateCuts: Boolean = false,
+    val width: Int? = null,
+    val height: Int? = null,
+    val videoRange: String? = null,
+    val videoProfile: String? = null,
+    val bitrate: Long? = null, // bits per second, irrespective of the server's wire units
+    val durationMs: Long? = null,
+    val canDownload: Boolean? = null,
+    val itemVersion: String? = null,
 ) {
     override fun toString() = "MediaServerHit($kind)"
 }
@@ -119,13 +133,23 @@ data class MediaServerRecord(
 interface MediaServerProvider {
     val kind: MediaServerKind
 
+    // Only a clean identity miss may trigger a title fallback. A matched but unsupported
+    // edition (e.g. a split film) must never select another title or the first part instead.
+    suspend fun editionsByImdb(providerId: String, season: Int?, episode: Int?,
+        onMiss: suspend () -> List<MediaServerHit> = { emptyList() }): List<MediaServerHit>
+
+    suspend fun editionsByTitle(title: String, year: Int?, season: Int?, episode: Int?,
+        requestedId: String? = null): List<MediaServerHit>
+
     /// Find by a VortX detail id (imdb `tt...` or tmdb `tmdb:123`). For a series pass [season]/[episode] to
     /// resolve the SxEy episode. Returns null on a clean no-match; throws [MediaServerProviderException] on
     /// auth/network failure.
-    suspend fun findByImdb(providerId: String, season: Int?, episode: Int?): MediaServerHit?
+    suspend fun findByImdb(providerId: String, season: Int?, episode: Int?): MediaServerHit? =
+        editionsByImdb(providerId, season, episode).singleOrNull()
 
     /// Title+year fallback when no id matched. For a series, [season]/[episode] resolve the episode.
-    suspend fun findByTitle(title: String, year: Int?, season: Int?, episode: Int?): MediaServerHit?
+    suspend fun findByTitle(title: String, year: Int?, season: Int?, episode: Int?): MediaServerHit? =
+        editionsByTitle(title, year, season, episode).singleOrNull()
 }
 
 /// Provider-side failures (kept distinct from the connect-flow [MediaServerAuthException]). Mirrors the
