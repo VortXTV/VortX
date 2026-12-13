@@ -154,6 +154,7 @@ struct AddonsView: View {
     @ObservedObject private var health = AddonHealthStore.shared
     @State private var newAddonURL = ""
     @State private var installing = false
+    @State private var showSignIn = false
     @State private var installMessage: String?
     @State private var installFailed = false
     @State private var addonSheet: AddonSheet?   // the per-add-on Configure / Change-URL sheet
@@ -195,6 +196,10 @@ struct AddonsView: View {
                     Text("Add-ons").screenTitleStyle()
                     if !(account.isSignedIn || vortxSync.isSignedIn) {
                         hint("Sign in to manage your add-ons. They sync across your devices and the official apps.")
+                        Button { showSignIn = true } label: {
+                            Label("Sign In", systemImage: "person.crop.circle")
+                        }
+                        .buttonStyle(PrimaryActionStyle())
                     } else {
                         if profiles.activeSharesMainAddons {
                             ProfileAddonInheritanceControls()
@@ -308,6 +313,11 @@ struct AddonsView: View {
                 }
             }
             .sheet(isPresented: $showPairing) { AddonPairingView() }
+            #if os(tvOS)
+            .fullScreenCover(isPresented: $showSignIn) { LoginView(account: account) }
+            #else
+            .sheet(isPresented: $showSignIn) { iOSSignInView() }
+            #endif
             .confirmationDialog("Add-on already installed", isPresented: $showUpdateConfirm, titleVisibility: .visible) {
                 Button("Update") { runInstall(replacingExisting: true) }
                     .disabled(installing)
