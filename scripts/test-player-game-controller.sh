@@ -52,7 +52,11 @@ check macosx arm64-apple-macos14.0
 
 # Xcode 26.6 rejects closures whose type it has to infer from a ternary or a nil-coalescing default.
 if grep -nE '\? nil : \{|\?\? \{' "$policy" "$pad"; then fail 'untyped closure after "? nil :" or "??"'; fi
-for file in "$policy" "$pad" app/Tests/PlayerGameControllerTests.swift scripts/check-player-game-controller-wiring.mjs "$0"; do
-  if LC_ALL=en_US.UTF-8 grep -n $'[–—]' "$file"; then fail "an en or em dash in $file"; fi
-done
+python3 - "$policy" "$pad" app/Tests/PlayerGameControllerTests.swift scripts/check-player-game-controller-wiring.mjs "$0" <<'PY'
+import sys
+dashes = ("\u2013", "\u2014")
+found = [path for path in sys.argv[1:] if any(dash in open(path, encoding="utf-8").read() for dash in dashes)]
+for path in found: print(f"FAIL: an en or em dash in {path}")
+sys.exit(1 if found else 0)
+PY
 printf '%s\n' 'player game controller: policy replayed; wiring read; type-checked on tvOS, tvOS Lite, iOS and macOS'

@@ -2219,6 +2219,9 @@ struct PlayerScreen: View {
     // pause playback and ask, so a binge does not run all night. ANY interaction re-arms it, so an
     // actively-attended session never trips. Mirrors TVPlayerView.
     @State private var stillWatchingPrompt = false          // the modal is up (playback paused, awaiting Continue / Stop)
+    /// A game controller in the player, started and stopped with it. Nothing arrives while the controller switch
+    /// is off. Every button is the player's here: no focus engine turns A, B or the D-pad into moves.
+    @State private var gameController = GameControllerInput(context: .player)
     // Settings toggle (#200): default ON = current behavior. Off disables BOTH triggers below; playback then
     // runs uninterrupted (no idle pause, auto-advance proceeds without asking). SAME key TVPlayerView binds.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
@@ -3373,6 +3376,7 @@ struct PlayerScreen: View {
             #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
             googleCast.attach()
             #endif
+            startGameController()
             playbackExited = false
             if downloadedPlayback != nil { downloadProfileID = ProfileStore.shared.activeID }
             firstFrameCover.beginPresentation()
@@ -3513,6 +3517,7 @@ struct PlayerScreen: View {
             #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
             googleCast.detach()
             #endif
+            stopGameController()
             invalidateSubtitleAlignmentPresentation()
             let disappearingOwner = coordinator.player?.activeLoadToken
             let shouldUploadTrickplay = assetSanityAttempt.isAccepted(owner: disappearingOwner)
@@ -11699,12 +11704,111 @@ struct PlayerScreen: View {
         grabbedFrame == nil && !externalLinkDead && !subtitleLoadFailed
     }
 
-    private var acceptsPlayerKeyboardTransport: Bool {
+    private var acceptsPlayerKeyboardTransport: Bool { acceptsPlayerCommand() }
+
+    /// When a keyboard or controller command may act. `withPanel` lets a controller's panel buttons act over an
+    /// open panel, to move on from it or close it.
+    private func acceptsPlayerCommand(withPanel: Bool = false) -> Bool {
         keyboardPresentationAvailable && hasStartedPlaying && !isLocked && !loadFailed &&
-        panel == nil && !touchOptionsVisible && !skipEditActive && !stillWatchingPrompt &&
+        (withPanel || panel == nil) && !touchOptionsVisible && !skipEditActive && !stillWatchingPrompt &&
         !scrubbing && !editingVolume && !switchingEpisode && pendingAdvance == nil &&
         supersededAdvance == nil && !hasUncommittedIssuedMedia &&
         coordinator.player?.activeLoadToken != nil
+    }
+
+    /// The receiver plays while Google Cast owns playback: only play, pause and skips are ours to send.
+    private var castOwnsPlayback: Bool {
+        #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
+        googleCast.state.owned
+        #else
+        false
+        #endif
+    }
+
+    // MARK: - Game controller
+
+    private func startGameController() {
+        gameController.onAction = { handleControllerAction($0) }
+        gameController.start()
+    }
+
+    private func stopGameController() {
+        gameController.stop()
+        gameController.onAction = nil
+    }
+
+    /// One controller action (ControllerActionTable, player context), run as a command the player already has,
+    /// with the same checks as the keyboard.
+    private func handleControllerAction(_ event: ControllerInputEvent) {
+        guard keyboardPresentationAvailable else { return }
+        let command = PlayerControllerCommand.command(for: event, on: .apple)
+        if stillWatchingPrompt {
+            // Only A or Start answers, and keeps watching: a stray trigger never stops playback.
+            if command.keepsWatching, !event.isRepeat { continueStillWatching() }
+            return
+        }
+        noteInteraction()   // any controller press is presence
+        switch command {
+        case .keyboard(let action):
+            _ = handlePlayerKeyboardAction(action, event.isRepeat)
+        case .skip(let steps):
+            guard acceptsPlayerCommand(), !effectivelyLive, duration.isFinite, duration > 0 else { return }
+            seekBy(seekStepSeconds * Double(steps))
+        case .shoulder(let direction):
+            _ = controllerShoulder(direction, isRepeat: event.isRepeat)
+        case .panel(let target):
+            guard !event.isRepeat else { return }
+            _ = controllerPanel(target)
+        case .none:
+            break
+        }
+    }
+
+    /// LB and RB: the previous or next chapter like a disc player, else the previous or next episode.
+    private func controllerShoulder(_ direction: ControllerShoulder.Direction, isRepeat: Bool) -> Bool {
+        guard !isRepeat, acceptsPlayerCommand(), !castOwnsPlayback else { return false }
+        let chapters = hasChapters ? (coordinator.player?.chapters() ?? []).map(\.start) : []
+        let previous = downloadedPlayback == nil && showsPreviousEpisodeControl
+        let next = downloadedPlayback == nil && (showsNextEpisodeControl || hasNext)
+        switch ControllerShoulder.resolve(direction: direction, position: currentTime, chapters: chapters,
+                                          hasPreviousEpisode: previous, hasNextEpisode: next, isLive: effectivelyLive) {
+        case .chapter(let seconds):
+            issueSeek(to: seconds, reason: "chapter")
+            scheduleHide()
+            return true
+        case .episode:
+            return handlePlayerKeyboardAction(direction == .previous ? .previousEpisode : .nextEpisode, false)
+        case .none:
+            return false
+        }
+    }
+
+    /// X moves from Subtitles to Audio to closed, Y opens and closes Sources, Select opens and closes playback
+    /// info. Never over another panel or the timing tools.
+    private func controllerPanel(_ target: PlayerControllerPanel) -> Bool {
+        guard acceptsPlayerCommand(withPanel: true), !castOwnsPlayback, subtitleTiming.earTool == nil else { return false }
+        switch PlayerControllerPanels.step(for: target, showing: controllerShowing,
+                                           hasAudioChoices: !audioTracks.isEmpty, hasOtherSources: hasAlternateSources) {
+        case .openSubtitles: openPanel(.subtitles)
+        case .openAudio: openPanel(.audio)
+        case .openSources: openPanel(.sources)
+        case .openInfo: openPanel(.info)
+        case .close: close()
+        case .none: return false
+        }
+        return true
+    }
+
+    /// The open panel as the controller's panel buttons see it. A settings page inside a panel counts as it.
+    private var controllerShowing: PlayerControllerShowing {
+        guard let panel else { return .nothing }
+        switch panel {
+        case .subtitles, .subtitleSettings, .secondarySubtitles, .subtitleLanguage: return .subtitles
+        case .audio, .audioSettings: return .audio
+        case .sources, .sourceAudio: return .sources
+        case .info: return .info
+        default: return .other
+        }
     }
 
     private var acceptsSubtitleShortcut: Bool {

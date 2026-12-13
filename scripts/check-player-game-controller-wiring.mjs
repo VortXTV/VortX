@@ -66,7 +66,7 @@ check(tvPanel.includes('acceptsPlayerCommand(withPanel: true)') && tvPanel.inclu
 for (const call of ['openPanel(.subtitles)', 'openPanel(.audio)', 'openPanel(.sources)', 'closePanel()']) {
   check(tvPanel.includes(call), `TV: panel buttons can ${call}`);
 }
-check(tvPanel.includes('timingLinePicker != nil') && tvPanel.includes('subtitleTiming.earTool == nil'),
+check(tvPanel.includes('timingLinePicker == nil') && tvPanel.includes('subtitleTiming.earTool == nil'),
   'TV: never over the timing tools');
 check(tv.includes('onPress: { handleRemotePress($0) }'), 'TV: remote presses pass the echo gate first');
 const tvRemote = declaration(tv, 'private func handleRemotePress(_ type: UIPress.PressType) {');

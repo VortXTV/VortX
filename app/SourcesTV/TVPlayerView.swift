@@ -1114,6 +1114,11 @@ struct TVPlayerView: View {
     @State private var playSpeed = 1.0                  // mpv playback speed (sticky for the session)
     private let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     @State private var showStats = false                // live playback info overlay
+    /// The game controller buttons the focus engine leaves free (Start, the triggers, the shoulders, X, Y and
+    /// Select), started and stopped with the player. Nothing arrives while the controller switch is off.
+    @State private var gameController = GameControllerInput(context: .player)
+    /// Drops the remote press tvOS also makes of a pad's Menu or Options press, so that press acts once.
+    @State private var controllerEcho = PlayerControllerRemoteEchoGate()
     @State private var statsRows: [(String, String)] = []
     @State private var showStreamQR = false             // QR overlay sharing the playing link to a phone
     @State private var showWatchParty = false
@@ -1247,7 +1252,7 @@ struct TVPlayerView: View {
             // repeats and callbacks instead of leaving its exclusive UIKit focus lock above the panel.
             if !showWatchParty {
             RemoteCatcher(
-                onPress: { handlePress($0) },
+                onPress: { handleRemotePress($0) },
                 onKeyboardAction: handlePlayerKeyboardAction,
                 onSwipe: { if !showWatchParty { noteInteraction(); if !stillWatching && !showStreamQR { showControls() } } },
                 accessibilityItems: remoteAccessibilityItems,
@@ -1327,6 +1332,7 @@ struct TVPlayerView: View {
             firstFrameCover.beginPresentation()
             if downloadedPlayback != nil { downloadProfileID = ProfileStore.shared.activeID }
             VXProbeState.shared.setRoute("player")
+            startGameController()
             // #130 mitigation: hold a short background assertion while a loopback (torrent) stream plays, so a
             // quick app-switch away does not immediately suspend us and tear down the server listener. No-op
             // for direct/debrid URLs; the in-node rebind is the real recovery for the long-background case.
@@ -2162,6 +2168,7 @@ struct TVPlayerView: View {
     /// Player teardown on disappear. Kept out of the view's modifier chain so the type checker
     /// checks it on its own instead of as part of one very large expression.
     private func handlePlayerDisappear() {
+        stopGameController()
         invalidateWatchParty()
         embeddedContributionLoad?.retire(); embeddedContributionLoad = nil
         embeddedContributionTask?.cancel(); embeddedContributionTask = nil
@@ -3177,10 +3184,7 @@ struct TVPlayerView: View {
             if !isRepeat { handlePress(.playPause) }
             return true
         }
-        guard hasStartedPlaying, !loadFailed, !refinding, !showOptions, !showStreamQR,
-              !stillWatching, !scrubbing, !switchingEpisode, pendingAdvance == nil,
-              supersededAdvance == nil, !hasUncommittedIssuedMedia,
-              coordinator.player?.activeLoadToken != nil else { return false }
+        guard acceptsPlayerCommand() else { return false }
         if isRepeat && !action.repeats { return true }
         switch action {
         case .subtitles:
@@ -3222,6 +3226,113 @@ struct TVPlayerView: View {
         }
         noteInteraction()
         return true
+    }
+
+    /// When a keyboard or controller command may act: playback has started and nothing else has the remote.
+    /// `withPanel` lets a controller's panel buttons act over an open panel, to move on from it or close it.
+    private func acceptsPlayerCommand(withPanel: Bool = false) -> Bool {
+        hasStartedPlaying && !loadFailed && !refinding && (withPanel || !showOptions) && !showStreamQR &&
+            !stillWatching && !scrubbing && !switchingEpisode && pendingAdvance == nil &&
+            supersededAdvance == nil && !hasUncommittedIssuedMedia &&
+            coordinator.player?.activeLoadToken != nil
+    }
+
+    /// Every Siri Remote press arrives here first. tvOS also turns a game controller's Menu (and on some pads
+    /// Options) press into a remote press, which would act a second time after the pad button already did; that
+    /// copy is dropped. With the controller switch off nothing is read and every press goes straight through.
+    private func handleRemotePress(_ type: UIPress.PressType) {
+        let press: PlayerControllerRemotePress
+        switch type {
+        case .select: press = .select
+        case .menu: press = .menu
+        case .playPause: press = .playPause
+        default: press = .direction
+        }
+        guard controllerEcho.admitsRemotePress(press, controllerEnabled: gameController.isEnabled,
+                                               padMenuButtonDown: PlayerControllerPad.menuButtonDown(),
+                                               now: ProcessInfo.processInfo.systemUptime) else { return }
+        handlePress(type)
+    }
+
+    // MARK: - Game controller (the buttons the focus engine leaves to the player)
+
+    private func startGameController() {
+        gameController.onAction = { handleControllerAction($0) }
+        gameController.start()
+    }
+
+    private func stopGameController() {
+        gameController.stop()
+        gameController.onAction = nil
+    }
+
+    /// One controller action (ControllerActionTable, player context). A, B and the D-pad never arrive here on
+    /// Apple TV: the focus engine sends them as remote presses. Everything else runs a command the player already
+    /// has, with the same checks as the keyboard and the remote.
+    private func handleControllerAction(_ event: ControllerInputEvent) {
+        guard !leftPlayback, !showWatchParty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard controllerEcho.admitsPadAction(event.button, now: now) else { return }
+        noteInteraction()   // any controller press is presence, like a remote press
+        switch PlayerControllerCommand.command(for: event, on: .appleTV) {
+        case .keyboard(let action):
+            _ = handlePlayerKeyboardAction(action, isRepeat: event.isRepeat)
+        case .skip(let steps):
+            guard acceptsPlayerCommand(), isSeekable, !isCurrentLiveStream, duration.isFinite, duration > 0 else { return }
+            let delta = seekStepSeconds * Double(steps)
+            // With the bar hidden the time pill shows the skip, as for the remote's left and right.
+            if controlsHidden { hiddenSeek(delta) } else { seek(delta) }
+        case .shoulder(let direction):
+            controllerShoulder(direction, isRepeat: event.isRepeat)
+        case .panel(let target):
+            guard !event.isRepeat else { return }
+            controllerPanel(target)
+        case .none:
+            break
+        }
+    }
+
+    /// LB and RB: the previous or next chapter like a disc player, else the previous or next episode.
+    private func controllerShoulder(_ direction: ControllerShoulder.Direction, isRepeat: Bool) {
+        guard !isRepeat, acceptsPlayerCommand() else { return }
+        let episodes = downloadedPlayback == nil ? episodeControlAvailability : (previous: false, next: false)
+        let chapters = isSeekable && hasChapters ? (coordinator.player?.chapters() ?? []).map(\.start) : []
+        switch ControllerShoulder.resolve(direction: direction, position: currentTime, chapters: chapters,
+                                          hasPreviousEpisode: episodes.previous, hasNextEpisode: episodes.next,
+                                          isLive: isCurrentLiveStream) {
+        case .chapter(let seconds):
+            issueSeek(to: seconds, reason: "chapter")
+            flashControls()
+        case .episode:
+            _ = handlePlayerKeyboardAction(direction == .previous ? .previousEpisode : .nextEpisode, isRepeat: false)
+        case .none:
+            break
+        }
+    }
+
+    /// X moves from Subtitles to Audio to closed, Y opens and closes Sources. Never over another panel or tool.
+    private func controllerPanel(_ target: PlayerControllerPanel) {
+        guard acceptsPlayerCommand(withPanel: true), timingLinePicker == nil, subtitleTiming.earTool == nil else { return }
+        switch PlayerControllerPanels.step(for: target, showing: controllerShowing,
+                                           hasAudioChoices: !audioTracks.isEmpty, hasOtherSources: hasAlternateSources) {
+        case .openSubtitles: openPanel(.subtitles)
+        case .openAudio: openPanel(.audio)
+        case .openSources: openPanel(.sources)
+        case .close: closePanel()
+        case .openInfo: togglePlaybackInfo()
+        case .none: break
+        }
+    }
+
+    /// The open panel as the controller's panel buttons see it. A settings page inside a panel counts as it.
+    private var controllerShowing: PlayerControllerShowing {
+        guard showOptions else { return .nothing }
+        switch panelKind {
+        case .subtitles, .subtitleSettings, .subtitleLanguage: return .subtitles
+        case .audio, .audioSettings: return .audio
+        case .sources, .sourceAudio: return .sources
+        default: return .other
+        }
     }
 
     private func handlePress(_ type: UIPress.PressType) {
