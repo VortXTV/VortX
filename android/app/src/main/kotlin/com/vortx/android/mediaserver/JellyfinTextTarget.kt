@@ -107,9 +107,10 @@ internal class JellyfinTextTarget private constructor(
         active: () -> Boolean, post: JSONObject? = null, text: Boolean = false,
     ): String {
         val headers = mapOf("Authorization" to authorization, "Accept" to if (text) "text/vtt" else "application/json")
-        val result = read.client(calls).request(if (post == null) "GET" else "POST", url, headers, post?.toString()) {
-            read.current() && active()
-        }
+        val result = read.client(calls).request(
+            if (post == null) "GET" else "POST", url, headers, post?.toString(),
+            libraryCurrent = { read.current() && active() },
+        )
         check(result.status == 200 && read.current() && active())
         if (!text) OHJson.Obj(result.body.toByteArray(Charsets.UTF_8))
         return result.body
