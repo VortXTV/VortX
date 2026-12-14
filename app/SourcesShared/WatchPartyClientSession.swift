@@ -172,7 +172,7 @@ final class WatchPartyClientSession {
     }
 #endif
 
-    private static let betaBuild = 305
+    private static let betaBuild = 306
 
     static func supportsBeta(version: String?, build: String?, enabled: Bool) -> Bool {
         enabled && version == "0.5.8" && build == String(betaBuild)

@@ -557,9 +557,9 @@ struct WatchPartyPanelModelAsyncTestRunner {
         defer { fixture.cleanup() }
         let http = fixture.transport.http
         for (version, build, enabled, expected) in [
-            ("0.5.8", "305", true, true), ("0.5.8", "305", false, false),
-            ("0.5.8", "304", true, false), ("0.5.8", "306", true, false),
-            ("0.5.9", "305", true, false), ("0.5.8", "0305", true, false)
+            ("0.5.8", "306", true, true), ("0.5.8", "306", false, false),
+            ("0.5.8", "304", true, false), ("0.5.8", "305", true, false), ("0.5.8", "307", true, false),
+            ("0.5.9", "306", true, false), ("0.5.8", "0306", true, false)
         ] {
             try asyncRequire(WatchPartyClientSession.supportsBeta(version: version, build: build, enabled: enabled) == expected,
                              "only the verified beta may consult readiness")
@@ -582,11 +582,12 @@ struct WatchPartyPanelModelAsyncTestRunner {
         fixture.hasPlayer = true
         for (status, response) in [
             (302, http.availabilityResponse), (503, http.availabilityResponse), (200, "{}"),
-            (200, #"{"enabled":false,"build":305,"protocol":1}"#),
+            (200, #"{"enabled":false,"build":306,"protocol":1}"#),
             (200, #"{"enabled":true,"build":304,"protocol":1}"#),
-            (200, #"{"enabled":true,"build":305,"protocol":2}"#),
-            (200, #"{"enabled":1,"build":305,"protocol":1}"#),
-            (200, #"{"enabled":true,"build":"305","protocol":1}"#),
+            (200, #"{"enabled":true,"build":305,"protocol":1}"#),
+            (200, #"{"enabled":true,"build":306,"protocol":2}"#),
+            (200, #"{"enabled":1,"build":306,"protocol":1}"#),
+            (200, #"{"enabled":true,"build":"306","protocol":1}"#),
             (200, http.availabilityResponse + String(repeating: " ", count: 1_024))
         ] {
             http.availabilityStatus = status
