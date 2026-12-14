@@ -97,7 +97,7 @@ final class WatchPartyClientSession {
     private struct PendingPublication {
         let reservationID: UUID
         let sequence: Int64
-        let ciphertext: String
+        var ciphertext: String
         var sent = false
         var retired = false
         var outcome: Result<Void, Error>?
@@ -111,6 +111,7 @@ final class WatchPartyClientSession {
     private(set) var phone: WatchPartyPhone?
     private var activeChatTicket: UUID?
     var onPhoneView: (@MainActor (WatchPartyPhone.View?) -> Void)?
+    var phoneAuthorityCurrent: (@MainActor () -> Bool)?
     var performPhoneControl: (@MainActor (WatchPartyPhone.Command) -> Bool)?
     private var chatTail: Task<Void, Never>?
     var currentChatAccess: (@MainActor () -> WatchPartyChat.Access?)?
@@ -231,6 +232,12 @@ final class WatchPartyClientSession {
 
     func waitForHandoffPoll() async throws { try await dependencies.sleep(4_000_000_000) }
     func waitForHostSnapshot() async throws { try await dependencies.sleep(5_000_000_000) }
+
+    var hasCurrentProof: Bool {
+        guard let state = playbackState, !state.cancelled, let last = state.clock.last else { return false }
+        let time = monotonicNow()
+        return socket != nil && time.isFinite && last <= time && time < state.leaseDeadline
+    }
 
     var canReplaySnapshot: Bool {
         guard member?.role == "leader", let state = playbackState else { return false }
@@ -380,7 +387,8 @@ final class WatchPartyClientSession {
                                   let state = self.playbackState, !state.cancelled,
                                   state.localOwnerGeneration == localOwnerGeneration,
                                   state.roomGeneration == proof.roomGeneration, state.leaderTerm == proof.leaderTerm,
-                                  currentAuth() == auth, let ticket = self.activeChatTicket,
+                                  currentAuth() == auth, self.phoneAuthorityCurrent?() != false,
+                                  let ticket = self.activeChatTicket,
                                   self.currentChatAccess?()?.profileGeneration == auth.profileGeneration else { return nil }
                             let time = self.monotonicNow()
                             guard time.isFinite, time >= (state.clock.last ?? 0), time < state.leaseDeadline else { return nil }
@@ -475,17 +483,21 @@ final class WatchPartyClientSession {
 
     /// Leader-only outbound control. The relay allocates the sequence; ciphertext is
     /// authenticated to that exact reservation before it is published.
-    func sendControl(_ control: WatchPartyWire.Control, currentOwner: @MainActor () -> ApplyContext?,
-                     auth: Auth, currentAuth: @MainActor () -> Auth?, transportButton: Bool = false) async throws {
-        guard pendingPublication == nil, let capturedOwner = currentOwner(),
-              capturedOwner.target.stillOwnsCurrentContext(core: CoreBridge.shared),
-              WatchPartyClientAdmissionPolicy.admitsTitle(controlToken: control.mediaId,
-                currentToken: capturedOwner.titleToken),
+    func sendControl(_ control: WatchPartyWire.Control, currentOwner: @escaping @MainActor () -> ApplyContext?,
+                     auth: Auth, currentAuth: @escaping @MainActor () -> Auth?, transportButton: Bool = false,
+                     liveNotice: (@MainActor () -> WatchPartyWire.Control)? = nil) async throws {
+        let capturedOwner = currentOwner()
+        @MainActor func stillOwnsPlayer() -> Bool {
+            guard let capturedOwner, let current = currentOwner(), current.auth == auth,
+                  Self.samePlaybackOwner(capturedOwner, current),
+                  current.target.stillOwnsCurrentContext(core: CoreBridge.shared) else { return false }
+            return WatchPartyClientAdmissionPolicy.admitsTitle(controlToken: control.mediaId, currentToken: current.titleToken)
+        }
+        guard pendingPublication == nil, WatchPartyWire.valid(control),
+              control.isPlayback ? stillOwnsPlayer() : liveNotice?() == control,
               currentAuth() == auth, member?.role == "leader",
               let socket, var state = playbackState, observe(monotonicNow(), state: &state), !state.cancelled,
-              state.clock.last.map({ $0 < state.leaseDeadline }) == true,
-              ["play", "pause", "seek"].contains(control.action), control.positionMs >= 0,
-              control.positionMs <= 86_400_000 else { throw Failure.ownerChanged }
+              state.clock.last.map({ $0 < state.leaseDeadline }) == true else { throw Failure.ownerChanged }
         playbackState = state
         guard let attempt = state.clock.last,
               reservationDelay(transportButton: transportButton && control.action != "seek") == nil else {
@@ -539,24 +551,19 @@ final class WatchPartyClientSession {
               reservationGeneration == reservationID,
               var currentState = playbackState, observe(monotonicNow(), state: &currentState),
               currentState.clock.last.map({ $0 < currentState.leaseDeadline }) == true,
-              let refreshedOwner = currentOwner(), Self.samePlaybackOwner(capturedOwner, refreshedOwner),
-              refreshedOwner.target.stillOwnsCurrentContext(core: CoreBridge.shared),
               !currentState.cancelled,
               currentState.roomGeneration == reservation.roomGeneration,
               currentState.leaderTerm == reservation.leaderTerm,
               currentState.lastServerSequence < Int64.max,
               currentState.lastServerSequence + 1 == reservation.serverSequence,
-              let key = roomKey,
-              let ciphertext = WatchPartyWire.seal(control, roomKey: key,
-                roomGeneration: reservation.roomGeneration, leaderTerm: reservation.leaderTerm,
-                serverSequence: reservation.serverSequence) else {
+              roomKey != nil else {
             invalidateIfCurrent(operation, socket: socket)
             throw Failure.ownerChanged
         }
         playbackState = currentState
         guard isCurrent(operation), !Task.isCancelled, self.socket === socket else { throw Failure.ownerChanged }
         pendingPublication = PendingPublication(reservationID: reservationID,
-            sequence: reservation.serverSequence, ciphertext: ciphertext)
+            sequence: reservation.serverSequence, ciphertext: "")
         publicationTimeoutTask?.cancel()
         publicationTimeoutTask = Task { [weak self, sleep = self.dependencies.sleep] in
             do { try await sleep(5_000_000_000) } catch { return }
@@ -566,10 +573,30 @@ final class WatchPartyClientSession {
             self.invalidateIfCurrent(operation, socket: socket)
         }
         do {
-            try await send(PublishRequest(kind: "publish", reservationId: reservation.reservationId,
+            // A sent reserve occupies the relay for five seconds. Consume its grant even when
+            // the old player has gone. Re-sample after the previous socket write, in the same
+            // actor turn as the send, and substitute only a fresh non-playing lobby notice.
+            let request = PublishRequest(kind: "publish", reservationId: reservation.reservationId,
                 roomGeneration: reservation.roomGeneration, leaderTerm: reservation.leaderTerm,
-                serverSequence: reservation.serverSequence, ciphertext: ciphertext), to: socket,
-                generation: operation, reservationID: reservationID, publishing: true)
+                serverSequence: reservation.serverSequence, ciphertext: "")
+            try await send(request, to: socket, generation: operation, reservationID: reservationID,
+                           publishing: true, prepare: { [weak self] in
+                guard let self, currentAuth() == auth, let state = self.playbackState, !state.cancelled,
+                      self.monotonicNow() < state.leaseDeadline, let key = self.roomKey,
+                      state.roomGeneration == reservation.roomGeneration, state.leaderTerm == reservation.leaderTerm,
+                      state.lastServerSequence == reservation.serverSequence - 1 else { throw Failure.ownerChanged }
+                let outbound: WatchPartyWire.Control
+                if control.isPlayback && stillOwnsPlayer() { outbound = control }
+                else if let notice = liveNotice?(), !notice.isPlayback { outbound = notice }
+                else { throw Failure.ownerChanged }
+                guard let box = WatchPartyWire.seal(outbound, roomKey: key,
+                    roomGeneration: reservation.roomGeneration, leaderTerm: reservation.leaderTerm,
+                    serverSequence: reservation.serverSequence) else { throw Failure.malformed }
+                self.pendingPublication?.ciphertext = box
+                return try JSONEncoder().encode(PublishRequest(kind: "publish", reservationId: reservation.reservationId,
+                    roomGeneration: reservation.roomGeneration, leaderTerm: reservation.leaderTerm,
+                    serverSequence: reservation.serverSequence, ciphertext: box))
+            })
             try await waitForPublication(reservationID, generation: operation, socket: socket)
         } catch {
             clearPublication(reservationID)
@@ -587,9 +614,7 @@ final class WatchPartyClientSession {
         guard reservationGeneration == reservationID else { throw Failure.reservationRetired }
         guard isCurrent(operation), !Task.isCancelled, self.socket === socket,
               reservationGeneration == reservationID,
-              currentAuth() == auth,
-              let finalOwner = currentOwner(), Self.samePlaybackOwner(capturedOwner, finalOwner),
-              finalOwner.target.stillOwnsCurrentContext(core: CoreBridge.shared) else {
+              currentAuth() == auth, liveNotice != nil || stillOwnsPlayer() else {
             invalidateIfCurrent(operation, socket: socket)
             throw Failure.ownerChanged
         }
@@ -618,13 +643,14 @@ final class WatchPartyClientSession {
         }
     }
 
-    struct ApplyContext {
+    struct ApplyContext: Equatable {
         let target: PlaybackMutationTarget
         let auth: Auth
         let titleToken: String
         let playbackSessionID: String
         let loadToken: PlayerLoadToken
         let localOwnerGeneration: UUID
+        var attachment: UUID? = nil
     }
 
     struct ApplyGuard {
@@ -633,6 +659,8 @@ final class WatchPartyClientSession {
         let sequence: Int64
         let clockEpoch: UUID
         let localOwnerGeneration: UUID
+        let attachment: UUID?
+        let deadline: Double
         let titleToken: String
         let playbackSessionID: String
         let loadToken: PlayerLoadToken
@@ -647,12 +675,24 @@ final class WatchPartyClientSession {
     private static func samePlaybackOwner(_ lhs: ApplyContext, _ rhs: ApplyContext) -> Bool {
         lhs.target == rhs.target && lhs.titleToken == rhs.titleToken &&
             lhs.playbackSessionID == rhs.playbackSessionID && lhs.loadToken == rhs.loadToken &&
-            lhs.localOwnerGeneration == rhs.localOwnerGeneration && lhs.auth == rhs.auth
+            lhs.localOwnerGeneration == rhs.localOwnerGeneration && lhs.auth == rhs.auth && lhs.attachment == rhs.attachment
+    }
+
+    /// An authenticated host notice, an own echo or a control for another episode still
+    /// consumes its ordered slot. It can never mint a playback permit or be applied later.
+    func acknowledge(_ sequence: Int64, owner: UUID) -> Bool {
+        guard var state = playbackState, !state.cancelled, state.localOwnerGeneration == owner,
+              state.lastServerSequence < Int64.max, sequence == state.lastServerSequence + 1,
+              observe(monotonicNow(), state: &state), state.clock.last.map({ $0 < state.leaseDeadline }) == true
+        else { return false }
+        state.lastServerSequence = sequence
+        playbackState = state
+        return true
     }
 
     func admit(_ control: WatchPartyWire.Control, sequence: Int64, current: ApplyContext?,
                currentAuth: @MainActor () -> Auth?) -> AdmittedControl? {
-        guard var state = playbackState, !state.cancelled, let current,
+        guard control.isPlayback, var state = playbackState, !state.cancelled, let current,
               currentAuth() == current.auth,
               current.target.stillOwnsCurrentContext(core: CoreBridge.shared) else { return nil }
         guard let permit = WatchPartyClientAdmissionPolicy.admit(state: &state, sequence: sequence,
@@ -666,6 +706,7 @@ final class WatchPartyClientSession {
         return AdmittedControl(control: control, guardValue: ApplyGuard(
             roomGeneration: permit.roomGeneration, leaderTerm: permit.leaderTerm, sequence: permit.sequence,
             clockEpoch: permit.clockEpoch, localOwnerGeneration: permit.localOwnerGeneration,
+            attachment: current.attachment, deadline: permit.deadline,
             titleToken: current.titleToken, playbackSessionID: current.playbackSessionID,
             loadToken: current.loadToken, target: current.target, auth: current.auth))
     }
@@ -682,14 +723,14 @@ final class WatchPartyClientSession {
               expected.localOwnerGeneration == state.localOwnerGeneration,
               currentAuth() == expected.auth, current.auth == expected.auth,
               current.localOwnerGeneration == expected.localOwnerGeneration,
-              current.titleToken == expected.titleToken,
+              current.attachment == expected.attachment, current.titleToken == expected.titleToken,
               current.playbackSessionID == expected.playbackSessionID,
               current.loadToken == expected.loadToken,
               current.target == expected.target,
               current.target.stillOwnsCurrentContext(core: CoreBridge.shared) else { return false }
         let permit = WatchPartyAdmissionPermit(roomGeneration: expected.roomGeneration,
             leaderTerm: expected.leaderTerm, sequence: expected.sequence, clockEpoch: expected.clockEpoch,
-            localOwnerGeneration: expected.localOwnerGeneration, deadline: state.leaseDeadline)
+            localOwnerGeneration: expected.localOwnerGeneration, deadline: expected.deadline)
         guard WatchPartyClientAdmissionPolicy.consume(permit, state: &state,
             currentOwner: current.localOwnerGeneration, now: monotonicNow()) else {
             playbackState = state
@@ -913,7 +954,8 @@ final class WatchPartyClientSession {
 
     private func send<T: Encodable>(_ value: T, to expectedSocket: any WatchPartySessionSocket,
                                     generation: UUID, reservationID: UUID? = nil,
-                                    reserving: Bool = false, publishing: Bool = false) async throws {
+                                    reserving: Bool = false, publishing: Bool = false,
+                     prepare: (@MainActor () throws -> Data)? = nil) async throws {
         guard isCurrent(generation), socket === expectedSocket, !Task.isCancelled else { throw Failure.expired }
         let data = try JSONEncoder().encode(value)
         guard data.count <= 12_000 else { throw Failure.malformed }
@@ -923,13 +965,15 @@ final class WatchPartyClientSession {
             try Task.checkCancellation()
             guard let self, self.isCurrent(generation), self.socket === expectedSocket else { throw Failure.expired }
             if let reservationID, self.reservationGeneration != reservationID { throw Failure.reservationRetired }
+            let payload = try prepare?() ?? data
+            guard payload.count <= 12_000 else { throw Failure.malformed }
             if reserving { self.reserveWasSent = true }
             if publishing, var pending = self.pendingPublication,
                pending.reservationID == reservationID {
                 pending.sent = true
                 self.pendingPublication = pending
             }
-            try await expectedSocket.send(.data(data))
+            try await expectedSocket.send(.data(payload))
             guard self.isCurrent(generation), self.socket === expectedSocket, !Task.isCancelled else { throw Failure.expired }
             if let reservationID, self.reservationGeneration != reservationID { throw Failure.reservationRetired }
         }
@@ -1466,12 +1510,7 @@ final class WatchPartyClientSession {
     /// both devices) into the shared wire's strict URL-safe token. Hash exact UTF-8
     /// bytes with a domain separator; no title name, URL, stream, or addon is sent.
     static func canonicalTitleToken(forPlaybackVideoID value: String) -> String? {
-        guard !value.isEmpty, value.utf8.count <= 512 else { return nil }
-        let input = Data("vortx/watch-party/title/v1\n".utf8) + Data(value.utf8)
-        let digest = Data(SHA256.hash(data: input))
-        let token = digest.base64EncodedString().replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-        return WatchPartyWire.canonicalTitleToken(token)
+        WatchPartyWire.playbackToken(value)
     }
 
     private static func newRoomKey() throws -> Data {

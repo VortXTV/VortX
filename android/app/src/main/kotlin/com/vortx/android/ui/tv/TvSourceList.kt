@@ -45,6 +45,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.key
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onClick
 import com.vortx.android.ui.components.sourceRowSpokenLabel
@@ -244,18 +246,30 @@ private fun TvSourceListContent(
     val allCollapsed = remember { mutableStateOf(emptySet<String>()) }
     val serverCollapsed = remember(quickFilterScope) { mutableStateOf(emptySet<String>()) }
     var collapsed by if (serverOnly) serverCollapsed else allCollapsed
-    var renderLimit by remember { mutableStateOf(TV_SOURCE_WINDOW_INITIAL) }
+    var renderLimit by remember(quickFilterScope, quickFilters, serverOnly, library?.filter?.isFiltering) {
+        mutableStateOf(TV_SOURCE_WINDOW_INITIAL)
+    }
     var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
         mutableStateOf<SourceMenuTarget<String>?>(null)
     }
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+    val searchFocus = remember { FocusRequester() }
+    val scrollScope = rememberCoroutineScope()
+    val backToTop by remember(listState) {
+        androidx.compose.runtime.derivedStateOf { listState.firstVisibleItemIndex > 1 }
+    }
+    fun returnToControls() {
+        jumpLease = null
+        runCatching { searchFocus.requestFocus() }
+        scrollScope.launch { listState.scrollToItem(0) }
+    }
     // Compact source rows (Sources settings, Display), read live like the phone list so returning from
     // Settings shows the new density at once.
     val displayPrefs = SourcePreferencesStore(LocalContext.current.applicationContext)
     val compactRows = displayPrefs.compactStreamLabels
-    val groupKeys = groups.mapIndexed { index, group -> tvSourceGroupKey(group, index) }
+    val groupKeys = tvSourceGroupKeys(facetGroups)
     val groupFocus = remember(groupKeys) { groupKeys.associateWith { FocusRequester() } }
     fun acceptFocus() { focusRevision++ }
     // A new search shows the list from its top, like a chip change: no stale jump or open pin menu survives it.
@@ -303,9 +317,8 @@ private fun TvSourceListContent(
     val preview = remember(firstRow, reading) { firstRow?.let { it to StreamRanking.badgeFacts(it.source, reading) } }
     SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = preview?.second)
     val expandableTotal = facetGroups.mapIndexed { index, group ->
-        if (tvSourceGroupKey(group, index) in collapsed) 0 else group.streams.size
+        if (groupKeys[index] in collapsed) 0 else group.streams.size
     }.sum()
-    val hasMore = shownRows < expandableTotal
     val prefixCount = 1 + (if (!serverOnly && best != null) 1 else 0) + (if (failure != null) 1 else 0) + (if (downloadNotice != null) 1 else 0)
     LaunchedEffect(jumpRevision, groupKeys) {
         val lease = jumpLease ?: return@LaunchedEffect
@@ -334,8 +347,9 @@ private fun TvSourceListContent(
                 query = quickFilters.search,
                 onChange = ::changeSearch,
                 clearIcon = false,
-                modifier = Modifier.width(TV_SOURCE_SEARCH_WIDTH),
+                modifier = Modifier.weight(1f).focusRequester(searchFocus),
             )
+            if (backToTop) TvFilterChip("Back to top", selected = false, onClick = ::returnToControls)
             if (quickFilters.search.text.isNotEmpty()) {
                 TvFilterChip(
                     label = stringResource(R.string.source_search_clear),
@@ -392,7 +406,7 @@ private fun TvSourceListContent(
         }
         Text(
             text = (if (serverOnly) "Server copies" else "List filters") +
-                " · $facetCount of $total sources. Range/codec are provider-reported; " +
+                " · $facetCount of $total sources · $shownRows of $expandableTotal shown. Range/codec are provider-reported; " +
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
@@ -431,14 +445,15 @@ private fun TvSourceListContent(
             entryNoun = entryNoun,
             pinMenuFor = pinMenuFor,
             groupFocus = groupFocus,
-            hasMore = hasMore,
-            remainingRows = expandableTotal - shownRows,
             compactRows = compactRows,
             onToggle = { entry ->
                 collapsed = if (entry.collapsed) collapsed - entry.key else collapsed + entry.key
             },
             onPinMenuChange = { pinMenuFor = it },
-            onShowMore = { renderLimit += TV_SOURCE_WINDOW_STEP },
+            onShowMore = { renderLimit = renderLimit.expand(it.page) },
+            onBackToTop = ::returnToControls,
+            prefixCount = prefixCount,
+            currentFocusRevision = { focusRevision },
             onFocused = ::acceptFocus,
             onPlay = onPlay,
             onPlayWithEngine = onPlayWithEngine,
@@ -460,13 +475,14 @@ private fun TvSourceSectionTabs(
     onJump: (String?) -> Unit,
     onFocused: () -> Unit,
 ) {
+    val keys = tvSourceGroupKeys(groups)
     LazyRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
         item(key = "sources-all") {
             TvFilterChip("All ($total)", jumpGroupKey == null, onClick = { onJump(null) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() })
         }
-        itemsIndexed(groups, key = { index, group -> tvSourceGroupKey(group, index) }) { index, group ->
+        itemsIndexed(groups, key = { index, _ -> keys[index] }) { index, group ->
             if (serverOnly && group.streams.isEmpty()) return@itemsIndexed
-            val key = tvSourceGroupKey(group, index)
+            val key = keys[index]
             TvFilterChip(
                 label = "${group.addon} (${group.streams.size})",
                 selected = jumpGroupKey == key,
@@ -494,12 +510,13 @@ private fun TvSourceResultsList(
     entryNoun: String,
     pinMenuFor: SourceMenuTarget<String>?,
     groupFocus: Map<String, FocusRequester>,
-    hasMore: Boolean,
-    remainingRows: Int,
     compactRows: Boolean,
     onToggle: (TvSourceItem.Header) -> Unit,
     onPinMenuChange: (SourceMenuTarget<String>?) -> Unit,
-    onShowMore: () -> Unit,
+    onShowMore: (TvSourceItem.More) -> Unit,
+    onBackToTop: () -> Unit,
+    prefixCount: Int,
+    currentFocusRevision: () -> Long,
     onFocused: () -> Unit,
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
@@ -522,6 +539,22 @@ private fun TvSourceResultsList(
     }
     val pressed: (String, StreamSource) -> Unit = { row, source ->
         torBoxRelease(source)?.let { waitAnchor = TvTorBoxWaitAnchor(row, it) }
+    }
+    val revealFocus = remember { FocusRequester() }
+    var reveal by remember { mutableStateOf<Triple<Int, String, Long>?>(null) }
+    LaunchedEffect(reveal, items) {
+        val lease = reveal ?: return@LaunchedEffect
+        val (index, key, revision) = lease
+        fun current() = reveal === lease && revision == currentFocusRevision() &&
+            (items.getOrNull(index) as? TvSourceItem.Row)?.groupKey == key
+        if (current()) {
+            listState.scrollToItem(prefixCount + index)
+            if (current()) {
+                withFrameNanos { }
+                if (current()) runCatching { revealFocus.requestFocus() }
+            }
+        }
+        if (reveal === lease) reveal = null
     }
     LazyColumn(
         modifier = modifier,
@@ -577,11 +610,23 @@ private fun TvSourceResultsList(
                         .onFocusChanged { if (it.isFocused) onFocused() },
                     onToggle = { onToggle(entry) },
                 )
+                is TvSourceItem.More -> Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+                    Text("${entry.page.shown} of ${entry.page.total} shown · ${entry.page.remaining} left",
+                        style = VortXTheme.type.label.copy(color = colors.textSecondary))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                        TvFilterChip(label = "Show more", selected = false,
+                            onClick = { reveal = Triple(i, entry.key, currentFocusRevision()); onShowMore(entry) },
+                            modifier = Modifier.weight(1f, fill = false).onFocusChanged { if (it.isFocused) onFocused() })
+                        TvFilterChip("Back to top", selected = false, onClick = onBackToTop,
+                            modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() })
+                    }
+                }
                 is TvSourceItem.Row -> {
                     val menuKey = tvSourceRowId(entry)
                     val pinned = pin.resolved
                         ?.let { SourcePinStore.matches(entry.source, entry.addon, it) } == true
-                    Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
+                    Column(modifier = if (reveal?.first == i && reveal?.second == entry.groupKey) Modifier.focusRequester(revealFocus) else Modifier,
+                        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(
                             source = entry.source,
                             previewFacts = preview?.takeIf { it.first == entry }?.second,
@@ -610,14 +655,9 @@ private fun TvSourceResultsList(
             }
         }
 
-        if (hasMore) {
-            item(key = "sources-show-more") {
-                TvFilterChip(
-                    label = "Show more · $remainingRows more",
-                    selected = false,
-                    onClick = onShowMore,
-                    modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() },
-                )
+        if (items.size > 5 && items.lastOrNull() !is TvSourceItem.More) {
+            item(key = "sources-back-to-top") {
+                TvFilterChip("Back to top", selected = false, onClick = onBackToTop)
             }
         }
     }
@@ -1226,13 +1266,13 @@ private fun tvSortedStreamsInGroup(streams: List<StreamSource>, sort: String): L
 /// id can never collide, header vs row disambiguated by kind.
 private fun tvSourceItemKey(index: Int, item: TvSourceItem): String = when (item) {
     is TvSourceItem.Header -> "h-${item.key}"
+    is TvSourceItem.More -> "more-$index"
     is TvSourceItem.Row -> "r-${item.groupKey}-$index-${item.source.id}"
 }
 
 /// The sort ids/labels, the SAME lowercase persistence keys the phone `defaultSourceSort` stores, so the TV
 /// list opens the way the user last left it and a change written here is read back on the phone.
 /// The search field's width on a 10-foot screen: room for a few words without crowding the Clear search chip.
-private val TV_SOURCE_SEARCH_WIDTH = 480.dp
 
 private val TV_SOURCE_SORT_OPTIONS: List<Pair<String, String>> = listOf(
     "best" to "Best",
@@ -1243,5 +1283,4 @@ private val TV_SOURCE_SORT_OPTIONS: List<Pair<String, String>> = listOf(
 /// The render window for the grouped source list: how many rows are built up front and the step "Show more"
 /// grows it by, the couch analogue of the phone SOURCE_WINDOW_* / Apple's `sourceWindowStep`. Bounded so a
 /// title returning thousands of sources never instantiates them all at once.
-private const val TV_SOURCE_WINDOW_INITIAL = 40
-private const val TV_SOURCE_WINDOW_STEP = 40
+private val TV_SOURCE_WINDOW_INITIAL = com.vortx.android.sources.SourcePages(initial = 40, step = 40)

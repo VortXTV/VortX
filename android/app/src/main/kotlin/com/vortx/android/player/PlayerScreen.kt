@@ -97,6 +97,10 @@ import com.vortx.android.party.WatchPartyChat
 import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.party.WatchPartyOwnerStamp
 import com.vortx.android.party.WatchPartyPanel
+import com.vortx.android.party.WatchPartyPlayer
+import com.vortx.android.party.WatchPartyRoom
+import com.vortx.android.party.WatchPartyWaiting
+import com.vortx.android.party.partyProfileLifetime
 import com.vortx.android.party.phoneSeekTarget
 import com.vortx.android.party.WatchPartyWire
 import com.vortx.android.party.partyPlaybackLabel
@@ -240,6 +244,8 @@ fun PlayerScreen(
     /// hidden. Picking one switches in place via [onSwitchEpisode].
     episodeOptions: List<Episode> = emptyList(),
     currentSource: StreamSource? = null,
+    watchPartyRoom: WatchPartyRoom? = null,
+    partySource: (Playable) -> StreamSource? = { null },
     /// Resolve a replacement without tearing down the healthy engine. Resolution is side-effect-free; the
     /// returned commit seam runs only after this host accepts the exact session/request authority.
     onSwitchSource: (suspend (source: StreamSource, playAdmission: (() -> Boolean)?, automatic: Boolean) -> Result<PlayerSourceSwitchResolution>)? = null,
@@ -377,6 +383,11 @@ fun PlayerScreen(
     var sourceSwitchState by switchHost
     val currentPlayable = sourceSwitchState.playable
     val playbackSessionKey = sourceSwitchState.sessionKey
+    val partyVideoId = currentPlayable.playbackContext?.videoId ?: currentPlayable.watchPartyVideoId
+    val partyTitleToken = remember(partyVideoId) { partyVideoId?.let(WatchPartyWire::titleToken) }
+    val partyPlayback = !currentPlayable.isTrailer && !currentPlayable.isLive &&
+        currentPlayable.downloadedPlaybackAdmission == null && partyTitleToken != null
+    fun partyFollower() = partyPlayback && watchPartyRoom?.session?.state?.value?.followingHost == true
     // Source/episode replacements are still the same viewing session. Keep the viewer's explicit
     // play/pause decision across their accepted revision; otherwise a paused viewer selecting a new
     // source gets a fresh default-"play" controller and the replacement starts unexpectedly.
@@ -385,6 +396,7 @@ fun PlayerScreen(
         val pauseInBackground = !KeepPlayingBackgroundSetting.isEnabled(context)
         PlaybackIntentController(
             PlaybackIntentState(
+                userWantsPlay = !partyFollower(),
                 blockers = if (background && pauseInBackground) {
                     setOf(PlaybackBlocker.BACKGROUND)
                 } else {
@@ -401,7 +413,7 @@ fun PlayerScreen(
     // above. Initial playback is harmless (the controller starts non-terminal); failed sources remain
     // terminal until an accepted replacement changes [playbackSessionKey].
     LaunchedEffect(playbackSessionKey) {
-        playbackIntent.beginReplacementSource()
+        playbackIntent.beginReplacementSource(followingHost = partyFollower())
     }
     // Focus ownership exists before any engine construction, load, or bind. It is source-session scoped,
     // so an mpv -> Media3 replacement inherits the same blocker and never opens an unowned playback gap.
@@ -717,6 +729,9 @@ fun PlayerScreen(
             })
     }
     LaunchedEffect(playbackSessionKey, forceExoPlayer, enginePreference) {
+        // A follower must be paused before even the first bind. No permanent room blocker
+        // is installed here; a fresh host command (or a local Play after leaving) can resume.
+        if (partyFollower()) playbackIntent.userPause()
         val original = originalPlaybackOwner
         val needsDownloadAdmission = currentPlayable.downloadedPlaybackAdmission != null && !downloadedFileMounted
         fun downloadAdmissionCurrent() = !needsDownloadAdmission || isDownloadedPlaybackAdmissionCurrent(currentPlayable)
@@ -1564,19 +1579,18 @@ fun PlayerScreen(
         }
     }
 
-    // One room is owned by the actual mounted engine/source and permanent account/profile lifetime.
+    // The shell retains the room. Only this exact engine and source revision may control playback.
     // Android has no activeLoadToken: this uses the real engine identity + source session/revision.
     val partyGeneration = remember(engine, playbackSessionKey, sourceSwitchState.revision) {
         java.util.UUID.randomUUID().toString()
     }
-    val partyVideoId = currentPlayable.playbackContext?.videoId ?: currentPlayable.watchPartyVideoId
-    val partyTitleToken = remember(partyVideoId) { partyVideoId?.let(WatchPartyWire::titleToken) }
     val currentPartyOwner by rememberUpdatedState(newValue = {
         val auth = if (WatchPartyBeta.allowed(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, RemoteConfig::isFeatureOn))
             subtitleSyncManager?.captureWatchPartyAuth() else null
         val lifetime = auth?.let { partyProfileLifetime(it.accountId, it.profileId) }
         if (auth == null || lifetime == null || partyTitleToken == null ||
-            currentPlayable.isTrailer || currentPlayable.isLive ||
+            currentPlayable.isTrailer || currentPlayable.isLive || currentPlayable.downloadedPlaybackAdmission != null ||
+            !currentPlayable.providerIsCurrent() || currentPlayable.serverAccessEnded() ||
             playerExitRequested || castOwned || sourceSwitchState.isSwitching || effectiveError ||
             speed != 1.0f || engine.state.value.durationMs <= 0L || engine.state.value.hasEnded || engine.state.value.hasError ||
             !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
@@ -1615,7 +1629,8 @@ fun PlayerScreen(
         if (current == null || state.durationMs <= 0L || state.hasEnded || state.hasError) null
         else WatchPartyWire.Control(
             if (state.isPaused || state.isBuffering || !playbackIntent.snapshot().shouldPlay) "pause" else "play",
-            current.titleToken, state.positionMs.coerceIn(0L, 86_400_000L))
+            current.titleToken, state.positionMs.coerceIn(0L, 86_400_000L),
+            watchPartyRoom?.playbackSelection(currentPlayable.playbackContext, partySource(currentPlayable)))
     })
     // A TV entering through a secondary player route still has a read-only chat role.
     val television = remember(context, isTvPlayer) {
@@ -1664,14 +1679,18 @@ fun PlayerScreen(
                 }
         },
     )
-    val partySession = remember(engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
-        subtitleSyncManager?.let { manager -> WatchPartyClientSession(manager,
-            hosts = subtitleApplication.watchPartyHosts,
-            currentOwner = { currentPartyOwner() },
+    val partySession = watchPartyRoom?.session
+    val partyPlayer = remember(partyGeneration, partySession, playbackIntent) {
+        WatchPartyPlayer(
+            owner = { currentPartyOwner() },
+            snapshot = { captureCurrentPartyLeaderControl() },
             apply = { control, permit, policy -> applyPartyControl(control, permit, policy) },
-            currentLeaderControl = { captureCurrentPartyLeaderControl() },
-            chatAccess = { currentChatAccess(it) },
-            phoneControl = { original, command -> applyPhoneCommand(original, command) }) }
+            phone = { original, command -> applyPhoneCommand(original, command) },
+            waiting = { waiting ->
+                if (waiting) playbackIntent.userPause()
+                playbackIntent.setBlocked(PlaybackBlocker.WATCH_PARTY, waiting)
+            },
+        )
     }
     // Preserve the timer across engine changes. Revoke a follower even when it is already paused,
     // before a host heartbeat can resume it. End-of-episode sleep remains at the end-of-stream gate.
@@ -1704,25 +1723,9 @@ fun PlayerScreen(
             runCatching { partyButtonFocus.requestFocus() }
         }
     }
-    DisposableEffect(partySession, partyPublisher) {
-        val publish: (String, Long) -> Unit = { action, position -> partySession?.publish(action, position) }
-        partyPublisher.set(publish)
-        onDispose {
-            partyPublisher.compareAndSet(publish, null)
-            partySession?.close()
-        }
-    }
-    // Small leader snapshots reconcile a host's automatic skip without publishing source/end-of-file
-    // transitions or watched/next-episode mutations. Guests never echo received commands back.
-    LaunchedEffect(partySession, engine) {
-        while (true) {
-            delay(5000)
-            val state = engine.state.value
-            if (currentPartyOwner() != null && state.durationMs > 0L && !state.isBuffering && !state.hasEnded) {
-                partySession?.publish(if (state.isPaused || !playbackIntent.snapshot().shouldPlay) "pause" else "play", state.positionMs)
-            }
-        }
-    }
+    BindWatchPartyPlayer(partySession, partyPlayer, partyPublisher,
+        enabled = partyPlayback,
+        switching = sourceSwitchState.isSwitching || playerExitRequested || effectiveError || castOwned)
 
     // PICTURE-IN-PICTURE (issue #77). The handle keeps the hosting activity's PiP params live
     // (aspect ratio from the real video size, auto-enter armed only while actually rolling, the
@@ -3871,6 +3874,7 @@ fun PlayerScreen(
                     !playerSourceIsCurrent(source, sourceSwitchState.currentSource)
                 ) {
                     cancelAddonSubtitlePreparation()
+                    watchPartyRoom?.markManual(partyVideoId)
                     val replacement = requestPlayerSourceSwitch(sourceSwitchState, source, sourceSwitchCoordinator)
                     if (replacement !== sourceSwitchState) {
                         sourceTerminalFence.reopenManualRetry(sourceSwitchState.revision)
@@ -4108,10 +4112,23 @@ fun PlayerScreen(
         // The chooser is a dialog the cast button opens. The overlay takes over the surface while a receiver
         // is connected (the local video is paused underneath), naming the device and hosting the cast
         // transport (play/pause, +/-10s, seek, stop). Withheld in PiP, where the tiny window is video-only.
+        if (partyPlayback && !partyPanelOpen && !controlsLocked && !pip.isInPip && !stillWatchingPrompt &&
+            !sourceSwitchState.isSwitching && controlSheet.value == ControlSheet.NONE && currentPartyOwner() != null) {
+            WatchPartyWaiting(partySession, partyTitleToken) {
+                currentPartyOwner()?.let { showControls(); partyPanelOwner = it }
+            }
+        }
         if (partyPanelOpen && partyPanelOwner == partyEntryOwner && partySession != null && !pip.isInPip) {
             val localVideo = currentPlayable.playbackContext?.let { partyPlaybackLabel(it.title, it.season, it.episode) }
                 ?: currentPlayable.mediaRef.let { partyPlaybackLabel(it?.title, it?.season, it?.episode) }
-            WatchPartyPanel(partySession, localVideo) {
+            WatchPartyPanel(partySession, localVideo, room = watchPartyRoom, chooseLocalSource = {
+                if (partyTitleToken == partySession.presence.value.mediaId && currentOnSwitchSource != null &&
+                    sourceOptions.isNotEmpty()) {
+                    watchPartyRoom?.markManual(partyVideoId)
+                    controlSheet.value = ControlSheet.SOURCES
+                    true
+                } else false
+            }, exitForTitle = ::exitPlayer) {
                 partyPanelOwner = null
                 showControls()
                 restorePartyFocus = isTvPlayer
@@ -4180,15 +4197,31 @@ fun PlayerScreen(
     }
 }
 
-/** PIN re-selection, profile switches and Kids profiles must all revoke a pending or connected party. */
-private fun partyProfileLifetime(account: String, profile: String): Any? {
-    val store = com.vortx.android.profile.ProfileStore.sharedOrNull() ?: return null
-    val roster = store.pickerRoster.value ?: return null
-    val active = store.active ?: return null
-    if (active.isKids || active.id != profile || roster.activeID != active.id ||
-        roster.account.id != account || roster.profiles !== store.profiles ||
-        roster.needsSelection || store.needsPicker) return null
-    return store.preparedPlaybackAccess
+/** Key the publisher to its actual mount. A retired callback cannot target the next episode. */
+@Composable
+private fun BindWatchPartyPlayer(
+    session: WatchPartyClientSession?, player: WatchPartyPlayer,
+    publisher: java.util.concurrent.atomic.AtomicReference<((String, Long) -> Unit)?>,
+    enabled: Boolean, switching: Boolean,
+) {
+    if (session == null || !enabled || switching) return
+    DisposableEffect(session, player, publisher) {
+        session.attach(player)
+        val publish: (String, Long) -> Unit = { action, position -> session.publish(action, position, player) }
+        publisher.set(publish)
+        onDispose {
+            publisher.compareAndSet(publish, null)
+            session.detach(player)
+        }
+    }
+    LaunchedEffect(session, player) {
+        while (true) {
+            delay(5_000)
+            if (!session.state.value.leader) continue
+            val state = player.snapshot() ?: continue
+            session.publish(state.action, state.positionMs, player)
+        }
+    }
 }
 
 // Neither adjustment is a saved preference. A retired engine or menu must never edit its successor.

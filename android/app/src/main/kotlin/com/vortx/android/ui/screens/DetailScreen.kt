@@ -235,6 +235,8 @@ fun DetailScreen(
     onQueueAdd: (MetaDetail, Episode?, Boolean) -> Unit = { _, _, _ -> },
     onShowQueue: (() -> Unit)? = null,
     onQueueInteraction: () -> Boolean = onAutoWatchCancelled,
+    partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
+    onPartyTitle: ((MetaItem) -> Unit)? = null,
 ) {
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
@@ -349,6 +351,11 @@ fun DetailScreen(
     // Both are plain overlay state on this screen, so no top-level route is added and neither wave collides.
     var personTarget by remember { mutableStateOf<PersonSeed?>(null) }
     var titleTarget by remember { mutableStateOf<MetaItem?>(null) }
+    fun openNested(item: MetaItem) {
+        // An active party needs the shell's exact title, metadata and accepted-source owner.
+        if (onPartyTitle != null && partyRoom?.session?.activeRoom() == true) onPartyTitle(item)
+        else titleTarget = item
+    }
 
     // Nested title detail (opened from a Person page's filmography grid): a full DetailScreen for the
     // tapped title, built off the Application's shared repository so it reuses the exact detail flow
@@ -398,7 +405,7 @@ fun DetailScreen(
             onOpenTitle = { item ->
                 if (onQueueInteraction()) {
                     viewModel.clearRandomEpisodePick()
-                    titleTarget = item
+                    openNested(item)
                 }
             },
             modifier = modifier,
@@ -575,7 +582,7 @@ fun DetailScreen(
             relatedLookupJob?.cancel()
             relatedLookupJob = scope.launch {
                 val resolved = resolveRelatedDetailTitle(item)
-                if (relatedLookupFence.accepts(generation)) titleTarget = resolved
+                if (relatedLookupFence.accepts(generation)) openNested(resolved)
             }
         }
     }
@@ -606,6 +613,7 @@ fun DetailScreen(
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
         if (onReady != null && beginDetailInteraction()) {
+            partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
             val episodeTitle = downloadDetail?.videos?.firstOrNull {
@@ -623,7 +631,10 @@ fun DetailScreen(
         action()
     }
     val beginManualPlayback: (() -> Unit) -> Unit = { action ->
-        if (onAutoWatchCancelled()) beginPlayback(action)
+        if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
+            beginPlayback(action)
+        }
     }
     val beginUnqueuedPlayback: (() -> Unit) -> Unit = { action ->
         // A preview or an explicitly different episode must not acknowledge the original queue target.
@@ -632,6 +643,7 @@ fun DetailScreen(
     val beginPlaybackWithEngine: (PlayerEngineRouter.Override, () -> Unit) -> Unit = { engine, action ->
         downloadLaunch?.cancel()
         if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
             pendingLaunchEnginePreference = engine
             action()
         }
@@ -657,6 +669,12 @@ fun DetailScreen(
     val resolving = playback is Playback.Resolving
     var sourcesOpen by remember { mutableStateOf(false) }
     val detailListState = rememberLazyListState()
+    val scrolledSources by remember(detailListState) {
+        androidx.compose.runtime.derivedStateOf {
+            detailListState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "detail-source-controls" }
+                ?.takeIf { it.offset < -detailListState.layoutInfo.viewportSize.height / 3 }?.index
+        }
+    }
     val currentDetail = (metaState as? UiState.Success)?.data
     val pickerState = rememberSourcePicker(viewModel, currentDetail, selectedEpisodeId, streamsState)
     val hasServerCopies = remember(pickerState) {
@@ -780,6 +798,11 @@ fun DetailScreen(
                     viewModel.bestSource()?.let(torrentLabel)?.let { route ->
                         Text(route, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
                     }
+                    com.vortx.android.party.WatchPartyDetailActions(
+                        partyRoom, viewModel, m.data, selectedEpisodeId, beginUnqueuedPlayback,
+                        choose = { if (onQueueInteraction()) sourcesOpen = true },
+                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
+                    )
                     if (m.data.type == MediaType.SERIES) {
                         RandomEpisodePickControls(
                             state = randomEpisodePick,
@@ -871,7 +894,7 @@ fun DetailScreen(
                     }
                 }
                 if (sourcesOpen) {
-                    item {
+                    item(key = "detail-source-controls") {
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                             SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready) {
                                 SourcesSection(
@@ -1134,6 +1157,16 @@ fun DetailScreen(
                 }
                 item { Spacer(Modifier.height(VortXTheme.spacing.xl)) }
             }
+        }
+        if (sourcesOpen) scrolledSources?.let { index ->
+            Chip("Back to top", selected = false, onClick = {
+                scope.launch {
+                    val controls = detailListState.layoutInfo.visibleItemsInfo.firstOrNull {
+                        it.index == index && it.key == "detail-source-controls"
+                    } ?: return@launch
+                    detailListState.scrollToItem(controls.index, -detailListState.layoutInfo.viewportSize.height / 8)
+                }
+            }, modifier = Modifier.align(Alignment.BottomEnd).padding(VortXTheme.spacing.edge))
         }
         BackChip(onBack = onBack, modifier = Modifier.align(Alignment.TopStart))
         // DET share overflow: a top-right glass overflow disc (matching the Back chip glass) hosting Share,
@@ -2404,7 +2437,6 @@ private fun SourcesSection(
     val allCollapsed = remember { mutableStateOf(emptySet<String>()) }
     val serverCollapsed = remember(quickFilterScope) { mutableStateOf(emptySet<String>()) }
     var collapsed by if (serverOnly) serverCollapsed else allCollapsed
-    var renderLimit by remember { mutableStateOf(SOURCE_WINDOW_INITIAL) }
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
     var audioOpen by remember { mutableStateOf(false) }
@@ -2441,6 +2473,8 @@ private fun SourcesSection(
                 val listed = if (serverOnly) copies else matches
                 val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
                 val facetGroups = library?.filter?.displayed(listed) ?: listed
+                var renderLimit by remember(quickFilterScope, effectiveSourceFilter, quickFilters, serverOnly,
+                    library?.filter?.isFiltering) { mutableStateOf(SOURCE_WINDOW_INITIAL) }
                 var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
                     mutableStateOf<SourceMenuTarget<Pair<String, String>>?>(null)
                 }
@@ -2665,7 +2699,7 @@ private fun SourcesSection(
                 // grows it. Collapsed groups emit a header only and spend no budget (Apple's `windowedPlan`).
                 // Groups + streams are already ranked best-first by the assembly; sort reorders WITHIN a group.
                 val filtered = facetGroups
-                var budget = renderLimit
+                val pages = renderLimit.cursor()
                 var shownRows = 0
                 val reading = StreamRanking.reading()
                 val useAddonOrder = displayPrefs.useAddonOrder || reading.useAddonOrder
@@ -2687,11 +2721,11 @@ private fun SourcesSection(
                         },
                         modifier = sourceAnchor?.let { Modifier.bringIntoViewRequester(it) } ?: Modifier,
                     )
-                    if (!isCollapsed && budget > 0) {
+                    val page = pages.page(group, isCollapsed)
+                    if (!isCollapsed && page.shown > 0) {
                         val sorted = sortedStreamsInGroup(group.streams, sort)
                             .let { animeOrder?.order(it, sort, pin.resolved != null, useAddonOrder) ?: it }
-                        val take = minOf(sorted.size, budget)
-                        budget -= take
+                        val take = page.shown
                         shownRows += take
                         sorted.take(take).forEach { source ->
                             val facts = remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
@@ -2722,18 +2756,12 @@ private fun SourcesSection(
                             SourceTorBoxWait(source, torBoxWaits) { onPlay(source) }
                         }
                     }
+                    if (!isCollapsed && page.remaining > 0) {
+                        Chip(label = page.label, selected = false, leadingIcon = VortXIcons.chevronDown,
+                            onClick = { renderLimit = renderLimit.expand(page) })
+                    }
                 }
                 SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = previewFacts)
-                // "Show more · N more" when the window hides rows in the currently-expanded, filtered groups.
-                val expandableTotal = filtered.filter { it.sourceInstanceId !in collapsed }.sumOf { it.streams.size }
-                if (shownRows < expandableTotal) {
-                    Chip(
-                        label = "Show more · ${expandableTotal - shownRows} more",
-                        selected = false,
-                        leadingIcon = VortXIcons.chevronDown,
-                        onClick = { renderLimit += SOURCE_WINDOW_STEP },
-                    )
-                }
             }
         }
     }
@@ -2742,8 +2770,7 @@ private fun SourcesSection(
 /// The render window for the DET-2 grouped source list: how many rows are built up front, and the step
 /// "Show more" grows it by. Bounded so a title returning thousands of sources never instantiates them all
 /// at once (the Compose analogue of the tvOS OOM guard behind Apple's LazyVStack window).
-private const val SOURCE_WINDOW_INITIAL = 60
-private const val SOURCE_WINDOW_STEP = 60
+private val SOURCE_WINDOW_INITIAL = com.vortx.android.sources.SourcePages(initial = 60, step = 60)
 
 /// Streams inside one add-on group, ordered by the chosen sort: Best leaves the engine ranking intact;
 /// Size and Seeders sort descending WITHIN the group (unknown values sink, sizeForSort 0 / seedersForSort

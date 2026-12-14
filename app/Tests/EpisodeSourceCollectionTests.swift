@@ -268,6 +268,14 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(inventory.sources(for: "other").map(\.name) == ["all"], "explicit empty resource prefix overrides manifest constraint")
         check(inventory.providers(seriesID: "tt123", videoID: "tt123:1:8").map(\.source.name)
             == ["first", "override", "inherit", "meta", "all"], "metadata capability joins registry order without weakening stream-only eligibility")
+        let movie = inventory.providers(seriesID: nil, videoID: "tt123", mediaType: "movie")
+        check(movie.map(\.source.name) == ["movie"] && movie.first?.metadataID == nil,
+              "movie lookup honors resource overrides without borrowing series-only providers")
+        check(EpisodeSourceCollection.resourceURL(base: movie[0].source.base, resource: "stream", id: "tt123", mediaType: "movie")?.path == "/movies/stream/movie/tt123.json",
+              "the read-only movie lookup uses the installed movie endpoint")
+        check(inventory.providers(seriesID: nil, videoID: "tt123", mediaType: "../series").isEmpty &&
+              EpisodeSourceCollection.resourceURL(base: movie[0].source.base, resource: "stream", id: "tt123", mediaType: "../movie") == nil,
+              "a peer cannot choose a resource type or path")
         let url = EpisodeSourceCollection.resourceURL(base: inventory.sources(for: "tt123")[0].base, episodeID: "tt123:1:8/a?b")!
         check(url.query == "key=fixture" && url.absoluteString.contains("/config/stream/series/tt123:1:8%2Fa%3Fb.json?"), "configured query and path survive exact episode segment escaping")
         await metadataFixtures(check)

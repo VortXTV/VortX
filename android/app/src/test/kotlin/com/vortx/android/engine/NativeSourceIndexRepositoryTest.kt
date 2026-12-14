@@ -191,6 +191,38 @@ class NativeSourceIndexRepositoryTest {
         update
     }
 
+    @Test fun partyHintsUseAnIsolatedMetadataCheckedBatchWithoutReplacingForegroundSources() = runBlocking {
+        val transport = Transport()
+        val resolved = CopyOnWriteArrayList<StreamSource>()
+        val token = checkNotNull(com.vortx.android.party.WatchPartyWire.titleToken(episode.id))
+        val target = com.vortx.android.party.PartyTarget(MediaType.SERIES, "tt123456", token, episode)
+        val expected = com.vortx.android.party.WatchPartySourceMatch.token(token, "0123456789abcdef",
+            100_000_000L, null, null, null)
+        open(transport).use { session ->
+            val repo = repository(null, { session }, resolved)
+            val active = repo.streams(MediaType.SERIES, "tt123456", episode.id).getOrThrow().ordinary().single()
+            transport.contentOverride = { request, _ ->
+                if (request.getString("resource") == "stream") JSONObject().put("streams", JSONArray().put(
+                    JSONObject().put("url", "https://video.invalid/another.mp4").put("name", "Same release")
+                        .put("behaviorHints", JSONObject().put("videoHash", "0123456789abcdef")
+                            .put("videoSize", 100_000_000L)))) else null
+            }
+            assertEquals(mapOf(checkNotNull(expected) to 1), repo.partySourceHints(target) { true })
+            assertTrue(resolved.isEmpty())
+            val calls = transport.streamCalls.get()
+            assertTrue(runCatching { repo.partySourceHints(target) { false } }.isFailure)
+            assertEquals(calls, transport.streamCalls.get())
+            assertTrue(runCatching { repo.partySourceHints(target.copy(episode = episode.copy(episode = 4))) { true } }.isFailure)
+            assertTrue(repo.resolve(active, episode).isSuccess)
+            assertEquals(1, resolved.size)
+        }
+        open(transport, Runtime(defaultAddons, kids = true)).use { session ->
+            val before = transport.streamCalls.get()
+            assertTrue(runCatching { repository(null, { session }).partySourceHints(target) { true } }.isFailure)
+            assertEquals(before, transport.streamCalls.get())
+        }
+    }
+
     @Test fun externalPoolRowsWithoutPrivateRepositoryBindingCannotResolve() = runBlocking {
         open().use { session ->
             val resolved = CopyOnWriteArrayList<StreamSource>()

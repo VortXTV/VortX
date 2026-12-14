@@ -129,6 +129,113 @@ class WatchPartyClientSessionTest {
         try { body(h) } finally { h.close(); Dispatchers.resetMain() }
     }
 
+    @Test fun lobbyDoesNotGrantPlaybackUntilAnotherFreshPacketMatchesTheCurrentPlayer() = runCase { h ->
+        h.localTitle = WatchPartyWire.LOBBY
+        val socket = h.connect(false, "a".repeat(24))
+        h.enable(socket)
+        val ticket = h.chat().ticket
+        val movie = WatchPartyWire.Selection("movie", "tt1234567", "A movie", "", "", 0, 0)
+        val title = requireNotNull(WatchPartyWire.titleToken(movie.id))
+        fun deliver(seq: Long, control: WatchPartyWire.Control) {
+            val box = WatchPartyWire.seal(control, SessionValues.key, SessionValues.generation, 1, seq)
+            socket.frame(SessionValues.event("sealed", seq, box)); h.pump()
+        }
+        deliver(2, WatchPartyWire.browse)
+        deliver(3, WatchPartyWire.Control("select", title, 0, movie))
+        assertEquals(PartyStage.SELECTING, h.session.presence.value.stage)
+        val play = WatchPartyWire.Control("play", title, 400, movie)
+        deliver(4, play)
+        val positions = mutableListOf<Long>()
+        var waiting = false
+        fun player(video: String): WatchPartyPlayer {
+            val stamp = h.auth.owner().copy(titleToken = video)
+            return WatchPartyPlayer({ stamp }, { null }, { control, permit, policy ->
+                check(policy.consume(permit, stamp, testScheduler.currentTime + 100))
+                positions += control.positionMs
+                true
+            }, { _, _ -> false }, { waiting = it })
+        }
+        val a = player(title)
+        h.session.attach(a)
+        assertTrue(waiting)
+        assertTrue(positions.isEmpty())
+        deliver(5, play.copy(positionMs = 500))
+        assertFalse(waiting)
+        h.session.detach(a)
+        val b = player("A".repeat(43))
+        h.session.attach(b)
+        deliver(6, play)
+        assertTrue(waiting)
+        h.session.attach(a)
+        h.session.detach(b)
+        assertEquals(listOf(500L), positions)
+        deliver(7, play.copy(positionMs = 701))
+        deliver(8, WatchPartyWire.browse)
+        assertTrue(waiting)
+        assertEquals(listOf(500L, 701L), positions)
+        assertEquals(PartyStage.BROWSING, h.session.presence.value.stage)
+        assertSame(ticket, h.chat().ticket)
+        assertEquals(WatchPartyChat.Mode.ON, h.chat().mode)
+        h.auth.profileLifetime = Any()
+        advanceTimeBy(251); h.pump()
+        assertTrue(socket.closed)
+        assertNull(h.session.chat.value)
+    }
+
+    @Test fun unboundEpisodeAndMovieCardsAdvanceSequenceButCannotRenderOrControlThePlayer() = runCase { h ->
+        h.localTitle = WatchPartyWire.LOBBY
+        val socket = h.connect(false, "a".repeat(24))
+        val title = requireNotNull(WatchPartyWire.titleToken("tt1234567:1:2"))
+        var actions = 0
+        var waiting = false
+        h.session.attach(WatchPartyPlayer({ h.auth.owner().copy(titleToken = title) },
+            { null }, { _, _, _ -> actions++; true }, { _, _ -> false }, { waiting = it }))
+        val right = WatchPartyWire.Selection("series", "tt1234567", "A series", "", "/poster.jpg", 1, 2)
+        fun deliver(sequence: Long, action: String, card: WatchPartyWire.Selection) {
+            val box = WatchPartyWire.seal(WatchPartyWire.Control(action, title, 0, card),
+                SessionValues.key, SessionValues.generation, 1, sequence)
+            socket.frame(SessionValues.event("sealed", sequence, box))
+            h.pump()
+        }
+        deliver(2, "select", right.copy(type = "movie", id = "tt1234999", season = 0, episode = 0))
+        assertNull(h.session.presence.value.selection)
+        deliver(3, "play", right.copy(episode = 3))
+        assertNull(h.session.presence.value.selection)
+        assertTrue(waiting)
+        assertEquals(0, actions)
+        deliver(4, "play", right)
+        assertEquals(right, h.session.presence.value.selection)
+        assertEquals(1, actions)
+        assertFalse(waiting)
+        assertFalse(socket.closed)
+    }
+
+    @Test fun hostBrowseLateJoinAndAttachmentChangesResampleASingleOrderedDrain() = runCase { h ->
+        h.localTitle = WatchPartyWire.LOBBY
+        val socket = h.connect(true)
+        socket.frame(SessionValues.event("member-ready", 1)); h.pump()
+        assertEquals(WatchPartyWire.browse, h.acknowledge(socket, 2))
+        val movie = WatchPartyWire.Selection("movie", "tt1234567", "A movie", "", "", 0, 0)
+        val title = requireNotNull(WatchPartyWire.titleToken(movie.id))
+        val select = WatchPartyWire.Control("select", title, 0, movie)
+        assertTrue(h.session.chooseForParty(select))
+        assertEquals(select, h.acknowledge(socket, 3))
+        val stamp = h.auth.owner().copy(titleToken = title)
+        val player = WatchPartyPlayer({ stamp }, { WatchPartyWire.Control("pause", title, 123, movie) },
+            { _, _, _ -> error("A host cannot echo a command") }, { _, _ -> false }, {})
+        h.session.attach(player)
+        h.session.detach(player)
+        assertEquals(WatchPartyWire.browse, h.acknowledge(socket, 4))
+        h.session.attach(player)
+        assertEquals("pause", h.acknowledge(socket, 5).action)
+        socket.frame(SessionValues.event("member-ready", 6)); h.pump()
+        assertEquals(123L, h.acknowledge(socket, 7).positionMs)
+        h.session.detach(player)
+        assertEquals(WatchPartyWire.browse, h.acknowledge(socket, 8))
+        assertFalse(socket.closed)
+        assertEquals(1, h.transport.sockets.size)
+    }
+
     @Test fun failedOrRevokedReadinessNeverSendsAccountOrRoomData() = runCase { h ->
         val draft = h.session.InviteDraft()
         assertTrue(draft.available())

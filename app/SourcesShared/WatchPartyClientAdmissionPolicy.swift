@@ -25,8 +25,9 @@ struct WatchPartyClientState {
     var clock: WatchPartyMonotonicClock
     let localOwnerGeneration: UUID
     var cancelled = false
-    var admittedSequences: Set<Int64> = []
-    var appliedSequences: Set<Int64> = []
+    // Only the latest ordered slot can be applied. A day-long room never needs a growing
+    // history of consumed commands, even if the player attaches hundreds of times.
+    var pendingPermitSequence: Int64?
     var pendingChallenge: WatchPartyPendingChallenge? = nil
 }
 
@@ -95,13 +96,12 @@ enum WatchPartyClientAdmissionPolicy {
               state.roomGeneration == roomGeneration, state.leaderTerm == leaderTerm,
               state.lastServerSequence < Int64.max,
               sequence == state.lastServerSequence + 1,
-              !state.admittedSequences.contains(sequence),
               admitsTitle(controlToken: controlToken, currentToken: currentToken) else {
             if state.clock.invalid { state.cancelled = true }
             return nil
         }
         state.lastServerSequence = sequence
-        state.admittedSequences.insert(sequence)
+        state.pendingPermitSequence = sequence
         return WatchPartyAdmissionPermit(roomGeneration: roomGeneration, leaderTerm: leaderTerm,
             sequence: sequence, clockEpoch: state.clock.epoch, localOwnerGeneration: currentOwner,
             deadline: state.leaseDeadline)
@@ -118,12 +118,11 @@ enum WatchPartyClientAdmissionPolicy {
               permit.sequence == state.lastServerSequence,
               permit.clockEpoch == state.clock.epoch,
               permit.deadline == state.leaseDeadline,
-              state.admittedSequences.contains(permit.sequence),
-              !state.appliedSequences.contains(permit.sequence) else {
+              state.pendingPermitSequence == permit.sequence else {
             if state.clock.invalid { state.cancelled = true }
             return false
         }
-        state.appliedSequences.insert(permit.sequence)
+        state.pendingPermitSequence = nil
         return true
     }
 }

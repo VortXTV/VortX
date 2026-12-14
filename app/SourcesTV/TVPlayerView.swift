@@ -1179,6 +1179,7 @@ struct TVPlayerView: View {
     @State private var showStreamQR = false             // QR overlay sharing the playing link to a phone
     @State private var showWatchParty = false
     @Environment(\.scenePhase) private var watchPartyScenePhase
+    @State private var watchPartySleepHold = false
     @State private var watchPartyEnabled = WatchPartyPanelModel.betaEnabled
     @State private var watchPartyModel: WatchPartyPanelModel?
     @StateObject private var watchPartyOwner = TVWatchPartyPlaybackOwner()
@@ -1381,7 +1382,8 @@ struct TVPlayerView: View {
             }
             if stillWatching { stillWatchingOverlay }
             if showWatchParty, let model = watchPartyModel {
-                TVWatchPartyRoomPresentation(model: model, onClose: closeWatchPartyPanel)
+                TVWatchPartyRoomPresentation(model: model, onClose: closeWatchPartyPanel,
+                    onOpenTitle: { leavePlayback() }, onChooseSource: { openPanel(.sources) })
             }
         }
         // Every control in the player carries the chosen accent, however it was presented.
@@ -1590,6 +1592,7 @@ struct TVPlayerView: View {
         }
         .onChange(of: watchPartyScenePhase) { _, phase in
             watchPartyModel?.setChatForeground(phase == .active)
+            if phase == .active { restoreWatchPartyPlayer() }
         }
         .onChange(of: playSpeed) { _, rate in
             if rate != 1 { invalidateWatchParty() }
@@ -1604,16 +1607,15 @@ struct TVPlayerView: View {
 
     private var playerSceneWithSessionObservers: some View {
         playerSceneWithPartyObservers
-        .onChange(of: coordinator.player?.activeLoadToken) { invalidateWatchParty() }
-        .onChange(of: playbackMutationTarget) { invalidateWatchParty() }
-        .onChange(of: hasStartedPlaying) { _, ready in
-            if ready, WatchPartyPendingInvite.shared.hasInvite, !showWatchParty { openWatchPartyPanel() }
+        .onChange(of: watchPartyCommittedLoad) { _, _ in
+            invalidateWatchParty()
+            restoreWatchPartyPlayer()
         }
-        .onChange(of: playbackSessionID) { invalidateWatchParty() }
-        .onChange(of: curMeta?.videoId) { invalidateWatchParty() }
-        .onChange(of: episodeSwitchGeneration) { invalidateWatchParty() }
-        .onChange(of: isAVPlayerActive) { invalidateWatchParty() }
-        .onChange(of: reconnecting) { _, active in if active { invalidateWatchParty() } }
+        .onAppear { restoreWatchPartyPlayer() }
+        .onReceive(WatchPartyLobby.shared.$connected.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { connected in
+            if connected { restoreWatchPartyPlayer() }
+            else if !showWatchParty, watchPartyModel != nil { invalidateWatchParty() }
+        }
         .onChange(of: playbackDeadlineClock.isPaused) { refreshPlaybackIdleTimer() }
         .onChange(of: loadFailed) { if loadFailed { invalidateWatchParty() }; refreshPlaybackIdleTimer() }
     }
@@ -1677,7 +1679,6 @@ struct TVPlayerView: View {
             consumePendingManualEpisodeNavigationIfReady()
         }
         .onChange(of: sourceSwitchGeneration) {
-            invalidateWatchParty()
             fetchSkipTimestamps()
             cancelDirectResumeInventoryRefresh()
             clearPendingManualEpisodeNavigation(reason: "source replacement")
@@ -5214,7 +5215,8 @@ struct TVPlayerView: View {
         sleepTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
-            // Retire the socket before pausing. A host heartbeat must never undo this timer.
+            // Detach the player before pausing. A host heartbeat must never undo this timer.
+            watchPartySleepHold = true
             if watchPartyModel != nil { invalidateWatchParty() }
             if !isPaused { viewerPause() }   // an armed sleep timer is a deliberate playback hold
             showEngineNote("Sleep timer: playback paused.")
@@ -5575,6 +5577,7 @@ struct TVPlayerView: View {
                               addon: String? = nil, selectedBase: String? = nil,
                               preservingSubtitleChoice: SubtitleChoice? = nil,
                               preservingAudioChoice: PlayerRecoveryAudioChoice? = nil) -> Bool {
+        if userInitiated { WatchPartyLobby.shared.sources.manualPick(videoID: curMeta?.videoId) }
         guard newURL != curURL else {
             if let pending = pendingAdvance, !pending.issued,
                pending.meta.videoId != curMeta?.videoId {
@@ -14255,12 +14258,19 @@ struct TVPlayerView: View {
 
     // MARK: - Watch Party caller ownership
 
-    private var canOpenWatchParty: Bool {
+    private var watchPartyCommittedLoad: WatchPartyPlayerLoad? {
         guard watchPartyEnabled, hasStartedPlaying, !leftPlayback, !loadFailed, !reconnecting,
-              !switchingEpisode, !stillWatching, pendingAdvance == nil, !isTrailer, !isCurrentLiveStream,
-              playSpeed == 1, !playbackSessionID.isEmpty, let meta = curMeta, !meta.videoId.isEmpty,
+              !switchingEpisode, !stillWatching, pendingAdvance == nil, supersededAdvance == nil,
+              !hasUncommittedIssuedMedia, !isTrailer, !isCurrentLiveStream, playSpeed == 1,
+              !playbackSessionID.isEmpty, let meta = curMeta, !meta.videoId.isEmpty,
               let load = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(load),
-              assetSanityAttempt.isAccepted(owner: load), WatchPartyPanelModel.eligibleViewer,
+              assetSanityAttempt.isAccepted(owner: load) else { return nil }
+        return .init(target: playbackMutationTarget, load: load, session: playbackSessionID, video: meta.videoId,
+                     source: sourceSwitchGeneration, episode: episodeSwitchGeneration, native: isAVPlayerActive)
+    }
+
+    private var canOpenWatchParty: Bool {
+        guard watchPartyCommittedLoad != nil, WatchPartyPanelModel.eligibleViewer,
               let auth = VortXSyncManager.shared.captureWatchPartyAuth() else { return false }
         return auth.profileID == ProfileStore.shared.activeID
     }
@@ -14275,7 +14285,8 @@ struct TVPlayerView: View {
     private func currentWatchPartyContext() -> WatchPartyClientSession.ApplyContext? {
         // These are live State/controller reads, including between admit and apply. The source/route
         // witnesses also close the interval before SwiftUI delivers the corresponding onChange.
-        guard watchPartyEnabled, WatchPartyPanelModel.eligibleViewer, playSpeed == 1, !playbackSessionID.isEmpty,
+        guard WatchPartyLobby.shared.foreground, watchPartyCommittedLoad != nil, WatchPartyPanelModel.eligibleViewer,
+              playSpeed == 1, !playbackSessionID.isEmpty,
               !leftPlayback, !loadFailed, !reconnecting, !switchingEpisode, !stillWatching, pendingAdvance == nil,
               hasStartedPlaying, !isTrailer, !isCurrentLiveStream,
               playbackMutationTarget.stillOwnsCurrentContext(core: core),
@@ -14294,41 +14305,48 @@ struct TVPlayerView: View {
                      localOwnerGeneration: watchPartyOwner.generation)
     }
 
+    private func restoreWatchPartyPlayer() {
+        guard !watchPartySleepHold else { return }
+        if WatchPartyPendingInvite.shared.hasInvite && !showWatchParty { openWatchPartyPanel(); return }
+        guard let model = WatchPartyLobby.shared.model, model.connected else { return }
+        attachWatchPartyPlayer(model)
+    }
+
+    private func attachWatchPartyPlayer(_ model: WatchPartyPanelModel) {
+        guard canOpenWatchParty, watchPartyScenePhase == .active,
+              !model.owns(watchPartyOwner.generation) else { return }
+        watchPartyAuthWitness = VortXSyncManager.shared.captureWatchPartyAuth()
+        watchPartyTargetWitness = playbackMutationTarget
+        watchPartyLoadWitness = coordinator.player?.activeLoadToken
+        watchPartySourceWitness = sourceSwitchGeneration
+        watchPartyEpisodeWitness = episodeSwitchGeneration
+        watchPartyRouteWitness = isAVPlayerActive
+        watchPartySessionWitness = playbackSessionID
+        watchPartyVideoWitness = curMeta?.videoId
+        watchPartyOwner.rotate()
+        guard currentWatchPartyContext() != nil else { invalidateWatchParty(); return }
+        watchPartyModel = model
+        model.attach(watchPartyOwner.generation, current: { currentWatchPartyContext() },
+            snapshot: { currentWatchPartyPlaybackSnapshot() },
+            title: {
+                guard let metadata = curMeta else { return nil }
+                return WatchPartyInviteLink.localTitle(name: metadata.name, season: metadata.season, episode: metadata.episode)
+            }, selection: {
+                guard let meta = curMeta, downloadedPlayback == nil, currentWatchPartyContext() != nil else { return nil }
+                let details = core.metaDetails?.meta
+                let matching = details?.id == meta.libraryId ? details : nil
+                return WatchPartyCatalog.card(meta, overview: matching?.description, artwork: matching?.poster,
+                                              stream: curSourceStream)
+            }, performControl: { applyWatchPartyControl($0) },
+               performPhoneControl: { applyWatchPartyPhoneCommand($0) })
+    }
+
     private func openWatchPartyPanel() {
-        guard canOpenWatchParty else { return }
+        guard canOpenWatchParty, let room = WatchPartyLobby.shared.open() else { return }
         noteInteraction()
-        if watchPartyModel == nil {
-            watchPartyAuthWitness = VortXSyncManager.shared.captureWatchPartyAuth()
-            watchPartyTargetWitness = playbackMutationTarget
-            watchPartyLoadWitness = coordinator.player?.activeLoadToken
-            watchPartySourceWitness = sourceSwitchGeneration
-            watchPartyEpisodeWitness = episodeSwitchGeneration
-            watchPartyRouteWitness = isAVPlayerActive
-            watchPartySessionWitness = playbackSessionID
-            watchPartyVideoWitness = curMeta?.videoId
-            watchPartyOwner.rotate()
-            guard currentWatchPartyContext() != nil else {
-                invalidateWatchParty()
-                showEngineNote("Sign in and start a title before opening Watch Party.")
-                return
-            }
-            let owner = watchPartyOwner
-            watchPartyModel = WatchPartyPanelModel(
-                chatWritable: false,
-                performPhoneControl: { applyWatchPartyPhoneCommand($0) },
-                performControl: { applyWatchPartyControl($0) },
-                currentAuth: { currentWatchPartyAuth() },
-                currentContext: { currentWatchPartyContext() },
-                inviteAllowed: WatchPartyPanelModel.inviteAdmission(),
-                localTitle: {
-                    guard let metadata = curMeta else { return nil }
-                    return WatchPartyInviteLink.localTitle(name: metadata.name, season: metadata.season, episode: metadata.episode)
-                },
-                currentPlaybackSnapshot: { currentWatchPartyPlaybackSnapshot() },
-                ownerGeneration: { owner.generation },
-                ownerWillReconnect: { owner.rotate() }
-            )
-        }
+        watchPartySleepHold = false
+        attachWatchPartyPlayer(room)
+        guard room.owns(watchPartyOwner.generation) else { return }
         watchPartyModel?.setChatForeground(watchPartyScenePhase == .active)
         cancelScrub()
         hideTask?.cancel()
@@ -14337,16 +14355,19 @@ struct TVPlayerView: View {
 
     private func closeWatchPartyPanel() {
         watchPartyModel?.closePanel()
-        if watchPartyModel?.connected != true { watchPartyModel = nil }
+        if watchPartyModel?.connected != true { invalidateWatchParty() }
         showWatchParty = false
         // Keep membership while the viewer watches. Re-mounting the catcher restores its root focus.
         showControls()
     }
 
     private func invalidateWatchParty() {
-        // Revoke the local capability before shared transport teardown or any network suspension.
+        let old = watchPartyOwner.generation
         watchPartyOwner.rotate()
-        watchPartyModel?.cancelAndDisconnect()
+        if let model = watchPartyModel, model.owns(old) {
+            if showWatchParty { model.closePanel() }
+            model.detach(old)
+        }
         watchPartyModel = nil
         watchPartyAuthWitness = nil
         watchPartyTargetWitness = nil
@@ -14368,7 +14389,8 @@ struct TVPlayerView: View {
     }
 
     private func shareWatchPartyControl(_ action: String, at position: Double) {
-        guard !watchPartyOwner.applyingRemote, currentWatchPartyContext() != nil,
+        guard !watchPartyOwner.applyingRemote, watchPartyModel?.owns(watchPartyOwner.generation) == true,
+              currentWatchPartyContext() != nil,
               position.isFinite, position >= 0, position <= 86_400 else { return }
         watchPartyModel?.send(action, positionMs: Int64((position * 1_000).rounded()))
     }
@@ -14400,7 +14422,7 @@ struct TVPlayerView: View {
     /// Called only by the shared one-use admit/apply boundary. No Task or await may enter this
     /// function: the fresh owner check and the explicit existing player choke points are atomic.
     private func applyWatchPartyControl(_ control: WatchPartyWire.Control) -> Bool {
-        guard let current = currentWatchPartyContext(), current.titleToken == control.mediaId,
+        guard WatchPartyLobby.shared.foreground, let current = currentWatchPartyContext(), current.titleToken == control.mediaId,
               let adjustment = WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)
         else { return false }
         watchPartyOwner.applyingRemote = true
@@ -15245,9 +15267,11 @@ private final class TVWatchPartyPlaybackOwner: ObservableObject {
 
 /// This stays in the player's ZStack. Presenting a full-screen cover would trigger the player's
 /// existing disappear cleanup; removing only RemoteCatcher lets SwiftUI own focus without that.
-private struct TVWatchPartyRoomPresentation: View {
+struct TVWatchPartyRoomPresentation: View {
     @ObservedObject var model: WatchPartyPanelModel
     let onClose: () -> Void
+    var onOpenTitle: (() -> Void)?
+    var onChooseSource: (() -> Void)?
     @Environment(\.scenePhase) private var scenePhase
     @State private var showInviteQR = false
 
@@ -15266,7 +15290,7 @@ private struct TVWatchPartyRoomPresentation: View {
                     WatchPartyRoomPanel(model: model, onClose: onClose, onRevealInvite: {
                         guard model.isAvailable, model.inviteURL != nil else { return }
                         showInviteQR = true
-                    })
+                    }, onOpenTitle: onOpenTitle, onChooseSource: onChooseSource)
                     .padding(Theme.Space.screenEdge)
                     .frame(maxWidth: .infinity)
                 }

@@ -7,7 +7,7 @@ import Security
 /// authority. No title, account identifier, room key, room ID or invite is retained here.
 @MainActor
 final class WatchPartyHostReservations {
-    typealias Context = WatchPartyClientSession.ApplyContext
+    typealias Context = VortXWatchPartyAuthSnapshot
     struct Record: Codable, Equatable, CustomStringConvertible {
         let hostHandle: String
         let expiresAtMs: Int64
@@ -50,13 +50,13 @@ final class WatchPartyHostReservations {
         scheduleExpiry(saved, after: lifetime)
     }
 
-    /// Split the digest so an account change after relaunch removes the reservation. Playing
-    /// a different episode or choosing another profile only hides it until the host returns.
+    /// A lobby can return to a different title. Keep the reservation scoped to the same
+    /// account and adult profile, and isolate it from legacy, title-bound reservations.
     private func scope(_ context: Context, handle: String) -> Data? {
-        guard let profile = context.auth.profileID else { return nil }
-        let owner = "vortx/party/0.5.8/305/host\n\(handle)\n\(context.auth.accountID.lowercased())"
-        let title = "\(owner)\n\(profile.uuidString)\n\(context.titleToken)"
-        return Data(SHA256.hash(data: Data(owner.utf8))) + Data(SHA256.hash(data: Data(title.utf8)))
+        guard let profile = context.profileID else { return nil }
+        let owner = "vortx/party/0.5.8/305/lobby\n\(handle)\n\(context.accountID.lowercased())"
+        let viewer = "\(owner)\n\(profile.uuidString)"
+        return Data(SHA256.hash(data: Data(owner.utf8))) + Data(SHA256.hash(data: Data(viewer.utf8)))
     }
 
     func matching(_ context: Context) -> Record? {
@@ -136,7 +136,28 @@ final class WatchPartyHostReservations {
 @MainActor
 final class WatchPartyPanelModel: ObservableObject {
     typealias Auth = VortXWatchPartyAuthSnapshot
-    typealias Context = WatchPartyClientSession.ApplyContext
+    typealias Playback = WatchPartyClientSession.ApplyContext
+    struct Context {
+        let auth: Auth
+        let localOwnerGeneration: UUID
+        let playback: Playback?
+    }
+
+    /// A display state contains no queued player command or playhead.
+    struct RoomState: Equatable {
+        let action: String
+        let mediaID: String
+        let selection: WatchPartyWire.Selection?
+    }
+    @Published private(set) var roomState: RoomState?
+    @Published private var followingTitle: String?
+    var onRoomState: (@MainActor (RoomState?) -> Void)?
+    private var attachment: UUID?
+    private var phonePlayer: Playback?
+    private var selectedNotice: WatchPartyWire.Control = .browse
+    private var selectionForPlayer: @MainActor () -> WatchPartyWire.Selection? = { nil }
+    private var performPhoneControl: @MainActor (WatchPartyPhone.Command) -> Bool
+    private var performControl: @MainActor (WatchPartyWire.Control) -> Bool
 
     @Published private(set) var status = "Disconnected"
     @Published private(set) var connected = false
@@ -186,12 +207,12 @@ final class WatchPartyPanelModel: ObservableObject {
     @Published private(set) var preview: Preview?
     private var approval: (invite: WatchPartyInvite, context: Context, revision: UUID, opened: TimeInterval)?
     private let inviteAllowed: @MainActor () -> Bool
-    private let localTitle: @MainActor () -> String?
+    private var localTitle: @MainActor () -> String?
     private let previewTime: @MainActor () -> TimeInterval
     private let client: WatchPartyClientSession
     private let currentAuth: @MainActor () -> Auth?
-    private let currentContext: @MainActor () -> Context?
-    private let currentPlaybackSnapshot: @MainActor () -> WatchPartyWire.Control?
+    private var currentContext: @MainActor () -> Playback?
+    private var currentPlaybackSnapshot: @MainActor () -> WatchPartyWire.Control?
     private let ownerGeneration: @MainActor () -> UUID
     private let ownerWillReconnect: @MainActor () -> Void
     private var operationID = UUID()
@@ -203,18 +224,17 @@ final class WatchPartyPanelModel: ObservableObject {
     private var localControlTask: Task<Void, Never>?
     private var budgetTask: Task<Void, Never>?
     private var budgetForButton = false
-    private var pendingLocalEcho: WatchPartyWire.Control?
     private var queuedLocalControl: (control: WatchPartyWire.Control, auth: Auth, context: Context)?
 
     init(client: WatchPartyClientSession = WatchPartyClientSession(),
          reservations: WatchPartyHostReservations = .shared,
          chatWritable: Bool = false,
          performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool = { _ in false },
-         performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool,
+         performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool = { _ in false },
          currentAuth: @escaping @MainActor () -> Auth?,
-         currentContext: @escaping @MainActor () -> Context?,
+         currentContext: @escaping @MainActor () -> Playback? = { nil },
          inviteAllowed: @escaping @MainActor () -> Bool,
-         localTitle: @escaping @MainActor () -> String?,
+         localTitle: @escaping @MainActor () -> String? = { nil },
          previewTime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          currentPlaybackSnapshot: @escaping @MainActor () -> WatchPartyWire.Control? = { nil },
          ownerGeneration: @escaping @MainActor () -> UUID,
@@ -222,6 +242,7 @@ final class WatchPartyPanelModel: ObservableObject {
         self.client = client
         self.reservations = reservations
         self.performControl = performControl
+        self.performPhoneControl = performPhoneControl
         self.currentAuth = currentAuth
         self.currentContext = currentContext
         self.inviteAllowed = inviteAllowed
@@ -241,12 +262,18 @@ final class WatchPartyPanelModel: ObservableObject {
         }
         client.onChatView = { [weak self] view in self?.displayChat(view) }
         client.onPhoneView = { [weak self] view in self?.chatPhone = view }
+        client.phoneAuthorityCurrent = { [weak self] in
+            guard let self else { return false }
+            if let phone = self.chatPhone, phone.state == .linked && !phone.remote { return true }
+            return self.phonePlayer == self.playback()
+        }
         client.performPhoneControl = { [weak self] command in
-            guard let self, self.connected, self.isHost, !self.isBusy, self.preview == nil,
+            guard let self, self.canUseRoom, self.isHost, !self.isBusy, self.preview == nil,
                   self.chatForeground, !self.chatPictureInPicture, self.visibleChat?.mode == .on,
                   let reservation = self.activeHost, reservation.deadline > Date(),
                   let context = self.inviteContext(), context.auth == self.sessionAuth else { return false }
-            return performPhoneControl(command)
+            guard let player = self.playback(), player == self.phonePlayer else { return false }
+            return self.performPhoneControl(command)
         }
         client.onRoomEnded = { [weak self] in
             guard let self, let active = self.activeHost else { return }
@@ -272,14 +299,26 @@ final class WatchPartyPanelModel: ObservableObject {
             }
         }
         client.onControl = { [weak self] control, sequence in
-            guard let self, let before = self.inviteContext(),
-                  let admitted = self.client.admit(control, sequence: sequence, current: before,
-                                                   currentAuth: self.currentAuth),
-                  let now = self.inviteContext() else { return false }
-            // Admission, guard recheck, one-use consume, and the synchronous player action occur
-            // in this same MainActor turn. No Task/await is allowed in `perform`.
-            return self.client.apply(admitted, current: now, currentAuth: self.currentAuth,
-                                     perform: self.performAdmittedControl)
+            guard let self, let context = self.inviteContext(), context.auth == self.sessionAuth else { return false }
+            guard !self.isHost, control.isPlayback, let before = context.playback,
+                  before.titleToken == control.mediaId else {
+                guard self.client.acknowledge(sequence, owner: context.localOwnerGeneration) else { return false }
+                if !self.isHost {
+                    self.followingTitle = nil
+                    self.display(control)
+                }
+                return true
+            }
+            guard let admitted = self.client.admit(control, sequence: sequence, current: before,
+                                                   currentAuth: self.currentAuth) else { return false }
+            // Admission and one-use mutation are synchronous. An unavailable player can wait
+            // for the next fresh state. Never retain a command for a future load.
+            let applied = self.client.apply(admitted, current: self.playback(), currentAuth: self.currentAuth,
+                                            perform: self.performControl)
+            let following = applied ? control.mediaId : nil
+            if self.followingTitle != following { self.followingTitle = following }
+            self.display(control)
+            return true
         }
         // Joined slots are authoritative relay metadata, not a count of online sockets.
         client.onMemberCount = { [weak self] in self?.memberCount = $0 }
@@ -287,7 +326,96 @@ final class WatchPartyPanelModel: ObservableObject {
         client.onLeaseProof = { [weak self] in self?.drainInitialStateReplay() }
     }
 
-    private let performControl: @MainActor (WatchPartyWire.Control) -> Bool
+    /// Attach the currently accepted load. A disappearing old window may only remove its
+    /// own binding. Neither a load nor its callbacks own the socket, chat or room proof.
+    func attach(_ id: UUID, current: @escaping @MainActor () -> Playback?,
+                snapshot: @escaping @MainActor () -> WatchPartyWire.Control?,
+                title: @escaping @MainActor () -> String?,
+                selection: @escaping @MainActor () -> WatchPartyWire.Selection?,
+                performControl: @escaping @MainActor (WatchPartyWire.Control) -> Bool,
+                performPhoneControl: @escaping @MainActor (WatchPartyPhone.Command) -> Bool) {
+        guard let live = current(), live.auth == currentAuth(), live.localOwnerGeneration == id,
+              live.target.stillOwnsCurrentContext(core: .shared), attachment != id else { return }
+        if let old = attachment { detach(old) }
+        attachment = id
+        self.currentContext = current
+        self.currentPlaybackSnapshot = snapshot
+        self.localTitle = title
+        self.selectionForPlayer = selection
+        self.performControl = performControl
+        self.performPhoneControl = performPhoneControl
+        playbackChanged()
+    }
+
+    func owns(_ id: UUID) -> Bool { attachment == id }
+
+    func detach(_ id: UUID) {
+        guard attachment == id else { return }
+        attachment = nil
+        currentContext = { nil }
+        currentPlaybackSnapshot = { nil }
+        localTitle = { nil }
+        selectionForPlayer = { nil }
+        performControl = { _ in false }
+        performPhoneControl = { _ in false }
+        // A live PiP session may outlast the player view. Keep its privacy observer through
+        // the final transition so chat can be offered again after PiP actually closes.
+        if !chatPictureInPicture { chatPrivacyObserver = nil }
+        playbackChanged()
+    }
+
+    func playbackChanged() {
+        followingTitle = nil
+        if let phone = chatPhone, phone.remote || phone.state != .linked { cancelChatPhone() }
+        queuedLocalControl = nil
+        budgetTask?.cancel(); budgetTask = nil
+        guard connected, isHost else { return }
+        if playback() == nil {
+            selectedNotice = .browse
+            display(.browse)
+        }
+        scheduleInitialStateReplay()
+    }
+
+    func choose(_ selection: WatchPartyWire.Selection, mediaID: String) {
+        let notice = WatchPartyWire.Control(action: "select", mediaId: mediaID, positionMs: 0, selection: selection)
+        guard canUseRoom, isHost, let context = inviteContext(), context.auth == sessionAuth,
+              context.playback == nil, WatchPartyWire.valid(notice) else { return }
+        guard notice != selectedNotice else { return }
+        selectedNotice = notice
+        display(notice)
+        scheduleInitialStateReplay()
+    }
+
+    func browse() {
+        guard canUseRoom, isHost, playback() == nil, selectedNotice != .browse else { return }
+        selectedNotice = .browse
+        display(.browse)
+        scheduleInitialStateReplay()
+    }
+
+    private func display(_ control: WatchPartyWire.Control) {
+        let state = RoomState(action: control.isPlayback ? "watching" : control.action,
+                              mediaID: control.mediaId, selection: control.selection)
+        guard state != roomState else { return }
+        roomState = state
+        onRoomState?(state)
+    }
+
+    private func decorated(_ raw: WatchPartyWire.Control) -> WatchPartyWire.Control {
+        guard raw.isPlayback else { return raw }
+        var card = selectionForPlayer()
+        if raw.mediaId == selectedNotice.mediaId, let chosen = selectedNotice.selection {
+            if card == nil { card = chosen }
+            else if card?.overview.isEmpty == true {
+                card = .init(type: chosen.type, id: chosen.id, title: chosen.title, overview: chosen.overview,
+                             poster: chosen.poster, season: chosen.season, episode: chosen.episode, match: card?.match)
+            }
+        }
+        let next = WatchPartyWire.Control(action: raw.action, mediaId: raw.mediaId, positionMs: raw.positionMs,
+                                           selection: card)
+        return WatchPartyWire.valid(next) ? next : raw
+    }
 
     /// The player owns these gates even after the panel closes. Returning to the
     /// foreground makes the choice available again, without restoring consent.
@@ -323,15 +451,18 @@ final class WatchPartyPanelModel: ObservableObject {
 
     func startChatPhone(ticket: UUID) {
         guard canPairChatPhone, visibleChat?.ticket == ticket else { return }
+        phonePlayer = playback()
         client.phone?.start()
     }
 
     func approveChatPhone(ticket: UUID, remote: Bool) {
-        guard canPairChatPhone, !remote || isHost else { return }
+        guard canPairChatPhone, !remote || canControlFromPhone else { return }
         client.phone?.approve(ticket: ticket, remote: remote)
     }
 
-    func cancelChatPhone() { client.phone?.cancel() }
+    var canControlFromPhone: Bool { isHost && phonePlayer != nil && phonePlayer == playback() }
+
+    func cancelChatPhone() { phonePlayer = nil; client.phone?.cancel() }
 
     func setChat(ticket: UUID, enabled: Bool) {
         client.chat?.set(ticket: ticket, enabled: enabled)
@@ -360,17 +491,26 @@ final class WatchPartyPanelModel: ObservableObject {
     }
 
     var profileIsCurrent: Bool { inviteAllowed() }
-    var isFollowing: Bool { connected && !isHost }
+    var isFollowing: Bool {
+        guard connected, !isHost, let followingTitle else { return false }
+        return playback()?.titleToken == followingTitle
+    }
+    var hasPlayer: Bool { playback() != nil }
+    var canUseRoom: Bool {
+        guard connected, inviteAllowed(), let auth = sessionAuth else { return false }
+        return client.hasCurrentProof && auth == currentAuth()
+    }
 
     var isAvailable: Bool {
         guard let checked = availableFor, let current = inviteContext() else { return false }
-        return checked.localOwnerGeneration == current.localOwnerGeneration && samePlayback(checked, current)
+        return checked.localOwnerGeneration == current.localOwnerGeneration && checked.auth == current.auth &&
+            (connected || samePlayback(checked, current))
     }
 
     /// Use the earlier of elapsed time and wall time so a suspended phone cannot extend an invite.
     var inviteSecondsRemaining: Int {
         guard connected, isHost, let invitation, let context = inviteContext(), context.auth == sessionAuth,
-              samePlayback(invitation.owner, context),
+              invitation.owner.auth == context.auth,
               invitation.owner.localOwnerGeneration == context.localOwnerGeneration else { return 0 }
         let elapsed = previewTime() - invitation.started
         guard elapsed.isFinite, elapsed >= 0, elapsed < invitation.lifetime else { return 0 }
@@ -384,7 +524,7 @@ final class WatchPartyPanelModel: ObservableObject {
         guard !isBusy, !isChecking else { return false }
         availableFor = nil
         guard let before = inviteContext() else {
-            show("Sign in with an adult profile and play a film or episode at 1× speed.")
+            show("Sign in and choose an adult profile to start or join a party.")
             return false
         }
         let id = UUID()
@@ -397,7 +537,7 @@ final class WatchPartyPanelModel: ObservableObject {
         guard !Task.isCancelled, let after = inviteContext(), samePlayback(before, after),
               before.localOwnerGeneration == after.localOwnerGeneration else { return false }
         guard ready else {
-            show("Watch Party is unavailable. Check your connection and try again.")
+            show("Watch Party is unavailable right now. Try again in a moment.")
             return false
         }
         availableFor = after
@@ -424,21 +564,22 @@ final class WatchPartyPanelModel: ObservableObject {
     private func authorization(_ id: UUID, for context: Context) -> @MainActor () -> Auth? {
         { [weak self] in
             guard let self, self.isCurrent(id), let now = self.inviteContext(),
-                  self.samePlayback(context, now), now.localOwnerGeneration == context.localOwnerGeneration else { return nil }
+                  context.auth == now.auth, self.connected || self.samePlayback(context, now),
+                  now.localOwnerGeneration == context.localOwnerGeneration else { return nil }
             return now.auth
         }
     }
 
     var canResumeParty: Bool {
         guard !connected, let context = inviteContext() else { return false }
-        return reservations.matching(context) != nil
+        return reservations.matching(context.auth) != nil
     }
 
     func create() async { await startHost(resuming: nil) }
 
     func resumeParty() async {
         guard !connected, let context = inviteContext() else { return }
-        guard let saved = reservations.matching(context) else {
+        guard let saved = reservations.matching(context.auth) else {
             show("This party expired or was replaced. Start a new party.")
             return
         }
@@ -448,7 +589,7 @@ final class WatchPartyPanelModel: ObservableObject {
     private func startHost(resuming saved: WatchPartyHostReservations.Record?) async {
         guard !connected, !isBusy, !isChecking, preview == nil, await checkAvailability(),
               let previous = inviteContext(), isAvailable, preview == nil else { return }
-        guard saved == nil || saved == reservations.matching(previous) else {
+        guard saved == nil || saved == reservations.matching(previous.auth) else {
             show("This party expired or was replaced. Start a new party.")
             return
         }
@@ -464,7 +605,7 @@ final class WatchPartyPanelModel: ObservableObject {
         do {
             let (receipt, key) = try await client.create(resuming: saved?.hostHandle, auth: auth, currentAuth: authorised)
             guard authorised() == auth, let expires = receipt.snapshot.expiresAtMs,
-                  saved == nil || (saved?.expiresAtMs == expires && saved == reservations.matching(context)),
+                  saved == nil || (saved?.expiresAtMs == expires && saved == reservations.matching(context.auth)),
                   let url = WatchPartyInviteLink.make(roomID: receipt.roomId,
                                                      inviteCode: receipt.inviteCode, roomKey: key) else {
                 throw WatchPartyClientSession.Failure.ownerChanged
@@ -474,8 +615,8 @@ final class WatchPartyPanelModel: ObservableObject {
             memberCount = receipt.snapshot.memberCount.flatMap { $0 > 0 ? $0 : nil }
             try await client.connect(snapshot: receipt.snapshot, localOwnerGeneration: context.localOwnerGeneration,
                                      auth: auth, currentAuth: authorised)
-            guard authorised() == auth, saved == nil || saved == reservations.matching(context),
-                  let host = reservations.save(hostHandle: receipt.hostHandle, expiresAtMs: expires, for: context)
+            guard authorised() == auth, saved == nil || saved == reservations.matching(context.auth),
+                  let host = reservations.save(hostHandle: receipt.hostHandle, expiresAtMs: expires, for: context.auth)
             else { throw WatchPartyClientSession.Failure.ownerChanged }
             activeHost = host
             isBusy = false; status = "Connected · host"; errorText = nil
@@ -530,24 +671,35 @@ final class WatchPartyPanelModel: ObservableObject {
         }
     }
 
-    private func inviteContext() -> Context? {
+    private func playback() -> Playback? {
         guard inviteAllowed(), let auth = currentAuth(), auth.profileID != nil,
               let context = currentContext(), context.auth == auth,
-              context.localOwnerGeneration == ownerGeneration(),
+              attachment == nil || context.localOwnerGeneration == attachment,
               context.target.stillOwnsCurrentContext(core: CoreBridge.shared),
               !context.playbackSessionID.isEmpty,
               WatchPartyWire.canonicalTitleToken(context.titleToken) != nil else { return nil }
-        return context
+        return .init(target: context.target, auth: auth, titleToken: context.titleToken,
+                     playbackSessionID: context.playbackSessionID, loadToken: context.loadToken,
+                     localOwnerGeneration: ownerGeneration(), attachment: context.localOwnerGeneration)
+    }
+
+    private func inviteContext() -> Context? {
+        guard inviteAllowed(), let auth = currentAuth(), auth.profileID != nil else { return nil }
+        return .init(auth: auth, localOwnerGeneration: ownerGeneration(), playback: playback())
     }
 
     private func samePlayback(_ expected: Context, _ current: Context) -> Bool {
-        expected.auth == current.auth && expected.target == current.target &&
-            expected.titleToken == current.titleToken && expected.playbackSessionID == current.playbackSessionID &&
-            expected.loadToken == current.loadToken
+        guard expected.auth == current.auth else { return false }
+        switch (expected.playback, current.playback) {
+        case (nil, nil): return true
+        case let (lhs?, rhs?):
+            return lhs.target == rhs.target && lhs.titleToken == rhs.titleToken &&
+                lhs.playbackSessionID == rhs.playbackSessionID && lhs.loadToken == rhs.loadToken &&
+                (attachment == nil || lhs.attachment == rhs.attachment)
+        default: return false
+        }
     }
 
-    /// Only a guest TV requests a mailbox, after an explicit choice. The QR and its
-    /// reader die together when the user closes the panel, the owner changes or time runs out.
     func startPhonePairing() {
         guard phoneTask == nil, !connected, !isBusy, !isChecking, preview == nil else { return }
         let attempt = UUID()
@@ -674,6 +826,14 @@ final class WatchPartyPanelModel: ObservableObject {
         guard let context = inviteContext(), samePlayback(before, context) else {
             show("Playback changed. Reopen Watch Party and retry."); return
         }
+        if connected {
+            retireHostControls()
+            sessionAuth = nil
+            isHost = false
+            connected = false
+            invitation = nil
+            memberCount = nil
+        }
         let id = begin("Joining party…")
         let auth = context.auth
         let invite = approval.invite
@@ -698,7 +858,8 @@ final class WatchPartyPanelModel: ObservableObject {
 
     func send(_ action: String, positionMs: Int64) {
         guard connected, isHost, let context = inviteContext(), let auth = currentAuth(),
-              let mediaID = WatchPartyWire.canonicalTitleToken(context.titleToken) else { return }
+              auth == sessionAuth, let player = context.playback,
+              let mediaID = WatchPartyWire.canonicalTitleToken(player.titleToken) else { return }
         let control = WatchPartyWire.Control(action: action, mediaId: mediaID, positionMs: positionMs)
         queuedLocalControl = (control, auth, context)
         drainLocalControls()
@@ -751,7 +912,7 @@ final class WatchPartyPanelModel: ObservableObject {
             do { try await client.waitForReservationBudget(delay) } catch { return }
             guard let self, !Task.isCancelled, self.isCurrent(id), self.connected, self.isHost else { return }
             self.budgetTask = nil
-            guard let now = self.inviteContext(), self.samePlayback(owner, now),
+            guard let now = self.inviteContext(), owner.auth == now.auth,
                   owner.localOwnerGeneration == now.localOwnerGeneration else {
                 self.cancelAndDisconnect()
                 return
@@ -768,7 +929,10 @@ final class WatchPartyPanelModel: ObservableObject {
         hostSnapshotTask?.cancel(); hostSnapshotTask = nil
         initialReplayTask?.cancel(); initialReplayTask = nil; initialReplayObligation.cancel()
         queuedLocalControl = nil
-        pendingLocalEcho = nil
+        selectedNotice = .browse
+        followingTitle = nil
+        roomState = nil
+        onRoomState?(nil)
         outboundControlInFlight = false
     }
 
@@ -809,7 +973,7 @@ final class WatchPartyPanelModel: ObservableObject {
         }
     }
 
-    private func begin(_ text: String) -> UUID { operationID = UUID(); isBusy = true; status = text; errorText = nil; return operationID }
+    private func begin(_ text: String) -> UUID { operationID = UUID(); endedForEveryone = false; isBusy = true; status = text; errorText = nil; return operationID }
     private func isCurrent(_ id: UUID) -> Bool { operationID == id }
     private func show(_ text: String) { errorText = text }
     private func failIfCurrent(_ id: UUID, message: String? = nil) {
@@ -819,7 +983,7 @@ final class WatchPartyPanelModel: ObservableObject {
         sessionAuth = nil
         isHost = false
         retireHostControls()
-        errorText = message ?? "Couldn’t connect. Open the same film or episode and check your connection. Invites last up to 30 minutes."
+        errorText = message ?? "Couldn’t connect to this party. Make sure everyone has the latest beta. Invitations last up to 30 minutes."
         client.cancel()
         ownerWillReconnect()
     }
@@ -831,26 +995,20 @@ final class WatchPartyPanelModel: ObservableObject {
         guard !outboundControlInFlight else { throw OutboundFailure.busy }
         let id = operationID
         outboundControlInFlight = true
-        pendingLocalEcho = control
         defer {
             if isCurrent(id) {
-                if pendingLocalEcho == control { pendingLocalEcho = nil }
                 outboundControlInFlight = false
                 drainLocalControls()
             }
         }
-        try await client.sendControl(control, currentOwner: inviteContext, auth: auth,
-                                     currentAuth: currentAuth, transportButton: transportButton)
-        guard currentAuth() == auth, let now = currentContext(), now.localOwnerGeneration == context.localOwnerGeneration else {
-            throw WatchPartyClientSession.Failure.ownerChanged
-        }
-    }
-
-    /// A host's own ordered echo must advance/consume admission like any other frame, but must not
-    /// seek or toggle the local player a second time.
-    private func performAdmittedControl(_ control: WatchPartyWire.Control) -> Bool {
-        if pendingLocalEcho == control { pendingLocalEcho = nil; return true }
-        return performControl(control)
+        let message = decorated(control)
+        display(message)
+        try await client.sendControl(message, currentOwner: playback, auth: auth,
+            currentAuth: authorization(id, for: context), transportButton: transportButton,
+            liveNotice: { [weak self] in
+                guard let self, self.playback() == nil else { return .browse }
+                return self.selectedNotice
+            })
     }
 
     /// The periodic correction and new-member replay share the same one-slot writer.
@@ -907,14 +1065,22 @@ final class WatchPartyPanelModel: ObservableObject {
                 self.initialReplayObligation.retryAfterRetirement()
                 return
             }
-            guard let auth = self.currentAuth(), let context = self.inviteContext(),
-                  context.auth == auth, context.localOwnerGeneration == self.ownerGeneration(),
-                  let control = self.currentPlaybackSnapshot(),
-                  (control.action == "play" || control.action == "pause"),
-                  control.mediaId == context.titleToken,
-                  (0...86_400_000).contains(control.positionMs) else {
+            guard let auth = self.currentAuth(), let context = self.inviteContext(), auth == self.sessionAuth,
+                  context.auth == auth, context.localOwnerGeneration == self.ownerGeneration() else {
                 self.initialReplayObligation.cancel()
                 return
+            }
+            let control: WatchPartyWire.Control
+            if let player = context.playback {
+                guard let snapshot = self.currentPlaybackSnapshot(),
+                      snapshot.action == "play" || snapshot.action == "pause",
+                      snapshot.mediaId == player.titleToken, (0...86_400_000).contains(snapshot.positionMs) else {
+                    self.initialReplayObligation.cancel()
+                    return
+                }
+                control = snapshot
+            } else {
+                control = self.selectedNotice
             }
             do {
                 try await self.sendOutbound(control, auth: auth, context: context)
@@ -962,6 +1128,8 @@ struct WatchPartyRoomPanel: View {
     @ObservedObject var model: WatchPartyPanelModel
     let onClose: () -> Void
     var onRevealInvite: (() -> Void)?
+    var onOpenTitle: (() -> Void)?
+    var onChooseSource: (() -> Void)?
     @ObservedObject private var pending = WatchPartyPendingInvite.shared
     @State private var inviteText = ""
     @State private var enteringInvite = false
@@ -1002,9 +1170,16 @@ struct WatchPartyRoomPanel: View {
                     .privacySensitive()
             }
             Divider()
-            Button(model.connected ? "Back to player" : "Close", action: onClose)
+            Button(model.connected && model.hasPlayer ? "Back to player" : "Close", action: onClose)
                 .focused($focus, equals: .back)
             if !model.isPairingChatPhone && model.connected && model.preview == nil {
+                if !model.isHost {
+                    Button("Leave party") {
+                        model.cancelAndDisconnect()
+                        onClose()
+                    }
+                    .accessibilityHint("Leave on this device. Everyone else can keep watching.")
+                }
                 Button("End party for everyone", role: .destructive) { confirmEnd = true }
                     .confirmationDialog("End the party for everyone?", isPresented: $confirmEnd, titleVisibility: .visible) {
                         Button("End party for everyone", role: .destructive) {
@@ -1062,7 +1237,7 @@ struct WatchPartyRoomPanel: View {
 
     private var choices: some View {
         Group {
-            Text("Open the same film or episode at 1× speed on each device. You can join even after playback starts.")
+            Text("Start here, then choose a film or episode. Everyone uses their own sources. Watch at 1× speed to stay in sync.")
             if model.canResumeParty {
                 Button { Task { if model.isAvailable { await model.resumeParty() } } } label: {
                     Label("Resume party", systemImage: "play.circle.fill")
@@ -1139,10 +1314,12 @@ struct WatchPartyRoomPanel: View {
     private func review(_ preview: WatchPartyPanelModel.Preview) -> some View {
         Group {
             Text("Review invitation").font(.headline)
-            Text("Playing on this device").font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: preview.title ?? "Current film or episode").font(.headline).lineLimit(3)
-            Text("Check with the sender that you have the same title and edition. This link can’t verify the host.")
-            Text("You’ll move to the host’s current position and follow their play, pause and seek controls.")
+            if let title = preview.title {
+                Text("Playing on this device").font(.caption).foregroundStyle(.secondary)
+                Text(verbatim: title).font(.headline).lineLimit(3)
+            }
+            Text("Only join someone you trust. This link can’t verify the host.")
+            Text("Your app will look for matching sources in your enabled add-ons. When you play the same film or episode, the host controls playback.")
             if model.connected { Text("Joining will replace your current party on this device.") }
             Button("Cancel") { model.decline(preview.id) }
                 .focused($focus, equals: .decline)
@@ -1158,8 +1335,9 @@ struct WatchPartyRoomPanel: View {
 
     private var party: some View {
         Group {
-            Label(model.isHost ? "You’re hosting" : "Following the host", systemImage: "checkmark.circle.fill")
+            Label(model.isHost ? "You’re hosting" : (model.isFollowing ? "Following the host" : "You’re in the party"), systemImage: "checkmark.circle.fill")
                 .font(.headline).foregroundStyle(.green)
+            WatchPartySelectionCard(model: model, onClose: onClose, onOpenTitle: onOpenTitle, onChooseSource: onChooseSource)
             if let count = model.memberCount {
                 Text(count == 1 ? "You’re the first to join." : "\(count) people have joined, including you.")
             }
@@ -1199,12 +1377,12 @@ struct WatchPartyRoomPanel: View {
                     model.cancelAndDisconnect()
                     onClose()
                 }
-                Text("Come back to this title on this device within 24 hours of starting. Guests will need a new invitation.")
+                Text("Resume on this device within 24 hours of starting. Guests will need a new invitation.")
                     .font(.callout).foregroundStyle(.secondary)
-            } else {
+            } else if model.isFollowing {
                 Text("Your player follows the host. Any changes you make here are temporary.")
             }
-            Text("Back to player keeps you in the party. Changing titles, sources or speed disconnects this device.")
+            Text("Closing this panel keeps you in the party. You can change titles and sources without rejoining.")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }
@@ -1239,14 +1417,14 @@ private struct WatchPartyPhoneSetup: View {
                     Text(verbatim: code).font(.largeTitle.monospacedDigit())
                         .accessibilityLabel(Text(verbatim: code.map(String.init).joined(separator: " ")))
                 }
-                if phone.host {
-                    Text("Controls let this phone play, pause and jump 10 seconds for everyone.")
+                if phone.host && model.canControlFromPhone {
+                    Text("Controls work for this player only. Changing titles or sources disconnects a phone with controls.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Button(phone.host ? "Chat only" : "Allow chat") {
                     model.approveChatPhone(ticket: phone.ticket, remote: false)
                 }.focused($focusChat)
-                if phone.host {
+                if phone.host && model.canControlFromPhone {
                     Button("Chat & controls") { model.approveChatPhone(ticket: phone.ticket, remote: true) }
                 }
             case .approving:
@@ -1358,7 +1536,7 @@ extension WatchPartyPanelModel {
 
     static var eligibleViewer: Bool {
         let profiles = ProfileStore.shared
-        guard betaEnabled, !profiles.needsPicker, let profile = profiles.active,
+        guard betaEnabled, !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil, let profile = profiles.active,
               profiles.activeID == profile.id, !profile.isKids, !ProfileStore.activeIsKids() else { return false }
         return true
     }

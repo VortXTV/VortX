@@ -135,6 +135,9 @@ import com.vortx.android.player.advancePlayerEpisodeHistory
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.BuildConfig
 import com.vortx.android.VortXApplication
+import com.vortx.android.party.WatchPartyRoom
+import com.vortx.android.party.WatchPartyEntry
+import com.vortx.android.party.rememberWatchPartyRoom
 import com.vortx.android.profile.ProfileSelectionHandoff
 import com.vortx.android.profile.ProfilePickerEntry
 import com.vortx.android.profile.profilePickerEntry
@@ -703,6 +706,11 @@ fun VortXApp(
             return@VortXTheme
         }
 
+        val partyRoom = rememberWatchPartyRoom(syncManager, repo, television = false, detail, playing != null,
+            playingMeta, detailSourceEpoch) { item ->
+            if (openDetail(item)) detailGeneration++
+        }
+
         LaunchedEffect(deepLinkEvent, pickerRoster, fileRecoveryPausedNow) {
             val event = deepLinkEvent ?: return@LaunchedEffect
             // The picker and any PIN come first, under the account roster that is current now.
@@ -1247,6 +1255,8 @@ fun VortXApp(
                 DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
                 PlayerScreen(
                     playable = playable,
+                    watchPartyRoom = partyRoom,
+                    partySource = { advanceVm?.partyAcceptedSource(it) },
                     onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
                         fun isCurrent() = admission.isCurrent() && downloadHandoffCurrent()
                         if (ended !== playable || !isCurrent()) return@downloadedEnd false
@@ -1612,7 +1622,12 @@ fun VortXApp(
                         ManualSourcePickOverlay(
                             sources = advanceVm.manualSourceOptions(),
                             resolving = retryPlayback is Playback.Resolving,
-                            onPick = { if (ownsReplacement()) advanceVm.play(it) },
+                            onPick = {
+                                if (ownsReplacement()) {
+                                    partyRoom?.markManual(advanceVm.selectedEpisodeId.value ?: advanceVm.routeId)
+                                    advanceVm.play(it)
+                                }
+                            },
                             onRefind = {
                                 if (ownsReplacement()) {
                                     advanceVm.refreshSources()
@@ -2178,6 +2193,13 @@ fun VortXApp(
                 }
                 DetailScreen(
                     viewModel = detailVm,
+                    partyRoom = partyRoom,
+                    onPartyTitle = { target ->
+                        if (detailVm.isRouteAdmissionCurrent() && openDetail(target)) {
+                            detailVm.abandonPlaybackRoute()
+                            detailGeneration++
+                        }
+                    },
                     title = current.name,
                     onBack = {
                         detailVm.abandonPlaybackRoute()
@@ -2355,6 +2377,7 @@ fun VortXApp(
                         selected = tab,
                         onSelect = selectTab,
                         onSwitchProfile = switchProfile,
+                        partyRoom = partyRoom,
                     )
                 } else if (navigation.usesCompactTitleBar(tab.slot)) {
                     TopAppBar(
@@ -2363,6 +2386,7 @@ fun VortXApp(
                             else Text(tab.label, style = VortXTheme.type.screenTitle)
                         },
                         actions = {
+                            WatchPartyEntry(partyRoom, compact = true)
                             IconButton(onClick = switchProfile, modifier = Modifier.size(48.dp)) {
                                 Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
                             }
@@ -2566,6 +2590,7 @@ private fun CinemaWideNavigation(
     selected: Tab,
     onSelect: (Tab) -> Unit,
     onSwitchProfile: () -> Unit,
+    partyRoom: WatchPartyRoom?,
 ) {
     val tabsState = rememberLazyListState()
     LaunchedEffect(selected, tabs) {
@@ -2599,6 +2624,7 @@ private fun CinemaWideNavigation(
                     )
                 }
             }
+            WatchPartyEntry(partyRoom, compact = true)
             IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
                 Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
             }

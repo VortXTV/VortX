@@ -22,7 +22,11 @@ HELPERS = [TESTS / "PlaybackFacades.swift", TESTS / "ControlledTransport.swift"]
 CHAT_TESTS = Path("app/Tests/WatchPartyChatTests.swift")
 PHONE_TESTS = Path("app/Tests/WatchPartyPhoneTests.swift")
 WATCHED = COMMON + HELPERS + [CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swift",
-    SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift",
+    SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift", SOURCE / "WatchPartyLobby.swift",
+    SOURCE / "EpisodeSourceCollection.swift", Path("app/Tests/EpisodeSourceCollectionTests.swift"),
+    Path("app/SourcesiOS/iOSRootView.swift"), Path("app/SourcesTV/RootTabView.swift"),
+    Path("app/SourcesiOS/iOSDeepLinkHost.swift"), SOURCE / "SourceIndexContract.swift",
+    Path("app/SourcesiOS/iOSDetailView.swift"), Path("app/SourcesTV/DetailView.swift"),
     SOURCE / "RemoteConfig.swift", Path("app/Sources/PlayerScreen.swift"), Path("app/SourcesTV/TVPlayerView.swift"),
     SOURCE / "WatchPartyReplayObligation.swift", SOURCE / "WatchPartyInviteLink.swift",
     TESTS / "WatchPartyClientSessionAsyncTests.swift", TESTS / "WatchPartyPanelModelAsyncTests.swift",
@@ -91,7 +95,47 @@ def verify_player_entries(sources):
         if marker not in panel:
             raise RuntimeError("phone access needs QR, explicit role-based approval and revocation")
     unique(player, b'controller.$isPictureInPictureActive.combineLatest(controller.$pictureInPictureTransition)')
-    unique(tv, b'chatWritable: false')
+    lobby = sources[str(SOURCE / "WatchPartyLobby.swift")]
+    unique(lobby, b"#if os(tvOS)\n        let writable = false")
+    unique(lobby, b"WatchPartyPanelModel(chatWritable: writable")
+    for shell in ("app/SourcesiOS/iOSRootView.swift", "app/SourcesTV/RootTabView.swift"):
+        unique(sources[shell], b".modifier(WatchPartyLifetime())")
+        unique(sources[shell], b"WatchPartyShellBar()")
+    for detail in ("app/SourcesiOS/iOSDetailView.swift", "app/SourcesTV/DetailView.swift"):
+        if sources[detail].count(b"WatchPartyEntry(meta:") < 2 or b"WatchPartySourceChoice(meta:" not in sources[detail]:
+            raise RuntimeError("both films and episodes need explicit lobby and guest source choices")
+    for source in (player, tv):
+        for marker in (b"model.attach(", b"model.detach(old)", b"WatchPartyLobby.shared.open()",
+                       b"restoreWatchPartyPlayer()", b"assetSanityAttempt.isAccepted(owner: load)",
+                       b"callbackBelongsToCommittedMedia(load)", b"onChooseSource: { openPanel(.sources) }"):
+            if marker not in source:
+                raise RuntimeError("the app-owned party must bind and revoke only a proved local player")
+        if b".cancelAndDisconnect()" in source:
+            raise RuntimeError("player changes cannot tear down the app-owned socket")
+    for marker in (b"VortXLink.titleShareURL", b"WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: video) == token",
+                   b"captureNativeEpisodeSourceRegistry()", b"ProfileStore.activeDisabledAddons()", b"access: .publicNetwork",
+                   b"list.playbackReceiptIsCurrent", b"SourceOrigin.current(for:", b'Button("Choose another source")'):
+        if marker not in lobby:
+            raise RuntimeError("guest lookup and choice must be current, scoped and viewer-controlled")
+    for page in ("app/SourcesiOS/iOSDeepLinkHost.swift", "app/SourcesTV/RootTabView.swift"):
+        unique(sources[page], b".environment(\\.watchPartyPage,")
+    unique(panel, b'Button("Leave party")')
+    for detail in ("app/SourcesiOS/iOSDetailView.swift", "app/SourcesTV/DetailView.swift"):
+        source = sources[detail]
+        for marker in (b"partyLaunch: grant", b"WatchPartyLobby.shared.sources.manualPick(videoID:",
+                       b"!WatchPartyLobby.shared.isPartyPage(watchPartyPage)",
+                       b"partyLaunch?.automatic == true", b"WatchPartyCatalog.directMedia("):
+            if marker not in source:
+                raise RuntimeError("guest launches and ordinary manual overrides must reach actual source screens")
+    for source in (player, tv):
+        unique(source, b"stream: curSourceStream)")
+        unique(source, b"guard !watchPartySleepHold else { return }")
+        if source.count(b"WatchPartyLobby.shared.foreground") < 2:
+            raise RuntimeError("background players cannot accept party mutations")
+    for marker in (b"SourceIndexContract.isPublicPooledHost", b"await AddonURLGuard.validate(url, access: .publicNetwork)",
+                   b"phase != .idle", b"viewport.isVisible", b"Play matching source", b"page == openedPage"):
+        if marker not in lobby:
+            raise RuntimeError("matching needs local current viewers, visible controls and public direct media")
     unique(panel, b'Button("Turn on chat")')
     unique(panel, b'Button("Mute and clear chat")')
     unique(panel, b'Text(verbatim: line.text)')
@@ -142,7 +186,7 @@ def verify_player_entries(sources):
         raise RuntimeError("only explicit system paste and private sharing are allowed")
     for marker in (b'controlButton("person.2.fill", "Watch Party") { beginWatchParty() }',
                    b'.sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel)',
-                   b'if watchPartyPanelModel == nil { watchPartyPanelModel = makeWatchPartyPanelModel() }'):
+                   b'guard room.owns(watchPartyOwnerGeneration) else { return }'):
         unique(player, marker)
     for marker in (b'if canOpenWatchParty { watchPartyShortcut }', b'case .watchParty: openWatchPartyPanel()',
                    b'case .watchParty: return "Watch Party"', b'controls.append(.watchParty)',
@@ -201,8 +245,12 @@ def main():
             model, model_record = prefix(before[str(SOURCE / "WatchPartyRoomPanel.swift")],
                 b"import SwiftUI\n", b"struct WatchPartyRoomPanel: View {\n",
                 (b"@MainActor\nfinal class WatchPartyPanelModel: ObservableObject {",))
+            intent, intent_record = prefix(before[str(SOURCE / "WatchPartyLobby.swift")],
+                b"import SwiftUI\nimport Combine\n", b"/// Only the page actually presented",
+                (b"struct WatchPartySourceLaunch {", b"final class WatchPartyGuestIntent {"))
+            intent_path = run / "WatchPartyGuestIntent.swift"
             auth_path, model_path = run / "AuthHelpers.swift", run / "WatchPartyPanelModel.swift"
-            for path, data in ((auth_path, auth), (model_path, model)):
+            for path, data in ((auth_path, auth), (model_path, model), (intent_path, intent)):
                 with path.open("xb") as stream:
                     stream.write(data)
                 if path.read_bytes() != data:
@@ -211,7 +259,9 @@ def main():
                                generatedPath=str(auth_path.relative_to(ROOT)))
             model_record.update(sourcePath=str(SOURCE / "WatchPartyRoomPanel.swift"),
                                 generatedPath=str(model_path.relative_to(ROOT)))
-            write_json(run / "sources.json", {"wholeSources": identities(before),
+            intent_record.update(sourcePath=str(SOURCE / "WatchPartyLobby.swift"),
+                                 generatedPath=str(intent_path.relative_to(ROOT)))
+            write_json(run / "sources.json", {"wholeSources": identities(before), "guestIntent": intent_record,
                 "auth": auth_record, "model": model_record, "sourceRewritten": False})
             compiler = subprocess.check_output(["/usr/bin/xcrun", "--find", "swiftc"], text=True).strip()
             sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
@@ -226,7 +276,7 @@ def main():
                 ("phone", [SOURCE / "WatchPartyPhone.swift", PHONE_TESTS]),
                 ("session", common + HELPERS + [TESTS / "WatchPartyClientSessionAsyncTests.swift"]),
                 ("model", common + [SOURCE / "WatchPartyReplayObligation.swift", SOURCE / "WatchPartyInviteLink.swift",
-                                    model_path.relative_to(ROOT)] + HELPERS + [TESTS / "WatchPartyPanelModelAsyncTests.swift"])]
+                                    model_path.relative_to(ROOT), intent_path.relative_to(ROOT)] + HELPERS + [TESTS / "WatchPartyPanelModelAsyncTests.swift"])]
             for name, sources in suites:
                 binary = run / (name + "-tests")
                 commands = [(name + "-compile", [compiler] + flags + [str(path) for path in sources] +

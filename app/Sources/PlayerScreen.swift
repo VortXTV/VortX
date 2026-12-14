@@ -2666,6 +2666,7 @@ struct PlayerScreen: View {
     @State private var showShare = false             // system share sheet
     @State private var showWatchParty = false
     @Environment(\.scenePhase) private var watchPartyScenePhase
+    @State private var watchPartySleepHold = false
     @State private var watchPartyEnabled = WatchPartyPanelModel.betaEnabled
     @State private var watchPartyOwnerGeneration = UUID()
     @State private var watchPartyPanelModel: WatchPartyPanelModel?
@@ -3148,26 +3149,29 @@ struct PlayerScreen: View {
         playerSceneBase
         .onValueChange(of: watchPartyScenePhase) { phase in
             watchPartyPanelModel?.setChatForeground(phase == .active)
+            if phase == .active { restoreWatchPartyPlayer() }
         }
-        .onValueChange(of: curMeta?.videoId) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: playbackSessionID) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: coordinator.player?.activeLoadToken) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: playbackMutationTarget) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: playbackExited) { _ in invalidateWatchPartyOwner() }
+        .onValueChange(of: watchPartyCommittedLoad) { _ in
+            invalidateWatchPartyOwner()
+            restoreWatchPartyPlayer()
+        }
+        .onAppear { restoreWatchPartyPlayer() }
+        .onReceive(WatchPartyLobby.shared.$connected.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { connected in
+            if connected { restoreWatchPartyPlayer() }
+            else if !showWatchParty, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
+        }
     }
 
     private var playerSceneWithPartyPlaybackObservers: some View {
         playerSceneWithPartyIdentityObservers
-        .onValueChange(of: switchingEpisode) { value in if value { invalidateWatchPartyOwner() } }
-        .onValueChange(of: pendingAdvance != nil) { value in if value { invalidateWatchPartyOwner() } }
-        .onValueChange(of: reconnecting) { value in if value { invalidateWatchPartyOwner() } }
-        .onValueChange(of: episodeSwitchGeneration) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: sourceSwitchGeneration) { _ in invalidateWatchPartyOwner() }
+        .onReceive(WatchPartyPendingInvite.shared.$revision) { _ in
+            if WatchPartyPendingInvite.shared.hasInvite && !showWatchParty { beginWatchParty() }
+        }
     }
 
     private var playerSceneWithWatchPartyOwnership: some View {
         playerSceneWithPartyPlaybackObservers
-        .onReceive(ProfileStore.shared.$activeID) { _ in invalidateWatchPartyOwner() }
+        .onReceive(ProfileStore.shared.$activeID.dropFirst()) { _ in invalidateWatchPartyOwner() }
         .onReceive(watchPartyAuthOwner.$account) { account in
             // Published delivers before assignment. A refreshed name is still the same account.
             if account?.id != watchPartyAuthOwner.account?.id { invalidateWatchPartyOwner() }
@@ -4080,7 +4084,7 @@ struct PlayerScreen: View {
                         // A proof can arrive during the sheet animation. Cancel before dismissal starts.
                         watchPartyPanelModel.closePanel()
                         showWatchParty = false
-                    })
+                    }, onOpenTitle: { leavePlayback() }, onChooseSource: { openPanel(.sources) })
                     .padding()
                 }
                 #if os(macOS)
@@ -6841,40 +6845,60 @@ struct PlayerScreen: View {
         publishWatchPartyControl(wasPaused ? "play" : "pause", position: currentTime)
     }
 
+    private var watchPartyCommittedLoad: WatchPartyPlayerLoad? {
+        guard watchPartyEnabled, !effectivelyLive, !playbackExited, !loadFailed, !switchingEpisode,
+              !stillWatchingPrompt, hasStartedPlaying, pendingAdvance == nil, supersededAdvance == nil,
+              !hasUncommittedIssuedMedia, !reconnecting, !isTrailer, !castOwnsPlayback,
+              speed == 1, !playbackSessionID.isEmpty, let meta = curMeta,
+              let load = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(load),
+              assetSanityAttempt.isAccepted(owner: load) else { return nil }
+        return .init(target: playbackMutationTarget, load: load, session: playbackSessionID, video: meta.videoId,
+                     source: sourceSwitchGeneration, episode: episodeSwitchGeneration, native: isAVPlayerActive)
+    }
+
     private var currentWatchPartyContext: WatchPartyClientSession.ApplyContext? {
-        guard watchPartyEnabled, !effectivelyLive, !playbackExited, !loadFailed, !switchingEpisode, !stillWatchingPrompt,
-              hasStartedPlaying, pendingAdvance == nil, !reconnecting, !isTrailer, !castOwnsPlayback,
-              speed == 1, !playbackSessionID.isEmpty, WatchPartyPanelModel.eligibleViewer,
-              let meta = curMeta, let loadToken = coordinator.player?.activeLoadToken,
+        guard WatchPartyLobby.shared.foreground, !stillWatchingPrompt, let committed = watchPartyCommittedLoad,
+              WatchPartyPanelModel.eligibleViewer,
               let auth = watchPartyAuthOwner.captureWatchPartyAuth(), auth.profileID == ProfileStore.shared.activeID,
-              let titleToken = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: meta.videoId),
+              let titleToken = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: committed.video),
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
         return WatchPartyClientSession.ApplyContext(target: playbackMutationTarget, auth: auth,
-            titleToken: titleToken, playbackSessionID: playbackSessionID, loadToken: loadToken,
+            titleToken: titleToken, playbackSessionID: playbackSessionID, loadToken: committed.load,
             localOwnerGeneration: watchPartyOwnerGeneration)
     }
 
-    private func makeWatchPartyPanelModel() -> WatchPartyPanelModel {
-        let model = WatchPartyPanelModel(chatWritable: true,
-            performPhoneControl: { [self] in applyWatchPartyPhoneCommand($0) },
-            performControl: { [self] control in applyWatchPartyControl(control) },
-            currentAuth: { watchPartyAuthOwner.captureWatchPartyAuth() },
-            currentContext: { [self] in currentWatchPartyContext },
-            inviteAllowed: WatchPartyPanelModel.inviteAdmission(),
-            localTitle: { [self] in
-                guard let meta = curMeta else { return nil }
-                return WatchPartyInviteLink.localTitle(name: meta.name, season: meta.season, episode: meta.episode)
-            },
-            currentPlaybackSnapshot: { [self] in currentWatchPartyPlaybackSnapshot },
-            ownerGeneration: { [self] in watchPartyOwnerGeneration },
-            ownerWillReconnect: { [self] in watchPartyOwnerGeneration = UUID() })
+    private func restoreWatchPartyPlayer() {
+        guard !watchPartySleepHold else { return }
+        if WatchPartyPendingInvite.shared.hasInvite && !showWatchParty { beginWatchParty(); return }
+        guard let model = WatchPartyLobby.shared.model, model.connected else { return }
+        attachWatchPartyPlayer(model)
+    }
+
+    private func attachWatchPartyPlayer(_ model: WatchPartyPanelModel) {
+        guard let witness = watchPartyCommittedLoad, currentWatchPartyContext != nil,
+              watchPartyScenePhase == .active, !model.owns(watchPartyOwnerGeneration) else { return }
+        let generation = watchPartyOwnerGeneration
+        watchPartyPanelModel = model
+        model.attach(generation, current: { [self] in
+            guard generation == watchPartyOwnerGeneration, witness == watchPartyCommittedLoad else { return nil }
+            return currentWatchPartyContext
+        }, snapshot: { [self] in currentWatchPartyPlaybackSnapshot }, title: { [self] in
+            guard let meta = curMeta else { return nil }
+            return WatchPartyInviteLink.localTitle(name: meta.name, season: meta.season, episode: meta.episode)
+        }, selection: { [self] in
+            guard let meta = curMeta, downloadedPlayback == nil, witness == watchPartyCommittedLoad else { return nil }
+            let details = core.metaDetails?.meta
+            let matching = details?.id == meta.libraryId ? details : nil
+            return WatchPartyCatalog.card(meta, overview: matching?.description, artwork: matching?.poster,
+                                          stream: curSourceStream)
+        }, performControl: { [self] in applyWatchPartyControl($0) },
+           performPhoneControl: { [self] in applyWatchPartyPhoneCommand($0) })
         if let controller = coordinator.player as? AVPlayerEngineController {
             model.observeChatPictureInPicture(
                 controller.$isPictureInPictureActive.combineLatest(controller.$pictureInPictureTransition)
                     .map { active, transition in active || transition != nil }
             )
-        }
-        return model
+        } else { model.setChatPictureInPicture(false) }
     }
 
     private var currentWatchPartyPlaybackSnapshot: WatchPartyWire.Control? {
@@ -6885,21 +6909,26 @@ struct PlayerScreen: View {
     }
 
     private func beginWatchParty() {
-        guard currentWatchPartyContext != nil else { return }
-        if watchPartyPanelModel == nil { watchPartyPanelModel = makeWatchPartyPanelModel() }
+        guard currentWatchPartyContext != nil, let room = WatchPartyLobby.shared.open() else { return }
+        watchPartySleepHold = false
+        attachWatchPartyPlayer(room)
+        guard room.owns(watchPartyOwnerGeneration) else { return }
         watchPartyPanelModel?.setChatForeground(watchPartyScenePhase == .active)
         showWatchParty = true
     }
 
     private func closeWatchPartyPanel() {
         watchPartyPanelModel?.closePanel()
-        if watchPartyPanelModel?.connected != true { watchPartyPanelModel = nil }
-        scheduleHide()
+        if watchPartyPanelModel?.connected != true { invalidateWatchPartyOwner() }
     }
 
     private func invalidateWatchPartyOwner() {
+        let old = watchPartyOwnerGeneration
         watchPartyOwnerGeneration = UUID()
-        watchPartyPanelModel?.cancelAndDisconnect()
+        if let model = watchPartyPanelModel, model.owns(old) {
+            if showWatchParty { model.closePanel() }
+            model.detach(old)
+        }
         watchPartyPanelModel = nil
         showWatchParty = false
     }
@@ -6935,7 +6964,7 @@ struct PlayerScreen: View {
 
     /// Called synchronously by V5 after admission. Do not await, enqueue, or publish this action again.
     private func applyWatchPartyControl(_ control: WatchPartyWire.Control) -> Bool {
-        guard let context = currentWatchPartyContext, control.mediaId == context.titleToken,
+        guard WatchPartyLobby.shared.foreground, let context = currentWatchPartyContext, control.mediaId == context.titleToken,
               let adjustment = WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)
         else { return false }
         if case .seek(let target) = adjustment {
@@ -6950,7 +6979,7 @@ struct PlayerScreen: View {
     }
 
     private func publishWatchPartyControl(_ action: String, position: Double) {
-        guard let model = watchPartyPanelModel, position.isFinite, position >= 0,
+        guard let model = watchPartyPanelModel, model.owns(watchPartyOwnerGeneration), position.isFinite, position >= 0,
               position <= 86_400 else { return }
         model.send(action, positionMs: Int64((position * 1_000).rounded()))
     }
@@ -9176,6 +9205,7 @@ struct PlayerScreen: View {
                               preparedRemux: VortXPreparedRemuxAttachment? = nil,
                               expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                               finalTransport: URL? = nil) -> Bool {
+        if userInitiated { WatchPartyLobby.shared.sources.manualPick(videoID: curMeta?.videoId) }
         if skipDBPreviewing, pendingAdvance == nil { stopSkipDBPreview() }
         if userInitiated, loadFailed {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
@@ -14063,7 +14093,8 @@ struct PlayerScreen: View {
         sleepTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
-            // Retire the socket before pausing. A host heartbeat must never undo this timer.
+            // Detach the player before pausing. A host heartbeat must never undo this timer.
+            watchPartySleepHold = true
             if watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
             if !isPaused { viewerPause() }
             sleepMinutes = nil; sleepDeadline = nil

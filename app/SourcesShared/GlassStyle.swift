@@ -1089,7 +1089,13 @@ private struct VortXGlassProminentModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder func body(content: Content) -> some View {
         switch min(deviceTier, VortXGlassGate.roleCap(.primaryAction)) {
+        #if os(macOS)
+        // Mac can render the system material neutral against a dark window.
+        // The onAccent label needs the actual accent underneath it.
+        case .liquid: content.background { solidLayer }
+        #else
         case .liquid: liquidLayer(content)
+        #endif
         case .frost: content.background { frostLayer }
         case .tint: content.background { tintLayer }
         case .solid: content.background { solidLayer }

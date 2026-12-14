@@ -242,6 +242,7 @@ struct iOSSettingsView: View {
     /// The Mac keeps the exact same setting bindings, but scopes the dense desktop form to a real
     /// category so it is navigable rather than a single tall, narrow scrolling column.
     @State private var macSettingsCategory: MacSettingsCategory = .profile
+    @FocusState private var macSettingsSearchFocused: Bool
     #endif
 
     /// The phone keeps the Settings form tight and scannable. Regular iPad layouts and macOS have enough
@@ -580,7 +581,6 @@ struct iOSSettingsView: View {
                 .accessibilityHidden(true)
             Form {
                 styledSettingsSection(seedingSection)
-                styledSettingsSection(searchSection)
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 } else {
@@ -593,11 +593,51 @@ struct iOSSettingsView: View {
             .scrollContentBackground(.hidden)
             .listRowInsets(settingsRowInsets)
             .modifier(MacSettingsTypography())
+            .safeAreaInset(edge: .top, spacing: 0) { macSettingsSearchField }
+            .onDisappear { macSettingsSearchFocused = false }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.Palette.canvas.ignoresSafeArea())
+    }
+
+    // Keep a single native editor outside the Form's changing rows. The prompt,
+    // icon and spare space all belong to the same click target.
+    private var macSettingsSearchField: some View {
+        HStack(spacing: Theme.Space.sm) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .accessibilityHidden(true)
+            TextField("Search settings", text: $settingsQuery, prompt: Text("Search settings"))
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(Theme.Typography.body)
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .autocorrectionDisabled(true)
+                .focused($macSettingsSearchFocused)
+                .accessibilityLabel("Search settings")
+            if !settingsQuery.isEmpty {
+                Button {
+                    settingsQuery = ""
+                    macSettingsSearchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, Theme.Space.md)
+        .frame(maxWidth: .infinity, minHeight: 52)
+        .vortxGlassField(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { macSettingsSearchFocused = true })
+        .padding(.horizontal, Theme.Space.md)
+        .padding(.vertical, Theme.Space.sm)
+        .background(Theme.Palette.canvas)
     }
 
     private var macSettingsCategoryRail: some View {
@@ -617,6 +657,7 @@ struct iOSSettingsView: View {
             VStack(spacing: 4) {
                 ForEach(MacSettingsCategory.allCases) { category in
                     Button {
+                        macSettingsSearchFocused = false
                         macSettingsCategory = category
                         settingsQuery = ""
                     } label: {
@@ -2037,7 +2078,7 @@ struct iOSSettingsView: View {
             PushLink("Streaming services") { iOSReorderServicesView() }
             PushLink("Discover & region") { iOSDiscoverSettingsView() }
             // The full "Upcoming" calendar (next air / release dates of library + watchlisted titles).
-            PushLink("Upcoming") { iOSUpcomingScreen() }
+            NavigationLink("Upcoming") { iOSUpcomingScreen() }
             // Fold Search into Discover (one combined surface with a search field above the browse) so the
             // tab bar is less cluttered on mobile. Default OFF, fully reversible; Search returns as its own tab.
             Toggle("Combine Discover & Search", isOn: $mergeDiscoverSearch)

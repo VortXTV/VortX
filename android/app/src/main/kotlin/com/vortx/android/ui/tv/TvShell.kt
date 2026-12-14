@@ -117,6 +117,7 @@ fun TvShell(
     importedReturnSignal: Int = 0,
     onOpenProfilePickerTools: (() -> Unit)? = null,
     onLocalResume: (MetaItem) -> Unit = onItem,
+    partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
     onLiveItem: (LiveViewModel, MetaItem) -> Unit = { _, item -> onItem(item) },
 ) {
     val appContext = LocalContext.current.applicationContext
@@ -243,7 +244,11 @@ fun TvShell(
                 if (dest == destination) reselectSignal++ else changeDestination(dest)
             },
             )
-            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            com.vortx.android.party.WatchPartyEntry(partyRoom,
+                modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs),
+                connectedOnly = destination != TvDestination.HOME)
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             // Only the selected destination's ViewModel is instantiated (lazily inside the branch); each is
             // retained in the Activity's ViewModelStore by its default class key, so switching tabs keeps a
             // surface's state (Home's live stream, a Search query) exactly as the phone shell does.
@@ -357,6 +362,7 @@ fun TvShell(
                         .align(Alignment.BottomCenter)
                         .padding(bottom = TvDimens.edge),
                 )
+            }
             }
             }
         }

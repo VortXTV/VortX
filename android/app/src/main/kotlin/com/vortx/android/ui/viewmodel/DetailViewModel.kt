@@ -67,6 +67,10 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.party.PartyRecommendation
+import com.vortx.android.party.partyDirectMedia
+import com.vortx.android.party.partySelection
+import com.vortx.android.party.partyUniqueMatch
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.person.TMDBPersonClient
@@ -708,6 +712,8 @@ class DetailViewModel(
     private var sourceLoadJob: Job? = null
     private var automaticEpisodeBudget: Pair<SourceRequestFence.Token, EpisodeResolutionBudget>? = null
     private val sourceSettlement = MutableStateFlow(EpisodeSourceSettlement())
+    private val partySettlement = MutableStateFlow<SourceRequestFence.Token?>(null)
+    internal val partySettled = partySettlement.asStateFlow()
     private var episodeBudgetJob: Job? = null
     private var lastAcceptedEpisodeId: String? = null
     private var episodeBrowseRevision = 0L
@@ -1114,6 +1120,13 @@ class DetailViewModel(
                 it.owner == repo.continueWatchingOwner() && it.access.accepts(automaticAccess()) && playable.providerIsCurrent()
         }
     }
+
+    /** A parent detail or a pending retry must never provide a release hint for another mount. */
+    internal fun partyAcceptedSource(playable: Playable): StreamSource? = acceptedMount?.takeIf {
+        playable.mountIdentity != null && playable.mountIdentity === it.playable.mountIdentity &&
+            playable.watchPartyVideoId == it.playable.watchPartyVideoId && playable.url == it.playable.url &&
+            it.owner == repo.continueWatchingOwner() && playable.providerIsCurrent() && isRouteAdmissionCurrent()
+    }?.source
 
     private inner class AutomaticChoice(
         val mount: AcceptedMount,
@@ -1663,6 +1676,7 @@ class DetailViewModel(
                     it.providerGesture() && sourceRequestFence.accepts(token, sourceSticky.currentProfileId())
                 })
         }
+        partySettlement.value = null
         sourceSettlement.value = EpisodeSourceSettlement(token)
         sourceLoadJob?.cancel()
         episodeBudgetJob?.cancel()
@@ -1984,6 +1998,7 @@ class DetailViewModel(
                         _streams.value = UiState.Success(displayRaw)
                     }
                     sourceModel.setRawGroups(raw)
+                    partySettlement.value = request.takeIf { update.terminal && !update.timedOut && update.loaded == update.total }
                     if (update.selectionReady) sourceSettlement.value = EpisodeSourceSettlement(request, settled = true)
                     if (raw.isNotEmpty()) {
                         runCacheCheck(raw, episodeId, season, episodeNum, request, ctx.contentId)
@@ -2409,6 +2424,42 @@ class DetailViewModel(
     fun play(source: StreamSource) {
         clearRandomEpisodePick()
         play(source, manualPick = true, startPositionOverrideMs = linkStartOverrideMs())
+    }
+
+    /** Re-evaluate the settled, visible foreground batch. No row from a background lookup
+     * crosses this boundary, even if the host changes its choice while a resolver is suspended. */
+    internal fun partyCandidate(choice: PartyRecommendation): StreamSource? {
+        val request = partySettlement.value ?: return null
+        if (choice.manual || choice.match == null || !isRouteAdmissionCurrent() ||
+            sourceRequestFence.currentToken() !== request || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) ||
+            request.targetId != _selectedEpisodeId.value || (request.targetId ?: id) != choice.target.videoId ||
+            type != choice.target.type || id != choice.target.id) return null
+        val detail = (_meta.value as? UiState.Success)?.data ?: return null
+        if (partySelection(detail, request.targetId)?.mediaId != choice.target.mediaId) return null
+        val rows = visiblePlayerGroups().flatMap { it.streams }
+        return partyUniqueMatch(choice.target.mediaId, choice.match, rows)
+    }
+
+    internal fun partyAutoAllowed(row: StreamSource): Boolean =
+        autoPickEnabled && automaticAccess()?.metered == false && row.partyDirectMedia() && row.infoHash == null &&
+            !row.isUsenet && !row.isTorrent && row.requestHeaders.isEmpty() && row.externalSubtitles.isEmpty() &&
+            row.externalSubtitleTracks.isEmpty() && row.notWebReady != true && !ProviderHealth.penaltyActive(row.addon) &&
+            row.nativePlaybackToken != null && row.nativePlaybackToken == bestSource()?.nativePlaybackToken &&
+            com.vortx.android.engine.nativeDirectPlayable(row)?.url == row.url
+
+    internal fun playPartyMatch(choice: PartyRecommendation, row: StreamSource, automatic: Boolean, live: () -> Boolean) {
+        if (_playback.value is Playback.Resolving || _playback.value is Playback.Ready) return
+        val access = automaticAccess() ?: return
+        fun current(): Boolean = live() && automaticAccess()?.let {
+            access.profile === it.profile && access.credentialRevision == it.credentialRevision && access.metered == it.metered
+        } == true &&
+            partyCandidate(choice)?.nativePlaybackToken == row.nativePlaybackToken &&
+            (!automatic || partyAutoAllowed(row))
+        if (!current()) return
+        clearRandomEpisodePick()
+        // A match can never grant provider authority. Only tapping an actual local source
+        // supplies that gesture. Keep the party and lifecycle witness on the main dispatcher.
+        play(row, manualPick = false, startPositionOverrideMs = null, preparedAdmission = { current() })
     }
 
     private fun playAutomatically(source: StreamSource, startPositionOverrideMs: Long? = null,

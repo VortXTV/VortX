@@ -101,15 +101,16 @@ struct EpisodeSourceInventory: Decodable, Equatable {
     func sources(for videoID: String) -> [StreamSource] {
         providers(seriesID: nil, videoID: videoID).map(\.source)
     }
-    func providers(seriesID: String?, videoID: String) -> [EpisodeSourceProvider] {
-        descriptors.compactMap { descriptor in
+    func providers(seriesID: String?, videoID: String, mediaType: String = "series") -> [EpisodeSourceProvider] {
+        guard mediaType == "movie" || mediaType == "series" else { return [] }
+        return descriptors.compactMap { descriptor in
             let manifest = descriptor.manifest
             func supports(_ name: String, id: String) -> Bool {
                 guard !id.isEmpty else { return false }
                 return (manifest.resources ?? []).contains(where: { resource in
                     let types = resource.types?.isEmpty == false ? resource.types! : manifest.types ?? []
                     let prefixes = resource.idPrefixes ?? manifest.idPrefixes ?? []
-                    return resource.name == name && (types.isEmpty || types.contains("series"))
+                    return resource.name == name && (types.isEmpty || types.contains(mediaType))
                         && (prefixes.isEmpty || prefixes.contains(where: id.hasPrefix))
                 })
             }
@@ -421,15 +422,15 @@ enum EpisodeSourceCollection {
         resourceURL(base: base, resource: "stream", id: episodeID)
     }
 
-    static func resourceURL(base: String, resource: String, id: String) -> URL? {
-        guard var url = URLComponents(string: base), url.host != nil,
+    static func resourceURL(base: String, resource: String, id: String, mediaType: String = "series") -> URL? {
+        guard mediaType == "movie" || mediaType == "series", var url = URLComponents(string: base), url.host != nil,
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               url.user == nil, url.password == nil, url.fragment == nil,
               ["stream", "meta"].contains(resource), !id.isEmpty,
               let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))) else { return nil }
         url.percentEncodedPath = url.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            .isEmpty ? "/\(resource)/series/\(escaped).json"
-            : url.percentEncodedPath + (url.percentEncodedPath.hasSuffix("/") ? "" : "/") + "\(resource)/series/\(escaped).json"
+            .isEmpty ? "/\(resource)/\(mediaType)/\(escaped).json"
+            : url.percentEncodedPath + (url.percentEncodedPath.hasSuffix("/") ? "" : "/") + "\(resource)/\(mediaType)/\(escaped).json"
         return url.url
     }
 

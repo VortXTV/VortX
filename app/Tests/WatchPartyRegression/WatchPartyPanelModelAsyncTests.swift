@@ -26,6 +26,7 @@ private final class PanelModelFixture {
     var malformedPhoneFlag = false
     private(set) var phoneActions: [WatchPartyPhone.Command] = []
     var now: TimeInterval = 100
+    var hasPlayer = true
     var titleToken = SyntheticParty.title
     var sessionID = "synthetic-model-playback-session"
     var localPosition: Int64 = 100
@@ -72,7 +73,7 @@ private final class PanelModelFixture {
                 return true
             },
             currentAuth: { [weak self] in self?.currentAuth },
-            currentContext: { [weak self] in self?.context },
+            currentContext: { [weak self] in self?.hasPlayer == true ? self?.context : nil },
             inviteAllowed: { [weak self] in self?.mayReview == true },
             localTitle: { WatchPartyInviteLink.localTitle(name: "Sample film", season: 2, episode: 3) },
             previewTime: { [weak self] in self?.now ?? 0 },
@@ -80,7 +81,7 @@ private final class PanelModelFixture {
                 guard let self else { return nil }
                 self.snapshotPositions.append(self.localPosition)
                 return .init(action: self.isPlaying ? "play" : "pause",
-                             mediaId: SyntheticParty.title, positionMs: self.localPosition)
+                             mediaId: self.titleToken, positionMs: self.localPosition)
             },
             ownerGeneration: { [weak self] in self?.ownerGeneration ?? UUID() },
             ownerWillReconnect: { [weak self] in
@@ -452,7 +453,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
         await asyncDrain()
         try asyncRequire(fixture.model.connected && !fixture.model.isHost && fixture.model.errorText == nil &&
                          socket.sent.allSatisfy { $0.kind != "reserve" }, "guest actions cannot publish to the party")
-        try asyncRequire(fixture.model.isFollowing, "a connected guest follows the shared timeline")
+        try asyncRequire(!fixture.model.isFollowing, "join alone cannot suppress local controls before a matching host frame")
         fixture.model.cancelAndDisconnect()
         await asyncDrain()
         try asyncRequire(!fixture.model.isFollowing && socket.closeCount == 1 &&
@@ -987,9 +988,9 @@ struct WatchPartyPanelModelAsyncTestRunner {
             let local = server.addingTimeInterval(-lag)
             var bytes: Data?
             let store = WatchPartyHostReservations(write: { bytes = $0 }, now: { local })
-            let saved = store.save(hostHandle: SyntheticParty.hostHandle, expiresAtMs: fixed, for: host.context)
+            let saved = store.save(hostHandle: SyntheticParty.hostHandle, expiresAtMs: fixed, for: host.auth)
             let reloaded = WatchPartyHostReservations(read: { bytes }, now: { local })
-            try asyncRequire(saved?.expiresAtMs == fixed && reloaded.matching(host.context) == saved &&
+            try asyncRequire(saved?.expiresAtMs == fixed && reloaded.matching(host.auth) == saved &&
                              WatchPartyClientSession.hostLifetime(expiresAtMs: fixed, now: local) == 86_400,
                              "a slow clock keeps the server timestamp but cannot schedule more than one day")
         }
@@ -1007,7 +1008,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
         defer { host.cleanup() }
         let first = try await host.createHost()
         let oldKey = host.roomKey
-        let original = store.matching(host.context)
+        let original = store.matching(host.auth)
         host.model.cancelAndDisconnect()
         guard let data = saved, let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let scope = fields["scope"] as? String, let digest = Data(base64Encoded: scope) else {
@@ -1026,9 +1027,8 @@ struct WatchPartyPanelModelAsyncTestRunner {
         let second = try PanelModelFixture(reservations: restored)
         defer { second.cleanup() }
         second.titleToken = "different_title"
-        await second.model.resumeParty()
-        try asyncRequire(!second.model.canResumeParty && second.transport.http.requests.isEmpty,
-                         "a different title cannot redeem the saved reservation")
+        try asyncRequire(second.model.canResumeParty && second.transport.http.requests.isEmpty,
+                         "a lobby return is scoped to this viewer even after changing films")
         second.titleToken = SyntheticParty.title
         second.mayReview = false
         await second.model.resumeParty()
@@ -1048,11 +1048,11 @@ struct WatchPartyPanelModelAsyncTestRunner {
                         .resumed(40, expiry: SyntheticParty.roomEnd + 1)] {
             second.transport.http.enqueue(invalid)
             await second.model.resumeParty()
-            try asyncRequire(restored.matching(second.context) == original && second.transport.sockets.isEmpty,
+            try asyncRequire(restored.matching(second.auth) == original && second.transport.sockets.isEmpty,
                              "a changed host handle or extended deadline cannot open a new socket")
         }
         let replacement = try await second.createHost(resuming: true)
-        try asyncRequire(second.roomKey != oldKey && restored.matching(second.context) == original &&
+        try asyncRequire(second.roomKey != oldKey && restored.matching(second.auth) == original &&
                          second.transport.http.requests.map(\.kind) == [.resume, .resume, .resume, .resume, .ticket] &&
                          second.transport.http.boundaryValid && second.model.connected && second.model.isHost,
                          "resuming keeps the fixed room deadline and generates a new local key")
@@ -1069,7 +1069,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
             if mode == "expiry" {
                 let stale = WatchPartyHostReservations(read: { data }, write: { retained = $0 },
                     now: { Date(timeIntervalSince1970: Double(SyntheticParty.roomEnd) / 1_000) })
-                try asyncRequire(stale.matching(fresh.context) == nil, "the hard deadline applies across relaunch")
+                try asyncRequire(stale.matching(fresh.auth) == nil, "the hard deadline applies across relaunch")
             } else if mode == "account" {
                 let other = try PanelModelFixture(accountID: "11234567-89ab-cdef-0123-456789abcdef", reservations: isolated)
                 defer { other.cleanup() }
@@ -1307,8 +1307,220 @@ struct WatchPartyPanelModelAsyncTestRunner {
     }
 
     @MainActor
+    static func guestLaunchSurvivesOnlyItsOwnSelection() async throws {
+        let intent = WatchPartyGuestIntent()
+        let a = "movie-a", b = "episode-b"
+        try asyncRequire(intent.begin(a, automatic: nil, current: { true }) == nil, "a guest cannot launch with no selection")
+        try asyncRequire(!intent.select(a) && intent.route == nil, "normal browsing cannot start playback")
+        intent.open(a, current: { false })
+        guard let hidden = intent.route else { throw AsyncHarnessError.missingHandle }
+        try asyncRequire(intent.begin(a, automatic: hidden, current: { true }) == nil, "wrong parked page rejected")
+        intent.open(a, current: { true })
+        guard let route = intent.route,
+              let launch = intent.begin(a, automatic: route, current: { true }) else { throw AsyncHarnessError.missingHandle }
+        try asyncRequire(launch.automatic && launch.isCurrent && !intent.allows(route), "one-use countdown")
+        _ = intent.select(b)
+        _ = intent.select(a)
+        await Task.yield()
+        try asyncRequire(!launch.isCurrent, "late media after A to B to A must not launch")
+        guard let tapped = intent.begin(a, automatic: nil, current: { true }) else { throw AsyncHarnessError.missingHandle }
+        intent.decline(a)
+        await Task.yield()
+        try asyncRequire(!tapped.isCurrent && !intent.select(nil) && intent.select(a), "manual pick cancels a pending resolver and survives browse")
+        intent.open(a, current: { true })
+        try asyncRequire(intent.route == nil, "no second countdown without a different title")
+        try asyncRequire(!intent.select(b), "new episode permits a local choice")
+        try asyncRequire(intent.begin(a, automatic: nil, current: { true }) == nil, "a retired title cannot reacquire permission")
+        guard let guest = intent.begin(b, automatic: nil, current: { true }) else { throw AsyncHarnessError.missingHandle }
+        intent.suspend()
+        await Task.yield()
+        try asyncRequire(!guest.isCurrent && intent.route == nil, "inactive viewers cannot launch from a pending receipt")
+        guard let last = intent.begin(b, automatic: nil, current: { true }) else { throw AsyncHarnessError.missingHandle }
+        intent.reset()
+        try asyncRequire(!last.isCurrent && intent.route == nil, "leaving revokes outstanding manual admission")
+    }
+
+    @MainActor
+    static func roomWriterOutlivesPlayer() async throws {
+        let host = try PanelModelFixture()
+        defer { host.cleanup() }
+        let socket = try await host.createHost()
+        let room = host.model!
+        let original = host.ownerGeneration
+        host.model.send("seek", positionMs: 9_000)
+        try await asyncEventually("transport reserves old A") {
+            socket.sent.filter { $0.kind == "reserve" }.count == 1
+        }
+        host.hasPlayer = false
+        room.playbackChanged()
+        var counter = 0
+        func attach(_ id: UUID, title: String, offset: Int64) {
+            let context = WatchPartyClientSession.ApplyContext(target: host.target, auth: host.auth, titleToken: title,
+                playbackSessionID: "live", loadToken: PlayerLoadToken(syntheticID: UUID()), localOwnerGeneration: id)
+            room.attach(id, current: { context }, snapshot: { .init(action: "pause", mediaId: title, positionMs: offset) },
+                title: { nil }, selection: { nil }, performControl: { _ in counter += 1; return true },
+                performPhoneControl: { _ in counter += 1; return true })
+        }
+        let b = UUID(), a2 = UUID()
+        attach(b, title: "another-title", offset: 7)
+        attach(a2, title: SyntheticParty.title, offset: 8)
+        room.detach(b)
+        try await host.grant(41, reserveCount: 1, on: socket)
+        let first = try await host.publication(0, on: socket)
+        try asyncRequire(first == .browse, "a reserved seek for A cannot be sent to replacement A")
+        try await host.echo(0, on: socket)
+        try await host.grant(42, reserveCount: 2, on: socket)
+        let second = try await host.publication(1, on: socket)
+        try asyncRequire(second.positionMs == 8 && second.action == "pause", "the current attachment is sampled next")
+        room.detach(a2)
+        try await host.echo(1, on: socket)
+        try await host.grant(43, reserveCount: 3, on: socket)
+        let last = try await host.publication(2, on: socket)
+        try await host.echo(2, on: socket)
+        try asyncRequire(host.ownerGeneration == original && room.connected && last == .browse && counter == 0 &&
+                         socket.closeCount == 0 && host.transport.http.leaveAttempts == 0,
+                         "freshly detached sent echo leaves room live in the lobby")
+        host.mayReview = false
+        try await host.emit(.event("member-ready", sequence: 44), on: socket)
+        try asyncRequire(!room.connected && room.roomState == nil, "profile or PIN retirement ends local access")
+    }
+
+    @MainActor
+    static func lobbyWireIsStrict() async throws {
+        let key = Data(repeating: 5, count: 32)
+        func open(_ raw: String) throws -> WatchPartyWire.Control? {
+            let aad = WatchPartyWire.associatedData(roomGeneration: SyntheticParty.generation, leaderTerm: 1, serverSequence: 41)!
+            let box = try AES.GCM.seal(Data(raw.utf8), using: SymmetricKey(data: key), authenticating: aad)
+            return WatchPartyWire.open(box.combined!.base64EncodedString(), roomKey: key,
+                roomGeneration: SyntheticParty.generation, leaderTerm: 1, serverSequence: 41)
+        }
+        let id = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: "tt1234567:2:3")!
+        let valid = #"{"action":"select","mediaId":"\#(id)","positionMs":0,"selection":{"type":"series","id":"tt1234567","title":"Sample film","overview":"A mystery.","poster":"/sample.jpg","season":2,"episode":3}}"#
+        let vector = WatchPartyWire.open("AAECAwQFBgcICQoLPCC3eLGMrXWve7X41IUdDvf0qxadHjsVWS6BpydLLcFrX5y414d+yxvMEN/xs39/nx8Cwz2k8r9L9nVfYYKqm5sRlzeR/GQ3RXaGTJ/gfYFM46YMOxBxUs3RvL8dnNzuv5E2iIZ7szjqZU7Xak8DDN8VC86Q5wm4JJt196CSGj+JYTTzguDpfyqVIdVRv274FKCLUBVF9jn4fcRVlaSMnOX++2LLxe4/hwSon6z0ptHyp6RRq8Ya2BK+uelT6ZWDfD/+n3//7OsYN7GFl3Drt88UiBEfLJiCFPDpqC9qtchvAbHfj1NsQTdlgjvIbMXHhD6i0Hu2jFz9aJeecB4=",
+            roomKey: Data(0...31), roomGeneration: String(repeating: "G", count: 24), leaderTerm: 1, serverSequence: 7)
+        try asyncRequire(vector?.selection?.episode == 3 && vector?.selection?.title == "The Test",
+                         "the deterministic cross-platform lobby vector opens")
+        let forgedHint = valid.replacingOccurrences(of: "\"episode\":3", with: "\"episode\":3,\"match\":\"\(id)\"")
+        let hintedSelection = try open(forgedHint)
+        let acceptedPlayback = try open(forgedHint.replacingOccurrences(of: "\"select\"", with: "\"play\""))
+        try asyncRequire(hintedSelection == nil && acceptedPlayback?.selection?.match == id,
+                         "only an accepted host playback stream can carry the comparison hint")
+        try asyncRequire(WatchPartyWire.Selection.publicTitle("Fate/stay night") == "Fate stay night" &&
+                         WatchPartyWire.Selection.publicTitle("https://sample.invalid/show") == nil &&
+                         WatchPartyWire.Selection.publicTitle("token=private/name") == nil &&
+                         WatchPartyWire.Selection.publicTitle("media/some/file") == nil,
+                         "only isolated slash punctuation in a public title may be normalized")
+        let result = try open(valid)
+        try asyncRequire(result?.selection?.title == "Sample film" && result?.isPlayback == false,
+                         "selection is a bounded poster card, never a playback command")
+        let browse = #"{"action":"browse","mediaId":"vortx_lobby_v1","positionMs":0}"#
+        let lobby = try open(browse)
+        try asyncRequire(lobby == .browse, "exact browse state accepted")
+        for (field, change) in [
+            ("select", "browse"), ("\"positionMs\":0", "\"positionMs\":true"),
+            ("\"positionMs\":0", "\"positionMs\":1"), ("\"season\":2", "\"season\":2.0"),
+            ("\"episode\":3", "\"episode\":3,\"other\":0"), ("\"episode\":3", "\"episode\":3,\"match\":\"bad\""),
+            ("Sample film", "www.example.invalid"), ("Sample film", "[poster](link)"),
+            ("Sample film", "clientSecret: hidden"), ("Sample film", "signature: hidden"),
+            ("Sample film", "sessionKey: hidden"), ("Sample film", "authKey: hidden"),
+            ("Sample film", "passwd: hidden"), ("Sample film", "mailto: person"),
+            ("Sample film", "id_token: hidden"), ("Sample film", "eyJwk.xp4yf.b12"),
+            ("Sample film", "a\\u202Eb"), ("Sample film", "token=secret"),
+            ("Sample film", String(repeating: "é", count: 121)), ("Sample film", "line\\nbreak"),
+            ("tt1234567", "file:/local"), ("/sample.jpg", "/sample.jpg?token=abc"),
+            ("A mystery.", "contact@example.invalid"), ("A mystery.", String(repeating: "a", count: 1401))
+        ] {
+            let invalid = try open(valid.replacingOccurrences(of: field, with: change))
+            try asyncRequire(invalid == nil, "forged card or malformed action rejected")
+        }
+        for action in ["select", "play", "pause", "seek"] {
+            let other = valid.replacingOccurrences(of: "select\"", with: "\(action)\"")
+                .replacingOccurrences(of: "\"episode\":3", with: "\"episode\":4")
+            let forged = try open(other)
+            try asyncRequire(forged == nil, "valid digest for another episode never reaches display or playback")
+        }
+        let malformed = try open(browse.replacingOccurrences(of: "vortx_lobby_v1", with: "video"))
+        try asyncRequire(malformed == nil, "browse sentinel must match")
+    }
+
+    @MainActor
+    static func lobbySurvivesPlayerChanges() async throws {
+        let host = try PanelModelFixture(), guest = try PanelModelFixture()
+        defer { host.cleanup(); guest.cleanup() }
+        host.hasPlayer = false
+        guest.hasPlayer = false
+        host.chatId = String(repeating: "a", count: 24)
+        host.model.setChatForeground(true)
+        let leader = try await host.createHost()
+        guard let off = host.model.visibleChat, let link = host.model.inviteURL else { throw AsyncHarnessError.missingHandle }
+        host.model.setChat(ticket: off.ticket, enabled: true)
+        try await asyncEventually("lobby chat opts in") { leader.sent.last?.kind == "chat.set" }
+        try await host.emitChat(#"{"kind":"chat.state","enabled":true}"#, on: leader)
+        guard let ticket = host.model.visibleChat?.ticket else { throw AsyncHarnessError.missingHandle }
+        guest.model.review(link.absoluteString)
+        guard let review = guest.model.preview else { throw AsyncHarnessError.missingHandle }
+        guest.transport.http.enqueue(.joined(40, role: "member"))
+        guest.transport.http.enqueue(.ticket)
+        let joining = guest.job { await guest.model.confirm(review.id) }
+        try await asyncEventually("join without any player") { guest.transport.sockets.first?.challenges.count == 1 }
+        guard let follower = guest.transport.sockets.first, let nonce = follower.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+        try follower.deliver(.connected("member", sequence: 40))
+        try follower.deliver(.proof(nonce, sequence: 40))
+        try await joining.value("lobby join proves socket")
+        try await host.emit(.event("member-ready", sequence: 41), on: leader)
+        try await guest.emit(.event("member-ready", sequence: 41), on: follower)
+        func transfer(_ index: Int, action: String) async throws {
+            let sequence = Int64(index + 42)
+            try await host.grant(sequence, reserveCount: index + 1, on: leader)
+            let notice = try await host.publication(index, on: leader)
+            try asyncRequire(notice.action == action, "lobby sends fresh host state")
+            var event = SyntheticServerFrame.event("sealed", sequence: sequence)
+            event.ciphertext = leader.publishes[index].ciphertext
+            try await guest.emit(event, on: follower)
+            try await host.echo(index, on: leader)
+            try asyncRequire(guest.client.testingState.serverSequence == sequence && host.model.connected &&
+                             guest.model.connected && host.model.visibleChat?.ticket == ticket &&
+                             host.model.inviteURL == link, "one socket, key, invitation and opted-in chat survive")
+        }
+        try await transfer(0, action: "browse")
+        let card = WatchPartyWire.Selection(type: "movie", id: "tt1234567", title: "Sample film", overview: "A film.",
+                                             poster: "/sample.jpg", season: 0, episode: 0)
+        let token = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: card.id)!
+        host.model.choose(card, mediaID: token)
+        try await transfer(1, action: "select")
+        try asyncRequire(guest.model.roomState?.selection == card && guest.performedControls.isEmpty, "notice is not authority")
+        host.titleToken = token
+        host.hasPlayer = true
+        host.isPlaying = true
+        host.model.playbackChanged()
+        try await transfer(2, action: "play")
+        guest.hasPlayer = true
+        host.model.send("seek", positionMs: 2_000)
+        try await transfer(3, action: "seek")
+        try asyncRequire(!guest.model.isFollowing && guest.performedControls.isEmpty, "mismatched player never moves")
+        guest.titleToken = token
+        guest.model.playbackChanged()
+        host.model.send("pause", positionMs: 2_100)
+        try await transfer(4, action: "pause")
+        try asyncRequire(guest.model.isFollowing && guest.performedControls.count == 1, "fresh match resumes sync")
+        host.hasPlayer = false
+        host.model.playbackChanged()
+        try await transfer(5, action: "browse")
+        try asyncRequire(!guest.model.isFollowing && guest.performedControls.count == 1 &&
+                         guest.model.roomState?.action == "browse" && guest.transport.sockets.count == 1 &&
+                         host.transport.sockets.count == 1, "leaving playback never leaves the party")
+        guest.model.cancelAndDisconnect()
+        try asyncRequire(!guest.model.connected && host.model.connected && guest.transport.http.leaveAttempts == 0 &&
+                         guest.model.roomState == nil, "guest leaves locally without terminating the host")
+    }
+
+    @MainActor
     static func main() async {
         let groups: [(String, @MainActor () async throws -> Void)] = [
+            ("guest countdown, manual picks and asynchronous launch retirement", guestLaunchSurvivesOnlyItsOwnSelection),
+            ("late reservation, A-B-A and sent echo stay in one verified room", roomWriterOutlivesPlayer),
+            ("lobby wire rejects active content and malformed notices", lobbyWireIsStrict),
+            ("lobby survives browsing, late join, matching playback and exit", lobbySurvivesPlayerChanges),
             ("phone consent, QR, host controls and guest isolation", phoneRequiresRoleAndConsent),
             ("explicit optional chat and independent playback ordering", chatNeedsConsentAndNeverOwnsPlayback),
             ("chat failure, PiP and owner fencing", chatFailuresAndOwnerLossStayLocal),

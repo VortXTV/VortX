@@ -206,6 +206,7 @@ struct iOSRootView: View {
 
     var body: some View {
         shellWithProfilePicker
+            .modifier(WatchPartyLifetime())
             .modifier(iOSPlaybackTitleQueueHost())
             // A shared VortX link opens its title page once the picker and any PIN are done.
             .modifier(iOSDeepLinkHost(pickerOwed: pickerOwed))
@@ -318,6 +319,7 @@ struct iOSRootView: View {
                 updateBanner
                 if launchReady, shellVisible, !playbackGate.playerActive {
                     NativeWatchedMigrationNotice()
+                    WatchPartyShellBar()
                 }
             }
         }
@@ -7370,9 +7372,9 @@ extension View {
     /// dodge the Beta 7 crash), so a Mac user had no way to go back and the keyboard did nothing. This
     /// overlays an in-content Back affordance in the top-leading corner AND wires Escape + Cmd-[ to pop the
     /// NavigationStack. iOS keeps the system back button, so this is a no-op there.
-    @ViewBuilder func macBackAffordance() -> some View {
+    @ViewBuilder func macBackAffordance(reservingSpace: Bool = false) -> some View {
         #if os(macOS)
-        modifier(MacBackAffordance())
+        modifier(MacBackAffordance(reservingSpace: reservingSpace))
         #else
         self
         #endif
@@ -7406,26 +7408,22 @@ extension PushLink where Label == Text {
 /// view). The shortcut buttons are zero-size + hidden so they only register the key equivalents.
 private struct MacBackAffordance: ViewModifier {
     @Environment(\.dismiss) private var dismiss
-    func body(content: Content) -> some View {
-        content
-            .navigationBarBackButtonHidden(true)
-            .overlay(alignment: .topLeading) {
-                Button { dismiss() } label: {
-                    Label("Back", systemImage: "chevron.left")
-                        .labelStyle(.titleAndIcon)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.textPrimary)
-                        .padding(.horizontal, Theme.Space.sm)
-                        .padding(.vertical, 6)
-                        // Floating Back chrome over the detail content on the shared glass primitive: warm
-                        // glass + top highlight, Liquid Glass on macOS 26, opaque warm fallback under Reduce
-                        // Transparency. Matches the nav / transport discs (CircleIconDisc).
-                        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, Theme.Space.md)
-                .padding(.top, Theme.Space.md)
+    let reservingSpace: Bool
+
+    @ViewBuilder private func withBackButton(_ content: Content) -> some View {
+        if reservingSpace {
+            VStack(alignment: .leading, spacing: 0) {
+                backButton
+                content
             }
+        } else {
+            content.overlay(alignment: .topLeading) { backButton }
+        }
+    }
+
+    func body(content: Content) -> some View {
+        withBackButton(content)
+            .navigationBarBackButtonHidden(true)
             .background(
                 // Hidden key-equivalent buttons: Escape and Cmd-[ both pop, matching macOS conventions.
                 Group {
@@ -7434,6 +7432,21 @@ private struct MacBackAffordance: ViewModifier {
                 }
                 .frame(width: 0, height: 0)
             )
+    }
+
+    private var backButton: some View {
+        Button { dismiss() } label: {
+            Label("Back", systemImage: "chevron.left")
+                .labelStyle(.titleAndIcon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .padding(.horizontal, Theme.Space.sm)
+                .padding(.vertical, 6)
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, Theme.Space.md)
+        .padding(.top, Theme.Space.md)
     }
 }
 #endif

@@ -254,6 +254,11 @@ struct RootView: View {
         /// Select on an ambient Continue Watching slide: the title page, playing as Library Play does.
         case ambientResume(AmbientResumeRoute)
 
+        var partyPage: WatchPartyPage? {
+            guard case let .deepLink(target, _) = self else { return nil }
+            return .tv(target.parkedAt)
+        }
+
         var id: ShellCoverID {
             switch self {
             case .deepLink(let target, let action): return .deepLink(type: target.type, id: target.id, action: action)
@@ -296,38 +301,41 @@ struct RootView: View {
                 // Hung on the shell child rather than on the ZStack because the profile picker's cover is
                 // already on the ZStack, and two presentation modifiers on ONE view do not both present.
                 .fullScreenCover(item: shellCoverBinding, onDismiss: acknowledgeShellCover) { cover in
-                    switch cover {
-                    case .deepLink(let target, let action):
-                        // A link never plays a title by itself: the page opens as any title page does, on the
-                        // episode and time a shared link names with Watch focused, and only a link presented as a
-                        // trailer hands it the one claim that lets it run its trailer.
-                        NavigationStack {
-                            DetailView(type: target.type, id: target.id,
-                                       initialResumeSeconds: target.startSeconds.map(Double.init),
-                                       linkEpisode: target.episode,
-                                       shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
-                        }
-                    case .queueDetail(let route):
-                        NavigationStack {
-                            DetailView(type: route.entry.candidate.type,
-                                       id: route.entry.candidate.contentID,
-                                       autoPlayOnAppear: true,
-                                       randomPlayIntent: route.intent,
-                                       playbackQueueToken: route.token,
-                                       initialVideoID: route.entry.candidate.videoIDHint)
-                                .safeAreaInset(edge: .top) { PlaybackTitleQueueRouteActions(routeID: route.id) }
-                        }
-                    case .queueEditor:
-                        PlaybackTitleQueueEditor()
-                    case .ambientResume(let route):
-                        NavigationStack {
-                            DetailView(type: route.type, id: route.contentID,
-                                       autoPlayOnAppear: true,
-                                       randomPlayIntent: route.intent,
-                                       initialResumeSeconds: route.resumeSeconds,
-                                       initialVideoID: route.videoID)
+                    Group {
+                        switch cover {
+                        case .deepLink(let target, let action):
+                            // A link never plays a title by itself: the page opens as any title page does, on the
+                            // episode and time a shared link names with Watch focused, and only a link presented as a
+                            // trailer hands it the one claim that lets it run its trailer.
+                            NavigationStack {
+                                DetailView(type: target.type, id: target.id,
+                                           initialResumeSeconds: target.startSeconds.map(Double.init),
+                                           linkEpisode: target.episode,
+                                           shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
+                            }
+                        case .queueDetail(let route):
+                            NavigationStack {
+                                DetailView(type: route.entry.candidate.type,
+                                           id: route.entry.candidate.contentID,
+                                           autoPlayOnAppear: true,
+                                           randomPlayIntent: route.intent,
+                                           playbackQueueToken: route.token,
+                                           initialVideoID: route.entry.candidate.videoIDHint)
+                                    .safeAreaInset(edge: .top) { PlaybackTitleQueueRouteActions(routeID: route.id) }
+                            }
+                        case .queueEditor:
+                            PlaybackTitleQueueEditor()
+                        case .ambientResume(let route):
+                            NavigationStack {
+                                DetailView(type: route.type, id: route.contentID,
+                                           autoPlayOnAppear: true,
+                                           randomPlayIntent: route.intent,
+                                           initialResumeSeconds: route.resumeSeconds,
+                                           initialVideoID: route.videoID)
+                            }
                         }
                     }
+                    .environment(\.watchPartyPage, cover.partyPage)
                 }
             if let req = presenter.request {
                 // #76: AVPlayer is now FIRST-CLASS under the full TVPlayerView chrome. Every request goes to
@@ -380,6 +388,7 @@ struct RootView: View {
         .fullScreenCover(isPresented: pickerPresented) {
             ProfilePickerView(authentication: profileAuthentication, pickerPresentation: profiles.pickerPresentation())
         }
+        .modifier(WatchPartyLifetime())
         .modifier(ProfilePickerRecoveryOffer(profiles: profiles, canPresent: presenter.request == nil && presentedShellCover == nil))
         .onAppear {
             syncShellCover()
@@ -817,7 +826,10 @@ struct RootTabView: View {
         .tint(theme.accent)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if launchReady, presenter.request == nil {
-                NativeWatchedMigrationNotice()
+                VStack(spacing: 0) {
+                    NativeWatchedMigrationNotice()
+                    WatchPartyShellBar()
+                }
             }
         }
         // Offline chip (#120): a quiet bottom capsule while the device has no network path. Pure

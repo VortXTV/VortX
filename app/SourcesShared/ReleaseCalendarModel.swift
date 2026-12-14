@@ -679,6 +679,9 @@ struct UpcomingView: View {
             .padding(.vertical, Theme.Space.md)
         }
         .navigationTitle("Upcoming")
+        #if os(macOS)
+        .macBackAffordance(reservingSpace: true)
+        #endif
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .onAppear { reload() }
         .onValueChange(of: scope) { _ in reload() }
