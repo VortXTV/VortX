@@ -466,7 +466,12 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
 
 @MainActor private func downloadCompanions() {
     let manager = FileManager.default
-    let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    // Foundation can choose the system temporary directory even when the runner sets TMPDIR.
+    guard let scratch = ProcessInfo.processInfo.environment["TMPDIR"], scratch.hasPrefix("/") else {
+        return check(false, "the runner provides an absolute fixture directory")
+    }
+    let root = URL(fileURLWithPath: scratch, isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? manager.removeItem(at: root) }
     let id = UUID(), profile = UUID(), second = UUID()
     func slot(_ namespace: String = "account-a", _ viewer: UUID? = nil, _ cut: String = "cut1",
@@ -524,9 +529,19 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
         check(contents == [first.url.lastPathComponent] && text(replacement?.file) == Sample.accentedPlain,
               "retry and replace keep exactly one caption")
         let info = try manager.attributesOfItem(atPath: first.url.path)
-        let excluded = try first.url.deletingLastPathComponent().resourceValues(forKeys: [.isExcludedFromBackupKey])
-        check(excluded.isExcludedFromBackup == true && (info[.posixPermissions] as? NSNumber)?.intValue == 0o600,
-              "private companion file is stored outside backups")
+        check(info[.type] as? FileAttributeType == .typeRegular &&
+              (info[.posixPermissions] as? NSNumber)?.intValue == 0o600 && DownloadSubtitleFile.isPrivateCaption(first.url),
+              "the replaced companion remains a private regular file with mode 0600")
+        let viewer = first.url.deletingLastPathComponent()
+        for (label, folder) in [("library", viewer.deletingLastPathComponent()), ("viewer", viewer)] {
+            var fresh = URL(fileURLWithPath: folder.path, isDirectory: true)
+            fresh.removeAllCachedResourceValues()
+            let excluded = try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey])
+            check(excluded.isExcludedFromBackup == true, "the \(label) directory is excluded from backup")
+        }
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: input.path)
+        check(!DownloadSubtitleFile.isPrivateCaption(input), "a readable-by-others file cannot be committed")
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: input.path)
         let other = slot("account-b"), sibling = slot("account-a", second)
         try save(other, Sample.srt)
         try save(sibling, Sample.srt)

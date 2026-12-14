@@ -1,3 +1,6 @@
+#if os(macOS)
+import CoreServices
+#endif
 import CryptoKit
 import Darwin
 import Foundation
@@ -67,6 +70,31 @@ struct DownloadSubtitleFile: Equatable, Sendable {
 
     private static func isDirectory(_ url: URL) -> Bool {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+    }
+
+    static func isPrivateCaption(_ file: URL) -> Bool {
+        var info = stat()
+        return lstat(file.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+            && info.st_nlink == 1 && (info.st_mode & 0o7777) == 0o600
+    }
+
+    private static func excludeFromBackup(_ folder: URL) throws {
+        #if os(macOS)
+        // Exclude this directory itself, even if an ancestor already excludes its contents.
+        guard CSBackupSetItemExcluded(folder as CFURL, true, false) == noErr else {
+            throw ViewerSubtitleFile.Failure.unreadable
+        }
+        #else
+        var target = folder
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try target.setResourceValues(values)
+        #endif
+        var fresh = URL(fileURLWithPath: folder.path, isDirectory: true)
+        fresh.removeAllCachedResourceValues()
+        guard try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
+            throw ViewerSubtitleFile.Failure.unreadable
+        }
     }
 
     private var validFolder: Bool {
@@ -147,17 +175,16 @@ struct DownloadSubtitleFile: Equatable, Sendable {
         guard draft.destination == self, isCurrent(), Self.isDirectory(root) else {
             throw ViewerSubtitleFile.Failure.unreadable
         }
-        for var folder in [Self.directory(in: root), url.deletingLastPathComponent()] {
+        for folder in [Self.directory(in: root), url.deletingLastPathComponent()] {
             if !Self.isDirectory(folder) {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                         attributes: [.posixPermissions: 0o700])
             }
             guard Self.isDirectory(folder) else { throw ViewerSubtitleFile.Failure.unreadable }
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try folder.setResourceValues(values)
+            try Self.excludeFromBackup(folder)
         }
-        guard validFolder, revision == previous, isCurrent(), rename(draft.url.path, url.path) == 0 else {
+        guard validFolder, revision == previous, Self.isPrivateCaption(draft.url),
+              isCurrent(), rename(draft.url.path, url.path) == 0 else {
             throw ViewerSubtitleFile.Failure.unreadable
         }
         NotificationCenter.default.post(name: Self.changed, object: nil)
