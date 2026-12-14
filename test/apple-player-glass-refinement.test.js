@@ -70,9 +70,15 @@ test("time-label protection hugs actual text before fixed widths, leaving the ti
     assert(protection.includes(".padding(.horizontal, -6).padding(.vertical, -2)"));
     assert(protection.includes(".allowsHitTesting(false)"));
     assert(protection.includes("VisualEffects.glass(stored: glassChoice, reduced: false)"));
-    assert.match(protection, /if requiresContrast \{\s*content\.background \{[\s\S]*?\.fill\(Color\.black\)/);
-    const normal = protection.split("} else {").at(-1);
-    assert.match(normal, /content\s*\.shadow\(color: \.black/);
+    const [contrast, normal] = protection.split("} else {");
+    const fallback = contrast.match(/if requiresContrast \{\s*content\.background \{\s*RoundedRectangle\([^\n]*\)\s*\.fill\(Color\.(black)\)\s*\.padding/);
+    assert(fallback, "contrast mode keeps an opaque black backing");
+    assert.doesNotMatch(contrast, /\.opacity\(/);
+    // Bound only the SDR fallback tokens. Shadows over video require a render check.
+    const luminance = { black: 0, white: 1 };
+    assert((luminance.white + 0.05) / (luminance[fallback[1]] + 0.05) >= 4.5);
+    assert.match(normal, /content\s*\.shadow\(color: \.black\.opacity\(0\.95\), radius: 1\)\s*\.shadow\(color: \.black\.opacity\(0\.80\), radius: 2, y: 1\)/,
+        "normal mode needs both the tight outline and the offset shadow");
     assert.doesNotMatch(normal, /background|RoundedRectangle|\.fill\(/,
         "the ordinary clock has no rectangular backing or dark capsule");
 });
