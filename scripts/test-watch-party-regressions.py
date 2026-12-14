@@ -101,6 +101,19 @@ def verify_player_entries(sources):
     for shell in ("app/SourcesiOS/iOSRootView.swift", "app/SourcesTV/RootTabView.swift"):
         unique(sources[shell], b".modifier(WatchPartyLifetime())")
         unique(sources[shell], b"WatchPartyShellBar()")
+    root = sources["app/SourcesiOS/iOSRootView.swift"]
+    unique(root, b"if launchReady, shellVisible, !playbackGate.playerActive {\n            WatchPartyShellBar()\n        }")
+    unique(root, b"#if !os(macOS)\n                watchPartyControl\n                #endif")
+    bar = root[unique(root, b"private var cinematicTopBar:"):unique(root, b"private var horizontalTabBar:")]
+    search = unique(bar, b".popover(isPresented: $macSearchPresented)")
+    if unique(bar, b"watchPartyControl\n            #endif") < search:
+        raise RuntimeError("the Mac party button belongs directly after Search")
+    shell_bar = lobby[unique(lobby, b"struct WatchPartyShellBar:"):unique(lobby, b"private struct WatchPartyShellStatus:")]
+    desktop = shell_bar[unique(shell_bar, b"#if os(macOS)"):unique(shell_bar, b"#else")]
+    unique(desktop, b"WatchPartyEntry()")
+    unique(desktop, b"WatchPartyShellStatus(model: room)")
+    if b"Spacer(" in desktop:
+        raise RuntimeError("the Mac party button should hug the Search button")
     for detail in ("app/SourcesiOS/iOSDetailView.swift", "app/SourcesTV/DetailView.swift"):
         if sources[detail].count(b"WatchPartyEntry(meta:") < 2 or b"WatchPartySourceChoice(meta:" not in sources[detail]:
             raise RuntimeError("both films and episodes need explicit lobby and guest source choices")

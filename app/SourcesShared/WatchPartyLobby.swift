@@ -565,6 +565,15 @@ struct WatchPartyShellBar: View {
     @ObservedObject private var lobby = WatchPartyLobby.shared
 
     var body: some View {
+        #if os(macOS)
+        HStack(spacing: Theme.Space.sm) {
+            WatchPartyEntry().fixedSize()
+            if lobby.connected, let room = lobby.model {
+                WatchPartyShellStatus(model: room)
+                    .frame(maxWidth: 160, alignment: .leading)
+            }
+        }
+        #else
         HStack(spacing: 12) {
             if lobby.connected, let room = lobby.model {
                 WatchPartyShellStatus(model: room)
@@ -575,6 +584,7 @@ struct WatchPartyShellBar: View {
         .padding(.horizontal)
         .padding(.vertical, lobby.eligible ? 4 : 0)
         .background(Theme.Palette.canvas)
+        #endif
     }
 }
 

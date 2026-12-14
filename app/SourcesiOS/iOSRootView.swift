@@ -319,8 +319,10 @@ struct iOSRootView: View {
                 updateBanner
                 if launchReady, shellVisible, !playbackGate.playerActive {
                     NativeWatchedMigrationNotice()
-                    WatchPartyShellBar()
                 }
+                #if !os(macOS)
+                watchPartyControl
+                #endif
             }
         }
         // Hide the whole shell (screens, tab bar, update banner) behind brand canvas while the launch
@@ -692,6 +694,12 @@ struct iOSRootView: View {
         }
     }
 
+    @ViewBuilder private var watchPartyControl: some View {
+        if launchReady, shellVisible, !playbackGate.playerActive {
+            WatchPartyShellBar()
+        }
+    }
+
     private var cinematicTopBar: some View {
         HStack(spacing: Theme.Space.sm) {
             VortXWordmark(fontSize: 22).fixedSize()
@@ -712,6 +720,7 @@ struct iOSRootView: View {
                 macTopBar.padding(Theme.Space.md)
                     .onAppear { macSearchFocused = true }
             }
+            watchPartyControl
             #endif
         }
         .frame(maxWidth: 1_200)
