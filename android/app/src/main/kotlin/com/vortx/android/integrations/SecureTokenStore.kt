@@ -31,6 +31,7 @@ internal interface CredentialStoreAccess {
             snapshot.availability == PersistentCredentialAvailability.AVAILABLE && it.isNotEmpty()
         }
     }
+    fun replaceConfirmed(expected: Map<String, String?>, updates: Map<String, String?>): Boolean = false
     fun set(key: String, value: String?): Boolean
     fun set(values: Map<String, String?>): Boolean
     fun clear(vararg keys: String): Boolean
@@ -64,6 +65,9 @@ internal class SecureTokenStore(context: Context, fileName: String) : Credential
 
     override fun inspectExisting(key: String, isInert: (String) -> Boolean): AccountFileLocalPresence =
         store.inspectExisting(key, isInert)
+
+    override fun replaceConfirmed(expected: Map<String, String?>, updates: Map<String, String?>): Boolean =
+        store.replaceConfirmed(expected, updates)
 
     fun setIfConfirmedAbsent(key: String, value: String): ConditionalCredentialWrite =
         store.setIfConfirmedAbsent(key, value)

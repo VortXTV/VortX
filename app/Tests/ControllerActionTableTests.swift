@@ -41,8 +41,61 @@ enum ControllerActionTableTests {
         checkGlyphs(object(fixture["glyphs"]))
         checkAppleBindings(object(object(fixture["bindings"])["apple"]))
         checkInputOwners()
+        checkDestinationMenu()
         print("controller action table: \(passes) checks passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    static func checkDestinationMenu() {
+        var pad = ControllerInputState(platform: .apple, context: .browse)
+        let routes = [0, 1, 3, 5, 6] // hidden Live, merged Search, compact overflow still reachable
+        let open = pad.press(.a, atMs: 0)[0]
+        check("A first opens a menu without selecting content", ControllerMenuStep.opens(open))
+        let back = pad.press(.b, atMs: 1)[0]
+        check("B on a closed menu is not intercepted", !ControllerMenuStep.opens(back))
+        let down = pad.press(.down, atMs: 2)[0]
+        check("D-pad can open the menu", ControllerMenuStep.opens(down))
+        let held = pad.tick(atMs: 402)[0]
+        check("holding a direction cannot reopen after dismissal", !ControllerMenuStep.opens(held))
+        func step(_ event: ControllerInputEvent, _ focus: Int) -> ControllerMenuStep {
+            ControllerMenuStep.next(event, focused: focus, visible: routes)
+        }
+        check("D-pad skips a hidden item", step(down, 1) == .focus(3))
+        check("repeat only moves the highlight", step(held, 3) == .focus(5))
+        check("last row stays reachable on a hold", step(held, 6) == .none)
+        let left = pad.stick(x: -1, y: 0, atMs: 450)[0]
+        let right = pad.stick(x: 1, y: 0, atMs: 500)[0]
+        check("left stick honours the current list", step(left, 5) == .focus(3) && step(right, 5) == .focus(6))
+        check("first row stays reachable", step(left, 0) == .none)
+        check("up acts as previous", step(pad.press(.up, atMs: 520)[0], 1) == .focus(0))
+        check("A selects exactly the highlighted overflow item", step(open, 5) == .choose(5))
+        check("B dismisses without changing tabs", step(back, 3) == .dismiss)
+        check("B works even after the destination disappears",
+              ControllerMenuStep.next(back, focused: nil, visible: []) == .dismiss)
+        check("a stale highlight cannot activate a replacement", step(open, 2) == .none)
+        check("an absent highlight is never an implicit choice",
+              ControllerMenuStep.next(open, focused: nil, visible: routes) == .none)
+        let repeatA = ControllerInputEvent(atMs: 0, action: .select, button: .a, multiplier: 1, isRepeat: true)
+        check("no repeated confirmations", !ControllerMenuStep.opens(repeatA) && step(repeatA, 0) == .none)
+        check("controller input outside the browse map stays out", pad.press(.x, atMs: 540).isEmpty)
+        pad.setContext(.browse)
+        check("teardown releases every held direction", pad.tick(atMs: 2000).isEmpty)
+        var sticks = ControllerMenuSticks<Int>()
+        func moves(_ id: Int, x: Double, y: Double) -> Bool {
+            guard sticks.admits(id, x: x, y: y) else { return false }
+            return pad.stick(x: x, y: y, atMs: 2100).contains(where: ControllerMenuStep.opens)
+        }
+        sticks.handoff([(1, 0.94, 0), (2, 0, -0.8)])
+        check("a held stick cannot reopen after Back", !moves(1, x: 0.95, y: 0))
+        check("the other controller cannot take over with a held direction", !moves(2, x: 0, y: -0.95))
+        check("crossing axes while still held does not wake the next owner", !moves(1, x: 0.2, y: -0.7))
+        check("only reaching neutral arms that pad", !moves(1, x: 0.3, y: 0.28))
+        check("a second controller is still held", !moves(2, x: 0, y: -0.92))
+        check("a new press works after neutral", moves(1, x: 0.9, y: 0))
+        pad.setContext(.browse)
+        sticks.handoff([(1, 0.92, 0)])
+        check("presenting the sheet requires another release", !moves(1, x: 0.92, y: 0))
+        check("a newly connected neutral pad remains usable", moves(3, x: 0, y: 1))
     }
 
     static func checkSettingAndVocabulary(_ fixture: JSON) {

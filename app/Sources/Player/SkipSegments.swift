@@ -13,14 +13,47 @@ struct SkipSegment: Equatable, Identifiable {
     let start: Double
     let end: Double
     var id: String { "\(kind.rawValue)-\(Int(start))" }
+
+    // Each action is a complete phrase. Word order and the case of the segment name vary by language.
     var label: String {
         switch kind {
-        case .intro:   return "Skip Intro"
-        case .recap:   return "Skip Recap"
-        case .credits: return "Skip Credits"
-        case .preview: return "Skip Preview"
+        case .intro:   return String(localized: "Skip Intro")
+        case .recap:   return String(localized: "Skip Recap")
+        case .credits: return String(localized: "Skip Credits")
+        case .preview: return String(localized: "Skip Preview")
         }
     }
+
+    func countdownLabel(remaining: Double) -> String {
+        let seconds = max(1, Int(remaining.rounded(.up)))
+        switch kind {
+        case .intro:   return String(localized: "Skip Intro in \(seconds)s")
+        case .recap:   return String(localized: "Skip Recap in \(seconds)s")
+        case .credits: return String(localized: "Skip Credits in \(seconds)s")
+        case .preview: return String(localized: "Skip Preview in \(seconds)s")
+        }
+    }
+
+    var skipNowLabel: String {
+        switch kind {
+        case .intro:   return String(localized: "Skip intro now")
+        case .recap:   return String(localized: "Skip recap now")
+        case .credits: return String(localized: "Skip credits now")
+        case .preview: return String(localized: "Skip preview now")
+        }
+    }
+
+    var cancelLabel: String {
+        switch kind {
+        case .intro:   return String(localized: "Cancel automatic skip for intro")
+        case .recap:   return String(localized: "Cancel automatic skip for recap")
+        case .credits: return String(localized: "Cancel automatic skip for credits")
+        case .preview: return String(localized: "Cancel automatic skip for preview")
+        }
+    }
+
+    static let skipHint = String(localized: "Skips this segment immediately")
+    static let cancelHint = String(localized: "Hides this prompt and will not auto-skip this segment again")
 }
 
 /// The persisted automatic-skip delay. The old `stremiox.autoSkip` Bool predates the countdown and
@@ -37,7 +70,9 @@ enum AutoSkipSettings {
     /// values, while Settings only exposes these reachable presets.
     static let choices: [Int] = [0, 5, 10, 15, 30]
     static let choiceLabels: [Int: String] = [
-        0: "Off", 5: "5 seconds", 10: "10 seconds", 15: "15 seconds", 30: "30 seconds",
+        0: String(localized: "Off"), 5: String(localized: "5 seconds"),
+        10: String(localized: "10 seconds"), 15: String(localized: "15 seconds"),
+        30: String(localized: "30 seconds"),
     ]
 
     static func delaySeconds(in defaults: UserDefaults = .standard) -> Double {

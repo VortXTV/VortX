@@ -85,6 +85,7 @@ internal fun preparedEpisodeHandoff(
     isCurrent: () -> Boolean,
     install: (List<StreamGroup>) -> Unit,
     rollback: () -> Unit,
+    onPublished: () -> Unit = {},
 ): PlayerSourceSwitchResolution {
     var adoption: com.vortx.android.data.SourcePreparationAdoption? = null
     return PlayerSourceSwitchResolution(playable.copy(startPositionMs = 0L), prepared.source, commitGate,
@@ -96,7 +97,7 @@ internal fun preparedEpisodeHandoff(
         commitRejected = {
             try { adoption?.rollback(); rollback() } finally { prepared.close() }
         },
-        commitPublished = { adoption?.commitPublished() })
+        commitPublished = { try { adoption?.commitPublished() } finally { onPublished() } })
 }
 
 /**
@@ -255,6 +256,7 @@ internal class PreparedEpisodeSlot<C : Any>(
         var retained = false
         try {
             retained = withTimeoutOrNull(timeoutMs) {
+                if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
                 withTimeoutOrNull(selectionTimeoutMs.coerceIn(0L, timeoutMs)) {
                     preparation.updates().first { it.selectionReady }
                 } ?: return@withTimeoutOrNull false
@@ -263,7 +265,10 @@ internal class PreparedEpisodeSlot<C : Any>(
                 val candidates = BingeCandidates.ordered(pick, alternates(preparation.groups))
                 val (source, resolved) = BingeCandidates.firstPlayable(candidates, { candidate, result ->
                     candidate.isTorrent && result.getOrNull()?.let { !admitResolved(it) } != false
-                }) { preparation.resolve(it) } ?: return@withTimeoutOrNull false
+                }) { candidate ->
+                    if (!accepts(ticket) || !preparation.isCurrent()) Result.failure(CancellationException("Preparation expired"))
+                    else preparation.resolve(candidate)
+                } ?: return@withTimeoutOrNull false
                 val playable = resolved.getOrNull() ?: return@withTimeoutOrNull false
                 val value = PreparedEpisode(episodeId, source, playable, preparation).also { produced = it }
                 currentCoroutineContext().ensureActive()

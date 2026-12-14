@@ -14,20 +14,62 @@ final class MediaServerCatalogsModel: ObservableObject {
     /// One rail per (server, kind). `id` is stable so SwiftUI diffing is cheap.
     struct Rail: Identifiable, Equatable {
         let id: String
+        let serverID: UUID
         let title: String
         let items: [MetaPreview]
     }
 
-    /// The rails to render, newest-server-first. Empty hides them.
-    @Published private(set) var rails: [Rail] = []
+    enum State: Error, Sendable {
+        case empty, denied, reconnect, unavailable, noMatchingCards
+
+        var message: String {
+            switch self {
+            case .empty: return String(localized: "No recent items.")
+            case .denied: return String(localized: "Access denied by the server.")
+            case .reconnect: return String(localized: "Sign in again in Media servers.")
+            case .unavailable: return String(localized: "Could not load recent items.")
+            case .noMatchingCards: return String(localized: "No matching title cards.")
+            }
+        }
+    }
+
+    struct Notice: Identifiable, Sendable {
+        let id: UUID
+        let name: String
+        let state: State
+    }
+
+    private struct Shelf: Sendable {
+        var rails: [Rail] = []
+        var notices: [Notice] = []
+    }
+
+    @Published private var shelf = Shelf()
+    private var owner: MediaServerOwner?
+    var rails: [Rail] { shelf.rails.filter { owner?.allows($0.serverID) == true } }
+    var notices: [Notice] {
+        guard let owner, owner == MediaServerOwner.current else { return [] }
+        let reconnect = MediaServerStore.shared.servers.filter(\.needsReauth).map {
+            Notice(id: $0.id, name: $0.kind.rawValue.capitalized, state: .reconnect)
+        }
+        let ids = Set(reconnect.map(\.id))
+        return reconnect + shelf.notices.filter { !ids.contains($0.id) }
+    }
+    private var requestID = UUID()
 
     private nonisolated static let maxItems = 25
     private static let refreshInterval: TimeInterval = 30 * 60
     private var lastRefresh: Date?
     private var loadTask: Task<Void, Never>?
 
+    #if MEDIA_SERVER_FIXTURES
+    func expireFixtureCache() { lastRefresh = nil }
+    var fixtureRefresh: Task<Void, Never>? { loadTask }
+    #endif
+
     /// The per-server auth snapshot the off-main fetch needs, captured on the main actor (Keychain read here).
     private struct ServerAuth: Sendable {
+        let owner: MediaServerOwner
         let id: UUID
         let kind: MediaServerKind
         let name: String
@@ -36,41 +78,74 @@ final class MediaServerCatalogsModel: ObservableObject {
         let userId: String
     }
 
-    /// Pull "recently added" for each connected server and resolve cards, at most once per `refreshInterval`.
-    /// No-op (and clears) when no server is connected, leaving the rails hidden.
     func refresh() {
-        let servers = MediaServerStore.shared.servers
-        guard !servers.isEmpty else { if !rails.isEmpty { rails = [] }; return }   // DORMANCY: no server -> no network
-        if let last = lastRefresh, Date().timeIntervalSince(last) < Self.refreshInterval, !rails.isEmpty { return }
+        let store = MediaServerStore.shared
+        guard !store.servers.isEmpty, let current = MediaServerOwner.current else { clear(); return }
+        if owner != current { clear(); owner = current }
+        if let last = lastRefresh, Date().timeIntervalSince(last) < Self.refreshInterval { return }
         guard loadTask == nil else { return }
-        // Capture auth on the main actor (Keychain reads here), then hand value types to the off-main fetch.
-        let auth: [ServerAuth] = servers.compactMap { r in
-            guard let base = r.urls.first, let token = MediaServerStore.shared.token(for: r.id), !token.isEmpty else { return nil }
-            return ServerAuth(id: r.id, kind: r.kind, name: r.name, base: base, token: token, userId: r.userId)
+        var missing: [Notice] = []
+        let auth: [ServerAuth] = store.servers.compactMap { r in
+            let token = store.token(for: r.id) ?? ""
+            let name = MediaServerAuth.safeLabel(r.name, token: token) ?? r.kind.rawValue
+            guard !r.needsReauth, !token.isEmpty else {
+                missing.append(Notice(id: r.id, name: name, state: .reconnect))
+                return nil
+            }
+            guard let first = r.urls.first, let base = MediaServerResolve.normalizedBase(first) else {
+                missing.append(Notice(id: r.id, name: name, state: .unavailable))
+                return nil
+            }
+            return ServerAuth(owner: current, id: r.id, kind: r.kind, name: name, base: base, token: token, userId: r.userId)
         }
-        guard !auth.isEmpty else { if !rails.isEmpty { rails = [] }; return }
+        let request = UUID()
+        requestID = request
         loadTask = Task { [weak self] in
-            defer { self?.loadTask = nil }
-            let built = await Self.fetchAll(auth)
-            guard let self, !Task.isCancelled else { return }
+            defer { if self?.requestID == request { self?.loadTask = nil } }
+            var built = await Self.fetchAll(auth, owner: current) { [weak self] notice in
+                // The previous shelf stays visible during refresh. Withdraw just this server
+                // before waiting for the next one, even if it never returns.
+                guard let self, !Task.isCancelled, self.requestID == request,
+                      self.owner == current, current.allows(notice.id) else { return }
+                self.shelf = Shelf(rails: self.shelf.rails.filter { $0.serverID != notice.id },
+                                   notices: self.shelf.notices.filter { $0.id != notice.id } + [notice])
+                if notice.state == .reconnect { current.expired(notice.id) }
+            }
+            guard let self, !Task.isCancelled, self.requestID == request,
+                  self.owner == current, current == MediaServerOwner.current else { return }
+            built.rails.removeAll { !current.allows($0.serverID) }
+            built.notices += missing
             self.lastRefresh = Date()
-            if !built.isEmpty { self.rails = built }   // keep the prior rails on an empty/flaky fetch
+            self.shelf = built
         }
     }
 
     func clear() {
+        requestID = UUID()
         loadTask?.cancel(); loadTask = nil
-        rails = []; lastRefresh = nil
+        owner = nil
+        shelf = Shelf()
+        lastRefresh = nil
     }
 
-    // MARK: Off-main fetch (nonisolated: JSON decode never touches the main thread)
-
-    private nonisolated static func fetchAll(_ auth: [ServerAuth]) async -> [Rail] {
-        var out: [Rail] = []
+    private nonisolated static func fetchAll(_ auth: [ServerAuth], owner: MediaServerOwner,
+                                             onRefusal: @MainActor @Sendable (Notice) -> Void) async -> Shelf {
+        var out = Shelf()
         for a in auth {
-            let (movieSeeds, showSeeds) = await recentlyAdded(a)
-            if let rail = await rail(server: a, kind: "movie", seeds: movieSeeds, suffix: "Movies") { out.append(rail) }
-            if let rail = await rail(server: a, kind: "series", seeds: showSeeds, suffix: "Shows") { out.append(rail) }
+            guard !Task.isCancelled, await MediaServerOwner.current == owner else { break }
+            do {
+                let (movies, shows) = try await recentlyAdded(a)
+                guard !Task.isCancelled, await owner.allows(a.id) else { continue }
+                let count = out.rails.count
+                if let rail = await rail(server: a, kind: "movie", seeds: movies, suffix: "Movies") { out.rails.append(rail) }
+                guard !Task.isCancelled, await owner.allows(a.id) else { continue }
+                if let rail = await rail(server: a, kind: "series", seeds: shows, suffix: "Shows") { out.rails.append(rail) }
+                if count == out.rails.count { throw movies.isEmpty && shows.isEmpty ? State.empty : State.noMatchingCards }
+            } catch {
+                let notice = Notice(id: a.id, name: a.name, state: error as? State ?? .unavailable)
+                if notice.state == .denied || notice.state == .reconnect { await onRefusal(notice) }
+                out.notices.append(notice)
+            }
         }
         return out
     }
@@ -79,10 +154,19 @@ final class MediaServerCatalogsModel: ObservableObject {
     private nonisolated static func rail(server a: ServerAuth, kind: String,
                                          seeds: [(imdb: String, title: String)], suffix: String) async -> Rail? {
         guard !seeds.isEmpty else { return nil }
-        let capped = Array(seeds.prefix(maxItems))
+        let capped = Array(seeds.filter {
+            $0.imdb.range(of: #"^tt[0-9]{5,12}$"#, options: .regularExpression) != nil && !$0.imdb.contains(a.token)
+        }.prefix(maxItems))
         let resolved: [(Int, MetaPreview)] = await withTaskGroup(of: (Int, MetaPreview?).self) { group in
             for (i, seed) in capped.enumerated() {
-                group.addTask { (i, await CinemetaPreviewResolver.preview(imdb: seed.imdb, type: kind, fallbackTitle: seed.title)) }
+                group.addTask {
+                    guard !Task.isCancelled, await a.owner.allows(a.id),
+                          let card = await CinemetaPreviewResolver.preview(imdb: seed.imdb, type: kind,
+                              fallbackTitle: MediaServerAuth.safeLabel(seed.title, token: a.token) ?? ""),
+                          !Task.isCancelled, await a.owner.allows(a.id),
+                          card.id == seed.imdb, card.type == kind else { return (i, nil) }
+                    return (i, card)
+                }
             }
             var acc: [(Int, MetaPreview)] = []
             for await (i, p) in group { if let p { acc.append((i, p)) } }
@@ -91,35 +175,41 @@ final class MediaServerCatalogsModel: ObservableObject {
         let items = resolved.sorted { $0.0 < $1.0 }.map(\.1)
         guard !items.isEmpty else { return nil }
         return Rail(id: "mediaserver:\(a.id.uuidString):\(kind)",
-                    title: "Recently added on \(a.name) · \(suffix)", items: items)
+                    serverID: a.id, title: "Recently added on \(a.name) · \(suffix)", items: items)
     }
 
-    /// Fetch (movies, shows) recently-added seeds for one server. Fail-soft: any error yields empty lists.
-    private nonisolated static func recentlyAdded(_ a: ServerAuth) async -> (movies: [(imdb: String, title: String)], shows: [(imdb: String, title: String)]) {
+    /// A refusal, a malformed payload and a valid empty list are distinct outcomes.
+    private nonisolated static func recentlyAdded(_ a: ServerAuth) async throws -> (movies: [(imdb: String, title: String)], shows: [(imdb: String, title: String)]) {
         switch a.kind {
-        case .plex:            return await plexRecentlyAdded(a)
-        case .jellyfin, .emby: return await jellyfinRecentlyAdded(a)
+        case .plex:            return try await plexRecentlyAdded(a)
+        case .jellyfin, .emby: return try await jellyfinRecentlyAdded(a)
         }
     }
 
     // MARK: Jellyfin / Emby
 
-    private nonisolated static func jellyfinRecentlyAdded(_ a: ServerAuth) async -> (movies: [(imdb: String, title: String)], shows: [(imdb: String, title: String)]) {
-        async let movies = jellyfinLatest(a, includeType: "Movie")
-        async let shows = jellyfinLatest(a, includeType: "Series")
-        return await (movies, shows)
+    private nonisolated static func jellyfinRecentlyAdded(_ a: ServerAuth) async throws -> (movies: [(imdb: String, title: String)], shows: [(imdb: String, title: String)]) {
+        let movies = try await jellyfinLatest(a, includeType: "Movie")
+        try Task.checkCancellation()
+        let shows = try await jellyfinLatest(a, includeType: "Series")
+        return (movies, shows)
     }
 
-    private nonisolated static func jellyfinLatest(_ a: ServerAuth, includeType: String) async -> [(imdb: String, title: String)] {
-        guard !a.userId.isEmpty, var comps = URLComponents(string: "\(a.base)/Users/\(a.userId)/Items/Latest") else { return [] }
+    private nonisolated static func jellyfinLatest(_ a: ServerAuth, includeType: String) async throws -> [(imdb: String, title: String)] {
+        guard MediaServerResolve.validID(a.userId), var comps = URLComponents(string: "\(a.base)/Users/\(a.userId)/Items/Latest") else { throw State.unavailable }
         comps.queryItems = [
             URLQueryItem(name: "IncludeItemTypes", value: includeType),
             URLQueryItem(name: "Fields", value: "ProviderIds"),
             URLQueryItem(name: "Limit", value: String(maxItems)),
         ]
-        guard let url = comps.url else { return [] }
+        guard let url = comps.url else { throw State.unavailable }
         var req = URLRequest(url: url)
-        req.setValue(a.token, forHTTPHeaderField: "X-Emby-Token")
+        if a.kind == .jellyfin {
+            guard let header = MediaServerAuth.jellyfinHeader(token: a.token) else { throw State.reconnect }
+            req.setValue(header, forHTTPHeaderField: "Authorization")
+        } else {
+            req.setValue(a.token, forHTTPHeaderField: "X-Emby-Token")
+        }
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         // Latest returns a bare array of items.
         struct Item: Decodable {
@@ -127,19 +217,19 @@ final class MediaServerCatalogsModel: ObservableObject {
             enum CodingKeys: String, CodingKey { case name = "Name", providerIds = "ProviderIds" }
             var imdb: String? { providerIds?.first(where: { $0.key.lowercased() == "imdb" })?.value }
         }
-        guard let (data, response) = try? await session().data(for: req),
-              (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
-              let items = try? JSONDecoder().decode([Item].self, from: data) else { return [] }
+        guard !Task.isCancelled, await a.owner.allows(a.id) else { throw CancellationError() }
+        let data = try await fetch(req)
+        guard let items = try? JSONDecoder().decode([Item].self, from: data) else { throw State.unavailable }
         return items.compactMap { item in item.imdb.map { ($0, item.name ?? "") } }
     }
 
     // MARK: Plex
 
-    private nonisolated static func plexRecentlyAdded(_ a: ServerAuth) async -> (movies: [(imdb: String, title: String)], shows: [(imdb: String, title: String)]) {
-        guard var comps = URLComponents(string: "\(a.base)/library/recentlyAdded") else { return ([], []) }
+    private nonisolated static func plexRecentlyAdded(_ a: ServerAuth) async throws -> (movies: [(imdb: String, title: String)], shows: [(imdb: String, title: String)]) {
+        guard var comps = URLComponents(string: "\(a.base)/library/recentlyAdded") else { throw State.unavailable }
         comps.queryItems = [URLQueryItem(name: "includeGuids", value: "1"),
                             URLQueryItem(name: "X-Plex-Token", value: a.token)]
-        guard let url = comps.url else { return ([], []) }
+        guard let url = comps.url else { throw State.unavailable }
         var req = URLRequest(url: url)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         struct Container: Decodable { let mediaContainer: MC?
@@ -149,9 +239,9 @@ final class MediaServerCatalogsModel: ObservableObject {
         struct M: Decodable { let title: String?; let type: String?; let guid: [G]?
             enum CodingKeys: String, CodingKey { case title, type, guid = "Guid" } }
         struct G: Decodable { let id: String? }
-        guard let (data, response) = try? await session().data(for: req),
-              (response as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) == true,
-              let decoded = try? JSONDecoder().decode(Container.self, from: data) else { return ([], []) }
+        guard !Task.isCancelled, await a.owner.allows(a.id) else { throw CancellationError() }
+        let data = try await fetch(req)
+        guard let decoded = try? JSONDecoder().decode(Container.self, from: data), decoded.mediaContainer != nil else { throw State.unavailable }
         var movies: [(String, String)] = []
         var shows: [(String, String)] = []
         for m in decoded.mediaContainer?.metadata ?? [] {
@@ -166,13 +256,13 @@ final class MediaServerCatalogsModel: ObservableObject {
 
     // MARK: Shared helpers
 
-    private nonisolated static func session() -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 12
-        return URLSession(configuration: cfg)
+    private nonisolated static func fetch(_ request: URLRequest) async throws -> Data {
+        let (data, response) = try await MediaServerAuth.client.data(for: request)
+        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+        case 200: return data
+        case 401: throw State.reconnect
+        case 403: throw State.denied
+        default: throw State.unavailable
+        }
     }
-
-    // The Cinemeta resolve that used to live here (verbatim) now lives in `CinemetaPreviewResolver`, shared
-    // with the SIMKL rail so external-service rails cannot drift apart on their last mile. Behavior is
-    // unchanged: the extracted version IS this one, tt guard included.
 }

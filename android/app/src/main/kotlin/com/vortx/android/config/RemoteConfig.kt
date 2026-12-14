@@ -69,7 +69,15 @@ object RemoteConfig {
     /** Unrelated config fields never retire an authenticated Source Index context. */
     private fun installSnapshot(next: Snapshot) {
         val changed = snapshot.isFeatureOn("sourceIndex", true) != next.isFeatureOn("sourceIndex", true)
+        val revokeLocal = snapshot.isFeatureOn("protectedUsenetControl", false) &&
+            !next.isFeatureOn("protectedUsenetControl", false)
         snapshot = next
+        com.vortx.android.engine.ServerEditionTrial.local.policy(
+            next.isFeatureOn(com.vortx.android.engine.ServerEditionTrial.FLAG, true)
+        )
+        if (!next.isFeatureOn(com.vortx.android.usenet.RepairOptIn.FLAG, true))
+            com.vortx.android.usenet.RepairOptIn.local.revoke()
+        if (revokeLocal) com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
         // Fence after the visible fact: an authorization issued during the write cannot miss closure.
         if (changed) com.vortx.android.singularity.SourceIndexLifecycle.invalidateDeferred()
     }
@@ -404,6 +412,10 @@ object RemoteConfigDefaults {
     const val FEATURE_SUBTITLE_UPLOAD = true       // pooled-subtitle upload (wave-5)
     const val FEATURE_LANGUAGE_INDEX = true       // audio/sub language availability read + contribute (wave-5)
     const val FEATURE_LANGUAGE_INDEX_CONTRIBUTE = true // language-index contribute (wave-5)
+
+    /** Remote names of the two language index switches, the same keys Apple reads (`features.languageIndex`). */
+    const val FEATURE_LANGUAGE_INDEX_KEY = "languageIndex"
+    const val FEATURE_LANGUAGE_INDEX_CONTRIBUTE_KEY = "languageIndexContribute"
     const val FEATURE_LOCALIZED_METADATA = true   // localized metadata (wave-5)
     const val FEATURE_SOURCE_INDEX = true         // Singularity community source-index hoard + serve (wave-5)
     // Community JavaScript providers are an explicit opt-in on BOTH axes. A missing/failed remote

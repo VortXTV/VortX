@@ -9,6 +9,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
+/** A checked in-player choice. Its opaque scope cannot be reused on a new output or title. */
+@ConsistentCopyVisibility
+data class PlaybackOverride internal constructor(val enabled: Boolean, internal val scope: Any)
+
 /// The engine-agnostic seam the Compose chrome drives. Both players (libmpv and ExoPlayer) implement
 /// this, so [PlayerChrome] and [PlayerScreen] talk to ONE interface and never branch on which engine is
 /// live. It mirrors the Apple player's split: the SwiftUI chrome renders [PlayerState] and calls
@@ -76,6 +80,9 @@ interface PlayerEngine {
 
     /** True only when this engine can shift audio presentation time while playback is live. */
     val audioDelayAvailable: Boolean get() = false
+
+    /** Currently configured output only. Ignore earlier device events and do not infer a receiver format. */
+    suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? = null
 
     /** True only when this engine can force a live audio output policy. */
     val audioOutputModeAvailable: Boolean get() = false
@@ -239,6 +246,9 @@ interface PlayerEngine {
     /** The timing key of a subtitle track the app mounted in this load, or null for a track of the file itself. */
     fun mountedSubtitleKey(trackId: Int): String? = null
 
+    /** Only a sidecar provably bound to this load may be considered for receiver handoff. */
+    fun castSubtitleKey(trackId: Int): String? = mountedSubtitleKey(trackId)
+
     /// Mount and select the exact additional external subtitle file. Re-selecting a mounted file
     /// must not depend on inventory growth or its order. Subtitle timing is a separate command.
     fun addExternalSubtitle(url: String)
@@ -264,6 +274,12 @@ interface PlayerEngine {
     /// `SubtitleView` style). Both concrete engines override; the default is a no-op for any future engine
     /// that renders no subtitles. Mirrors Apple `applySubtitleStyle`.
     fun applySubtitleStyle() {}
+
+    fun captionOverride(): PlaybackOverride? = null
+    fun toggleCaptionOverride(shown: PlaybackOverride): Boolean = false
+    fun volumeBoost(): PlaybackOverride? = null
+    fun toggleVolumeBoost(shown: PlaybackOverride): Boolean = false
+    fun invalidateVolumeBoost() {}
 
     /// Re-read the persisted [LoudnessNormalizationSetting] and apply it to the live engine. The
     /// libmpv implementation refreshes its `af` property and re-runs the existing session-audio
@@ -383,6 +399,18 @@ data class PlayerTrack(
     /// deliberately omits (`TrackSelector.swift` notes it "carries no channel counts to break ties on").
     /// mpv `demux-channel-count` / ExoPlayer `Format.channelCount`.
     val channels: Int = 0,
+    val disposition: TrackDisposition = TrackDisposition(),
+    /** A supported audio stream of this input. A sidecar or unknown origin supplies no evidence. */
+    val fileAudio: Boolean = false,
+)
+
+/** True only for roles explicitly reported by the engine. Selection is a separate, mutable fact. */
+data class TrackDisposition(
+    val described: Boolean = false,
+    val hearingImpaired: Boolean = false,
+    val sdh: Boolean = false,
+    val commentary: Boolean = false,
+    val containerDefault: Boolean = false,
 )
 
 /// A single chapter marker from the container, for the chrome's chapter picker. `startMs` is the chapter

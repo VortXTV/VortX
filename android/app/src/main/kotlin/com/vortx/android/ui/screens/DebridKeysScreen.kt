@@ -40,6 +40,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.ui.components.TorrentCacheOrderEditor
 import com.vortx.android.debrid.DebridKeyStatus
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.DebridOwnerToken
@@ -54,7 +55,12 @@ import com.vortx.android.ui.theme.VortXTheme
 internal const val DEBRID_STORAGE_UNAVAILABLE_STATUS = "Secure storage unavailable"
 
 internal fun UsenetProviderRead.editorStatus(): String = when (this) {
-    is UsenetProviderRead.Available -> if (servers.firstEnabledCredentials != null) "Configured (credentials redacted)" else "Not configured"
+    is UsenetProviderRead.Available -> when {
+        servers.enabledServers.any { !it.useSSL } -> "Configured. Edit unencrypted entries in Usenet servers to use TLS."
+        servers.enabledServers.any { it.restricted } -> "Configured. Review automatic use in Usenet servers."
+        servers.firstEnabledCredentials != null -> "Configured (credentials redacted)"
+        else -> "Not configured"
+    }
     is UsenetProviderRead.Missing -> "Not configured"
     is UsenetProviderRead.UnavailableOrCorrupt -> DEBRID_STORAGE_UNAVAILABLE_STATUS
 }
@@ -165,6 +171,7 @@ fun DebridKeysScreen(
                 "Add a provider API key to play cached torrents through your own debrid account.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
+            TorrentCacheOrderEditor(keys, renderedOwner, tv = false)
             DebridService.entries.forEach { service ->
                 val editorStateKey = debridEditorStateKey(service, renderedIdentity)
                 val initialState = remember(keys, editorStateKey) {

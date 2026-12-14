@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The countdown is compact on screen. The spoken button makes it clear a press skips immediately. -->
+    <string name="player_skip_intro">Skip Intro</string>
+    <string name="player_skip_recap">Skip Recap</string>
+    <string name="player_skip_credits">Skip Credits</string>
+    <string name="player_skip_preview">Skip Preview</string>
+    <string name="player_skip_intro_timer">Skip Intro in %1$ds</string>
+    <string name="player_skip_recap_timer">Skip Recap in %1$ds</string>
+    <string name="player_skip_credits_timer">Skip Credits in %1$ds</string>
+    <string name="player_skip_preview_timer">Skip Preview in %1$ds</string>
+    <plurals name="player_skip_intro_spoken">
+        <item quantity="one">Skip intro now. Automatic skip in %1$d second.</item>
+        <item quantity="other">Skip intro now. Automatic skip in %1$d seconds.</item>
+    </plurals>
+    <plurals name="player_skip_recap_spoken">
+        <item quantity="one">Skip recap now. Automatic skip in %1$d second.</item>
+        <item quantity="other">Skip recap now. Automatic skip in %1$d seconds.</item>
+    </plurals>
+    <plurals name="player_skip_credits_spoken">
+        <item quantity="one">Skip credits now. Automatic skip in %1$d second.</item>
+        <item quantity="other">Skip credits now. Automatic skip in %1$d seconds.</item>
+    </plurals>
+    <plurals name="player_skip_preview_spoken">
+        <item quantity="one">Skip preview now. Automatic skip in %1$d second.</item>
+        <item quantity="other">Skip preview now. Automatic skip in %1$d seconds.</item>
+    </plurals>
+    <string name="player_skip_intro_cancel">Cancel automatic intro skip</string>
+    <string name="player_skip_recap_cancel">Cancel automatic recap skip</string>
+    <string name="player_skip_credits_cancel">Cancel automatic credits skip</string>
+    <string name="player_skip_preview_cancel">Cancel automatic preview skip</string>
+
+    <string name="player_transport_toggle">Play or pause</string>
+    <string name="player_transport_play">Play</string>
+    <string name="player_transport_pause">Pause</string>
+    <string name="player_transport_playing">Playing</string>
+    <string name="player_transport_paused">Paused</string>
+    <string name="player_previous_chapter">Previous chapter</string>
+    <string name="player_next_chapter">Next chapter</string>
+    <plurals name="player_seek_back">
+        <item quantity="one">Back %1$d second</item>
+        <item quantity="other">Back %1$d seconds</item>
+    </plurals>
+    <plurals name="player_seek_forward">
+        <item quantity="one">Forward %1$d second</item>
+        <item quantity="other">Forward %1$d seconds</item>
+    </plurals>
+
+    <string name="player_auto_retry">Retry failed sources automatically</string>
+    <string name="player_auto_retry_detail">Retry the stream first, then try another matching source. Turn off to choose manually.</string>
+
+    <string name="player_sleep_timer">Sleep Timer</string>
+    <string name="player_sleep_off">Off</string>
+    <string name="player_sleep_episode_end">End of episode</string>
+    <string name="player_queue_title">Playback queue</string>
+    <string name="player_quality_unavailable">Unavailable</string>
+    <string name="player_quality_only">%1$s only</string>
+    <string name="player_episodes">Episodes</string>
+    <string name="player_episode_switching">Switching episode…</string>
+    <string name="player_episode_failed">Episode switch failed</string>
+    <string name="player_episode_retry">Retry S%1$d · E%2$d</string>
+    <string name="player_episode_retry_spoken">Retry season %1$d, episode %2$d</string>
+    <!-- The title in %3$s comes from the catalogue. -->
+    <string name="player_episode_label">S%1$d E%2$d · %3$s</string>
+    <string name="player_episode_spoken">Season %1$d, episode %2$d. %3$s</string>
+    <plurals name="player_episode_count">
+        <item quantity="one">%1$d episode</item>
+        <item quantity="other">%1$d episodes</item>
+    </plurals>
+    <plurals name="player_source_count">
+        <item quantity="one">%1$d source</item>
+        <item quantity="other">%1$d sources</item>
+    </plurals>
+    <plurals name="player_quality_count">
+        <item quantity="one">%1$d option</item>
+        <item quantity="other">%1$d options</item>
+    </plurals>
+    <plurals name="player_queue_count">
+        <item quantity="one">%1$d title</item>
+        <item quantity="other">%1$d titles</item>
+    </plurals>
+    <plurals name="player_chapter_count">
+        <item quantity="one">%1$d chapter</item>
+        <item quantity="other">%1$d chapters</item>
+    </plurals>
+</resources>

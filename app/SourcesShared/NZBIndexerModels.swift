@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// DIRECT NZB INDEXERS (Apple) — saved Newznab endpoint configurations.
 ///
@@ -20,6 +21,31 @@ import Foundation
 
 // MARK: - Model
 
+enum NZBSearchMode: String, Codable, CaseIterable, Sendable {
+    case auto, id, title, both
+}
+
+/// Only the operations explicitly advertised by this indexer's successful connection test.
+struct NZBSearchSupport: Codable, Equatable, Sendable {
+    var title = false
+    var movieID = false
+    var episodeID = false
+
+    func permits(_ mode: NZBSearchMode) -> Bool {
+        switch mode {
+        case .auto: true
+        case .id: movieID || episodeID
+        case .title: title
+        case .both: title && (movieID || episodeID)
+        }
+    }
+}
+
+struct NZBSearchPlan: Codable, Equatable, Sendable {
+    let mode: NZBSearchMode
+    let support: NZBSearchSupport
+}
+
 /// Public metadata for one saved Newznab indexer; API keys are held separately inside the secure blob.
 struct NZBIndexerConfig: Identifiable, Equatable, Sendable, Codable {
     /// Opaque stable id (UUID string). Used as the stream-group identity (`nzbindexer:<id>`) so the
@@ -30,6 +56,8 @@ struct NZBIndexerConfig: Identifiable, Equatable, Sendable, Codable {
     /// `NZBIndexerEndpointPolicy` before it can be saved.
     var endpoint: String
     var enabled: Bool
+    // Missing in older documents. Auto always keeps the original per-platform search policy.
+    var searchPlan: NZBSearchPlan?
 
     init(id: String = UUID().uuidString, name: String, endpoint: String, enabled: Bool = true) {
         self.id = id
@@ -147,6 +175,7 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
             && doc.indexers.allSatisfy {
                 validText($0.id, maximum: 128) && validText($0.name, maximum: 100)
                 && $0.endpoint.utf8.count <= 4096
+                && ($0.searchPlan.map { $0.support.permits($0.mode) } ?? true)
                 && (try? NZBIndexerEndpointPolicy.validate($0.endpoint).get()) != nil
                 && secure.keys[$0.id].map { validText($0, maximum: 4096) } == true
             }
@@ -175,19 +204,31 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
         catch ReadError.invalid { return "Saved indexer settings could not be read. They have not been replaced." }
         catch { return "Secure storage is unavailable. Your saved indexers have not been changed." }
     }
-    static func apiKey(for indexerID: String, scope: Scope? = nil) -> String? {
-        try? read(scope ?? captureScope()).keys[indexerID]
+    static func isCurrent(_ scope: Scope, revision: Int) -> Bool {
+        (try? read(scope).document.revision) == revision && isCurrent(scope)
+    }
+    static func apiKey(for indexerID: String, scope: Scope? = nil, expectedRevision: Int? = nil) -> String? {
+        guard let secure = try? read(scope ?? captureScope()),
+              expectedRevision == nil || secure.document.revision == expectedRevision else { return nil }
+        return secure.keys[indexerID]
     }
     @discardableResult
-    static func save(_ config: NZBIndexerConfig, apiKey: String?, scope: Scope? = nil) -> NZBIndexerStoreDocument? {
+    static func save(_ config: NZBIndexerConfig, apiKey: String?, scope: Scope? = nil, expectedRevision: Int? = nil) -> NZBIndexerStoreDocument? {
         let scope = scope ?? captureScope()
         guard var secure = try? read(scope),
+              expectedRevision == nil || secure.document.revision == expectedRevision,
               let endpoint = try? NZBIndexerEndpointPolicy.validate(config.endpoint).get(),
               validText(config.id, maximum: 128), validText(config.name, maximum: 100) else { return nil }
         var next = config
         next.name = next.name.trimmingCharacters(in: .whitespacesAndNewlines)
         next.endpoint = endpoint.absoluteString
         var doc = secure.document
+        if let old = doc.indexers.first(where: { $0.id == next.id }),
+           (apiKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let saved = try? NZBIndexerEndpointPolicy.validate(old.endpoint).get(),
+                  saved.host?.lowercased() == endpoint.host?.lowercased(),
+                  (saved.port ?? 443) == (endpoint.port ?? 443) else { return nil }
+        }
         if let i = doc.indexers.firstIndex(where: { $0.id == next.id }) { doc.indexers[i] = next }
         else { guard doc.indexers.count < 8 else { return nil }; doc.indexers.append(next) }
         // Blank on edit retains the key; a new indexer cannot be saved without one.
@@ -199,9 +240,10 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
         return persist(doc, keys: secure.keys, scope: scope) ? doc : nil
     }
     @discardableResult
-    static func remove(indexerID: String, scope: Scope? = nil) -> NZBIndexerStoreDocument? {
+    static func remove(indexerID: String, scope: Scope? = nil, expectedRevision: Int? = nil) -> NZBIndexerStoreDocument? {
         let scope = scope ?? captureScope()
-        guard var secure = try? read(scope) else { return nil }
+        guard var secure = try? read(scope),
+              expectedRevision == nil || secure.document.revision == expectedRevision else { return nil }
         var doc = secure.document
         guard doc.indexers.contains(where: { $0.id == indexerID }) else { return doc }
         doc.indexers.removeAll { $0.id == indexerID }; secure.keys.removeValue(forKey: indexerID)
@@ -213,5 +255,70 @@ private struct NZBIndexerSecureDocument: Codable, Sendable {
         let secure = NZBIndexerSecureDocument(document: doc, keys: keys)
         guard valid(secure), isCurrent(scope), let data = try? JSONEncoder().encode(secure) else { return false }
         return Keychain.set(String(decoding: data, as: UTF8.self), for: metadataAccount(scope)) == .success
+    }
+}
+
+// MARK: - Automatic search activity
+
+/// Count one logical search after fallback and deduplication. Keep only counters and the
+/// original credential generation, profile, document revision and opaque saved indexer ID.
+@MainActor final class NZBIndexerActivity: ObservableObject {
+    static let session = NZBIndexerActivity()
+
+    struct Counts: Equatable {
+        var completed = 0
+        var results = 0
+        var failures = 0
+    }
+    private struct Entry {
+        let scope: NZBIndexerStore.Scope
+        let revision: Int
+        let id: String
+        var counts = Counts()
+    }
+    @Published private var entries: [Entry] = []
+
+    // The store can resolve a missing selection to the device owner. Activity always needs
+    // an explicit adult viewer and the account bound to this credential generation.
+    static func permits(_ scope: NZBIndexerStore.Scope) -> Bool {
+        let profiles = ProfileStore.shared
+        let sync = VortXSyncManager.shared
+        guard profiles.activeID == scope.profileID, let viewer = profiles.active, viewer.id == scope.profileID,
+              !viewer.isKids, !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              sync.accountRestoreState != .restoring, sync.accountRestoreState != .failed,
+              NZBIndexerStore.isCurrent(scope) else { return false }
+        switch scope.capture.scope {
+        case .signedOutDevice: return !sync.isSignedIn && sync.account == nil
+        case .account(let id): return sync.isSignedIn && sync.account?.id == id.uuidString.lowercased()
+        }
+    }
+
+    func snapshot(scope: NZBIndexerStore.Scope, revision: Int) -> [String: Counts] {
+        guard Self.permits(scope) else { return [:] }
+        let rows = entries.filter { $0.scope == scope && $0.revision == revision }
+        guard !rows.isEmpty, NZBIndexerStore.isCurrent(scope, revision: revision) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.counts) })
+    }
+
+    func record(scope: NZBIndexerStore.Scope, revision: Int, id: String, results: Int?,
+                isCurrent: @MainActor @Sendable () -> Bool) {
+        // This is the original search's lifecycle and document check, run again after the response.
+        guard !Task.isCancelled, isCurrent(), Self.permits(scope) else { return }
+        var updated = entries
+        var entry: Entry
+        if let i = updated.firstIndex(where: { $0.scope == scope && $0.revision == revision && $0.id == id }) {
+            entry = updated.remove(at: i)
+        } else {
+            entry = Entry(scope: scope, revision: revision, id: id)
+        }
+        if let results {
+            entry.counts.completed += 1
+            entry.counts.results += results
+        } else {
+            entry.counts.failures += 1
+        }
+        if updated.count >= 128 { updated.removeFirst() }
+        updated.append(entry)
+        entries = updated
     }
 }

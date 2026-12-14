@@ -31,6 +31,8 @@ const vectors = JSON.parse(
 );
 const { getSettings, canonicalizeSettings } = await import("./settings.ts");
 const label = await import("./playerTimeLabel.ts");
+const { AUTO_SKIP_CHOICES } = await import("./autoSkip.ts");
+const { STILL_WATCHING_EPISODE_CHOICES } = await import("./stillWatching.ts");
 const { escapeHtml } = await import("./dom.ts");
 const { validatePlaybackPatch, hostSettingField } = await import("./nativeHostEdits.ts");
 const { mergeWebappSettingsIntoProfile, mergeWebappSettingsPatchIntoProfile, settingsPatchFromDoc } = await import("./syncSettings.ts");
@@ -109,14 +111,15 @@ function viewPart(start, end) {
   return source.slice(offset, limit);
 }
 const viewSource = (parts) => stripTypeScriptTypes(parts.join("\n").replace(/^export /gm, ""), { mode: "strip" });
-const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", viewSource([
+const playbackSection = Function("escapeHtml", "TIME_LABEL_COPY", "HOLD_SPEED_CHOICES", "holdPill", "AUTO_SKIP_CHOICES", "STILL_WATCHING_EPISODE_CHOICES", viewSource([
+  viewPart("const LANGS", "const SKIP_STEPS"),
   viewPart("const SKIP_STEPS", "const MAX_QUALITY_OPTS"),
   viewPart("function group(", "function row("),
   viewPart("function row(", "function profilesSection("),
   viewPart("function playbackSection(", "function notificationsSection("),
   viewPart("function segmented(", "function toggle("),
   viewPart("function toggle(", "/** A -/+ stepper"),
-]) + ";return playbackSection;")(escapeHtml, label.TIME_LABEL_COPY, label.HOLD_SPEED_CHOICES, label.holdPill);
+]) + ";return playbackSection;")(escapeHtml, label.TIME_LABEL_COPY, label.HOLD_SPEED_CHOICES, label.holdPill, AUTO_SKIP_CHOICES, STILL_WATCHING_EPISODE_CHOICES);
 
 const rowOf = (markup, name) => {
   const at = markup.indexOf(`<span>${escapeHtml(name)}</span>`);
@@ -135,7 +138,7 @@ test("Playback shows the time label, clock and hold speed rows with the shared c
     const modes = [["total", C.MODE_TOTAL], ["remaining", C.MODE_REMAINING], ["endsAt", C.MODE_ENDS_AT]];
     for (const [value, name] of modes) {
       const selected = value === mode ? " selected" : "";
-      assert.ok(modeRow.includes(`<button class="seg${selected}" data-action="set-time-label" data-mode="${value}">${escapeHtml(name)}</button>`), `${value} chip`);
+      assert.ok(modeRow.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-time-label" data-mode="${value}">${escapeHtml(name)}</button>`), `${value} chip`);
     }
     const clockRow = rowOf(markup, C.SETTING_CLOCK);
     assert.ok(clockRow.includes(escapeHtml(C.SETTING_CLOCK_DESCRIPTION)));
@@ -145,7 +148,7 @@ test("Playback shows the time label, clock and hold speed rows with the shared c
     assert.ok(speedRow.includes(escapeHtml(C.SETTING_HOLD_SPEED_DESCRIPTION)));
     for (const choice of label.HOLD_SPEED_CHOICES) {
       const selected = choice === speed ? " selected" : "";
-      assert.ok(speedRow.includes(`<button class="seg${selected}" data-action="set-hold-speed" data-speed="${choice}">${label.holdPill(choice).text}</button>`), `${choice} chip`);
+      assert.ok(speedRow.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-hold-speed" data-speed="${choice}">${label.holdPill(choice).text}</button>`), `${choice} chip`);
     }
   }
 });
@@ -162,14 +165,29 @@ test("pressing the rows stores a parsed mode, flips the clock and stores a liste
     assert.equal(click({ dataset: { action: "set-time-label", mode: "endsAt" } }), true);
     assert.equal(click({ dataset: { action: "set-time-label", mode: "bogus" } }), true);
     assert.equal(click({ dataset: { action: "toggle-player-clock" } }), true);
+    assert.equal(click({ dataset: { action: "toggle-vertical-swipes" } }), true);
     assert.equal(click({ dataset: { action: "set-hold-speed", speed: "2.5" } }), true);
     assert.equal(click({ dataset: { action: "set-hold-speed", speed: "9" } }), true);
     assert.deepEqual(commits, [
       { timeLabelMode: "endsAt" },
       { timeLabelMode: "total" },
       { showClock: !clock },
+      { verticalSwipes: true },
       { holdSpeed: 2.5 },
       { holdSpeed: 2 },
     ]);
   }
+});
+
+test("vertical volume swipes are local, explicitly enabled, and offered with the hold key hint", () => {
+  const base = getSettings();
+  assert.equal(base.verticalSwipes, false);
+  assert.equal(canonicalizeSettings({ ...base, verticalSwipes: "true" }).verticalSwipes, false);
+  const enabled = canonicalizeSettings({ ...base, verticalSwipes: true });
+  assert.equal(enabled.verticalSwipes, true);
+  assert.doesNotMatch(JSON.stringify(mergeWebappSettingsIntoProfile({}, enabled)), /verticalSwipes/);
+  const rows = playbackSection(false, 10, 0, true, enabled);
+  assert.match(rowOf(rows, "Swipe to change volume"), /data-action="toggle-vertical-swipes"/);
+  assert.match(rowOf(rows, "Swipe to change volume"), /aria-checked="true"/);
+  assert.match(rowOf(rows, label.TIME_LABEL_COPY.SETTING_HOLD_SPEED), /Hold H/);
 });

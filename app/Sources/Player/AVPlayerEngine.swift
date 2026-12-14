@@ -936,6 +936,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// subtitle re-appears in the ordinary track list - a promise this engine never kept). Non-nil exactly
     /// while `externalSubActive` is true, so a load / disable can never leave a phantom row behind.
     private var externalSubLabel: (title: String, lang: String)?
+    /// A pending overlay can outlive its automatic request. Keep the exact file's
+    /// worker-safe permit with its cues through delayed native deselection.
+    private var externalSubtitlePermit: (@Sendable () -> Bool)?
+    private(set) var externalLocalSubtitleID: URL?
     // Asset chapter markers, loaded async once the item is ready (empty when the asset carries none).
     private var loadedChapters: [MPVChapter] = []
     // Container frame rate for the subtitle release fingerprint (Gap 8), loaded async at readyToPlay from the
@@ -1203,6 +1207,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // the remux lane. A native DV MP4/MOV with an hev1/dvhe sample entry reaches readyToPlay and renders black
     // over decoded audio (AVFoundation needs the hvc1/dvh1 out-of-band form); re-loading it with `forceRemux`
     // set routes it into the container-agnostic MKV->fMP4 remux, which rewrites the sample entry to hvc1/dvh1.
+    var nextNativeMediaAdmission: (@Sendable () -> Bool)?
+    private(set) var nativeMediaAdmission: (@Sendable () -> Bool)?
     private var lastLoadURL: URL?
     private var lastLoadHeaders: [String: String]?
     private var lastLoadLive = false
@@ -1411,6 +1417,16 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         configuredPreparedRemux = nil
     }
 
+    /// Engine-internal audio and seek remounts reuse the accepted source. An
+    /// explicit replacement carries its own witness even on a reused loopback URL.
+    private func admitNativeLoad(_ url: URL) -> Bool {
+        let admission = nextNativeMediaAdmission ?? (lastLoadURL == url ? nativeMediaAdmission : nil)
+        nextNativeMediaAdmission = nil
+        guard admission?() != false else { return false }
+        nativeMediaAdmission = admission
+        return true
+    }
+
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
@@ -1418,6 +1434,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         retireSubtitleContributionLoad()
         // A same-logical-token remount still retires preparation made against the previous mount.
         retireSubtitleAlignment(cause: .successor)
+        guard admitNativeLoad(url) else {
+            discardPreparedRemuxForNextLoad()
+            return PlayerLoadToken()
+        }
         let carriedSeekTarget = pendingRequestedSourcePositionSeconds
         invalidateSeekRequests()
         eventOwnedRecoveryTask?.cancel()
@@ -1615,6 +1635,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     timedOutServer, loadToken: issuedToken)
             }
         }
+        guard nativeMediaAdmission?() != false else {
+            preparedCandidate?.handle.abandon(reason: "owner-retired")
+            return issuedToken
+        }
         var adoptedPrepared: VortXPreparedRemuxHandle.AdoptedTransport?
         if let preparedCandidate {
             if wantsRemux, VortXRemuxHLSServer.deliveryEnabled {
@@ -1740,8 +1764,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         coldLocalRemuxPreparation = preparation
         // make() waits for NWListener binding for up to two seconds. Only immutable request inputs
         // cross to this worker; AVPlayerItem, display criteria and UI publication stay on the main actor.
+        let admission = nativeMediaAdmission
         let work = Task.detached(priority: .utility) {
-            guard !preparation.isCancelled else { return }
+            guard !preparation.isCancelled, admission?() != false else { return }
             let mounted = VortXRemuxHLSServer.make(
                 input: url, headers: headers,
                 mode: wantsPlainRemux ? .plain : .dolbyVision,
@@ -1894,7 +1919,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func pendingLoadIsCurrent(loadToken: PlayerLoadToken, generation: UInt64) -> Bool {
-        activeLoadToken == loadToken && itemGeneration == generation
+        activeLoadToken == loadToken && itemGeneration == generation && nativeMediaAdmission?() != false
     }
 
     /// The only initial-item attach point. There is no suspension inside this main-actor method, but each
@@ -2280,7 +2305,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         allowRemoteCapabilityRefresh: Bool = true,
         onUnavailable: @escaping @MainActor () -> Void
     ) -> Bool {
-        guard !fatalErrorEmitted else { return false }
+        guard !fatalErrorEmitted, nativeMediaAdmission?() != false else { return false }
         let trigger = Self.hdrFallbackTriggerError(error)
         let mountHealthy = remuxHLSServer?.isMountHealthy
             ?? remuxRemoteMount?.isMountHealthy ?? false
@@ -2455,6 +2480,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private func retryFreshItemOnHealthyMount(reason: String,
                                                claimsPublishedTailRetry: Bool,
                                                finalizedReceipt: EventOwnedRecoveryReceipt? = nil) -> Bool {
+        guard nativeMediaAdmission?() != false else { return false }
         // A completed producer can still have unplayed media. Only the exact deferred consumer receipt
         // and a retained, nonterminal playhead may admit this exception to the growing-mount requirement.
         let canResumeFinalized: Bool
@@ -2965,7 +2991,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// actual seek operation when the current HLS item has not produced, or no longer retains, that point.
     @discardableResult
     private func remountForSeek(sourceSeconds: Double) -> Bool {
-        guard let loadToken = activeLoadToken,
+        guard nativeMediaAdmission?() != false, let loadToken = activeLoadToken,
               let url = lastLoadURL,
               (isRemuxMounted || pendingRemuxGeneration != nil || remuxSeekRemountTarget != nil),
               !lastLoadLive else { return false }
@@ -3700,7 +3726,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func mountCurrentAudioReplacement(reason: String) {
-        guard let replacement = audioReplacement,
+        guard nativeMediaAdmission?() != false, let replacement = audioReplacement,
               let loadToken = activeLoadToken,
               let url = lastLoadURL else { return }
         selectedRemuxAudioSourceIndex = replacement.targetSourceIndex
@@ -3835,6 +3861,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if let original {
             guard automaticSubtitleRequestIsCurrent(original) else { return }
         } else { retireSubtitleAlignment(cause: .successor) }
+        if activatingExternalAfterSettlement, externalSubtitlePermit?() == false { return }
         invalidateNativeSubtitleOverlay()
         subtitleSelectionRevision &+= 1
         let revision = subtitleSelectionRevision
@@ -3931,6 +3958,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             guard automaticSubtitleRequestIsCurrent(original) else { return }
             automaticSubtitleRequest?.rawSettled = active
         } else { retireSubtitleAlignment(cause: .successor) }
+        if active, externalSubtitlePermit?() == false {
+            externalSubtitleSettlement.clear()
+            externalSubActive = false
+            subtitleOverlay?.setText(nil)
+            return
+        }
         if active { invalidateNativeSubtitleOverlay() }
         externalSubActive = active
         guard active else {
@@ -4080,6 +4113,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     finish(false)
                     return
                 }
+                self.externalSubtitlePermit = nil
+                self.externalLocalSubtitleID = nil
                 self.subtitleRenderer.load(cues: cues)
                 self.externalSubLabel = (title: title, lang: lang)
                 self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }
@@ -4108,7 +4143,27 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         subtitleOverlay?.setText(nil)
         guard discardingCues else { return }
         externalSubLabel = nil
+        externalSubtitlePermit = nil
+        externalLocalSubtitleID = nil
         subtitleRenderer.clear()
+    }
+
+    /// A local companion may lose its grant after successful raw settlement,
+    /// including while paused. Remove only expired cues, preserving any newer pick.
+    func withdrawExpiredDownloadSubtitle(load: PlayerLoadToken, file: URL) {
+        guard activeLoadToken == load, externalLocalSubtitleID == file,
+              externalSubtitlePermit?() == false else { return }
+        if let request = automaticSubtitleRequest, !request.permitsUse() {
+            retireSubtitleAlignment(revealRequestedFile: false, cause: .ownerRevoked)
+        }
+        if externalSubActive { subtitleOverlay?.setText(nil) }
+        externalSubActive = false
+        externalSubtitleSettlement.clear()
+        externalSubLabel = nil
+        externalSubtitlePermit = nil
+        externalLocalSubtitleID = nil
+        subtitleRenderer.clear()
+        publishTrackListIfTopologyReady()
     }
 
     /// AVFoundation cannot time-shift native embedded/HLS legible renditions. Only the VortX-owned external
@@ -4141,7 +4196,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         let denyPendingSettlement = resolvedCause == .ownerRevoked
             || resolvedCause == .uncertainNativeCommit
             || resolvedCause == .cancelledNativeCommit
-        let reveal = revealRequestedFile && !denyPendingSettlement
+        let revokedFile = (externalSubActive || externalSubtitleSettlement.hasPendingIntent)
+            && externalSubtitlePermit?() == false
+        let reveal = revealRequestedFile && !denyPendingSettlement && !revokedFile
             && originalPublication?.isRevoked != true
         alignedSubtitlePublication = nil
         alignedSubtitlePresentation = nil
@@ -4354,6 +4411,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // This is the first mutation of the current subtitle selection. A pending/native
             // acknowledgement is owned by the same request and cannot publish after retirement.
             request.nativeCommitStarted = true
+            self.externalSubtitlePermit = request.permitsUse
+            self.externalLocalSubtitleID = source.identityURL
             self.subtitleRenderer.load(cues: result.1)
             self.externalSubLabel = (title: title, lang: lang)
             self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }
@@ -4474,6 +4533,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // Owner-bearing selection registers pending raw acknowledgement before leaving its
             // effect. Owner-nil ordinary selection keeps the existing item/load/revision guards;
             // no native owner or account grant is invented for that compatibility path.
+            self.externalSubtitlePermit = request.permitsUse
+            self.externalLocalSubtitleID = localSource?.identityURL
             self.subtitleRenderer.load(cues: cues)
             self.externalSubLabel = (title: title, lang: lang)
             self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }
@@ -4674,14 +4735,30 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     /// Best-effort styling for AVPlayer-native subtitle tracks (P5, #76). AVFoundation exposes only a coarse
-    /// text-markup surface (relative font size + fg/bg colour) via `AVTextStyleRule`, far short of libass, and
+    /// text-markup surface via `AVTextStyleRule`, far short of libass, and
     /// only for text-based legible tracks, so this is honest best-effort, not full parity. Reads the SAME
     /// `SubtitleStyle` keys the libmpv path uses. Fail-soft: a nil rule just leaves the system default styling.
     private func applyEmbeddedSubtitleTextStyle() {
         guard let item = player.currentItem else { return }
         var attrs = AVEmbeddedSubtitleBackground.attributes(style: SubtitleStyle.backgroundId)
-        if let fg = Self.argbComponents(fromHex: SubtitleStyle.colorHex) {
+        let look = SubtitleStyle.activeLook
+        if var fg = Self.argbComponents(fromHex: look.rgb) {
+            fg[0] = look.textAlpha
             attrs[kCMTextMarkupAttribute_ForegroundColorARGB as String] = fg
+        }
+        if look.adjustments.bold { attrs[kCMTextMarkupAttribute_BoldStyle as String] = true }
+        // The native position is the centre of the first line. Leave automatic placement untouched
+        // on reset, and allow room for a second line when moving captions above the controls.
+        if look.adjustments.position != .bottom {
+            let key = kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection as String
+            attrs[key] = look.adjustments.position == .top ? 12.0 : 62.0
+        }
+        if look.background == "outline", look.adjustments.edge != .automatic {
+            let edge = look.adjustments.edge == .strong ? kCMTextMarkupCharacterEdgeStyle_Uniform : kCMTextMarkupCharacterEdgeStyle_None
+            attrs[kCMTextMarkupAttribute_CharacterEdgeStyle as String] = edge
+        }
+        if look.adjustments.fill != .automatic && look.boxAlpha > 0 {
+            attrs[kCMTextMarkupAttribute_CharacterBackgroundColorARGB as String] = [look.boxAlpha, 0, 0, 0]
         }
         // Named base sizes (40 / 55 / 72 / 92 libass px on a ~720 canvas) mapped to a percentage of video
         // height: Medium ~= 5%, scaling linearly, so the Smaller/Larger steps visibly change AVPlayer subs too.

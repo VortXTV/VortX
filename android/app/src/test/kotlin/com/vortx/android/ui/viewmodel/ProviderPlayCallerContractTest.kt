@@ -1,0 +1,68 @@
+package com.vortx.android.ui.viewmodel
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class ProviderPlayCallerContractTest {
+    private fun source(path: String): String =
+        File("src/main/kotlin/com/vortx/android/$path.kt").readText()
+
+    @Test fun onlyTheChosenRowGetsPlayAuthorityAndTheSavedProviderFallbackIsNarrower() {
+        val vm = source("ui/viewmodel/DetailViewModel")
+        val row = vm.substringAfter("private fun play(\n").substringBefore("suspend fun resolveSourceSwitch(")
+        assertTrue(row.contains("providerPlayAdmission(manualPick, actionOwner) { canPublishPlaybackResolve(resolveLease) }"))
+        assertTrue(row.contains("resolvePlaybackChoice(playAdmission.takeIf { candidate === source })"))
+        assertTrue(row.contains("if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)"))
+        val hero = vm.substringAfter("private fun playBest(").substringBefore("private suspend fun resolveBestViaFailover(")
+        assertTrue(hero.contains("userPlay: Boolean = false"))
+        assertTrue(hero.contains("providerPlayAdmission(userPlay || delayedPlay != null, actionOwner)"))
+        assertTrue(hero.contains("canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)"))
+        assertTrue(hero.contains("resolvePlaybackChoice(playAdmission)"))
+        assertFalse(hero.contains("explicitPick = true"))
+        val retries = vm.substringAfter("fun retrySameSource(").substringBefore("fun playerSourceOptions(")
+        assertTrue(retries.contains("playAutomatically(source,"))
+        assertTrue(retries.contains("playAutomatically(next,"))
+        assertFalse(retries.contains("resolvePlaybackChoice("))
+        val admission = vm.substringAfter("private fun providerPlayAdmission(").substringBefore("private suspend fun resolveForOwner(")
+        assertTrue(admission.contains("isActionOwnerCurrent(owner)"))
+        assertTrue(admission.contains("debridKeys.currentCredentialRevision() == revision"))
+    }
+
+    @Test fun bothPlayerSwitchesCarryManualIntentAndRejectExpiredAuthorityBeforeDispatch() {
+        val player = source("player/PlayerScreen")
+        assertTrue(player.contains("resolver?.invoke(source, playAdmission, pending.automatic)"))
+        assertTrue(player.contains("resolver?.invoke(episode.id, playAdmission, pending.automatic || pending.retry)"))
+        assertTrue(player.contains("if (pending.automatic) null else"))
+        assertTrue(player.contains("if (pending.automatic || pending.retry) null else"))
+        assertTrue(player.contains("beginPlayerEpisodeSwitch(sourceSwitchState, failed, authority, retry = true)"))
+        val state = source("player/PlayerSourceSwitching")
+        assertTrue(state.contains("PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture)"))
+        assertTrue(player.contains("providerGesture = request.providerGesture"))
+        assertTrue(player.split("pending.providerGesture?.invoke() == true").size >= 3)
+        assertTrue(player.split("sourceSwitchCoordinator.isCurrent(pending.authority)").size >= 3)
+        for (shell in listOf("ui/VortXApp", "ui/tv/TvApp")) {
+            val app = source(shell)
+            assertTrue(app.contains("vm.resolveSourceSwitch(source, playAdmission, automatic)"))
+            assertTrue(app.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic)"))
+        }
+        val vm = source("ui/viewmodel/DetailViewModel")
+        val switches = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("private fun preparedEpisodeResolution(")
+        assertTrue(switches.contains("resolvePlaybackChoice(playAdmission.takeIf { candidate === ranked.first() })"))
+        assertTrue(switches.split("sourceRequestFence.accepts(request, sourceSticky.currentProfileId())").size >= 3)
+        assertTrue(switches.split("switchIsCurrent?.invoke() == true").size >= 3)
+    }
+
+    @Test fun queueAutoplayCannotInheritTheExplicitQueueCommand() {
+        val phone = source("ui/VortXApp")
+        val tv = source("ui/tv/TvApp")
+        assertTrue(phone.contains("queueTokenForDetail != null && !pendingQueueAutomatic"))
+        assertTrue(tv.contains("queuePlayRequest != null && !queuePlayAutomatic"))
+        for (path in listOf("ui/screens/DetailScreen", "ui/tv/TvDetailScreen")) {
+            val screen = source(path)
+            assertTrue(screen.contains("autoWatchUserPlay: (() -> Boolean)? = null"))
+            assertTrue(screen.contains("viewModel.playBestWhen(autoWatchAdmission, autoWatchUserPlay)"))
+        }
+    }
+}

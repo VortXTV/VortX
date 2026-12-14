@@ -30,6 +30,21 @@ class AndroidParityIntegrationContractTest {
         }
     }
 
+    @Test
+    fun historyCachesForwardTheCapturedProgressPairToTheSessionHandle() {
+        val timeline = readProjectFile("src/main/kotlin/com/vortx/android/player/PlayerProgressTimeline.kt")
+        val cache = timeline.substringAfter("internal class PlaybackProgressCache(", "").substringBefore("\n}", "")
+        // Resume-only snapshots suppress watch credit, keeping their real position.
+        val duration = if (timeline.contains("val resumeOnly: Boolean")) {
+            assertTrue(timeline.contains("val historyDurationMs: Long get() = if (resumeOnly) 0L else durationMs"))
+            "historyDurationMs"
+        } else {
+            "durationMs"
+        }
+        assertTrue(cache.contains("snapshot = point"))
+        assertTrue(cache.contains("sessions.report(handle, point.positionMs, point.$duration)"))
+    }
+
     private fun integrationContractIsComplete(sources: IntegrationSources): Boolean =
         requirements.all { requirement -> sources[requirement.source].contains(requirement.marker) }
 
@@ -110,13 +125,19 @@ class AndroidParityIntegrationContractTest {
             Requirement(Source.TV_HOME, "reconcileTvHomeFocus(focusState, visibleCatalogs)"),
             Requirement(Source.TV_COMPONENTS, "if (item.watched)"),
             Requirement(Source.PHONE_APP, "playbackSessions.newHandle()"),
-            Requirement(Source.PHONE_APP, "playbackSessions.report(playbackSession, pos, dur)"),
-            Requirement(Source.TV_APP, "TvPlaybackHistorySession(historyIdentity, playbackSessions, ownerToken)"),
+            Requirement(Source.PHONE_APP, "PlaybackProgressCache(playbackSessions, playbackSession)"),
+            Requirement(Source.PHONE_APP, "playbackSessions.begin(playbackSession, historyPlayable.playbackContext, historyOwnerToken)"),
+            Requirement(Source.PHONE_APP, "onProgress = { point ->\n                        lastProgress.report(point)"),
+            Requirement(Source.TV_APP, "val historyOwnerToken = remember(historyIdentity) { repo.continueWatchingOwner() }"),
+            Requirement(Source.TV_APP, "TvPlaybackHistorySession(historyIdentity, playbackSessions, historyOwnerToken)"),
             Requirement(
                 Source.TV_APP,
                 "private val handle = if (historyIdentity.playable.isTrailer) null else playbackSessions.newHandle()",
             ),
-            Requirement(Source.TV_APP, "playbackHistory.report(pos, dur)"),
+            Requirement(Source.TV_APP, "playbackSessions.begin(activeHandle, boundContext, ownerToken)"),
+            Requirement(Source.TV_APP, "PlaybackProgressCache(playbackSessions, it)"),
+            Requirement(Source.TV_APP, "onProgress = { point ->\n                    playbackHistory.report(point)"),
+            Requirement(Source.TV_APP, "progress?.report(point)"),
         )
     }
 }

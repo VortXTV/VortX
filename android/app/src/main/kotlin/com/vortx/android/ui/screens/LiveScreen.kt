@@ -130,7 +130,9 @@ private fun LiveContent(
         if (due != null) {
             val (reminder, now) = due
             item(key = "live-reminder") {
-                val available = byKey.containsKey(reminder.channelKey)
+                val available = remember(rows, reminder) {
+                    LiveGuidePolicy.channels(rows).any { reminder.matches(it) }
+                }
                 LiveReminderBanner(reminder, now, Modifier.padding(horizontal = VortXTheme.spacing.edge).fillMaxWidth(), available = available) {
                     if (available) {
                         Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {

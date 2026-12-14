@@ -1,5 +1,9 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.ui.badges.SourceBadgeChooser
+import com.vortx.android.ui.badges.SourceBadgeList
+import com.vortx.android.ui.badges.LocalBadgeArt
+import com.vortx.android.ui.badges.SourceBadge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -68,14 +72,24 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.sources.SourceQuickFilters
 import com.vortx.android.sources.SourceSearchQuery
 import com.vortx.android.sources.sortedSources
+import com.vortx.android.sources.AnimeReleaseAccess
+import com.vortx.android.sources.AnimeReleaseMatches
+import com.vortx.android.sources.SourcePressKey
+import com.vortx.android.ui.components.AnimeReleasePicker
+import com.vortx.android.ui.components.rememberAnimeOrder
+import com.vortx.android.ui.components.rememberAnimeReleasePicker
 import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.serverCopyGroups
+import com.vortx.android.ui.components.SourceMenuTarget
+import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.model.StreamGroup
@@ -112,6 +126,7 @@ import com.vortx.android.usenet.UsenetReleaseMemory
 @Composable
 fun TvSourceList(
     streamsState: UiState<List<StreamGroup>>,
+    onFilterServerCopies: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
@@ -130,9 +145,14 @@ fun TvSourceList(
     onDownload: (StreamSource) -> Unit,
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
+    playbackPending: Boolean = false,
     /** TorBox waits by release key; each shows under its source row. */
     torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
-) = CompositionLocalProvider(LocalTorBoxWaitRows provides torBoxWaits) {
+    libraryModel: DetailViewModel? = null,
+    onLibraryCheck: () -> Boolean = { false },
+    torrentLabel: (StreamSource) -> String? = { null },
+    animeAccess: AnimeReleaseAccess? = null,
+) = CompositionLocalProvider(LocalTorBoxWaitRows provides torBoxWaits, LocalTorrentLabel provides torrentLabel) {
     when (val s = streamsState) {
         is UiState.Loading -> Text(
             text = "Finding sources…",
@@ -142,27 +162,33 @@ fun TvSourceList(
             text = s.message,
             style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger),
         )
-        is UiState.Success -> TvSourceListContent(
-            groups = s.data,
-            releases = releases,
-            quickFilterScope = quickFilterScope,
-            currentCacheRevision = currentCacheRevision,
-            best = best,
-            resolving = resolving,
-            failure = failure,
-            downloadNotice = downloadNotice,
-            sort = sort,
-            onSortChange = onSortChange,
-            audioLanguageHint = audioLanguageHint,
-            onAudioLanguageHintChange = onAudioLanguageHintChange,
-            pin = pin,
-            entryNoun = entryNoun,
-            onPlay = onPlay,
-            onPlayWithEngine = onPlayWithEngine,
-            onDownload = onDownload,
-            onPin = onPin,
-            onUnpin = onUnpin,
-        )
+        is UiState.Success -> SourceBadgeList(tv = true, playbackPending = playbackPending) {
+            TvSourceListContent(
+                groups = s.data,
+                onFilterServerCopies = onFilterServerCopies,
+                libraryModel = libraryModel,
+                onLibraryCheck = onLibraryCheck,
+                anime = rememberAnimeReleasePicker(animeAccess, s.data),
+                releases = releases,
+                quickFilterScope = quickFilterScope,
+                currentCacheRevision = currentCacheRevision,
+                best = best?.takeIf { top -> !top.isMediaServer || s.data.any { top in it.streams } },
+                resolving = resolving,
+                failure = failure,
+                downloadNotice = downloadNotice,
+                sort = sort,
+                onSortChange = onSortChange,
+                audioLanguageHint = audioLanguageHint,
+                onAudioLanguageHintChange = onAudioLanguageHintChange,
+                pin = pin,
+                entryNoun = entryNoun,
+                onPlay = onPlay,
+                onPlayWithEngine = onPlayWithEngine,
+                onDownload = onDownload,
+                onPin = onPin,
+                onUnpin = onUnpin,
+            )
+        }
     }
 }
 
@@ -170,6 +196,10 @@ fun TvSourceList(
 @Composable
 private fun TvSourceListContent(
     groups: List<StreamGroup>,
+    onFilterServerCopies: () -> Boolean,
+    libraryModel: DetailViewModel?,
+    onLibraryCheck: () -> Boolean,
+    anime: AnimeReleasePicker?,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
@@ -196,24 +226,35 @@ private fun TvSourceListContent(
     val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
     var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
     val facetIndex = remember(groups) { SourceQuickFilterIndex(groups, ::sourceSearchFacts) }
-    val facetGroups = remember(facetIndex, quickFilters, currentCacheRevision) {
+    val matches = remember(facetIndex, quickFilters, currentCacheRevision) {
         facetIndex.matchingGroups(quickFilters, currentCacheRevision)
     }
+    var serverOnly by remember(quickFilterScope) { mutableStateOf(false) }
+    val copies = remember(matches) { serverCopyGroups(matches) }
+    val serverCount = copies.sumOf { it.streams.size }
+    val listed = if (serverOnly) copies else matches
+    val library = if (serverOnly) null else rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+    val facetGroups = library?.filter?.displayed(listed) ?: listed
     val facetCount = facetGroups.sumOf { it.streams.size }
     // Sorting, quality, audio, pinning, download and playback keep their existing shared owners.
     var jumpGroupKey by remember { mutableStateOf<String?>(null) }
     var jumpRevision by remember { mutableStateOf(0) }
     var focusRevision by remember { mutableStateOf(0L) }
     var jumpLease by remember { mutableStateOf<TvSourceJumpLease?>(null) }
-    var collapsed by remember { mutableStateOf(emptySet<String>()) }
+    val allCollapsed = remember { mutableStateOf(emptySet<String>()) }
+    val serverCollapsed = remember(quickFilterScope) { mutableStateOf(emptySet<String>()) }
+    var collapsed by if (serverOnly) serverCollapsed else allCollapsed
     var renderLimit by remember { mutableStateOf(TV_SOURCE_WINDOW_INITIAL) }
-    var pinMenuFor by remember { mutableStateOf<String?>(null) }
+    var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
+        mutableStateOf<SourceMenuTarget<String>?>(null)
+    }
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
     // Compact source rows (Sources settings, Display), read live like the phone list so returning from
     // Settings shows the new density at once.
-    val compactRows = SourcePreferencesStore(LocalContext.current.applicationContext).compactStreamLabels
+    val displayPrefs = SourcePreferencesStore(LocalContext.current.applicationContext)
+    val compactRows = displayPrefs.compactStreamLabels
     val groupKeys = groups.mapIndexed { index, group -> tvSourceGroupKey(group, index) }
     val groupFocus = remember(groupKeys) { groupKeys.associateWith { FocusRequester() } }
     fun acceptFocus() { focusRevision++ }
@@ -248,14 +289,24 @@ private fun TvSourceListContent(
         return
     }
 
+    val reading = StreamRanking.reading()
+    val useAddonOrder = displayPrefs.useAddonOrder || reading.useAddonOrder
+    val animeOrder = rememberAnimeOrder(anime, pinMenuFor != null)
     // A late section jump adds at most one 40-row window to the normal global render budget.
-    val items = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { tvSortedStreamsInGroup(it, sort) }
+    val window = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { rows ->
+        val sorted = tvSortedStreamsInGroup(rows, sort)
+        animeOrder?.order(sorted, sort, pin.resolved != null, useAddonOrder) ?: sorted
+    }
+    val items = if (serverOnly) window.filterNot { it is TvSourceItem.Header && it.count == 0 } else window
     val shownRows = items.count { it is TvSourceItem.Row }
+    val firstRow = items.firstOrNull { it is TvSourceItem.Row } as? TvSourceItem.Row
+    val preview = remember(firstRow, reading) { firstRow?.let { it to StreamRanking.badgeFacts(it.source, reading) } }
+    SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = preview?.second)
     val expandableTotal = facetGroups.mapIndexed { index, group ->
         if (tvSourceGroupKey(group, index) in collapsed) 0 else group.streams.size
     }.sum()
     val hasMore = shownRows < expandableTotal
-    val prefixCount = 1 + (if (best != null) 1 else 0) + (if (failure != null) 1 else 0) + (if (downloadNotice != null) 1 else 0)
+    val prefixCount = 1 + (if (!serverOnly && best != null) 1 else 0) + (if (failure != null) 1 else 0) + (if (downloadNotice != null) 1 else 0)
     LaunchedEffect(jumpRevision, groupKeys) {
         val lease = jumpLease ?: return@LaunchedEffect
         if (!lease.stillOwns(jumpRevision, focusRevision, groupKeys)) return@LaunchedEffect
@@ -293,44 +344,72 @@ private fun TvSourceListContent(
                 )
             }
         }
-        TvSourceControlsRow(
-            groups = groups,
-            sort = sort,
-            onSortChange = onSortChange,
-            audioLanguageHint = audioLanguageHint,
-            onAudioLanguageHintChange = onAudioLanguageHintChange,
-            qualityOpen = qualityOpen,
-            onQualityOpenChange = { qualityOpen = it },
-            qualityTier = qualityTier,
-            onQualityTierChange = { qualityTier = it },
-            onPlay = onPlay,
-            onFocused = ::acceptFocus,
-            quickFilters = quickFilters,
-            onQuickFiltersChange = {
-                quickFilters = it
-                quickFilterMemory.remember(it)
-                pinMenuFor = null
-                renderLimit = TV_SOURCE_WINDOW_INITIAL
-                jumpLease = null
-                jumpGroupKey = null
-                jumpRevision++
-            },
-        )
+        // Keep the shortcut in view even when a late server result arrives after the sort row has focus.
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (serverOnly || serverCount > 0) {
+                TvFilterChip(
+                    label = if (serverOnly) "Show all matches" else "Server copies · $serverCount",
+                    selected = serverOnly,
+                    modifier = Modifier.onFocusChanged { if (it.isFocused) acceptFocus() },
+                    onClick = {
+                        if (onFilterServerCopies()) {
+                            serverOnly = !serverOnly
+                            serverCollapsed.value = emptySet()
+                            pinMenuFor = null
+                            renderLimit = TV_SOURCE_WINDOW_INITIAL
+                            requestJump(null)
+                        }
+                    },
+                )
+            }
+            TvSourceControlsRow(
+                groups = groups,
+                anime = anime?.takeUnless { resolving || serverOnly },
+                sort = sort,
+                onSortChange = onSortChange,
+                audioLanguageHint = audioLanguageHint,
+                onAudioLanguageHintChange = onAudioLanguageHintChange,
+                qualityOpen = qualityOpen,
+                onQualityOpenChange = { qualityOpen = it },
+                qualityTier = qualityTier,
+                onQualityTierChange = { qualityTier = it },
+                onPlay = onPlay,
+                onFocused = ::acceptFocus,
+                quickFilters = quickFilters,
+                onQuickFiltersChange = {
+                    quickFilters = it
+                    quickFilterMemory.remember(it)
+                    pinMenuFor = null
+                    renderLimit = TV_SOURCE_WINDOW_INITIAL
+                    jumpLease = null
+                    jumpGroupKey = null
+                    jumpRevision++
+                },
+            )
+        }
         Text(
-            text = "List filters · $facetCount of $total sources. Range/codec are provider-reported; " +
+            text = (if (serverOnly) "Server copies" else "List filters") +
+                " · $facetCount of $total sources. Range/codec are provider-reported; " +
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
+        library?.let { it.filter.Control(it.check, tv = true, onManual = onLibraryCheck) }
         if (facetCount == 0) Text(
-            text = if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
+            text = if (serverOnly) "No matching server copies. Choose Show all matches to return."
+            else if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
             else "No sources match these list filters. Choose All or Reset list filters.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
         // These tabs scroll to a section in the complete ordered list; selecting an add-on never filters
         // away its neighbors or changes the user's installed add-on order.
-        if (groups.size > 1) {
+        val sections = if (serverOnly) copies.count { it.streams.isNotEmpty() } else groups.size
+        if (sections > 1) {
             TvSourceSectionTabs(
                 groups = facetGroups,
+                serverOnly = serverOnly,
                 total = facetCount,
                 jumpGroupKey = jumpGroupKey,
                 onJump = ::requestJump,
@@ -339,10 +418,12 @@ private fun TvSourceListContent(
         }
         TvSourceResultsList(
             items = items,
+            animeMatches = anime?.matches,
+            preview = preview,
             releases = releases,
             listState = listState,
             total = facetCount,
-            best = best,
+            best = best.takeUnless { serverOnly },
             resolving = resolving,
             failure = failure,
             downloadNotice = downloadNotice,
@@ -373,6 +454,7 @@ private fun TvSourceListContent(
 @Composable
 private fun TvSourceSectionTabs(
     groups: List<StreamGroup>,
+    serverOnly: Boolean,
     total: Int,
     jumpGroupKey: String?,
     onJump: (String?) -> Unit,
@@ -383,6 +465,7 @@ private fun TvSourceSectionTabs(
             TvFilterChip("All ($total)", jumpGroupKey == null, onClick = { onJump(null) }, modifier = Modifier.onFocusChanged { if (it.isFocused) onFocused() })
         }
         itemsIndexed(groups, key = { index, group -> tvSourceGroupKey(group, index) }) { index, group ->
+            if (serverOnly && group.streams.isEmpty()) return@itemsIndexed
             val key = tvSourceGroupKey(group, index)
             TvFilterChip(
                 label = "${group.addon} (${group.streams.size})",
@@ -398,6 +481,8 @@ private fun TvSourceSectionTabs(
 @Composable
 private fun TvSourceResultsList(
     items: List<TvSourceItem>,
+    animeMatches: AnimeReleaseMatches?,
+    preview: Pair<TvSourceItem.Row, SourceRowFacts>?,
     releases: UsenetReleaseMemory.Snapshot,
     listState: LazyListState,
     total: Int,
@@ -407,13 +492,13 @@ private fun TvSourceResultsList(
     downloadNotice: String?,
     pin: DetailViewModel.PinUi,
     entryNoun: String,
-    pinMenuFor: String?,
+    pinMenuFor: SourceMenuTarget<String>?,
     groupFocus: Map<String, FocusRequester>,
     hasMore: Boolean,
     remainingRows: Int,
     compactRows: Boolean,
     onToggle: (TvSourceItem.Header) -> Unit,
-    onPinMenuChange: (String?) -> Unit,
+    onPinMenuChange: (SourceMenuTarget<String>?) -> Unit,
     onShowMore: () -> Unit,
     onFocused: () -> Unit,
     onPlay: (StreamSource) -> Unit,
@@ -499,14 +584,15 @@ private fun TvSourceResultsList(
                     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(
                             source = entry.source,
-                            release = StreamRanking.releaseLabel(entry.source, releases),
+                            previewFacts = preview?.takeIf { it.first == entry }?.second,
+                            release = StreamRanking.releaseLabel(entry.source, releases) ?: animeMatches?.label(entry.source),
                             pinned = pinned,
                             resolving = resolving,
                             pin = pin,
                             entryNoun = entryNoun,
                             compact = compactRows,
-                            menuOpen = pinMenuFor == menuKey,
-                            onOpenMenu = { onPinMenuChange(menuKey) },
+                            menuOpen = pinMenuFor?.matches(menuKey, entry.source) == true,
+                            onOpenMenu = { onPinMenuChange(SourceMenuTarget(menuKey, entry.source)) },
                             onDismissMenu = { onPinMenuChange(null) },
                             onPlay = { pressed(menuKey, it); onPlay(it) },
                             onPlayWithEngine = { source, engine -> pressed(menuKey, source); onPlayWithEngine(source, engine) },
@@ -537,6 +623,7 @@ private fun TvSourceResultsList(
     }
 }
 
+private val LocalTorrentLabel = staticCompositionLocalOf<(StreamSource) -> String?> { { null } }
 /// The TorBox waits the rows below show, provided once by [TvSourceList].
 private val LocalTorBoxWaitRows = staticCompositionLocalOf { TorBoxWaitRows.NONE }
 
@@ -700,7 +787,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
             Icon(imageVector = VortXIcons.playFill, contentDescription = null)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Watch Now",
+                    text = LocalTorrentLabel.current(source)?.let { "Watch Now · " + it } ?: "Watch Now",
                     style = VortXTheme.type.eyebrow,
                     maxLines = 1,
                 )
@@ -712,7 +799,11 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
                 )
             }
             TvSourceBadge(text = "BEST", tint = colors.accentBright, onTint = colors.onAccent)
-            if (cached) TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+            if (cached) {
+                val art = LocalBadgeArt.current
+                if (art == null) TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+                else SourceBadge(art, "cached", "showsCached on Android TV")
+            }
         }
     }
 }
@@ -724,6 +815,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
 @Composable
 private fun TvSourceControlsRow(
     groups: List<StreamGroup>,
+    anime: AnimeReleasePicker?,
     sort: String,
     onSortChange: (String) -> Unit,
     audioLanguageHint: String?,
@@ -748,6 +840,9 @@ private fun TvSourceControlsRow(
     ) {
         items(TV_SOURCE_SORT_OPTIONS, key = { it.first }) { (key, label) ->
             TvFilterChip(label = label, selected = key == sort, onClick = { onSortChange(key) })
+        }
+        if (anime != null) item(key = "anime-list") {
+            TvFilterChip(label = "Anime list", selected = anime.matches != null, onClick = anime.open)
         }
         val tiers = StreamRanking.tiers(groups)
         if (tiers.isNotEmpty()) {
@@ -889,6 +984,7 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
+    previewFacts: SourceRowFacts?,
     // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine", read by
     // the caller from the list state it renders.
     release: String?,
@@ -906,22 +1002,24 @@ private fun TvSourceDepthRow(
     onPin: (StreamSource, SourcePinScope) -> Unit,
     onUnpin: (SourcePinScope) -> Unit,
     onFocused: () -> Unit,
-) {
+) = key(SourcePressKey(source)) {
     val colors = VortXTheme.colors
+    val art = LocalBadgeArt.current
     // One reading per row, recomputed only when the source or the installed preference reading changes.
     val reading = StreamRanking.reading()
-    val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
+    val facts = previewFacts ?: remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
     val cached = facts.showsCached
-    // Display-only seeder reading (torrents only); Sort by Seeders keeps seedersForSort.
-    val seeders = remember(source) { if (source.isTorrent) StreamRanking.displaySeeders(source) else null }
-    val size = StreamRanking.sizeText(source)
+    val seeders = facts.seeders
+    val size = facts.size
     // What a screen reader hears: the add-on, its own text, then the formats spelled out ("Dolby Vision",
     // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant, Pinned and the remembered
     // release stay a state; the label replaces the badge texts, so the release is spoken here.
     val spokenLabel = remember(source, facts) {
         sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
     }
+    val route = if (source.hasServerDecoders) stringResource(R.string.jf_decoder_hint) else LocalTorrentLabel.current(source)
     val spokenState = listOfNotNull(
+        route,
         "Instant".takeIf { cached },
         "Pinned".takeIf { pinned },
         release?.let(::sourceRowSpokenRelease),
@@ -970,7 +1068,19 @@ private fun TvSourceDepthRow(
                     size,
                     seeders?.let { StreamRanking.seedersText(it) },
                 ).joinToString("  ·  ")
-                if (facts.quality != null || metaLine.isNotBlank()) {
+                if (art != null) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        facts.quality?.let { SourceBadge(art, "quality", it, spokenByRow = true) }
+                        Text(source.addon, style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.align(Alignment.CenterVertically))
+                        size?.let { SourceBadge(art, "fact", it, spokenByRow = true) }
+                        seeders?.let { SourceBadge(art, "fact", StreamRanking.seedersText(it), spokenByRow = true) }
+                    }
+                } else if (facts.quality != null || metaLine.isNotBlank()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.padding(top = 2.dp),
@@ -993,6 +1103,7 @@ private fun TvSourceDepthRow(
                         )
                     }
                 }
+                route?.let { Text(it, style = VortXTheme.type.label, maxLines = 1) }
                 // Ranker-derived badges: the remembered usenet release, the Cached "Instant" mark, a Pinned mark,
                 // the range and audio pills (or a plain junk word), then the quiet facts tail (class, codec, Direct,
                 // language codes). It wraps inside the row, so the couch pane never scrolls a badge strip inside a
@@ -1013,20 +1124,29 @@ private fun TvSourceDepthRow(
                         }
                         // Cream on the accent tint, no edge, like the phone's cached badge: at least 6.2:1 for
                         // every accent at rest and focused (light ink on the bright Crimson fill was 2.6:1).
-                        if (cached) {
+                        if (cached && art != null) {
+                            SourceBadge(art, "cached", "showsCached on Android TV", if (focused) colors.surface3 else colors.surface1, spokenByRow = true)
+                        } else if (cached) {
                             TvSourceBadge(text = "Instant", tint = colors.accent.copy(alpha = 0.22f), onTint = colors.textPrimary)
                         }
                         if (pinned) {
                             TvSourceBadge(text = "Pinned", tint = colors.accent, onTint = colors.onAccent)
                         }
-                        facts.pills.forEach { pill ->
+                        if (art != null) {
+                            facts.pills.forEach { pill ->
+                                SourceBadge(art, "pill", pill, spokenByRow = true) {
+                                    TvSourceBadge(pill, if (focused) colors.canvas else colors.surface3, colors.textSecondary)
+                                }
+                            }
+                            facts.tvTail.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
+                        } else facts.pills.forEach { pill ->
                             TvSourceBadge(
                                 text = pill,
                                 tint = if (focused) colors.canvas else colors.surface3,
                                 onTint = colors.textSecondary,
                             )
                         }
-                        if (facts.tvTail.isNotEmpty()) {
+                        if (art == null && facts.tvTail.isNotEmpty()) {
                             Text(
                                 text = facts.tvTailLine,
                                 style = VortXTheme.type.label.copy(color = colors.textSecondary),
@@ -1049,7 +1169,10 @@ private fun TvSourceDepthRow(
                 )
             }
             DropdownMenuItem(
-                text = { Text("Download for offline") },
+                text = {
+                    Text(if (source.isMediaServer) "Why downloading is unavailable"
+                        else "Download for offline · " + StreamRanking.downloadSizeHint(source))
+                },
                 onClick = { onDismissMenu(); onDownload(source) },
             )
             DropdownMenuItem(

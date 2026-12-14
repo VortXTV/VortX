@@ -66,7 +66,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
 
     func warm(_ request: NextEpisodePreparationRequest,
               context: iOSNextEpisodePreparationContext) async -> PlayerEpisodeStream? {
-        guard !Task.isCancelled, context.isCurrent() else { return nil }
+        guard !Task.isCancelled, context.isCurrent(),
+              ProcessInfo.processInfo.systemUptime < request.deadline else { return nil }
         // PlayerScreen already admits only one warm at a time. Do not coalesce by episode/retry: a new
         // invocation may carry a different source, remux generation or account even with the same key.
         inFlight?.task.cancel()
@@ -87,7 +88,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
             task.cancel()
             Task { @MainActor in auxiliary.clear() }
         })
-        guard attemptOwner.isCurrent(attemptID), !Task.isCancelled, context.isCurrent() else {
+        guard attemptOwner.isCurrent(attemptID), !Task.isCancelled, context.isCurrent(),
+              ProcessInfo.processInfo.systemUptime < request.deadline else {
             if let lease = result?.torrentPreparationLease {
                 retireWarmTorrentEngine(lease, reason: "superseded preparation caller")
             }
@@ -99,13 +101,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
         return result
     }
 
-    /// Same-source re-warm of the retained next-episode value: the late transport window and the thirty
-    /// minute refresh. It never fetches add-ons or ranks candidates, so it cannot pick another source. A
-    /// debrid value re-resolves its own stream as the only candidate (and is never downgraded to the swarm
-    /// behind it), a raw torrent re-creates its own engine under the refresh lease (the player's same-hash
-    /// handoff keeps that engine), and the same link then gets the transport tail of `prepare`. A refused
-    /// range warm reports its HTTP status so the player can drop a dead link; a timeout proves nothing. The
-    /// near-credits keep warm of a raw torrent (`request.nearCredits`) also reads a bounded tail after the head.
+    /// Retain the chosen link on an inconclusive refresh. A stale provider
+    /// reference cannot authorize resolution or a fallback to its raw swarm.
     func rewarm(_ retained: PlayerEpisodeStream,
                 request: NextEpisodePreparationRequest,
                 context: iOSNextEpisodePreparationContext) async -> PreparedEpisodeRewarm {
@@ -121,52 +118,33 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let choice = SeriesSourceSticky.snapshot(for: context.seriesID)
         func admitted() -> Bool {
             !Task.isCancelled && attemptOwner.isCurrent(attemptID) && context.isCurrent()
-                && SeriesSourceSticky.admits(choice)
+                && SeriesSourceSticky.admits(choice) && ProcessInfo.processInfo.systemUptime < request.deadline
         }
         guard admitted() else { return unconfirmed }
         let stream = retained.stream
-        var url = retained.url
-        var ref = retained.debridRef
-        if retained.debridRef != nil {
-            let season = retained.meta.season ?? context.defaultSeason
-            let episodeHint = season >= 0 && (retained.meta.episode ?? -1) >= 0
-                ? DebridEpisode(season: season, episode: retained.meta.episode ?? 0) : nil
-            guard let selected = await iOSResolveRankedEpisodeCandidate([retained.stream], episode: episodeHint,
-                waitForLocalUsenetNode: true, deadline: request.deadline, stillCurrent: admitted),
-                  admitted(), let resolvedRef = selected.ref else { return unconfirmed }
-            url = selected.url
-            ref = resolvedRef
-        }
-        let rawTorrent = ref == nil && stream.url == nil
-        var lease: PreparedTorrentEngineLease?
-        var retainLease = false
-        defer { if let lease, !retainLease { retireWarmTorrentEngine(lease, reason: "rewarm did not retain value") } }
-        if rawTorrent {
-            guard let prepared = await prepareWarmTorrentEngine(retained.stream, request: request) else {
-                return admitted() ? .rejectedTorrent : unconfirmed
-            }
-            lease = prepared
-            guard admitted() else { return unconfirmed }
-        }
+        guard retained.debridRef == nil else { return unconfirmed }
+        if stream.url == nil, stream.infoHash != nil { return .rejectedTorrent }
+        guard let selection = EpisodePreparationSelection(stream),
+              selection.speculativeURL == retained.url else { return unconfirmed }
+        let url = retained.url
         let signature = StreamRanking.signature(stream)
         let dolbyVision = StreamRanking.isDolbyVision(signature)
         let remuxMode = VortXPreparedRemuxCallerPolicy.mode(avPlayerActive: request.prepareLocalAVPlayerRemux,
-            mountIsOnDevice: request.prepareLocalAVPlayerRemux, rawTorrent: rawTorrent, dolbyVision: dolbyVision,
+            mountIsOnDevice: request.prepareLocalAVPlayerRemux, rawTorrent: false, dolbyVision: dolbyVision,
             dolbyVisionRemuxEligible: dolbyVision && PlayerEngineRouter.shouldDVRemux(url: url),
             plainRemuxEligible: !dolbyVision && PlayerEngineRouter.shouldPlainRemux(url: url))
         // The near-credits refresh of an HTTP link only renews the final URL the advance may open, so it reads
         // 1 MiB; every other re-warm reads the 8 MiB head. Both send libmpv's own identity.
-        let warmBytes = request.nearCredits && !rawTorrent
+        let warmBytes = request.nearCredits
             ? PreparedTransportPolicy.nearCreditsRefreshBytes : Self.warmPrefixBytes
         let snapshot = PlayerMediaRequestIdentity.warmRequest(url: url, headers: stream.requestHeaders,
             range: 0...(warmBytes - 1), timeout: max(1, request.deadline - ProcessInfo.processInfo.systemUptime))
         var attachment: VortXPreparedRemuxAttachment?
         var transport: PreparedTransport?
         if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
-            let headStarted = ProcessInfo.processInfo.systemUptime
             let warmTarget = VXProbeRedaction.identityToken(request.episodeID)
             let warmAttempt = request.attemptSequence
-            let warmKind = request.nearCredits && !rawTorrent ? "refresh" : "rewarm"
+            let warmKind = request.nearCredits ? "refresh" : "rewarm"
             let probe: BoundedRangeWarmup.Probe? = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
                 () async -> BoundedRangeWarmup.Probe in
                 let probe = await BoundedRangeWarmup.probe(snapshot, limit: warmBytes)
@@ -180,22 +158,15 @@ final class iOSNextEpisodePreparer: ObservableObject {
             case .failure?: warm = .unconfirmed
             case nil: warm = nil
             }
-            let headElapsed = ProcessInfo.processInfo.systemUptime - headStarted
             guard admitted() else { return unconfirmed }
-            transport = rawTorrent ? nil
-                : capturedTransport(probe, url: url, stream: stream, request: request, kind: warmKind)
+            transport = capturedTransport(probe, url: url, stream: stream, request: request, kind: warmKind)
             switch warm {
-            case .warmed(let head)?:
-                guard PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: rawTorrent,
-                    bytes: head.byteCount, elapsed: headElapsed) else { return .rejectedTorrent }
-                if rawTorrent, request.nearCredits {
-                    await keepTorrentTailWarm(after: head, headElapsed: headElapsed, of: snapshot, request: request)
-                    guard admitted() else { return unconfirmed }
-                }
+            case .warmed?:
+                break
             case .refused(let statusCode)?:
-                return rawTorrent ? .rejectedTorrent : .unconfirmed(failureStatus: statusCode)
+                return .unconfirmed(failureStatus: statusCode)
             case .unconfirmed?, nil:
-                return rawTorrent ? .rejectedTorrent : unconfirmed
+                return unconfirmed
             }
         } else if let remuxMode {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: retained.meta.videoId,
@@ -209,10 +180,9 @@ final class iOSNextEpisodePreparer: ObservableObject {
             attachment?.abandon(reason: "iOS rewarm stale after transport readiness")
             return unconfirmed
         }
-        retainLease = true
         return .refreshed(PlayerEpisodeStream(stream: stream, url: url, meta: retained.meta, title: retained.title,
-            resume: retained.resume, debridRef: ref, engineAddonBase: retained.engineAddonBase,
-            preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
+            resume: retained.resume, debridRef: nil, engineAddonBase: retained.engineAddonBase,
+            preparationRequest: request, torrentPreparationLease: nil, preparedRemux: attachment,
             supplyingAddon: retained.supplyingAddon, preparedAlternatives: retained.preparedAlternatives,
             transport: transport))
     }
@@ -238,30 +208,6 @@ final class iOSNextEpisodePreparer: ObservableObject {
         }
     }
 
-    /// The near-credits keep warm of a retained raw torrent: after the head, one bounded read of the file's
-    /// tail, so its peers are connected and the end-of-file container reads are on disk when the advance opens
-    /// it. Best effort: the tail read never decides whether the retained value is kept.
-    private func keepTorrentTailWarm(after head: BoundedRangeWarmup.Result, headElapsed: TimeInterval,
-                                     of headRequest: URLRequest,
-                                     request: NextEpisodePreparationRequest) async {
-        let tailRequest = headRequest
-        let tailOutcome: String
-        var tailElapsed: TimeInterval = 0
-        if let tail = PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: head.totalLength,
-                                                                      headBytes: head.byteCount) {
-            let tailStarted = ProcessInfo.processInfo.systemUptime
-            let tailBytes: Int? = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
-                () async -> Int? in
-                (try? await BoundedRangeWarmup.fetch(tailRequest, range: tail))?.byteCount
-            } ?? nil
-            tailElapsed = ProcessInfo.processInfo.systemUptime - tailStarted
-            if let tailBytes { tailOutcome = "\(tailBytes)" } else { tailOutcome = "failed" }
-        } else {
-            tailOutcome = "skipped"
-        }
-        DiagnosticsLog.log("binge", "next prepare keep warm target=\(VXProbeRedaction.identityToken(request.episodeID)) attempt=\(request.attemptSequence) headBytes=\(head.byteCount) headMs=\(Int((headElapsed * 1_000).rounded())) tailBytes=\(tailOutcome) tailMs=\(Int((tailElapsed * 1_000).rounded()))")
-    }
-
     private func prepare(_ request: NextEpisodePreparationRequest,
                          context: iOSNextEpisodePreparationContext,
                          attemptID: UUID, auxiliary: AuxiliarySources) async -> PlayerEpisodeStream? {
@@ -277,6 +223,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         func admitted() -> Bool {
             !Task.isCancelled && attemptOwner.isCurrent(attemptID)
                 && sourceOwner.isCurrent && context.isCurrent() && SeriesSourceSticky.admits(choice)
+                && ProcessInfo.processInfo.systemUptime < request.deadline
         }
         guard admitted() else { return nil }
         // Publications belong to this invocation, including its deferred cancellation cleanup. A held
@@ -310,7 +257,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
         groups = TorBoxSearchSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: torbox.publishedTarget, page: target), auxiliary.torbox, into: groups)
         groups = SourceIndexServeSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target), auxiliary.sourceIndex, into: groups)
         groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), auxiliary.mediaServers, into: groups)
-        let displayGroups = iOSDisplayGroups(groups)
+        let displayGroups = sourceOwner.automaticGroups(iOSDisplayGroups(groups), choice: choice,
+                                                         season: video.season, episode: video.episode)
         if let rows = BingePickDiagnostics.chosenAddonRows(displayGroups, chosenAddon: sticky.addon,
                                                            desiredAudio: choice.audioLanguage,
                                                            debridCachedHashes: context.cachedHashes) {
@@ -322,34 +270,21 @@ final class iOSNextEpisodePreparer: ObservableObject {
             keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }, debridCachedHashes: context.cachedHashes)
             .filter { !StreamRanking.continuityLanguageMismatch($0, desired: choice.audioLanguage) }
-        guard !candidates.isEmpty, admitted() else { return nil }
-        let episodeHint = targetSeason >= 0 && (targetEpisode ?? -1) >= 0
-            ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
-        guard let selected = await iOSResolveRankedEpisodeCandidate(candidates, episode: episodeHint,
-            requireInstant: choice.keepsInstantSource, waitForLocalUsenetNode: true, deadline: request.deadline, stillCurrent: admitted), admitted() else { return nil }
-        let (best, url, ref) = (selected.stream, selected.url, selected.ref)
-        let rawTorrent = ref == nil && best.url == nil
-        var lease: PreparedTorrentEngineLease?
-        var retainLease = false
-        defer { if let lease, !retainLease { retireWarmTorrentEngine(lease, reason: "preparation did not retain winner") } }
-        if rawTorrent {
-            guard let prepared = await prepareWarmTorrentEngine(best, request: request) else { return nil }
-            lease = prepared
-            // Register cleanup BEFORE the stale fence. `prepareWarmTorrentEngine` has already retained the
-            // engine by this point, so a profile/source switch here must retire it exactly once.
-            guard admitted() else { return nil }
-        }
+        // Decide on the first eligible ranked source. Do not skip a denied
+        // candidate and silently prepare a lower-ranked release.
+        guard let best = candidates.first, admitted(), let selection = EpisodePreparationSelection(best) else { return nil }
+        let url = selection.url
+        let canWarm = selection.speculativeURL == url
         let signature = StreamRanking.signature(best)
         let dolbyVision = StreamRanking.isDolbyVision(signature)
-        let remuxMode = VortXPreparedRemuxCallerPolicy.mode(avPlayerActive: request.prepareLocalAVPlayerRemux,
-            mountIsOnDevice: request.prepareLocalAVPlayerRemux, rawTorrent: rawTorrent, dolbyVision: dolbyVision,
+        let remuxMode = canWarm ? VortXPreparedRemuxCallerPolicy.mode(avPlayerActive: request.prepareLocalAVPlayerRemux,
+            mountIsOnDevice: request.prepareLocalAVPlayerRemux, rawTorrent: false, dolbyVision: dolbyVision,
             dolbyVisionRemuxEligible: dolbyVision && PlayerEngineRouter.shouldDVRemux(url: url),
-            plainRemuxEligible: !dolbyVision && PlayerEngineRouter.shouldPlainRemux(url: url))
-        let snapshot = PlayerMediaRequestIdentity.warmRequest(url: url, headers: best.requestHeaders,
-            range: 0...(Self.warmPrefixBytes - 1), timeout: max(1, request.deadline - ProcessInfo.processInfo.systemUptime))
+            plainRemuxEligible: !dolbyVision && PlayerEngineRouter.shouldPlainRemux(url: url)) : nil
         let probe: BoundedRangeWarmup.Probe?
-        let warmStarted = ProcessInfo.processInfo.systemUptime
-        if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
+        if canWarm, VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
+            let snapshot = PlayerMediaRequestIdentity.warmRequest(url: url, headers: best.requestHeaders,
+                range: 0...(Self.warmPrefixBytes - 1), timeout: max(1, request.deadline - ProcessInfo.processInfo.systemUptime))
             let warmTarget = VXProbeRedaction.identityToken(video.id)
             let warmAttempt = request.attemptSequence
             probe = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
@@ -359,22 +294,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
                 return probe
             } ?? nil
         } else { probe = nil }
-        let warm = try? probe?.result.get()
-        let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted
         guard admitted() else { return nil }
-        let transport = rawTorrent ? nil
-            : capturedTransport(probe, url: url, stream: best, request: request, kind: "prepare")
-        // A raw torrent must prove it opens fast: a missing, short or slow head is not kept. The attempt fails
-        // into the normal retries and the deferred cleanup retires its engine once. HTTP values are not gated.
-        if rawTorrent {
-            let warmedBytes = warm?.byteCount ?? 0
-            let detail = "target=\(VXProbeRedaction.identityToken(video.id)) attempt=\(request.attemptSequence) bytes=\(warmedBytes) elapsedMs=\(Int((warmElapsed * 1_000).rounded()))"
-            guard PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: rawTorrent, bytes: warmedBytes, elapsed: warmElapsed) else {
-                DiagnosticsLog.log("binge", "next prepare torrent warm refused \(detail)")
-                return nil
-            }
-            DiagnosticsLog.log("binge", "next prepare torrent warm admitted \(detail)")
-        }
+        let transport = capturedTransport(probe, url: url, stream: best, request: request, kind: "prepare")
         let playbackMeta = PlaybackMeta(libraryId: context.seriesID, videoId: video.id, type: "series",
             name: context.seriesName, poster: video.thumbnail ?? context.poster, season: video.season, episode: video.episode)
         // The deadline worker receives only this original owner-isolated callback. Its non-Sendable
@@ -382,8 +303,9 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let resumeOffset: @MainActor @Sendable (PlaybackMeta) async -> Double = { meta in
             await context.resumeOffset(meta)
         }
-        let resume = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) { await resumeOffset(playbackMeta) } ?? 0
-        guard admitted() else { return nil }
+        guard let resume = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline, operation: {
+            await resumeOffset(playbackMeta)
+        }), admitted() else { return nil }
         var attachment: VortXPreparedRemuxAttachment?
         if let remuxMode {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: playbackMeta.videoId,
@@ -401,14 +323,13 @@ final class iOSNextEpisodePreparer: ObservableObject {
             }
         }
         guard admitted() else { attachment?.abandon(reason: "iOS preparation cancelled after transport readiness"); return nil }
-        retainLease = true
         return PlayerEpisodeStream(stream: best, url: url, meta: playbackMeta,
             title: "\(context.seriesName)  ·  S\(video.season ?? context.defaultSeason)E\(video.episodeNumber)",
-            resume: resume, debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: displayGroups),
-            preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
+            resume: resume, debridRef: nil, engineAddonBase: iOSEngineAddonBase(for: best, in: displayGroups),
+            preparationRequest: request, torrentPreparationLease: nil, preparedRemux: attachment,
             supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon),
-            preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups, ranked: candidates,
-                selected: best), transport: transport)
+            preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups,
+                ranked: candidates.filter { EpisodePreparationSelection($0) != nil }, selected: best), transport: transport)
     }
 
     private struct AuxiliarySnapshot {

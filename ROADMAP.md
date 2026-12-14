@@ -1,6 +1,6 @@
 # VortX roadmap
 
-Where VortX is today, what is being built now, and roughly when the rest should arrive. The time windows are estimates, not promises, and they assume the fixes now being finished on top of 0.5.7 are released first. Each item ships when it works on the devices it is planned for, and the [changelog](CHANGELOG.md) lists what has actually been released.
+The [changelog](CHANGELOG.md) lists public releases. The beta section below describes what is ready for testing in the 0.5.8 code. The dates for the remaining work are estimates.
 
 ## Done
 
@@ -14,11 +14,26 @@ Available now in [VortX 0.5.7](https://github.com/VortXTV/VortX/releases/tag/v0.
 - AetherEngine as a player choice on Apple devices, add-on subtitles with automatic timing on the mpv player, audio presets and keyboard shortcuts.
 - Playback queues, offline playback of downloads, Google Cast, Trakt and SIMKL, and optional Stremio import.
 
+## In the 0.5.8 beta code
+
+The checked items have app controls or visible results on the devices listed. Availability depends on the installed build. The web app rolls out separately.
+
+- [x] **Remember Usenet results.** On Apple devices and Android, eligible sources show **Played fine** or **Unavailable** when VortX has evidence. An untested release keeps its normal label.
+- [x] **Search inside Sources.** Find a result by typing in the source list on Apple devices, Android and the web. Choose Classic, Plain or Tinted badges without changing the order.
+- [x] **Choose what the player clock shows.** Choose total length, time left or finish time in the player. You can also show the current time on Apple devices, Android and the web.
+- [x] **Speed up temporarily.** Hold the picture on iPhone, iPad, Mac, Android touch screens and the web, or hold **H** on Mac and the web. Release to return to your original speed.
+- [x] **Swipe or scroll in the player.** On iPhone and iPad, turn on swipes to adjust brightness on the left and player volume on the right. The web player has an optional volume swipe on the right where the browser allows it. Scroll to seek on iPad with a pointer, Mac and the web.
+- [x] **Test one Usenet indexer.** On Apple devices and Android, check the connection and choose how that indexer searches. The check can use up to two requests, including one search.
+- [x] **Use a game controller.** Control playback on Apple devices, Android and the web. On iPhone, iPad and Mac, open the navigation menu to switch tabs. Web players also support browsing and Back.
+- [x] **Choose an idle screen.** On Apple TV and Android TV, turn on Ambient screen and press Select on a Continue Watching slide to resume an eligible title. On iPad and Mac, choose **Ambient clock on Home** to show the time without watch history.
+- [x] **Find a live channel again.** Save favourites, revisit recent channels and get in-app reminders while Live TV is open. Preview current and next programmes when the guide has listings.
+- [x] **Move between live channels.** On Apple devices, Android and the web, use Previous or Next while watching an eligible channel opened from Live TV. Choose the source for the next station before it starts.
+- [x] **Save a sound preset.** On Apple devices and Android Full with the mpv player, save one supported preset for your profile on this device. Recall it when you want it. Saving a preset does not turn on automatic recall.
+
 ## In progress now (December 2026)
 
-- **Fixes on top of 0.5.7.** Playback, subtitle, Usenet, sync and Top Shelf fixes, including player controls that hide three seconds after your last press on every device.
-- **Subtitle timing you can see and fix.** Fix subtitle timing in seconds on every device: pick the line you just heard or tap twice, add your own subtitle file, see when VortX corrected the timing by itself, and get your timing back next time.
-- **Usenet that remembers.** Usenet releases that turned out to be dead are remembered and marked, and ones that played fine are marked too, so you stop retrying broken releases.
+- **Playback and sync reliability.** Check playback, subtitles, Usenet, account sync and Top Shelf on each device. Player controls should hide after three seconds during playback and stay visible while you use a menu.
+- **Subtitle timing.** Bring the line picker, two-tap timing, file import and saved corrections to more players. The tools available today depend on the player and the device.
 
 ## Early 2027
 
@@ -26,12 +41,11 @@ Available now in [VortX 0.5.7](https://github.com/VortXTV/VortX/releases/tag/v0.
 - One home layout everywhere: arrange your home rows once and see them the same way on every device. Hide, move and rename any catalog per profile, with a separate order for search results.
 
 **Player**
-- Player upgrades on every device: switch between total time, time remaining and when a title ends (Apple devices already show the end time), an optional clock, press and hold to speed up, brightness and volume swipes on iPhone and iPad (Android phones already have them), and scroll to seek with a mouse or trackpad.
-- Better sound and picture: dialogue boost and night mode saved per profile, centre and bass controls, volume boost, audio delay remembered for each headphone or speaker, sound format controls for receivers, and automatic anime upscaling when it helps.
+- Add more sound and picture controls, including separate centre and bass levels, volume boost on more players, audio delay for each output, receiver format controls and automatic anime upscaling when it helps.
 
 **Usenet**
 - Usenet playback checks a release before it starts, plays through tiny gaps, uses backup providers only when needed, and moves on to the next working release at the same spot if one fails.
-- Set up Usenet with confidence: one button tests your providers and indexers, finds the best number of connections, shows how many searches you have left, and shows how well each provider and indexer performs.
+- Test providers and indexers together, tune the number of connections, show how many searches are left and compare performance.
 
 **Sources**
 - Cleaner source lists that match on every device: duplicate copies merge into one row, and detailed rules for movies, series and anime work the same everywhere, with a preview of what each rule hides.
@@ -53,12 +67,12 @@ Available now in [VortX 0.5.7](https://github.com/VortXTV/VortX/releases/tag/v0.
 
 **Sources**
 - Source rows can show the real audio and subtitle tracks found in that exact file, marked as verified.
-- Make source lists your own: custom badges and rules, a choice of row layouts, search inside the source list, and saved quick filters that follow you to every device.
+- Sync saved quick filters across devices, add more row layouts and extend custom badge rules beyond the current style and colour controls.
 
 ## Later in 2027 and beyond
 
 **Faster starts and Usenet**
-- Faster, steadier starts: the quickest working copy wins, other copies of the same release are tried first if one stalls, and the next episode can be ready before you get there.
+- Try the fastest working copy first and prefer another copy of the same release if it stalls. Expand early preparation beyond the eligible next episodes VortX can prepare today.
 - Damaged Usenet releases are repaired while you watch, using the recovery data that comes with them.
 - Dead releases reported by other viewers disappear from your list before you try them, without sharing anything about you.
 
@@ -69,28 +83,28 @@ Available now in [VortX 0.5.7](https://github.com/VortXTV/VortX/releases/tag/v0.
 
 **Devices together**
 - Use any of your devices as a remote for another: start a title on the TV from your phone, change tracks, and move playback between devices.
-- Share links that open VortX straight to a title or episode, and external players get your subtitles and skip markers.
+- Expand episode links and external-player handoff to include subtitles and skip markers on more devices. Apple users can already choose to share a public WebVTT subtitle with Infuse.
 - Watch together with chat, reactions and who is ready, switch titles together, and chat from your phone while watching on the TV.
-- Use a game controller across the app, and show what you are watching as your status in your chat app.
+- Extend controller navigation to more screens and add an opt-in way to show what you are watching in a chat app.
 
 **Tracking, home and look**
 - Track what you watch with tracking add-ons and list services: your lists appear in your library and your progress syncs, with a clear consent screen for each.
-- A simple mode with fewer settings for anyone who wants it, and an idle screen on TVs that shows your shows and resumes with one press.
+- A simple mode with fewer settings for anyone who wants it.
 - Custom themes: change colours, shapes and depth across every app, share them by file, link or code, and add your own styles on the web.
 - Optional content warnings at the start of a title, tied to profile age limits.
 
 **Live TV and streams**
-- Live TV upgrades: favourites, recent channels, channel numbers, previous channel, a preview above the guide, start over, catch-up and reminders.
+- Add a preview above the guide, restart live programmes and support catch-up with more providers. The Android trial for completed Jellyfin recordings covers only eligible originals.
 - Play protected streams whose keys come from your add-ons.
 
 ## What some devices cannot do
 
-A few of these features cannot work everywhere, and we would rather say so now:
+The features below depend on how each device connects to services and lets you control playback.
 
-- **Usenet in a web browser.** A web page cannot open the connections Usenet needs, so the Usenet items above come to the VortX apps, not to [web.vortx.tv](https://web.vortx.tv). Some of them also need the built-in streaming server, which VortX Lite on Apple TV does not include.
-- **Other browser limits.** A browser cannot send Dolby or DTS sound to a receiver unchanged, cannot change screen brightness with a swipe, and has no offline downloads.
-- **Apple TV limits.** Apple TV has no file picker, so you send your own subtitle files from a phone instead. Live TV reminders on Apple TV appear inside the app rather than as system notifications.
-- **Chat app status.** Apple TV and web browsers cannot show your status in a chat app directly; another of your signed-in devices shows it for them.
+- **Usenet in a browser.** The web app can remember whether a web link played. Direct Usenet connections require a native app. Some Usenet features also need the built-in streaming server, which VortX Lite on Apple TV leaves out.
+- **Other browser limits.** The VortX web player does not pass Dolby or DTS sound through to a receiver, change screen brightness with a swipe or offer offline downloads.
+- **Apple TV.** The Apple TV player has no local subtitle file picker. Sending your own subtitle files from a phone is planned. Programme reminders appear inside Live TV.
+- **Chat app status.** We plan to let you share what you are watching on Apple TV or the web through a companion app on another signed-in device.
 
 ## Suggest or report
 

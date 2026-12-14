@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if os(iOS)
+import AVFoundation
+#endif
 
 /// Device-local persistence for offline downloads. The index is a JSON file at
 /// `Application Support/Downloads/index.json`; the media files sit alongside it at
@@ -453,6 +456,9 @@ final class DownloadStore: ObservableObject {
         #else
         try? fileManager.removeItem(at: url)
         #endif
+        #if os(iOS) || os(macOS)
+        DownloadSubtitleFile.removeDownload(id, in: DownloadSubtitleFile.applicationSupport)
+        #endif
         pendingProgressRecords.removeValue(forKey: id)
         records.remove(at: idx)
         persist()
@@ -491,6 +497,34 @@ final class DownloadStore: ObservableObject {
 
     // MARK: Grouping (per-show download folders)
 
+    /// Directory existence alone cannot establish that AVFoundation still has the offline media.
+    func isAvailableInReady(_ record: DownloadRecord) async -> Bool {
+        guard record.state == .completed, let url = validatedPlaybackURL(for: record) else { return false }
+        guard record.hlsRelativePath != nil else { return true }
+        #if os(iOS)
+        guard url.isFileURL else { return false }
+        let playable = await Task.detached(priority: .utility) {
+            AVURLAsset(url: url).assetCache?.isPlayableOffline == true
+        }.value
+        return playable && !Task.isCancelled && validatedPlaybackURL(for: record) == url
+        #else
+        return false
+        #endif
+    }
+
+    func readyDownloads() async -> [DownloadGroup] {
+        let completed = records.filter { $0.state == .completed }
+        var ready = Set<UUID>()
+        for record in completed {
+            // The store resolves security-scoped paths on the main actor. Yield between records.
+            await Task.yield()
+            guard !Task.isCancelled else { return [] }
+            if await isAvailableInReady(record) { ready.insert(record.id) }
+        }
+        guard !Task.isCancelled, completed == records.filter({ $0.state == .completed }) else { return [] }
+        return groupedDownloads(readyIDs: ready)
+    }
+
     /// The device's downloads as per-show FOLDERS (one group per series) plus standalone movies, derived on
     /// demand from the flat `records` index. This is a pure DERIVATION: it adds no persisted state and does
     /// NOT change the on-disk layout (files stay flat under the Downloads dir / their system-managed
@@ -504,10 +538,11 @@ final class DownloadStore: ObservableObject {
     /// always reads S1E1, S1E2, S2E1 ... A movie (or a series record carrying no season/episode) forms its own
     /// single-item group and renders as a plain row. Exposed on the store so BOTH the Apple TV downloads
     /// screen and the iOS downloads screen can render the same folders from one source of truth.
-    func groupedDownloads() -> [DownloadGroup] {
+    func groupedDownloads(readyIDs: Set<UUID>? = nil) -> [DownloadGroup] {
         var order: [String] = []                       // group keys in newest-first encounter order
         var byKey: [String: [DownloadRecord]] = [:]
         for record in records {
+            if let readyIDs, !readyIDs.contains(record.id) { continue }
             let key = record.groupingKey
             if byKey[key] == nil { order.append(key) }
             byKey[key, default: []].append(record)

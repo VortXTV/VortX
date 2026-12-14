@@ -1,5 +1,16 @@
 import Foundation
 
+/// Read at the failure and again after any backoff so a later settings change takes effect.
+/// This controls failed-source recovery, never a manual retry or renewal of an expiring link.
+enum BadSourceAutoRetrySetting {
+    static let key = "vortx.player.badSourceAutoRetry"
+    static let defaultEnabled = true
+
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: key) == nil ? defaultEnabled : defaults.bool(forKey: key)
+    }
+}
+
 /// Surface-side ownership contract for a TERMINAL load failure (REQ-260721-78, option A).
 ///
 /// The failure this pins down: on a terminal native-HLS Dolby Vision failure the surface used to set

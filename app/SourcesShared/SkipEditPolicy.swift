@@ -21,7 +21,7 @@ enum SkipEditPolicy {
     /// IMDb `tt#######` shape. The skip worker keys off `imdb:S:E`, so only an IMDb id has something to
     /// submit against; add-on / Kitsu / tmdb ids are excluded (there is nothing to key on).
     static func isSubmittableContentId(_ contentId: String) -> Bool {
-        contentId.range(of: #"^tt\d{7,8}$"#, options: .regularExpression) != nil
+        contentId.range(of: #"^tt[0-9]{7,8}\z"#, options: .regularExpression) != nil
     }
 
     /// Whether to OFFER the skip editor for the current title.
@@ -46,12 +46,56 @@ enum SkipEditPolicy {
     static func submissionDurationMs(playerDurationSeconds: Double,
                                      fallbackRuntimeSeconds: Double?) -> Int? {
         if playerDurationSeconds.isFinite, playerDurationSeconds > 0 {
-            return Int((playerDurationSeconds * 1000).rounded())
+            return milliseconds(playerDurationSeconds)
         }
         if let runtime = fallbackRuntimeSeconds, runtime.isFinite, runtime > 0 {
-            return Int((runtime * 1000).rounded())
+            return milliseconds(runtime)
         }
         return nil
+    }
+
+    private static func milliseconds(_ seconds: Double) -> Int? {
+        guard seconds.isFinite, seconds >= 0 else { return nil }
+        return Int32(exactly: (seconds * 1000).rounded()).map(Int.init)
+    }
+
+    /// Keep media type separate from the optional coordinates. An unidentified episode is never a film.
+    struct Submission: Sendable {
+        let mediaType: String
+        let imdbId: String
+        let season: Int?
+        let episode: Int?
+        let kind: String
+        let startSeconds: Double
+        let endSeconds: Double
+        let durationMs: Int?
+
+        var startMs: Int? { milliseconds(startSeconds) }
+        var endMs: Int? { milliseconds(endSeconds) }
+
+        var issue: String? {
+            guard isSubmittableContentId(imdbId), ["intro", "recap", "outro", "preview"].contains(kind) else {
+                return "Unavailable for this title."
+            }
+            switch mediaType.lowercased() {
+            case "movie" where season == nil && episode == nil:
+                if kind == "recap" { return "Recaps require an episode." }
+            case "series":
+                guard let season, (0...1000).contains(season), let episode, (1...100000).contains(episode)
+                else { return "Check the season and episode." }
+            default: return "Check the title and episode."
+            }
+            guard let startMs, let endMs, endMs > startMs else { return "Check the start and end times." }
+            if let durationMs, endMs > durationMs || durationMs > Int32.max { return "Check the stream duration." }
+            return nil
+        }
+
+        /// Compatible mirrors have per-kind limits. They must not narrow the primary worker's contract.
+        var compatible: Bool {
+            guard issue == nil, let startMs, let endMs else { return false }
+            let maximum = kind == "intro" || kind == "recap" ? 300_000 : 900_000
+            return (5000...maximum).contains(endMs - startMs)
+        }
     }
 
     /// A values-free, typed diagnostic line for the editor-visibility decision. Carries only booleans plus

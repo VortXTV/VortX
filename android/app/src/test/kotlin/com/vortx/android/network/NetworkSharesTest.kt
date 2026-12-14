@@ -134,9 +134,13 @@ class NetworkSharesTest {
         val relay = NetworkShareSmbRelay({ FakeFile(content).also { opened += it } }, now = { clock })
         try {
             val location = NetworkSharePolicy.smbLocation("smb://nas/Movies/Up%20(2009).mkv")!!
-            val address = relay.address(SmbTarget(location, NetworkShareClient.Login("dad", "s3cret"), "Up (2009).mkv"))!!
+            // A random hexadecimal grant can contain a short username made of hex digits.
+            val user = "relay-viewer"
+            val password = "relay-pass"
+            val address = relay.address(SmbTarget(location, NetworkShareClient.Login(user, password), "Up (2009).mkv"))!!
             assertTrue(address, address.startsWith("http://127.0.0.1:") && address.endsWith("/Up%20(2009).mkv"))
-            assertFalse(address.contains("dad") || address.contains("s3cret"))
+            assertTrue(address.substringAfter("127.0.0.1:").substringBefore("/Up%20").matches(Regex("[0-9]+/[0-9a-f]{32}")))
+            assertFalse(address.contains(user) || address.contains(password))
 
             val whole = relayRequest(address)
             assertEquals(200, whole.first); assertEquals("700000", whole.second["content-length"]); assertEquals("bytes", whole.second["accept-ranges"])
@@ -150,6 +154,14 @@ class NetworkSharesTest {
             assertEquals(200, head.first); assertEquals("700000", head.second["content-length"]); assertEquals(0, head.third.size)
             val beyond = relayRequest(address, range = "bytes=900000-")
             assertEquals(416, beyond.first); assertEquals("bytes */700000", beyond.second["content-range"])
+            val live = java.util.concurrent.atomic.AtomicBoolean(true)
+            val watched = relay.address(SmbTarget(location, NetworkShareClient.Login(user, password), "Up.mkv",
+                current = live::get))!!
+            assertEquals(200, relayRequest(watched, "HEAD").first)
+            live.set(false)
+            val previouslyOpened = opened.size
+            assertEquals(404, relayRequest(watched, "HEAD").first)
+            assertEquals(previouslyOpened, opened.size)
             assertEquals(405, relayRequest(address, "POST").first)
             assertEquals(404, relayRequest(address.replaceAfterLast(":", address.substringAfterLast(":").substringBefore('/') + "/" + "0".repeat(32) + "/x.mkv")).first)
             Thread.sleep(50)

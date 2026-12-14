@@ -102,7 +102,7 @@ class VortXLinkShellWiringContractTest {
         val play = model.substringAfter("    fun play(source: StreamSource) {").substringBefore("\n    }\n")
         assertTrue(play.contains("play(source, manualPick = true, startPositionOverrideMs = linkStartOverrideMs())"))
         val best = model.substringAfter("    fun playBest(fromStart: Boolean = false) {").substringBefore("\n    }\n")
-        assertTrue(best.contains("playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart })"))
+        assertTrue(best.contains("playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart }, userPlay = true)"))
         assertTrue("Play from start is offered over a link's time",
             model.contains("fun resumeAvailable(): Boolean = linkStartOverrideMs() != null || resumeOffsetMs() > 0L"))
 

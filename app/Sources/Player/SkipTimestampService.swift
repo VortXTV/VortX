@@ -23,6 +23,10 @@ enum SkipTimestampService {
     /// so it leads; the other providers stay as fallback.
     static func candidates(imdbId: String, season: Int?, episode: Int?,
                            durationSeconds: Double) async -> [SegmentCandidate] {
+        // Reject unrepresentable playback clocks before any provider converts to integer timestamps.
+        // Zero and negative unknown durations still omit the direct request's duration parameter.
+        guard durationSeconds.isFinite,
+              Int(exactly: (durationSeconds * 1000).rounded(.towardZero)) != nil else { return [] }
         async let vortx   = vortxSkip(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
         async let custom  = customSkip(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
         async let aniskip = AniSkipService.candidates(metaId: imdbId, episode: episode, durationSeconds: durationSeconds)
@@ -55,7 +59,7 @@ enum SkipTimestampService {
         guard imdbId.range(of: #"^tt\d{7,8}$"#, options: .regularExpression) != nil else { return [] }
         let key = vortxCacheKey(imdbId: imdbId, season: season, episode: episode, durationSeconds: durationSeconds)
         if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            log.info("cache hit \(key, privacy: .public): \(cached.spans.count, privacy: .public) spans")
+            log.info("VortX cache hit: \(cached.spans.count, privacy: .public) spans")
             return candidates(from: cached.spans, duration: durationSeconds, confidence: 0.95)
         }
 
@@ -75,17 +79,17 @@ enum SkipTimestampService {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                log.info("\(key, privacy: .public): VortX skip non-200")
+                log.info("VortX skip non-200")
                 return []
             }
             let media = try JSONDecoder().decode(VortXSkipResponse.self, from: data)
-            log.info("\(key, privacy: .public): \(media.spans.count, privacy: .public) spans from VortX")
+            log.info("\(media.spans.count, privacy: .public) spans from VortX")
             // A miss returns {"segments": {}} 200; store it so a missing title costs one ask per day.
             let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans, introEstimateMs: nil)
             await SkipTimestampStore.shared.store(entry, for: key)
             return candidates(from: media.spans, duration: durationSeconds, confidence: 0.95)
         } catch {
-            log.info("\(key, privacy: .public): VortX skip failed, \(String(describing: error), privacy: .public)")
+            log.info("VortX skip transport or response failure")
             return []
         }
     }
@@ -97,7 +101,7 @@ enum SkipTimestampService {
                                               durationSeconds: durationSeconds) else { return [] }
         let key = lookup.cacheKey
         if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            log.info("cache hit \(key, privacy: .public): \(cached.spans.count, privacy: .public) spans")
+            log.info("TheIntroDB cache hit: \(cached.spans.count, privacy: .public) spans")
             return candidates(from: cached.spans, duration: durationSeconds)
         }
 
@@ -134,49 +138,30 @@ enum SkipTimestampService {
     /// Layer 2b: SkipDB crowd spans (any media, keyed by IMDB id only).
     private static func skipDB(imdbId: String, season: Int?, episode: Int?,
                                durationSeconds: Double) async -> [SegmentCandidate] {
-        await skipDBCompatible(base: "https://api.skipdb.tv", apiKey: ApiKeys.skipDBKey(),
-                               cachePrefix: "skipdb", label: "SkipDB",
-                               imdbId: imdbId, season: season, episode: episode,
-                               durationSeconds: durationSeconds)
+        await skipDBCompatible(apiKey: ApiKeys.skipDBKey(), imdbId: imdbId, season: season,
+                               episode: episode, durationSeconds: durationSeconds)
     }
 
-    /// Layer 2c: the user's optional custom SkipDB-compatible provider (a self-hosted mirror they point
-    /// VortX at). Reuses the exact SkipDB read path + decoder, just parameterized by base URL and key,
-    /// so the user also benefits from reads. Cached under a distinct `customskip:<host>:...` prefix so it
-    /// never collides with the public skipdb.tv cache. Fail-soft (no URL / 404 / error / offline -> []).
-    /// NOT VortX edge-signed: third-party host.
+    /// Layer 2c: the user's optional self-hosted SkipDB-compatible provider.
     private static func customSkip(imdbId: String, season: Int?, episode: Int?,
                                    durationSeconds: Double) async -> [SegmentCandidate] {
-        guard let base = CustomSkipProvider.baseURL(), let host = URL(string: base)?.host else { return [] }
-        return await skipDBCompatible(base: base, apiKey: ApiKeys.customSkipKey(),
-                                      cachePrefix: "customskip:\(host)", label: "custom skip provider",
-                                      imdbId: imdbId, season: season, episode: episode,
-                                      durationSeconds: durationSeconds)
+        guard let base = CustomSkipProvider.baseURL() else { return [] }
+        return await skipDBCompatible(customBase: base, apiKey: ApiKeys.customSkipKey(), imdbId: imdbId,
+                                      season: season, episode: episode, durationSeconds: durationSeconds)
     }
 
-    /// Shared read path for any SkipDB-compatible `<base>/api/segments` endpoint (the public skipdb.tv
-    /// and the user's custom mirror both speak it). Keyed by IMDB id only; decodes with `SkipDBResponse`.
-    private static func skipDBCompatible(base: String, apiKey: String?, cachePrefix: String, label: String,
+    private static func skipDBCompatible(customBase: String? = nil, apiKey: String?,
                                          imdbId: String, season: Int?, episode: Int?,
                                          durationSeconds: Double) async -> [SegmentCandidate] {
-        guard imdbId.range(of: #"^tt\d{7,8}$"#, options: .regularExpression) != nil else { return [] }
-        let durationBucket = Int(durationSeconds / 10) * 10
-        let key = "\(cachePrefix):\(imdbId):\(season ?? 0):\(episode ?? 0):\(durationBucket)"
+        guard let lookup = SkipDBLookup(imdbId: imdbId, season: season, episode: episode,
+                                        durationSeconds: durationSeconds, customBase: customBase) else { return [] }
+        let key = lookup.cacheKey
         if let cached = await SkipTimestampStore.shared.entry(for: key) {
-            log.info("cache hit \(key, privacy: .public): \(cached.spans.count, privacy: .public) spans")
             return candidates(from: cached.spans, duration: durationSeconds)
         }
-
+        let base = customBase ?? "https://api.skipdb.tv"
         guard var components = URLComponents(string: base + "/api/segments") else { return [] }
-        var items: [URLQueryItem] = [URLQueryItem(name: "imdb_id", value: imdbId)]
-        if let season, let episode {
-            items.append(URLQueryItem(name: "season", value: String(season)))
-            items.append(URLQueryItem(name: "episode", value: String(episode)))
-        }
-        if durationSeconds > 0 {
-            items.append(URLQueryItem(name: "duration", value: String(Int(durationSeconds))))
-        }
-        components.queryItems = items
+        components.queryItems = lookup.queryItems
         guard let url = components.url else { return [] }
 
         var request = URLRequest(url: url)
@@ -189,24 +174,19 @@ enum SkipTimestampService {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return [] }
             if http.statusCode == 404 {
-                log.info("\(key, privacy: .public): not in \(label, privacy: .public)")
                 await SkipTimestampStore.shared.store(.miss(), for: key)
                 return []
             }
-            guard http.statusCode == 200 else {
-                log.info("\(key, privacy: .public): \(label, privacy: .public) HTTP \(http.statusCode, privacy: .public)")
-                return []
-            }
-            let raw = String(data: data, encoding: .utf8) ?? "<non-utf8>"
-            log.debug("\(label, privacy: .public) response for \(key, privacy: .public): \(raw, privacy: .public)")
+            guard http.statusCode == 200 else { return [] }
             let media = try JSONDecoder().decode(SkipDBResponse.self, from: data)
-            log.info("\(key, privacy: .public): \(media.spans.count, privacy: .public) spans from \(label, privacy: .public)")
-            let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans,
-                                                 introEstimateMs: media.intro_length_estimate_ms)
-            await SkipTimestampStore.shared.store(entry, for: key)
+            if media.cacheable {
+                let entry = SkipTimestampStore.Entry(fetchedAt: Date(), spans: media.spans,
+                                                     introEstimateMs: media.introEstimateMs)
+                await SkipTimestampStore.shared.store(entry, for: key)
+            }
             return candidates(from: media.spans, duration: durationSeconds)
         } catch {
-            log.info("\(key, privacy: .public): \(label, privacy: .public) failed, \(String(describing: error), privacy: .public)")
+            log.info("Direct skip provider transport or response failure")
             return []
         }
     }
@@ -221,37 +201,57 @@ enum SkipTimestampService {
             guard let kind = SkipSegment.Kind(rawValue: span.kind) else { return nil }
             let start = span.startMs.map { Double($0) / 1000 } ?? 0          // null intro start = from 0
             let end = span.endMs.map { Double($0) / 1000 } ?? duration       // null credits end = to end of file
-            return SegmentCandidate(kind: kind, start: start, end: end, source: .crowdAPI, confidence: confidence)
+            return SegmentCandidate(kind: kind, start: start, end: end, source: .crowdAPI,
+                                    confidence: min(span.confidence ?? confidence, confidence))
         }
     }
 
-    /// SkipDB `/api/segments` shape: one object per type (or null / excluded marker).
-    /// `outro` is SkipDB's name for end-credits, mapped to the `"credits"` kind.
+    /// Direct SkipDB timings have already been adjusted by the provider. Validate each span independently.
     private struct SkipDBResponse: Decodable {
-        struct Span: Decodable {
-            let start_ms: Int?
-            let end_ms: Int?
+        private enum Key: String, CodingKey {
+            case segments, intro_length_estimate_ms, intro, recap, outro, preview, start_ms, end_ms, match, confidence
         }
-        struct Segments: Decodable {
-            let intro:   Span?
-            let recap:   Span?
-            let outro:   Span?   // mapped to kind "credits"
-            let preview: Span?
-        }
-        let segments: Segments
-        let intro_length_estimate_ms: Int?
+        let spans: [StoredSpan]
+        let introEstimateMs: Int?
+        let cacheable: Bool
 
-        var spans: [StoredSpan] {
-            func stored(_ span: Span?, kind: String) -> StoredSpan? {
-                guard let s = span, s.start_ms != nil else { return nil }
-                return StoredSpan(kind: kind, startMs: s.start_ms, endMs: s.end_ms)
+        init(from decoder: Decoder) throws {
+            let root = try decoder.container(keyedBy: Key.self)
+            let segments = try root.nestedContainer(keyedBy: Key.self, forKey: .segments)
+            var malformed = false
+            var accepted: [StoredSpan] = []
+            for key in [Key.intro, .recap, .outro, .preview] where segments.contains(key) {
+                do {
+                    if try segments.decodeNil(forKey: key) { continue }
+                    let span = try segments.nestedContainer(keyedBy: Key.self, forKey: key)
+                    let start = try span.decode(Int32.self, forKey: .start_ms)
+                    let end = try span.decodeIfPresent(Int32.self, forKey: .end_ms)
+                    // Missing evidence is legacy. Explicit null or an unexpected type invalidates this span.
+                    let match = span.contains(.match) ? try span.decode(String.self, forKey: .match) : "agnostic"
+                    let score = span.contains(.confidence) ? try span.skipDBConfidence(forKey: .confidence) : 0.9
+                    guard ["exact", "shifted", "agnostic", "out-of-range"].contains(match) else {
+                        malformed = true
+                        continue
+                    }
+                    guard match != "out-of-range" else { continue }
+                    let kind = key == .outro ? "credits" : key.rawValue
+                    accepted.append(StoredSpan(kind: kind, startMs: Int(start), endMs: end.map(Int.init),
+                                               confidence: score))
+                } catch {
+                    malformed = true
+                }
             }
-            return [
-                stored(segments.intro,   kind: "intro"),
-                stored(segments.recap,   kind: "recap"),
-                stored(segments.outro,   kind: "credits"),
-                stored(segments.preview, kind: "preview"),
-            ].compactMap { $0 }
+            var estimate: Int?
+            do {
+                if let value = try root.decodeIfPresent(Int32.self, forKey: .intro_length_estimate_ms) {
+                    if value >= 0 { estimate = Int(value) } else { malformed = true }
+                }
+            } catch {
+                malformed = true
+            }
+            spans = accepted
+            introEstimateMs = estimate
+            cacheable = !accepted.isEmpty || !malformed
         }
     }
 
@@ -305,12 +305,24 @@ enum CustomSkipProvider {
     }
 }
 
+private extension KeyedDecodingContainer {
+    func skipDBConfidence(forKey key: Key) throws -> Double {
+        // A value just outside the interval can round to 1 or 0 when decoded directly as a Double.
+        let exact = try decode(Decimal.self, forKey: key)
+        guard exact >= 0, exact <= 1 else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: self, debugDescription: "Invalid skip confidence")
+        }
+        return min(try decode(Double.self, forKey: key), 0.9)
+    }
+}
+
 /// One raw remote span, stored unclamped (ms + nullable bounds) so a different rip's duration
 /// re-derives the clamped segment on read instead of baking one file's runtime into the cache.
 struct StoredSpan: Codable, Equatable {
     let kind: String
     let startMs: Int?
     let endMs: Int?
+    var confidence: Double? = nil
 }
 
 /// Tiny disk cache for crowd skip timestamps: hits live 14 days, misses 1 day (the database grows,
@@ -353,9 +365,9 @@ actor SkipTimestampStore {
         }
     }
 
-    func introEstimate(for key: String) -> Int? {
-        loadIfNeeded()
-        return entries?[key]?.introEstimateMs
+    func introEstimate(for key: String?) -> Int? {
+        guard let key else { return nil }
+        return entry(for: key)?.introEstimateMs
     }
 
     func invalidate(for key: String) {
@@ -366,17 +378,57 @@ actor SkipTimestampStore {
         }
     }
 
+    /// Isolate damaged cache rows. A v2 hit must still carry the evidence we accepted on the wire.
+    private struct DiskRow: Decodable {
+        private enum Key: String, CodingKey { case fetchedAt, spans, introEstimateMs, kind, startMs, endMs, confidence }
+        let entry: Entry?
+
+        init(from decoder: Decoder) {
+            let key = decoder.codingPath.last?.stringValue ?? ""
+            guard key.hasPrefix("skipdb:v2:") || key.hasPrefix("customskip:v2:") else {
+                entry = try? Entry(from: decoder)
+                return
+            }
+            do {
+                let fields = try decoder.container(keyedBy: Key.self)
+                let date = try fields.decode(Date.self, forKey: .fetchedAt)
+                var items = try fields.nestedUnkeyedContainer(forKey: .spans)
+                var spans: [StoredSpan] = []
+                while !items.isAtEnd {
+                    let item = try items.superDecoder()
+                    do {
+                        let row = try item.container(keyedBy: Key.self)
+                        let kind = try row.decode(SkipSegment.Kind.self, forKey: .kind)
+                        let start = try row.decode(Int32.self, forKey: .startMs)
+                        let end = try row.decodeIfPresent(Int32.self, forKey: .endMs)
+                        let confidence = try row.skipDBConfidence(forKey: .confidence)
+                        spans.append(StoredSpan(kind: kind.rawValue, startMs: Int(start),
+                                                endMs: end.map(Int.init), confidence: confidence))
+                    } catch { continue }
+                }
+                guard items.currentIndex == 0 || !spans.isEmpty else { entry = nil; return }
+                let estimate = try? fields.decode(Int32.self, forKey: .introEstimateMs)
+                entry = Entry(fetchedAt: date, spans: spans,
+                              introEstimateMs: estimate.flatMap { $0 >= 0 ? Int($0) : nil })
+            } catch {
+                entry = nil
+            }
+        }
+    }
+
     private func loadIfNeeded() {
         guard entries == nil else { return }
         guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+              let decoded = try? JSONDecoder().decode([String: DiskRow].self, from: data) else {
             entries = [:]
             return
         }
         // Prune rows already past their TTL on this first load, so the map, and every whole-map
         // re-encode in store(), stops carrying expired entries forever.
         let now = Date()
-        entries = decoded.filter { now.timeIntervalSince($0.value.fetchedAt) < Self.ttl(for: $0.value) }
+        entries = decoded.compactMapValues(\.entry).filter {
+            now.timeIntervalSince($0.value.fetchedAt) < Self.ttl(for: $0.value)
+        }
     }
 }
 
@@ -411,7 +463,7 @@ enum AniSkipService {
         do {
             res = try JSONDecoder().decode(Response.self, from: data)
         } catch {
-            log.info("aniskip mal \(mal, privacy: .public) ep \(episode, privacy: .public): decode failed, \(String(describing: error), privacy: .public)")
+            log.info("AniSkip decode failed")
             return []
         }
         guard res.found else { return [] }

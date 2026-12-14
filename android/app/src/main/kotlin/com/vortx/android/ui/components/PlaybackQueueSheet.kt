@@ -2,6 +2,8 @@ package com.vortx.android.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -23,6 +26,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vortx.android.player.queue.PlaybackQueueEntry
+import com.vortx.android.player.queue.QueueOrderAction
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueuePresentation
 import com.vortx.android.data.CatalogRepository
@@ -69,9 +73,11 @@ internal fun rememberPlaybackQueuePresentation(
     }
     // A changed policy/roster/queue invalidates the old visible value synchronously, before the new
     // coroutine is scheduled. Recomposition cannot flash an earlier profile's title while admission runs.
-    return published?.takeIf {
-        it.source === source && it.owner == owner && it.profile == profile && it.policyEpoch == policyEpoch
-    }?.visible
+    val snapshot = published?.takeIf {
+        it.owner == owner && it.profile == profile && it.policyEpoch == policyEpoch
+    } ?: return null
+    if (snapshot.source === source) return snapshot.visible
+    return source?.let { PlaybackQueuePresentation.modeChange(snapshot.source, snapshot.visible, it) }
 }
 
 /** Uses the existing shared Chip language; no private player-control layout or extra overlay height. */
@@ -94,16 +100,20 @@ internal fun PlaybackQueueActions(
 }
 
 /** Bounded upcoming list. Android Dialog owns touch/Back/D-pad modality; item identity is the queue UUID. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlaybackQueueSheet(
     state: PlaybackQueueState,
     onDismiss: () -> Unit,
     onPlay: (PlaybackQueueEntry) -> Unit,
+    onOrder: (QueueOrderAction) -> Unit,
     onMove: (String, Int) -> Unit,
     onRemove: (String) -> Unit,
     onRetry: (() -> Unit)? = null,
     onManageSavedPlaylists: (() -> Unit)? = null,
 ) {
+    val shuffle = state.order.shuffle != null
+    val repeat = state.order.repeatAll
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Playback queue (${state.entries.size})") },
@@ -111,7 +121,7 @@ internal fun PlaybackQueueSheet(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 state.error?.let { Text(it, color = VortXTheme.colors.textSecondary) }
                 if (!state.ready && state.error == null) Text("Loading saved queue…")
-                if (state.ready && state.entries.isEmpty()) {
+                if (state.ready && state.entries.isEmpty() && !repeat && !shuffle) {
                     Text("Add movies or episodes from their details. They’ll play in order when the current title ends.")
                 }
                 if (!state.ready && state.error != null && onRetry != null) {
@@ -121,6 +131,18 @@ internal fun PlaybackQueueSheet(
                     modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    if (state.ready && (state.entries.isNotEmpty() || shuffle || repeat)) {
+                        item(key = "order") {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(selected = shuffle, enabled = shuffle || state.entries.size > 1,
+                                    onClick = { onOrder(QueueOrderAction.SHUFFLE) }, label = { Text("Shuffle") })
+                                FilterChip(selected = repeat, enabled = repeat || state.entries.isNotEmpty(),
+                                    onClick = { onOrder(QueueOrderAction.REPEAT_ALL) }, label = { Text("Repeat all") })
+                            }
+                            Text(if (repeat) "Choose Play to loop this queue on this device. Saved playlists stay unchanged."
+                                else "Playback order applies to this queue on this device.", color = VortXTheme.colors.textSecondary)
+                        }
+                    }
                     itemsIndexed(state.entries, key = { _, entry -> entry.id }) { index, entry ->
                         Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                             Text("${index + 1}. ${entry.item.name}", fontWeight = FontWeight.SemiBold)
@@ -136,7 +158,7 @@ internal fun PlaybackQueueSheet(
                                 ) { Text("Remove") }
                             }
                             // Two short rows fit a narrow phone dialog without clipping its actions.
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (!shuffle && !repeat) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 TextButton(
                                     enabled = state.ready && index > 0,
                                     modifier = Modifier.semantics { contentDescription = "Move ${entry.item.name} up" },
@@ -151,7 +173,11 @@ internal fun PlaybackQueueSheet(
                         }
                     }
                 }
-                Text("Choose Play to start an item, or move titles to change what plays next.", color = VortXTheme.colors.textSecondary)
+                if (state.entries.isNotEmpty()) {
+                    Text(if (shuffle || repeat) "Turn off shuffle and repeat to move titles."
+                        else "Choose Play to start an item, or move titles to change what plays next.",
+                        color = VortXTheme.colors.textSecondary)
+                }
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },

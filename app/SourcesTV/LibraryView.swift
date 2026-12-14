@@ -259,9 +259,9 @@ struct LibraryView: View {
             if !picked, profiles.profiles.count > 1 { clearRandomLibraryPick() }
         }
         .onChange(of: account.credentialBoundaryGeneration) { genreOwner = nil; genreChoice = .all; clearRandomLibraryPick() }
-        .onChange(of: segment) { clearRandomLibraryPick() }
-        .onChange(of: activeFilters) { clearRandomLibraryPick() }
-        .onChange(of: genreChoice) { clearRandomLibraryPick() }
+        .onChange(of: segment) { clearRandomLibraryPick(); resetFilteredHero() }
+        .onChange(of: activeFilters) { clearRandomLibraryPick(); resetFilteredHero() }
+        .onChange(of: genreChoice) { clearRandomLibraryPick(); resetFilteredHero() }
         .onReceive(core.$revision) { _ in
             resetGenreOwnerIfNeeded()
             if let route = randomLibraryRoute {
@@ -416,8 +416,18 @@ struct LibraryView: View {
     }
     // END RANDOM PICK LIBRARY HELPERS
 
+    private func resetFilteredHero() {
+        focusModel.resetFocus()
+        seed()
+    }
+
     private func seed() {
-        let first = core.usesNativeProfileState || profiles.activeUsesEngineHistory ? core.library?.catalog.first : profiles.libraryItems.first
+        let items = core.usesNativeProfileState || profiles.activeUsesEngineHistory
+            ? (core.library?.catalog ?? []) : profiles.libraryItems
+        let source = segment == .all ? items : segmented(items)
+        let filtered = activeFilters.isEmpty ? source : smartFiltered(source)
+        let first = genreChoice == .all ? filtered.first
+            : genreProjection(source).filter(filtered, selected: genreChoice, key: genreKey).first
         focusModel.seedIfEmpty(first?.focusedHero)
     }
 
@@ -565,6 +575,10 @@ struct LibraryView: View {
     }
 
     private func grid(_ items: [CoreCWItem]) -> some View {
+        LibraryFranchiseGrid(items: items, key: { ($0.id, $0.type) }, grid: posterGrid)
+    }
+
+    private func posterGrid(_ items: [CoreCWItem]) -> some View {
         LazyVGrid(columns: columns, spacing: Theme.Space.xl) {
             ForEach(items) { item in
                 PosterCard(title: item.name, poster: item.poster, type: item.type, id: item.id,

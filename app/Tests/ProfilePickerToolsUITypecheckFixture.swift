@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
     var textScale: Double { preconditionFailure("typecheck-only theme") }
+    var effectiveTextScale: Double { textScale }
     var canvas: Color { preconditionFailure("typecheck-only theme") }
     var surface1: Color { preconditionFailure("typecheck-only theme") }
     var surface2: Color { preconditionFailure("typecheck-only theme") }

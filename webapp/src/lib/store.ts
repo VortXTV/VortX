@@ -1,6 +1,7 @@
 import type { Addon, MetaItem } from "./types";
-import { CINEMETA_URL, loadAddon } from "./addon";
-import { activeScope, activeProfileId } from "./profiles";
+import { CINEMETA_URL, loadAddon, type CommunityReview } from "./addon";
+import * as profileStore from "./profiles";
+import { BADGE_KEYS } from "./sourceBadgeSettings";
 import { nativeAddonIdentity, type NativeSyncProjection } from "./nativeSyncProjection";
 import {
   canonicalPlaybackIdentity,
@@ -16,24 +17,45 @@ let nativeProjection: NativeSyncProjection | null = null;
 let nativeBlockedScope = "";
 let nativePending: () => NativePending = () => ({ addons: [], progress: {} });
 export function setNativeAccountProjection(view: NativeSyncProjection | null, pending?: () => NativePending): void {
+  const changed = nativeProjection !== view || !!nativeBlockedScope;
   nativeProjection = view;
   nativeBlockedScope = "";
   if (pending) nativePending = pending;
+  if (changed) notifyLibraryChanged();
 }
-export function blockNativeAccountProjection(scope: string): void { nativeBlockedScope = scope; }
+export function blockNativeAccountProjection(scope: string): void {
+  nativeBlockedScope = scope;
+  notifyLibraryChanged();
+}
 function nativeProfile() {
-  return nativeProjection?.profiles.find((profile) => profile.id === activeProfileId()) ?? null;
+  return nativeProjection?.profiles.find((profile) => profile.id === profileStore.activeProfileId()) ?? null;
 }
 function nativeKey(base: string): string {
   const profile = nativeProfile();
   if (!nativeProjection) return base;
-  return `${base}.${encodeURIComponent(nativeProjection.scope)}.${profile?.id ?? "blocked"}.${encodeURIComponent(profile?.binding ?? "blocked")}`;
+  return nativeProfileKey(base, nativeProjection.scope, profile?.id ?? "blocked", profile?.binding ?? "blocked");
+}
+function nativeProfileKey(base: string, scope: string, profileId: string, binding: string): string {
+  return `${base}.${encodeURIComponent(scope)}.${profileId}.${encodeURIComponent(binding)}`;
+}
+/** Preserve the original caption key without another read of the active profile. */
+export function captionStyleProfile(accountId?: string) {
+  const view = nativeProjection;
+  const selected = sourcePreferenceProfile(accountId);
+  if (!selected || view !== nativeProjection || nativeBlockedScope) return null;
+  if (!view) return { ...selected, slot: scopedBaseKey("captions", selected.owner ? "" : selected.id) };
+  if (!selected.binding) return null;
+  return { ...selected, slot: nativeProfileKey("captions", view.scope, selected.id, selected.binding) };
 }
 export function nativeLibraryItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
   const profile = nativeProfile();
   return profile && !profile.pending && !profile.locked && !profile.kids
-    ? (nativeProjection!.libraryByProfile[profile.id] ?? []).filter((row) => row.type !== "native_magnet" && row.type !== "torrent_playlist") as MetaItem[] : [];
+    ? nativeLibraryRows(nativeProjection!, profile.id) : [];
+}
+function nativeLibraryRows(view: NativeSyncProjection, profileId: string): MetaItem[] {
+  return (view.libraryByProfile[profileId] ?? []).filter((row) =>
+    row.type !== "native_magnet" && row.type !== "torrent_playlist" && libraryText(row.id) && libraryText(row.type)) as MetaItem[];
 }
 export function nativeWatchlistItems(): MetaItem[] {
   if (nativeBlockedScope) return [];
@@ -69,7 +91,7 @@ export function setAccountWatchlist(item: MetaItem, added: boolean): boolean {
 function scopedKey(base: string): string {
   if (nativeBlockedScope) return `${base}.blocked.${encodeURIComponent(nativeBlockedScope)}`;
   if (nativeProjection) return nativeKey(base);
-  const scope = activeScope();
+  const scope = profileStore.activeScope();
   return scope ? `${base}.${scope}` : base;
 }
 
@@ -83,6 +105,18 @@ export function profileLocalKey(base: string): string | null {
     if (!profile || profile.pending || profile.locked || profile.kids) return null;
   }
   return scopedKey(base);
+}
+
+/** Bind the local checks to one positively selected viewer, without navigation's owner fallback. */
+export function sourcePreferenceProfile(accountId?: string) {
+  const view = nativeProjection;
+  if (nativeBlockedScope || (view && (!accountId || view.scope !== `account.${accountId.toLowerCase()}`))) return null;
+  const selected = profileStore.savedPosterProfile(view?.scope ?? "");
+  if (!selected || !view) return selected;
+  const matches = view.profiles.filter(row => row.id === selected.id);
+  const profile = matches[0];
+  return matches.length === 1 && profile.binding && profile.binding === selected.binding &&
+    !profile.pending && !profile.kids && !profile.locked ? selected : null;
 }
 
 // The installed-add-on store. The web client has no account engine (that is the native app's job), so
@@ -145,20 +179,26 @@ function rememberNativeAddonEdit(url: string, added: boolean): void {
 }
 
 /** Persist the transport URL list (keeping Cinemeta pinned first). */
-function persist(urls: string[]): void {
+function persist(urls: string[]): boolean {
   const deduped = Array.from(new Set(urls));
   try {
     localStorage.setItem(nativeProjection ? nativeKey(STORAGE_KEY) : STORAGE_KEY, JSON.stringify(deduped));
+    return true;
   } catch {
-    // Private-mode / quota: the in-memory list still works for this session.
+    return false;
   }
 }
 
+// Keep the verified response through the immediate reload without writing approval into sync data.
+const reviewed = new WeakSet<Addon>();
+export function isReviewedCommunityAddon(addon: Addon): boolean { return reviewed.has(addon); }
+
 /** Resolve every installed add-on's manifest, in parallel. Cinemeta failing is non-fatal (Home will
  *  show its own error); a user add-on failing is dropped from this session's list. */
-export async function loadInstalledAddons(): Promise<Addon[]> {
+export async function loadInstalledAddons(checked?: Addon): Promise<Addon[]> {
   const urls = installedUrls();
-  const results = await Promise.allSettled(urls.map((u) => loadAddon(u)));
+  const results = await Promise.allSettled(urls.map(url =>
+    checked?.transportUrl === url && reviewed.has(checked) ? checked : loadAddon(url)));
   const addons: Addon[] = [];
   for (const r of results) {
     if (r.status === "fulfilled") addons.push(r.value);
@@ -209,15 +249,40 @@ function captureAddonEdit(isCurrent: () => boolean): () => void {
   };
 }
 
+/** Keep a private draft across a temporary recovery block only for the same unrestricted viewer. */
+export function addonEditorKey(): string | null {
+  const selected = profileStore.savedPosterProfile(nativeProjection?.scope ?? "");
+  if (!selected) return null;
+  if (!nativeProjection) return selected.id;
+  const profile = nativeProfile();
+  if (!profile || profile.binding !== selected.binding || profile.pending || profile.locked || profile.kids) return null;
+  return nativeProfileKey(STORAGE_KEY, nativeProjection.scope, selected.id, profile.binding);
+}
+
+/** Disabled entries are omitted from installedUrls but must never look available for installation. */
+export function communityExclusions(): Set<string> {
+  const disabled = nativeProfile()?.settings.disabledAddons as string[] | undefined;
+  const exclusions = new Set<string>();
+  for (const url of [...installedUrls(), ...(disabled ?? [])]) {
+    try { exclusions.add(new URL(url).href); } catch { /* Ignore malformed legacy entries. */ }
+  }
+  return exclusions;
+}
+
 /** Add a stream/catalog add-on by transport URL. Validates the manifest before persisting; returns
  *  the resolved Addon so the caller can refresh the UI. Throws if the URL is not a valid add-on. */
-export async function addAddon(transportUrl: string, isCurrent: () => boolean = () => true): Promise<Addon> {
-  const assertCurrent = captureAddonEdit(isCurrent);
+export async function addAddon(transportUrl: string, isCurrent: () => boolean = () => true, review?: CommunityReview): Promise<Addon> {
+  const assertCurrent = captureAddonEdit(() => isCurrent() &&
+    (!review || (!review.signal.aborted && !communityExclusions().has(transportUrl))));
   assertCurrent();
-  const addon = await loadAddon(transportUrl.trim()); // validates scheme (https-only) + normalizes
+  const addon = await loadAddon(transportUrl.trim(), review); // validates scheme (https-only) + normalizes
   assertCurrent();
   rememberNativeAddonEdit(addon.transportUrl, true);
-  persist([...installedUrls(), addon.transportUrl]); // store exactly the normalized URL that loaded
+  const saved = persist([...installedUrls(), addon.transportUrl]);
+  if (review) {
+    if (!nativeProjection && !saved) throw new Error("Cannot save add-on");
+    reviewed.add(addon);
+  }
   addonsSyncPusher?.({ added: addon.transportUrl, descriptor: addon });
   return addon;
 }
@@ -238,6 +303,20 @@ export function removeAddon(transportUrl: string, isCurrent: () => boolean = () 
 // Slim MetaItems (id/type/name/poster) are enough to render a poster card and link to Detail.
 const LIBRARY_KEY = "vortx.web.library.v1";
 
+// Legacy hydration unions several accounts into the same browser keys. Those rows alone
+// cannot establish ownership. Keep only this session's positive evidence, never persist it.
+const receivedSaves = new Map<string, Set<string>>();
+const browserSaves = new Map<string, string>();
+export function retirePosterSaves(): void {
+  receivedSaves.clear();
+  browserSaves.clear();
+  homeProgress.clear();
+}
+
+function notifyLibraryChanged(): void {
+  if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:library-changed"));
+}
+
 /** Saved titles, most-recently-added first. */
 export function libraryItems(): MetaItem[] {
   const native = nativeLibraryItems();
@@ -245,17 +324,109 @@ export function libraryItems(): MetaItem[] {
   return [...native, ...local.filter((item) => !native.some((row) => row.id === item.id))];
 }
 
+/** An isolated UTF-16 surrogate would throw when the card's route is encoded. */
+export function libraryText(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && !/[\uD800-\uDFFF]/u.test(value);
+}
+
+/** Browser cards and legacy sync share the same minimum fields. Omit a broken optional
+ *  poster without losing the title. Keep the raw rows separate for edits. */
+export function libraryItem(value: unknown): MetaItem | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { id, type, name, poster } = value as Record<string, unknown>;
+  if (!libraryText(id) || !libraryText(type) || !libraryText(name)) return null;
+  return libraryText(poster) && /^https?:\/\//i.test(poster) ? { id, type, name, poster } : { id, type, name };
+}
+
+type BrowserLibrary = { raw: string | null; rows: unknown[] };
+
+/** Only an absent key is an empty library. Leave an unreadable document untouched. */
+function readLibrary(key: string): BrowserLibrary | null {
+  try {
+    const raw = localStorage.getItem(key);
+    const rows: unknown = raw === null ? [] : JSON.parse(raw);
+    return Array.isArray(rows) ? { raw, rows } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLibrary(key: string, current: BrowserLibrary, rows: unknown[]): boolean {
+  try {
+    // A future field may carry a number that this browser rounded during JSON.parse.
+    // Ignore formatting whitespace and equivalent string escapes, but refuse a lossy rewrite.
+    const encoded = JSON.stringify(current.rows);
+    if (current.raw !== null && current.raw !== encoded) {
+      const compact = current.raw.replace(/"(?:[^"\\]|\\.)*"|\s+/g, part =>
+        part.startsWith('"') ? JSON.stringify(JSON.parse(part)) : "");
+      if (encoded !== compact) return false;
+    }
+    const next = JSON.stringify(rows);
+    if (localStorage.getItem(key) !== current.raw) return false;
+    localStorage.setItem(key, next);
+    return localStorage.getItem(key) === next;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve once for an entire edit. In particular the owner key cannot be inferred
+ *  from a failed active-profile read between admission and persisting the edit. */
+function mediaTarget(selected = profileStore.selectedStorageProfile(true)) {
+  if (nativeBlockedScope) return null;
+  const view = nativeProjection;
+  if (!selected || (selected.nativeScope && selected.nativeScope !== view?.scope)) return null;
+  const matches = view?.profiles.filter(row => row.id === selected.id);
+  const profile = matches?.[0];
+  if (view && (matches?.length !== 1 || !profile?.binding || profile.pending || profile.locked ||
+      profile.kids || selected.kids || (selected.nativeScope && selected.binding !== profile.binding))) return null;
+  const scope = selected.owner ? "" : selected.id;
+  const key = (base: string) => view && profile ? nativeProfileKey(base, view.scope, profile.id, profile.binding)
+    : scopedBaseKey(base, scope);
+  return { key, profile, scope, binding: profile?.binding, kids: selected.kids };
+}
+
 /** Save remains browser-local; native Watchlist/Library are distinct received channels. */
 export function browserLibraryItems(): MetaItem[] {
-  if (nativeBlockedScope) return [];
-  if (nativeProjection && (!nativeProfile() || nativeProfile()!.pending || nativeProfile()!.locked || nativeProfile()!.kids)) return [];
-  try {
-    const raw = localStorage.getItem(scopedKey(LIBRARY_KEY));
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? (parsed as MetaItem[]) : [];
-  } catch {
-    return [];
-  }
+  return browserLibraryRows(mediaTarget()?.key(LIBRARY_KEY) ?? null);
+}
+function browserLibraryRows(key: string | null): MetaItem[] {
+  const current = key && readLibrary(key);
+  return current ? current.rows.map(libraryItem).filter(item => item !== null) : [];
+}
+
+/** Capture one exact profile for a whole Home read. Never look the viewer up again
+ *  through a helper that can default to the owner if storage becomes unavailable. */
+export function homeProfile(accountId?: string) {
+  const view = nativeProjection;
+  if (nativeBlockedScope || (view && (!accountId || view.scope !== `account.${accountId.toLowerCase()}`))) return null;
+  const selected = profileStore.savedPosterProfile(view?.scope ?? "");
+  const target = mediaTarget(selected);
+  if (!target || !selected) return null;
+  const { key, profile } = target;
+  return {
+    identity: [accountId ?? null, selected.id, selected.binding ?? null],
+    catalogLayout: profile?.catalogLayout,
+    saves(): MetaItem[] {
+      const slot = key(LIBRARY_KEY);
+      const rows = browserLibraryRows(slot);
+      if (view && profile) return [...nativeLibraryRows(view, profile.id), ...rows];
+      const received = accountId ? receivedSaves.get(slot) : undefined;
+      return rows.filter(({ type, id }) => browserSaves.get(JSON.stringify([slot, id])) === type ||
+        received?.has(JSON.stringify([type, id])));
+    },
+    history(): CWEntry[] {
+      const known = homeProgress.get(key(CW_KEY));
+      const rows = profile ? rawCW(target) : readCWKey(key(CW_KEY), key(CW_TOMBSTONE_KEY))
+        .filter(row => known?.get(row.resumeId) === progressProof(row));
+      return foldContinueWatching(rows, cwIdentity);
+    },
+  };
+}
+
+/** Only explicit saves, without merging different media types that share an id. */
+export function savedPosterItems(accountId: string | undefined): MetaItem[] {
+  return homeProfile(accountId)?.saves() ?? [];
 }
 
 /** Whether a title id is currently saved. */
@@ -263,18 +434,33 @@ export function inLibrary(id: string): boolean {
   return browserLibraryItems().some((e) => e.id === id);
 }
 
-/** Add or remove a title; returns true if it is now saved. */
-export function toggleLibrary(item: MetaItem): boolean {
-  const current = browserLibraryItems();
-  const exists = current.some((e) => e.id === item.id);
-  const slim: MetaItem = { id: item.id, type: item.type, name: item.name, poster: item.poster };
-  const next = exists ? current.filter((e) => e.id !== item.id) : [slim, ...current];
-  try {
-    localStorage.setItem(scopedKey(LIBRARY_KEY), JSON.stringify(next));
-  } catch {
-    /* storage disabled or full: library is best-effort */
+function changeBrowserSave(id: string, addIfMissing?: MetaItem): boolean {
+  const target = mediaTarget();
+  if (!target) return false;
+  const key = target.key(LIBRARY_KEY);
+  const current = readLibrary(key);
+  if (!current) return false;
+  const next = current.rows.filter(row => libraryItem(row)?.id !== id);
+  if (next.length === current.rows.length) {
+    if (!addIfMissing) return false;
+    next.unshift(addIfMissing);
   }
-  return !exists;
+  if (mediaTarget()?.key(LIBRARY_KEY) !== key || !writeLibrary(key, current, next)) return false;
+  if (!target.profile && !target.kids) {
+    const identity = JSON.stringify([key, id]);
+    if (addIfMissing && next.length > current.rows.length) browserSaves.set(identity, addIfMissing.type);
+    else browserSaves.delete(identity);
+  }
+  notifyLibraryChanged();
+  return true;
+}
+
+/** Add or remove a title; return its actual membership even if storage rejected the edit. */
+export function toggleLibrary(item: MetaItem): boolean {
+  const valid = libraryItem(item);
+  if (!valid) return false;
+  changeBrowserSave(valid.id, valid);
+  return inLibrary(valid.id);
 }
 
 /** Merge synced add-on transport URLs into the installed list (union, https-only, Cinemeta stays first).
@@ -331,34 +517,9 @@ export function applyAddonOrder(orderedUrls: string[]): boolean {
   return true;
 }
 
-/** Merge synced library items into the local library (union by id; existing entries win). Slimmed to the
- *  same id/type/name/poster shape the local library stores. */
-export function mergeLibrary(items: MetaItem[]): boolean {
-  const valid = items.filter(
-    (m) => m && typeof m.id === "string" && typeof m.type === "string" && typeof m.name === "string",
-  );
-  if (!valid.length) return false;
-  // Account hydration ALWAYS targets the owner library (base key), never an active overlay profile -
-  // overlay profiles stay local and must never receive or mutate the account library.
-  let existing: MetaItem[] = [];
-  try {
-    const raw = localStorage.getItem(LIBRARY_KEY);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(parsed)) existing = parsed as MetaItem[];
-  } catch {
-    existing = [];
-  }
-  const seen = new Set(existing.map((e) => e.id));
-  const additions = valid
-    .filter((m) => !seen.has(m.id))
-    .map((m) => ({ id: m.id, type: m.type, name: m.name, poster: m.poster }));
-  if (!additions.length) return false;
-  try {
-    localStorage.setItem(LIBRARY_KEY, JSON.stringify([...existing, ...additions]));
-    return true;
-  } catch {
-    return false;
-  }
+/** Legacy account hydration always targets the owner, even when an overlay is active. */
+export function mergeLibrary(items: unknown): boolean {
+  return mergeLibraryForScope("", items);
 }
 
 // --- Hidden home rails --------------------------------------------------------------------------
@@ -488,15 +649,30 @@ function readCWKey(key: string, tombstoneKey: string): CWEntry[] {
   }
 }
 
+// Legacy progress from multiple viewers may share a browser key. Only confirmed
+// plays and accepted sync entries in this session may explain recommendations.
+const homeProgress = new Map<string, Map<string, string>>();
+function progressProof(row: CWEntry): string {
+  return JSON.stringify([row.type, row.id, row.updatedAt]);
+}
+function rememberHomeProgress(key: string, rows: CWEntry[]): void {
+  const proofs = homeProgress.get(key) ?? new Map<string, string>();
+  for (const row of rows.slice(0, 40)) {
+    proofs.delete(row.resumeId);
+    proofs.set(row.resumeId, progressProof(row));
+    if (proofs.size > 40) proofs.delete(proofs.keys().next().value!);
+  }
+  homeProgress.set(key, proofs);
+}
+
 /** Every stored progress entry (one per played id), most-recently-watched first. */
-function rawCW(): CWEntry[] {
-  if (nativeBlockedScope) return [];
-  const profile = nativeProfile();
-  if (nativeProjection && !profile) return [];
+function rawCW(target = mediaTarget()): CWEntry[] {
+  if (nativeBlockedScope || !target) return [];
+  const { profile, key: keyFor } = target;
   if (profile) {
     if (profile.pending || profile.locked || profile.kids) return [];
     const view = nativeProjection!;
-    const localTombstones = readCWTombstones(scopedKey(CW_TOMBSTONE_KEY));
+    const localTombstones = readCWTombstones(keyFor(CW_TOMBSTONE_KEY));
     const tombstones: CWTombstone[] = [...localTombstones,
       ...(view.watchRemovalsByProfile[profile.id] ?? []).map((row) => ({
         keys: [...continueWatchingIdentityKeys({ id: row.id, type: row.type, aliases: [row.resumeId, ...row.aliases] })], removedAt: row.removedAt,
@@ -511,7 +687,7 @@ function rawCW(): CWEntry[] {
     const queued: CWEntry[] = (pending?.entries ?? []).map((row) => ({ id: row.id, type: row.type, name: row.name || row.id,
       poster: row.poster, resumeId: row.v, position: row.t, duration: row.d, updatedAt: row.lastWatched }));
     const byKey = new Map<string, CWEntry>();
-    for (const row of [...remote, ...readCWKey(scopedKey(CW_KEY), scopedKey(CW_TOMBSTONE_KEY)), ...queued]) {
+    for (const row of [...remote, ...readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY)), ...queued]) {
       const key = canonicalPlaybackIdentity(row.resumeId, row.type) ?? row.resumeId;
       const dirty = queued.includes(row);
       const pendingRemoval = (pending?.tombstones ?? []).some((removal) =>
@@ -524,7 +700,7 @@ function rawCW(): CWEntry[] {
     }
     return [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
   }
-  return readCWKey(scopedKey(CW_KEY), scopedKey(CW_TOMBSTONE_KEY));
+  return readCWKey(keyFor(CW_KEY), keyFor(CW_TOMBSTONE_KEY));
 }
 
 /** In-progress titles for the rail, most-recent first, collapsed to ONE card per title (a series with
@@ -565,7 +741,7 @@ export function cwResumeId(titleId: string): string | null {
 // Write-up trigger: fires after any local CW change so the account can push the active profile's web
 // watch-progress up to the bilateral doc.webProgress field (debounced in account.ts), making what you
 // watch on the web reach your apps and other browsers. No-op signed out.
-export interface ProgressSyncHint { entry?: CWEntry; removal?: CWTombstone }
+export interface ProgressSyncHint { entry?: CWEntry; removal?: CWTombstone; scope: string; binding?: string }
 let cwSyncPusher: ((hint?: ProgressSyncHint) => void) | null = null;
 let progressAdmission: (() => (() => boolean)) | null = null;
 export function captureProgressAdmission(): () => boolean {
@@ -647,17 +823,18 @@ export function recordProgress(
   duration: number,
   admitted: () => boolean = () => true,
 ): void {
-  if (nativeBlockedScope) return;
-  if (!admitted()) return; // A playing title belongs to its start-time account/profile/own slot.
-  if (nativeProjection && (!nativeProfile() || nativeProfile()!.pending || nativeProfile()!.locked || nativeProfile()!.kids)) return;
   if (!isFinite(position) || !isFinite(duration) || duration <= 0) return;
+  const target = mediaTarget();
+  if (!target || !admitted()) return;
+  const { key, scope, binding } = target;
   const resumeId = item.resumeId ?? item.id;
   const resumeKey = canonicalPlaybackIdentity(resumeId, item.type);
-  const current = rawCW();
+  const current = rawCW(target);
   const previous = current.find((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) === resumeKey);
   const others = current.filter((entry) => canonicalPlaybackIdentity(entry.resumeId, entry.type) !== resumeKey);
+  if (mediaTarget()?.key(CW_KEY) !== key(CW_KEY)) return;
   if (position / duration >= 0.95) {
-    persistCW(others);
+    persistCW(key(CW_KEY), others);
     const seed = previous ?? {
       id: item.id,
       type: item.type,
@@ -681,8 +858,9 @@ export function recordProgress(
       }
     }
     const removedAt = Date.now();
-    writeCWTombstone(scopedKey(CW_TOMBSTONE_KEY), removalKeys, removedAt);
-    cwSyncPusher?.({ removal: { keys: [...removalKeys], removedAt } });
+    writeCWTombstone(key(CW_TOMBSTONE_KEY), removalKeys, removedAt);
+    cwSyncPusher?.({ scope, binding, removal: { keys: [...removalKeys], removedAt } });
+    if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:progress-removed"));
     return;
   }
   const entry: CWEntry = {
@@ -695,15 +873,19 @@ export function recordProgress(
     duration,
     updatedAt: Date.now(),
   };
-  persistCW([entry, ...others].slice(0, 40));
-  cwSyncPusher?.({ entry }); // capture this edit and its scope before a later profile switch
+  persistCW(key(CW_KEY), [entry, ...others].slice(0, 40), target.profile || target.kids ? undefined : entry);
+  cwSyncPusher?.({ scope, binding, entry }); // capture this edit and its scope before a later profile switch
 }
 
 /** Remove a title from Continue Watching (every played-id entry that shares this display id). */
 export function clearProgress(id: string): void {
-  const entries = rawCW();
-  const visible = continueWatching().find((entry) => entry.id === id) ??
-    continueWatching().find((entry) => entry.id.trim().toLowerCase() === id.trim().toLowerCase());
+  const target = mediaTarget();
+  if (!target) return;
+  const { key, scope, binding } = target;
+  const entries = rawCW(target);
+  const rows = foldContinueWatching(entries, cwIdentity);
+  const visible = rows.find((entry) => entry.id === id) ??
+    rows.find((entry) => entry.id.trim().toLowerCase() === id.trim().toLowerCase());
   if (!visible) return;
   const removalKeys = continueWatchingIdentityKeys(cwIdentity(visible));
   // Complete the alias component before deleting, including a late bridge row.
@@ -721,16 +903,19 @@ export function clearProgress(id: string): void {
       }
     }
   }
-  persistCW(entries.filter((entry) => !identityKeysIntersect(removalKeys, continueWatchingIdentityKeys(cwIdentity(entry)))));
-  const tombstoneKey = scopedKey(CW_TOMBSTONE_KEY);
+  if (mediaTarget()?.key(CW_KEY) !== key(CW_KEY)) return;
+  persistCW(key(CW_KEY), entries.filter((entry) => !identityKeysIntersect(removalKeys, continueWatchingIdentityKeys(cwIdentity(entry)))));
+  const tombstoneKey = key(CW_TOMBSTONE_KEY);
   const removedAt = Date.now();
   writeCWTombstone(tombstoneKey, removalKeys, removedAt);
-  cwSyncPusher?.({ removal: { keys: [...removalKeys], removedAt } });
+  cwSyncPusher?.({ scope, binding, removal: { keys: [...removalKeys], removedAt } });
+  if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:progress-removed"));
 }
 
-function persistCW(entries: CWEntry[]): void {
+function persistCW(key: string, entries: CWEntry[], played?: CWEntry): void {
   try {
-    localStorage.setItem(scopedKey(CW_KEY), JSON.stringify(entries));
+    localStorage.setItem(key, JSON.stringify(entries));
+    if (played) rememberHomeProgress(key, [played]);
   } catch {
     /* storage disabled or full: best-effort */
   }
@@ -759,6 +944,7 @@ function mergeContinueWatchingAt(key: string, tombstoneKey: string, entries: CWE
       !isTombstoned(entry, tombstones),
   );
   if (!incoming.length) return false;
+  rememberHomeProgress(key, incoming);
   const existing = readCWKey(key, tombstoneKey);
   const byResume = new Map<string, CWEntry>();
   let changed = false;
@@ -801,31 +987,29 @@ function scopedBaseKey(base: string, scope: string): string {
 }
 
 /** Merge a profile's synced library into its scoped key (union by id, existing wins). */
-export function mergeLibraryForScope(scope: string, items: MetaItem[]): boolean {
-  const valid = items.filter(
-    (m) => m && typeof m.id === "string" && typeof m.type === "string" && typeof m.name === "string",
-  );
-  if (!valid.length) return false;
+export function mergeLibraryForScope(scope: string, items: unknown): boolean {
   const key = scopedBaseKey(LIBRARY_KEY, scope);
-  let existing: MetaItem[] = [];
-  try {
-    const raw = localStorage.getItem(key);
-    const parsed: unknown = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(parsed)) existing = parsed as MetaItem[];
-  } catch {
-    existing = [];
+  // The owner section starts each incoming document, before any profile overlays.
+  const previous = scope ? receivedSaves.has(key) : receivedSaves.size > 0;
+  if (!scope) receivedSaves.clear();
+  const received = new Set<string>();
+  const incoming = Array.isArray(items) ? items : [];
+  const current = incoming.length ? readLibrary(key) : null;
+  const seen = new Set(current?.rows.map(row => libraryItem(row)?.id));
+  const additions: MetaItem[] = [];
+  for (const row of incoming) {
+    const item = libraryItem(row);
+    if (!item) continue;
+    received.add(JSON.stringify([item.type, item.id]));
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    additions.push(item);
   }
-  const seen = new Set(existing.map((e) => e.id));
-  const additions = valid
-    .filter((m) => !seen.has(m.id))
-    .map((m) => ({ id: m.id, type: m.type, name: m.name, poster: m.poster }));
-  if (!additions.length) return false;
-  try {
-    localStorage.setItem(key, JSON.stringify([...existing, ...additions]));
-  } catch {
-    /* best-effort */
-  }
-  return true;
+  const changed = !!current && additions.length > 0 && writeLibrary(key, current, [...current.rows, ...additions]);
+  if (received.size) receivedSaves.set(key, received);
+  else receivedSaves.delete(key);
+  if (previous || received.size) notifyLibraryChanged();
+  return changed;
 }
 
 /** Merge a profile's synced continue-watching into its scoped key (union by resumeId, fresher wins). */
@@ -898,12 +1082,8 @@ export function addRecentSearch(query: string): void {
 }
 
 /** Remove a title from the Library by id (the rail × control). */
-export function removeFromLibrary(id: string): void {
-  try {
-    localStorage.setItem(scopedKey(LIBRARY_KEY), JSON.stringify(browserLibraryItems().filter((e) => e.id !== id)));
-  } catch {
-    /* storage disabled or full: best-effort */
-  }
+export function removeFromLibrary(id: string): boolean {
+  return changeBrowserSave(id);
 }
 
 // ---- Backup & Restore (export / import the local data as a JSON file) ----
@@ -950,6 +1130,8 @@ export function exportBackup(): string {
       app: "vortx-web",
       version: 1,
       redactedKeys,
+      badgeProfiles: settings && typeof settings === "object" && BADGE_KEYS.some(key => key in settings)
+        ? profileStore.backupBadgeLooks() : undefined,
       note: "Keep this file private: add-on URLs can contain your debrid keys. Metadata API keys are redacted; re-add them after restoring.",
       data,
     },
@@ -991,12 +1173,20 @@ export function importBackup(json: string): boolean {
   const touched: { key: string; previous: string | null; next: string }[] = [];
   try {
     if (json.length > 5_000_000) return false; // 5 MB sanity cap
-    const parsed = JSON.parse(json) as { data?: Record<string, unknown> };
+    const parsed = JSON.parse(json) as { data?: Record<string, unknown>; badgeProfiles?: unknown };
     const data = parsed?.data;
     if (!data || typeof data !== "object" || Array.isArray(data)) return false;
     const keys = BACKUP_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(data, key));
     if (!keys.length || keys.some((key) => !validBackupValue(key, data[key]))) return false;
-    const changes = keys.map((key) => ({ key, previous: localStorage.getItem(key), next: JSON.stringify(data[key]) }));
+    const settings = data["vortx.web.settings.v1"];
+    const writes: Record<string, string> = {};
+    if (settings && typeof settings === "object") {
+      const plan = profileStore.planBadgeRestore(parsed.badgeProfiles);
+      Object.assign(settings, plan.active);
+      Object.assign(writes, plan.writes);
+    }
+    for (const key of keys) writes[key] = JSON.stringify(data[key]);
+    const changes = Object.entries(writes).map(([key, next]) => ({ key, previous: localStorage.getItem(key), next }));
     for (const change of changes) {
       touched.push(change);
       localStorage.setItem(change.key, change.next);

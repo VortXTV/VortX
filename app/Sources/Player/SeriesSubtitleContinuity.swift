@@ -47,6 +47,12 @@ enum SeriesSubtitleContinuity {
             return SubtitleLoadDecision(track: (remembered ?? chainCandidate)?.id ?? -1, visible: false,
                                         external: .none, source: .seriesMemory)
         }
+        // A profile choice carries no source. If its exact match is missing, leave the
+        // device's normal policy in charge, including whether to look for external subtitles.
+        if memory.kind == nil && remembered == nil {
+            return decide(audio: audio, subtitles: subtitles, preferences: p, memory: nil,
+                          preferAddonSubtitles: preferAddonSubtitles)
+        }
         guard let language = memory.language else {
             // An untagged track was chosen: keep subtitles on with the best track this file offers.
             let policy = TrackSelector.select(audio: audio, subtitles: subtitles, preferences: p).subtitle ?? -1
@@ -58,7 +64,8 @@ enum SeriesSubtitleContinuity {
             // An explicit add-on/community pick keeps preferring that source when the viewer prefers add-ons:
             // the embedded track shows now and the external one replaces it when the list arrives.
             let external: SubtitleLoadDecision.ExternalFallback =
-                preferAddonSubtitles && !memory.forced && memory.kind != .embedded ? .language(language) : .none
+                preferAddonSubtitles && !memory.forced && (memory.kind == .addon || memory.kind == .community)
+                    ? .language(language) : .none
             return SubtitleLoadDecision(track: remembered.id, visible: true, external: external, source: .seriesMemory)
         }
         // The remembered language is not embedded in this release: fetch it from an add-on or the community pool.

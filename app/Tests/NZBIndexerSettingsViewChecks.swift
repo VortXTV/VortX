@@ -9,11 +9,12 @@ import SwiftUI
 
     static func main() {
         let config = NZBIndexerConfig(name: "Fixture", endpoint: "https://indexer.example/api")
-        let editor = NZBIndexerEditor(config: config, scope: NZBIndexerStore.captureScope()) {}
+        let editor = NZBIndexerEditor(config: config, scope: NZBIndexerStore.captureScope(), revision: 1) {}
         let tree = String(reflecting: type(of: editor.body))
         let form = genericArguments(after: "Form<", in: tree)
         check(form != nil, "the editor's body is a Form")
         let inForm = form ?? ""
+        check(inForm.contains("Picker<") && inForm.contains("NZBSearchMode"), "the editor exposes a search mode picker")
         check(inForm.contains("NZBIndexerTestResultRow"), "the Test section and its result row are inside the Form")
         check(inForm.components(separatedBy: "NZBIndexerTestResultRow").count == 2, "the Form shows one test result row")
         check(!tree.replacingOccurrences(of: inForm, with: "").contains("NZBIndexerTestResultRow"),

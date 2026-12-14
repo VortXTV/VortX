@@ -580,6 +580,9 @@ final class SubtitleOverlayView: UIView {
     /// the cue tracks the bottom of the actual picture rather than the host view when the video is letterboxed
     /// (e.g. a 2.39:1 film in .resizeAspect on a 16:9 screen). Updated live via `setVideoBottomInset`.
     private var labelBottom: NSLayoutConstraint!
+    private var labelTop: NSLayoutConstraint!
+    private var captionLook = SubtitleStyle.Look()
+    private var styledSize = CGSize.zero
     /// The letterbox bar height (points) between the picture's bottom edge and the host view's bottom, for the
     /// current gravity. Zero when the video fills the height (fill/zoom/stretch, or an exact aspect match).
     private var letterboxBottom: CGFloat = 0
@@ -603,6 +606,7 @@ final class SubtitleOverlayView: UIView {
         label.lineBreakMode = .byWordWrapping
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
+        labelTop = label.topAnchor.constraint(equalTo: topAnchor)
         labelBottom = label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomInset)
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -610,6 +614,8 @@ final class SubtitleOverlayView: UIView {
             label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -24),
             // Sit above the picture's bottom (base inset + letterbox bar) so it clears home indicators / safe
             // areas / TV overscan AND stays over the video, not down in a black bar.
+            label.topAnchor.constraint(greaterThanOrEqualTo: topAnchor),
+            label.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
             labelBottom,
         ])
         applyStyle()
@@ -631,7 +637,7 @@ final class SubtitleOverlayView: UIView {
         let clamped = max(0, inset)
         guard abs(clamped - letterboxBottom) > 0.5 else { return }
         letterboxBottom = clamped
-        labelBottom.constant = -(bottomInset + clamped)
+        refreshAppearance()
     }
 
     /// Set (or clear) the displayed cue. Empty / nil hides the label. Called on the main actor.
@@ -646,11 +652,10 @@ final class SubtitleOverlayView: UIView {
         guard wasPrepared || value != lastText else { return }
         lastText = value
         label.attributedText = nil
-        if wasPrepared {
-            label.font = preparedDefaultFont
-            label.textColor = preparedDefaultColor
-        }
+        label.font = fittedFont(for: value)
+        if wasPrepared { label.textColor = preparedDefaultColor }
         label.text = value
+        applyStrongEdge()
         label.isHidden = value.isEmpty
     }
 
@@ -670,40 +675,42 @@ final class SubtitleOverlayView: UIView {
             label.isHidden = true
             return
         }
-        label.attributedText = SubtitlePreparedOverlayText.make(
-            presentation,
-            defaultFont: preparedDefaultFont,
-            defaultColor: preparedDefaultColor)
+        label.attributedText = fittedPresentation(presentation)
+        applyStrongEdge()
         label.isHidden = false
     }
 
     /// Apply the current `SubtitleStyle` (size / colour / background). Re-called live when the user changes it.
     func applyStyle() {
-        let classic = SubtitleStyle.fontId == "classic"
-        let color = uiColor(fromHex: SubtitleStyle.colorHex) ?? .white
-        label.textColor = color
-        // Map mpv's px font sizes (tuned for a 720-ish subtitle canvas) into a reasonable on-screen point size.
-        let scaled = CGFloat(SubtitleStyle.fontSize) * fontScale
-        // Font choice (Gap 6): the picker's Modern/Classic used to be a dead control on the AVPlayer overlay
-        // (always systemFont/.semibold). Mirror the libmpv distinction instead: Modern = a lighter weight with a
-        // thin shadow outline (sub-border-size 2 + soft shadow); Classic = a heavier weight and a stronger
-        // border-like shadow (sub-border-size 3). So the Font toggle visibly changes AVPlayer subtitles too.
-        let font = UIFont.systemFont(ofSize: scaled, weight: classic ? .bold : .semibold)
+        captionLook = SubtitleStyle.activeLook
+        refreshAppearance()
+    }
+
+    override func layoutSubviews() {
+        if styledSize != bounds.size { refreshAppearance() }
+        super.layoutSubviews()
+    }
+
+    private func refreshAppearance() {
+        styledSize = bounds.size
+        let scaled = updatePlacement(fontScale: fontScale)
+        let classic = captionLook.font == "classic"
+        let weight: UIFont.Weight = captionLook.adjustments.bold ? (classic ? .heavy : .bold) : (classic ? .bold : .semibold)
+        let font = UIFont.systemFont(ofSize: scaled, weight: weight)
+        let color = (uiColor(fromHex: captionLook.rgb) ?? .white).withAlphaComponent(captionLook.textAlpha)
         preparedDefaultFont = font
         preparedDefaultColor = color
+        label.textColor = color
         label.font = font
-        switch SubtitleStyle.backgroundId {
-        case "box":
-            label.backgroundColor = UIColor.black
-            setShadow(on: false, heavy: classic)
-        case "shaded":
-            label.backgroundColor = UIColor.black.withAlphaComponent(0.5)
-            setShadow(on: false, heavy: classic)
-        default:   // outline: transparent background, rely on a dark shadow for contrast
-            label.backgroundColor = .clear
-            setShadow(on: true, heavy: classic)
+        label.backgroundColor = UIColor.black.withAlphaComponent(captionLook.boxAlpha)
+        setShadow(on: captionLook.boxAlpha == 0 && captionLook.edgeWidth > 0,
+                  heavy: classic || captionLook.adjustments.edge == .strong)
+        if usesPreparedPresentation {
+            redrawPreparedPresentation()
+        } else if let text = lastText {
+            lastText = nil
+            setText(text)
         }
-        if usesPreparedPresentation { redrawPreparedPresentation() }
     }
 
     private var fontScale: CGFloat {
@@ -738,6 +745,9 @@ final class SubtitleOverlayView: NSView {
     /// Bottom constraint of the label; constant is the base inset plus the current letterbox bar height so the
     /// cue tracks the bottom of the picture, not the host view, when the video is letterboxed. See the UIKit twin.
     private var labelBottom: NSLayoutConstraint!
+    private var labelTop: NSLayoutConstraint!
+    private var captionLook = SubtitleStyle.Look()
+    private var styledSize = CGSize.zero
     private var letterboxBottom: CGFloat = 0
     /// Last text pushed into the label; lets `setText` skip the reassign (and its layout invalidation) on the
     /// ~99% of ~4 Hz ticks where the active cue is unchanged. See the UIKit twin.
@@ -762,11 +772,14 @@ final class SubtitleOverlayView: NSView {
         label.lineBreakMode = .byWordWrapping
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
+        labelTop = label.topAnchor.constraint(equalTo: topAnchor)
         labelBottom = label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.baseInset)
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: centerXAnchor),
             label.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24),
             label.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -24),
+            label.topAnchor.constraint(greaterThanOrEqualTo: topAnchor),
+            label.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
             labelBottom,
         ])
         applyStyle()
@@ -779,7 +792,7 @@ final class SubtitleOverlayView: NSView {
         let clamped = max(0, inset)
         guard abs(clamped - letterboxBottom) > 0.5 else { return }
         letterboxBottom = clamped
-        labelBottom.constant = -(Self.baseInset + clamped)
+        refreshAppearance()
     }
 
     // The overlay never eats clicks (playback tap-to-toggle passes through to the video surface below).
@@ -793,10 +806,9 @@ final class SubtitleOverlayView: NSView {
         guard wasPrepared || value != lastText else { return }
         lastText = value
         label.stringValue = value
-        if wasPrepared {
-            label.font = preparedDefaultFont
-            label.textColor = preparedDefaultColor
-        }
+        label.font = fittedFont(for: value)
+        if wasPrepared { label.textColor = preparedDefaultColor }
+        applyStrongEdge()
         label.isHidden = value.isEmpty
     }
 
@@ -815,37 +827,42 @@ final class SubtitleOverlayView: NSView {
             label.isHidden = true
             return
         }
-        label.attributedStringValue = SubtitlePreparedOverlayText.make(
-            presentation,
-            defaultFont: preparedDefaultFont,
-            defaultColor: preparedDefaultColor)
+        label.attributedStringValue = fittedPresentation(presentation)
+        applyStrongEdge()
         label.isHidden = false
     }
 
     func applyStyle() {
-        let classic = SubtitleStyle.fontId == "classic"
-        let color = nsColor(fromHex: SubtitleStyle.colorHex) ?? .white
-        label.textColor = color
-        let scaled = CGFloat(SubtitleStyle.fontSize) * 0.42
-        // Font choice (Gap 6): mirror the libmpv Modern/Classic distinction on the overlay (see the UIKit twin).
-        let font = NSFont.systemFont(ofSize: scaled, weight: classic ? .bold : .semibold)
+        captionLook = SubtitleStyle.activeLook
+        refreshAppearance()
+    }
+
+    override func layout() {
+        if styledSize != bounds.size { refreshAppearance() }
+        super.layout()
+    }
+
+    private func refreshAppearance() {
+        styledSize = bounds.size
+        let scaled = updatePlacement(fontScale: 0.42)
+        let classic = captionLook.font == "classic"
+        let weight: NSFont.Weight = captionLook.adjustments.bold ? (classic ? .heavy : .bold) : (classic ? .bold : .semibold)
+        let font = NSFont.systemFont(ofSize: scaled, weight: weight)
+        let color = (nsColor(fromHex: captionLook.rgb) ?? .white).withAlphaComponent(captionLook.textAlpha)
         preparedDefaultFont = font
         preparedDefaultColor = color
+        label.textColor = color
         label.font = font
-        switch SubtitleStyle.backgroundId {
-        case "box":
-            label.drawsBackground = true
-            label.backgroundColor = .black
-            setShadow(on: false, heavy: classic)
-        case "shaded":
-            label.drawsBackground = true
-            label.backgroundColor = NSColor.black.withAlphaComponent(0.5)
-            setShadow(on: false, heavy: classic)
-        default:
-            label.drawsBackground = false
-            setShadow(on: true, heavy: classic)
+        label.drawsBackground = captionLook.boxAlpha > 0
+        label.backgroundColor = NSColor.black.withAlphaComponent(captionLook.boxAlpha)
+        setShadow(on: captionLook.boxAlpha == 0 && captionLook.edgeWidth > 0,
+                  heavy: classic || captionLook.adjustments.edge == .strong)
+        if usesPreparedPresentation {
+            redrawPreparedPresentation()
+        } else if let text = lastText {
+            lastText = nil
+            setText(text)
         }
-        if usesPreparedPresentation { redrawPreparedPresentation() }
     }
 
     private func setShadow(on: Bool, heavy: Bool = false) {
@@ -870,4 +887,97 @@ final class SubtitleOverlayView: NSView {
     }
 }
 #endif
+
+private extension SubtitleOverlayView {
+    func updatePlacement(fontScale: CGFloat) -> CGFloat {
+        #if canImport(UIKit)
+        let normal = bottomInset
+        #else
+        let normal = Self.baseInset
+        #endif
+        let position = captionLook.adjustments.position
+        let inset = position.inset(height: bounds.height, letterbox: letterboxBottom, normal: normal)
+        let top = position == .top
+        if labelTop.isActive != top {
+            if top { labelBottom.isActive = false } else { labelTop.isActive = false }
+            if top { labelTop.isActive = true } else { labelBottom.isActive = true }
+        }
+        if top { labelTop.constant = inset } else { labelBottom.constant = -inset }
+        let preferred = CGFloat(captionLook.points) * fontScale
+        guard bounds.height > 0, bounds.width > 48 else { return preferred }
+        // Reserve two full lines and the opposite picture edge on short, letterboxed screens.
+        let vertical = max(0, bounds.height - letterboxBottom - inset) / 2.8
+        return min(preferred, max(12, min(vertical, (bounds.width - 48) / 8)))
+    }
+
+    // A two-line cue may wrap to several lines in a small window. Fit the current
+    // cue only, so the next short line gets the viewer's requested size back.
+    func fittedFont(for text: String) -> SubtitleOverlayFont {
+        guard !text.isEmpty else { return preparedDefaultFont }
+        return fitCue { $0 } measure: { font, size in
+            (text as NSString).boundingRect(
+                with: size, options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: font], context: nil).height
+        }
+    }
+
+    func fittedPresentation(_ presentation: SubtitleReferencePresentation.Presentation) -> NSAttributedString {
+        fitCue { font in
+            SubtitlePreparedOverlayText.make(
+                presentation, defaultFont: font, defaultColor: preparedDefaultColor)
+        } measure: { value, size in
+            value.boundingRect(with: size, options: [.usesLineFragmentOrigin, .usesFontLeading],
+                               context: nil).height
+        }
+    }
+
+    private func fitCue<T>(_ render: (SubtitleOverlayFont) -> T, measure: (T, CGSize) -> CGFloat) -> T {
+        let base = preparedDefaultFont
+        let preferred = render(base)
+        let inset = labelTop.isActive ? labelTop.constant : -labelBottom.constant
+        let height = bounds.height - inset - letterboxBottom - 4
+        let width = bounds.width - 56
+        guard width > 0, height > 0, base.pointSize > 12 else { return preferred }
+        let size = CGSize(width: width, height: .greatestFiniteMagnitude)
+        if ceil(measure(preferred, size)) <= height { return preferred }
+        func resized(_ size: CGFloat) -> SubtitleOverlayFont {
+            #if canImport(UIKit)
+            return base.withSize(size)
+            #else
+            return NSFontManager.shared.convert(base, toSize: size)
+            #endif
+        }
+        var lower: CGFloat = 12
+        var upper = floor(base.pointSize)
+        var best: T?
+        while lower < upper {
+            let middle = ceil((lower + upper) / 2)
+            let candidate = render(resized(middle))
+            if ceil(measure(candidate, size)) <= height {
+                lower = middle
+                best = candidate
+            } else {
+                upper = middle - 1
+            }
+        }
+        return best ?? render(resized(lower))
+    }
+
+    func applyStrongEdge() {
+        guard captionLook.boxAlpha == 0, captionLook.adjustments.edge == .strong else { return }
+        #if canImport(UIKit)
+        guard let source = label.attributedText else { return }
+        #else
+        let source = label.attributedStringValue
+        #endif
+        let decorated = NSMutableAttributedString(attributedString: source)
+        decorated.addAttributes([.strokeColor: SubtitleOverlayColor.black, .strokeWidth: -4.0],
+                                range: NSRange(location: 0, length: decorated.length))
+        #if canImport(UIKit)
+        label.attributedText = decorated
+        #else
+        label.attributedStringValue = decorated
+        #endif
+    }
+}
 #endif

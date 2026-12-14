@@ -185,8 +185,8 @@ test("pinch owns its multi-touch cycle without also delivering a tap", () => {
         assert(interaction.includes(contract), "retained actual touch ownership: " + contract);
     }
     const ownership = section("private struct PlayerVideoTouchPolicy<", "\n}\n");
-    // A press and hold owns its cycle the same way, so letting go never also toggles the controls.
-    assert(ownership.includes("expectedCycle == cycle, !multiTouchOwned, !holdOwned, !tapDelivered"));
+    // Neither a completed hold nor a swipe may also toggle the controls.
+    assert(ownership.includes("expectedCycle == cycle, !multiTouchOwned, !holdOwned, !swipeOwned, !tapDelivered"));
     assert(ownership.includes("expectedCycle == cycle, multiTouchOwned, !pinchDelivered"));
     const enabled = source.slice(source.indexOf("private var touchPinchEnabled:"),
         source.indexOf("private func applyVideoSize("));

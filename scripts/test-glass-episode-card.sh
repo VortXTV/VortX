@@ -33,6 +33,9 @@ writeFileSync(`${directory}/Fixture.swift`, `import SwiftUI
 final class ThemeManager: ObservableObject, @unchecked Sendable {
   static let shared = ThemeManager()
   let textScale = 1.0
+  var effectiveTextScale: Double { textScale }
+  var playerGlassAccent: Color { accent }
+  let playerGlassUsesCrimson = false
   var canvas: Color { .black }
   var surface1: Color { Color(.sRGB, red: 0.055, green: 0.055, blue: 0.057) }
   var surface2: Color { Color(.sRGB, red: 0.094, green: 0.094, blue: 0.098) }
@@ -44,6 +47,7 @@ final class ThemeManager: ObservableObject, @unchecked Sendable {
   var onAccent: Color { Color(.sRGB, red: 0.059, green: 0.051, blue: 0.039) }
 }
 enum Theme { ${tokens} }
+${block(theme, '@propertyWrapper\nstruct GlassDeviceTier: DynamicProperty')}
 enum TMDBClient { ${titleVideo} }
 ${ratingsModel}
 ${ratingViews}

@@ -5,6 +5,7 @@ import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.Episode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -30,6 +31,7 @@ class NativeProviderBatchTest {
     private val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "series", "title")
     private val stream = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "series", "title:1:2")
     private fun addon(index: Int) = VortxResourceAddon("p$index", "https://p$index.invalid/manifest.json", "{}")
+    private fun registryId(index: Int) = VortxResourceAddon.fromTransportUrl(addon(index).transportUrl).id
     private fun legs(count: Int, metadata: Boolean = false) = List(count) { NativeProviderLeg(if (metadata) meta else stream, addon(it)) }
     private fun page(leg: NativeProviderLeg, body: String = "{\"streams\":[]}") = VortxResourceSnapshot("owner", leg.addon.id, 1, leg.request,
         listOf(VortxResourceGroup(leg.addon.id, "ready", body, null)), mapOf(leg.addon.id to leg.addon.transportUrl))
@@ -163,8 +165,8 @@ class NativeProviderBatchTest {
     }
 
     @Test fun `native repository paints fast sources and preserves source tokens across partials and malformed peer`() = runBlocking {
-        val transport = Transport(slow = setOf("https://p0.invalid/manifest.json"), enteredCount = 1,
-            malformed = "https://p2.invalid/manifest.json")
+        // Repository requests carry a bounded wire ID, not the configured URL or manifest ID.
+        val transport = Transport(slow = setOf(registryId(0)), enteredCount = 2, malformed = registryId(2))
         val store = NativeSearchBatchTest.Store(); val runtime = NativeSearchBatchTest.Runtime()
         VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, transport, true).close()
         val state = JSONObject(store.value!!); val records = JSONObject()
@@ -180,21 +182,26 @@ class NativeProviderBatchTest {
             val updates = Channel<com.vortx.android.data.StreamLoadUpdate>(Channel.UNLIMITED)
             val pending = launch { NativeCatalogRepository { session }.streamUpdates(MediaType.SERIES, "title", "title:1:2", null, null, false).collect { updates.send(it) } }
             var first = withTimeout(4000) { updates.receive() }
-            while (first.groups.isEmpty()) first = withTimeout(4000) { updates.receive() }
+            while (first.groups.isEmpty()) {
+                assertFalse(first.terminal); assertFalse(first.selectionReady)
+                first = withTimeout(4000) { updates.receive() }
+            }
             assertFalse(first.terminal); assertFalse(first.selectionReady)
             val firstSource = first.groups.first().streams.first(); assertNotNull(firstSource.nativePlaybackToken)
+            assertTrue(transport.entered.await(2, TimeUnit.SECONDS)) // both p0 resource legs are still pending
             transport.release.countDown(); pending.join()
             var last = first
             while (true) { last = updates.tryReceive().getOrNull() ?: break }
             assertTrue(last.terminal); assertTrue(last.selectionReady); assertEquals(44, last.loaded); assertEquals(21, last.groups.flatMap { it.streams }.size)
             assertEquals(firstSource.nativePlaybackToken, last.groups.flatMap { it.streams }.single { it.id == firstSource.id }.nativePlaybackToken)
+            assertEquals((0 until 22).filter { it != 2 }.map { addon(it).transportUrl }.toSet(), last.groups.map { it.base }.toSet())
             assertEquals(44, transport.calls.get())
         }
     }
 
     @Test fun `adult sources publish before metadata and first valid metadata does not await all peers`() = runBlocking {
         val endpoint = addon(0).transportUrl
-        val transport = Transport(slow = setOf(endpoint), enteredCount = 1, slowMetadataOnly = true)
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
         val store = NativeSearchBatchTest.Store(); val runtime = NativeSearchBatchTest.Runtime()
         VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, transport, true).close()
         val state = JSONObject(store.value!!); val records = JSONObject()
@@ -208,6 +215,7 @@ class NativeProviderBatchTest {
             val updates = Channel<com.vortx.android.data.StreamLoadUpdate>(Channel.UNLIMITED)
             val pending = launch { repo.streamUpdates(MediaType.SERIES, "title", "title:1:2", null, null, false).collect { updates.send(it) } }
             val first = withTimeout(2000) { updates.receive() }
+            assertEquals(1, first.loaded); assertEquals(2, first.total)
             assertFalse(first.terminal); assertEquals(1, first.groups.flatMap { it.streams }.size)
             assertTrue(first.selectionReady) // the stream resource settled; do not await metadata peers
             assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
@@ -218,7 +226,23 @@ class NativeProviderBatchTest {
             assertEquals(1, playable.playbackContext?.season); assertEquals(2, playable.playbackContext?.episode)
             assertEquals("Fixture", playable.playbackContext?.title) // stable token enriched after metadata
         }
-        val metaTransport = Transport(slow = setOf(endpoint), enteredCount = 1)
+        // Reverse the order. A metadata-only progress update cannot trigger automatic selection.
+        val heldStream = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "stream")
+        VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, heldStream).use { session ->
+            val updates = Channel<com.vortx.android.data.StreamLoadUpdate>(Channel.UNLIMITED)
+            val pending = launch { NativeCatalogRepository { session }.streamUpdates(MediaType.SERIES, "title", "title:1:2", null, null, false).collect { updates.send(it) } }
+            val first = withTimeout(2000) { updates.receive() }
+            assertEquals(1, first.loaded); assertEquals(2, first.total)
+            assertTrue(first.groups.isEmpty()); assertFalse(first.terminal); assertFalse(first.selectionReady)
+            assertTrue(heldStream.entered.await(1, TimeUnit.SECONDS))
+            heldStream.release.countDown(); pending.join()
+            var last = first
+            while (true) { last = updates.tryReceive().getOrNull() ?: break }
+            assertEquals(2, last.loaded); assertTrue(last.terminal); assertTrue(last.selectionReady)
+            assertNotNull(last.groups.single().streams.single().nativePlaybackToken)
+        }
+        // JSON object iteration does not determine which peer gets the first metadata slot.
+        val metaTransport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
         repeat(21) { index ->
             val provider = addon(index + 1).transportUrl
             val peer = JSONObject(value.toString()).put("transportUrl", provider)
@@ -229,27 +253,500 @@ class NativeProviderBatchTest {
         VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, metaTransport).use { session ->
             val detail = withTimeout(2000) { NativeCatalogRepository { session }.meta(MediaType.SERIES, "title").getOrThrow() }
             assertEquals("title", detail.id); assertEquals("title:1:2", detail.videos.single().id)
-            assertTrue(metaTransport.cancelled.get() > 0)
-            metaTransport.release.countDown()
+            try {
+                assertTrue(metaTransport.entered.await(1, TimeUnit.SECONDS))
+                assertTrue("The held metadata peer must be cancelled", metaTransport.heldCancelled.await(1, TimeUnit.SECONDS))
+                assertTrue(metaTransport.cancelled.get() > 0)
+            } finally {
+                metaTransport.release.countDown()
+            }
         }
+    }
+
+    /** Independent transport latches exercise the real session, policy, publication ticket and cache. */
+    private class Details(
+        val first: JSONObject,
+        val peer: JSONObject?,
+        val count: Int = 2,
+        val kids: Boolean = true,
+    ) : AutoCloseable, VortxResourceTransport {
+        val admittedFirst = CountDownLatch(1)
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val calls = AtomicInteger()
+        @Volatile var replacement: JSONObject? = null
+        @Volatile var otherReplacement: JSONObject? = null
+        private val delegate = NativeSearchBatchTest.Runtime()
+        private val runtime = object : VortxRuntimeBindings by delegate {
+            override fun resolve(handle: Long, request: String): String {
+                val query = JSONObject(request)
+                return when (query.getString("kind")) {
+                    "installed_addons" -> JSONObject().put("kind", "installed_addons").put("profileId", "owner")
+                        .put("addons", JSONArray(List(count) { index ->
+                            JSONObject().put("transportUrl", "https://p$index.invalid/manifest.json")
+                                .put("manifest", JSONObject().put("id", "$index").put("name", "Fixture")
+                                    .put("resources", JSONArray(listOf("meta", "stream"))).put("catalogs", JSONArray()))
+                        })).toString()
+                    "meta" -> {
+                        val candidate = query.getJSONObject("meta")
+                        if (candidate.optString("description") == "Original") admittedFirst.countDown()
+                        JSONObject().put("kind", "meta").put("meta",
+                            if (candidate.optBoolean("blocked")) JSONObject.NULL else candidate).toString()
+                    }
+                    else -> delegate.resolve(handle, request)
+                }
+            }
+        }
+        private class Cancellation : VortxResourceCancellation {
+            @Volatile var onCancel: () -> Unit = {}
+            override fun cancel() = onCancel()
+            override fun close() {}
+        }
+        override fun makeCancellation(): VortxResourceCancellation = Cancellation()
+        override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+            val input = JSONObject(requestJson)
+            val addon = input.getJSONArray("addons").getJSONObject(0)
+            val index = addon.getJSONObject("manifest").getInt("id")
+            calls.incrementAndGet()
+            val item = otherReplacement?.takeIf { index == 1 } ?: replacement ?: if (count > 1 && index == 0) {
+                (cancellation as Cancellation).onCancel = { cancelled.countDown() }
+                held.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                peer
+            } else {
+                if (count > 1) check(held.await(2, TimeUnit.SECONDS))
+                first
+            }
+            val content = if (input.getJSONObject("request").getString("resource") == "stream")
+                JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://p$index.invalid/direct")))
+            else JSONObject().put("meta", item ?: JSONObject.NULL)
+            return JSONObject().put("kind", "resource_result").put("requestId", input.get("requestId"))
+                .put("generation", input.get("generation")).put("request", input.get("request")).put("cancelled", false)
+                .put("groups", JSONArray().put(JSONObject().put("addonId", addon.getString("id"))
+                    .put("status", "ready").put("content", content))).toString()
+        }
+        val session: VortxNativeSession
+        val repo: NativeCatalogRepository
+        init {
+            val scope = VortxAccountScope("series-details", "owner")
+            val store = NativeSearchBatchTest.Store()
+            val transport = object : VortxResourceTransport by this {}
+            VortxNativeSession.open(scope, "Owner", runtime, store, transport, true).close()
+            val state = JSONObject(store.value!!)
+            state.getJSONObject("roster").getJSONObject("profiles").getJSONObject("owner")
+                .getJSONObject("parental").put("kids", kids)
+            store.value = state.toString()
+            session = VortxNativeSession.open(scope, "Owner", runtime, store, transport)
+            repo = NativeCatalogRepository {
+                // Adult receipts skip the parental projection. Observe the publication guard
+                // after the two held transports have started to keep their order deterministic.
+                if (!kids && calls.get() >= 2) admittedFirst.countDown()
+                session
+            }
+        }
+        suspend fun load() = repo.meta(MediaType.SERIES, "tt1234567")
+        suspend fun cached() = repo.peekMeta(MediaType.SERIES, "tt1234567")
+        fun awaitFirst() {
+            assertTrue(held.await(2, TimeUnit.SECONDS))
+            assertTrue(admittedFirst.await(2, TimeUnit.SECONDS))
+        }
+        override fun close() { release.countDown(); session.close() }
+    }
+
+    private fun detail() = JSONObject().put("id", "tt1234567").put("type", "series").put("name", "First")
+        .put("description", "Original").put("releaseInfo", "2022–").put("poster", "first-poster")
+    private fun row(id: String = "tt1234567:1:2", season: Any = 1, number: Any = 2) =
+        JSONObject().put("id", id).put("season", season).put("episode", number).put("title", "Two")
+    private fun episodes(vararg videos: JSONObject) = detail().put("description", "Other").put("poster", "other-poster")
+        .put("videos", JSONArray(videos.toList()))
+
+    @Test fun delayedApprovedPeerSuppliesOnlyEpisodesToFirstDescription() = runBlocking {
+        val streams = JSONArray().put(JSONObject().put("url", "https://other.invalid/not-authority"))
+        val donor = episodes(row().put("streams", streams).put("thumbnail", "https://other.invalid/untrusted"),
+            row("opaque-three", 1, 3)).put("streams", streams).put("trailerStreams", JSONArray().put(JSONObject().put("ytId", "not-a-route")))
+        Details(detail(), donor, count = 5).use { fixture ->
+            val result = async(Dispatchers.IO) { fixture.load() }
+            fixture.awaitFirst()
+            assertNull("a provisional detail must not reach the cache", fixture.cached())
+            fixture.release.countDown()
+            val actual = withTimeout(2_000) { result.await() }.getOrThrow()
+            assertEquals("Original", actual.description)
+            assertEquals("first-poster", actual.poster)
+            assertNull(actual.trailerYouTubeId)
+            assertTrue(actual.videos.isEmpty())
+            assertEquals(listOf("tt1234567:1:2", "opaque-three"), actual.supplementalEpisodes.map { it.id })
+            assertEquals(Episode("tt1234567:1:2", "Two", 1, 2), actual.supplementalEpisodes.first())
+            assertTrue(actual.orderedEpisodes.isEmpty())
+            assertTrue(fixture.cached()!!.supplementalEpisodes.isEmpty())
+            assertTrue(actual.copy().supplementalEpisodes.isEmpty())
+            assertEquals("no new provider may start to fill a gap", 2, fixture.calls.get())
+            fixture.replacement = episodes(row("replacement"))
+            fixture.load().getOrThrow()
+            assertTrue("an older request no longer owns its list", actual.supplementalEpisodes.isEmpty())
+        }
+    }
+
+    @Test fun invalidPeersNeverReplaceFirstOrInventAnEpisodeIdentity() = runBlocking {
+        for (donor in listOf(null, episodes(), episodes(row()).put("type", "movie"),
+            episodes(row()).put("id", "tt8888888"), episodes(row()).put("releaseInfo", "2010"),
+            episodes(row(), row()), episodes(row(), row("other")), episodes(row("tt1234567")),
+            episodes(row("tt9999999:1:2")), episodes(row("tt1234567:1:3")), episodes(row("https://other.invalid/video")),
+            episodes(row(".")), episodes(row("..")),
+            episodes(row(season = -1)), episodes(row(number = 2.5)), episodes(row(number = "2")), episodes(row().put("id", 2)))) {
+            Details(detail(), donor).use { fixture ->
+                val result = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val actual = withTimeout(2_000) { result.await() }.getOrThrow()
+                assertEquals("Original", actual.description)
+                assertTrue(actual.videos.isEmpty())
+                assertTrue(actual.supplementalEpisodes.isEmpty())
+                assertEquals(actual, fixture.cached())
+            }
+        }
+    }
+
+    @Test fun noLiveScheduledOrUncertainYearPeerCanSupplyAnEpisodeRoute() = runBlocking {
+        val scheduled = JSONObject().put("hasScheduledVideos", true)
+        for ((first, peer) in listOf(
+            detail().put("behaviorHints", scheduled) to episodes(row()),
+            detail() to episodes(row()).put("behaviorHints", scheduled),
+            detail() to episodes(row().put("type", "SPORTS")),
+            detail() to episodes(row().put("isLive", true)),
+            detail() to episodes(row().put("released", "2999-04-01T07:00:00Z")),
+            detail() to episodes(row().put("released", "2999-04-01")),
+            detail() to episodes(row()).put("releaseInfo", "Unknown"),
+            detail() to episodes(row()).put("releaseInfo", " 2017–"),
+            detail() to episodes(row()).put("releaseInfo", "0000"),
+        )) {
+            Details(first, peer).use { fixture ->
+                val result = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val actual = result.await().getOrThrow()
+                assertTrue(actual.supplementalEpisodes.isEmpty())
+                assertEquals("Original", actual.description)
+            }
+        }
+    }
+
+    @Test fun exactMatchingSeriesCanUseALocalisedTitleWithoutYearEvidence() = runBlocking {
+        val peer = episodes(row().put("released", "2022-01-11")).put("name", "Other language")
+            .also { it.remove("releaseInfo") }
+        Details(detail(), peer).use { fixture ->
+            val result = async(Dispatchers.IO) { fixture.load() }
+            fixture.awaitFirst()
+            fixture.release.countDown()
+            val actual = result.await().getOrThrow()
+            assertEquals("First", actual.name)
+            assertEquals("tt1234567:1:2", actual.supplementalEpisodes.single().id)
+        }
+    }
+
+    @Test fun seriesGraceExpiresWithoutPublishingLatePeerOrStartingQueuedWork() = runBlocking {
+        Details(detail(), episodes(row()), count = 6).use { fixture ->
+            val result = async(Dispatchers.IO) { fixture.load() }
+            fixture.awaitFirst()
+            val actual = withTimeout(1_500) { result.await() }.getOrThrow()
+            assertTrue(actual.videos.isEmpty())
+            assertTrue(actual.supplementalEpisodes.isEmpty())
+            assertTrue(fixture.cancelled.await(1, TimeUnit.SECONDS))
+            fixture.release.countDown()
+            assertEquals(actual, fixture.cached())
+            assertEquals(2, fixture.calls.get())
+        }
+    }
+
+    @Test fun revokedKidsEvidenceAndOwnerChangeCannotPublishDelayedEpisodes() = runBlocking {
+        for (switchOwner in listOf(false, true)) {
+            Details(detail(), episodes(row()).put("blocked", !switchOwner)).use { fixture ->
+                val result = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                if (switchOwner) {
+                    for (profile in listOf("guest", "owner")) {
+                        fixture.session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", profile)))
+                    }
+                }
+                fixture.release.countDown()
+                assertTrue(withTimeout(2_000) { result.await() }.isFailure)
+                assertNull(fixture.cached())
+            }
+        }
+    }
+
+    @Test fun cancelledOrSupersededGraceCannotResurrectStaleDetails() = runBlocking {
+        for (replace in listOf(false, true)) {
+            Details(detail(), episodes(row())).use { fixture ->
+                val original = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                if (replace) {
+                    fixture.replacement = episodes(row("fresh", 2, 3))
+                    assertEquals("fresh", fixture.load().getOrThrow().videos.single().id)
+                    assertTrue(withTimeout(2_000) { original.await() }.isFailure)
+                } else original.cancelAndJoin()
+                assertTrue(fixture.cancelled.await(1, TimeUnit.SECONDS))
+                fixture.release.countDown()
+                if (replace) assertEquals("fresh", fixture.cached()!!.videos.single().id)
+                else assertNull(fixture.cached())
+            }
+        }
+    }
+
+    @Test fun lateFirstReceiptCannotSpendTheDetailWatchdogOnAnEpisodePeer() {
+        assertEquals(450L, episodePeerWaitMs(1_000, 0))
+        assertEquals(20L, episodePeerWaitMs(10_980, 0))
+        assertEquals(10L, episodePeerWaitMs(2_000, 440))
+        assertEquals(0L, episodePeerWaitMs(11_100, 0))
+        assertEquals(0L, episodePeerWaitMs(2_000, 500))
+    }
+
+    @Test fun ownerRevocationRemovesAlreadyReturnedEpisodeChoices() = runBlocking {
+        Details(detail(), episodes(row())).use { fixture ->
+            val result = async(Dispatchers.IO) { fixture.load() }
+            fixture.awaitFirst()
+            fixture.release.countDown()
+            val detail = result.await().getOrThrow()
+            assertEquals(1, detail.supplementalEpisodes.size)
+            for (profile in listOf("guest", "owner")) {
+                fixture.session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", profile)))
+            }
+            assertTrue(detail.supplementalEpisodes.isEmpty())
+            assertNull(fixture.cached())
+        }
+    }
+
+    @Test fun retiredMountCannotKeepOfferingItsRowsWhileItsSessionAwaitsDisposal() = runBlocking {
+        Details(detail(), episodes(row())).use { fixture ->
+            val result = async(Dispatchers.IO) { fixture.load() }
+            fixture.awaitFirst()
+            fixture.release.countDown()
+            val shown = result.await().getOrThrow()
+            assertEquals(1, shown.supplementalEpisodes.size)
+            com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
+            assertTrue(shown.supplementalEpisodes.isEmpty())
+        }
+    }
+
+    @Test fun moviesCompleteSeriesAndLastEmptyResponseHaveNoGraceWait() = runBlocking {
+        val film = detail().put("type", "movie")
+        for ((first, type, count) in listOf(Triple(film, MediaType.MOVIE, 2),
+            Triple(episodes(row()), MediaType.SERIES, 2), Triple(detail(), MediaType.SERIES, 1))) {
+            Details(first, null, count, kids = false).use { fixture ->
+                val actual = withTimeout(350) { fixture.repo.meta(type, "tt1234567") }.getOrThrow()
+                assertEquals(type, actual.type)
+                assertEquals(if (first.has("videos")) 1 else 0, actual.videos.size)
+            }
+        }
+    }
+
+    @Test fun explicitLookupRejectsAConflictingFreshPeerBeforePublishingAnySource() = runBlocking {
+        val embedded = JSONArray().put(JSONObject().put("url", "https://other.invalid/conflict"))
+        val conflict = episodes(row(number = 3).put("streams", embedded))
+        for (fresh in listOf(conflict, episodes(row()).put("releaseInfo", "2010"), episodes(row("other")))) {
+            Details(detail(), episodes(row())).use { fixture ->
+                val result = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val shown = result.await().getOrThrow()
+                val selected = shown.supplementalEpisodes.single()
+                fixture.replacement = episodes(row())
+                fixture.otherReplacement = fresh
+                var published = false
+                val failure = runCatching {
+                    fixture.repo.manualEpisodeStreams(shown, selected).collect { update ->
+                        if (update.groups.any { it.streams.isNotEmpty() }) published = true
+                    }
+                }.exceptionOrNull()
+                assertFalse("even an early direct row must wait for the identity checks", published)
+                assertTrue(failure is IllegalStateException)
+            }
+        }
+    }
+
+    @Test fun onlyAnExplicitFreshSelectionCanResolveAndKidsStillRequireIndependentEvidence() = runBlocking {
+        for (kids in listOf(false, true)) {
+            Details(detail(), episodes(row()), kids = kids).use { fixture ->
+                val result = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                fixture.release.countDown()
+                val shown = result.await().getOrThrow()
+                val selected = shown.supplementalEpisodes.single()
+                fixture.replacement = detail()
+                var pick: com.vortx.android.model.StreamSource? = null
+                val loaded = runCatching {
+                    fixture.repo.manualEpisodeStreams(shown, selected).collect { update ->
+                        update.groups.flatMap { it.streams }.firstOrNull()?.let { pick = it }
+                    }
+                }
+                if (kids) {
+                    assertTrue(loaded.isFailure)
+                    assertNull(pick)
+                } else {
+                    loaded.getOrThrow()
+                    val source = requireNotNull(pick)
+                    assertTrue(fixture.repo.resolveExplicitPick(source, selected.copy(episode = 3)).isFailure)
+                    val chosen = fixture.repo.resolveExplicitPick(source, selected).getOrThrow()
+                    assertEquals(selected.id, chosen.playbackContext?.videoId)
+                    assertNull(chosen.playbackContext?.episode)
+                }
+            }
+        }
+    }
+
+    private fun rowTransport(adjust: (JSONObject, JSONObject) -> Unit): VortxResourceTransport {
+        val base = Transport(emptySet(), 0)
+        return object : VortxResourceTransport by base {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                val output = JSONObject(base.load(requestJson, cancellation))
+                adjust(JSONObject(requestJson), output)
+                return output.toString()
+            }
+        }
+    }
+
+    private fun rowEntry(slot: Int, status: String, count: Int, ordinals: List<Int>) =
+        JSONObject().put("slot", slot).put("status", status).put("count", count)
+            .put("ordinals", JSONArray().also { array -> ordinals.forEach { array.put(it) } })
+
+    @Test fun `optional data never pushes a multibyte request above the native byte ceiling`() = runBlocking {
+        val base = Transport(emptySet(), 0)
+        val sizes = mutableListOf<Int>()
+        val reports = mutableListOf<Boolean>()
+        val transport = object : VortxResourceTransport by base {
+            override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                sizes += requestJson.toByteArray().size
+                reports += JSONObject(requestJson).has("streamRows")
+                return base.load(requestJson, cancellation)
+            }
+        }
+        VortxResourceBridge(transport).use { bridge ->
+            suspend fun padded(len: Int) {
+                val manifest = JSONObject().put("name", "é" + "x".repeat(len)).toString()
+                val page = bridge.load("test", stream, listOf(addon(0).copy(manifestJson = manifest)), observeStreamRows = true)
+                assertEquals("ready", page.groups.single().status)
+            }
+            padded(0)
+            val limit = 2 * 1024 * 1024
+            val remaining = limit - sizes.first()
+            padded(remaining)
+            padded(remaining + 1)
+            assertEquals(listOf(true, true, false), reports)
+            assertEquals(limit, sizes[1])
+            assertTrue(sizes[2] < limit)
+        }
+    }
+
+    @Test fun `only direct opted in stream requests carry fresh nonce and missing or replayed reports never retry`() = runBlocking {
+        val calls = AtomicInteger()
+        val seen = mutableListOf<String>()
+        val transport = rowTransport { input, output ->
+            calls.incrementAndGet()
+            val option = input.optJSONObject("streamRows") ?: return@rowTransport
+            assertEquals(1, option.getInt("version"))
+            assertEquals(2, option.length())
+            val nonce = option.getString("nonce")
+            assertTrue(nonce.matches(Regex("[0-9a-f]{32}")) && nonce.any { it != '0' })
+            seen += nonce
+            if (seen.size > 1) output.put("streamRows", option.put("nonce", seen[0])
+                .put("groups", JSONArray().put(rowEntry(0, "complete", 1, listOf(0)))))
+        }
+        val one = listOf(addon(0))
+        VortxResourceBridge(transport).use { bridge ->
+            bridge.load("test", stream, one)
+            bridge.load("test", meta, one, observeStreamRows = true)
+            bridge.load("test", stream, List(33, ::addon), observeStreamRows = true)
+        }
+        assertTrue(seen.isEmpty())
+        repeat(2) {
+            VortxResourceBridge(transport).use { bridge ->
+                val page = bridge.load("test", stream, one, observeStreamRows = true)
+                assertEquals(1L, page.generation)
+                assertNull(page.rowCounts)
+                assertEquals("ready", page.groups.single().status)
+            }
+        }
+        assertEquals(5, calls.get())
+        assertEquals(2, seen.distinct().size)
+    }
+
+    @Test fun `malformed legacy group is counted by original slot and never delivers recovered rows`() = runBlocking {
+        val transport = rowTransport { input, output ->
+            output.getJSONArray("groups").put(JSONObject().put("addonId", "p2").put("status", "error")
+                .put("error", JSONObject().put("code", "malformed")))
+            output.put("streamRows", input.getJSONObject("streamRows").put("groups", JSONArray()
+                .put(rowEntry(0, "complete", 1, listOf(0)))
+                .put(rowEntry(2, "partial", 100, (0..99).filter { it != 37 }))))
+        }
+        VortxResourceBridge(transport).use { bridge ->
+            val page = bridge.load("test", stream, List(3, ::addon), observeStreamRows = true)
+            assertTrue(page.groups.last().items(stream.resource).isEmpty())
+            assertEquals(NativeStreamRows.Counts(101, 100, mapOf("complete" to 1, "partial" to 1), 1), page.rowCounts)
+            assertEquals(page.rowCounts, NativeProviderResultBudget().admit(page).rowCounts)
+            assertNull(NativeProviderResultBudget(0).admit(page).rowCounts)
+            assertNull(page.copy(ownerId = "other").rowCounts)
+            assertNull(page.copy(requestId = "other").rowCounts)
+            assertNull(page.copy(generation = page.generation + 1).rowCounts)
+        }
+    }
+
+    @Test fun `invalid ordinal evidence cannot alter the accepted batch or count a stale target`() {
+        val addons = List(3, ::addon)
+        val nonce = "a".repeat(32)
+        val bad = VortxResourceGroup("p2", "error", null, "malformed")
+        fun read(entry: JSONObject, group: VortxResourceGroup = bad) = NativeStreamRows.read(
+            JSONObject().put("nonce", nonce).put("version", 1).put("groups", JSONArray().put(entry)),
+            nonce, addons, listOf(group), intArrayOf(0))
+        for (entry in listOf(
+            rowEntry(1, "partial", 3, listOf(0)), rowEntry(2, "partial", 3, listOf(1, 0)),
+            rowEntry(2, "partial", 3, listOf(1, 1)), rowEntry(2, "partial", 3, listOf(3)),
+            rowEntry(2, "complete", 2, listOf(0)), rowEntry(2, "partial", 257, listOf(0)),
+            rowEntry(2, "invalid", 1, listOf(0)), rowEntry(2, "partial", 2, listOf(0)).put("count", "2"),
+            rowEntry(2, "unknown", 0, emptyList()), rowEntry(2, "empty", 0, emptyList()).put("extra", 1),
+        )) assertNull(read(entry))
+        val empty = rowEntry(2, "empty", 0, emptyList())
+        assertNull(NativeStreamRows.read(JSONObject().put("version", 1).put("nonce", nonce)
+            .put("groups", JSONArray()), nonce, addons, emptyList(), IntArray(0)))
+        assertNull(read(empty))
+        assertNull(read(empty, bad.copy(status = "timeout", errorCode = "timeout")))
+        assertNull(read(empty, bad.copy(errorCode = "body_too_large")))
+        assertEquals(1, read(rowEntry(2, "invalid", 4, emptyList()))?.statuses?.get("invalid"))
+        assertEquals(1, read(rowEntry(2, "malformed", 0, emptyList()))?.statuses?.get("malformed"))
+        val pages = legs(5).map { leg -> page(leg).also {
+            it.rowCounts = NativeStreamRows.Counts(256, 256, mapOf("complete" to 1), 0)
+        } }
+        assertEquals(1024, NativeStreamRows.total(pages.take(4), stream, List(4, ::addon))?.rows)
+        assertNull(NativeStreamRows.total(pages, stream, List(5, ::addon)))
+        assertNull(NativeStreamRows.total(pages.take(3).reversed(), stream, addons))
+        assertNull(NativeStreamRows.total(pages.take(3), stream.copy(id = "other"), addons))
+        assertNull(NativeStreamRows.total(pages.take(2), stream, addons))
     }
 
     private fun open(transport: VortxResourceTransport) = VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner",
         NativeSearchBatchTest.Runtime(), NativeSearchBatchTest.Store(), transport, true)
     private class Transport(private val slow: Set<String>, enteredCount: Int, private val malformed: String? = null,
-                            private val slowMetadataOnly: Boolean = false) : VortxResourceTransport {
+                            private val holdFirstResource: String? = null) : VortxResourceTransport {
+        private val held = AtomicReference<VortxResourceCancellation?>()
+        val heldCancelled = CountDownLatch(1)
         val entered = CountDownLatch(enteredCount); val release = CountDownLatch(1); val cancelled = AtomicInteger(); val calls = AtomicInteger()
         val virtualClock = AtomicInteger(); val dispatched = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Int>>())
         val wires = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
         override fun makeCancellation() = object : VortxResourceCancellation {
             private var once = false
-            @Synchronized override fun cancel() { if (!once) { once = true; cancelled.incrementAndGet() } }
+            @Synchronized override fun cancel() {
+                if (once) return
+                once = true
+                cancelled.incrementAndGet()
+                if (held.get() === this) heldCancelled.countDown()
+            }
             override fun close() {}
         }
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request"); val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
             wires += input; calls.incrementAndGet(); dispatched += addon to virtualClock.get()
-            if (addon in slow && (!slowMetadataOnly || request.getString("resource") == "meta")) { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
+            if (addon in slow || (request.getString("resource") == holdFirstResource && held.compareAndSet(null, cancellation))) {
+                entered.countDown(); check(release.await(5, TimeUnit.SECONDS))
+            }
             val content = if (request.getString("resource") == "meta") JSONObject().put("meta", JSONObject()
                 .put("id", request.getString("id")).put("type", request.getString("type")).put("name", "Fixture")
                 .put("videos", JSONArray().put(JSONObject().put("id", "title:1:2").put("title", "Two").put("season", 1).put("episode", 2))))

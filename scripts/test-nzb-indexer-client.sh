@@ -35,6 +35,23 @@ run_check() {
 client_sources=(app/Tests/NZBIndexerClientTestStubs.swift app/SourcesShared/NZBIndexerModels.swift
   app/SourcesShared/NZBIndexerClient.swift app/SourcesShared/NZBIndexerConnectionTest.swift)
 
+# The real automatic search and the mounted settings page must retain the original viewer.
+bridge=app/SourcesShared/CoreBridge.swift
+client=app/SourcesShared/NZBIndexerClient.swift
+settings=app/SourcesShared/NZBIndexerSettingsView.swift
+grep -qF 'let activityScope = NZBIndexerActivity.permits(scope) ? scope : nil' "$bridge" &&
+  grep -qF 'scope: activityScope, revision: document.revision, isCurrent:' "$bridge" &&
+  grep -qF 'if let scope, outcome.didSearch {' "$client" &&
+  grep -qF 'results: outcome.releases.count, isCurrent: isCurrent' "$client" &&
+  grep -qF 'if let scope, !(error is CancellationError), (error as? URLError)?.code != .cancelled,' "$client" &&
+  grep -qF '(error as? Failure) != .invalidRequest' "$client" &&
+  grep -qF 'results: nil, isCurrent: isCurrent' "$client" &&
+  grep -qF '@ObservedObject private var profiles = ProfileStore.shared' "$settings" &&
+  grep -qF '@ObservedObject private var account = VortXSyncManager.shared' "$settings" &&
+  grep -qF 'let activityByID = activity.snapshot(scope: scope, revision: document.revision)' "$settings" &&
+  grep -qF 'if let counts = activityByID[indexer.id]' "$settings" ||
+  { echo 'FAIL: missing automatic indexer activity wiring' >&2; exit 1; }
+
 printf '%s\n' 'NZB indexer client: request builder, parser and secure store'
 nice -n 15 xcrun swiftc "${common_flags[@]}" -target "$host_arch-apple-macosx14.0" -sdk "$host_sdk" \
   "${client_sources[@]}" app/Tests/NZBIndexerClientTests.swift -o "$work_dir/client"
@@ -54,9 +71,10 @@ run_check 'the indexer transport checks' "$work_dir/session"
 # the saved key only for a blank field on the saved site, and only for the account and profile on screen), and
 # cancels a running test when the editor closes.
 editor=app/SourcesShared/NZBIndexerSettingsView.swift
-for needle in 'NZBIndexerConnectionTest.start(' 'profileCurrent: NZBIndexerStore.isCurrent(scope)' \
-  'savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope) }' \
-  'NZBIndexerConnectionTest.run(endpoint: address, apiKey: key)' '.onDisappear { testTask?.cancel() }' \
+for needle in 'NZBIndexerConnectionTest.start(' 'profileCurrent: NZBIndexerStore.isCurrent(scope, revision: revision)' \
+  'savedKey: { NZBIndexerStore.apiKey(for: config.id, scope: scope, expectedRevision: revision) }' \
+  'NZBIndexerConnectionTest.run(endpoint: address, apiKey: key, isCurrent:' '.onDisappear { testTask?.cancel() }' \
+  'NZBIndexerStore.isCurrent(scope, revision: revision) && draft == draftRevision' \
   'NZBIndexerConnectionTest.buttonTitle' 'NZBIndexerConnectionTest.spokenSummary(report)'; do
   if ! grep -qF -- "$needle" "$editor"; then printf 'FAIL: the indexer editor is missing: %s\n' "$needle" >&2; exit 1; fi
 done

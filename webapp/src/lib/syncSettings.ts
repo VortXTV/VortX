@@ -27,6 +27,8 @@ import {
   type SourceType,
 } from "./settings";
 
+import { BADGE_KEYS, badgeSettings } from "./sourceBadgeSettings";
+
 type Obj = Record<string, unknown>;
 
 const obj = (v: unknown): Obj => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : {});
@@ -83,6 +85,8 @@ export function settingsPatchFromDoc(doc: Obj): Partial<Settings> {
   const out: Partial<Settings> = {};
 
   // Appearance (top-level on the settings object).
+  const badges = badgeSettings(s);
+  for (const key of BADGE_KEYS) if (key in s) Object.assign(out, { [key]: badges[key] });
   const accent = str(s.accentID) ?? str(s.accent); // app uses accentID, dashboard uses accent
   if (accent && ACCENTS.some((a) => a.id === accent)) out.accentID = accent;
   const bg = oneOf<Background>(s.oled === true ? "oled" : s.oled === false ? "warm" : undefined, BACKGROUNDS);
@@ -148,6 +152,7 @@ export function settingsPatchFromDoc(doc: Obj): Partial<Settings> {
  *  doc.profileEdits.roster[main].settings (dashboard-compatible shape: `accent` + nested `playback`). */
 const SYNCED_PROFILE_SETTING_KEYS: readonly (keyof Settings)[] = [
   "accentID",
+  ...BADGE_KEYS,
   "background",
   "textScale",
   "audioLang",
@@ -189,6 +194,7 @@ export function mergeWebappSettingsPatchIntoProfile(
     next.accent = s.accentID;
     next.accentID = s.accentID;
   }
+  for (const key of BADGE_KEYS) if (changed.has(key)) next[key] = s[key];
   if (changed.has("background")) next.oled = s.background === "oled";
   if (changed.has("textScale")) next.textScale = s.textScale;
   if (changed.has("audioLang")) playback.audioLang = s.audioLang;

@@ -87,7 +87,10 @@ test("desktop changes the actual rounded bottom backplate without moving its con
 
 test("Crimson gets a player-only tint and non-Crimson profile selections pass through", () => {
     assert(manager.includes('accentID = UserDefaults.standard.string(forKey: Self.accentKey) ?? "vortx"'));
-    assert(manager.includes('var playerGlassUsesCrimson: Bool { accentID == "crimson" }'));
+    assert(manager.includes('var playerGlassUsesCrimson: Bool { imported == nil && accentID == "crimson" }'));
+    const tint = section(manager, "var playerGlassAccent: Color {", "/// Ink that sits ON the accent fill");
+    assert(tint.includes("if let imported { return imported.playerAccent }"));
+    assert(tint.indexOf("return imported.playerAccent") < tint.indexOf("return playerGlassUsesCrimson ?"));
     assert(manager.includes("playerGlassUsesCrimson ? themeRGB(0.706, 0.075, 0.208) : accent"));
     assert(manager.includes('AccentOption(id: "vortx",   label: "VortX",   base: themeRGB(0.851, 0.467, 0.024)'));
     assert(manager.includes('AccentOption(id: "crimson", label: "Crimson", base: themeRGB(0.886, 0.310, 0.357)'));

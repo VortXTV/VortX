@@ -42,7 +42,7 @@ import com.vortx.android.model.InstalledAddon
 import com.vortx.android.model.StoreAddon
 import com.vortx.android.ui.components.qrBitmap
 import com.vortx.android.ui.screens.AddonHealthIndicator
-import com.vortx.android.ui.screens.AddonPairingContent
+import com.vortx.android.ui.screens.AddonPairingSession
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
@@ -54,16 +54,16 @@ import com.vortx.android.ui.viewmodel.AddonStoreViewModel
 @Composable
 internal fun TvAddonPairingScreen(
     viewModel: AddonPairingViewModel,
+    viewerToken: Any?,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
     Column(modifier = modifier.fillMaxSize().padding(TvDimens.edge)) {
         TvAddonActionButton(label = "Back", onClick = onBack, modifier = Modifier.width(180.dp))
         Spacer(Modifier.size(VortXTheme.spacing.md))
-        AddonPairingContent(
-            state = state,
-            onRetry = viewModel::start,
+        AddonPairingSession(
+            viewModel = viewModel,
+            viewerToken = viewerToken,
             modifier = Modifier.fillMaxWidth().weight(1f),
         )
     }
@@ -79,6 +79,7 @@ internal fun TvAddonStoreScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    val viewer = viewModel.viewer.collectAsStateWithLifecycle().value
     val filtered by viewModel.filtered.collectAsStateWithLifecycle()
     val installed by viewModel.installed.collectAsStateWithLifecycle()
     val installing by viewModel.installing.collectAsStateWithLifecycle()
@@ -94,7 +95,8 @@ internal fun TvAddonStoreScreen(
             Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                 Text("Discover add-ons", style = VortXTheme.type.screenTitle)
                 Text(
-                    "Browse the community add-on collection and install with one click. Each shows whether it " +
+                    if (viewer?.canEdit != true) "Browse community add-ons and their current status."
+                    else "Browse the community add-on collection and install with one click. Each shows whether it " +
                         "is reachable right now.",
                     style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 )
@@ -119,7 +121,9 @@ internal fun TvAddonStoreScreen(
                             // its install confirms (isInstalled itself reads the same underlying state).
                             isInstalled = installed.let { viewModel.isInstalled(addon) },
                             isInstalling = addon.transportUrl in installing,
-                            onInstall = { viewModel.install(addon) },
+                            onInstall = if (viewer?.canEdit == true && viewer.isCurrent()) {
+                                { viewModel.install(addon, viewer) }
+                            } else null,
                         )
                     }
                 }
@@ -135,11 +139,12 @@ private fun TvStoreRow(
     health: AddonHealth,
     isInstalled: Boolean,
     isInstalling: Boolean,
-    onInstall: () -> Unit,
+    onInstall: (() -> Unit)?,
 ) {
     val colors = VortXTheme.colors
     Surface(
-        onClick = { if (!isInstalled) onInstall() },
+        enabled = onInstall != null && !isInstalled && !isInstalling,
+        onClick = { if (!isInstalled && !isInstalling) onInstall?.invoke() },
         modifier = Modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
@@ -173,6 +178,7 @@ private fun TvStoreRow(
             Text(
                 when {
                     isInstalled -> "Installed"
+                    onInstall == null -> ""
                     isInstalling -> "Installing…"
                     else -> "Install"
                 },

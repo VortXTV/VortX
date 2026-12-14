@@ -1,0 +1,120 @@
+import { paint, type CaptionLook, type captionEditor } from "./captionStyle";
+import { onSessionAuthority } from "./vault";
+import { onProfilesChange } from "./profiles";
+
+type Placement = Pick<VTTCue, "line" | "snapToLines" | "lineAlign">;
+
+function horizontal(cue: TextTrackCue): cue is VTTCue {
+  return "snapToLines" in cue && "line" in cue && !(cue as VTTCue).vertical && !(cue as VTTCue).region;
+}
+
+// Percentage lines are measured in the visible video. Leave room for two lines and both bars,
+// including when the picture is letterboxed. The browser lays out and wraps the actual text.
+function lineFor(video: HTMLVideoElement, stage: HTMLElement, style: CaptionLook): number {
+  const box = video.clientHeight || video.videoHeight || 720;
+  const picture = video.videoWidth && video.videoHeight && video.clientWidth && video.style.objectFit !== "fill" &&
+    video.style.objectFit !== "cover" ? Math.min(box, video.clientWidth * video.videoHeight / video.videoWidth) : box;
+  const inset = (box - picture) / 2;
+  const safe = (selector: string, fallback: number) =>
+    Math.max(5, 100 * ((stage.querySelector<HTMLElement>(selector)?.offsetHeight || fallback) + 8 - inset) / picture);
+  const top = Math.min(36, Math.ceil(safe(".pl-top", 70)));
+  const bottom = Math.max(top, Math.floor(100 - safe(".pl-bottom", 110) - 14 * style.subtitleScale));
+  return style.position === "top" ? top : style.position === "raised" ? Math.max(top, bottom - 17) : bottom;
+}
+
+/** Never disable a track or replace its text. Only borrow the placement of visible, horizontal
+ *  text cues while the viewer explicitly asks. Keep the originals for reset and source disposal. */
+export function mountCaptions(video: HTMLVideoElement, stage: HTMLElement, editor: ReturnType<typeof captionEditor>,
+  capabilityChanged: () => void) {
+  let borrowed: { cue: VTTCue; old: Placement } | null = null;
+  let disposed = false, updating = false, style = editor.look(), status = "";
+  let available = editor.current();
+  let track: TextTrack | undefined;
+  const remote = video.remote;
+  const external = () => remote?.state === "connected" || document.pictureInPictureElement === video ||
+    (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen;
+  function restore() {
+    if (!borrowed) return;
+    const { cue, old } = borrowed;
+    borrowed = null;
+    // Negative line numbers require snap-to-lines. Roll back every writable field even if another
+    // is read-only or the browser has already detached this cue.
+    for (const key of ["snapToLines", "line", "lineAlign"] as const) {
+      try {
+        if (cue[key] !== old[key]) Reflect.set(cue, key, old[key]);
+      } catch { /* A retired cue may reject the write. */ }
+    }
+  }
+  function position() {
+    if (disposed || updating) return;
+    updating = true;
+    let note = "";
+    try {
+      const active = track?.activeCues;
+      const candidate = active?.[0] ?? track?.cues?.[0];
+      if (!track || external()) note = "Preview only. Position is unavailable without a local text track.";
+      else if (active && active.length > 1) note = "Position is unavailable for simultaneous cues. Their original layout is kept.";
+      else if (!candidate || !horizontal(candidate)) note = "Position is available only for horizontal text cues.";
+      const cue = !note && style.position !== "auto" ? active?.[0] : null;
+      if (borrowed && borrowed.cue !== cue) restore();
+      if (cue && horizontal(cue)) {
+        const line = lineFor(video, stage, style);
+        borrowed ??= { cue, old: { line: cue.line, snapToLines: cue.snapToLines, lineAlign: cue.lineAlign } };
+        if (cue.snapToLines) cue.snapToLines = false;
+        if (cue.lineAlign && cue.lineAlign !== "start") cue.lineAlign = "start";
+        if (cue.line !== line) cue.line = line;
+        if (cue.line !== line || cue.snapToLines) throw Error();
+      }
+    } catch {
+      note = "Position is unavailable for this track.";
+      restore();
+    } finally { updating = false; }
+    if (status !== note) { status = note; capabilityChanged(); }
+  }
+  function positionIfCurrent() {
+    if (disposed || updating) return;
+    if (available && !editor.current()) refresh();
+    else position();
+  }
+  function refresh() {
+    if (disposed) return;
+    const wasAvailable = available;
+    available = editor.current();
+    style = editor.look();
+    for (const [key, value] of Object.entries(paint(style))) video.style?.setProperty?.(key, value);
+    const showing = Array.from(video.textTracks).filter(t => t.mode === "showing" && ["subtitles", "captions", "forced"].includes(t.kind));
+    const selected = showing.length === 1 ? showing[0] : undefined;
+    if (track !== selected) {
+      track?.removeEventListener?.("cuechange", positionIfCurrent);
+      track = selected;
+      track?.addEventListener?.("cuechange", positionIfCurrent);
+    }
+    position();
+    if (available !== wasAvailable) capabilityChanged();
+  }
+  const listeners: [EventTarget, string][] = [
+    // A malformed account update blocks the roster and announces only the add-on change.
+    [window, "vortx:profile-changed"], [window, "vortx:addons-changed"],
+    [video.textTracks, "change"], [video.textTracks, "addtrack"], [video.textTracks, "removetrack"],
+    [video, "loadedmetadata"], [video, "resize"], [video, "enterpictureinpicture"], [video, "leavepictureinpicture"],
+    [video, "webkitbeginfullscreen"], [video, "webkitendfullscreen"],
+  ];
+  if (remote) listeners.push([remote, "connect"], [remote, "disconnect"]);
+  for (const [target, event] of listeners) target.addEventListener?.(event, refresh);
+  const size = typeof ResizeObserver === "function" ? new ResizeObserver(positionIfCurrent) : null;
+  size?.observe(video);
+  const offProfile = onProfilesChange(refresh), offAccount = onSessionAuthority(refresh);
+  refresh();
+  return {
+    refresh, status: () => status,
+    dispose() {
+      disposed = true;
+      size?.disconnect();
+      offProfile();
+      offAccount();
+      track?.removeEventListener?.("cuechange", positionIfCurrent);
+      for (const [target, event] of listeners) target.removeEventListener?.(event, refresh);
+      restore();
+    },
+  };
+}

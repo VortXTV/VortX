@@ -41,6 +41,10 @@ struct SettingsView: View {
     // Per-tab bar visibility (#117): the four hideable tabs, one key each (TabBarPrefs). Home,
     // Add-ons, and Settings have no toggle so the app can never lose its anchor or this screen.
     @AppStorage(TabBarPrefs.hideLive) private var hideLiveTab = false
+    // Ambient screen (AmbientIdle): this television only, off until turned on.
+    @AppStorage(AmbientIdle.enabledKey) private var ambientEnabled = AmbientIdle.enabledDefault
+    @AppStorage(AmbientIdle.delayKey) private var ambientDelayMinutes = AmbientIdle.delayDefaultMinutes
+    @AppStorage(AmbientIdle.genericArtKey) private var ambientGenericArt = AmbientIdle.genericArtDefault
     @AppStorage(TabBarPrefs.hideDiscover) private var hideDiscoverTab = false
     @AppStorage(TabBarPrefs.hideLibrary) private var hideLibraryTab = false
     @AppStorage(TabBarPrefs.hideSearch) private var hideSearchTab = false
@@ -130,6 +134,7 @@ struct SettingsView: View {
     /// guard and the binge-boundary guard in TVPlayerView (and PlayerScreen, same key), so playback never
     /// pauses to ask and auto-advance always proceeds straight through. SAME key iOS/Mac binds.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
+    @AppStorage(BadSourceAutoRetrySetting.key) private var badSourceAutoRetry = BadSourceAutoRetrySetting.defaultEnabled
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
     /// Time label and Show clock: the time beside the progress bar (Total, Time left or Ends at) and the time of
     /// day on the player bar. Kept on this device under the same keys as iPhone, iPad, Mac, Android and the web
@@ -691,6 +696,10 @@ struct SettingsView: View {
                 Label("Seek bar style", systemImage: "slider.horizontal.below.rectangle")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            NavigationLink { HostedPreviewSettings() } label: {
+                Label("Your preview server", systemImage: "photo.on.rectangle")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
             choiceRow(String(localized: "Community scrub previews"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { communityTrickplay ? "1" : "0" }, set: { communityTrickplay = ($0 == "1") }))
             Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
@@ -707,6 +716,10 @@ struct SettingsView: View {
             choiceRow(String(localized: "Auto-add watched to Library"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { autoAddLibrary ? "1" : "0" }, set: { autoAddLibrary = ($0 == "1") }))
             Text("Adds a title to your Library once about a minute of it has played, so it is easy to find again.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            choiceRow(String(localized: "Automatically retry failed sources"), [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { badSourceAutoRetry ? "1" : "0" }, set: { badSourceAutoRetry = ($0 == "1") }))
+            Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             choiceRow(String(localized: "Still watching prompt"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { stillWatchingPromptEnabled ? "1" : "0" }, set: { stillWatchingPromptEnabled = ($0 == "1") }))
@@ -1067,6 +1080,8 @@ struct SettingsView: View {
 
             topShelfSettings
 
+            ambientSettings
+
             choiceRow(String(localized: "Collections on Home"), [("1", "Show"), ("0", "Hide")],
                       selection: Binding(get: { catalogPrefs.showCollectionsHome ? "1" : "0" }, set: { catalogPrefs.showCollectionsHome = ($0 == "1") }))
             choiceRow(String(localized: "Collections on Discover"), [("1", "Show"), ("0", "Hide")],
@@ -1162,6 +1177,25 @@ struct SettingsView: View {
             Button("Later", role: .cancel) {}
         } message: {
             Text("VortX needs to quit and reopen to display the app in the new language. Open it again from the Home Screen.")
+        }
+    }
+
+    /// Settings > Appearance > Ambient screen. All three choices stay on this Apple TV.
+    @ViewBuilder private var ambientSettings: some View {
+        choiceRow(String(localized: "Ambient screen"), [("1", String(localized: "On")), ("0", String(localized: "Off"))],
+                  selection: Binding(get: { ambientEnabled ? "1" : "0" }, set: { ambientEnabled = ($0 == "1") }))
+        Text("When VortX sits untouched, show your shows full screen, slowly drifting and dimming. Select on a show you are watching resumes it; any other button just closes it. After an hour the Apple TV screen saver or sleep takes over. Never during playback.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        if ambientEnabled {
+            choiceRow(String(localized: "Start ambient after"),
+                      AmbientIdle.delayChoices.map { (id: String($0), label: String(localized: "\($0) min")) },
+                      selection: Binding(get: { String(AmbientIdle.delayMinutes(stored: ambientDelayMinutes)) },
+                                         set: { ambientDelayMinutes = AmbientIdle.delayMinutes(stored: Int($0)) }))
+            choiceRow(String(localized: "Ambient artwork"),
+                      [("0", String(localized: "My shows")), ("1", String(localized: "Generic"))],
+                      selection: Binding(get: { ambientGenericArt ? "1" : "0" }, set: { ambientGenericArt = ($0 == "1") }))
+            Text("Generic shows only the time over a plain background, so nothing you watch appears on the screen. A Kids profile only ever shows its own shows.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
     }
 
@@ -1346,6 +1380,7 @@ struct SettingsView: View {
             Text("Max quality caps the resolution shown; Minimum quality hides sources below the floor. Sources with no stated resolution are kept unless the Stated quality chip is on.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
+            SourceBadgeSettings()
             // Compact source rows (#117): display-only (SAME vortx.streams.compactLabels key iOS/Mac binds).
             choiceRow(String(localized: "Compact source rows"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { compactStreamLabels ? "1" : "0" }, set: { compactStreamLabels = ($0 == "1") }))
@@ -1478,16 +1513,18 @@ struct SettingsView: View {
 
     private var subtitleSection: some View {
         section("Subtitle Style") {
+            SubtitleAppearanceSettings(base: .init(font: subFont, size: subSize, scale: SubtitleStyle.safeScale(subSizeScale),
+                                                     color: subColor, brightness: subBrightness, background: subBackground))
             choiceRow(String(localized: "Font"), SubtitleStyle.fonts.map { ($0.id, $0.label) }, selection: $subFont)
             choiceRow(String(localized: "Size"), SubtitleStyle.sizes.map { ($0.id, $0.label) }, selection: $subSize)
-            stepperRow(String(localized: "Fine size"), value: subSizeScale,
+            stepperRow(String(localized: "Fine size"), value: SubtitleStyle.safeScale(subSizeScale),
                        range: SubtitleStyle.sizeScaleRange,
                        onMinus: { adjustSubScale(-1) },
                        onPlus: { adjustSubScale(1) })
             choiceRow(String(localized: "Color"), SubtitleStyle.colors.map { ($0.id, $0.label) }, selection: $subColor)
             choiceRow(String(localized: "Brightness"), SubtitleStyle.brightnessLevels.map { ($0.id, $0.label) }, selection: $subBrightness)
             choiceRow("Background", SubtitleStyle.backgrounds.map { ($0.id, $0.label) }, selection: $subBackground)
-            Text("Styles the built-in player's subtitles. Pick which subtitle track to show from the player while watching.")
+            Text(SubtitleAppearanceActions.limits)
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
         }
     }
@@ -1627,7 +1664,7 @@ struct SettingsView: View {
     }
 
     private func adjustSubScale(_ direction: Int) {
-        let next = subSizeScale + Double(direction) * SubtitleStyle.sizeScaleStep
+        let next = SubtitleStyle.safeScale(subSizeScale) + Double(direction) * SubtitleStyle.sizeScaleStep
         let clamped = min(max(next, SubtitleStyle.sizeScaleRange.lowerBound), SubtitleStyle.sizeScaleRange.upperBound)
         subSizeScale = (clamped * 100).rounded() / 100
         ProfileStore.shared.capturePlayback()
@@ -1899,50 +1936,10 @@ private struct AccentCircle: View {
     }
 }
 
-/// One tapped Upcoming row, routed to its detail page. `metaId` is the meta (series / movie) catalog id.
-private struct TVUpcomingSelection: Identifiable {
-    let metaId: String
-    let type: String
-    var id: String { metaId + "|" + type }
-}
-
-/// The Settings "Upcoming" entry: a self-contained calendar of the next air / release dates of the user's
-/// library AND watchlisted titles. Owns its own `ReleaseCalendarModel` (so it is reachable without visiting
-/// Home) and refreshes it via `refreshUpcoming`, which folds the local watchlist (`LibraryAutoAdd`) in beside
-/// the library. A tapped row opens that title's `DetailView` in a sheet with its own NavigationStack, so the
-/// detail page keeps the navigation context its internal source / episode links need.
 struct TVUpcomingScreen: View {
-    @EnvironmentObject private var core: CoreBridge
-    @EnvironmentObject private var account: StremioAccount
     @StateObject private var releaseCalendar = ReleaseCalendarModel()
-    @State private var selected: TVUpcomingSelection?
 
     var body: some View {
-        UpcomingView(model: releaseCalendar) { id, type in
-            selected = TVUpcomingSelection(metaId: id, type: type)
-        }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        .onAppear { refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: LibraryAutoAdd.watchlistChangedNote)) { _ in refresh() }
-        .onChange(of: core.library?.catalog.count ?? 0) { refresh() }
-        .onChange(of: account.addons.count) { refresh() }
-        .sheet(item: $selected) { sel in
-            NavigationStack { DetailView(type: sel.type, id: sel.metaId) }
-        }
-    }
-
-    /// Derived exactly like the Home `refreshReleaseCalendar`: series / movie library ids + names / posters and
-    /// the `providesMeta` add-on bases, handed to `refreshUpcoming` (which adds the watchlisted-not-in-library titles).
-    private func refresh() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        UpcomingView(model: releaseCalendar)
     }
 }

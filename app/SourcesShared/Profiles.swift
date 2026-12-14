@@ -647,10 +647,20 @@ final class ProfileStore: ObservableObject {
     func removeNative(_ profile: UserProfile, target: PlaybackMutationTarget? = nil) async -> Bool {
         VortxNativeOwnAccountProducer.invalidate(slot: keychainAccount(for: profile))
         let captured = target ?? CoreBridge.shared.captureNativePlaybackTarget()
+        let badgeKey = Self.sourceBadgeOwnerPrefix + profile.id.uuidString
         do {
             try await CoreBridge.shared.deleteNativeProfile(profile.id, target: captured)
             // The deletion is acknowledged: the playback memory this device kept for the profile goes with it.
             DevicePlaybackMemory.purge(profileID: profile.id)
+            #if os(iOS) || os(macOS)
+            if case .native(let binding?) = captured {
+                DownloadSubtitleFile.removeProfile(profile.id, namespace: binding.credential.namespace,
+                                                   in: DownloadSubtitleFile.applicationSupport)
+            }
+            #endif
+            SourceBadgeChoice.store(nil, profile: badgeKey)
+            UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
+            LocalThemeFile.remove(viewerKey: badgeKey)
             nativeProfileError = nil; return true
         }
         catch { CoreBridge.shared.reportNativeProfileFailure("remove", error: error); nativeProfileError = "Couldn't remove this profile. Tap again to retry."; return false }
@@ -1284,10 +1294,10 @@ final class ProfileStore: ObservableObject {
 
     /// The editor captures its profile ID when its rows load. A queued drag/remote action after a
     /// profile switch is rejected before either the profile or account can be changed.
-    @MainActor func setAddonOrder(_ urls: [String], for profileID: UUID) {
+    @MainActor func setAddonOrder(_ urls: [String], for profileID: UUID, expectedGeneration: UUID? = nil) {
         guard var profile = active, profile.id == profileID else { return }
         if !activeSharesMainAddons {
-            CoreBridge.shared.reorderAddonsForActiveProfile(urls, profileID: profileID)
+            CoreBridge.shared.reorderAddonsForActiveProfile(urls, profileID: profileID, expectedGeneration: expectedGeneration)
             return
         }
         var preferences = addonPreferences(for: profile)
@@ -1938,6 +1948,7 @@ final class ProfileStore: ObservableObject {
         guard !deletedProfileIDs.contains(key) else { return }
         deletedProfileIDs.insert(key)
         saveDeletedTombstones()
+        removeDeletedSourceBadgeChoices()
     }
 
     /// Fold incoming tombstones (from another device's doc.vortx.deletedProfiles) into the local set,
@@ -1960,9 +1971,42 @@ final class ProfileStore: ObservableObject {
         return true
     }
 
+    static var sourceBadgeOwnerPrefix: String {
+        SourceBadgeChoice.ownerPrefix(CredentialScopeRegistry.shared.currentNamespace())
+    }
+
+    var sourceBadgeViewer: SourceBadgeViewer? {
+        guard let active else { return nil }
+        let owner = CredentialScopeRegistry.shared.ownerMark()
+        let sync = VortXSyncManager.shared
+        guard sync.accountRestoreState != .restoring, sync.accountRestoreState != .failed else { return nil }
+        switch owner.scope {
+        case .signedOutDevice:
+            guard !sync.isSignedIn, sync.account == nil else { return nil }
+        case .account(let id):
+            guard sync.isSignedIn, sync.account?.id == id.uuidString.lowercased() else { return nil }
+        }
+        return SourceBadgeViewer(profile: active.id.uuidString, prefix: SourceBadgeChoice.ownerPrefix(owner.scope.storageNamespace),
+                                 epoch: owner.epoch)
+    }
+
+    /// Older files can predate a confirmed deletion. An absent profile alone
+    /// is never a reason to discard its badge choices.
+    func removeDeletedSourceBadgeChoices() {
+        let restored = UserDefaults.standard.stringArray(forKey: Self.deletedKey) ?? []
+        let deleted = deletedProfileIDs.union(restored).filter { UUID(uuidString: $0) != UserProfile.ownerID }
+        let prefix = Self.sourceBadgeOwnerPrefix
+        SourceBadgeChoice.removeDeleted(deleted, prefix: prefix)
+        for id in deleted {
+            UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
+            LocalThemeFile.remove(viewerKey: prefix + id)
+        }
+    }
+
     /// Remove any live profile whose id is tombstoned (the owner is never tombstoned, so it is safe).
     /// touch: false so a prune driven by a sync-down never schedules a redundant push.
     private func pruneTombstonedProfiles() {
+        removeDeletedSourceBadgeChoices()
         let before = profiles
         profiles.removeAll { deletedProfileIDs.contains($0.id.uuidString) && !$0.isOwner }
         guard profiles != before else { return }

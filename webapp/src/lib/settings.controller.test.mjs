@@ -116,7 +116,10 @@ test("Settings shows a Game controller switch that names the buttons of the pad 
 
 test("a change in Settings repaints the page and puts focus back on the control that made it", () => {
   const calls = [];
-  const host = { id: "settings-host" };
+  const host = { id: "settings-host", querySelector(selector) {
+    assert.equal(selector, "#settings-search");
+    return { value: "" };
+  } };
   const mark = { tag: "BUTTON", data: [["action", "toggle-controller"]] };
   const rerender = Function("host", "renderSettings", "markFocus", "restoreFocus", viewSource([
     viewPart("function rerender(", "function clampScale("),

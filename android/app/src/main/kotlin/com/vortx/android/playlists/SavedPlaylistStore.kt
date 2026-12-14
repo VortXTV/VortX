@@ -666,7 +666,7 @@ internal class SavedPlaylistStore(
      */
     private fun captureQueueObservation(owner: ContinueWatchingOwner): QueueObservation? {
         val state = queue.state.value
-        if (!state.ready || state.owner != owner) return null
+        if (!state.ready || state.owner != owner || state.order.active) return null
         val items = try {
             state.entries.map { PlaybackQueueModel.catalogOnly(it.item) }
         } catch (_: Exception) {
@@ -679,7 +679,7 @@ internal class SavedPlaylistStore(
     private fun queueItemsIfCurrent(observed: QueueObservation): List<MetaItem>? {
         val current = queue.state.value
         return observed.items.takeIf {
-            current.ready && current.owner == observed.owner && current.revision == observed.revision
+            current.ready && !current.order.active && current.owner == observed.owner && current.revision == observed.revision
         }
     }
 

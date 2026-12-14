@@ -6,6 +6,9 @@ import SwiftUI
 final class ThemeManager: ObservableObject, @unchecked Sendable {
     static let shared = ThemeManager()
     let textScale = 1.0
+    var effectiveTextScale: Double { textScale }
+    var playerGlassAccent: Color { accent }
+    let playerGlassUsesCrimson = false
     var accent: Color { Color(.sRGB, red: 0.851, green: 0.467, blue: 0.024) }
     var accentBright: Color { Color(.sRGB, red: 0.961, green: 0.620, blue: 0.043) }
     var onAccent: Color { Color(.sRGB, red: 0.059, green: 0.051, blue: 0.039) }

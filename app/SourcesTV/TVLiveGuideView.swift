@@ -20,7 +20,7 @@ struct TVLiveGuideView: View {
         .padding(.horizontal, Theme.Space.screenEdge)
         .padding(.vertical, Theme.Space.lg)
         .background(Theme.Palette.canvas.ignoresSafeArea())
-        .navigationDestination(item: $opened) { channel in DetailView(type: channel.type, id: channel.id) }
+        .navigationDestination(item: $opened) { channel in LiveChannelPage(id: channel.id, type: channel.type) }
         .liveTVProfileBinding()
     }
 

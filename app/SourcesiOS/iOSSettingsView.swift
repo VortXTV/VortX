@@ -188,6 +188,7 @@ struct iOSSettingsView: View {
     /// guard and the binge-boundary guard in PlayerScreen (and TVPlayerView, same key), so playback never
     /// pauses to ask and auto-advance always proceeds straight through.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
+    @AppStorage(BadSourceAutoRetrySetting.key) private var badSourceAutoRetry = BadSourceAutoRetrySetting.defaultEnabled
     /// Time label, Show clock and Hold to speed up: kept on this device under the same keys as Apple TV, Android
     /// and the web (PlayerTimeLabel.swift).
     @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
@@ -204,6 +205,9 @@ struct iOSSettingsView: View {
     @AppStorage(DownloadManager.autoDeleteWatchedDefaultsKey) private var autoDeleteWatched = false
     /// Default player volume 0-100 (D5): the level a new playback starts at. The in-player volume slider
     /// writes this same key, so the last level persists; this picker sets it explicitly. Read by PlayerScreen.
+    #if os(iOS)
+    @AppStorage("vortx.player.verticalSwipes") private var verticalSwipes = false
+    #endif
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
     // Empty string == built-in libmpv player; otherwise an ExternalPlayer.Target id to auto-open in.
     @AppStorage(ExternalPlayer.defaultKey) private var defaultExternalPlayer = ""
@@ -224,6 +228,7 @@ struct iOSSettingsView: View {
     // Backup & Restore: carry local settings across the StremioX -> VortX move (see SettingsBackup).
     @State private var showBackupExporter = false
     @State private var showBackupImporter = false
+    @State private var badgeImportViewer: SourceBadgeViewer?
     @State private var backupDocument: BackupDocument?
     @State private var backupAlert: BackupAlert?
     // Library import/export: carry a profile's saved titles + watch progress to another device or
@@ -342,7 +347,8 @@ struct iOSSettingsView: View {
                     do {
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                        let count = try SettingsBackup.restore(from: try Data(contentsOf: url))
+                        let badgeOwner = badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer)
+                        let count = try SettingsBackup.restore(from: try Data(contentsOf: url), badgeOwnerPrefix: badgeOwner)
                         // The restore only wrote UserDefaults, which no live store observes (UserDefaults KVO
                         // does not fire for our dotted keys), so re-read the init-once caches here. Without it
                         // the restored theme / rails / catalog prefs / playlists stay invisible AND the stale
@@ -350,6 +356,9 @@ struct iOSSettingsView: View {
                         // The imported profile roster owns catalog order. Reload it before the flat
                         // discovery projections so a stale live profile cannot overwrite the restore.
                         ProfileStore.shared.reloadFromDefaults()
+                        if badgeOwner != nil, badgeOwner == badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer) {
+                            profiles.removeDeletedSourceBadgeChoices()
+                        }
                         SettingsBackup.reloadLiveStores()
                         backupAlert = BackupAlert(title: String(localized: "Restore Complete"),
                             message: "\(count) settings restored. Relaunch the app to apply everything.")
@@ -800,7 +809,7 @@ struct iOSSettingsView: View {
                 }
                 Button {
                     do {
-                        backupDocument = BackupDocument(data: try SettingsBackup.makeBackup())
+                        backupDocument = try BackupDocument.settings()
                         showBackupExporter = true
                     } catch {
                         backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
@@ -955,6 +964,7 @@ struct iOSSettingsView: View {
             }
             PushLink("Skip database key") { SkipKeysView() }
             PushLink("Seek bar style") { SeekBarStylePicker() }
+            PushLink("Your preview server") { HostedPreviewSettings() }
             Toggle("Community scrub previews", isOn: $communityTrickplay)
                 .tint(Theme.Palette.accent)
             Text("Share and reuse scrub-preview thumbnails across the community, so previews appear instantly without each device regenerating them. Only the generated thumbnails are shared, never any account data.")
@@ -979,11 +989,24 @@ struct iOSSettingsView: View {
                     Text(pct == 100 ? "Max (100%)" : "\(pct)%").tag(pct)
                 }
             }
+            #if os(iOS)
+            Toggle("Swipe to adjust brightness and volume", isOn: $verticalSwipes)
+                .tint(Theme.Palette.accent)
+            Text("Swipe up or down on the left for brightness or the right for player volume. Lift to apply. Brightness returns when you leave the player.")
+                .font(.caption).foregroundStyle(.secondary)
+            #elseif os(macOS)
+            Text("Hold H while watching to use the faster speed. Release it to return to your previous speed.")
+                .font(.caption).foregroundStyle(.secondary)
+            #endif
             // Auto-add a title to the Library once ~60s of it has played (D8). Default ON. The engine adds it
             // through the account library on the main profile; overlay profiles are skipped (never touch the
             // account library). A manual removal is remembered so a title is not force-re-added on replay.
             Toggle("Auto-add watched to Library", isOn: $autoAddLibrary)
                 .tint(Theme.Palette.accent)
+            Toggle("Automatically retry failed sources", isOn: $badSourceAutoRetry)
+                .tint(Theme.Palette.accent)
+            Text("Retry a failed load and try another eligible source if needed. Turn off to retry or choose a source yourself.")
+                .font(.caption).foregroundStyle(.secondary)
             Toggle("Still watching prompt", isOn: $stillWatchingPromptEnabled)
                 .tint(Theme.Palette.accent)
             Text("Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.")
@@ -1392,6 +1415,7 @@ struct iOSSettingsView: View {
             }
             Text("Hides sources whose file name matches the title or episode you opened less than this. Sources without a file name are kept, and a title never loses every source.")
                 .font(.footnote).foregroundStyle(.secondary)
+            SourceBadgeSettings()
             // Compact source rows (#117): display-only, hides the raw release-name line under each source
             // so a row reads as "2160p · Remux · DV · 12.4 GB" from the parsed badges + tags.
             Toggle("Compact source rows", isOn: $compactStreamLabels).tint(Theme.Palette.accent)
@@ -1989,6 +2013,7 @@ struct iOSSettingsView: View {
     @ViewBuilder private var appearanceSection: some View {
         Section {
             ContinueWatchingSettingsView()
+            BrowseAmbientSettings()
             Toggle("Quick view", isOn: $quickViewEnabled)
             Text("Open compact details before entering a full title page. Applies to catalog cards across Home and Discover.")
                 .font(.caption)
@@ -2032,16 +2057,23 @@ struct iOSSettingsView: View {
 
             // ThemeAccentPicker / ThemeBackgroundPicker are tvOS-only (declared in SourcesTV); on
             // iOS we bind native Pickers to the SAME ThemeManager state (accentID, oled).
+            PushLink {
+                LocalThemeSettings()
+            } label: {
+                LabeledContent("Theme file", value: theme.imported == nil ? String(localized: "Choose…") : String(localized: "In use"))
+            }
             Picker("Accent", selection: $theme.accentID) {
                 ForEach(ThemeManager.accents) { accent in
                     Text(accent.label).tag(accent.id)
                 }
             }
+            .disabled(theme.imported != nil)
             // Chips instead of the system segmented control, whose grey selection ignores the accent.
             LabeledContent("Background") {
                 VortXSegmented(options: [.init(value: false, title: "Warm"), .init(value: true, title: "OLED Black")],
                                selection: $theme.oled)
             }
+            .disabled(theme.imported != nil)
 
             Picker("Dolby Vision / HDR", selection: $hdrToneMapMode) {
                 Text("Auto").tag("auto")
@@ -2051,11 +2083,12 @@ struct iOSSettingsView: View {
 
             Toggle("Match Frame Rate", isOn: $matchFrameRate)
 
-            Stepper(value: $theme.textScale,
+            Stepper(value: theme.imported == nil ? $theme.textScale : .constant(theme.effectiveTextScale),
                     in: ThemeManager.textScaleRange,
                     step: ThemeManager.textScaleStep) {
-                Text("App text size  ·  \(Int((theme.textScale * 100).rounded()))%")
+                Text("App text size  ·  \(Int((theme.effectiveTextScale * 100).rounded()))%")
             }
+            .disabled(theme.imported != nil)
 
             LabeledContent("Performance") {
                 VortXSegmented(options: [.init(value: "auto", title: "Auto"), .init(value: "full", title: "Full"),
@@ -2212,6 +2245,8 @@ struct iOSSettingsView: View {
 
     @ViewBuilder private var subtitleSection: some View {
         Section {
+            SubtitleAppearanceSettings(base: .init(font: subFont, size: subSize, scale: SubtitleStyle.safeScale(subSizeScale),
+                                                     color: subColor, brightness: subBrightness, background: subBackground))
             // Per-Picker .tint + .id(accentID) so every value label repaints on accent change, not
             // just the first one in the section (see Audio & Subtitles note, #21 follow-up).
             Picker("Font", selection: $subFont) {
@@ -2225,7 +2260,7 @@ struct iOSSettingsView: View {
             Stepper(value: subSizeScaleBinding,
                     in: SubtitleStyle.sizeScaleRange,
                     step: SubtitleStyle.sizeScaleStep) {
-                Text("Fine size  ·  \(Int((subSizeScale * 100).rounded()))%")
+                Text("Fine size  ·  \(Int((SubtitleStyle.safeScale(subSizeScale) * 100).rounded()))%")
             }
             Picker("Color", selection: $subColor) {
                 ForEach(SubtitleStyle.colors, id: \.id) { Text($0.label).tag($0.id) }
@@ -2242,7 +2277,7 @@ struct iOSSettingsView: View {
         } header: {
             Text("Subtitle Style")
         } footer: {
-            Text("Styles the built-in player's subtitles. Pick which subtitle track to show from the player while watching.")
+            Text(SubtitleAppearanceActions.limits)
         }
     }
 
@@ -2250,7 +2285,7 @@ struct iOSSettingsView: View {
     /// profile. (The flat-key write alone wouldn't capture, since subSizeScale has no .onChange.)
     private var subSizeScaleBinding: Binding<Double> {
         Binding(
-            get: { subSizeScale },
+            get: { SubtitleStyle.safeScale(subSizeScale) },
             set: { next in
                 let clamped = min(max(next, SubtitleStyle.sizeScaleRange.lowerBound),
                                   SubtitleStyle.sizeScaleRange.upperBound)
@@ -2266,7 +2301,7 @@ struct iOSSettingsView: View {
         Section {
             Button {
                 do {
-                    backupDocument = BackupDocument(data: try SettingsBackup.makeBackup())
+                    backupDocument = try BackupDocument.settings()
                     showBackupExporter = true
                 } catch {
                     backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
@@ -2275,6 +2310,7 @@ struct iOSSettingsView: View {
                 Label("Create Backup", systemImage: "arrow.up.doc")
             }
             Button {
+                badgeImportViewer = profiles.sourceBadgeViewer
                 showBackupImporter = true
             } label: {
                 Label("Restore from Backup", systemImage: "arrow.down.doc")
@@ -2446,9 +2482,9 @@ private enum SettingsSearchSection: CaseIterable {
         case .stremioMirror: return ["mirror", "two-way sync", "add-ons", "library", "continue watching"]
         case .playback: return ["direct links only", "audio output", "video upscaling", "streaming cache",
                                 "player engine", "dolby vision", "mkv", "skip step", "auto-skip", "intro",
-                                "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
+                                "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews", "your preview server",
                                 "trickplay", "autoplay trailers", "trailer language", "default volume",
-                                "auto-add watched", "landscape", "background playback", "keep playing", "play in",
+                                "auto-add watched", "automatically retry failed sources", "landscape", "background playback", "keep playing", "play in",
                                 "external player", "still watching", "idle", "time label", "time left", "ends at",
                                 "clock", "hold to speed up", "hold speed"] + PlayerControllerCopy.searchTerms
         case .downloads:
@@ -2461,6 +2497,7 @@ private enum SettingsSearchSection: CaseIterable {
         case .notifications: return ["new episode alerts", "episode", "notification"]
         case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
+                               "badge style", "plain", "tinted", "badge colours",
                                "compact source rows", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "server log", "restart", "embedded", "node", "lan", "share",
@@ -2471,6 +2508,7 @@ private enum SettingsSearchSection: CaseIterable {
         case .appearance: return ["editorial home rows", "collections on home", "collections on discover",
                                   "refresh collections", "streaming services", "discover & region",
                                   "combine discover", "budget & box office", "spoiler", "blur", "poster style",
+                                  "theme file", "import theme",
                                   "hide poster labels", "accent", "background", "oled", "dolby vision", "hdr",
                                   "match frame rate", "frame rate", "judder", "24p", "refresh rate",
                                   "text size", "performance",
@@ -2538,12 +2576,24 @@ private enum MacSettingsCategory: String, CaseIterable, Identifiable {
 struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
     var data: Data
+    private var badgeOwner: CredentialScopeRegistry.OwnerMark?
     init(data: Data) { self.data = data }
+
+    @MainActor static func settings() throws -> BackupDocument {
+        let owner = CredentialScopeRegistry.shared.ownerMark()
+        let viewer = ProfileStore.shared.sourceBadgeViewer
+        var document = BackupDocument(data: try SettingsBackup.makeBackup(badgeOwnerPrefix: viewer?.prefix))
+        if viewer != nil { document.badgeOwner = owner }
+        return document
+    }
     init(configuration: ReadConfiguration) throws {
         data = configuration.file.regularFileContents ?? Data()
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        FileWrapper(regularFileWithContents: data)
+        if let badgeOwner, !CredentialScopeRegistry.shared.isSameOwner(badgeOwner) {
+            return FileWrapper(regularFileWithContents: try SettingsBackup.withoutSourceBadges(data))
+        }
+        return FileWrapper(regularFileWithContents: data)
     }
 }
 
@@ -2818,51 +2868,10 @@ enum NewEpisodeNotifications {
     }
 }
 
-/// One tapped Upcoming row, routed to its detail page. `id` is the meta (series / movie) catalog id.
-private struct iOSUpcomingSelection: Identifiable {
-    let metaId: String
-    let type: String
-    var id: String { metaId + "|" + type }
-}
-
-/// The Settings "Upcoming" entry: a self-contained calendar of the next air / release dates of the user's
-/// library AND watchlisted titles. Owns its own `ReleaseCalendarModel` (so it is reachable without visiting
-/// Home) and refreshes it via `refreshUpcoming`, which folds the local watchlist (`LibraryAutoAdd`) in beside
-/// the library. A tapped row opens that title's `iOSDetailView` as a sheet (the pushed calendar keeps its own
-/// context, so no dependency on the Settings navigation stack's path).
 private struct iOSUpcomingScreen: View {
-    @EnvironmentObject private var core: CoreBridge
-    @EnvironmentObject private var account: StremioAccount
     @StateObject private var releaseCalendar = ReleaseCalendarModel()
-    @State private var selected: iOSUpcomingSelection?
 
     var body: some View {
-        UpcomingView(model: releaseCalendar) { id, type in
-            selected = iOSUpcomingSelection(metaId: id, type: type)
-        }
-        .navigationTitle("Upcoming")
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        .onAppear { refresh() }
-        .onReceive(NotificationCenter.default.publisher(for: LibraryAutoAdd.watchlistChangedNote)) { _ in refresh() }
-        .onValueChange(of: core.library?.catalog.count ?? 0) { _ in refresh() }
-        .onValueChange(of: account.addons.count) { _ in refresh() }
-        .sheet(item: $selected) { sel in
-            NavigationStack { iOSDetailView(id: sel.metaId, type: sel.type, title: "") }
-        }
-    }
-
-    /// Derived exactly like the Home `refreshReleaseCalendar`: series / movie library ids + names / posters and
-    /// the `providesMeta` add-on bases, handed to `refreshUpcoming` (which adds the watchlisted-not-in-library titles).
-    private func refresh() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        UpcomingView(model: releaseCalendar)
     }
 }

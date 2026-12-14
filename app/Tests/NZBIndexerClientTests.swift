@@ -3,7 +3,7 @@
 import Foundation
 
 @main @MainActor private enum NZBIndexerClientTests {
-    static func main() throws {
+    static func main() async throws {
         let endpoint = URL(string: "https://api.nzbgeek.example/api")!
         let movie = NZBIndexerClient.Search(title: "A & B + C", imdbID: "tt123", season: nil, episode: nil, isSeries: false)
         let url = try require(NZBIndexerClient.requestURL(endpoint: endpoint, apiKey: "a&b=c", search: movie))
@@ -59,12 +59,33 @@ import Foundation
             do { _ = try NZBIndexerClient.parse(data: bomb.data(using: encoding)!); check(false, "UTF-16 DTD refused (\(encoding))") }
             catch { check(true, "UTF-16 DTD refused (\(encoding))") }
         }
-        let scope = NZBIndexerStore.captureScope()
         let config = NZBIndexerConfig(id: "one", name: "One", endpoint: endpoint.absoluteString)
+        try await checkModes(config, movie, series)
+        try await checkRequestOwnership(config, movie)
+        try await checkActivity(config, movie)
+        let scope = NZBIndexerStore.captureScope()
         check(NZBIndexerStore.save(config, apiKey: "secret", scope: scope)?.indexers.count == 1, "secure save")
         check(NZBIndexerStore.save(config, apiKey: "", scope: scope) != nil && NZBIndexerStore.apiKey(for: "one", scope: scope) == "secret", "blank edit retains key")
         let account = NZBIndexerStore.metadataAccount(scope)
         let before = Keychain.values[account]
+        var moved = config
+        moved.endpoint = "https://elsewhere.example/api"
+        check(NZBIndexerStore.save(moved, apiKey: "", scope: scope) == nil && Keychain.values[account] == before,
+              "an endpoint change never forwards a saved key to a different host")
+        CredentialScopeRegistry.shared.owner = .account(UUID())
+        let other = NZBIndexerStore.captureScope()
+        var manual = config
+        manual.searchPlan = NZBSearchPlan(mode: .title, support: .init(title: true))
+        let second = NZBIndexerConfig(id: "two", name: "Two", endpoint: "https://second.example/api")
+        check(NZBIndexerStore.save(manual, apiKey: "fixture", scope: other) != nil &&
+              NZBIndexerStore.save(second, apiKey: "fixture", scope: other) != nil &&
+              NZBIndexerStore.load(scope: other).indexers.map(\.searchPlan) == [manual.searchPlan, nil],
+              "two indexers retain independent search modes")
+        check(NZBIndexerStore.save(manual, apiKey: "", scope: scope) == nil && Keychain.values[account] == before,
+              "stale account cannot change search mode")
+        CredentialScopeRegistry.shared.owner = scope.capture.scope
+        check(NZBIndexerStore.load(scope: scope).indexers.map(\.searchPlan) == [nil],
+              "same indexer ID on a second account preserves original automatic search")
         ProfileStore.shared.activeID = UUID()
         check(NZBIndexerStore.save(config, apiKey: "changed", scope: scope) == nil && Keychain.values[account] == before, "profile-switch stale editor cannot write")
         check(NZBIndexerStore.apiKey(for: "one", scope: scope) == nil, "profile-switch stale search cannot read key")
@@ -83,6 +104,174 @@ import Foundation
         Keychain.failWrites = false
         check(NZBIndexerStore.remove(indexerID: "one", scope: fresh)?.indexers.isEmpty == true && NZBIndexerStore.apiKey(for: "one", scope: fresh) == nil, "remove metadata and key atomically")
         if failures > 0 { exit(1) }
+    }
+    static func checkActivity(_ config: NZBIndexerConfig, _ movie: NZBIndexerClient.Search) async throws {
+        let profiles = ProfileStore.shared
+        let sync = VortXSyncManager.shared
+        let scope = NZBIndexerStore.captureScope()
+        check(!NZBIndexerActivity.permits(scope), "an implicit owner cannot start activity capture")
+        profiles.activeID = UserProfile.ownerID
+        let account = NZBIndexerStore.metadataAccount(scope)
+        defer { Keychain.values.removeValue(forKey: account) }
+        _ = try require(NZBIndexerStore.save(config, apiKey: "fixture", scope: scope))
+        let other = NZBIndexerConfig(id: "two", name: config.name, endpoint: config.endpoint)
+        let revision = try require(NZBIndexerStore.save(other, apiKey: "fixture", scope: scope)).revision
+        let activity = NZBIndexerActivity.session
+        let current: @MainActor @Sendable () -> Bool = { NZBIndexerStore.isCurrent(scope, revision: revision) }
+        func counts() -> NZBIndexerActivity.Counts? {
+            activity.snapshot(scope: scope, revision: revision)[config.id]
+        }
+        let empty = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: movie) { _ in
+            Data("<rss><channel/></rss>".utf8)
+        }
+        check(empty.didSearch && empty.usedFallback, "an empty automatic fallback still completed a search")
+        activity.record(scope: scope, revision: revision, id: config.id, results: empty.releases.count, isCurrent: current)
+        activity.record(scope: scope, revision: revision, id: config.id, results: 3, isCurrent: current)
+        activity.record(scope: scope, revision: revision, id: config.id, results: nil, isCurrent: current)
+        activity.record(scope: scope, revision: revision, id: config.id, results: 8, isCurrent: { false })
+        let expected = NZBIndexerActivity.Counts(completed: 2, results: 3, failures: 1)
+        check(counts() == expected, "empty completions, results and failures are separate and stale work is ignored")
+        check(activity.snapshot(scope: scope, revision: revision)[other.id] == nil,
+              "same name and endpoint do not merge saved indexers")
+        check(NZBIndexerActivity().snapshot(scope: scope, revision: revision)[config.id] == nil,
+              "a new app session starts empty")
+        func hidden(_ message: String) {
+            check(counts() == nil && !NZBIndexerActivity.permits(scope), message)
+            activity.record(scope: scope, revision: revision, id: config.id, results: 9, isCurrent: current)
+        }
+        profiles.activeID = nil
+        hidden("losing the explicit owner hides totals despite the store fallback")
+        profiles.activeID = scope.profileID
+        profiles.profiles = []
+        hidden("a retired roster member cannot view or accrue totals")
+        profiles.profiles = [UserProfile(id: scope.profileID, isKids: true)]
+        hidden("Kids cannot view or accrue totals")
+        profiles.profiles[0].isKids = false
+        profiles.needsPicker = true
+        hidden("the profile picker hides totals")
+        profiles.needsPicker = false
+        profiles.pin = UUID()
+        hidden("a PIN challenge hides totals")
+        profiles.pin = nil
+        sync.accountRestoreState = .restoring
+        hidden("an account restore hides totals")
+        sync.accountRestoreState = .idle
+        sync.isSignedIn = true
+        hidden("a sign-in before credential rebind hides device totals")
+        sync.isSignedIn = false
+        profiles.activeID = UUID()
+        check(counts() == nil, "stale settings never reveal another profile's activity")
+        activity.record(scope: scope, revision: revision, id: config.id, results: 9, isCurrent: current)
+        ProfileStore.shared.activeID = scope.profileID
+        check(counts() == expected, "a completion for a retired profile cannot alter counts")
+        let changed = try require(NZBIndexerStore.save(config, apiKey: "new", scope: scope))
+        activity.record(scope: scope, revision: revision, id: config.id, results: 9, isCurrent: current)
+        check(counts() == nil && activity.snapshot(scope: scope, revision: changed.revision)[config.id] == nil,
+              "a key edit retires old counts and in-flight reports")
+        activity.record(scope: scope, revision: changed.revision, id: config.id, results: 2, isCurrent: { true })
+        CredentialScopeRegistry.shared.generation += 1
+        check(activity.snapshot(scope: scope, revision: changed.revision)[config.id] == nil &&
+              activity.snapshot(scope: NZBIndexerStore.captureScope(), revision: changed.revision)[config.id] == nil,
+              "rebinding the same account cannot reuse old activity")
+    }
+    static func checkRequestOwnership(_ initial: NZBIndexerConfig, _ movie: NZBIndexerClient.Search) async throws {
+        let scope = NZBIndexerStore.captureScope()
+        let account = NZBIndexerStore.metadataAccount(scope)
+        defer { Keychain.values.removeValue(forKey: account) }
+        for endpoint in ["https://replacement.example/api", "https://api.nzbgeek.example:8443/api",
+                         "https://api.nzbgeek.example/changed", initial.endpoint, nil] {
+            var config = initial
+            // A key-only replacement interrupts the normal automatic fallback. Others exercise Both.
+            if endpoint != initial.endpoint {
+                config.searchPlan = NZBSearchPlan(mode: .both, support: .init(title: true, movieID: true))
+            }
+            let saved = try require(NZBIndexerStore.save(config, apiKey: "fixture", scope: scope))
+            let replies = Replies()
+            let original = config
+            let current: @MainActor @Sendable () -> Bool = { NZBIndexerStore.isCurrent(scope, revision: saved.revision) }
+            for _ in 0..<2 {
+                do {
+                    _ = try await NZBIndexerClient.searchResponses(config: original, apiKey: "fixture", search: movie, isCurrent: current) { url in
+                        let body = try await replies.send(url)
+                        await MainActor.run {
+                            if let endpoint {
+                                var replacement = original
+                                replacement.endpoint = endpoint
+                                _ = NZBIndexerStore.save(replacement, apiKey: "replacement", scope: scope)
+                            } else { _ = NZBIndexerStore.remove(indexerID: original.id, scope: scope) }
+                        }
+                        return original.searchPlan == nil ? Data("<rss><channel/></rss>".utf8) : body
+                    }
+                    check(false, "changed indexer stops both requests")
+                } catch is CancellationError {}
+            }
+            let calls = await replies.calls
+            check(calls.count == 1, "revision check stops the second request and stale first requests")
+            check(NZBIndexerStore.apiKey(for: original.id, scope: scope, expectedRevision: saved.revision) == nil &&
+                  NZBIndexerStore.save(original, apiKey: "", scope: scope, expectedRevision: saved.revision) == nil &&
+                  NZBIndexerStore.remove(indexerID: original.id, scope: scope, expectedRevision: saved.revision) == nil,
+                  "stale editor cannot fetch, overwrite or delete the new key")
+        }
+    }
+    private actor Replies {
+        var calls: [[String: String]] = []
+        func send(_ url: URL) throws -> Data {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let params = Dictionary(uniqueKeysWithValues: query.filter { $0.name != "apikey" }.map { ($0.name, $0.value ?? "") })
+            calls.append(params)
+            let name = params["t"] == "search" ? "Extra" : "First"
+            return Data("""
+                <rss><channel>
+                <item><title>Shared.S02E07</title><enclosure url="https://index.example/shared"/></item>
+                <item><title>\(name).S02E07</title><enclosure url="https://index.example/\(name)"/></item>
+                <item><title>Wrong.S02E08</title><enclosure url="https://index.example/wrong"/></item>
+                </channel></rss>
+                """.utf8)
+        }
+    }
+    static func checkModes(_ initial: NZBIndexerConfig, _ movie: NZBIndexerClient.Search, _ series: NZBIndexerClient.Search) async throws {
+        let caps = try NZBIndexerClient.parseCaps(data: Data("""
+            <caps><searching><search available="yes" supportedParams="q"/>
+            <movie-search available="no" supportedParams="imdbid"/>
+            <tv-search available="yes" supportedParams=" IMDbID, Season, EP "/></searching></caps>
+            """.utf8))
+        let support = NZBSearchSupport(title: true, movieID: false, episodeID: true)
+        check(caps.support == support, "only declared search parameters allow overrides")
+        let mixed = try NZBIndexerClient.parseCaps(data: Data("""
+            <caps><extension><search available="yes" supportedParams="q"/></extension>
+            <searching><movie-search available="no"/><movie-search available="yes" supportedParams="imdbid"/>
+            </searching></caps>
+            """.utf8))
+        check(mixed.support == NZBSearchSupport(), "conflicting or nested extensions cannot grant an override")
+        let legacy = try JSONEncoder().encode(initial)
+        check(try JSONDecoder().decode(NZBIndexerConfig.self, from: legacy).searchPlan == nil, "legacy config remains automatic")
+        var config = initial
+        config.searchPlan = NZBSearchPlan(mode: .both, support: support)
+        let saved = try JSONEncoder().encode(config)
+        check(try JSONDecoder().decode(NZBIndexerConfig.self, from: saved) == config, "mode saved per indexer")
+        let replies = Replies()
+        let episode = NZBIndexerClient.Search(title: series.title, imdbID: "tt123", season: 2, episode: 7, isSeries: true)
+        let result = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode, send: { try await replies.send($0) })
+        check(result.didSearch && result.releases.map(\.title) == ["Shared.S02E07", "First.S02E07", "Extra.S02E07"], "both merges in ID order and checks the episode")
+        var calls = await replies.calls
+        check(calls.count == 2 && calls[0]["imdbid"] == "123" && calls[0]["q"] == nil && calls[0]["ep"] == "7", "ID-only episode request")
+        check(calls.last?["q"] == "Show S02E07" && calls.last?["imdbid"] == nil, "generic title request")
+        let interrupted = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: episode) { url in
+            if URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "q" }) == true {
+                throw NZBIndexerClient.Failure.transport
+            }
+            return try await Replies().send(url)
+        }
+        check(interrupted.releases.map(\.title) == ["Shared.S02E07", "First.S02E07"], "failed title request preserves valid ID results")
+        config.searchPlan = NZBSearchPlan(mode: .id, support: support)
+        for unsupported in [movie, series] {
+            let skipped = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: unsupported, send: { try await replies.send($0) })
+            check(!skipped.didSearch && skipped.releases.isEmpty, "skipped IDs and unsupported kinds are not searches")
+        }
+        config.searchPlan = NZBSearchPlan(mode: .title, support: support)
+        _ = try await NZBIndexerClient.searchResponses(config: config, apiKey: "fixture", search: movie, send: { try await replies.send($0) })
+        calls = await replies.calls
+        check(calls.count == 3 && calls.last?["t"] == "search" && calls.last?["imdbid"] == nil, "title mode issues exactly one supported query")
     }
     static var failures = 0
     static func check(_ condition: Bool, _ label: String) { if condition { print("PASS  \(label)") } else { failures += 1; print("FAIL  \(label)") } }

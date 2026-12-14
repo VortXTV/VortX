@@ -2,6 +2,8 @@ package com.vortx.android.engine
 
 import com.vortx.android.backup.BinaryPlist
 import com.vortx.android.backup.SettingsBackup
+import com.vortx.android.xperience.XperienceCollections
+import com.vortx.android.xperience.XperienceImportNamespace
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -23,6 +25,48 @@ class NativeHostDocumentTest {
     private fun failure(document: JSONObject, phrase: String) {
         val error = runCatching { NativeHostDocument.archive(document) }.exceptionOrNull()
         assertTrue("Expected '$phrase', got $error", error is IllegalArgumentException && error.message.orEmpty().contains(phrase))
+    }
+
+    @Test fun `imported collection titles survive preview and storage without exempting other strings`() {
+        val document = XperienceCollections.parse(
+            """[{"id":"c","title":"Imported","folders":[{"id":"f","title":"Imported","sources":[]}]}]""".toByteArray())
+        val edit = XperienceImportNamespace.append(document, "Saved")
+        fun payload() = JSONObject(OHJson.utf8(edit.value()))
+        fun account(field: String, value: Any = payload()): JSONObject {
+            val entry = JSONObject().put("actor", edit.namespace.toString()).put("clock", 1).put("value", value)
+            val profile = JSONObject().put("fields", JSONObject().put(field, entry))
+            return NativeHostPreferences.empty(VortxAccountScope("viewer.scope", edit.namespace.toString()))
+                .put("profiles", JSONObject().put("viewer", profile))
+        }
+
+        for (source in listOf(payload(), account(edit.field), JSONObject().put("nativeHostPreferences", account(edit.field)))) {
+            val result = NativeHostDocument.archive(source)
+            assertTrue(NativeHostPreferences.equal(source, result.getJSONObject("document")))
+            assertTrue(paths(result).isEmpty())
+        }
+        failure(account(edit.field + ".other"), "UTF-8")
+        failure(JSONObject().put("future", account(edit.field)), "UTF-8")
+        failure(JSONObject().put("future", JSONObject().put("nativeHostPreferences", account(edit.field))), "UTF-8")
+        failure(account(edit.field, payload().toString()), "UTF-8")
+        failure(account(edit.field, Base64.getEncoder().encodeToString(edit.value())), "UTF-8")
+        failure(account(edit.field).put("schemaVersion", java.math.BigDecimal("1.0000000000000001")), "UTF-8")
+        failure(payload().put("schemaVersion", java.math.BigDecimal("1.0000000000000001")), "UTF-8")
+        failure(JSONObject().put("collections", payload().getJSONArray("collections")), "UTF-8")
+        failure(payload().put("future", "Imported"), "UTF-8")
+        val foreign = payload()
+        foreign.getJSONArray("collections").getJSONObject(0).put("future", JSONObject().put("title", "Imported"))
+        failure(foreign, "UTF-8")
+        val secret = """{"password":"synthetic"}"""
+        val encoded = Base64.getEncoder().encodeToString(secret.toByteArray())
+        for (text in listOf(secret, encoded)) {
+            val value = payload()
+            value.getJSONArray("collections").getJSONObject(0).put("title", text)
+            assertEquals(listOf("/collections/0/title/password"), paths(NativeHostDocument.archive(value)))
+            assertThrows(IllegalArgumentException::class.java) { NativeHostDocument.requireCredentialFree(value) }
+        }
+        val malformed = payload()
+        malformed.getJSONArray("collections").getJSONObject(0).put("title", encoded + "!")
+        failure(malformed, "Malformed recognizable base64")
     }
 
     private fun addonSummary(name: String) = JSONObject()

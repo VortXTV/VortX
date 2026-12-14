@@ -28,13 +28,18 @@ struct DownloadQualityPickerView: View {
     /// "Download best" would pick and the list order is the fallback order.
     private var candidates: [CoreStream] {
         StreamRanking.rankedCandidates(request.groups, continuity: request.continuity,
-                                       pin: request.pin, debridCachedHashes: request.cachedHashes)
+                                       pin: request.pin, debridCachedHashes: request.providers.hashes)
+            .filter { $0.mediaServerPlaybackURL == nil }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().overlay(Theme.Palette.hairline)
+            if request.groups.contains(where: { $0.streams.contains { $0.mediaServerPlaybackURL != nil } }) {
+                Text("Personal server sources are playback only. Download permission could not be verified.")
+                    .font(Theme.Typography.label).padding(Theme.Space.md)
+            }
             if candidates.isEmpty {
                 emptyState
             } else {
@@ -82,6 +87,7 @@ struct DownloadQualityPickerView: View {
     private func sourceRow(_ stream: CoreStream, isRecommended: Bool) -> some View {
         Button {
             DownloadPickCoordinator.shared.startDownload(chosen: stream, rankedCandidates: candidates,
+                                                         providers: request.providers,
                                                          meta: request.meta, episode: request.episode, owner: request.owner)
             dismiss()
         } label: {
@@ -188,7 +194,7 @@ struct DownloadPickerRequest: Identifiable {
     /// An applicable source pin, applied to ranking exactly as the play path does.
     let pin: ResolvedPin?
     /// Account-confirmed cached-debrid infohashes, so cached sources rank ahead of uncached peers.
-    let cachedHashes: Set<String>
+    let providers: DebridProviderSnapshot
     /// Optional heading subtitle (e.g. an "S1E5" episode label); defaults to the title name.
     var subtitle: String?
     /// The account owner of the device when these sources were requested. Their addresses and headers were
@@ -196,14 +202,14 @@ struct DownloadPickerRequest: Identifiable {
     let owner: NativeDownloadOwner
 
     init(meta: PlaybackMeta, episode: DebridEpisode?, groups: [CoreStreamSourceGroup],
-         continuity: String?, pin: ResolvedPin?, cachedHashes: Set<String>, subtitle: String? = nil,
+         continuity: String?, pin: ResolvedPin?, providers: DebridProviderSnapshot, subtitle: String? = nil,
          owner: NativeDownloadOwner) {
         self.meta = meta
         self.episode = episode
         self.groups = groups
         self.continuity = continuity
         self.pin = pin
-        self.cachedHashes = cachedHashes
+        self.providers = providers
         self.subtitle = subtitle
         self.owner = owner
     }
@@ -234,6 +240,7 @@ final class DownloadPickCoordinator: ObservableObject {
     /// re-queue one. Present only while a chain has untried alternates; consumed as it drains.
     private struct Chain {
         let remaining: [CoreStream]
+        let providers: DebridProviderSnapshot
         let meta: PlaybackMeta
         let episode: DebridEpisode?
         let owner: NativeDownloadOwner
@@ -258,11 +265,13 @@ final class DownloadPickCoordinator: ObservableObject {
     /// retried against itself. `owner` is the account owner the candidates were listed for; once another
     /// owner took the device the tap starts nothing.
     func startDownload(chosen: CoreStream, rankedCandidates: [CoreStream],
+                       providers: DebridProviderSnapshot,
                        meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner) {
         guard owner.ownsDevice else { return }
-        let fallbacks = rankedCandidates.filter { !sameSource($0, chosen) }
+        guard chosen.mediaServerPlaybackURL == nil else { return }
+        let fallbacks = rankedCandidates.filter { $0.mediaServerPlaybackURL == nil && !sameSource($0, chosen) }
         Task { @MainActor [weak self] in
-            await self?.launch([chosen] + fallbacks, meta: meta, episode: episode, replacing: nil, owner: owner)
+            await self?.launch([chosen] + fallbacks, providers: providers, meta: meta, episode: episode, replacing: nil, owner: owner)
         }
     }
 
@@ -283,7 +292,7 @@ final class DownloadPickCoordinator: ObservableObject {
     /// unplayable head, a synchronous refusal (an HLS source a device can't save, a storage shortfall), or a
     /// later byte-transfer failure all advance to the next candidate; if nothing can be queued the original
     /// `.failed` row (if any) stands as the honest outcome.
-    private func launch(_ candidates: [CoreStream], meta: PlaybackMeta,
+    private func launch(_ candidates: [CoreStream], providers: DebridProviderSnapshot, meta: PlaybackMeta,
                         episode: DebridEpisode?, replacing failedID: UUID?, owner: NativeDownloadOwner,
                         requiresNativeOwner: Bool = false) async {
         var queue = candidates
@@ -297,12 +306,16 @@ final class DownloadPickCoordinator: ObservableObject {
                 type: meta.type, season: meta.season, episode: meta.episode,
                 videoID: meta.videoId
             )
+            let evidence = providers.evidence(for: head)
             let ref: DebridPlaybackRef?
             if isEpisode, head.url == nil, episode == nil {
                 ref = nil
             } else {
-                ref = await DebridCoordinator.shared.resolvedPlaybackRef(for: head, episode: episode)
+                ref = await DebridCoordinator.shared.resolvedPlaybackRef(
+                    for: head, episode: episode, providerEvidence: evidence,
+                    permitsProviderCreate: failedID == nil && queue.count == candidates.count - 1)
             }
+            guard ref != nil || evidence == nil else { continue }
             nativeOrigin = nativeOrigin || ref?.nativeUsenetLease != nil
             guard (!nativeOrigin || owner.isCurrent), owner.allows(head) else { ref?.nativeUsenetLease?.close(); return }
             let resolved = ref?.url
@@ -334,7 +347,7 @@ final class DownloadPickCoordinator: ObservableObject {
             }
             // Arm whatever ranked candidates remain as this download's automatic next-best swaps.
             if !queue.isEmpty {
-                chains[record.id] = Chain(remaining: queue, meta: meta, episode: episode, owner: owner,
+                chains[record.id] = Chain(remaining: queue, providers: providers, meta: meta, episode: episode, owner: owner,
                                          requiresNativeOwner: nativeOrigin)
             }
             return
@@ -359,7 +372,7 @@ final class DownloadPickCoordinator: ObservableObject {
                 Task { @MainActor [weak self] in
                     // An owner-retired native row must stay visible; no automatic successor-profile retry.
                     guard !chain.requiresNativeOwner || chain.owner.isCurrent else { return }
-                    await self?.launch(remaining, meta: meta, episode: episode, replacing: id, owner: chain.owner,
+                    await self?.launch(remaining, providers: chain.providers, meta: meta, episode: episode, replacing: id, owner: chain.owner,
                                        requiresNativeOwner: chain.requiresNativeOwner)
                 }
             case .completed:

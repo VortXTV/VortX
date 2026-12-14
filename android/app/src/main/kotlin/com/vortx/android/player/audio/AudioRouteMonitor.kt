@@ -20,6 +20,7 @@ import androidx.lifecycle.LifecycleOwner
  */
 class AudioRouteMonitor(
     context: Context,
+    private val onRouteInvalidated: () -> Unit = {},
     private val onRouteChanged: () -> Unit,
 ) : DefaultLifecycleObserver {
     private val appContext = context.applicationContext
@@ -72,6 +73,7 @@ class AudioRouteMonitor(
     /** Stops listening and cancels any pending coalesced transaction. Repeated calls are harmless. */
     fun stop() {
         if (!refreshGate.stop()) return
+        onRouteInvalidated()
         handler.removeCallbacks(notifyRouteChanged)
         if (callbackRegistered) runCatching { audioManager?.unregisterAudioDeviceCallback(deviceCallback) }
         if (receiverRegistered) runCatching { appContext.unregisterReceiver(noisyReceiver) }
@@ -81,6 +83,7 @@ class AudioRouteMonitor(
 
     private fun debounce(delayMs: Long = ROUTE_DEBOUNCE_MS) {
         if (!refreshGate.schedule()) return
+        if (delayMs > 0L) onRouteInvalidated()
         // WHY: one physical route switch emits several device events; apply policy once after they settle.
         handler.removeCallbacks(notifyRouteChanged)
         handler.postDelayed(notifyRouteChanged, delayMs)

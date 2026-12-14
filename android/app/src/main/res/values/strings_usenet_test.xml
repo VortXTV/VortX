@@ -1,5 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="usenet_mode_heading">Search mode</string>
+    <string name="usenet_mode_auto">Auto</string>
+    <string name="usenet_mode_id">IMDb ID only</string>
+    <string name="usenet_mode_title">Title only</string>
+    <string name="usenet_mode_both">Both</string>
+    <string name="usenet_mode_test">Auto uses the default search. Test the connection to unlock supported modes.</string>
+    <string name="usenet_mode_auto_hint">Try a movie or episode search first. Search by title if the indexer does not offer that search.</string>
+    <string name="usenet_mode_id_hint">Skip titles without a supported IMDb ID.</string>
+    <string name="usenet_mode_title_hint">Search by title once. Episodes include the season and episode number.</string>
+    <string name="usenet_mode_both_hint">Search by IMDb ID when supported and by title. Uses up to two searches.</string>
+    <string name="usenet_mode_movies">IMDb search is available for movies only.</string>
+    <string name="usenet_mode_episodes">IMDb search is available for episodes only.</string>
     <!-- Indexer Test button (NZB indexers editor, phone and TV). Word for word the same as Apple; the shared
          fixture scripts/fixtures/nzb-indexer-test-v1.json and NzbIndexerTestCopyTest keep them equal. -->
     <string name="usenet_test_button">Test connection</string>

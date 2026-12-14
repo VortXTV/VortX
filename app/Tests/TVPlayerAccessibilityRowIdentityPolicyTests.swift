@@ -72,6 +72,16 @@ let fallback = TVPlayerAccessibilityRowIdentityPolicy.restoredFocusIndex(
 )
 check.require(fallback == 0, "removed rows fall back to the caller's first selectable row")
 
+let sourceLoading = ["sources.status", "sources.close"]
+let sourcePartial = ["sources.status", "sources.audio", "sources.heading", "sources.stream.first"]
+let sourceSettled = ["sources.quality", "sources.audio", "sources.heading", "sources.stream.new", "sources.stream.first"]
+check.require(TVPlayerAccessibilityRowIdentityPolicy.restoredFocusIndex(
+    previousID: sourceLoading[1], identities: sourcePartial, fallback: 1) == 1,
+    "a missing Close row hands focus to Audio past the loading status")
+check.require(TVPlayerAccessibilityRowIdentityPolicy.restoredFocusIndex(
+    previousID: sourcePartial[3], identities: sourceSettled, fallback: 0) == 4,
+    "a late source and Quality control preserve the selected stream as the status disappears")
+
 if check.failures > 0 {
     print("TV player accessibility row identity policy failed: \(check.failures)")
     exit(1)

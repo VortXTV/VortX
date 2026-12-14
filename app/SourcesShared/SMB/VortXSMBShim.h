@@ -1,4 +1,5 @@
 #ifndef VORTX_SMB_SHIM_H
+#include <sys/types.h>
 #define VORTX_SMB_SHIM_H
 
 // The few libsmbclient calls VortX's network-share browser makes, declared here rather than imported.
@@ -30,6 +31,19 @@ typedef void (*smbc_get_auth_data_with_context_fn)(SMBCCTX *c,
                                                    char *wg, int wglen,
                                                    char *un, int unlen,
                                                    char *pw, int pwlen);
+typedef SMBCFILE * (*smbc_open_fn)(SMBCCTX *c,
+                                   const char *fname,
+                                   int flags,
+                                   mode_t mode);
+typedef ssize_t (*smbc_read_fn)(SMBCCTX *c,
+                                SMBCFILE *file,
+                                void *buf,
+                                size_t count);
+typedef int (*smbc_close_fn)(SMBCCTX *c,
+                             SMBCFILE *file);
+smbc_open_fn smbc_getFunctionOpen(SMBCCTX *c);
+smbc_read_fn smbc_getFunctionRead(SMBCCTX *c);
+smbc_close_fn smbc_getFunctionClose(SMBCCTX *c);
 typedef SMBCFILE * (*smbc_opendir_fn)(SMBCCTX *c,
                                       const char *fname);
 typedef int (*smbc_closedir_fn)(SMBCCTX *c,

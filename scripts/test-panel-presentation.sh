@@ -34,6 +34,16 @@ const addonSurface = block(addons, 'private struct AddonSurfaceModifier:')
   .replace('private struct ', 'struct ');
 const addonView = block(addons, 'struct AddonsView: View {');
 const addonBody = block(addonView, 'var body: some View {');
+const signedOut = block(addonBody, 'if !(account.isSignedIn || vortxSync.isSignedIn)');
+if (!/Button\s*\{\s*showSignIn = true\s*\}\s*label:\s*\{\s*Label\("Sign In",/.test(signedOut) ||
+    signedOut.includes('installSection') || !addonBody.includes('if profiles.activeSharesMainAddons')) {
+  throw new Error('The signed-out Add-ons panel needs a sign-in action, without install controls');
+}
+// A successful sign-in replaces the hint before the recovery acknowledgement can be dismissed.
+const presentations = addonBody.slice(addonBody.indexOf('.background(Theme.Palette.canvas'));
+if (!/#if os\(tvOS\)\s*\.fullScreenCover\(isPresented: \$showSignIn\)\s*\{\s*LoginView\(account: account\)\s*\}\s*#else\s*\.sheet\(isPresented: \$showSignIn\)\s*\{\s*iOSSignInView\(\)\s*\}\s*#endif/.test(presentations)) {
+  throw new Error('The shared panel must host the existing sign-in flow outside its signed-out content');
+}
 const settingsTypography = block(settings, 'private struct MacSettingsTypography:')
   .replace('private struct ', 'struct ');
 const macShell = block(settings, 'private var macSettingsShell: some View {');
@@ -49,8 +59,11 @@ writeFileSync(`${dir}/ProductionPanelPresentation.swift`, `import SwiftUI
 final class ThemeManager: ObservableObject, @unchecked Sendable {
   static let shared = ThemeManager()
   let textScale = 1.0
+  var effectiveTextScale: Double { textScale }
   let accent = Color(.sRGB, red: 0.851, green: 0.467, blue: 0.024)
   let accentBright = Color(.sRGB, red: 0.961, green: 0.620, blue: 0.043)
+  var playerGlassAccent: Color { accent }
+  let playerGlassUsesCrimson = false
   let onAccent = Color(.sRGB, red: 0.059, green: 0.051, blue: 0.039)
   let canvas = Color.black
   let surface1 = Color(.sRGB, red: 0.055, green: 0.055, blue: 0.057)
@@ -60,6 +73,7 @@ final class ThemeManager: ObservableObject, @unchecked Sendable {
   let glassVeil = Color(.sRGB, red: 0.265, green: 0.265, blue: 0.265)
 }
 enum Theme { ${palette} }
+${block(theme, '@propertyWrapper\nstruct GlassDeviceTier: DynamicProperty')}
 ${addonColumn}
 ${addonSurface}
 ${settingsTypography}

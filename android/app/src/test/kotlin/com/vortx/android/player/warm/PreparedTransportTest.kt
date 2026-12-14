@@ -173,7 +173,43 @@ class PreparedTransportTest {
     }
 
     @Test
-    fun `the probe sends the player identity on every hop and records the redirect capture`() {
+    fun `a direct partial response is bounded and its query stays out of diagnostics`() {
+        val ranges = mutableListOf<String?>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/direct") { exchange ->
+            synchronized(ranges) { ranges.add(exchange.requestHeaders.getFirst("Range")) }
+            exchange.responseHeaders.add("Content-Type", "video/x-matroska")
+            // Send more than requested to verify the read cap independently of the Range header.
+            exchange.responseHeaders.add("Content-Range", "bytes 0-7/4096")
+            exchange.sendResponseHeaders(206, 8)
+            exchange.responseBody.use { it.write(ByteArray(8)) }
+        }
+        server.start()
+        try {
+            val url = "http://127.0.0.1:${server.address.port}/direct?token=fixture-private"
+            val receipt = PreparedTransportProbe.probe(url, userAgent = "PlayerIdentity", limitBytes = 4, timeoutMs = 5_000)
+            assertEquals("bytes=0-3", synchronized(ranges) { ranges.single() })
+            assertEquals(206, receipt.statusCode)
+            assertTrue(receipt.hops.isEmpty())
+            assertEquals(url, receipt.finalUrl)
+            assertEquals("video/x-matroska", receipt.contentType)
+            assertEquals(4_096L, receipt.totalLength)
+            assertEquals(4L, receipt.byteCount)
+            assertEquals("ok", receipt.outcome)
+            val fields = receipt.logFields()
+            assertTrue(fields, fields.startsWith("status=206 hops=0 host=127.0.0.1 ttfbMs="))
+            assertTrue(fields, fields.endsWith("bytes=4 total=4096 type=video/x-matroska outcome=ok"))
+            assertFalse(fields.contains("/direct"))
+            assertFalse(fields.contains("token"))
+            assertFalse(fields.contains("fixture-private"))
+            assertEquals(fields, receipt.toString())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `a prepared probe refuses the first redirect without contacting its target`() {
         val loopback = InetAddress.getLoopbackAddress()
         val seen = mutableListOf<Map<String, String>>()
         val target = HttpServer.create(InetSocketAddress(loopback, 0), 0)
@@ -189,6 +225,9 @@ class PreparedTransportTest {
         target.start()
         val origin = HttpServer.create(InetSocketAddress(loopback, 0), 0)
         origin.createContext("/src") { exchange ->
+            synchronized(seen) {
+                seen += exchange.requestHeaders.mapKeys { it.key.lowercase() }.mapValues { it.value.joinToString(",") }
+            }
             exchange.responseHeaders.add("Location", "http://localhost:${target.address.port}/media?token=secret")
             exchange.sendResponseHeaders(302, -1)
             exchange.close()
@@ -198,18 +237,11 @@ class PreparedTransportTest {
             val receipt = PreparedTransportProbe.probe(
                 "http://127.0.0.1:${origin.address.port}/src", userAgent = "Mozilla/5.0 PlayerIdentity",
                 limitBytes = 1 shl 20, timeoutMs = 5_000)
-            assertEquals(listOf(TransportReceipt.Hop(302, "127.0.0.1", "localhost")), receipt.hops)
-            assertEquals("http://localhost:${target.address.port}/media?token=secret", receipt.finalUrl)
-            assertEquals(206, receipt.statusCode)
-            assertEquals(4L, receipt.totalLength)
-            assertEquals("video/x-matroska", receipt.contentType)
-            assertEquals(4L, receipt.byteCount)
-            assertEquals("ok", receipt.outcome)
-            val fields = receipt.logFields()
-            assertTrue(fields, fields.startsWith("status=206 hops=1 host=localhost ttfbMs="))
-            assertTrue(fields, fields.endsWith("bytes=4 total=4 type=video/x-matroska outcome=ok"))
-            assertFalse(fields.contains("token"))
-            assertEquals(fields, receipt.toString())
+            assertEquals(302, receipt.statusCode)
+            assertTrue(receipt.hops.isEmpty())
+            assertEquals("redirect", receipt.outcome)
+            assertEquals(0L, receipt.byteCount)
+            assertFalse(receipt.logFields().contains("token"))
             val request = synchronized(seen) { seen.single() }
             assertEquals("Mozilla/5.0 PlayerIdentity", request["user-agent"])
             assertEquals("bytes=0-1048575", request["range"])

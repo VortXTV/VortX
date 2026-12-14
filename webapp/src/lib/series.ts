@@ -1,12 +1,69 @@
 import type { MetaItem, Video } from "./types";
+import { isLiveType } from "./liveGuide";
+import { MAX_EPISODE, MAX_SEASON } from "./vortxLink";
 
 // Series helpers, a direct port of the earlier desktop UI's season/episode handling (which itself
 // mirrors DetailView.swift's CoreSeasonedEpisodes). A series shows a season selector + episode list;
 // a movie shows streams directly.
 
-/** A series shows the season selector + episode list; a movie shows streams directly. */
-export function isSeries(type: string, meta: MetaItem | undefined): boolean {
-  return type === "series" && !!meta?.videos && meta.videos.length > 0;
+/** A series with no listed episodes still needs an episode before it can play. */
+export function isSeries(type: string): boolean {
+  return type === "series";
+}
+
+/** A programme schedule is not another inventory of this series. */
+export function isSchedule(item: { type?: unknown; isLive?: unknown; live?: unknown;
+  behaviorHints?: { hasScheduledVideos?: unknown; isLive?: unknown } }): boolean {
+  return (typeof item.type === "string" && isLiveType(item.type)) || !!item.isLive || !!item.live ||
+    !!item.behaviorHints?.hasScheduledVideos || !!item.behaviorHints?.isLive;
+}
+
+export function matchesSeries(original: MetaItem, other: MetaItem): boolean {
+  if (other.type !== "series" || other.id !== original.id || isSchedule(other)) return false;
+  const first = original.releaseInfo?.trim(), second = other.releaseInfo?.trim();
+  if (!first || !second) return true;
+  const year = (s: string) => Number(/^(\d{4})(?!\d)/.exec(s)?.[1]);
+  return year(first) > 0 && year(first) === year(second);
+}
+
+/** Project just the episode identity and display fields. A second listing is never a source of streams. */
+export function seriesEpisodes(seriesId: string, videos: unknown, source: "original" | "alternate",
+  liveEpisodes?: WeakSet<Video>): Video[] {
+  if (!Array.isArray(videos)) return [];
+  const episodes: Video[] = [];
+  const ids = new Map<string, number>(), numbers = new Map<string, number>();
+  for (const row of videos) {
+    if (!row || typeof row !== "object") continue;
+    const { id, season, episode } = row;
+    if (typeof id !== "string" || !id || id === seriesId || id.trim() !== id ||
+        /[\u0000-\u001f\u007f\ud800-\udfff]|:\/\//u.test(id)) continue;
+    // Even a malformed duplicate makes a previously usable id unsafe to route.
+    ids.set(id, (ids.get(id) ?? 0) + 1);
+    if (season !== undefined && (!Number.isInteger(season) || season < 0 || season > MAX_SEASON)) continue;
+    if (episode !== undefined && (!Number.isInteger(episode) || episode < 1 || episode > MAX_EPISODE)) continue;
+    const complete = season !== undefined && episode !== undefined;
+    if (!complete && (source === "alternate" || (season === undefined && episode === undefined))) continue;
+    const number = `${season}:${episode}`;
+    if (complete) numbers.set(number, (numbers.get(number) ?? 0) + 1);
+    // An opaque episode id is fine. A second add-on's known title id is not an episode handle.
+    const named = /^(?:(?:imdb:)?tt\d+|tmdb:(?:(?:movie|tv|series|show):)?\d+|(?:kitsu|anilist|mal|anidb):\d+)(?::(.*))?$/i.exec(id);
+    if (named && (source === "alternate" || (complete && /^\d+:\d+$/.test(named[1]))) && id !== `${seriesId}:${number}`) continue;
+    if (source === "alternate") {
+      if (/[\\/?#]|^magnet:/i.test(id)) continue;
+      if (isSchedule(row) || (typeof row.released === "string" && Date.parse(row.released) > Date.now())) continue;
+    }
+    const video: Video = { id, season, episode };
+    // Keep a live marker on this exact projected episode without adding fields to saved metadata.
+    if (source === "original" && isSchedule(row)) liveEpisodes?.add(video);
+    for (const key of ["title", "name", "released", "overview", "description"] as const) {
+      if (typeof row[key] === "string") video[key] = row[key];
+    }
+    if (source === "original" && typeof row.thumbnail === "string") video.thumbnail = row.thumbnail;
+    episodes.push(video);
+  }
+  // Keep unaffected neighbours, but never guess a link target from conflicting rows.
+  return episodes.filter(v => ids.get(v.id) === 1 &&
+    (v.season === undefined || v.episode === undefined || numbers.get(`${v.season}:${v.episode}`) === 1));
 }
 
 /** Videos sorted season-then-episode-then-id, the canonical episode order. */

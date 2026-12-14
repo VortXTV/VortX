@@ -12,6 +12,95 @@ extension LiveGuideChannel {
     }
 }
 
+/// Changes stay on the Live tab's original navigation stack, including when the
+/// player itself is presented by a separate window. Each station gets fresh detail state.
+struct LiveChannelPage: View {
+    let id: String
+    let type: String
+    var title: String = ""
+    var backdrop: String? = nil
+    var logo: String? = nil
+    @State private var replacement: LiveGuideChannel?
+
+    var body: some View {
+        let currentID = replacement?.id ?? id
+        let currentType = replacement?.type ?? type
+        Group {
+            #if os(tvOS)
+            DetailView(type: currentType, id: currentID)
+            #else
+            iOSDetailView(id: currentID, type: currentType, title: replacement?.name ?? title,
+                          seedBackdrop: replacement == nil ? backdrop : nil,
+                          seedLogo: replacement == nil ? logo : replacement?.logo)
+            #endif
+        }
+        .id(LiveChannelKey.make(type: currentType, id: currentID))
+        .environment(\.liveChannelPage, LiveChannelDestination(type: currentType, id: currentID, selection: $replacement))
+    }
+}
+
+private enum LiveChannelPageKey: EnvironmentKey {
+    static var defaultValue: LiveChannelDestination? { nil }
+}
+
+extension EnvironmentValues {
+    var liveChannelPage: LiveChannelDestination? {
+        get { self[LiveChannelPageKey.self] }
+        set { self[LiveChannelPageKey.self] = newValue }
+    }
+}
+
+struct LiveChannelDestination {
+    let type: String
+    let id: String
+    let selection: Binding<LiveGuideChannel?>
+
+    @MainActor func navigation(type: String, id: String) -> LiveChannelNavigation? {
+        guard type == self.type, id == self.id else { return nil }
+        let core = CoreBridge.shared
+        let owner = PlaybackMutationTarget.capture(core: core)
+        guard let registry = core.nativeRegistryBinding,
+              let viewer = ProfileStore.shared.activeID, registry.profileID == viewer.uuidString,
+              ProfileStore.shared.active?.isKids == false, !ProfileStore.shared.needsPicker,
+              owner.stillOwnsCurrentContext(core: core),
+              let steps = LiveGuidePolicy.channelSteps(in: LiveGuideChannel.channels(from: core.liveBoardRows),
+                                                      type: type, id: id) else { return nil }
+        let navigation = LiveChannelNavigation(steps: steps, registry: registry, owner: owner,
+                                               original: selection.wrappedValue, selection: selection)
+        return navigation.isCurrent ? navigation : nil
+    }
+}
+
+struct LiveChannelNavigation {
+    let steps: LiveGuidePolicy.ChannelSteps
+    let registry: VortxNativeCoreFacade.RegistryBinding
+    let owner: PlaybackMutationTarget
+    let original: LiveGuideChannel?
+    let selection: Binding<LiveGuideChannel?>
+
+    /// An add-on replacement can rotate authority before the corresponding board update arrives.
+    @MainActor var isCurrent: Bool {
+        let core = CoreBridge.shared
+        return ProfileStore.shared.activeID?.uuidString == registry.profileID &&
+            ProfileStore.shared.active?.isKids == false && !ProfileStore.shared.needsPicker &&
+            LiveTVPreferences.shared.profileID == registry.profileID && selection.wrappedValue == original &&
+            owner.stillOwnsCurrentContext(core: core) && core.nativeRegistryBinding == registry
+    }
+
+    /// The destination is the normal source picker. There is no speculative stream lookup
+    /// and the previous stream is torn down before the new detail page is selected.
+    @MainActor func open(_ station: LiveGuideChannel, leave: () -> Void) -> Bool {
+        let live = LiveTVPreferences.shared
+        guard isCurrent, steps.permits(station, in: LiveGuideChannel.channels(from: CoreBridge.shared.liveBoardRows)),
+              isCurrent else { return false }
+        leave()
+        guard isCurrent else { return false }
+        live.recordOpened(station.key)
+        selection.wrappedValue = station
+        return true
+    }
+}
+
 /// The TV guide grid shared by Apple TV, iPhone, iPad and Mac: channels down the side, a paged window of
 /// programmes across (Earlier / Now / Later), a line at the current time. Each row asks for its channel's
 /// schedule only when it scrolls into view. Selecting any programme opens that channel; its menu adds the
@@ -48,13 +137,14 @@ struct LiveGuideGrid: View {
                         ruler(pointsPerMinute: pointsPerMinute)
                         ScrollView(.vertical) {
                             LazyVStack(alignment: .leading, spacing: LiveGuideMetrics.rowSpacing) {
-                                ForEach(shown) { channel in
+                                ForEach(shown, id: \.key) { channel in
                                     LiveGuideRow(channel: channel, number: numbers[channel.key],
                                                  isFavourite: live.isFavourite(channel.key),
                                                  reminders: reminderIDs,
-                                                 schedule: model.schedules[channel.id], window: window,
+                                                 schedule: model.schedules[channel], window: window,
                                                  pointsPerMinute: pointsPerMinute, trackWidth: trackWidth, now: now, onOpen: open)
-                                        .onAppear { model.request(channel) }
+                                        .id(channel) // retire old preview actions on a same-key provider replacement
+                                        .task(id: channel) { model.request(channel) }
                                 }
                             }
                             .overlay(alignment: .topLeading) { nowLine(pointsPerMinute: pointsPerMinute) }
@@ -164,6 +254,7 @@ private struct LiveGuideRow: View {
     let isFavourite: Bool
     /// Reminder ids (`LiveReminderPolicy.id`) set for this profile, so a reminded programme shows its bell.
     let reminders: Set<String>
+    @State private var preview: LiveGuideProgramme?
     let schedule: LiveGuideModel.Schedule?
     let window: ClosedRange<Date>
     let pointsPerMinute: Double
@@ -176,6 +267,29 @@ private struct LiveGuideRow: View {
             channelLabel
             track.frame(width: trackWidth, height: LiveGuideMetrics.rowHeight, alignment: .leading)
         }
+        .alert(Text(verbatim: channel.name), isPresented: Binding(
+            get: { preview != nil }, set: { if !$0 { preview = nil } }
+        ), presenting: preview) { _ in
+            Button("Done", role: .cancel) {}
+        } message: { programme in
+            Text(verbatim: programmeDetails(programme))
+        }
+    }
+
+    private func programmeDetails(_ selected: LiveGuideProgramme) -> String {
+        var lines = [selected.title, timeRange(selected)]
+        if case .loaded(let programmes) = schedule {
+            let listing = LiveGuidePolicy.nowAndNext(programmes, at: Date())
+            if let current = listing.current { lines.append(String(localized: "Now \(current.title)")) }
+            if let next = listing.next {
+                let time = next.start.formatted(date: .omitted, time: .shortened)
+                lines.append(String(localized: "Next at \(time)  \(next.title)"))
+            }
+        }
+        if let summary = selected.overview?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            lines.append(String(summary.prefix(420)))
+        }
+        return lines.joined(separator: "\n")
     }
 
     private var channelLabel: some View {
@@ -252,7 +366,8 @@ private struct LiveGuideRow: View {
         }
         .guideCellStyle()
         .accessibilityLabel(Text("\(cell.programme.title), \(timeRange(cell.programme))\(onAir ? ", on now" : "")\(reminded ? ", reminder set" : "")"))
-        .liveChannelMenu(key: channel.key, name: channel.name, programme: cell.programme, now: now) { onOpen(channel) }
+        .liveChannelMenu(key: channel.key, name: channel.name, programme: cell.programme, now: now,
+                         onPreview: { preview = cell.programme }, onWatch: { onOpen(channel) })
     }
 
     private func watchLive(_ title: String) -> some View {
@@ -264,7 +379,7 @@ private struct LiveGuideRow: View {
                 .padding(.horizontal, 2)
         }
         .guideCellStyle()
-        .liveChannelMenu(key: channel.key, name: channel.name) { onOpen(channel) }
+        .liveChannelMenu(key: channel.key, name: channel.name, onWatch: { onOpen(channel) })
     }
 
     private func timeRange(_ programme: LiveGuideProgramme) -> String {

@@ -106,6 +106,7 @@ internal object DiagnosticRedaction {
     private val rules = listOf(
         // user:password@host in any URL; the scheme repetition is bounded so a long line cannot go quadratic.
         Rule("cred", """[a-z][a-z0-9+.\-]{0,15}://([^\s/@]+)@""", 1),
+        Rule("auth", """\b(?:Token|X-Emby-Token|X-Plex-Token)\s*[:=]\s*["']?([^\s"',;]+)""", 1),
         Rule("auth", """(?:proxy-)?authorization\s*[:=]\s*[a-z]+\s+([^\s"',;]+)""", 1),
         Rule("auth", """\bbearer\s+([a-z0-9._\-+/=]{8,})""", 1),
         Rule("jwt", """\beyj[a-z0-9._\-]{16,}""", 0),

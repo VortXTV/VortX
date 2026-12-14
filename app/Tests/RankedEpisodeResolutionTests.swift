@@ -5,21 +5,46 @@ struct CoreStream: Sendable {
     let url: String?
     let isUsenet: Bool
     var isTorrent = false
+    var infoHash: String? = nil
     func playableURL(isEpisode: Bool) -> URL? { url.flatMap(URL.init(string:)) }
 }
 struct DebridEpisode: Sendable { let season: Int; let episode: Int }
-struct DebridPlaybackRef: Sendable { let url: URL }
+enum DebridService: String, CaseIterable, Sendable {
+    case torBox, realDebrid
+    var poolProviderTag: String { rawValue }
+}
+enum UsenetLocalResolver {
+    struct NativeOwner: Sendable { let generation: Int }
+}
+struct DebridPlaybackRef: Sendable {
+    struct Lease: Sendable { func close() {} }
+    let url: URL
+    var nativeUsenetLease: Lease? { nil }
+}
 
 @MainActor final class DebridCoordinator {
     static let shared = DebridCoordinator()
     var calls: [String] = []
+    var lastGate: Set<String>?
+    var dispatches: [DebridService] = []
+    var generation = 1
+    var revision: UInt64 = 7
+    var submissions: [String] = []
     var resolved: [String: URL] = [:]
     var onResolve: (() -> Void)?
     var delay: Duration = .zero
     var delays: [String: Duration] = [:]
     func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode?,
         confirmedCachedHashes: Set<String>?, waitForLocalUsenetNode: Bool,
-        usenetResolveTimeout: Duration) async -> DebridPlaybackRef? {
+        usenetResolveTimeout: Duration, providerEvidence: DebridProviderEvidence? = nil,
+        permitsProviderCreate: Bool = false) async -> DebridPlaybackRef? {
+        lastGate = confirmedCachedHashes
+        if let providerEvidence {
+            guard providerEvidence.admits(stream, revision: revision),
+                  providerEvidence.owner.generation == generation else { return nil }
+        }
+        if permitsProviderCreate { dispatches.append(providerEvidence?.service ?? .realDebrid) }
+        if permitsProviderCreate { submissions.append(stream.name) }
         calls.append(stream.name)
         onResolve?()
         let delay = delays[stream.name] ?? delay
@@ -35,12 +60,59 @@ struct DebridPlaybackRef: Sendable { let url: URL }
         let backend = DebridCoordinator.shared
         let hash = CoreStream(name: "[RD+] claimed cached", url: "http://localhost/file", isUsenet: false, isTorrent: true)
         let episode = DebridEpisode(season: 1, episode: 2)
+        let ranked = (1...4).map { CoreStream(name: "row-\($0)", url: nil, isUsenet: false, isTorrent: true) }
+        for origin: EpisodeResolutionBudget.Origin in [.manual, .automatic, .languageRecovery, .retry] {
+            backend.submissions = []
+            let intent = EpisodeResolutionBudget(episodeID: "ep", origin: origin, now: ProcessInfo.processInfo.systemUptime)
+            _ = await EpisodeResolutionBudget.$current.withValue(intent) {
+                await iOSResolveRankedEpisodeCandidate(ranked, episode: episode, requireInstant: true)
+            }
+            guard backend.submissions == (origin == .manual ? ["row-1"] : []) else {
+                print("FAIL ranked episode resolution \(origin) submitted \(backend.submissions)")
+                exit(1)
+            }
+        }
+        print("PASS only the first manual episode leg may submit")
         let rawOnly = await iOSResolveRankedEpisodeCandidate([hash], episode: episode, requireInstant: true)
         precondition(rawOnly == nil, "a missing debrid link must never fall back to P2P")
         let usable = await iOSResolveRankedEpisodeCandidate([hash, good], episode: episode, requireInstant: true)
         precondition(usable?.stream.name == good.name, "a failed hash must leave the next eligible link reachable")
         let explicit = await iOSResolveRankedEpisodeCandidate([hash], episode: episode)
         precondition(explicit?.stream.isTorrent == true, "unrestricted choices still allow torrents")
+        var attributed = hash
+        attributed.infoHash = "OWNED"
+        let providers = DebridProviderSnapshot(hashes: ["owned"], tags: ["owned": "torBox"],
+            revision: 7, owner: .init(generation: 1))
+        let manual = EpisodeResolutionBudget(episodeID: "ep", origin: .manual, now: ProcessInfo.processInfo.systemUptime)
+        backend.dispatches = []
+        let denied = await EpisodeResolutionBudget.$current.withValue(manual) {
+            await iOSResolveRankedEpisodeCandidate([attributed], episode: episode, providers: providers)
+        }
+        precondition(backend.dispatches == [.torBox] && backend.lastGate == ["owned"],
+            "losing aggregate cache state must not redirect the first submission")
+        for (generation, revision) in [(1, UInt64(8)), (2, UInt64(7))] {
+            backend.generation = generation
+            backend.revision = revision
+            let stale = await EpisodeResolutionBudget.$current.withValue(manual) {
+                await iOSResolveRankedEpisodeCandidate([attributed], episode: episode, providers: providers)
+            }
+            precondition(stale == nil && backend.dispatches == [.torBox],
+                "stale facts must not reach a provider or peer fallback")
+        }
+        backend.generation = 1
+        backend.revision = 7
+        guard denied == nil else { print("FAIL known cached episode denial reached peer fallback"); exit(1) }
+        print("PASS known cached episode refusal blocks peer fallback")
+        var unknown = attributed
+        unknown.infoHash = "NEW"
+        precondition(providers.evidence(for: attributed)?.admits(unknown, revision: 7) == false)
+        precondition(providers.evidence(for: good) == nil)
+        let other = await iOSResolveRankedEpisodeCandidate([unknown], episode: episode, providers: providers)
+        guard other?.stream.infoHash == "NEW", backend.lastGate == nil else {
+            print("FAIL unrelated positive cache facts must not gate an unseen torrent")
+            exit(1)
+        }
+        print("PASS unrelated cache facts do not gate an unseen torrent")
         backend.resolved[hash.name] = URL(string: "https://example.invalid/cached.mkv")!
         let cached = await iOSResolveRankedEpisodeCandidate([hash], episode: episode, requireInstant: true)
         precondition(cached?.url == backend.resolved[hash.name], "only the resolved debrid link may play")

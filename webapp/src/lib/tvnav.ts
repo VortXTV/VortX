@@ -69,11 +69,15 @@ function isTextInput(node: EventTarget | null): boolean {
   return node.isContentEditable;
 }
 
-/** The focus scope for the current surface. Player open -> [] (yield entirely). Detail overlay active ->
+/** The focus scope for the current surface. Player open -> [] (yield entirely). A chooser, preview or Detail overlay ->
  *  just the overlay (so the D-pad can't wander onto the surface behind it). Otherwise the persistent
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
   if (isPlayerOpen()) return [];
+  const chooser = el("source-badge-chooser");
+  if (chooser) return [chooser];
+  const preview = el("discover-preview");
+  if (preview) return [preview];
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) return [detail];
   const roots: HTMLElement[] = [];
@@ -221,6 +225,10 @@ function back(canExit = true): boolean {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return true;
   }
+  const keep = el("source-badge-chooser")?.querySelector<HTMLElement>('[data-choice="keep"]');
+  if (keep) { keep.click(); return true; }
+  const previewBack = el("discover-preview")?.querySelector<HTMLElement>('[data-preview="back"]');
+  if (previewBack) { previewBack.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
     navigate({ name: "home" });
@@ -269,7 +277,8 @@ function onKeydown(e: KeyboardEvent): void {
   ) {
     e.preventDefault();
     e.stopPropagation();
-    back();
+    // One press dismisses one player surface, even when the remote repeats while held.
+    if (!e.repeat || !isPlayerOpen()) back();
     return;
   }
 
@@ -294,6 +303,13 @@ function onKeydown(e: KeyboardEvent): void {
       if (editing) return; // native submit / on-screen keyboard
       e.preventDefault();
       e.stopPropagation();
+      // A held OK can outlive a redraw. The chooser, its opener and a source
+      // focused after Next each need a fresh press.
+      if (e.repeat) {
+        const action = (document.activeElement as HTMLElement | null)?.dataset?.action;
+        if (el("source-badge-chooser") || action === "toggle-sources" || action === "show-filtered" ||
+            action === "source-limit" || action === "source-separate" || action === "play-stream") return;
+      }
       (document.activeElement as HTMLElement | null)?.click();
       return;
     default:
@@ -305,8 +321,8 @@ const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", mov
 
 /** A game controller's choose, back and move presses (controllerInput.ts). Unlike the remote keys above this
  *  works in the browser build too, so it never waits for the TV layer; only Back from Home leaves the app, and
- *  only on a TV. Over the player only Back is used for now: the player's own controller actions come with the
- *  player wiring. A press that finds focus off the surface the viewer sees (nothing focused yet, a repainted page, or
+ *  only on a TV. Over the player this layer only handles Back. A press that finds focus off the surface the
+ *  viewer sees (nothing focused yet, a repainted page, or
  *  a poster left behind when its title page opened over it) only seats focus, so it never presses something hidden.
  *  Returns whether the press was used. */
 export function controllerNavigate(action: string): boolean {

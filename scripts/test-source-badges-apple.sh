@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# The Apple implementation against the same offline examples as Android and web.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p app/build
+dir=$(mktemp -d "$PWD/app/build/source-badges.XXXXXX")
+trap 'rm -rf "$dir"; rmdir app/build 2>/dev/null || true' EXIT
+python3 - "$dir" <<'PY'
+import sys
+import json, pathlib
+fixture=json.loads(pathlib.Path("test/fixtures/source-badges-v1.json").read_text())
+source=pathlib.Path("app/SourcesShared/SourceBadgeGlyphs.swift")
+assert source.is_file(), "Apple badge catalogue is missing"
+copy=json.loads(source.read_text().split('#"""')[1].split('"""#')[0])
+for key in ("shapes", "runStyles", "badges", "lookup"):
+    assert copy[key]==fixture[key], f"Apple {key} differ from the shared fixture"
+assert copy["languages"]==fixture["conventions"]["languageNames"]
+assert copy["swatches"]==fixture["colour"]["swatches"]
+backup=pathlib.Path("app/SourcesShared/SettingsBackup.swift").read_text()
+assert "fileDomain(full, badgeOwnerPrefix: badgeOwnerPrefix)" in backup, "file export must include per-profile badge choices"
+settings=pathlib.Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
+nag=pathlib.Path("app/SourcesiOS/MoveSeedingNagView.swift").read_text()
+assert settings.count("backupDocument = try BackupDocument.settings()")==2
+assert "backupDocument = try BackupDocument.settings()" in nag
+assert "badgeImportViewer = profiles.sourceBadgeViewer" in settings
+assert "badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer)" in settings
+assert "CredentialScopeRegistry.shared.isSameOwner" in settings
+assert "SettingsBackup.withoutSourceBadges" in settings
+assert "SettingsBackup.makeBackup(badgeOwnerPrefix: viewer?.prefix)" in settings
+assert "SourceBadgeChoice.store(nil, profile: badgeKey)" in pathlib.Path("app/SourcesShared/Profiles.swift").read_text()
+assert "profiles.removeDeletedSourceBadgeChoices()" in pathlib.Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
+assert "private func pruneTombstonedProfiles() {\n        removeDeletedSourceBadgeChoices()" in pathlib.Path("app/SourcesShared/Profiles.swift").read_text()
+# A disconnected renderer or chooser can still pass the pure model tests.
+def wired(paths):
+    for source, markers in paths.items():
+        text=pathlib.Path("app", source).read_text()
+        for marker in markers:
+            assert marker in text, f"{source} lost {marker}"
+        if source.endswith("/DetailView.swift") or source.endswith("/iOSDetailView.swift"):
+            assert "StreamRanking.displayedRowFacts(stream, debridCached: nil)" in text, "chooser must not infer swarm eligibility"
+            assert "rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)" in text
+            assert "facts.swarmDescription" in text
+wired({
+    "SourcesTV/TVSourceRowBadgeLine.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],
+    "SourcesiOS/iOSSourceRowBadges.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],
+    "SourcesTV/DetailView.swift": [".modifier(SourceBadgeOpacity(enabled: enabled))", ".modifier(SourceBadgeOpacity(enabled: enabled, detail: true))", "SourceBadgeScope(rows: shownRows.count, playback: presenter.request != nil)"],
+    "SourcesiOS/iOSDetailView.swift": [".modifier(SourceBadgeOpacity(enabled: enabled))", ".modifier(SourceBadgeOpacity(enabled: enabled, detail: true))", "SourceBadgeScope(rows: plan.shown, playback: isSuspended)", r".environment(\.sourceBadgeHighlighted, active)"],
+    "SourcesTV/SettingsView.swift": ["SourceBadgeSettings()"],
+    "Sources/PlayerScreen.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
+        "sourceBadges: badges", "badges.line", "row.sourceBadges?.spoken ?? row.label", "switchStream(to: stream, url: sURL"],
+    "SourcesTV/TVPlayerView.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
+        "sourceBadges: badges", "sourceBadges: sourceBadges", "badges.line", "row.sourceBadges?.spoken ?? row.label",
+        "resolveAndSwitchStream(row)"],
+    "SourcesiOS/iOSSettingsView.swift": ["SourceBadgeSettings()"],
+    "SourcesShared/SourceRowBadges.swift": ["SourceBadgeShape(drawing:", "Text(verbatim: badge.spoken)", "plate(short)", "highlighted: focused || highlighted"],
+    "SourcesShared/SourceBadgeSettings.swift": ["choice.shouldShow(rows: rows, kids: viewer.isKids",
+        "picker: profiles.needsPicker", "playback || gate.playerActive", "pinChallenge != nil", "eligible(choice.wrappedValue) == offered",
+        '.onExitCommand { answer("back") }', ".keyboardShortcut(.cancelAction)", "SourceBadgeBook.shared.swatches",
+        "await Task.yield()", "visit == Self.currentVisit", "ContinueWatchingPreferences.selectionEpoch",
+        "sample: preview?().map(SourceBadgeSample.init)", "SourceBadgePreview(sample: .partial",
+        'if selected.style == "tinted"', "ColorPicker(", "choice.tints.removeAll()"]
+})
+# Keep the production serializer and all its filters. Only the secret key prefixes need stubs.
+prefix=backup.split("    // MARK: App I/O")[0]
+(pathlib.Path(sys.argv[1])/"Backup.swift").write_text(prefix + """}
+enum Keychain {
+    static let fallbackKeyPrefix = "kcfallback."
+    static let invalidationKeyPrefix = "keychain.invalidation."
+}
+""")
+print("Apple source badges: shared drawings, text runs, language names and swatches match")
+PY
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -j 1 \
+  app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeRules.swift \
+  app/SourcesShared/SourceBadgeColours.swift "$dir/Backup.swift" app/Tests/SourceBadgeTests.swift -o "$dir/badges"
+"$dir/badges"
+
+# Use the actual production chrome, motion and playback gate. Only the ranker
+# and profile roster need stubs for this separate cross-SDK type check.
+cat > "$dir/UIStubs.swift" <<'SWIFT'
+import SwiftUI
+struct BadgeHost: View {
+    var body: some View {
+        SourceBadgeSettings().modifier(SourceBadgeScope(rows: 2, playback: false) { nil })
+    }
+}
+enum ContinueWatchingPreferences { static let selectionEpoch: UInt64 = 0 }
+@MainActor final class VortXSyncManager: ObservableObject {
+    static let shared = VortXSyncManager()
+}
+SWIFT
+sed -n '/^struct SourceRowFacts: /,/^}/p' app/SourcesShared/StreamRanking.swift >> "$dir/UIStubs.swift"
+cat >> "$dir/UIStubs.swift" <<'SWIFT'
+enum StreamRanking {
+    static func spokenFacts(_ facts: SourceRowFacts) -> String { facts.factsLine }
+    static func spokenPill(_ pill: String) -> String { pill }
+}
+@MainActor final class ProfileStore: ObservableObject {
+    struct Profile { let id: UUID; let isKids: Bool }
+    struct PickerPresentation { let pinChallenge: Profile? }
+    static let shared = ProfileStore()
+    var active: Profile?
+    var sourceBadgeViewer: SourceBadgeViewer?
+    var needsPicker = false
+    func pickerPresentation() -> PickerPresentation { PickerPresentation(pinChallenge: nil) }
+}
+SWIFT
+check() {
+    /usr/bin/nice -n 15 xcrun --sdk "$1" swiftc -typecheck -swift-version 6 -strict-concurrency=complete \
+      -target "$2" -module-cache-path "$dir/mc" "$dir/UIStubs.swift" \
+      app/SourcesShared/FlowLayout.swift app/SourcesShared/FullscreenPlaybackGate.swift app/SourcesShared/ThemeManager.swift \
+      app/SourcesShared/VisualEffects.swift app/SourcesShared/ReducedMotion.swift app/Sources/Player/PerformanceMode.swift \
+      app/SourcesShared/Theme.swift app/SourcesShared/GlassStyle.swift app/SourcesShared/ChipButtonStyle.swift \
+      app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeColours.swift \
+      app/SourcesShared/SourceRowBadges.swift app/SourcesShared/SourceBadgeSettings.swift
+    echo "Apple source badge settings and chooser type-checked on $2"
+}
+check appletvos arm64-apple-tvos18.0
+check iphoneos arm64-apple-ios16.0
+check macosx arm64-apple-macos14.0

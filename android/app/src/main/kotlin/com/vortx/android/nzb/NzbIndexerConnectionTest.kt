@@ -37,7 +37,7 @@ internal class NzbIndexerConnectionTest(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     /** Throws only [CancellationException] (the editor closed); every network outcome is part of the report. */
-    suspend fun run(endpoint: String, apiKey: String): NzbIndexerTestReport {
+    suspend fun run(endpoint: String, apiKey: String, isCurrent: suspend () -> Boolean = { true }): NzbIndexerTestReport {
         val url = NzbIndexerEndpointPolicy.validate(endpoint).getOrNull()
             ?: return NzbIndexerTestReport(NzbIndexerTestOutcome.InvalidAddress, null, emptyList())
         val key = apiKey.trim()
@@ -48,7 +48,10 @@ internal class NzbIndexerConnectionTest(
         val searchUrl = client.testSearchRequest(url, key)
         val start = clock()
         val requests = mutableListOf<NzbTestStep>()
-        suspend fun send(step: NzbTestStep, target: URI): Answer {
+        fun stale() = NzbIndexerTestReport(NzbIndexerTestOutcome.ProfileChanged, null, requests.toList())
+        suspend fun send(step: NzbTestStep, target: URI): Answer? {
+            if (!isCurrent()) return null
+            currentCoroutineContext().ensureActive()
             val left = timeoutMs - (clock() - start)
             if (left <= 0) return Answer.Transport(NzbTestFailure.TIMED_OUT)
             requests += step
@@ -56,8 +59,10 @@ internal class NzbIndexerConnectionTest(
             currentCoroutineContext().ensureActive()
             return answer(reply, step)
         }
-        val caps = send(NzbTestStep.CAPS, capsUrl)
-        val outcome = settled(caps) ?: decide((caps as? Answer.Capabilities)?.capabilities, send(NzbTestStep.SEARCH, searchUrl))
+        val caps = send(NzbTestStep.CAPS, capsUrl) ?: return stale()
+        val outcome = settled(caps) ?: decide((caps as? Answer.Capabilities)?.capabilities,
+            send(NzbTestStep.SEARCH, searchUrl) ?: return stale())
+        if (!isCurrent()) return stale()
         val report = NzbIndexerTestReport(outcome, clock() - start, requests.toList())
         DiagnosticsLog.log(
             "usenet",
@@ -217,7 +222,11 @@ internal sealed interface NzbTestReply {
 internal fun interface NzbTestTransport { suspend fun fetch(url: URI, timeoutMs: Int): NzbTestReply }
 
 /** What an indexer's caps document says it can search. A kind it does not list reads as unavailable. */
-internal data class NzbIndexerCapabilities(val movieSearch: Boolean, val tvSearch: Boolean) {
+internal data class NzbIndexerCapabilities(
+    val movieSearch: Boolean,
+    val tvSearch: Boolean,
+    val support: NzbSearchSupport = NzbSearchSupport(),
+) {
     /** Stable name shared with Apple and the fixture. */
     val key: String get() = when {
         movieSearch && tvSearch -> "both"

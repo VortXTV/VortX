@@ -1,7 +1,8 @@
 import type { Stream } from "./types";
+import type { SourcePreferences } from "./sourcePreferences";
 import type { StreamGroup } from "./addon";
 import type { Settings, SourceSort, SourceType } from "./settings";
-import { torrentsAvailable } from "./desktop";
+import { torrentFile, torrentsAvailable } from "./desktop";
 import { EMPTY_RELEASES, type ReleaseSnapshot } from "./usenetReleaseMemory";
 
 // Ranks loaded streams so the strongest source surfaces first and "Watch" can auto-pick one, and
@@ -40,6 +41,15 @@ export function isTorrent(stream: Stream): boolean {
 export function isPlayable(stream: Stream): boolean {
   if (stream.url) return /^https?:\/\//i.test(stream.url);
   return isTorrent(stream) && torrentsAvailable();
+}
+
+/** Ranking only reorders playable rows. Counting them needs no scores or release lookups. */
+export function countPlayableStreams(groups: readonly StreamGroup[]): number {
+  let count = 0;
+  for (const group of groups) {
+    for (const stream of group.streams) if (isPlayable(stream)) count++;
+  }
+  return count;
 }
 
 /** Whether at least one source exists but none are playable (torrents only) - drives the empty-state
@@ -163,15 +173,16 @@ function isCached(s: Stream, text: string): boolean {
   ) {
     return false;
   }
-  if (
+  return cacheMarker(text) || (!!s.url && !s.infoHash);
+}
+
+function cacheMarker(text: string): boolean {
+  return (
     text.includes("⚡") || // high voltage
     text.includes("+]") ||
     text.includes("instant") ||
     text.includes("cached")
-  ) {
-    return true;
-  }
-  return !!s.url && !s.infoHash;
+  );
 }
 
 // ---- Scoring -----------------------------------------------------------------------------------
@@ -750,6 +761,30 @@ function displaySeedersIn(t: string): number | null {
   return match ? Math.min(Number(match[1]), SEEDER_CAP) : null;
 }
 
+// Sorting keeps its historical cap and permissive parser. A badge is a claim about an actual swarm:
+// admit raw torrent transport only, and never print a capped, truncated or contradictory number.
+function reportedSeeders(s: Stream, t: string, movie?: Parameters<typeof torrentFile>[1]): number | null {
+  if (s.externalUrl || s.ytId || sourceTypeOf(s) !== "torrent" || !torrentFile(s, movie) ||
+      cacheMarker(t.replace(/\buncached\b/g, ""))) return null;
+  // A marker and count must come from a single field. Only a whole number terminated by a
+  // known separator or another fact is evidence. Grouped digits and ranges are ambiguous.
+  const markers = /(?:👤[: \t]*|(?<![a-z0-9])seed(?:er)?s?[ \t]*:[ \t]*)([^\s|]*)|(?<![a-z0-9])seed(?:s|ers)[ \t]+([^\s|,/]+)(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/g;
+  const boundary = /^(?:$|[|·👥]|[,/]?\s*(?:peers?|leech(?:ers|es)?|audio|size|languages?)(?![a-z]))/u;
+  let count: number | null = null;
+  for (const raw of [s.name, s.title, s.description, s.behaviorHints?.filename]) {
+    if (typeof raw !== "string" || /[{}]/.test(raw)) continue;
+    const field = lowerText([raw]);
+    for (const match of field.matchAll(markers)) {
+      const token = match[1] ?? match[2];
+      if (!/^[0-9]{1,7}$/.test(token) || !boundary.test(field.slice(match.index + match[0].length).trimStart())) return null;
+      const value = Number(token);
+      if (!value || value > SEEDER_CAP || (count !== null && count !== value)) return null;
+      count = value;
+    }
+  }
+  return count;
+}
+
 /** The seeder count a row shows: the colon or emoji count first, else "Seeds 212 Peers 19". Display only. */
 export function displaySeeders(s: Stream): number | null {
   return displaySeedersIn(rowText(s));
@@ -864,6 +899,70 @@ function audioLanguageCodes(tags: string): string[] {
   return AUDIO_LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(tags))).map(([code]) => code);
 }
 
+// Three-letter language tags can contradict a spelled-out audio claim. They
+// are not sufficient by themselves to infer the audio language of a release.
+const AUDIO_ISO_CODES: Readonly<Record<string, string>> = {
+  ara: "ar", deu: "de", ger: "de", eng: "en", spa: "es", fre: "fr", fra: "fr", hin: "hi",
+  ita: "it", jpn: "ja", kor: "ko", por: "pt", rus: "ru", zho: "zh", chi: "zh",
+  tam: "ta", tel: "te", mal: "ml", kan: "kn", mar: "mr", pan: "pa", ben: "bn", urd: "ur", guj: "gu",
+};
+
+// A link or a positive add-on claim can inform the instant filter. Neither proves an account cache hit.
+function instantTier(stream: Stream, text: string): "direct" | "cached" | null {
+  if (!stream.url || !/^https?:\/\//i.test(stream.url) || stream.behaviorHints?.notWebReady) return null;
+  // Ranking tolerates loose markers. Automatic playback cannot accept a negative
+  // or contradictory cache claim, even beside a lightning bolt or service tag.
+  if (!isCached(stream, text) || text.includes("❌") ||
+    /(?:^|[^a-z0-9])(?:not|non|no|un)[\s_-]*(?:yet[\s_-]*)?(?:cached?|instant|ready)(?![a-z0-9])/.test(text) ||
+    /(?:^|[^a-z0-9])(?:cache[\s_-]*(?:miss|pending)|(?:cached?|instant)[:\s=_-]*[\[(]?\s*(?:false|no|0))(?![a-z0-9])/.test(text)) return null;
+  const cached = text.includes("⚡") || text.includes("+]") || bounded(text, "cached|instant");
+  if (!cached && cacheMarker(text)) return null;
+  return cached ? "cached" : "direct";
+}
+
+// Keep authored fields separate. “The Waiting Game” and [HDR10+] are ordinary title and video text.
+// A negative status wins over an add-on marker, even when the status appears inside a template.
+const INSTANT_CLAIM = new RegExp(String.raw`⚡|\[(?:(?:${DEBRID_CODES}|putio)\+|instant|cached)\]|(?:^|\n)[ \t]*(?:cached|instant)[ \t]*(?:$|\n)`, "u");
+const PENDING_SERVICE = new RegExp(String.raw`\[(?:${DEBRID_CODES}|putio)(?:\s+u|🔄)\]`, "u");
+
+export function linkAvailability(stream: Stream): "Web link" | "Instant per add-on" | null {
+  if (!stream.url || stream.ytId || stream.externalUrl) return null;
+  const text = qualityText(stream);
+  if (!instantTier(stream, text) || text.includes("🎟") || PENDING_SERVICE.test(text) ||
+      bounded(text, "not[ ._-]+(?:yet[ ._-]+)?(?:in[ ._-]+)?(?:cached?|available|ready|instant)|cache[: ._-]+miss")) return null;
+  const claims = [stream.name, stream.title, stream.description, stream.behaviorHints?.filename].join("\n").toLowerCase().replace(/\uFE0F/g, "");
+  const clean = withoutRowNoise(claims);
+  if (/[{}]/.test(clean) ||
+      /(?:^|[⚡\]|:·{\n])[ \t]*(?:downloading|waiting|pending|queued|unavailable)[ \t]*(?=$|[|:·}\n])/u.test(claims)) return null;
+  if (INSTANT_CLAIM.test(clean) || DEBRID_INSTANT_RE.test(clean)) return "Instant per add-on";
+  return stream.infoHash ? null : "Web link";
+}
+
+/** Only unambiguous, instant rows can be considered for automatic playback. A cache
+ *  marker on a raw torrent never turns it into a ready HTTP file. */
+export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+  const text = qualityText(stream);
+  const tier = instantTier(stream, text);
+  if (!tier) return null;
+  if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
+    !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
+  const sizes = new Set(Array.from(text.matchAll(/(?<![a-z0-9])(?:\d{3,5}[x×])?(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])/g), match => match[1]));
+  if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
+  if (sizes.size > 1) return null;
+  const tags = streamTechnicalTags(stream, withoutRowNoise);
+  if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
+  if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
+  // A second language outside the row parser's supported set is still a conflict.
+  if (bounded(tags, "tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian")) return null;
+  const languages = audioLanguageCodes(tags);
+  if (languages.length !== 1) return null;
+  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
+    const code = AUDIO_ISO_CODES[token];
+    if (code && code !== languages[0]) return null;
+  }
+  return { language: languages[0], tier };
+}
+
 const RANGE_TAGS: ReadonlySet<string> = new Set(["DV", "HDR10+", "HDR10", "HDR"]);
 const AUDIO_TAGS: ReadonlySet<string> = new Set(["Atmos", "TrueHD", "DTS-HD MA", "DTS-HD", "DTS", "DD+", "DD", "AAC"]);
 const CHANNEL_TAGS: ReadonlySet<string> = new Set(["7.1", "5.1"]);
@@ -891,8 +990,9 @@ export interface SourceRowFacts {
   facts: string[];
   /** The facts joined for the row's quiet line, empty when there are none. */
   factsLine: string;
-  /** The add-on marks the source cached, or it is a plain link. */
+  /** Legacy cross-client parsing includes direct links. Display rows require account evidence instead. */
   showsCached: boolean;
+  linkLabel?: "Web link" | "Instant per add-on";
 }
 
 /** The viewer's audio languages first, in the viewer's own order, then the rest in sorted order. */
@@ -917,7 +1017,8 @@ function languageSubtag(tag: string): string {
 
 /** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none), or
  *  a list of the viewer's languages in their order, leads the advertised language codes. */
-export function rowFacts(s: Stream, viewerLang: string | readonly string[] = ""): SourceRowFacts {
+export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "",
+  display?: { movie?: Parameters<typeof torrentFile>[1] }): SourceRowFacts {
   const t = rowText(s);
   const tags = flavorTagsIn(s, t);
   const label = qualityLabel(s);
@@ -930,7 +1031,8 @@ export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "")
   const pills = [...tags.filter((tag) => RANGE_TAGS.has(tag)).slice(0, MAX_RANGE_PILLS), ...(lastPill ? [lastPill] : [])];
 
   const size = sizeText(t);
-  const seeders = isTorrent(s) ? displaySeedersIn(t) : null;
+  const seeders = !isTorrent(s) ? null : !display ? displaySeedersIn(t)
+    : tags.includes("Cached") ? null : reportedSeeders(s, t, display.movie);
   const languages = viewerLanguageFirst(audioLanguageCodes(streamTechnicalTags(s, withoutRowNoise)), viewerLang);
   const facts = [
     ...tags.filter((tag) => CLASS_TAGS.has(tag)),
@@ -944,7 +1046,9 @@ export function rowFacts(s: Stream, viewerLang: string | readonly string[] = "")
     pills,
     facts,
     factsLine: facts.join(FACTS_SEPARATOR),
-    showsCached: tags.includes("Cached"),
+    showsCached: !display && tags.includes("Cached"),
+    ...(display && s.url && /^https?:\/\//i.test(s.url) && !s.ytId && !s.externalUrl
+      ? { linkLabel: linkAvailability(s) ?? "Web link" } : {}),
   };
 }
 
@@ -1071,10 +1175,88 @@ function csvWords(raw: string): string[] {
     .filter(Boolean);
 }
 
+const negated = (text: string, index: number): boolean =>
+  /(?:^|[^a-z0-9])(?:no|not|without|non)[ ._-]*$/.test(text.slice(Math.max(0, index - 24), index));
+const LOW_QUALITY_TAG = /(?<![a-z0-9])(?:hd[ ._-]?cam(?:[ ._-]?rip)?|cam[ ._-]?rip|hd[ ._-]?ts|tele[ ._-]?(?:sync|cine)|screener|workprint|sdtv|(?:240|360|480|540|576)[pi]|[0-9]{3,5}\s*[x×]\s*(?:240|360|480|540|576)[pi]?)(?![a-z0-9])/g;
+const SHORT_QUALITY_TAG = /(?<![a-z0-9])(?:sd|cam|ts|tc|scr|wp)(?![a-z0-9])/g;
+const RELEASE_START = /(?<![a-z0-9])(?:(?:19|20)\d\d|(?:2160|1440|1080|720|576|540|480|360|240)[pi]|4k|uhd)(?![a-z0-9])/;
+
+/** Automatic choices only. Short markers inside a title, a .ts container, a size and SDR are not release tags. */
+export function automaticQualityAllowed(stream: Stream): boolean {
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string") continue;
+    const text = withoutRowNoise(field.toLowerCase().replace(/\.ts(?=\.[a-z0-9])/g, " ts")).trim();
+    for (const tag of text.matchAll(LOW_QUALITY_TAG)) if (!negated(text, tag.index)) return false;
+    const start = text.search(RELEASE_START);
+    for (const tag of text.matchAll(SHORT_QUALITY_TAG)) {
+      if (negated(text, tag.index)) continue;
+      const rest = text.slice(tag.index + tag[0].length);
+      const technical = start >= 0 ? tag.index >= start : !rest;
+      if (technical || /^[ ._-]+(?:2160|1440|1080|720)p\b/.test(rest)) return false;
+    }
+  }
+  return true;
+}
+
+/** Keep missing details distinct from a zero-byte file, a transfer rate or a language match. */
+function statedSizeGB(stream: Stream): number | null {
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string") continue;
+    const text = withoutRowNoise(field.toLowerCase());
+    // Grouped thousands may use a narrow or non-breaking space. An incomplete
+    // grouping is uncertain, never a smaller size made from its trailing digits.
+    const match = text.match(/(?<![a-z0-9,+-])(?<!\d[._'’])((?:\d{1,3}(?:\p{Zs}\d{3}){1,2}|\d+)(?:\.\d+)?)\s*([mg])i?b(?![a-z0-9]|\s*\/)/u);
+    if (!match || /\d\p{Zs}+$/u.test(text.slice(0, match.index))) continue;
+    const size = Number(match[1].replace(/\p{Zs}/gu, "")) / (match[2] === "m" ? 1024 : 1);
+    if (size > 0 && size <= SIZE_SORT_CEILING_GB) return size;
+  }
+  return null;
+}
+
+// Read fields independently. A quality in the add-on name does not turn a movie
+// title into a language label. A flag or subtitle label alone proves no audio.
+const audioLabels = LANGUAGE_TOKENS.flatMap(([code, tokens]) => tokens
+  .filter(token => !SUBTITLE_CONTEXT_TOKENS.has(token) && !flagCount(token) && token !== "dublado")
+  .map(token => ({ code, pattern: boundedPattern(escapeRegExp(token)) })));
+
+const SUBTITLE_LABEL = boundedPattern("(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado|中字|字幕|简体|繁體");
+const AUDIO_LABEL = boundedPattern("audio|dubbed");
+
+function statedAudio(stream: Stream): Set<string> {
+  const languages = new Set<string>();
+  for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
+    if (typeof field !== "string") continue;
+    const clean = withoutRowNoise(field.toLowerCase());
+    const hasSubtitleList = SUBTITLE_LABEL.test(clean);
+    for (const label of clean.split(/[·|•\n]+|(?=\b(?:audio|subs?|subtitles?)\s*:)/)) {
+      const text = label.trim();
+      const start = text.search(RELEASE_START);
+      const audio = text.search(AUDIO_LABEL);
+      const tags = start < 0 ? text : text.slice(audio >= 0 ? Math.min(start, audio) : start);
+      if (!tags || SUBTITLE_LABEL.test(tags) || (hasSubtitleList && !AUDIO_LABEL.test(tags))) continue;
+      const explicit = start >= 0 || AUDIO_LABEL.test(tags);
+      for (const { code, pattern } of audioLabels) {
+        const match = pattern.exec(tags);
+        if (match && (explicit || match[0] === tags) && !negated(tags, match.index)) languages.add(code);
+      }
+    }
+  }
+  return languages;
+}
+
+export interface UnknownEffects {
+  before: number;
+  after: number;
+  quality: number;
+  size: number;
+  audio: number;
+}
+
 /** Apply the user's Streams settings (filters) to the raw add-on responses, before ranking/grouping.
  *  Returns groups with the same shape but pruned `streams`. Filters that only make sense for torrents
  *  (dead-torrent, direct-links-only) still run so the surfaced/greyed torrent list honours them too. */
-export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGroup[] {
+export function applyStreamFilters(groups: StreamGroup[], s: Settings,
+  local?: SourcePreferences, effects?: UnknownEffects): StreamGroup[] {
   // Pattern mode reads each field as one pattern; otherwise they are comma separated plain words. Any one
   // Hide word hides a source and any one Require word keeps it, as the Apple and Android apps read the same
   // synced words (the Require field is "Only words" there).
@@ -1084,10 +1266,11 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
   const hidePattern = patterns ? userPattern(s.hideWords) : null;
   const needPattern = patterns ? userPattern(s.requireWords) : null;
   const viewerLang = s.preferredAudioOnly ? rowViewerLanguage(s.audioLang ?? "") : "";
+  const supportedLanguage = !!viewerLang && LANGUAGE_TOKENS.some(([code]) => code === viewerLang);
   const filterOne = (stream: Stream): boolean => {
     const t = qualityText(stream);
     if (s.directLinksOnly && isTorrent(stream)) return false;
-    if (s.instantOnly && !isCached(stream, t)) return false;
+    if (s.instantOnly && !linkAvailability(stream)) return false;
     if (s.hideDeadTorrents && isDeadTorrent(stream, t)) return false;
     if (s.hdrOnly && !isHDRish(t)) return false;
     if (s.hideAV1 && isAV1(t)) return false;
@@ -1098,20 +1281,36 @@ export function applyStreamFilters(groups: StreamGroup[], s: Settings): StreamGr
       if (r !== null && r > s.maxQuality) return false;
     }
     if (s.maxFileSizeGB) {
-      const gb = sizeGB(t);
+      const gb = local?.hideUnknownSize ? statedSizeGB(stream) ?? 0 : sizeGB(t);
       if (gb > 0 && gb > s.maxFileSizeGB) return false;
     }
     if (s.minResolution) {
       const r = resolutionOf(stream);
       if (r !== null && r < s.minResolution) return false; // a floor on stated quality; unstated is kept
     }
-    if (s.hideUnknownResolution && resolutionOf(stream) === null) return false;
-    if (s.preferredAudioOnly && singleForeignAudio(stream, t, viewerLang)) return false;
+    const languages = local?.hideUnknownAudio ? statedAudio(stream) : null;
+    if (supportedLanguage && (languages
+      ? languages.size === 1 && !languages.has(viewerLang)
+      : singleForeignAudio(stream, t, viewerLang))) return false;
     if (hide.length && hide.some((w) => t.includes(w))) return false;
     if (need.length && !need.some((w) => t.includes(w))) return false;
     if (hidePattern?.test(t)) return false;
     if (needPattern && !needPattern.test(t)) return false;
-    return true;
+
+    // Measure each enabled check against the same playable set. A row missing
+    // two fields counts against both, but leaves the result only once.
+    const quality = s.hideUnknownResolution && resolutionOf(stream) === null;
+    const size = local?.hideUnknownSize && statedSizeGB(stream) === null;
+    const audio = languages?.size === 0;
+    const keep = !quality && !size && !audio;
+    if (effects && isPlayable(stream)) {
+      effects.before++;
+      if (quality) effects.quality++;
+      if (size) effects.size++;
+      if (audio) effects.audio++;
+      if (keep) effects.after++;
+    }
+    return keep;
   };
   return groups.map((g) => ({ ...g, streams: g.streams.filter(filterOne) }));
 }

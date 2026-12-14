@@ -37,6 +37,20 @@ class WatchPartyWireTest {
             link.replace("/watch-party#", "/watch-party/path#"),
             link.replace("/watch-party#", "/watch-party?x=1#"))) assertNull(bad, WatchPartyInvite.parse(bad))
     }
+    @Test fun previewRejectsAnEmptyPortOversizePasteOrNoncanonicalKey() {
+        val link = WatchPartyInvite.make(room, "i".repeat(32), ByteArray(32)).link()
+        assertNull(WatchPartyInvite.parse(link.replace("vortx.tv/", "vortx.tv:/")))
+        assertNull(WatchPartyInvite.parse(link + "x".repeat(1025)))
+        assertNull(WatchPartyInvite.parse(link.dropLast(1) + "B"))
+    }
+    @Test fun previewUsesOnlyLocalDisplayMetadataWithAnExplicitUnknownFallback() {
+        assertEquals("A show · S2 E3", partyPlaybackLabel("A show", 2, 3))
+        assertEquals("A film", partyPlaybackLabel("A film", null, null))
+        assertEquals("Current video · S0 E1", partyPlaybackLabel(null, 0, 1))
+        for (unsafe in listOf("https://media.invalid/movie", "Title\nHost", "Title\u202E", "x".repeat(200))) {
+            assertEquals("Current video", partyPlaybackLabel(unsafe, -1, 2))
+        }
+    }
     @Test fun exactVideoIdAndEpisodeAreNeverCollapsedOrTruncated() {
         assertNotEquals(WatchPartyWire.titleToken("tt123:3:22"), WatchPartyWire.titleToken("tt123:3:23"))
         assertNotEquals(WatchPartyWire.titleToken("tt123"), WatchPartyWire.titleToken("TT123"))

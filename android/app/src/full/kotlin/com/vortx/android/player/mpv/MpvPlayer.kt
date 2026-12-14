@@ -19,6 +19,8 @@ import com.vortx.android.engine.PublicAddressPolicy
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.player.AudioOutputMode
+import com.vortx.android.player.AudioOutputReading
+import com.vortx.android.player.mpvAudioReading
 import com.vortx.android.player.BingeHandoffMark
 import com.vortx.android.player.BingeHandoffTrace
 import com.vortx.android.player.BingePrefetchArmGate
@@ -31,6 +33,7 @@ import com.vortx.android.player.MpvPrefetchCommandSink
 import com.vortx.android.player.MpvPrefetchHandoff
 import com.vortx.android.player.MpvPrefetchReplaceOutcome
 import com.vortx.android.player.freshPlayerStateForLoad
+import com.vortx.android.player.observedDurationMs
 import com.vortx.android.diagnostics.DiagnosticRedaction
 import com.vortx.android.player.PlayerLoadTimingLedger
 import com.vortx.android.player.DiskCacheSetting
@@ -49,6 +52,7 @@ import com.vortx.android.player.StartupSampleBudget
 import com.vortx.android.player.mpvStartupEvidence
 import com.vortx.android.player.settledStartupEvidence
 import com.vortx.android.player.withAdmittedStartupRead
+import com.vortx.android.player.PlaybackOverride
 import com.vortx.android.player.SessionAudioPreset
 import com.vortx.android.player.SessionAudioPresetAvailability
 import com.vortx.android.player.SessionAudioPresetSession
@@ -580,8 +584,7 @@ class MpvPlayer private constructor(
                 }
                 PROP_DURATION -> withPlaybackClock {
                     if (value.isFinite()) {
-                        val durationMs = (value * 1000).toLong()
-                        if (durationMs > 0L) _state.update { it.copy(durationMs = durationMs) }
+                        _state.update { it.copy(durationMs = it.observedDurationMs((value * 1000).toLong())) }
                     }
                 }
                 // `demuxer-cache-time` is the ABSOLUTE timestamp (seconds) of the end of the forward cache,
@@ -1646,6 +1649,29 @@ class MpvPlayer private constructor(
         mpv.setPropertyString(PROP_HWDEC, if (hardware) MpvConfig.HWDEC else "no")
     }
 
+    // Read the open AO itself, never the audio-spdif option or decoded input. A route may have
+    // fallen back to stereo without changing either the saved mode or the selected audio track.
+    override suspend fun readAudioOutput(routeChangedAtMs: Long, mediaDeviceId: Int?): AudioOutputReading? =
+        withContext(Dispatchers.IO) {
+            synchronized(subtitleGenerationGate) {
+                if (released.get() || originalPlaybackOwner?.isActive != true) return@synchronized null
+                val generation = subtitleLoadGeneration.get()
+                val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID()) ?: return@synchronized null
+                val aid = mpv.getPropertyString(PROP_AID)?.toIntOrNull() ?: return@synchronized null
+                if (aid != _state.value.audioTracks.singleOrNull { it.selected }?.id) return@synchronized null
+                val ao = mpv.getPropertyString(PROP_CURRENT_AO)
+                val format = mpv.getPropertyString("audio-out-params/format")
+                val channels = mpv.getPropertyInt(PROP_AUDIO_OUTPUT_CHANNEL_COUNT)
+                val delay = mpv.getPropertyDouble(PROP_AUDIO_DELAY)
+                if (!audioOutputCheckActive(generation) || originalPlaybackOwner?.isActive != true ||
+                    !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID()) ||
+                    aid != mpv.getPropertyString(PROP_AID)?.toIntOrNull() || ao != mpv.getPropertyString(PROP_CURRENT_AO) ||
+                    format != mpv.getPropertyString("audio-out-params/format") ||
+                    channels != mpv.getPropertyInt(PROP_AUDIO_OUTPUT_CHANNEL_COUNT)) return@synchronized null
+                mpvAudioReading(ao, format, channels, delay)
+            }
+        }
+
     override fun setAudioDelay(seconds: Double) { mpv.setPropertyString(PROP_AUDIO_DELAY, seconds.toString()) }
 
     override fun setVolume(volume0to100: Double) {
@@ -1653,6 +1679,21 @@ class MpvPlayer private constructor(
     }
 
     override fun setMuted(muted: Boolean) { mpv.setPropertyString(PROP_MUTE, if (muted) "yes" else "no") }
+
+    private val authoredCaptions = MpvCaptionOverride(
+        entry = {
+            if (released.get() || originalPlaybackOwner?.isActive != true) null
+            else metadataLoadIdentity.capture(subtitleLoadGeneration.get(), currentPlayingEntryID())
+        },
+        read = mpv::getPropertyString,
+        write = mpv::setPropertyString,
+    )
+
+    override fun captionOverride(): PlaybackOverride? =
+        synchronized(subtitleGenerationGate) { authoredCaptions.offer() }
+
+    override fun toggleCaptionOverride(shown: PlaybackOverride): Boolean =
+        synchronized(subtitleGenerationGate) { authoredCaptions.toggle(shown) }
 
     /// Re-apply the persisted subtitle appearance live (mpv `sub-*` properties). The same values are set as
     /// options pre-init; this overwrites them for a live Settings change. Mirrors Apple `applySubtitleStyle`.
@@ -1899,6 +1940,9 @@ class MpvPlayer private constructor(
         val pauseInBackground = !com.vortx.android.player.extras.KeepPlayingBackgroundSetting.isEnabled(appContext)
         if (pauseInBackground) pause()
         mpv.setPropertyString(PROP_VID, "no")
+        synchronized(subtitleGenerationGate) {
+            _state.update { it.copy(metadata = it.metadata.copy(dolbyVision = null)) }
+        }
     }
 
     override fun onEnterForeground() {
@@ -2166,7 +2210,8 @@ class MpvPlayer private constructor(
             else metadataLoadIdentity.capture(generation, currentPlayingEntryID())
         }
         val selectedAudioID = mpv.getPropertyString("aid")?.toIntOrNull()
-        val snapshot = parseMpvTrackSnapshot(mpv.getPropertyString(PROP_TRACK_LIST))
+        val selectedVideoID = if (metadataRead != null) mpv.getPropertyString(PROP_VID)?.toIntOrNull() else null
+        val snapshot = parseMpvTrackSnapshot(mpv.getPropertyString(PROP_TRACK_LIST), selectedVideoID)
             ?.presentingPrimarySubtitle(mpv.getPropertyInt(PROP_SID), mpv.getPropertyString(PROP_SUB_VISIBILITY) != "no")
             ?.hidingMountedVariants(subtitleMounts.ledger)
             ?: run {
@@ -2185,18 +2230,23 @@ class MpvPlayer private constructor(
                 width = mpv.getPropertyInt("video-params/w") ?: 0,
                 height = mpv.getPropertyInt("video-params/h") ?: 0,
                 dynamicRange = com.vortx.android.player.PlaybackMetadata.mpvRange(
-                    mpv.getPropertyString("video-out-params/gamma")
-                        ?: mpv.getPropertyString("video-params/gamma")),
-                audioSelected = selected != null, audioLanguage = selected?.lang,
+                    mpv.getPropertyString("video-params/gamma")),
+                filterOutputRange = mpv.getPropertyString("video-out-params/gamma")?.let {
+                    com.vortx.android.player.PlaybackMetadata.mpvRange(it)
+                },
+                audioSelected = selected != null, audioLanguage = selected?.lang, audioTrackId = selected?.id,
                 audioCodec = if (selected != null) mpv.getPropertyString("audio-codec-name") else null,
-                audioChannels = if (selected != null) mpv.getPropertyInt("audio-params/channel-count") ?: 0 else 0)
+                audioChannels = if (selected != null) mpv.getPropertyInt("audio-params/channel-count") ?: 0 else 0,
+                dolbyVision = snapshot.dolbyVision?.takeIf {
+                    selectedVideoID == mpv.getPropertyString(PROP_VID)?.toIntOrNull()
+                })
             val admitted = if (metadataRead != null && metadataLoadIdentity.accepts(
                     metadataRead, generation, currentPlayingEntryID())) observed
                 else com.vortx.android.player.PlaybackMetadata()
             // Selection can change between independent libmpv property reads. Retain video facts but
             // omit audio rather than combine the old language with the new track's codec/channels.
             val metadata = if (selectedAudioID == mpv.getPropertyString("aid")?.toIntOrNull()) admitted
-                else admitted.copy(audioSelected = false, audioLanguage = null,
+                else admitted.copy(audioSelected = false, audioLanguage = null, audioTrackId = null,
                     audioCodec = null, audioChannels = 0)
             _state.update {
                 if (metadataOnly) it.copy(metadata = metadata)

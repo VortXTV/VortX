@@ -1,175 +1,182 @@
 import Foundation
-import os
 
-/// Submission client for skip segments. A submit fires up to THREE legs concurrently:
-///  - skip.vortx.tv (our self-hosted, keyless worker): ALWAYS, no API key required. This is the
-///    authoritative leg; overall success means our worker accepted the segment.
-///  - api.skipdb.tv (the community database we mirror reads from): best-effort, ONLY when the user
-///    has configured a skipdb.tv API key. We give back to the open ecosystem, but a missing key or a
-///    community-side failure never blocks the success UI.
-///  - the user's optional custom SkipDB-compatible provider (ApiKeys.customSkipURL): best-effort, ONLY
-///    when configured. A self-hosted mirror the user points at; a missing URL, missing key, or any
-///    failure never blocks the success UI. It is a THIRD-PARTY host, so it is NOT VortX edge-signed.
-/// Reads are handled by SkipTimestampService (skip.vortx.tv first, then theIntroDB/SkipDB/custom/AniSkip).
+/// Only an explicit edit can post. A receipt always describes a single destination, never the whole fan-out.
 enum SkipDBClient {
+    enum Destination: String, Sendable {
+        case primary = "VortX", community = "Community", custom = "Custom"
+    }
 
-    private static let log = Logger(subsystem: "com.stremiox.app", category: "skipsubmit")
+    enum Outcome: String, Sendable {
+        case submitted = "submitted", approved = "approved", pending = "pending review"
+        case duplicate = "already approved", conflict = "overlapping edit", invalid = "check segment"
+        case limited = "try later", rejected = "rejected", uncertain = "unconfirmed", cancelled = "cancelled"
+    }
 
-    enum SkipDBError: LocalizedError {
-        case serverError(Int, String?)
-        var errorDescription: String? {
-            switch self {
-            case .serverError(let code, let msg):
-                switch code {
-                case 429: return msg ?? "Too many submissions, try again in a bit."
-                case 400: return msg ?? "That segment was rejected (check the times)."
-                default:  return msg ?? "Skip submission failed (\(code))."
-                }
+    struct Receipt: Sendable {
+        let destination: Destination
+        let outcome: Outcome
+        var line: String { "\(destination.rawValue) \(outcome.rawValue)" }
+    }
+
+    struct Report: Sendable {
+        let receipts: [Receipt]
+        var stored: Bool {
+            receipts.contains { $0.destination == .primary && ($0.outcome == .submitted || $0.outcome == .approved) }
+        }
+        var message: String { receipts.map(\.line).joined(separator: " · ") }
+    }
+
+    /// Snapshot what the user saw before tapping Submit. Never silently retarget a contribution.
+    struct Destinations: Sendable {
+        let communityKey: String?
+        let customBase: String?
+        let customKey: String?
+
+        static func configured() -> Self {
+            .init(communityKey: ApiKeys.skipDBKey(), customBase: CustomSkipProvider.baseURL(), customKey: ApiKeys.customSkipKey())
+        }
+
+        var enabled: [Destination] {
+            var result: [Destination] = [.primary]
+            if communityKey != nil { result.append(.community) }
+            if let customBase, let url = URL(string: customBase)?.standardized {
+                let community = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == "api.skipdb.tv"
+                    && (url.port == nil || url.port == 443) && url.path.allSatisfy { $0 == "/" }
+                if communityKey == nil || !community { result.append(.custom) }
+            }
+            return result
+        }
+
+        func summary(for edit: SkipEditPolicy.Submission) -> String {
+            if enabled.count > 1, !edit.compatible { return "Send to VortX only · Check length for other destinations" }
+            return "Send to " + enabled.map(\.rawValue).joined(separator: " · ")
+        }
+
+        func matches(_ active: Self, for leg: Destination) -> Bool {
+            switch leg {
+            case .primary: true
+            case .community: communityKey == active.communityKey
+            case .custom: customBase == active.customBase && customKey == active.customKey
             }
         }
     }
 
-    /// Shared body shape for both legs. `season`/`episode` are omitted (or sent as 0) for a film;
-    /// both endpoints treat either as "no episode". `segment_type` is intro|recap|outro|preview
-    /// (credits map to "outro" upstream of here).
-    struct SubmitRequest: Encodable {
-        let imdb_id: String
-        let season: Int?
-        let episode: Int?
-        let segment_type: String
-        let start_ms: Int
-        let end_ms: Int
-        let duration_ms: Int?
+    /// The same episode at the same position on another release is a different edit.
+    struct Editor {
+        let id = UUID()
+        let credential = CredentialScopeRegistry.shared.capture()
+        let destinations = Destinations.configured()
+        let meta: PlaybackMeta
+        let load: PlayerLoadToken
+        let session: String
+        let sourceGeneration: Int
+        let episodeGeneration: Int
+
+        func owns(load: PlayerLoadToken?, session: String, sourceGeneration: Int, episodeGeneration: Int) -> Bool {
+            self.load == load && self.session == session && self.sourceGeneration == sourceGeneration
+                && self.episodeGeneration == episodeGeneration && CredentialScopeRegistry.shared.isCurrent(credential)
+        }
     }
 
-    /// Submit to both databases. Throws only when the authoritative skip.vortx.tv leg fails; the
-    /// community skipdb.tv leg is best-effort and its outcome is logged but never surfaced.
-    static func submit(_ req: SubmitRequest) async throws {
-        // Run all legs concurrently. The community + custom legs are gated on their own config.
-        async let vortx: Void = submitToVortX(req)
-        async let community: Void = submitToCommunity(req)
-        async let custom: Void = submitToCustom(req)
-
-        // The best-effort legs never throw; await them so their tasks complete and log.
-        _ = await community
-        _ = await custom
-
-        // Authoritative leg: propagate its failure to the caller.
-        try await vortx
+    /// Never relay the viewing payload, bearer header or signature to a redirect target.
+    final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
     }
 
-    /// Our keyless worker. No Authorization header.
-    private static func submitToVortX(_ req: SubmitRequest) async throws {
-        guard let url = URL(string: "https://skip.vortx.tv/skip/contribute") else { return }
-        var urlReq = URLRequest(url: url)
-        urlReq.httpMethod = "POST"
-        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlReq.httpBody = try JSONEncoder().encode(req)
-        urlReq.timeoutInterval = 10
-        VortXEdgeAuth.sign(&urlReq)   // gated host (skip.vortx.tv /skip/contribute): stamp X-VX-Ts / X-VX-Sig
-        do {
-            let (data, response) = try await URLSession.shared.data(for: urlReq)
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            let ok = (200..<300).contains(http.statusCode)
-            // Fail-soft, values-free diagnostic: leg + status only, never the imdb id / season / times.
-            DiagnosticsLog.log("skip", "submit leg=vortx status=\(http.statusCode) ok=\(ok)")
-            guard ok else {
-                // Errors come back as {"ok": false, "error": "..."}; surface the message if present.
-                let msg = (try? JSONDecoder().decode([String: JSONValue].self, from: data))?["error"]?.stringValue
-                throw SkipDBError.serverError(http.statusCode, msg)
+    @MainActor private static func post(_ request: URLRequest) async throws -> (Int, Data) {
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: NoRedirect())
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    /// Parse only fixed protocol tokens. Untrusted messages and transport details never reach logs or UI.
+    static func outcome(_ code: Int, _ body: Data) -> Outcome {
+        struct Reply: Decodable {
+            let status: String?
+            let ok: Bool?
+            let error: String?
+            let conflicting_segment_id: Int?
+        }
+        let reply = try? JSONDecoder().decode(Reply.self, from: body)
+        switch code {
+        case 0: return .uncertain
+        case 400, 422: return .invalid
+        case 409:
+            if reply?.status == "already_approved" { return .duplicate }
+            return (reply?.conflicting_segment_id ?? 0) > 0 ? .conflict : .rejected
+        case 429: return .limited
+        case 200..<300:
+            if reply?.ok == false || reply?.error != nil { return .rejected }
+            switch reply?.status {
+            case "approved": return .approved
+            case "pending": return .pending
+            case "already_approved": return .duplicate
+            case "failed", "rejected", "error": return .rejected
+            case nil, "submitted", "accepted", "ok":
+                if code == 202 { return .pending }
+                return (body.isEmpty || reply?.ok == true || reply?.status != nil) ? .submitted : .uncertain
+            default: return .uncertain
             }
-        } catch let error as SkipDBError {
-            throw error
-        } catch {
-            DiagnosticsLog.log("skip", "submit leg=vortx transport-error")
-            throw error
+        default: return .rejected
         }
     }
 
-    /// The community skipdb.tv leg. Best-effort: no key means no submission and no error; any failure
-    /// is logged, not thrown. We give back to the database we read from when the user opts in with a key.
-    private static func submitToCommunity(_ req: SubmitRequest) async {
-        guard let key = ApiKeys.skipDBKey() else {   // no key: silently skip, our worker has it
-            DiagnosticsLog.log("skip", "submit leg=community skipped=no-key")
-            return
-        }
-        guard let url = URL(string: "https://api.skipdb.tv/api/segments") else { return }
-        var urlReq = URLRequest(url: url)
-        urlReq.httpMethod = "POST"
-        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlReq.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        urlReq.timeoutInterval = 10
-        do {
-            urlReq.httpBody = try JSONEncoder().encode(req)
-            let (_, response) = try await URLSession.shared.data(for: urlReq)
-            if let http = response as? HTTPURLResponse {
-                DiagnosticsLog.log("skip", "submit leg=community status=\(http.statusCode)")
-                if !(200..<300).contains(http.statusCode) {
-                    log.info("community skip submit returned \(http.statusCode, privacy: .public) (best-effort, ignored)")
-                }
+    @MainActor static func submit(
+        _ edit: SkipEditPolicy.Submission, to destinations: Destinations, current: @escaping @MainActor () -> Bool,
+        configured: @escaping @MainActor () -> Destinations = Destinations.configured,
+        transport: @escaping @MainActor (URLRequest) async throws -> (Int, Data) = post
+    ) async -> Report {
+        @MainActor func send(_ leg: Destination) async -> Receipt? {
+            guard destinations.enabled.contains(leg) else { return nil }
+            func result(_ outcome: Outcome) -> Receipt { .init(destination: leg, outcome: outcome) }
+            guard edit.issue == nil, let start = edit.startMs, let end = edit.endMs,
+                  leg == .primary || edit.compatible else { return result(.invalid) }
+            var body: [String: Any] = ["imdb_id": edit.imdbId, "segment_type": edit.kind, "start_ms": start, "end_ms": end]
+            body["season"] = edit.season
+            body["episode"] = edit.episode
+            body["duration_ms"] = edit.durationMs
+            let endpoint: String
+            let key: String?
+            switch leg {
+            case .primary: endpoint = "https://skip.vortx.tv/skip/contribute"; key = nil
+            case .community: endpoint = "https://api.skipdb.tv/api/segments"; key = destinations.communityKey
+            case .custom:
+                guard let base = destinations.customBase else { return result(.cancelled) }
+                endpoint = base + "/api/segments"
+                key = destinations.customKey
             }
-        } catch {
-            DiagnosticsLog.log("skip", "submit leg=community transport-error")
-            log.info("community skip submit failed (best-effort, ignored): \(String(describing: error), privacy: .public)")
+            guard let url = URL(string: endpoint), url.user == nil, url.password == nil, url.query == nil,
+                  url.fragment == nil, let payload = try? JSONSerialization.data(withJSONObject: body) else { return result(.invalid) }
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.httpMethod = "POST"
+            request.httpBody = payload
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let key { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            if leg == .primary { VortXEdgeAuth.sign(&request) }
+            guard !Task.isCancelled, current(), leg == .primary || destinations.matches(configured(), for: leg),
+                  current() else { return result(.cancelled) }
+            do {
+                let (status, data) = try await transport(request)
+                return result(outcome(status, data))
+            } catch {
+                // A timeout after sending is not proof that the server rejected the edit. Never replay it.
+                return result(.uncertain)
+            }
         }
-    }
 
-    /// The user's optional custom SkipDB-compatible leg. Best-effort, exactly like the community leg:
-    /// no configured URL means no submission and no error; any failure is logged, not thrown. POSTs the
-    /// same SubmitRequest body to `<customBase>/api/segments`. NOT VortX edge-signed: this is a
-    /// third-party host (VortXEdgeAuth only stamps our own *.vortx.tv hosts), so we never call sign() here.
-    private static func submitToCustom(_ req: SubmitRequest) async {
-        guard let base = CustomSkipProvider.baseURL() else {   // no/invalid URL: silently skip
-            DiagnosticsLog.log("skip", "submit leg=custom skipped=no-url")
-            return
-        }
-        guard let url = URL(string: base + "/api/segments") else { return }
-        var urlReq = URLRequest(url: url)
-        urlReq.httpMethod = "POST"
-        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let key = ApiKeys.customSkipKey() {   // optional: some mirrors are keyless
-            urlReq.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        }
-        urlReq.timeoutInterval = 10
-        do {
-            urlReq.httpBody = try JSONEncoder().encode(req)
-            let (_, response) = try await URLSession.shared.data(for: urlReq)
-            if let http = response as? HTTPURLResponse {
-                DiagnosticsLog.log("skip", "submit leg=custom status=\(http.statusCode)")
-                if !(200..<300).contains(http.statusCode) {
-                    log.info("custom skip provider submit returned \(http.statusCode, privacy: .public) (best-effort, ignored)")
-                }
-            }
-        } catch {
-            DiagnosticsLog.log("skip", "submit leg=custom transport-error")
-            log.info("custom skip provider submit failed (best-effort, ignored): \(String(describing: error), privacy: .public)")
-        }
+        async let primary = send(.primary)
+        async let community = send(.community)
+        async let custom = send(.custom)
+        return await Report(receipts: [primary, community, custom].compactMap { $0 })
     }
 
     /// Remove the cached VortX skip entry for an episode so the next fetch picks up the submission.
     static func invalidateCache(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double) async {
+        guard durationSeconds.isFinite, durationSeconds >= 0, durationSeconds <= Double(Int32.max) else { return }
         let key = SkipTimestampService.vortxCacheKey(imdbId: imdbId, season: season,
                                                      episode: episode, durationSeconds: durationSeconds)
         await SkipTimestampStore.shared.invalidate(for: key)
-    }
-
-    /// Minimal JSON value so a contribute error body (mixed bool/string fields) decodes without a
-    /// dedicated type; only the `error` string is read.
-    private enum JSONValue: Decodable {
-        case string(String)
-        case bool(Bool)
-        case other
-
-        var stringValue: String? {
-            if case .string(let s) = self { return s }
-            return nil
-        }
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.singleValueContainer()
-            if let s = try? c.decode(String.self) { self = .string(s) }
-            else if let b = try? c.decode(Bool.self) { self = .bool(b) }
-            else { self = .other }
-        }
     }
 }

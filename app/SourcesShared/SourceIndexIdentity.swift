@@ -171,14 +171,58 @@ enum SourceIndexIdentity {
     struct MediaServerTarget: Equatable, Hashable, Sendable {
         private struct Storage: Equatable, Hashable, Sendable {
             let token: String
+            let metaID: String?
+            let videoID: String?
         }
 
         private let storage: Storage
 
         var token: String { storage.token }
 
-        fileprivate init(token: String) {
-            storage = Storage(token: token)
+        fileprivate init(token: String, metaID: String? = nil, videoID: String? = nil) {
+            storage = Storage(token: token, metaID: metaID, videoID: videoID)
+        }
+
+        /// A missing provider id permits the usual title search. Conflicting
+        /// type, title or episode evidence forbids the whole server lookup.
+        struct Lookup { let providerID: String? }
+        func lookup(imdb: String?, season: Int?, episode: Int?) -> Lookup? {
+            guard (season == nil) == (episode == nil),
+                  (0...9999).contains(season ?? 0), (0...9999).contains(episode ?? 0) else { return nil }
+            guard let meta = storage.metaID else {
+                guard let imdb, SourceIndexIdentity.imdbTitleID(imdb) == imdb,
+                      SourceIndexIdentity.contentKey(titleID: imdb, season: season, episode: episode) == token
+                else { return nil }
+                return Lookup(providerID: imdb)
+            }
+
+            // TMDB numbers are reused across movie and TV catalogues. Only
+            // this server lane sends a kind-specific query for such pages.
+            func title(_ raw: String) -> String? {
+                var parts = raw.lowercased().split(separator: ":", omittingEmptySubsequences: false)
+                guard parts.first == "tmdb" else { return nil }
+                parts.removeFirst()
+                if let kind = parts.first.map(String.init), ["movie", "tv", "series"].contains(kind) {
+                    guard (kind == "movie") == (season == nil) else { return nil }
+                    parts.removeFirst()
+                }
+                guard let digits = parts.first, digits.utf8.count <= 10, let id = Int(digits),
+                      id > 0, String(id) == digits else { return nil }
+                if parts.count != 1 {
+                    guard parts.count == 3, let season, let episode,
+                          String(season) == parts[1], String(episode) == parts[2] else { return nil }
+                }
+                return "tmdb:\(id)"
+            }
+            // A catalogue can use a different namespace and supply the
+            // only TMDB identity on the episode selected by the viewer.
+            var providerID = imdb
+            let roles: [String?] = [meta, storage.videoID]
+            for case let raw? in roles where raw.lowercased().hasPrefix("tmdb:") {
+                guard let id = title(raw), providerID == nil || providerID == id else { return nil }
+                providerID = id
+            }
+            return Lookup(providerID: providerID)
         }
     }
 
@@ -192,9 +236,9 @@ enum SourceIndexIdentity {
     /// than escaping it makes the one-part and two-part forms injective under Swift String equality.
     static func mediaServerTarget(metaID: String?, videoID: String? = nil) -> MediaServerTarget? {
         guard let meta = mediaServerFallbackPart(metaID) else { return nil }
-        guard let videoID else { return MediaServerTarget(token: "meta:\(meta)") }
+        guard let videoID else { return MediaServerTarget(token: "meta:\(meta)", metaID: meta) }
         guard let video = mediaServerFallbackPart(videoID) else { return nil }
-        return MediaServerTarget(token: "meta:\(meta)|video:\(video)")
+        return MediaServerTarget(token: "meta:\(meta)|video:\(video)", metaID: meta, videoID: video)
     }
 
     private static func mediaServerFallbackPart(_ raw: String?) -> String? {

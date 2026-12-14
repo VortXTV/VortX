@@ -29,6 +29,7 @@ enum NZBIndexerClient {
     struct Capabilities: Sendable, Equatable {
         let movieSearch: Bool
         let tvSearch: Bool
+        var support = NZBSearchSupport()
         /// Stable name shared with the Android test and the fixture.
         var key: String {
             switch (movieSearch, tvSearch) {
@@ -43,7 +44,7 @@ enum NZBIndexerClient {
     /// Query names every request built here owns; an endpoint's own copy of one is dropped, never sent twice.
     private static let ownedQueryNames: Set<String> = ["t", "o", "apikey", "q", "season", "ep", "imdbid", "limit", "offset"]
 
-    static func requestURL(endpoint: URL, apiKey: String, search: Search, fallback: Bool = false) -> URL? {
+    static func requestURL(endpoint: URL, apiKey: String, search: Search, fallback: Bool = false, idOnly: Bool = false) -> URL? {
         guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(endpoint), !apiKey.isEmpty,
               !search.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               search.title.utf8.count <= 512 else { return nil }
@@ -56,7 +57,17 @@ enum NZBIndexerClient {
         q.append(URLQueryItem(name: "limit", value: String(maxResults)))
         q.append(URLQueryItem(name: "o", value: "xml"))
         q.append(URLQueryItem(name: "apikey", value: apiKey))
-        if fallback {
+        if idOnly {
+            guard let imdb = search.imdbID else { return nil }
+            let id = imdb.lowercased().hasPrefix("tt") ? String(imdb.dropFirst(2)) : imdb
+            guard !id.isEmpty, id.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            q.append(URLQueryItem(name: "t", value: search.isSeries ? "tvsearch" : "movie"))
+            q.append(URLQueryItem(name: "imdbid", value: id))
+            if search.isSeries, let season = search.season, let episode = search.episode {
+                q.append(URLQueryItem(name: "season", value: String(season)))
+                q.append(URLQueryItem(name: "ep", value: String(episode)))
+            }
+        } else if fallback {
             var title = search.title
             if search.isSeries, let season = search.season, let episode = search.episode {
                 title += String(format: " S%02dE%02d", season, episode)
@@ -103,19 +114,33 @@ enum NZBIndexerClient {
         return c?.url
     }
 
+    // ID-only mode can legitimately skip a title without sending a request.
+    typealias SearchResponse = (releases: [Release], unlinked: Int, usedFallback: Bool, didSearch: Bool)
+
     /// One search with its diagnostics line: the indexer host (never the URL, which carries the API key),
     /// how many releases came back, how many items had no usable NZB link, and any failure.
-    static func search(config: NZBIndexerConfig, apiKey: String, search: Search) async throws -> [Release] {
+    static func search(config: NZBIndexerConfig, apiKey: String, search: Search,
+                       scope: NZBIndexerStore.Scope?, revision: Int,
+                       isCurrent: @MainActor @Sendable () -> Bool) async throws -> [Release] {
         let host = URL(string: config.endpoint)?.host?.lowercased() ?? "invalid"
         let kind = search.isSeries ? "tv" : "movie"
         let started = Date()
         func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
         do {
-            let outcome = try await performSearch(config: config, apiKey: apiKey, search: search)
+            let outcome = try await performSearch(config: config, apiKey: apiKey, search: search, isCurrent: isCurrent)
             DiagnosticsLog.log("usenet", "indexer host=\(host) search=\(kind) result=ok releases=\(outcome.releases.count) "
                 + "unlinked=\(outcome.unlinked) fallback=\(outcome.usedFallback) elapsed=\(elapsed())ms")
+            if let scope, outcome.didSearch {
+                await NZBIndexerActivity.session.record(scope: scope, revision: revision, id: config.id,
+                                                        results: outcome.releases.count, isCurrent: isCurrent)
+            }
             return outcome.releases
         } catch {
+            if let scope, !(error is CancellationError), (error as? URLError)?.code != .cancelled,
+               (error as? Failure) != .invalidRequest {
+                await NZBIndexerActivity.session.record(scope: scope, revision: revision, id: config.id,
+                                                        results: nil, isCurrent: isCurrent)
+            }
             let reason: String
             switch error as? Failure {
             case .api(let code): reason = "api_\(code)"
@@ -127,36 +152,72 @@ enum NZBIndexerClient {
         }
     }
 
-    private static func performSearch(config: NZBIndexerConfig, apiKey: String, search: Search) async throws
-        -> (releases: [Release], unlinked: Int, usedFallback: Bool) {
-        guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(config.endpoint),
-              let url = requestURL(endpoint: endpoint, apiKey: apiKey, search: search) else { throw Failure.invalidRequest }
+    private static func performSearch(config: NZBIndexerConfig, apiKey: String, search: Search,
+                                      isCurrent: @MainActor @Sendable () -> Bool) async throws
+        -> SearchResponse {
+        guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(config.endpoint) else { throw Failure.invalidRequest }
         let deadline = Date().addingTimeInterval(timeout)
-        var request = URLRequest(url: url); request.timeoutInterval = timeout
         let delegate = SameOriginRedirectDelegate(origin: endpoint)
         let configuration = URLSessionConfiguration.ephemeral; configuration.timeoutIntervalForRequest = timeout; configuration.timeoutIntervalForResource = timeout
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let data = try await fetch(session: session, request: request, delegate: delegate, deadline: deadline)
-        var releases: [Release]
+        return try await searchResponses(config: config, apiKey: apiKey, search: search, isCurrent: isCurrent) { url in
+            guard Date() < deadline else { throw Failure.transport }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = max(1, deadline.timeIntervalSinceNow)
+            return try await fetch(session: session, request: request, delegate: delegate, deadline: deadline)
+        }
+    }
+
+    /// One shared deadline, at most two searches. An explicit mode never falls through to Auto.
+    static func searchResponses(config: NZBIndexerConfig, apiKey: String, search: Search,
+                                isCurrent: @MainActor @Sendable () -> Bool = { true },
+                                send: @Sendable (URL) async throws -> Data) async throws
+        -> SearchResponse {
+        guard case .success(let endpoint) = NZBIndexerEndpointPolicy.validate(config.endpoint) else { throw Failure.invalidRequest }
+        let mode = config.searchPlan?.mode ?? .auto
+        let support = config.searchPlan?.support ?? NZBSearchSupport()
+        guard support.permits(mode) else { throw Failure.invalidRequest }
+        let idAvailable = search.isSeries ? support.episodeID : support.movieID
+        let primary = mode == .auto || (mode != .title && idAvailable)
+            ? requestURL(endpoint: endpoint, apiKey: apiKey, search: search, idOnly: mode != .auto) : nil
+        if mode == .auto && primary == nil { throw Failure.invalidRequest }
+        var releases: [Release] = []
         var unlinked = 0
-        do { (releases, unlinked) = try parseCounting(data: data, indexerHost: endpoint.host) }
-        catch Failure.api(203) { releases = [] } // Newznab: requested function unavailable.
-        // Some compatible endpoints do not implement movie/tvsearch. An EMPTY, successful specific
-        // response may fall back to the mandatory generic `t=search`; API errors remain visible to the
-        // caller and are never disguised as an empty result.
-        guard releases.isEmpty, let fallbackURL = requestURL(endpoint: endpoint, apiKey: apiKey, search: search, fallback: true) else {
-            return (releases, unlinked, false)
+        func matchingEpisode(_ rows: [Release]) -> [Release] {
+            guard search.isSeries, let season = search.season, let episode = search.episode else { return rows }
+            let token = String(format: "(?i)s%02de%02d(?![0-9])", season, episode)
+            return rows.filter { $0.title.range(of: token, options: .regularExpression) != nil }
         }
-        guard Date() < deadline else { throw Failure.transport }
-        var fallback = URLRequest(url: fallbackURL); fallback.timeoutInterval = max(1, deadline.timeIntervalSinceNow)
-        let fallbackData = try await fetch(session: session, request: fallback, delegate: delegate, deadline: deadline)
-        let (fallbackReleases, fallbackUnlinked) = try parseCounting(data: fallbackData, indexerHost: endpoint.host)
-        guard search.isSeries, let season = search.season, let episode = search.episode else {
-            return (fallbackReleases, unlinked + fallbackUnlinked, true)
+        if let primary {
+            guard await isCurrent() else { throw CancellationError() }
+            try Task.checkCancellation()
+            do {
+                (releases, unlinked) = try parseCounting(data: await send(primary), indexerHost: endpoint.host)
+                if mode != .auto { releases = matchingEpisode(releases) }
+            } catch Failure.api(203) where mode == .auto || mode == .both {
+                // Newznab reports that this function is unavailable. Only these modes permit text.
+            }
         }
-        let token = String(format: "(?i)s%02de%02d(?![0-9])", season, episode)
-        return (fallbackReleases.filter { $0.title.range(of: token, options: .regularExpression) != nil }, unlinked + fallbackUnlinked, true)
+        if mode == .id || (mode == .auto && !releases.isEmpty) { return (releases, unlinked, false, primary != nil) }
+        guard let titleURL = requestURL(endpoint: endpoint, apiKey: apiKey, search: search, fallback: true) else {
+            throw Failure.invalidRequest
+        }
+        guard await isCurrent() else { throw CancellationError() }
+        try Task.checkCancellation()
+        do {
+            let (text, skipped) = try parseCounting(data: await send(titleURL), indexerHost: endpoint.host)
+            unlinked += skipped
+            let matching = matchingEpisode(text)
+            if mode == .both {
+                var seen = Set<URL>()
+                releases = Array((releases + matching).filter { seen.insert($0.enclosureURL).inserted }.prefix(maxResults))
+            } else { releases = matching }
+        } catch {
+            try Task.checkCancellation()
+            if releases.isEmpty || error is CancellationError { throw error }
+        }
+        return (releases, unlinked, mode == .auto, true)
     }
 
     private static func fetch(session: URLSession, request: URLRequest, delegate: SameOriginRedirectDelegate, deadline: Date) async throws -> Data {
@@ -188,7 +249,7 @@ enum NZBIndexerClient {
         try screen(data)
         let parser = NewznabCapsParser(); guard parser.parse(data) else { throw Failure.malformed }
         if let code = parser.errorCode { throw Failure.api(code: code) }
-        return Capabilities(movieSearch: parser.movieSearch, tvSearch: parser.tvSearch)
+        return Capabilities(movieSearch: parser.movieSearch, tvSearch: parser.tvSearch, support: parser.support)
     }
 
     /// Internal entities can expand far beyond the received byte cap. RSS/Newznab does not need document type
@@ -364,6 +425,10 @@ private final class NewznabCapsParser: NSObject, XMLParserDelegate {
     private(set) var errorCode: Int?
     private(set) var movieSearch = false
     private(set) var tvSearch = false
+    private(set) var support = NZBSearchSupport()
+    private var depth = 0
+    private var inSearching = false
+    private var declarations = Set<String>()
     private var sawRoot = false
     private var validRoot = false
     private var missingCode = false
@@ -385,8 +450,21 @@ private final class NewznabCapsParser: NSObject, XMLParserDelegate {
             // A refusal without a numeric code carries nothing the test may show; it is no Newznab answer.
             if n == "error" { errorCode = Int(attributes["code"] ?? ""); missingCode = errorCode == nil }
         }
+        depth += 1
+        if depth == 2 { inSearching = n == "searching" }
         let available = attributes["available"]?.lowercased() == "yes"
         if n == "movie-search" { movieSearch = available }
         if n == "tv-search" { tvSearch = available }
+        guard depth == 3, inSearching, ["search", "movie-search", "tv-search"].contains(n) else { return }
+        let allowed = declarations.insert(n).inserted && available
+        let params = Set((attributes["supportedParams"] ?? "").lowercased().split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        })
+        if n == "search" { support.title = allowed && params.contains("q") }
+        if n == "movie-search" { support.movieID = allowed && params.contains("imdbid") }
+        if n == "tv-search" { support.episodeID = allowed && params.isSuperset(of: ["imdbid", "season", "ep"]) }
+    }
+    func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName qName: String?) {
+        depth -= 1
     }
 }

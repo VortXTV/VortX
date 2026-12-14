@@ -234,6 +234,8 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 // above (HDR / DV, AV1, Stated quality). They write the same store keys.
             }
 
+            SourceLimitSettings(store)
+
             SettingsSection(
                 title = "Availability",
                 footer = "Direct links start immediately. Instant-only, dead-torrent, and audio-language " +
@@ -299,6 +301,8 @@ fun SourcesSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     onCheckedChange = { value -> mutate { keywordsAreRegex = value } },
                 )
             }
+
+            SourcePatternSettings(store.patterns)
 
             // Excluded-source behavior (Hide / Rank) and Auto-pick best moved to the Smart source selection
             // chips above; they write the same `avoidBehavior` / `autoPickBest` store keys.

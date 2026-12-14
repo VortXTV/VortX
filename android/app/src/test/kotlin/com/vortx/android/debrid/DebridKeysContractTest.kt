@@ -17,6 +17,20 @@ import org.junit.Test
 class DebridKeysContractTest {
 
     @Test
+    fun signedOutOrRetiredOwnerCannotProjectAnEmptyAvailableTorrentRoute() {
+        var state: DebridAccountOwnerState = DebridAccountOwnerState.SignedOutLocal(4L)
+        val keys = DebridKeys(FakeDebridKeyValueStore(), DebridAccountOwnerBinding().apply { bind { state } })
+        val local = checkNotNull(keys.readDownloadOwner())
+        assertTrue(keys.torrentServices(local) == null)
+        state = DebridAccountOwnerState.Account("fixture-a", 5L)
+        val account = checkNotNull(keys.readDownloadOwner())
+        val services = checkNotNull(keys.torrentServices(account))
+        assertTrue(services.first >= 0L && services.second.isEmpty())
+        state = DebridAccountOwnerState.Account("fixture-a", 6L)
+        assertTrue(keys.torrentServices(account) == null)
+    }
+
+    @Test
     fun unknownOwnerCannotReadOrClaimLegacyUntilSignOutIsDefinitive() {
         val legacyKey = DebridService.REAL_DEBRID.legacyStorageKey
         val values = mutableMapOf(legacyKey to "legacy-key")

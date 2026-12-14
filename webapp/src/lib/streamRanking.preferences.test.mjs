@@ -26,6 +26,17 @@ const FILTERS_OFF = {
   minResolution: 0, hideUnknownResolution: false, preferredAudioOnly: false, audioLang: "", preferKeywords: "",
 };
 
+test("Instant only accepts web links without a contradictory claim and never promotes a raw torrent", () => {
+  const link = { url: "https://media.invalid/play" };
+  const streams = [link, { ...link, name: "⚡ [RD+]" }, { ...link, name: "⚡ not cached" },
+    { ...link, name: "cached false" }, { ...link, name: "[RD+] pending" },
+    { ...link, name: "⚡ {not cached}" }, { ...link, name: "not in cache ⚡" }, { ...link, behaviorHints: { notWebReady: true } },
+    { name: "cached", infoHash: "a".repeat(40) }];
+  const groups = [{ transportUrl: "a", addonName: "A", streams }];
+  assert.deepEqual(applyStreamFilters(groups, { ...FILTERS_OFF, instantOnly: true })[0].streams, streams.slice(0, 2));
+  assert.deepEqual(applyStreamFilters(groups, FILTERS_OFF)[0].streams, streams);
+});
+
 /** The case's settings in the web's own names. The web keeps one audio language: the viewer's first. */
 function webSettings(settings) {
   return {

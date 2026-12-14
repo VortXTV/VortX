@@ -151,6 +151,105 @@ internal object OHJson {
     }
 }
 
+/** A declaration names standard items in the original nativeSync document, never the merged
+ * state. Mask only those fields in disposable comparison copies. Persist the engine's actual
+ * typed result (including a surviving fact), never the masked comparison material. */
+private object OHGenreDrops {
+    private const val FACT = "vortxGenreFact"
+    private val digest = Regex("[0-9a-f]{64}")
+    private data class Path(val parts: List<String>, val record: String?)
+
+    fun comparison(raw: ByteArray, typed: ByteArray, declaration: ByteArray?): Pair<ByteArray, ByteArray> {
+        if (declaration == null) return raw to typed
+        require(declaration.size <= 1024 * 1024)
+        val entries = OHJson.array(declaration)
+        if (entries.isEmpty()) return raw to typed
+        require(entries.size <= 4096)
+        val paths = entries.map { path(OHJson.text(it)) }
+        require(paths.toSet().size == paths.size)
+        return mask(raw, typed, paths, 0)
+    }
+
+    private fun path(pointer: String): Path {
+        require(pointer.startsWith('/') && pointer.toByteArray(Charsets.UTF_8).size <= 4096)
+        val p = pointer.substring(1).split('/', limit = 9).map { token ->
+            val decoded = token.replace("~1", "/").replace("~0", "~")
+            require(decoded.isNotBlank() && decoded.replace("~", "~0").replace("/", "~1") == token)
+            decoded
+        }
+        fun ownSlot() = p[3].startsWith("own:") && digest.matches(p[3].substring(4))
+        val record = when {
+            p.size == 5 && p[0] == "libraries" && p[2] == "records" && p[4] == "value" -> p[3]
+            p.size == 8 && p[0] == "accountSlots" && p[2] == "slots" && (p[3] == "shared" || ownSlot()) &&
+                p[4] == "library" && p[5] == "records" && p[7] == "value" -> p[6]
+            p.size == 8 && p[0] == "accountSlots" && p[2] == "slots" && ownSlot() &&
+                p[4] == "sourceBaseline" && p[5] == "library" && p[6] == "items" -> null
+            p.size == 6 && p[0] == "legacyImport" && p[1] == "baseline" && p[2] == "libraries" &&
+                p[4] == "items" -> null
+            p.size == 7 && p[0] == "ownerHistory" && p[1] == "sources" && p[2] == "sources" &&
+                digest.matches(p[3]) && p[4] == "library" && p[5] == "items" -> null
+            else -> error("Unexpected library genre location")
+        }
+        if (record == null) require(p.last().toIntOrNull()?.let { it >= 0 && it.toString() == p.last() } == true)
+        return Path(p, record)
+    }
+
+    // Group common prefixes so a library containing many bad items is only decoded once per side.
+    private fun mask(raw: ByteArray, typed: ByteArray, paths: List<Path>, depth: Int): Pair<ByteArray, ByteArray> {
+        val first = paths.first()
+        if (depth == first.parts.size) {
+            val a = OHJson.Obj(raw); val b = OHJson.Obj(typed)
+            require(paths.size == 1 && a.text("kind") == "standard" && b.text("kind") == "standard")
+            require(a.text("id").isNotBlank())
+            a.text("name")
+            val key = a.text("type") + ":" + a.text("id")
+            require(first.record == null || first.record == key)
+            require(a["genres"] != null || a[FACT] != null)
+            if (b["genres"] != null || b[FACT] != null) {
+                require(first.record != null) // immutable evidence must be genre-free
+                requireRetainedSubset(a, b)
+            }
+            return a.remove("genres").remove(FACT).encoded() to b.remove("genres").remove(FACT).encoded()
+        }
+        val children = paths.groupBy { it.parts[depth] }
+        if (first.record == null && depth == first.parts.lastIndex) {
+            val a = OHJson.array(raw).toMutableList(); val b = OHJson.array(typed).toMutableList()
+            require(a.size == b.size)
+            for ((key, nested) in children) {
+                val index = key.toInt()
+                require(index in a.indices)
+                val (left, right) = mask(a[index], b[index], nested, depth + 1)
+                a[index] = left; b[index] = right
+            }
+            return OHJson.array(a) to OHJson.array(b)
+        }
+        val a = OHJson.Obj(raw); val b = OHJson.Obj(typed)
+        for ((key, nested) in children) {
+            val (left, right) = mask(a.raw(key), b.raw(key), nested, depth + 1)
+            a.setValidated(key, left); b.setValidated(key, right)
+        }
+        return a.encoded() to b.encoded()
+    }
+
+    private fun requireRetainedSubset(a: OHJson.Obj, b: OHJson.Obj) {
+        val genres = b.raw("genres")
+        require(genres.size <= 8192 && OHJson.utf8(genres) != "null")
+        fun depth(value: ByteArray, remaining: Int) {
+            when (value.first().toInt().toChar()) {
+                '[' -> { require(remaining > 0); OHJson.array(value).forEach { depth(it, remaining - 1) } }
+                '{' -> { require(remaining > 0); val o = OHJson.Obj(value); o.keys.forEach { depth(o.raw(it), remaining - 1) } }
+            }
+        }
+        depth(genres, 4)
+        require(OHJson.equal(a.raw("genres"), genres))
+        // Even an explicit null fact is a bad fact. It cannot become unstamped genre data.
+        val old = a.obj(FACT); val kept = b.obj(FACT)
+        require(kept.keys == setOf("observedAt", "value") && old.keys.size > kept.keys.size)
+        require(OHJson.integer(kept.raw("observedAt")) in 1L..9_007_199_254_740_990L)
+        require(kept.keys.all { OHJson.equal(old.raw(it), kept.raw(it)) } && OHJson.equal(genres, kept.raw("value")))
+    }
+}
+
 /** No authority is minted by this serializer. Every raw sibling survives unless explicitly owned. */
 internal class NativeOwnerHistoryAccount(raw: ByteArray) {
     private val root = OHJson.Obj(raw)
@@ -395,9 +494,14 @@ internal class OHState private constructor(private val root: OHJson.Obj, private
         val NATIVE = setOf("websiteAddonReceipts", "accountSlots", "legacyProfileEditReceipts", "legacyImport", "schemaVersion", "scope", "ownerProfileId", "profiles", "addons", "libraries", "watches")
         private val HOST = setOf("hostProfilePreferences", "hostProfileSyncPending", "nativeHostPreferenceState", "websiteProfileEditPending", "websiteProfileEditCertificates", "websiteAddonEditPending")
         val RETAINED = setOf("hostDocument", "legacyImportMaterial", "excludedCredentialPaths", "legacyWebsiteBootstrap")
+        fun requirePeerNativeConservation(original: ByteArray, candidate: ByteArray, dropped: ByteArray?) {
+            val (left, right) = OHGenreDrops.comparison(original, candidate, dropped)
+            require(OHJson.equal(left, right)) { "Incoming native document differs from authenticated peer" }
+        }
         /** Native serde may omit unknown siblings; it may not change known data or source proof. */
-        fun requireColdNativeConservation(original: ByteArray, candidate: ByteArray) {
-            val before = OHJson.Obj(original); val after = OHJson.Obj(candidate)
+        fun requireColdNativeConservation(original: ByteArray, candidate: ByteArray, dropped: ByteArray? = null) {
+            val (left, right) = OHGenreDrops.comparison(original, candidate, dropped)
+            val before = OHJson.Obj(left); val after = OHJson.Obj(right)
             val known = NATIVE + "ownerHistory"
             known.forEach { key ->
                 val x = before[key]; val y = after[key]

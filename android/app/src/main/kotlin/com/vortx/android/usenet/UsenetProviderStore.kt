@@ -17,6 +17,16 @@ internal sealed interface UsenetProviderRead {
     data class UnavailableOrCorrupt(override val owner: DebridOwnerToken?, override val revision: Long) : UsenetProviderRead
 }
 
+/** Playback may read a revision and check that it is still current. It cannot edit the list. */
+internal interface UsenetPlaybackProviders {
+    fun snapshot(owner: DebridOwnerToken?): UsenetProviderRead
+    fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long): Boolean
+
+    // A saved account awaiting repair is still configured. It cannot imply cloud consent.
+    fun isConfigured(owner: DebridOwnerToken?): Boolean =
+        (snapshot(owner) as? UsenetProviderRead.Available)?.servers?.enabledServers?.isNotEmpty() == true
+}
+
 /**
  * Coordinates the two locks that protect a saved-server document.  The credential-owner transaction is
  * always outermost: it fences an account transition for the entire document operation, and prevents a
@@ -51,10 +61,12 @@ internal class UsenetProviderStore(
     private val mutateCurrentOwner: (DebridOwnerToken, () -> Boolean) -> Boolean = { owner, mutation ->
         if (UsenetCredentialOwnerPolicy.permits(owner, currentOwner())) mutation() else false
     },
-) {
+) : UsenetPlaybackProviders {
     private val store = FailClosedCredentialStore(context, ENCRYPTED_FILE, PLAIN_FALLBACK_FILE, TAG)
 
-    fun snapshot(owner: DebridOwnerToken? = currentOwner()): UsenetProviderRead {
+    fun snapshot() = snapshot(currentOwner())
+
+    override fun snapshot(owner: DebridOwnerToken?): UsenetProviderRead {
         owner ?: return UsenetProviderRead.UnavailableOrCorrupt(null, 0)
         return UsenetProviderOwnerTransaction.run(
             owner = owner,
@@ -81,7 +93,7 @@ internal class UsenetProviderStore(
     fun load(owner: DebridOwnerToken? = currentOwner()): UsenetProviderCredentials? =
         (snapshot(owner) as? UsenetProviderRead.Available)?.servers?.firstEnabledCredentials
 
-    fun isConfigured(owner: DebridOwnerToken? = currentOwner()): Boolean = load(owner) != null
+    fun isConfigured() = isConfigured(currentOwner())
 
     /**
      * Save a complete list only if based on [expectedRevision]. A corrupt non-empty encrypted value returns
@@ -93,8 +105,7 @@ internal class UsenetProviderStore(
         owner: DebridOwnerToken? = currentOwner(),
     ): Boolean {
         owner ?: return false
-        val next = UsenetProviderServerList(servers = servers)
-        if (!UsenetProviderServerList.isValid(next)) return false
+        val next = UsenetProviderServerList(servers = servers.toList())
         return UsenetProviderOwnerTransaction.run(
             owner = owner,
             mutateCurrentOwner = mutateCurrentOwner,
@@ -106,17 +117,19 @@ internal class UsenetProviderStore(
             } else {
                 val confirmed = store.confirmedSnapshot(storageKey(owner))
                 val raw = confirmed.values[storageKey(owner)]
+                val previous = if (raw == null) emptyList() else UsenetProviderServerList.decode(raw)?.servers
                 if (confirmed.availability != PersistentCredentialAvailability.AVAILABLE ||
-                    (raw != null && UsenetProviderServerList.decode(raw) == null)
+                    previous == null || !next.canSaveOver(previous)
                 ) {
                     false
                 } else {
-                    val previous = raw?.let(UsenetProviderServerList::decode)?.servers.orEmpty()
                     val saved = store.set(mapOf(storageKey(owner) to next.toJson().toString()))
                     if (saved) {
                         bump(owner)
+                        RepairOptIn.local.revoke()
+                        com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
                         // A new or edited provider may carry a release the old ones were missing.
-                        if (UsenetReleaseMemory.providersAddedOrChanged(releaseIdentities(previous), releaseIdentities(servers))) {
+                        if (UsenetReleaseMemory.providersAddedOrChanged(releaseIdentities(previous), releaseIdentities(next.servers))) {
                             UsenetReleaseMemory.installed()?.clearDead()
                         }
                     }
@@ -126,7 +139,7 @@ internal class UsenetProviderStore(
         }
     }
 
-    /** Old one-server writes update the first server in-place and preserve every fallback after it. */
+    /** Update the account returned by load, or repair the first configured row when none is eligible. */
     fun save(credentials: UsenetProviderCredentials, owner: DebridOwnerToken? = currentOwner()): Boolean {
         if (!credentials.isValid) return false
         val read = snapshot(owner)
@@ -135,16 +148,16 @@ internal class UsenetProviderStore(
             is UsenetProviderRead.Missing -> read.revision
             is UsenetProviderRead.UnavailableOrCorrupt -> return false
         }
-        val old = (read as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
-        // Legacy callers mean “the active single provider”; retain their old behaviour by replacing the
-        // first enabled server, while still preserving every other server and its priority slot.
-        val first = old.firstOrNull { it.enabled } ?: old.firstOrNull()
+        val document = (read as? UsenetProviderRead.Available)?.servers
+        val old = document?.servers.orEmpty()
+        val first = document?.legacySaveTarget
         val replacement = UsenetProviderServer(
             id = first?.id ?: UsenetProviderServer.LEGACY_ID,
             name = first?.name?.takeIf { it.isNotBlank() } ?: credentials.host.trim(),
             host = credentials.host, port = credentials.port, username = credentials.username,
             password = credentials.password, maxConnections = credentials.maxConnections, useSSL = credentials.useSSL,
             enabled = first?.enabled ?: true,
+            automaticUse = first?.automaticUse ?: UsenetAutomaticUse.UNMETERED,
         )
         return saveServers(
             if (first == null) listOf(replacement) else old.map { if (it.id == first.id) replacement else it },
@@ -163,13 +176,13 @@ internal class UsenetProviderStore(
         return saveServers(emptyList(), revision, owner)
     }
 
-    fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long): Boolean =
+    override fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long): Boolean =
         UsenetCredentialOwnerPolicy.permits(owner, currentOwner()) && revision(owner) == expectedRevision
 
     private fun storageKey(owner: DebridOwnerToken): String = UsenetCredentialOwnerPolicy.storageKey(PREFIX, owner)
     private fun releaseIdentities(servers: List<UsenetProviderServer>): List<String> = servers.filter { it.enabled }
         .map { UsenetReleaseMemory.providerIdentity(it.host, it.port, it.username, it.useSSL) }
-    private fun revision(owner: DebridOwnerToken): Long = revisions.getOrPut(storageKey(owner)) { AtomicLong() }.get()
+    internal fun revision(owner: DebridOwnerToken): Long = currentRevision(owner)
     private fun bump(owner: DebridOwnerToken) { revisions.getOrPut(storageKey(owner)) { AtomicLong() }.incrementAndGet() }
 
     companion object {
@@ -178,6 +191,9 @@ internal class UsenetProviderStore(
         const val PLAIN_FALLBACK_FILE = "${ENCRYPTED_FILE}_plain"
         const val PREFIX = "vortx.usenet.provider."
         private val revisions = ConcurrentHashMap<String, AtomicLong>()
+        /** A revision check must not open or recover encrypted credentials. */
+        internal fun currentRevision(owner: DebridOwnerToken): Long =
+            revisions[UsenetCredentialOwnerPolicy.storageKey(PREFIX, owner)]?.get() ?: 0L
         private val locks = ConcurrentHashMap<String, Any>()
         private fun lock(owner: DebridOwnerToken): Any = locks.getOrPut("$PREFIX${owner.scope.storageSuffix}") { Any() }
     }

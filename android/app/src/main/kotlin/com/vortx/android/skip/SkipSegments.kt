@@ -10,7 +10,10 @@ import kotlin.math.roundToInt
 data class MpvChapter(val title: String, val start: Double)
 
 /// A skippable span the player offers to jump past. Mirrors Apple `SkipSegment`.
-data class SkipSegment(val kind: Kind, val start: Double, val end: Double) {
+data class SkipSegment(val kind: Kind, val start: Double, val end: Double, val serverPrompt: Boolean = false) {
+    // Checking the selected server for cues never consents to an automatic seek.
+    internal fun automaticDelaySeconds(configured: Int): Double = if (serverPrompt) 0.0 else configured.toDouble()
+
     enum class Kind(val raw: String) {
         INTRO("intro"), RECAP("recap"), CREDITS("credits"), PREVIEW("preview");
 
@@ -41,23 +44,31 @@ data class SegmentCandidate(
     val source: Source,
     val confidence: Double,
 ) {
-    /// Priority order: higher [priority] wins ties. Mirrors Apple `SegmentCandidate.Source` (a `Comparable`
-    /// backed by an Int rawValue).
+    /// Manual and verified server boundaries outrank estimates, independent of their confidence scores.
     enum class Source(val priority: Int) {
-        CHAPTER(0), CROWD_API(1), MANUAL(2),
+        CHAPTER(0), CROWD_API(1), SERVER(2), MANUAL(3),
     }
 }
 
 /// Merges candidates from all layers into the final skip segments. Every span passes sanity guards first
 /// (an intro must end in the first 60% of the runtime, credits must start in the back half), so one bad
-/// crowd entry or mis-titled chapter can never cause a wild mid-episode skip. Where two layers found the
-/// same span, the higher-confidence source wins. Mirrors Apple `SegmentResolver`.
+/// crowd entry or mis-titled chapter can never cause a wild mid-episode skip.
 object SegmentResolver {
 
     fun resolve(candidates: List<SegmentCandidate>, duration: Double): List<SkipSegment> {
-        if (duration <= 0) return emptyList()
+        if (!duration.isFinite() || duration <= 0) return emptyList()
         val pool = candidates.mapNotNull { clamp(it, duration) }.toMutableList()
         val result = mutableListOf<SkipSegment>()
+        // A title-wide estimate may describe the same section with a different label. Remove every
+        // overlap with the chosen boundary, including estimates that do not overlap each other.
+        val confirmed = pool.filter { it.source == SegmentCandidate.Source.MANUAL || it.source == SegmentCandidate.Source.SERVER }
+            .sortedWith(compareByDescending<SegmentCandidate> { it.source.priority }
+                .thenByDescending { it.confidence }.thenBy { it.start }.thenBy { it.end }.thenBy { it.kind })
+        for (span in confirmed) {
+            if (result.any { it.start < span.end && span.start < it.end }) continue
+            result.add(SkipSegment(span.kind, span.start, span.end, span.source == SegmentCandidate.Source.SERVER))
+            pool.removeAll { it.start < span.end && span.start < it.end }
+        }
         while (pool.isNotEmpty()) {
             val seed = pool.removeAt(0)
             val cluster = mutableListOf(seed)
@@ -81,6 +92,8 @@ object SegmentResolver {
     }
 
     private fun clamp(c: SegmentCandidate, duration: Double): SegmentCandidate? {
+        if (!c.start.isFinite() || !c.end.isFinite() || !c.confidence.isFinite()) return null
+        if (c.source == SegmentCandidate.Source.SERVER && (c.start < 0.0 || c.end > duration)) return null
         val start = maxOf(0.0, minOf(c.start, duration))
         val end = maxOf(0.0, minOf(c.end, duration))
         if (end - start < 5) return null // sub-5s spans are noise, not segments

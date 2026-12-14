@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Builds Infuse's documented x-callback play link with a stable, media-shaped filename.
@@ -7,6 +8,12 @@ import Foundation
 /// metadata and Skip Intro without adding a stream to the user's Infuse library.
 enum InfuseDeepLink {
     private static let fallbackExtension = "mkv"
+
+    /// Infuse accepts a fetchable subtitle URL. The player's mounted files, add-on receipts and
+    /// community tracks grant local playback only. Embedded tracks stay inside the original media.
+    static func captionNotice(selected: Bool) -> String? {
+        selected ? "Infuse opens the video only. Local, embedded and provider subtitles stay private." : nil
+    }
 
     /// `startSeconds` becomes Infuse's `position`; `subtitle` becomes `sub`, the subtitle Infuse loads with the
     /// video; `success`/`failure` become `x-success`/`x-error`, the callbacks that bring the viewer and their
@@ -89,22 +96,69 @@ enum InfuseDeepLink {
     }
 }
 
-/// The subtitle the viewer chose, handed to another player with the video. Only a web address that other app can
-/// fetch for itself is kept: a file inside VortX, a `data:` subtitle and anything VortX serves on this device's own
-/// loopback are out of its reach, so they are never handed over. Only players whose own documentation names a
-/// subtitle parameter receive it (Infuse's `sub`).
+/// A short-lived, explicitly released public address. No player file, add-on or local
+/// selection URL can be substituted for the viewer's independently checked WebVTT.
 struct ExternalSubtitle: Equatable, Sendable {
     let url: URL
+    private let verifiedAt: TimeInterval
 
-    init?(url: URL) {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
-              !host.isEmpty, !Self.isLoopback(host) else { return nil }
+    fileprivate init(url: URL, verifiedAt: TimeInterval) {
         self.url = url
+        self.verifiedAt = verifiedAt
     }
 
-    private static func isLoopback(_ host: String) -> Bool {
-        host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "0.0.0.0"
-            || host.hasPrefix("127.")
+    func isFresh(at now: TimeInterval) -> Bool { (0...10).contains(now - verifiedAt) }
+}
+
+/// Only viewer-entered static caption addresses. The pinned anonymous fetch, not this
+/// syntax check, establishes public DNS and HTTPS reachability on both reads.
+struct InfusePublicWebVTT: Sendable {
+    static let byteLimit = 1_048_576
+    let url: URL
+    private let digest: Data
+    private let received: TimeInterval
+
+    static func address(_ raw: String) -> URL? {
+        guard raw.utf8.count <= 240, raw.hasPrefix("https://"),
+              let url = URL(string: raw), url.absoluteString == raw,
+              let host = url.host, raw == "https://" + host + url.path,
+              host.range(of: #"\A(?:[a-z][a-z0-9-]{0,22}[a-z0-9]?\.){1,4}[a-z]{2,16}\z"#,
+                         options: .regularExpression) != nil,
+              !host.split(separator: ".").contains(where: { $0.hasPrefix("xn--") || $0.hasSuffix("-") }),
+              let suffix = host.split(separator: ".").last,
+              !["localhost", "local", "localdomain", "internal", "home", "lan", "invalid", "arpa",
+                "test", "example", "onion", "corp", "private"].contains(String(suffix)),
+              url.path.range(of: #"\A/(?:captions/|subtitles/)?(?:tt[0-9]{1,12}/(?:s[0-9]{1,3}e[0-9]{1,4}/)?)?[a-z]{2,3}(?:\.forced)?\.vtt\z"#,
+                             options: .regularExpression) != nil else { return nil }
+        return url
+    }
+
+    init?(url: URL, status: Int, headers: [String: String], data: Data, received: TimeInterval) {
+        guard Self.address(url.absoluteString) == url, status == 200, received.isFinite,
+              (1...Self.byteLimit).contains(data.count),
+              let type = headers["content-type"]?.lowercased().replacingOccurrences(of: " ", with: ""),
+              ["text/vtt", "text/vtt;charset=utf-8"].contains(type),
+              !headers.keys.contains(where: {
+                  ["set-cookie", "www-authenticate", "location", "content-location", "authorization",
+                   "content-encoding", "refresh"].contains($0.lowercased())
+              }),
+              headers["vary"].map({ $0.lowercased() == "accept-encoding" }) ?? true,
+              let text = String(data: data, encoding: .utf8), text.hasPrefix("WEBVTT\n\n") || text.hasPrefix("WEBVTT\r\n\r\n"),
+              text.contains(" --> "), !text.contains("<"), !text.contains("\\"), !text.contains("/"),
+              !text.contains("#EXT"), !text.contains("{"), !text.utf8.contains(0),
+              text.range(of: #"[A-Za-z][A-Za-z0-9+.-]{1,24}:"#,
+                         options: .regularExpression) == nil else { return nil }
+        self.url = url
+        self.digest = Data(SHA256.hash(data: data))
+        self.received = received
+    }
+
+    func usable(at now: TimeInterval) -> Bool { (0...600).contains(now - received) }
+
+    func release(verified: Self, consent: Bool, current: Bool, now: TimeInterval) -> ExternalSubtitle? {
+        guard consent, current, usable(at: now), verified.received >= received,
+              url.absoluteString == verified.url.absoluteString, digest == verified.digest else { return nil }
+        let subtitle = ExternalSubtitle(url: url, verifiedAt: verified.received)
+        return subtitle.isFresh(at: now) ? subtitle : nil
     }
 }

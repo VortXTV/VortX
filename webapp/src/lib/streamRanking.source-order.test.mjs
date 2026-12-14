@@ -24,6 +24,22 @@ const groups = [{ transportUrl: "https://addon.invalid", addonName: "Add-on", st
 const debridFirst = ["debrid", "usenet", "torrent", "direct"];
 const usenetFirst = ["usenet", "debrid", "torrent", "direct"];
 
+test("counting playable rows agrees with ranking without reading quality or ordering the sources", () => {
+  const mixed = [
+    { ...groups[0], streams: [{ externalUrl: "https://media.invalid" }, debrid, debrid, { infoHash: "a".repeat(40) }] },
+    { transportUrl: "other", addonName: "Other", streams: [{ ytId: "clip" }, usenet, { url: "file:///movie" }] },
+  ];
+  const releases = { isEmpty: false, verdict: stream => stream === usenet ? "dead" : null };
+  assert.equal(ranking.countPlayableStreams(mixed), 3, "duplicate and known-dead playable rows still count");
+  for (const keepOrder of [true, false]) {
+    const listed = rankedGroups(mixed, keepOrder, debridFirst, releases, "imax");
+    assert.equal(ranking.countPlayableStreams(mixed), listed.flatMap(group => group.streams).length);
+  }
+  const row = { url: "https://media.invalid/no-ranking", get name() { assert.fail("ranking a count"); } };
+  assert.equal(ranking.countPlayableStreams([{ ...groups[0], streams: [row] }]), 1);
+  assert.equal(ranking.countPlayableStreams([]), 0);
+});
+
 test("streams are classified into the saved source types", () => {
   assert.equal(sourceTypeOf(debrid), "debrid");
   assert.equal(sourceTypeOf(usenet), "usenet");
@@ -214,4 +230,88 @@ test("Prefer words choose which release stands for a flavour in the Quality pick
   assert.equal(web("").stream, plain);
   assert.equal(web("imax").stream, imax, "the preferred release stands for WEB");
   assert.equal(web("imax").label, "WEB  ·  4 GB", "the label names the release it plays");
+});
+
+test("file size and audio can independently require stated details without treating unknowns as matches", () => {
+  const filter = (names, flags, overrides = {}) => applyStreamFilters(
+    [{ streams: names.map(titled) }], { ...FILTERS_OFF, ...overrides }, flags)[0].streams.map(s => s.title);
+  const sized = ["Film 1080p 1.5 GB", "Title.2026.720p.700MiB", "40 MB", "1 GiB"];
+  const missing = ["Film", "100000 GB", "0 MB", "-1 GB", "5 Mbps", "1 GB/s", "{2 GB}", "4 Gbps"];
+  assert.deepEqual(filter([...sized, ...missing], { hideUnknownSize: true }), sized);
+  assert.deepEqual(filter([...sized, ...missing], {}), [...sized, ...missing]);
+  assert.deepEqual(filter(["2048 MiB", "2 GB", "3000 MiB", "0 GB", "Film"], { hideUnknownSize: true },
+    { maxFileSizeGB: 2 }), ["2048 MiB", "2 GB"]);
+  const labelled = ["Film 1080p English", "Film 720p Hindi", "Audio: German", "1080p Dual Audio English Hindi", "1440p Hindi", "540p French"];
+  const uncertain = ["English Patient", "The English Patient 1996 1080p", "1080p MULTI", "Dual", "English subtitles",
+    "1080p Subs: English", "1080p 🇮🇳", "1080p Englishman", "1080p No English", "Audio: not English", "1080p {French}", "Film"];
+  assert.deepEqual(filter([...labelled, ...uncertain], { hideUnknownAudio: true }), labelled);
+  assert.deepEqual(filter(labelled, { hideUnknownAudio: true }, { preferredAudioOnly: true, audioLang: "tr" }), labelled,
+    "an unsupported preference cannot reject known audio languages");
+  assert.deepEqual(filter(["Film", ...labelled], { hideUnknownAudio: true }, { preferredAudioOnly: true }),
+    [labelled[0], labelled[3]]);
+  assert.deepEqual(filter(["Film", "1080p MULTI"], {}, { preferredAudioOnly: true }), ["Film", "1080p MULTI"]);
+});
+
+test("a source name carrying quality cannot turn the movie title into an audio claim", () => {
+  const keep = { name: "1080p", title: "The English Patient", description: "Audio: French" };
+  const none = { name: "1080p", title: "The English Patient", description: "MULTI" };
+  const group = { streams: [none, keep] };
+  assert.deepEqual(applyStreamFilters([group], FILTERS_OFF, { hideUnknownAudio: true })[0].streams, [keep]);
+  assert.deepEqual(applyStreamFilters([group], { ...FILTERS_OFF, preferredAudioOnly: true }, { hideUnknownAudio: true })[0].streams, []);
+});
+
+test("automatic quality guard distinguishes explicit cinema and SD releases from title words and file extensions", () => {
+  for (const name of ["HDcam 1080p", "480p", "576i", "SD", "SDTV", "360p", "PAL 720x576", "Title 2020 CAM", "Film.2023.TS.1080p", "1080p HD-CAMRip",
+    "Film 1080p TS", "TELESYNC", "Film 540p BluRay", "HDTS", "CAMRip", "1080p 480p"]) {
+    assert.equal(ranking.automaticQualityAllowed(titled(name)), false, name);
+  }
+  for (const name of ["Filmed by Cam 2022 1080p", "SD Card 2024 720p", "Camera", "Title 1080p SDR", "4K", "Film 480 MB",
+    "Film.1080p.ts", "1080p {HDcam}", "Untitled", "1440p", "TS Eliot 2024 1080p", "Cam Newton", "SD Card", "1080p no CAM", "This is not SD", "5760p", "Scrub"]) {
+    assert.equal(ranking.automaticQualityAllowed(titled(name)), true, name);
+  }
+});
+
+test("file size digits and units cannot be borrowed from different fields", () => {
+  const kept = { name: "Film", description: "1.5 GB" };
+  const group = { streams: [{ name: "2025", title: "GB Film" }, { title: "1080", description: "MB file" },
+    { description: "720", behaviorHints: { filename: "GB.mkv" } }, kept] };
+  assert.deepEqual(applyStreamFilters([group], FILTERS_OFF, { hideUnknownSize: true })[0].streams, [kept]);
+});
+
+test("an explicit audio field and a subtitle field report only the audio language", () => {
+  const label = titled("Audio: English · Subs: French");
+  const other = titled("Audio: German · Subtitles: English");
+  const labelLast = titled("Subtitles: Hindi | Audio: English");
+  const group = { streams: [label, other, labelLast, titled("Subtitles: English"), titled("1080p English subtitles"),
+    titled("Subs: English · French"), titled("Subtitles: English | French · Spanish")] };
+  const local = { hideUnknownAudio: true };
+  assert.deepEqual(applyStreamFilters([group], FILTERS_OFF, local)[0].streams, [label, other, labelLast]);
+  assert.deepEqual(applyStreamFilters([group], { ...FILTERS_OFF, preferredAudioOnly: true }, local)[0].streams, [label, labelLast]);
+});
+
+test("a grouped file size is compared in full against the cap, never its last three digits", () => {
+  const grouped = ["1 234 MB", "1\u202f234 MB", "1\u00a0234 MiB", "Film 1080p 1\u2009234.5 MiB"].map(titled);
+  const small = titled("Film 700 MB");
+  const group = { streams: [...grouped, small] };
+  const strict = { hideUnknownSize: true };
+  assert.deepEqual(applyStreamFilters([group], { ...FILTERS_OFF, maxFileSizeGB: 1 }, strict)[0].streams, [small]);
+  assert.deepEqual(applyStreamFilters([group], { ...FILTERS_OFF, maxFileSizeGB: 2 }, strict)[0].streams, group.streams);
+  assert.deepEqual(applyStreamFilters([group], { ...FILTERS_OFF, maxFileSizeGB: 1 })[0].streams, group.streams,
+    "the original GB filter is unchanged when the opt-in is off");
+});
+
+test("a stated audio label survives its following resolution without adopting the subtitle language", () => {
+  const english = titled("Audio: English 1080p · Subs: French");
+  const french = titled("Audio: French 1080p · Subs: English");
+  const group = { streams: [english, french] };
+  const local = { hideUnknownAudio: true };
+  assert.deepEqual(applyStreamFilters([group], FILTERS_OFF, local)[0].streams, group.streams);
+  assert.deepEqual(applyStreamFilters([group], { ...FILTERS_OFF, preferredAudioOnly: true }, local)[0].streams, [english]);
+});
+
+test("Chinese subtitles and written script labels cannot satisfy a stated audio requirement", () => {
+  const speech = titled("Audio: Mandarin · 中字");
+  const group = { streams: [speech, ...["1080p 中字", "1080p 中文字幕", "1080p 简体", "1080p 繁體"].map(titled)] };
+  assert.deepEqual(applyStreamFilters([group], FILTERS_OFF, { hideUnknownAudio: true })[0].streams, [speech]);
+  assert.deepEqual(applyStreamFilters([group], FILTERS_OFF)[0].streams, group.streams);
 });

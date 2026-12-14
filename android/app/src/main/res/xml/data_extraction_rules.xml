@@ -32,6 +32,8 @@
         <exclude domain="sharedpref" path="vortx_trakt_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens_plain.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_meta.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_accounts.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_iptv_creds.xml" />
@@ -51,6 +53,12 @@
         <!-- The next episodes this device prepared for Up next, per profile, for the owner signed in here. Forgotten
              at sign-out; a copy elsewhere is not what that device prepared. -->
         <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
+        <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
+        <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+        <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />
+        <exclude domain="file" path="vortx_usenet_routes" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="Downloads" />
@@ -69,6 +77,8 @@
         <exclude domain="sharedpref" path="vortx_trakt_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_simkl_tokens_plain.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_meta.xml" />
+        <exclude domain="sharedpref" path="vortx_mediaserver_accounts.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens.xml" />
         <exclude domain="sharedpref" path="vortx_mediaserver_tokens_plain.xml" />
         <exclude domain="sharedpref" path="vortx_iptv_creds.xml" />
@@ -88,5 +98,11 @@
         <!-- The next episodes this device prepared for Up next, per profile, for the owner signed in here. Forgotten
              at sign-out; a copy elsewhere is not what that device prepared. -->
         <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
+        <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
+        <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+        <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares.xml" />
+        <exclude domain="sharedpref" path="vortx_network_shares_plain.xml" />
+        <exclude domain="file" path="vortx_usenet_routes" />
     </device-transfer>
 </data-extraction-rules>

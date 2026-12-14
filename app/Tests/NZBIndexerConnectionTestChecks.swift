@@ -140,7 +140,8 @@ private actor FixtureIndexer {
         func caps(_ name: String) -> NZBIndexerClient.Capabilities? {
             (bodies[name] as? String).flatMap { try? NZBIndexerClient.parseCaps(data: Data($0.utf8)) }
         }
-        check(caps("capsBoth") == .init(movieSearch: true, tvSearch: true), "caps reads movie and TV search")
+        check(caps("capsBoth") == .init(movieSearch: true, tvSearch: true, support: .init(title: true, movieID: true)),
+              "caps reads movie and TV search and only the supported title and IMDb parameters")
         check(caps("capsMovieOnly") == .init(movieSearch: true, tvSearch: false), "caps reads movie search only")
         check(caps("capsBare") == .init(movieSearch: false, tvSearch: false), "missing search kinds read as unavailable")
         for name in ["html", "capsEntityBomb", "rssOne", "empty"] {
@@ -203,6 +204,23 @@ private actor FixtureIndexer {
         let rss = Data((bodies["rssOne"] as? String ?? "").utf8)
         let indexer = FixtureIndexer([.http(status: 200, body: caps), .http(status: 200, body: rss)])
         let secret = "super-secret-key-123"
+        let stale = FixtureIndexer([.http(status: 200, body: caps)])
+        let scope = NZBIndexerStore.captureScope()
+        let revision = NZBIndexerStore.load(scope: scope).revision
+        let current: @MainActor @Sendable () -> Bool = { NZBIndexerStore.isCurrent(scope, revision: revision) }
+        for _ in 0..<2 {
+            do {
+                _ = try await NZBIndexerConnectionTest.run(endpoint: "https://indexer.example/api", apiKey: secret, isCurrent: current) { url, _ in
+                    await MainActor.run {
+                        _ = NZBIndexerStore.save(NZBIndexerConfig(id: "one", name: "One", endpoint: "https://indexer.example/api"),
+                                                 apiKey: "fixture", scope: scope)
+                    }
+                    return await stale.answer(url)
+                }
+                check(false, "stale test must stop")
+            } catch is CancellationError {}
+        }
+        check(await stale.urls.count == 1, "stale revision blocks the test search and repeated test")
         let earlier = DiagnosticsLog.lines.count
         _ = try await NZBIndexerConnectionTest.run(endpoint: "https://indexer.example/api", apiKey: secret) { url, _ in await indexer.answer(url) }
         let lines = DiagnosticsLog.lines.dropFirst(earlier)

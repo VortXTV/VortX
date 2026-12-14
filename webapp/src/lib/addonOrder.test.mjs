@@ -1,0 +1,918 @@
+import test, { beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
+
+// Real Add-ons, board, Discover, search, Detail, vault, profile and provider clients. No external requests.
+registerHooks({ resolve(specifier, context, next) {
+  if (specifier === "../styles/live.css") return { url:"data:text/javascript,", shortCircuit:true };
+  if (specifier === "../lib/player" && context.parentURL.endsWith("detail.ts")) {
+    return { url: "data:text/javascript," + encodeURIComponent(`
+      export const play=async(url,title,options)=>globalThis.episodePlays.push(options);
+      export const currentPlayToken=()=>globalThis.episodePlays.length;
+      export const isPlayerOpen=()=>false, close=()=>{}, setSkipSegments=()=>{};`), shortCircuit:true };
+  }
+  if (specifier === "../lib/skip" && context.parentURL.endsWith("detail.ts")) {
+    return { url:"data:text/javascript,export const fetchSkipSegments=async()=>[]", shortCircuit:true };
+  }
+  if (specifier === "../lib/trailer" && context.parentURL.endsWith("detail.ts")) {
+    return { url: "data:text/javascript,export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>'en'", shortCircuit: true };
+  }
+  if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+    return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+globalThis.HTMLElement = class extends EventTarget {};
+const dom = createFakeDom({ Base: HTMLElement });
+globalThis.document = dom.document;
+document.documentElement.style = { setProperty() {}, removeProperty() {} };
+document.querySelectorAll = selector => document.documentElement.querySelectorAll(selector);
+document.querySelector = selector => document.documentElement.querySelector(selector);
+dom.FakeElement.prototype.insertAdjacentHTML = function (where, html) {
+  assert.equal(where, "beforeend");
+  this.innerHTML += html;
+};
+globalThis.location = { hash: "#/addons", href: "https://app.invalid/" };
+globalThis.window = Object.assign(new EventTarget(), { setInterval:()=>1, clearInterval:()=>{}, clearTimeout:()=>{} });
+globalThis.requestAnimationFrame = () => 0;
+const saved = new Map();
+let quota = false;
+globalThis.localStorage = {
+  getItem: k => saved.get(k) ?? null,
+  setItem(k, v) { if (quota) throw Error("quota"); saved.set(k, v); },
+  removeItem(k) { if (quota) throw Error("quota"); saved.delete(k); },
+};
+globalThis.sessionStorage = { getItem: () => null };
+const rosterKey = "vortx.web.profiles.v1", selected = "vortx.web.activeProfile.v1";
+const roster = [{ id: "one", name: "Owner", look: {} }, { id: "two", name: "Guest", look: {} }];
+saved.set(rosterKey, JSON.stringify(roster));
+const sessionKey = "vortx.session.v1";
+const session = token => JSON.stringify({account:{id:"account"},token,dataKey:btoa("x".repeat(32))});
+const vault = await import("./vault.ts");
+vault.startSessionAuthority();
+const { renderAddons, wireAddons } = await import("../views/addons.ts");
+const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
+const { renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
+const { renderSearchShell, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
+const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const store = await import("./store.ts"), profiles = await import("./profiles.ts");
+const host = document.body.appendChild(document.createElement("main"));
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const installed = "vortx.web.addons.v1";
+const make = (name, type="movie") => ({ transportUrl: "https://" + name + ".invalid/secret-" + name + "/manifest.json",
+  manifest: { id: "shared", name, resources:["catalog","stream","meta"], catalogs:[{id:name, name, type, extraSupported:["search"]}] } });
+const A = make("Alpha"), B = make("Bravo","series"), C = make("Charlie","tv");
+const base = [A, B, C];
+const allow = list => saved.set(installed, JSON.stringify(list.map(a=>a.transportUrl)));
+const requests = [];
+let pending, missingMeta, missingEpisodes, streamReply, customMeta;
+const wait = (...ids) => { for (const id of ids) pending.set(id, Promise.withResolvers()); };
+async function finish(...ids) { for (const id of ids) { pending.get(id).resolve(); await tick(); } }
+globalThis.fetch = async url => {
+  const { hostname, pathname } = new URL(url);
+  const id = hostname.split(".")[0];
+  if (pathname.endsWith("/manifest.json")) return Response.json({});
+  requests.push([id, pathname]);
+  await pending.get(id)?.promise;
+  if (pathname.includes("/meta/") && customMeta) return Response.json({meta: customMeta});
+  if (pathname.includes("/stream/") && streamReply) return streamReply(id, pathname);
+  if (pathname.includes("/meta/") && id === missingMeta) return Response.json({});
+  if (pathname.includes("/meta/series/") && id === missingEpisodes) {
+    return Response.json({meta:{id:"tt123",type:"series",name:"Series"}});
+  }
+  if (pathname.includes("/meta/series/")) return Response.json({meta:{id:"tt123",type:"series",name:"Series",
+    videos:[1,2].map(episode=>({id:"tt123:1:"+episode,season:1,episode,title:"Part "+episode}))}});
+  if (pathname.includes("/meta/")) return Response.json({ meta:{id:"tt123", type:"movie", name:"Movie"} });
+  if (pathname.includes("/stream/")) return Response.json({streams:[{name:"1080p", url:"https://media.invalid/"+id}]});
+  const page = pathname.includes("skip=");
+  return Response.json({metas:[{id:page?id+"-more":id, name:id, type:"movie"},
+    {id:"overlap", name:"same-"+id, type:"movie"}]});
+};
+const show = (list=base) => { renderAddons(host,list,()=>assert.fail("unexpected account mutation")); wireAddons(host); };
+const find = selector => host.querySelector(selector);
+const panel = () => find("#addon-order");
+const names = () => panel().querySelectorAll("[data-order-name]").map(n=>n.textContent);
+const pick = task => click('[data-order-task="'+task+'"]');
+const move = (index,dir="up") => click('[data-order-move="'+dir+'"][data-index="'+index+'"]');
+function click(selector) {
+  const button = find(selector);
+  assert.ok(button && !button.disabled, "enabled " + selector);
+  button.focus();
+  button.click();
+}
+const local = () => [...saved].filter(([k])=>k.startsWith("vortx.web.addon-order."));
+function arrange() {
+  show();
+  pick("catalog"); move(2); move(1);
+  pick("stream"); move(1);
+  pick("search"); move(2);
+}
+beforeEach(() => {
+  streamReply=null; customMeta=null; quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
+  for (const [k] of local()) saved.delete(k);
+  saved.set(rosterKey, JSON.stringify(roster)); saved.set(selected,"one");
+  allow(base);
+  host.innerHTML="";
+});
+afterEach(() => { closeDetail(); });
+
+test("guest orders stay independent on reload with opaque installation IDs, keyboard focus and per-task reset", () => {
+  const original = saved.get(installed);
+  show();
+  assert.equal(local().length,0);
+  pick("stream");
+  assert.ok(find('[data-order-move="up"][data-index="0"]').disabled);
+  assert.match(find('[data-order-move="up"][data-index="1"]').getAttribute("aria-label"), /Bravo/);
+  const announcement = panel().querySelector('[role="status"]');
+  move(1);
+  assert.ok(announcement.isConnected, "the live status node survives a move");
+  assert.ok(panel().contains(document.activeElement) && !document.activeElement.disabled);
+  assert.match(panel().querySelector('[role="status"]').textContent,/Bravo/);
+  pick("search"); move(2);
+  pick("catalog"); move(2); move(1);
+  show();
+  assert.deepEqual(names(),["Charlie","Alpha","Bravo"]);
+  pick("search"); assert.deepEqual(names(),["Alpha","Charlie","Bravo"]);
+  pick("stream"); assert.deepEqual(names(),["Bravo","Alpha","Charlie"]);
+  assert.equal(local().length,3);
+  assert.doesNotMatch(JSON.stringify(local()), /secret|invalid|https|Alpha|Bravo|Charlie|shared|one/);
+  assert.doesNotMatch(panel().innerHTML, /secret|invalid|https/);
+  click("[data-order-reset]");
+  assert.deepEqual(names(),["Alpha","Bravo","Charlie"]);
+  pick("search"); assert.deepEqual(names(),["Alpha","Charlie","Bravo"]);
+  assert.equal(saved.get(installed),original);
+});
+
+test("reverse completion keeps Home rails, Search, typeahead and real stream groups independent", async () => {
+  arrange();
+  wait("alpha","bravo","charlie");
+  renderBoardShell(host,base);
+  let loading=loadBoard(base);
+  assert.deepEqual(requests.map(r=>r[0]), ["charlie","alpha","bravo"]);
+  await finish("bravo","alpha","charlie"); await loading;
+  for (const [i,id] of ["charlie","alpha","bravo"].entries()) assert.match(find("#rail-body-"+i).innerHTML, new RegExp(id));
+  renderDiscoverShell(host,[A,make("Charlie")],"movie");
+  assert.equal(find('[data-action="discover-catalog"]').textContent.trim(),"Charlie");
+  requests.length=0; wait("alpha","bravo","charlie");
+  renderSearchShell(host,"sample");
+  loading=loadSearch(base,"sample",false);
+  await finish("bravo","charlie");
+  await loadMoreSearch();
+  assert.equal(requests.length,3, "a partial first page cannot be requested twice");
+  await finish("alpha"); await loading;
+  const results = () => find("#search-grid").querySelectorAll("a").map(a=>a.getAttribute("href").split("/").pop());
+  assert.deepEqual(results(),["alpha","overlap","charlie","bravo"]);
+  assert.match(find("#search-grid").innerHTML,/same-alpha/);
+  await loadMoreSearch();
+  assert.deepEqual(results().slice(-3),["alpha-more","charlie-more","bravo-more"]);
+  requests.length=0;
+  await updateSearchSuggestions(base,"sample");
+  assert.deepEqual(requests.map(r=>r[0]),["alpha","charlie"]);
+  requests.length=0; wait("alpha","bravo","charlie");
+  loading=openDetail(host,base,"movie","tt123",null);
+  await finish("alpha"); await loading;
+  assert.deepEqual(requests.filter(r=>r[1].includes("/stream/")).map(r=>r[0]),["bravo","alpha","charlie"]);
+  await finish("charlie","bravo");
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(host.querySelectorAll('[data-action="filter"]').slice(1).map(n=>n.dataset.base),[B,A,C].map(a=>a.transportUrl));
+});
+
+test("search changes the one provider serving a type without adding requests, defaults stay progressive", async () => {
+  const list=[A,make("Bravo"),C];
+  renderSearchShell(host,"q"); wait("alpha");
+  const initial=loadSearch(list,"q",false);
+  await tick();
+  assert.match(find("#search-grid").textContent,/charlie/);
+  await finish("alpha"); await initial;
+  assert.deepEqual(requests.map(r=>r[0]),["alpha","charlie"]);
+  show(list); pick("search"); move(1);
+  requests.length=0;
+  renderSearchShell(host,"q");
+  await loadSearch(list,"q",false);
+  assert.deepEqual(requests.map(r=>r[0]),["bravo","charlie"]);
+});
+
+test("a renamed or duplicate install keeps its place, a removal drops out and a new provider follows", () => {
+  arrange();
+  const renamed = {...C, manifest:{...C.manifest,name:"Station"}}, D=make("Delta");
+  allow([D,renamed,A]);
+  show([D,A,renamed,A,B]);
+  assert.deepEqual(names(),["Station","Alpha","Delta"]);
+  move(2);
+  assert.deepEqual(names(),["Station","Delta","Alpha"]);
+  show([renamed,A,D]);
+  assert.deepEqual(names(),["Station","Delta","Alpha"]);
+});
+
+test("same-name installs can move independently and only matching resources are offered", () => {
+  const other=make("Other"); other.manifest.name=A.manifest.name;
+  other.manifest.resources=["stream"];
+  const list=[A,other]; allow(list); show(list);
+  assert.deepEqual(names(),["Alpha"]);
+  pick("search"); assert.deepEqual(names(),["Alpha"]);
+  pick("stream"); assert.deepEqual(names(),["Alpha","Alpha"]);
+  const labels = panel().querySelectorAll('[data-order-move="up"]').map(n=>n.getAttribute("aria-label"));
+  assert.notEqual(labels[0],labels[1]);
+  move(1); show(list.reverse()); pick("stream");
+  assert.ok(find('[data-order-move="up"][data-index="0"]').disabled);
+});
+
+test("quota failure and a competing tab leave the visible positions and saved order intact", () => {
+  show(); quota=true;
+  move(1);
+  assert.deepEqual(names(),["Alpha","Bravo","Charlie"]);
+  assert.match(panel().querySelector('[role="status"]').textContent,/could|unable|save/i);
+  assert.equal(local().length,0);
+  quota=false;
+  show(); move(1);
+  const [[key]]=local();
+  saved.set(key,"bad data");
+  move(2);
+  assert.equal(saved.get(key),"bad data");
+  show(); assert.equal(find('[data-order-move="up"]:not([disabled])'),null);
+});
+
+test("guest switching away and back, lost permissions and a same-profile Kids flip retire old controls", () => {
+  show();
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  move(1);
+  assert.equal(local().length,0);
+  show();allow([B,C]);move(1);
+  assert.equal(local().length,0);
+  allow(base);show();
+  saved.set(rosterKey,JSON.stringify([{...roster[0],kids:true},roster[1]]));
+  move(1); show();
+  assert.equal(local().length,0);
+  assert.equal(find('[data-order-move="up"]:not([disabled])'),null);
+});
+
+test("a different profile cannot see or overwrite a saved order, including late search responses", async () => {
+  arrange();
+  saved.set(selected,"two");show();assert.deepEqual(names(),["Alpha","Bravo","Charlie"]);
+  saved.set(selected,"one");show();assert.deepEqual(names(),["Charlie","Alpha","Bravo"]);
+  renderSearchShell(host,"q");wait("alpha","bravo","charlie");
+  const loading=loadSearch(base,"q",false);
+  saved.set(selected,"two");
+  await finish("alpha","bravo","charlie");await loading;
+  assert.doesNotMatch(find("#search-grid").textContent,/alpha|bravo|charlie/);
+  await loadMoreSearch();
+  assert.equal(requests.length,3);
+});
+
+for (const [name, retire] of Object.entries({
+  "a missing local profile": () => saved.set(selected,"removed"),
+  "a restricted profile": () => saved.set(rosterKey, JSON.stringify([{...roster[0],restricted:true},roster[1]])),
+  "a replacement session before its event": () => saved.set(sessionKey,session("other")),
+  "a deleted roster": () => saved.delete(rosterKey),
+})) {
+  test(name + " cannot send a query or open a stream listing", async () => {
+    arrange(); retire();
+    try {
+      renderSearchShell(host,"private");
+      await loadSearch(base,"private",false);
+      await updateSearchSuggestions(base,"private");
+      assert.equal(requests.length,0);
+      assert.doesNotMatch(host.textContent,/alpha|bravo|charlie/);
+      const { addonOrder } = await import("./addonOrder.ts");
+      const order=addonOrder(base,"stream");
+      assert.equal(order.current(),false);
+      assert.deepEqual(order.addons,[]);
+    } finally { saved.delete(sessionKey); }
+  });
+}
+
+test("a retired order restores progressive default search after a complete reinstall", async () => {
+  arrange();
+  const fresh=[make("Delta"),make("Echo","series")];
+  allow(fresh);
+  renderSearchShell(host,"q");wait("delta");
+  const initial=loadSearch(fresh,"q",false);
+  try {
+    await tick();
+    assert.match(find("#search-grid").textContent,/echo/);
+  } finally { await finish("delta");await initial; }
+});
+
+test("providers for types unreachable by search are not offered as search choices", () => {
+  const only = make("Special","hidden-type");
+  only.manifest.catalogs[0].extraRequired=["search"];
+  const list=[A,B,only];
+  allow(list);show(list);pick("search");
+  assert.deepEqual(names(),["Alpha","Bravo"]);
+});
+
+test("Home retires visible rails while a permission refresh is still pending", async () => {
+  renderBoardShell(host,base);
+  await loadBoard(base);
+  assert.match(find("#rail-body-0").innerHTML,/alpha/);
+  allow([B,C]);
+  window.dispatchEvent(new Event("vortx:addons-changed"));
+  assert.equal(find("#rail-body-0"),null);
+  assert.ok(find("#home-reload"));
+});
+
+test("a replacement installation between Home shell and load cannot reuse the old heading", async () => {
+  const order = renderBoardShell(host,base);
+  allow([B,C]);
+  await loadBoard(base, order);
+  assert.deepEqual(requests,[]);
+  assert.equal(find("#rail-body-0"),null);
+  assert.ok(find("#home-reload"));
+});
+
+test("removing a provider in another tab immediately retires visible sources", async () => {
+  await openDetail(host,base,"movie","tt123",null);
+  await tick();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.ok(find(".stream-panel"));
+  allow([B,C]);
+  window.dispatchEvent(Object.assign(new Event("storage"),{key:installed}));
+  assert.equal(find(".stream-panel"),null);
+});
+
+for (const revoked of [false,true]) {
+  test("Find episodes " + (revoked ? "rejects a retired installation" : "uses its original installation"), async () => {
+    missingEpisodes = "alpha";
+    await openDetail(host,base,"series","tt123",null);
+    const findEpisodes = find('[data-action="find-episodes"]');
+    assert.ok(findEpisodes);
+    if (revoked) window.dispatchEvent(new Event("vortx:addons-changed"));
+    await handleDetailClick(findEpisodes);
+    assert.deepEqual(requests.filter(([,path])=>path.includes("/meta/")).map(([name])=>name),
+      revoked ? ["alpha"] : ["alpha","bravo"]);
+    assert.equal(host.innerHTML.includes("Part 1"),!revoked);
+  });
+}
+
+test("reopening the same title before it arrives reuses one read and only the latest Detail requests streams", async () => {
+  wait("alpha");
+  const first = openDetail(host,base,"movie","tt123",null);
+  const next = openDetail(host,base,"movie","tt123",null);
+  await finish("alpha");
+  await Promise.all([first,next]);
+  assert.equal(requests.filter(([,path])=>path.includes("/meta/")).length,1);
+  assert.equal(requests.filter(([,path])=>path.includes("/stream/")).length,base.length);
+  assert.match(host.innerHTML,/Movie/);
+});
+
+test("opening a Home seed transfers the pending provider read to Detail without transferring recommendations", async () => {
+  assert.equal(store.toggleLibrary({id:"tt123",type:"movie",name:"Seed"}),true);
+  wait("alpha");
+  try {
+    const board = loadBoard(base,renderBoardShell(host,base));
+    await tick();
+    const metadata = () => requests.filter(([,path])=>path.includes("/meta/")).map(([name])=>name);
+    assert.deepEqual(metadata(),["alpha"]);
+    disposeFeatured();
+    const detail = openDetail(host,base,"movie","tt123",null);
+    await finish("alpha");
+    await Promise.all([board,detail]);
+    assert.deepEqual(metadata(),["alpha"]);
+    assert.match(host.innerHTML,/Movie/);
+    assert.equal(find("#top-picks"),null);
+  } finally { await finish("alpha");store.removeFromLibrary("tt123"); }
+});
+
+test("Home metadata skips a revoked installation and stops before a late fallback", async () => {
+  assert.equal(store.toggleLibrary({id:"tt123",type:"movie",name:"Seed"}),true);
+  missingMeta="bravo";
+  allow([B,C]);wait("bravo");
+  try {
+    renderBoardShell(host,base);const loading=loadBoard(base);
+    await tick();
+    const metaHosts=()=>requests.filter(([,p])=>p.includes("/meta/")).map(([id])=>id);
+    const first = metaHosts();
+    saved.set(selected,"two");
+    await finish("bravo");await loading;
+    assert.deepEqual(first,["bravo"]);
+    assert.deepEqual(metaHosts(),["bravo"]);
+  } finally { await finish("bravo");saved.set(selected,"one");store.removeFromLibrary("tt123"); }
+});
+
+for (const timing of ["settled","awaiting","after settlement"]) {
+  test("Next refreshes a prepared stream listing after the order changes while "+timing, async () => {
+    show();pick("stream");move(1);
+    const [[key]]=local();
+    globalThis.episodePlays=[];
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));await tick();
+    await handleDetailClick(find('[data-action="play-best"]'));await tick();
+    const [play]=episodePlays;
+    assert.equal(typeof play?.onPrepareNextEpisode,"function");
+    requests.length=0;
+    if (timing!=="settled") wait("alpha");
+    play.onPrepareNextEpisode();await tick();
+    const streams=()=>requests.filter(([,p])=>p.includes("/stream/")).map(([id])=>id);
+    assert.deepEqual(streams(),["bravo","alpha","charlie"]);
+    const getItem=localStorage.getItem;
+    try {
+      if (timing==="settled") saved.delete(key);
+      play.onNextEpisode();
+      if (timing==="awaiting") saved.delete(key);
+      if (timing==="after settlement") localStorage.getItem=k=>{
+        if (k===key) queueMicrotask(()=>saved.delete(key));
+        return getItem(k);
+      };
+      if (timing!=="settled") await finish("alpha");
+      await tick();await tick();
+      assert.deepEqual(streams().slice(3),["alpha","bravo","charlie"]);
+    } finally { localStorage.getItem=getItem; }
+  });
+}
+
+test("guest retirement before a storage event, signed-in binding change and blocked vault deny stale writes", () => {
+  const notify = () => window.dispatchEvent(Object.assign(new Event("storage"),{key:sessionKey}));
+  show();saved.set(sessionKey,session("first"));move(1);
+  assert.equal(local().length,0);
+  notify();
+  show();move(1);
+  assert.equal(local().length,1);
+  const before = JSON.stringify(local());
+  saved.set(sessionKey,session("refreshed"));notify();move(1);
+  assert.equal(JSON.stringify(local()),before);
+  show();saved.set(sessionKey,"invalid");notify();move(1);
+  assert.equal(JSON.stringify(local()),before);
+  show();assert.equal(find('[data-order-move="up"]:not([disabled])'),null);
+});
+
+test("native disabled providers never reach controls or search, and profile bindings stay separate", async () => {
+  saved.set(sessionKey,session("native"));
+  window.dispatchEvent(Object.assign(new Event("storage"),{key:sessionKey}));
+  const scope="account.account";
+  const entries=base.map(addon=>({identity:addon.transportUrl,addon}));
+  function project(binding, extra={}) {
+    const profile={...roster[0],binding,main:true,restricted:false,settings:{disabledAddons:[B.transportUrl]},...extra};
+    profiles.setNativeProfiles(scope,[profile]);
+    store.setNativeAccountProjection({scope,profiles:[profile],ownerAddons:entries,addonsByProfile:{one:entries},
+      addonOrderByProfile:{one:entries.map(e=>e.identity)},libraryByProfile:{},watchlistByProfile:{}});
+  }
+  try {
+    project("binding-a");show();
+    assert.deepEqual(names(),["Alpha","Charlie"]);
+    pick("search");move(1);
+    renderSearchShell(host,"sample");await loadSearch(base,"sample",false);
+    assert.deepEqual(requests.map(r=>r[0]),["charlie","alpha"]);
+    show();pick("search");assert.deepEqual(names(),["Charlie","Alpha"]);
+    const original=JSON.stringify(local());
+    project("binding-b"); move(1);
+    assert.equal(JSON.stringify(local()),original);
+    show();pick("search");assert.deepEqual(names(),["Alpha","Charlie"]);
+    for (const extra of [{pending:true},{locked:true},{kids:true}]) {
+      project("binding-a",extra);
+      show();assert.equal(panel(),null);
+      requests.length=0;
+      renderSearchShell(host,"sample");await loadSearch(base,"sample",false);
+      assert.deepEqual(requests,[],"a stale loaded array cannot overrule a blocked projection");
+    }
+  } finally { profiles.setNativeProfiles("",null);store.setNativeAccountProjection(null); }
+});
+
+test("delivered profile replacement with identical final storage retires the original controls", () => {
+  show();
+  for (const id of ["two","one"]) {
+    saved.set(selected,id);
+    window.dispatchEvent(Object.assign(new Event("storage"),{key:selected}));
+  }
+  move(1);
+  assert.equal(local().length,0);
+});
+
+test("a removed search provider cannot return late suggestions or initiate the next lookup", async () => {
+  arrange();renderSearchShell(host,"sample");
+  wait("alpha");
+  const lookup=updateSearchSuggestions(base,"sample");
+  allow([B,C]);
+  find("#search-suggest").innerHTML="New view";
+  await finish("alpha");await lookup;
+  assert.equal(find("#search-suggest").textContent,"New view");
+  assert.deepEqual(requests.map(r=>r[0]),["alpha"]);
+});
+
+test("Discover keeps an explicit choice and never pages a no-longer-installed catalogue", async () => {
+  const list = [A,make("Bravo"),make("Charlie")];
+  show(list); move(2); move(1);
+  renderDiscoverShell(host,list,"movie");
+  await loadDiscover(list,"movie");
+  const first = requests.at(-1)[0];
+  assert.equal(first,"charlie");
+  show(list); pick("search");move(1);
+  renderDiscoverShell(host,list,"movie");
+  await loadDiscover(list,"movie");
+  assert.equal(requests.at(-1)[0],first);
+  allow([A,B]);
+  await loadMoreDiscover();
+  assert.equal(requests.length,2);
+});
+
+test("Live keeps catalogue order when the last provider responds first, de-duplicating shared channels", async () => {
+  const { renderLive, loadLive } = await import("../views/live.ts");
+  const list = [make("Alpha","tv"),make("Bravo","tv"),C];
+  show(list); move(2); move(1);
+  renderLive(host,list);
+  wait("alpha","bravo","charlie");
+  const loading=loadLive(list);
+  await finish("bravo","alpha","charlie");await loading;
+  const labels = host.querySelectorAll('[data-action="live-open"]').map(node=>node.getAttribute("title"));
+  assert.deepEqual(labels,["charlie","same-charlie","alpha","bravo"]);
+});
+
+const streamHosts = () => requests.filter(([, path]) => path.includes("/stream/")).map(([id]) => id);
+const backup = index => click(`[data-backup="${index}"]`);
+const direct = (id,episode) => ({
+  name:"1080p English H.264 AAC", url:`https://media.invalid/${id}${episode ?? ""}.mp4`,
+  behaviorHints:{ bingeGroup:"same", filename:episode ? `Series.S01E0${episode}.1080p.mp4` : "Film.1080p.mp4" },
+});
+function useBackups(threshold = 2) {
+  show(); pick("stream"); backup(1);
+  if (threshold !== 2) click(`[data-needed="${threshold}"]`);
+  streamReply = id => Response.json({streams:[direct(id)]});
+}
+async function film() {
+  await openDetail(host,base,"movie","tt123",null);
+  await tick();await tick();
+}
+const allBackups = () => find('[data-action="all-backups"]');
+
+test("backup roles belong to the exact installation, viewer and stream task alone", async () => {
+  const other = make("Alpha");other.transportUrl="https://second.invalid/private/manifest.json";
+  const list=[A,other,B];allow(list);show(list);
+  assert.equal(find("[data-backup]"),null);
+  pick("stream");
+  assert.equal(find('[data-needed="2"]').getAttribute("aria-pressed"),"true");
+  assert.notEqual(find('[data-backup="0"]').getAttribute("aria-label"),find('[data-backup="1"]').getAttribute("aria-label"));
+  backup(1);
+  assert.equal(document.activeElement,find('[data-backup="1"]'));
+  move(1);
+  assert.equal(find('[data-backup="0"]').getAttribute("aria-pressed"),"true");
+  click('[data-needed="3"]');
+  assert.doesNotMatch(JSON.stringify(local()),/secret|alpha|invalid|private|manifest|owner/i);
+  assert.doesNotMatch(store.exportBackup(),/addon-order/);
+  const stale=find('[data-backup="1"]');
+  const before=JSON.stringify(local());
+  saved.set(selected,"two"); stale.click();
+  assert.equal(JSON.stringify(local()),before);
+  show(list);pick("stream");
+  assert.equal(find('[data-backup="1"]').getAttribute("aria-pressed"),"false");
+  saved.set(selected,"one");show(list);pick("stream");
+  assert.equal(find('[data-needed="3"]').getAttribute("aria-pressed"),"true");
+  backup(1);
+  assert.ok(find('[data-backup="2"]').disabled,"leave at least one primary");
+  click("[data-backup-reset]");
+  assert.equal(find('[data-backup="0"]').getAttribute("aria-pressed"),"false");
+  assert.equal(find('[data-needed="2"]').getAttribute("aria-pressed"),"true");
+  assert.deepEqual(names(),["Alpha","Alpha","Bravo"]);
+});
+
+test("two distinct usable HD links defer the middle installation until a deliberate Show all", async () => {
+  useBackups();
+  await film();
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  assert.match(allBackups().textContent,/show all/i);
+  allBackups().focus();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  assert.equal(host.querySelectorAll(".stream").length,2);
+  wait("bravo");const before=allBackups();
+  const loading=handleDetailClick(before);
+  await handleDetailClick(before);
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo"]);
+  const last=host.querySelectorAll(".stream").at(-1);
+  last.focus();
+  await finish("bravo");await loading;
+  assert.deepEqual(host.querySelectorAll(".stream").map(row=>row.dataset.base),base.map(a=>a.transportUrl));
+  assert.equal(document.activeElement.dataset.base,C.transportUrl);
+  assert.equal(allBackups(),null);
+  await handleDetailClick(before);
+  assert.equal(streamHosts().length,3);
+});
+
+test("filtered, unknown, rejected, duplicate and contradictory primary choices still ask backups", async () => {
+  const {updateSettings,getSettings}=await import("./settings.ts");
+  const old=getSettings().hideWords;
+  useBackups();
+  const a = direct("alpha");
+  try {
+    updateSettings({hideWords:"avoid"});
+    for (const bad of [null,{...a,name:"1080p English avoid"},{...a,name:"1080p English CAM"},{...a,name:"1080p English HEVC"},
+      {...a,name:"480p English",behaviorHints:{}},{...a,name:"1080p 720p English"},{...a,name:"1080p EN",behaviorHints:{notWebReady:true}},
+      {name:"Unknown",url:a.url},{...a,name:"1080p EN H.264 AAC"},{...a,externalUrl:a.url},{...a,infoHash:"a".repeat(40)},
+      {...a,url:"https://"}, {...a,url:direct("charlie").url+"?auth=other#t=2"},
+      {...a,behaviorHints:{filename:"Film.S01E01.mkv"}},{...a,behaviorHints:{filename:"Film.Sample.mp4"}}]) {
+      requests.length=0;
+      streamReply=id=>id==="alpha"&&!bad ? new Response("",{status:500}) : Response.json({streams:[id==="alpha"?bad:direct(id)]});
+      await film();
+      assert.deepEqual(streamHosts(),["alpha","charlie","bravo"],JSON.stringify(bad));
+      assert.equal(allBackups(),null);
+      closeDetail();
+    }
+  } finally {updateSettings({hideWords:old});}
+});
+
+test("a preference read failure falls back to all eligible providers, while a retired viewer never dispatches a second wave", async () => {
+  useBackups();
+  const [[key,raw]]=local();
+  saved.set(key,"future");
+  await film();assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+  assert.equal(saved.get(key),"future");
+  closeDetail();saved.set(key,raw);requests.length=0;
+  streamReply=id=>Response.json({streams:id==="alpha"?[]:[direct(id)]});
+  wait("charlie");await film();
+  saved.set(selected,"two");
+  await finish("charlie");await tick();
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  assert.equal(find('[data-action="play-best"]'),null);
+});
+
+test("Show all cannot issue a late request for a removed installation or publish results across viewers", async () => {
+  useBackups(1);await film();
+  allow([A,C]);await handleDetailClick(allBackups());
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  closeDetail();allow(base);requests.length=0;
+  await film();wait("bravo");
+  const loading=handleDetailClick(allBackups());
+  saved.set(selected,"two");await finish("bravo");await loading;
+  assert.equal(find(`[data-base="${B.transportUrl}"]`),null);
+  assert.equal(find('[data-action="play-best"]'),null);
+});
+
+test("live titles and marked live episodes keep the original full fan-out", async () => {
+  useBackups(1);
+  customMeta={id:"tt123",type:"movie",name:"Live",isLive:true};
+  await film();assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+  closeDetail();requests.length=0;
+  customMeta={id:"tt123",type:"series",name:"Live",videos:[{id:"tt123:1:1",season:1,episode:1,isLive:true}]};
+  streamReply=id=>Response.json({streams:[direct(id,1)]});
+  await openDetail(host,base,"series","tt123",null);
+  assert.equal(streamHosts().length,0);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+});
+
+for (const mode of ["matching","wrong episode","provider change","no measurement","conflicting labels"]) {
+  test("prepared Next respects the watched episode and backup threshold on "+mode, async () => {
+    useBackups(1);
+    globalThis.episodePlays=[];
+    streamReply=(id,path)=>{
+      const next = path.endsWith(":2.json");
+      const row=direct(id,next?2:1);
+      if (next && mode==="wrong episode") row.behaviorHints.filename="Series.S01E03.mp4";
+      if (next && mode==="conflicting labels") row.title="Series.S01E03";
+      if (next && mode==="provider change") row.behaviorHints.bingeGroup="other";
+      return Response.json({streams:[row]});
+    };
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    assert.deepEqual(streamHosts(),["alpha","charlie"]);
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play]=episodePlays;
+    if (mode!=="no measurement") play.continuity.measured(1920,1080);
+    requests.length=0;
+    play.onPrepareNextEpisode();await tick();await tick();
+    const expected=mode==="matching"?["alpha","charlie"]:["alpha","charlie","bravo"];
+    assert.deepEqual(streamHosts(),expected);
+    play.onNextEpisode();await tick();await tick();
+    assert.deepEqual(streamHosts(),expected);
+    if (mode==="matching") {
+      assert.equal(episodePlays[1]?.item.resumeId,"tt123:1:2");
+      assert.ok(allBackups());
+    }
+  });
+}
+
+test("a failed manual wave retries only backups and keeps the displayed primary results", async () => {
+  useBackups();
+  let attempts=0;
+  streamReply=id=>id==="bravo" && ++attempts===1 ? new Response("",{status:503}) : Response.json({streams:[direct(id)]});
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await handleDetailClick(allBackups());
+  assert.equal(host.querySelectorAll(".stream").length,2);
+  assert.match(allBackups().textContent,/retry/i);
+  await handleDetailClick(allBackups());
+  assert.equal(host.querySelectorAll(".stream").length,3);
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo","bravo"]);
+});
+
+test("losing a backup preference during the first wave cannot hide enabled results", async () => {
+  useBackups();wait("charlie");
+  await film();assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  saved.delete(local()[0][0]);
+  await finish("charlie");await tick();
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo"]);
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.equal(host.querySelectorAll(".stream").length,3);
+});
+
+test("real stream parsing rejects malformed shapes, retaining mixed direct and non-URL rows and extension fields", async () => {
+  const {fetchStreams}=await import("./addon.ts");
+  const rows=[direct("alpha"),{infoHash:"a".repeat(40),fileIdx:0,sources:["dht:a"]},{ytId:"video"},
+    {externalUrl:"https://external.invalid/"},{extension:{other:42}}];
+  rows[0].future={x:1};rows[0].behaviorHints.extra="kept";
+  streamReply=id=>Response.json({streams:id==="bravo" ? "bad" : id==="charlie" ? {length:1} :
+    [null,23,false,"",[],{url:33},{url:"https://bad.invalid",name:{}},{behaviorHints:{filename:12}},...rows]});
+  const groups=await fetchStreams(base,"movie","tt123");
+  assert.deepEqual(groups.map(g=>g.streams),[rows]);
+  assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+  requests.length=0;useBackups(1);
+  streamReply=id=>Response.json({streams:id==="alpha" ? [null,[],{url:11}] : id==="charlie" ? "broken" : [direct(id)]});
+  await film();
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo"]);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const change of ["fresh", "expired", "new order", "replacement player"]) {
+  test("a failed watched source requests only missing providers for a prepared Next when " + change, async () => {
+    useBackups(1);globalThis.episodePlays=[];
+    streamReply=(id,path)=>Response.json({streams:[direct(id,path.endsWith(":2.json")?2:1)]});
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play]=episodePlays;
+    play.continuity.measured(1920,1080);
+    requests.length=0;
+    play.onPrepareNextEpisode();await tick();await tick();
+    assert.deepEqual(streamHosts(),["alpha","charlie"]);
+    play.onSourceOutcome(direct("alpha",1).url,{kind:"failed"});
+    const now = Date.now;
+    try {
+      if (change === "expired") Date.now = () => now() + 31 * 60_000;
+      if (change === "new order") {
+        const { addonOrder } = await import("./addonOrder.ts");
+        assert.ok(addonOrder(base,"stream").save([C,B,A]));
+      }
+      wait("bravo");
+      play.onNextEpisode();await tick();
+      const expected = change === "expired" ? ["alpha","charlie","alpha","charlie","bravo"] :
+        change === "new order" ? ["alpha","charlie","charlie","alpha","bravo"] : ["alpha","charlie","bravo"];
+      assert.deepEqual(streamHosts(), expected);
+      if (change === "replacement player") episodePlays.push({});
+      await finish("bravo");await tick();
+      assert.deepEqual(streamHosts(),expected);
+      assert.equal(episodePlays.length,change === "replacement player" ? 2 : 1);
+      const displayed = host.querySelectorAll(".stream").map(row=>row.dataset.base);
+      const order = change === "new order" ? [C,B,A] : base;
+      assert.deepEqual(displayed,change === "replacement player" ? [] : order.map(addon=>addon.transportUrl));
+    } finally { Date.now=now; }
+  });
+}
+
+test("a replacement player or a closed episode retires prepared backup dispatch", async () => {
+  useBackups(1);
+  streamReply=(id,path)=>Response.json({streams:path.endsWith(":2.json")?[]:[direct(id,1)]});
+  for (const stop of ["player","episode"]) {
+    globalThis.episodePlays=[];pending=new Map();
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play]=episodePlays;
+    requests.length=0;wait("charlie");
+    play.onPrepareNextEpisode();await tick();
+    if (stop==="player") episodePlays.push({});
+    else await handleDetailClick(find('[data-action="close-episode"]'));
+    await finish("charlie");await tick();
+    assert.deepEqual(streamHosts(),["alpha","charlie"],stop);
+    closeDetail();
+  }
+});
+
+test("contradictory labels for one signed path, ambiguous ranges and mismatched episode folders keep backups available", async () => {
+  useBackups(1);
+  for (const filename of ["Series.S01E01 to 03.mp4","S01E02/Series.S01E01.mp4","Series.S01E03.mp4"]) {
+    requests.length=0;
+    const first=direct("alpha",1);
+    const conflict={...first,url:first.url+"?token=other",behaviorHints:{filename}};
+    streamReply=id=>Response.json({streams:id==="alpha" ?
+      (filename==="Series.S01E03.mp4" ? [first,conflict] : [conflict]) : []});
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    assert.deepEqual(streamHosts(),["alpha","charlie","bravo"],filename);
+    closeDetail();
+  }
+});
+
+test("three links really means three distinct paths and respects the viewer's earlier provider order", async () => {
+  useBackups(3);move(2);move(1);
+  streamReply=id=>Response.json({streams:id==="alpha" ? [direct("a"),direct("b")] : [direct(id)]});
+  await film();assert.deepEqual(streamHosts(),["charlie","alpha"]);
+  await handleDetailClick(allBackups());
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(host.querySelectorAll(".stream").map(r=>r.dataset.base),[C,A,A,B].map(a=>a.transportUrl));
+  closeDetail();requests.length=0;
+  streamReply=id=>Response.json({streams:id==="alpha" ? [direct("a"),direct("a")] : [direct(id)]});
+  await film();assert.deepEqual(streamHosts(),["charlie","alpha","bravo"]);
+});
+
+test("a different viewer observed while reading the optional roles cannot start a listing", async () => {
+  useBackups();
+  const [[key]]=local();
+  const read=localStorage.getItem;
+  try {
+    localStorage.getItem=k=>{
+      if (k===key) saved.set(selected,"two");
+      return read(k);
+    };
+    await film();
+    assert.deepEqual(streamHosts(),[]);
+  } finally { localStorage.getItem=read; }
+});
+
+test("a series subtitle choice retires on an add-on removal or a return to the same viewer", async () => {
+  for (const event of ["vortx:addons-changed", "vortx:profile-changed"]) {
+    globalThis.episodePlays=[];
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]')); await tick();
+    await handleDetailClick(find('[data-action="play-best"]')); await tick();
+    const [play]=episodePlays;
+    assert.equal(play.seriesSubtitleCurrent(),true);
+    if (event==="vortx:addons-changed") allow([A,B]);
+    else saved.set(selected,"two");
+    window.dispatchEvent(new Event(event));
+    allow(base);
+    saved.set(selected,"one");
+    window.dispatchEvent(new Event(event));
+    assert.equal(play.seriesSubtitleCurrent(),false);
+    closeDetail();
+  }
+});
+
+test("a playing channel uses its admitted guide order and opens only adjacent detail routes", async t => {
+  const { renderLive, loadLive, liveChannelLookup } = await import("../views/live.ts");
+  const original = globalThis.fetch;
+  const originalHash = location.hash;
+  const timer = window.setTimeout;
+  let commitNumber;
+  window.setTimeout = (fn, ms) => { if (ms === 1500) commitNumber = fn; return 1; };
+  t.after(() => { window.setTimeout = timer; });
+  const detail = document.body.appendChild(document.createElement("section"));
+  t.after(() => { globalThis.fetch = original; location.hash = originalHash; detail.remove(); });
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/meta/tv/next%2Fone")) {
+      requests.push(["guide", "schedule"]);
+      return Response.json({ meta:{ videos:[
+        { title:"Noon bulletin", released:new Date(Date.now() - 60000).toISOString() },
+        { title:"Forecast", released:new Date(Date.now() + 60000).toISOString() },
+      ] } });
+    }
+    if (!String(url).includes("/catalog/")) return original(url, init);
+    return Response.json({ metas: [
+      { type: "movie", id: "ignore", name: "Film" },
+      { type: "tv", id: "first", name: "First" },
+      { type: "tv", id: "centre", name: "Current" },
+      { type: "tv", id: "centre", name: "Duplicate" },
+      { type: "tv", id: "next/one", name: "Next <one>" },
+      ...Array.from({ length: 7 }, (_, i) => ({ type: "movie", id: "ignore-" + i, name: "Film" })),
+    ] });
+  };
+  location.hash = "#/live";
+  renderLive(host, base);
+  await loadLive(base);
+  click('[data-action="live-view"][data-view="guide"]');
+  await tick(); await tick();
+  document.body.dispatchEvent(keydown("1"));
+  assert.ok(commitNumber);
+  location.hash = "#/detail/tv/centre";
+  commitNumber();
+  assert.equal(location.hash, "#/detail/tv/centre", "a pending number cannot change a new route");
+  assert.equal(liveChannelLookup("movie","ignore"), undefined);
+  assert.equal(liveChannelLookup("tv","other"), undefined);
+  const lookup = liveChannelLookup("tv","centre");
+  assert.equal(lookup(-1)?.label, "First");
+  assert.equal(lookup(1)?.label, "Next <one> · Now Noon bulletin · Next Forecast");
+  customMeta = { type:"tv", id:"centre", name:"Current" };
+  globalThis.episodePlays = [];
+  await openDetail(detail,base,"tv","centre",null,lookup);
+  await tick(); await tick();
+  await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+  const channel = episodePlays[0].liveChannel;
+  const before = requests.slice();
+  assert.equal(channel(1).label,"Next <one> · Now Noon bulletin · Next Forecast");
+  assert.deepEqual(requests,before,"looking at a channel makes no requests");
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 16 * 60_000;
+    assert.equal(channel(1).label, "Next <one>", "expired schedule is omitted");
+    channel(1).open();
+  } finally { Date.now = clock; }
+  assert.equal(location.hash,"#/detail/tv/next%2Fone");
+  assert.equal(channel(-1), undefined, "the retired route cannot dispatch again");
+  assert.equal(episodePlays.length, 1, "the viewer still chooses a source");
+  assert.deepEqual(requests,before);
+  const last = liveChannelLookup("tv","next/one");
+  assert.equal(last(1),undefined,"no wrap");
+  assert.equal(last(-1)?.label,"Current");
+  const pending = last(-1);
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  pending.open();
+  assert.equal(location.hash, "#/detail/tv/next%2Fone");
+  assert.equal(last(-1), undefined, "even a profile round trip retires the grant");
+  location.hash = "#/live";
+  renderLive(host, base);
+  await loadLive(base);
+  click('[data-action="live-view"][data-view="channels"]');
+  location.hash = "#/detail/tv/next%2Fone";
+  const fresh = liveChannelLookup("tv","next/one");
+  assert.equal(fresh(-1)?.label,"Current");
+  allow([A, B]);
+  assert.equal(fresh(-1), undefined, "uninstalling a provider immediately retires the line-up");
+});

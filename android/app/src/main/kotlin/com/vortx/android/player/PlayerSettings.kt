@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import com.vortx.android.player.subtitles.SubtitleFontProvider
 import java.io.File
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -56,9 +57,10 @@ data class SubtitleStyle(
     val colorId: String,
     val brightnessId: String,
     val backgroundId: String,
+    val adjustments: CaptionAdjustments = CaptionAdjustments(),
 ) {
     /** The named base size times the fine multiplier, the value handed to mpv's `sub-font-size`. */
-    val fontSize: Int get() = (baseFontSize(sizeId) * sizeScale).roundToInt()
+    val fontSize: Int get() = (baseFontSize(sizeId) * safeScale(sizeScale)).roundToInt()
 
     /** Opaque subtitle text colour as an `#RRGGBB` hex string. */
     val colorHex: String
@@ -84,28 +86,32 @@ data class SubtitleStyle(
         // fold into `sub-scale`; for text subs the effective size (base x scale) is byte-for-byte the
         // same value the old mapping produced, so nothing about text rendering changes. Mirrors Apple
         // SubtitleStyle.mpvOptions.
-        val scale = (baseFontSize(sizeId) / 55.0) * sizeScale
+        val scale = (baseFontSize(sizeId) / 55.0) * safeScale(sizeScale)
+        val border = when (edge) {
+            CaptionEdge.OFF -> "0"
+            CaptionEdge.STRONG -> "5"
+            CaptionEdge.DEFAULT -> if (isModern) "2" else "3"
+        }
+        val box = backgroundColorArgb != 0
+        val shadow = isModern && edge != CaptionEdge.OFF
         val opts = mutableListOf(
             "sub-font-size" to "55",
-            "sub-scale" to "%.3f".format(scale),
-            "sub-color" to colorHex,
+            "sub-scale" to "%.3f".format(Locale.ROOT, scale),
+            "sub-color" to if (adjustments.opacity == 100) colorHex else "#%08X".format(Locale.ROOT, foregroundColorArgb),
+            "sub-bold" to if (adjustments.bold) "yes" else "no",
+            "sub-pos" to adjustments.position.mpv,
+            "secondary-sub-pos" to if (adjustments.position == CaptionPosition.TOP) "100" else "0",
             "sub-border-color" to "#000000",
+            "sub-border-size" to border,
+            // The back and shadow colours are aliases. A visible box requires the actual border mode.
+            "sub-border-style" to if (box) "background-box" else "outline-and-shadow",
+            "sub-shadow-offset" to if (box || shadow) "2" else "0",
+            "sub-back-color" to when {
+                box -> "#%08X".format(Locale.ROOT, backgroundColorArgb)
+                shadow -> "#80000000"
+                else -> "#00000000"
+            },
         )
-        if (isModern) {
-            // Thin outline plus a soft offset shadow carries the contrast instead of a heavy border.
-            opts += "sub-border-size" to "2"
-            opts += "sub-shadow-offset" to "2"
-            opts += "sub-shadow-color" to "#80000000"
-        } else {
-            opts += "sub-border-size" to "3"
-            opts += "sub-shadow-offset" to "0"
-            opts += "sub-shadow-color" to "#00000000"
-        }
-        opts += when (backgroundId) {
-            SHADED -> "sub-back-color" to "#80000000" // ~50% black box
-            BOX -> "sub-back-color" to "#FF000000"    // opaque black box
-            else -> "sub-back-color" to "#00000000"   // outline only (transparent)
-        }
         // CJK / non-Latin fallback: hand libass a fonts DIRECTORY of CJK-capable faces so non-Latin subtitles
         // render instead of tofu, mirroring Apple's MPVMetalViewController `sub-fonts-dir`. Only added when a
         // usable directory resolves, and it never forces a base face (see the class divergence note).
@@ -116,19 +122,18 @@ data class SubtitleStyle(
     // ExoPlayer helpers (CaptionStyleCompat is built in ExoPlayerEngine from these primitive values, so
     // this model stays free of Media3 UI types).
 
-    /** Opaque ARGB int for the subtitle text colour. */
-    val foregroundColorArgb: Int get() = parseOpaqueHex(colorHex)
-
-    /** ARGB int for the text-background box: transparent for outline-only, else the shaded/box alpha. */
+    val edge: CaptionEdge get() = if (backgroundColorArgb == 0) adjustments.edge else CaptionEdge.DEFAULT
+    val foregroundColorArgb: Int get() = (parseOpaqueHex(colorHex) and 0xFFFFFF) or alpha(adjustments.opacity)
     val backgroundColorArgb: Int
         get() = when (backgroundId) {
-            SHADED -> 0x80000000.toInt()
-            BOX -> 0xFF000000.toInt()
-            else -> 0x00000000
+            SHADED, BOX -> alpha(adjustments.fill.takeIf { it > 0 } ?: if (backgroundId == BOX) 100 else 50)
+            else -> 0
         }
 
+    private fun alpha(percent: Int) = (255.0 * percent.coerceIn(0, 100) / 100).roundToInt() shl 24
+
     /** Fractional text height for ExoPlayer's `SubtitleView.setFractionalTextSize`, scaled by [sizeScale]. */
-    val exoTextSizeFraction: Float get() = (baseTextFraction(sizeId) * sizeScale).toFloat()
+    val exoTextSizeFraction: Float get() = (baseTextFraction(sizeId) * safeScale(sizeScale)).toFloat()
 
     companion object {
         // UserDefaults/SharedPreferences keys, byte-for-byte Apple's so a backup round-trips.
@@ -150,6 +155,8 @@ data class SubtitleStyle(
         const val DEFAULT_BACKGROUND = "outline"
 
         val SIZE_SCALE_RANGE = 0.60..1.80
+        private fun safeScale(value: Double) = if (value.isFinite()) value.coerceIn(SIZE_SCALE_RANGE) else 1.0
+        fun defaults() = SubtitleStyle(DEFAULT_FONT, DEFAULT_SIZE, 1.0, DEFAULT_COLOR, DEFAULT_BRIGHTNESS, DEFAULT_BACKGROUND)
 
         /** Fine +/- step on top of the named size. Apple `SubtitleStyle.sizeScaleStep`. */
         const val SIZE_SCALE_STEP = 0.10
@@ -223,7 +230,7 @@ data class SubtitleStyle(
         fun current(context: Context): SubtitleStyle {
             val p = prefs(context)
             val rawScale = if (p.contains(KEY_SIZE_SCALE)) p.getFloat(KEY_SIZE_SCALE, 1.0f).toDouble() else 1.0
-            val scale = rawScale.coerceIn(SIZE_SCALE_RANGE.start, SIZE_SCALE_RANGE.endInclusive)
+            val scale = safeScale(rawScale)
             return SubtitleStyle(
                 fontId = p.getString(KEY_FONT, DEFAULT_FONT) ?: DEFAULT_FONT,
                 sizeId = p.getString(KEY_SIZE, DEFAULT_SIZE) ?: DEFAULT_SIZE,
@@ -231,6 +238,8 @@ data class SubtitleStyle(
                 colorId = p.getString(KEY_COLOR, DEFAULT_COLOR) ?: DEFAULT_COLOR,
                 brightnessId = p.getString(KEY_BRIGHTNESS, DEFAULT_BRIGHTNESS) ?: DEFAULT_BRIGHTNESS,
                 backgroundId = p.getString(KEY_BACKGROUND, DEFAULT_BACKGROUND) ?: DEFAULT_BACKGROUND,
+                adjustments = CaptionViewer.current(context)?.let { captionFile(context).captionLooks(it).adjustments }
+                    ?: CaptionAdjustments(),
             )
         }
 
@@ -244,7 +253,7 @@ data class SubtitleStyle(
          * older build or synced from another platform is still safe.
          */
         fun save(context: Context, style: SubtitleStyle) {
-            val clamped = style.sizeScale.coerceIn(SIZE_SCALE_RANGE.start, SIZE_SCALE_RANGE.endInclusive)
+            val clamped = safeScale(style.sizeScale)
             val rounded = (clamped * 100).roundToInt() / 100.0
             prefs(context).edit()
                 .putString(KEY_FONT, style.fontId)
@@ -428,6 +437,8 @@ object DiskCacheSetting {
 
     fun setStoredBytes(context: Context, bytes: Long) {
         prefs(context).edit().putLong(KEY, bytes).apply()
+        com.vortx.android.usenet.RepairOptIn.local.revoke()
+        com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
     }
 
     fun isOff(context: Context): Boolean = storedBytes(context) == 0L
@@ -665,12 +676,9 @@ object PlaybackBehaviorSettings {
 // ---------------------------------------------------------------------------------------------------
 
 /**
- * Kill switch for the bad-source AUTO-RETRY ladder (the playback-routing half of the trust fix): when a
- * source is judged bad in the player (dead link, stall, or a runtime-mismatch junk file), the phone
- * shell automatically tries the next ranked source, and after 3 failed sources surfaces manual
- * selection. DEFAULT ON. Flipping it off restores the pre-ladder recovery (the error overlay's manual
- * "Choose another source"), for the same reason [com.vortx.android.engine.VortxServer.FLAG_KEY] exists:
- * a routing change this material needs a settings-level kill that requires no new build.
+ * On phone, tablet and TV, the player can retry a failed stream, then try another matching source.
+ * After three failed sources the viewer can choose manually. Enabled by default. Turning it off leaves
+ * "Choose another source" available in the error overlay.
  *
  * DELIBERATELY NOT GATED by this flag: the runtime-mismatch CORRECTNESS itself -- never marking a
  * junk-length file watched, never firing auto-advance off its EOF, never scrobbling it as watched.
@@ -683,7 +691,7 @@ object BadSourceAutoRetrySetting {
     /** Whether the auto-retry ladder is armed. Read when the player is wired, per play. */
     fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY, true)
 
-    /** Persist the choice (no Settings UI yet; the key is flippable via the shared settings file). */
+    /** Persist the choice from either Playback settings surface. */
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY, enabled).apply()
     }

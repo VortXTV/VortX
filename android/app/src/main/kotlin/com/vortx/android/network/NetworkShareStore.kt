@@ -15,16 +15,16 @@ import org.json.JSONObject
  * password lives only in the encrypted credential store under `vortx.networkshare.<id>.password`. Device-local
  * by design: a share is an address on this network.
  */
-class NetworkShareStore private constructor(
-    context: Context,
-    private val client: NetworkShareClient = NetworkShareClient(),
-    private val smb: NetworkShareSmbClient = NetworkShareSmbClient(),
-) {
+class NetworkShareStore private constructor(context: Context) {
+    private val client by lazy { NetworkShareClient() }
+    private val smb by lazy { NetworkShareSmbClient() }
     private val prefs = context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
-    private val secrets = FailClosedCredentialStore(context, ENCRYPTED_FILE, tag = TAG)
+    private val secrets by lazy { FailClosedCredentialStore(context, ENCRYPTED_FILE, tag = TAG) }
     private val relay by lazy { NetworkShareSmbRelay(smb::open) }
     private val _shares = MutableStateFlow(load())
     val shares: StateFlow<List<NetworkShare>> = _shares.asStateFlow()
+    internal val pins = NetworkFolderPins({ shares.value }, { secrets.confirmedSnapshot(*it) },
+        { before, after -> secrets.replaceConfirmed(before, after) })
 
     /** Checks the address, works out SMB, WebDAV or web folder, and saves the share once its root actually lists. */
     suspend fun add(name: String, address: String, username: String, password: String): NetworkShare {
@@ -53,42 +53,55 @@ class NetworkShareStore private constructor(
         return share
     }
 
-    fun remove(share: NetworkShare) {
-        secrets.clear(passwordKey(share.id))
-        _shares.value = _shares.value.filterNot { it.id == share.id }
-        save()
+    internal fun remove(share: NetworkShare, viewer: NetworkFolderViewer): Boolean {
+        if (!pins.clearForRemoval(viewer, share, passwordKey(share.id))) return false
+        val remaining = _shares.value.filterNot { it.id == share.id }
+        if (!save(remaining, confirm = true)) return false
+        _shares.value = remaining
+        return true
     }
 
+    internal fun contains(share: NetworkShare): Boolean = shares.value.singleOrNull { it.id == share.id } === share
+
     /** The visible contents of [folder] (the share root when null). */
-    suspend fun list(share: NetworkShare, folder: String? = null): List<NetworkShareEntry> =
-        if (share.kind == NetworkShareKind.SMB) smb.list(folder ?: share.url, share.url, login(share))
-        else client.list(folder ?: share.url, share.kind, share.url, login(share))
+    suspend fun list(share: NetworkShare, folder: String? = null, current: () -> Boolean = { true }): List<NetworkShareEntry> {
+        val target = folder ?: share.url
+        if (!contains(share) || !current() || !NetworkSharePolicy.isInside(target, share.url))
+            throw NetworkShareException(NetworkShareException.Reason.REDIRECTED_AWAY)
+        val admitted = { contains(share) && current() }
+        return if (share.kind == NetworkShareKind.SMB) smb.list(target, share.url, login(share), admitted)
+        else client.list(target, share.kind, share.url, login(share), admitted)
+    }
 
     /**
      * What the player opens for a file from this share: the final address after the server's own redirects
      * (followed only within the share), and the login only when that address is inside it.
      */
-    suspend fun playbackTarget(share: NetworkShare, url: String): Pair<String, Map<String, String>> {
+    suspend fun playbackTarget(share: NetworkShare, url: String, current: () -> Boolean,
+                               retained: () -> Boolean, openFile: () -> Boolean): Pair<String, Map<String, String>> {
+        if (!contains(share) || !current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
         val login = login(share)
         if (share.kind == NetworkShareKind.SMB) {
             // The player cannot speak SMB; it opens a loopback address that streams this one file, with no login in it.
             if (!NetworkSharePolicy.isInside(url, share.url)) throw NetworkShareException(NetworkShareException.Reason.REDIRECTED_AWAY)
             val location = NetworkSharePolicy.smbLocation(url)?.takeIf { it.share != null && it.path.isNotEmpty() }
                 ?: throw NetworkShareException(NetworkShareException.Reason.INVALID_ADDRESS)
-            val address = relay.address(SmbTarget(location, login, location.path.substringAfterLast('\\')))
+            if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
+            val address = relay.address(SmbTarget(location, login, location.path.substringAfterLast('\\'), retained, openFile))
                 ?: throw NetworkShareException(NetworkShareException.Reason.UNREACHABLE)
             return address to emptyMap()
         }
-        val final = client.resolveForPlayback(url, share.url, login)
+        val final = client.resolveForPlayback(url, share.url, login) { contains(share) && current() }
         return final to NetworkSharePolicy.headers(final, share.url, login.username, login.password)
     }
 
     private fun login(share: NetworkShare): NetworkShareClient.Login =
         if (share.username.isEmpty()) NetworkShareClient.Login("", "")
-        else NetworkShareClient.Login(share.username, secrets.string(passwordKey(share.id)).orEmpty())
+        else NetworkShareClient.Login(share.username, secrets.string(passwordKey(share.id))
+            ?: throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED))
 
     private fun load(): List<NetworkShare> {
-        val raw = prefs.getString(LIST_KEY, null) ?: return emptyList()
+        val raw = runCatching { prefs.getString(LIST_KEY, null) }.getOrNull() ?: return emptyList()
         val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
         return (0 until array.length()).mapNotNull { index ->
             val o = array.optJSONObject(index) ?: return@mapNotNull null
@@ -101,19 +114,22 @@ class NetworkShareStore private constructor(
         }
     }
 
-    private fun save() {
+    private fun save(shares: List<NetworkShare> = _shares.value, confirm: Boolean = false): Boolean {
         val array = JSONArray()
-        _shares.value.forEach { share ->
+        shares.forEach { share ->
             array.put(JSONObject().put("id", share.id).put("name", share.name).put("kind", share.kind.storageValue)
                 .put("url", share.url).put("username", share.username).put("addedAtMs", share.addedAtMs))
         }
-        prefs.edit().putString(LIST_KEY, array.toString()).apply()
+        val edit = prefs.edit().putString(LIST_KEY, array.toString())
+        if (confirm) return edit.commit()
+        edit.apply()
+        return true
     }
 
     companion object {
         const val LIST_KEY = "vortx.networkShares.list"
         private const val SETTINGS_FILE = "vortx_settings"
-        private const val ENCRYPTED_FILE = "vortx_network_shares"
+        internal const val ENCRYPTED_FILE = "vortx_network_shares"
         private const val TAG = "NetworkShareStore"
         private fun passwordKey(id: String) = "vortx.networkshare.${id.lowercase()}.password"
 

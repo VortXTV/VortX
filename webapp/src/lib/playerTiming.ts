@@ -55,7 +55,7 @@ export interface TimingSnapshot {
   readonly state: TimingState;
   readonly status: string;
   /** The app-attached file showing now and its parsed cues, or null (subtitles off, or a browser track). */
-  readonly active: { readonly key: string; readonly cues: readonly Cue[] } | null;
+  readonly active: { readonly key: string; readonly cues: readonly Cue[]; readonly track?: TextTrack } | null;
 }
 
 // ---- Markup ---------------------------------------------------------------------------------------------
@@ -145,7 +145,7 @@ export function lineRowsMarkup(lines: readonly LineRowView[]): string {
   return lines
     .map(
       (line) =>
-        `<button class="pl-menu-item pl-line${line.best ? " is-best" : ""}" role="menuitem"${line.best ? ' aria-current="true"' : ""} data-action="${TIMING_LINE_ACTION}" data-value="${text(line.index)}"><span class="pl-line-time">${text(line.time)}</span><span class="pl-line-text">${text(line.text)}</span></button>`,
+        `<button class="pl-menu-item pl-line${line.best ? " is-best" : ""}" role="menuitem"${line.best ? ' aria-current="true"' : ""} data-action="${TIMING_LINE_ACTION}" data-value="${text(line.index)}"><span class="pl-line-time">${text(line.time)}</span><span class="pl-line-text" dir="auto">${text(line.text)}</span></button>`,
     )
     .join("");
 }
@@ -769,12 +769,13 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   }
 
   function sync(): boolean {
-    const key = options.snapshot()?.active?.key ?? null;
+    const active = options.snapshot()?.active;
+    const key = active?.key ?? null;
     if (ear && ear.key !== key) {
       closeEar();
       options.restoreFocus();
     }
-    if (view === "main" || (key !== null && (line === null || line.key === key))) return false;
+    if (view === "main" || (key !== null && (line === null || (line.key === key && line.cues === active?.cues)))) return false;
     view = "main";
     line = null;
     return true;

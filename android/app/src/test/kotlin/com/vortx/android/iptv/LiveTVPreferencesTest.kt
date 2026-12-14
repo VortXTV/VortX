@@ -29,6 +29,18 @@ class LiveTVPreferencesTest {
     private fun prefs(storage: LiveTVStorage, profile: String, nowMs: Long) =
         LiveTVPreferences(storage, profile, nowMs, owner = { "account-a" })
 
+    @Test fun `a queued player step cannot file a recent after a profile was switched away and back`() {
+        val live = prefs(MemoryStorage(), "one", 100)
+        val original = live.state.value
+        assertTrue(live.recordOpened(original, "tv|first"))
+        live.bind("two")
+        assertFalse(live.recordOpened(original, "tv|second"))
+        assertTrue(live.state.value.recents.isEmpty())
+        live.bind("one")
+        assertFalse(live.recordOpened(original, "tv|second"))
+        assertEquals(listOf("tv|first"), live.state.value.recents)
+    }
+
     @Test fun `favourites keep their order, toggle off and stay bounded`() {
         assertEquals("tv|1", channel("1", "One").key)
         assertEquals("channel|x", LiveChannelKey.make("channel", "x"))
@@ -212,6 +224,166 @@ class LiveTVPreferencesTest {
         assertEquals("a listed channel opens", "One", prefs.watchReminder(reminder) { key -> "One".takeIf { key == "tv|1" } })
         assertFalse("and the reminder is done", prefs.hasReminder("tv|1", reminder.startMs))
         assertNull(storage.values["vortx.live.reminders.A"])
+    }
+
+    private val guideNow = 1_800_000_000_000L
+    private fun event(station: LiveGuideChannel, minutes: Int, id: String = "private-provider-event"): LiveGuideProgramme {
+        val start = java.time.Instant.ofEpochMilli(guideNow + minutes * 60_000L)
+        return LiveGuidePolicy.programmes(JSONArray().put(JSONObject().put("id", id).put("title", "News")
+            .put("released", start.toString())), station).single()
+    }
+
+    @Test fun `a hundred moves preserve one scoped reminder and no raw provider identifier`() {
+        val storage = MemoryStorage()
+        val live = prefs(storage, "A", guideNow)
+        val station = channel("news", "News")
+        val original = event(station, 10)
+        val reminder = LiveReminder(station.key, station.name, original.title, original.startMs, original.endMs, original.occurrence)
+        val screen = live.state.value
+        live.toggleReminder(reminder, guideNow, screen)
+        repeat(100) { n ->
+            val moved = event(station, n + 20)
+            live.reconcile(screen, station, listOf(event(station, 10, "same-title"), moved), guideNow)
+            val saved = live.state.value.reminders.single()
+            assertEquals(moved.startMs, saved.startMs)
+            assertEquals(moved.endMs, saved.endMs)
+            assertEquals(reminder.id, saved.id)
+            assertTrue(live.state.value.reminded(station.key, moved))
+            assertFalse(live.state.value.reminded(station.key, event(station, n + 20, "other-event")))
+        }
+        val stored = storage.values.getValue("vortx.live.reminders.A")
+        assertFalse("private-provider-event" in stored || "manifest" in stored || "a.example" in stored)
+        assertEquals(live.state.value.reminders, prefs(storage, "A", guideNow).state.value.reminders)
+        assertTrue(live.dueReminders(original.startMs).isEmpty())
+        assertEquals(1, live.dueReminders(event(station, 119).startMs).size)
+        assertNull(live.watchReminder(reminder) { "stale" })
+        live.dismissReminder(reminder)
+        val latest = live.state.value.reminders.single()
+        live.dismissReminder(latest)
+        live.reconcile(screen, station, listOf(event(station, 120)), guideNow)
+        assertTrue(live.state.value.reminders.isEmpty())
+    }
+
+    @Test fun `duplicates missing IDs unrelated stations and slot collisions cannot reassign a reminder`() {
+        val live = prefs(MemoryStorage(), "A", guideNow)
+        val station = channel("news", "News")
+        val other = station.copy(addonBase = "https://other.example/manifest.json")
+        val first = event(station, 10)
+        val old = LiveReminder(station.key, station.name, first.title, first.startMs, first.endMs, first.occurrence)
+        val moved = event(station, 50)
+        val legacy = old.copy(startMs = moved.startMs, endMs = moved.endMs, occurrence = null)
+        live.toggleReminder(old, guideNow)
+        val screen = live.state.value
+        for (rows in listOf(listOf(moved, event(station, 70)), listOf(event(station, 10, "different")),
+            listOf(moved.copy(occurrence = null)), listOf(event(other, 50)), listOf(moved.copy(endMs = moved.startMs)))) {
+            live.reconcile(screen, station, rows, guideNow)
+            assertEquals(listOf(old), live.state.value.reminders)
+        }
+        live.reconcile(screen, other, listOf(event(other, 50)), guideNow)
+        assertFalse(old.matches(other))
+        assertTrue(old.matches(station))
+        live.toggleReminder(legacy, guideNow)
+        live.reconcile(screen, station, listOf(moved), guideNow)
+        assertEquals(listOf(old, legacy), live.state.value.reminders)
+        val malformed = JSONArray(LiveReminderPolicy.encode(listOf(old)))
+        malformed.getJSONObject(0).put("event", "untrusted")
+        assertTrue(LiveReminderPolicy.decode(malformed.toString()).isEmpty())
+    }
+
+    @Test fun `cancel the original slot across ID gain and loss without upgrading or duplicating it`() {
+        val station = channel("news", "News")
+        val row = event(station, 40)
+        val tagged = LiveReminder(station.key, station.name, row.title, row.startMs, row.endMs, row.occurrence)
+        val old = LiveReminder(station.key, station.name, "Earlier title", row.startMs, row.endMs)
+        val plain = old.copy(stationKey = station.stationKey)
+        val noId = row.copy(occurrence = null)
+        for ((saved, tapped) in listOf(old to tagged, plain to tagged, tagged to plain)) {
+            val storage = MemoryStorage()
+            val live = prefs(storage, "A", guideNow)
+            live.toggleReminder(saved, guideNow)
+            val restored = prefs(storage, "A", guideNow)
+            assertEquals(saved, restored.state.value.reminders.single())
+            val programme = if (tapped.occurrence == null) noId else row
+            assertTrue(restored.state.value.reminded(station.key, programme))
+            restored.toggleReminder(tapped, guideNow)
+            assertTrue(restored.state.value.reminders.isEmpty())
+        }
+        assertNull(LiveReminderPolicy.decode(LiveReminderPolicy.encode(listOf(old))).single().stationKey)
+        assertEquals(listOf(plain), LiveReminderPolicy.reconciled(listOf(plain), station,
+            listOf(event(station, 55)), guideNow))
+    }
+
+    @Test fun `ambiguous slots and renamed reused IDs never move or consume a different reminder`() {
+        val station = channel("news", "News")
+        val row = event(station, 40)
+        val tagged = LiveReminder(station.key, station.name, row.title, row.startMs, row.endMs, row.occurrence)
+        val next = event(station, 60).copy(title = "Unrelated bulletin")
+        val changed = tagged.copy(title = next.title, startMs = next.startMs, endMs = next.endMs)
+        val live = prefs(MemoryStorage(), "A", guideNow)
+        live.toggleReminder(tagged, guideNow)
+        live.reconcile(live.state.value, station, listOf(next), guideNow)
+        assertEquals(listOf(tagged), live.state.value.reminders)
+        assertFalse(live.state.value.reminded(station.key, next))
+        assertFalse(live.state.value.canToggle(station.key, next))
+        live.toggleReminder(changed, guideNow)
+        assertEquals(listOf(tagged), live.state.value.reminders)
+        val untitled = tagged.copy(title = "Programme")
+        assertEquals(listOf(untitled), LiveReminderPolicy.reconciled(listOf(untitled), station,
+            listOf(next.copy(title = "Programme")), guideNow))
+        val distinct = tagged.copy(occurrence = event(station, 40, "another").occurrence)
+        assertEquals(listOf(tagged), LiveReminderPolicy.toggled(distinct, listOf(tagged), guideNow))
+        val duplicate = listOf(tagged, tagged.copy(startMs = tagged.startMs + 60_000))
+        assertEquals(duplicate, LiveReminderPolicy.reconciled(duplicate, station, listOf(event(station, 70)), guideNow))
+        val collision = listOf(tagged, distinct)
+        assertEquals(collision, LiveReminderPolicy.toggled(tagged.copy(occurrence = null), collision, guideNow))
+    }
+
+    @Test fun `time-only rows keep a known source through storage and cannot watch or cancel a replacement`() {
+        val station = channel("news", "News")
+        val other = station.copy(addonBase = "https://other.example/manifest.json")
+        val row = event(station, 40).copy(occurrence = null)
+        val saved = LiveReminder(station.key, station.name, row.title, row.startMs, row.endMs, null, row.stationKey)
+        val restored = LiveReminderPolicy.decode(LiveReminderPolicy.encode(listOf(saved))).single()
+        assertTrue(restored.matches(station))
+        assertFalse(restored.matches(other))
+        val different = saved.copy(stationKey = other.stationKey)
+        assertFalse(saved.id == different.id)
+        assertEquals(listOf(saved, different), LiveReminderPolicy.toggled(different, listOf(saved), guideNow))
+    }
+
+    @Test fun `retired programme callbacks cannot follow a profile or owner switch`() {
+        val station = channel("news", "News")
+        val first = event(station, 10)
+        val old = LiveReminder(station.key, station.name, first.title, first.startMs, first.endMs, first.occurrence)
+        var owner = "A"
+        val live = LiveTVPreferences(MemoryStorage(), "A", guideNow, owner = { owner })
+        val screen = live.state.value
+        live.toggleReminder(old, guideNow, screen)
+        live.bind("B", guideNow)
+        live.toggleReminder(old, guideNow, screen)
+        assertTrue(live.state.value.reminders.isEmpty())
+        live.bind("A", guideNow)
+        live.reconcile(screen, station, listOf(event(station, 60)), guideNow)
+        assertEquals(listOf(old), live.state.value.reminders)
+        assertNull(live.watchReminder(old) { "stale" })
+        val rebound = live.state.value
+        owner = "B"
+        live.reconcile(rebound, station, listOf(event(station, 90)), guideNow)
+        assertFalse(live.isCurrent(rebound))
+        assertNull(live.watchReminder(rebound.reminders.single()) { "stale" })
+        live.refresh(guideNow)
+        assertTrue(live.state.value.reminders.isEmpty())
+    }
+
+    @Test fun `phone and TV refresh mounted guide rows and use the scoped station on all Watch actions`() {
+        val controls = read("src/main/kotlin/com/vortx/android/ui/components/LiveTVControls.kt")
+        assertTrue("live.reconcile(" in controls && "programme.occurrence" in controls)
+        for (name in listOf("screens/LiveGuideScreen", "tv/TvLiveGuideScreen")) {
+            val screen = read("src/main/kotlin/com/vortx/android/ui/$name.kt")
+            assertTrue("rememberLiveGuideLoader(" in screen && "schedules[channel.stationKey]" in screen)
+            assertTrue("LaunchedEffect(loader, channel.stationKey, now)" in screen)
+            assertTrue("state.reminded(channel.key, programme)" in screen && "reminder.matches(" in screen)
+        }
     }
 
     private fun read(relative: String): String = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))

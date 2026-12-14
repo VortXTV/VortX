@@ -3,6 +3,8 @@ package com.vortx.android.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.AddonViewer
+import com.vortx.android.data.addonViewers
 import com.vortx.android.engine.AddonConfiguration
 import com.vortx.android.pairing.AddonPairingClient
 import com.vortx.android.pairing.AddonPairingProtocol.Authority
@@ -14,11 +16,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.net.URI
 import java.util.UUID
@@ -71,20 +76,23 @@ class AddonPairingViewModel(
     /// Ordered UI items keyed by delivery id (insertion order preserved for a stable list).
     private val items = linkedMapOf<String, PairingItem>()
 
-    init {
-        start()
-    }
+    internal val viewer = repo.addonViewers().stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private var pairingOwner: AddonViewer? = null
 
-    fun start() {
-        pollJob?.cancel()
+    internal fun start(expected: AddonViewer) {
+        if (viewer.value !== expected || !expected.canEdit || !expected.isCurrent()) return
+        pairingOwner?.let(::stop)
+        pairingOwner = expected
         handledRevisionById.clear()
         attemptById.clear()
         items.clear()
         token = null
         authority = null
         _state.value = UiState.Starting
-        viewModelScope.launch {
+        pollJob = viewModelScope.launch {
+            requireViewer(expected)
             val session = client.createSession()
+            requireViewer(expected)
             if (session == null) {
                 _state.value = UiState.Failed("Couldn't start pairing. Check your connection and try again.", canRetry = true)
                 return@launch
@@ -93,27 +101,36 @@ class AddonPairingViewModel(
             authority = session.authority
             pageUrl = session.pageUrl
             _state.value = UiState.Active(pageUrl = pageUrl, items = emptyList())
-            pollJob = viewModelScope.launch { pollLoop() }
+            pollLoop(expected)
         }
     }
 
-    private suspend fun pollLoop() {
-        while (viewModelScope.isActive) {
+    private suspend fun requireViewer(expected: AddonViewer) {
+        currentCoroutineContext().ensureActive()
+        if (pairingOwner !== expected || viewer.value !== expected || !expected.isCurrent()) {
+            throw kotlinx.coroutines.CancellationException("Pairing viewer changed")
+        }
+    }
+
+    private suspend fun pollLoop(expected: AddonViewer) {
+        while (true) {
+            requireViewer(expected)
             val currentToken = token ?: return
             val poll = client.poll(currentToken, authority)
+            requireViewer(expected)
             if (poll != null) {
                 poll.authority?.let { authority = it }
                 if (poll.closed || poll.terminal || poll.released) {
                     _state.value = UiState.Ended(items.values.toList())
                     return
                 }
-                processDeliveries(poll.deliveries)
+                processDeliveries(poll.deliveries, expected)
             }
             delay(POLL_INTERVAL_MS)
         }
     }
 
-    private suspend fun processDeliveries(deliveries: List<PairingDelivery>) {
+    private suspend fun processDeliveries(deliveries: List<PairingDelivery>, expected: AddonViewer) {
         val currentToken = token ?: return
         val currentAuthority = authority ?: return
         val fresh = AddonPairingReducer.freshDeliveries(deliveries, handledRevisionById)
@@ -132,13 +149,16 @@ class AddonPairingViewModel(
 
         val refs = fresh.map(AddonPairingReducer::deliveryReference)
         val claim = client.claim(currentToken, currentAuthority, refs, AddonPairingReducer.mutationId("claim", refs))
+        requireViewer(expected)
         // A dropped claim retries next tick; a stale claim means the authority moved on, so re-poll first.
         if (claim == null || claim.stale) return
 
         val acknowledgements = fresh.map { delivery ->
             val attempt = (attemptById[delivery.deliveryId] ?: 0) + 1
             attemptById[delivery.deliveryId] = attempt
-            val outcome = install(delivery.url)
+            requireViewer(expected)
+            val outcome = install(delivery.url, expected)
+            requireViewer(expected)
             items[delivery.deliveryId] = items.getValue(delivery.deliveryId).copy(status = outcome.toItemStatus())
             if (AddonPairingReducer.isTerminal(outcome, attempt)) {
                 handledRevisionById[delivery.deliveryId] = delivery.deliveryRevision
@@ -150,8 +170,8 @@ class AddonPairingViewModel(
         client.ack(currentToken, currentAuthority, acknowledgements, AddonPairingReducer.mutationId("ack", refs))
     }
 
-    private suspend fun install(url: String): PairingInstallOutcome {
-        val result = repo.installAddon(url)
+    private suspend fun install(url: String, expected: AddonViewer): PairingInstallOutcome {
+        val result = expected.repo.installAddon(url)
         if (result.isSuccess) return PairingInstallOutcome.INSTALLED
         val message = result.exceptionOrNull()?.message.orEmpty()
         // A needs-configuration link is a permanent rejection; anything else may be transient (retry).
@@ -179,12 +199,22 @@ class AddonPairingViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        pairingOwner?.let(::stop)
+    }
+
+    internal fun stop(expected: AddonViewer) {
+        if (pairingOwner !== expected) return
+        pairingOwner = null
         pollJob?.cancel()
+        pollJob = null
+        _state.value = UiState.Starting
+        items.clear()
+        pageUrl = ""
         // Best-effort release so the relay retires the token promptly (Apple releases on sheet dismiss).
         // viewModelScope is already cancelling here, so run the single release on a short-lived detached
         // scope that completes on its own; if it never lands the token simply expires.
-        val currentToken = token ?: return
-        val currentAuthority = authority ?: return
+        val currentToken = token.also { token = null } ?: return
+        val currentAuthority = authority.also { authority = null } ?: return
         val releaseScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         releaseScope.launch {
             try {

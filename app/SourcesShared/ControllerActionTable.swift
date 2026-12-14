@@ -272,6 +272,48 @@ struct ControllerInputEvent: Equatable, Sendable, CustomStringConvertible {
     }
 }
 
+/// A direction or Choose on an uncovered browse root only opens the destination list. A fresh
+/// press confirms the highlighted route, by stable id even when a tab is hidden or merged.
+enum ControllerMenuStep: Equatable, Sendable {
+    case none, focus(Int), choose(Int), dismiss
+
+    static func opens(_ event: ControllerInputEvent) -> Bool {
+        !event.isRepeat && (event.action == .select || event.action.repeats == .navigation)
+    }
+
+    static func next(_ event: ControllerInputEvent, focused: Int?, visible: [Int]) -> Self {
+        if event.action == .back { return .dismiss }
+        guard let focused, let index = visible.firstIndex(of: focused) else { return .none }
+        switch event.action {
+        case .select: return event.isRepeat ? .none : .choose(focused)
+        case .moveLeft, .moveUp: return index > 0 ? .focus(visible[index - 1]) : .none
+        case .moveRight, .moveDown: return index + 1 < visible.count ? .focus(visible[index + 1]) : .none
+        default: return .none
+        }
+    }
+}
+
+/// Unlike a D-pad, an already held stick can keep reporting slight changes after ownership
+/// moves to a new view. A neutral reading from a second controller cannot rearm the first.
+struct ControllerMenuSticks<Source: Hashable> {
+    private var held: Set<Source> = []
+
+    mutating func handoff(_ positions: [(Source, Double, Double)]) {
+        held.removeAll()
+        for (source, x, y) in positions where !neutral(x, y) { held.insert(source) }
+    }
+
+    mutating func admits(_ source: Source, x: Double, y: Double) -> Bool {
+        guard held.contains(source) else { return true }
+        if neutral(x, y) { held.remove(source) }
+        return false
+    }
+
+    private func neutral(_ x: Double, _ y: Double) -> Bool {
+        x.isFinite && y.isFinite && max(abs(x), abs(y)) <= ControllerAnalogGate.stick.releaseAt
+    }
+}
+
 /// Raw controller input in, table actions out. Times are milliseconds from any fixed origin. The owner calls
 /// `tick` at `nextRepeatMs` (or later) so held buttons repeat; repeats due at one tick are joined into one event.
 struct ControllerInputState: Sendable {

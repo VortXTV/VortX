@@ -37,10 +37,23 @@ class NativeXperienceWriteTest {
         XperienceImportNamespace.read(field, checkNotNull(NativeXperienceWrite.register(local, scope.ownerProfileID, field)))
     private fun fails(block: () -> Unit) { assertThrows(Exception::class.java, block) }
 
+    @Test fun unpreservableUnknownValueStaysReadableAsRawBytesButCannotBeAnEditBaseline() {
+        val first = NativeXperienceWrite.replace(scope, scope.ownerProfileID, rawLocal(), NativeXperienceWrite.Change.edit(edit()))
+        val event = OHJson.Obj(first.register())
+        val value = event.obj("value").set("futureValue", b("[9007199254740992.1,-0.0,1e0]"))
+        val register = event.set("value", value.encoded()).encoded()
+        val field = edit().field
+        val retained = rawLocal("8", mapOf(field to register))
+        assertArrayEquals(register, NativeXperienceWrite.register(retained, scope.ownerProfileID, field))
+        val rejected = assertThrows(XperienceCollections.Rejected::class.java) { saved(retained) }
+        assertEquals(XperienceCollections.Failure.UNPRESERVABLE_NUMBER, rejected.reason)
+    }
+
     @Test fun appendAndReplacementPreserveRawLocalAndUnknownValueMembers() {
         val original = rawLocal()
         val first = NativeXperienceWrite.replace(scope, scope.ownerProfileID, original, NativeXperienceWrite.Change.edit(edit()))
-        val event = OHJson.Obj(first.register()); val value = event.obj("value").set("futureValue", b("[9007199254740992.1,-0.0,1e0]"))
+        val event = OHJson.Obj(first.register())
+        val value = event.obj("value").set("futureValue", b("[9007199254740993.0,1.2500,-0.0,1e0]"))
         val retained = rawLocal("8", mapOf(edit().field to event.set("value", value.encoded()).encoded()))
         val baseline = saved(retained)
         val replacement = baseline.replacement(doc("Refreshed", "2.0"), "Renamed", baseline.bindings)

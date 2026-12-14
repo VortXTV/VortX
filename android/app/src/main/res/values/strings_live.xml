@@ -25,4 +25,8 @@
     <string name="live_no_channel">No channel %1$d</string>
     <string name="live_no_favourites">No favourite channels yet. Open a channel\'s menu and choose Add to favourites.</string>
     <string name="live_number_hint">Type a channel number on your remote to jump to it.</string>
+    <string name="live_channel_up">Next channel</string>
+    <string name="live_channel_down">Previous channel</string>
+    <string name="live_guide_now">Now · %1$s</string>
+    <string name="live_guide_next">Next at %1$s · %2$s</string>
 </resources>

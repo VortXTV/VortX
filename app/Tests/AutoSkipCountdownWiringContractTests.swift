@@ -161,8 +161,25 @@ enum AutoSkipCountdownWiringContractTests {
         check(tv.contains("UserDefaults.didChangeNotification") &&
               tv.contains("refreshAutoSkipSettings()"),
               "tvOS player refreshes delay state after settings changes")
-        check(tv.contains("Cancel automatic skip for \\(segment.kind.rawValue)"),
-              "tvOS X remains remotely and accessibly labelled")
+        for (name, text) in [("iOS and Mac", player), ("tvOS", tv)] {
+            let pill = section(text, from: "private func skipPill(", to: "\n    }")
+            check(pill.contains("Text(segment.countdownLabel(remaining: remaining))") &&
+                  pill.contains("Text(segment.label)") && !pill.contains("segment.kind.rawValue") &&
+                  pill.contains(".accessibilityLabel(segment.skipNowLabel)") &&
+                  pill.contains(".accessibilityLabel(segment.cancelLabel)") &&
+                  pill.contains(".accessibilityHint(SkipSegment.skipHint)") &&
+                  pill.contains(".accessibilityHint(SkipSegment.cancelHint)"),
+                  "\(name) renders both localised skip actions and their spoken hints")
+        }
+        let skipItems = section(tvAccessibility, from: "if controlsHidden, let segment = skipPillSegment",
+                                to: "if controlsHidden, upNextRemaining")
+        check(skipItems.contains("id: \"skip.primary\", label: segment.skipNowLabel") &&
+              skipItems.contains("id: \"skip.cancel\", label: segment.cancelLabel") &&
+              skipItems.contains("hint: SkipSegment.skipHint") && skipItems.contains("hint: SkipSegment.cancelHint"),
+              "tvOS remote VoiceOver actions mirror the two visible controls")
+        check(tv.contains("private func playbackPromptButton(_ title: LocalizedStringKey") &&
+              tvAccessibility.contains("label: String(localized: \"Watch Credits\")"),
+              "tvOS prompt titles and the remote use the existing Watch Credits translation")
 
         print("")
         if failures == 0 {

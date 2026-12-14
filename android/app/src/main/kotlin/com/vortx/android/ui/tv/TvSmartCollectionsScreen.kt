@@ -31,6 +31,7 @@ import com.vortx.android.foryou.ForYouEditSession
 import com.vortx.android.foryou.SmartCollection
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.foryou.SmartCollectionEditor
+import com.vortx.android.ui.foryou.SmartResult
 import com.vortx.android.ui.foryou.rememberSmartCollectionsState
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -44,14 +45,14 @@ private data class TvEditing(val collection: SmartCollection?, val opening: ForY
 internal fun TvSmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> Unit) {
     val text = ForYouText(LocalContext.current)
     val state = rememberSmartCollectionsState()
-    var editing by remember { mutableStateOf<TvEditing?>(null) }
+    var editing by remember(state.viewer) { mutableStateOf<TvEditing?>(null) }
     editing?.let { open ->
         BackHandler { open.opening.close(); if (editing === open) editing = null }
         Box(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
             SmartCollectionEditor(
-                opening = open.opening, existing = open.collection, watched = state.watched, chip = tvForYouChip, edge = TvDimens.edge,
+                opening = open.opening, existing = open.collection, collections = state, chip = tvForYouChip, edge = TvDimens.edge,
                 onFinish = { if (editing === open) editing = null },
-            ) { items, _ -> if (items.isNotEmpty()) TvCardRow(items, onItem = {}) }
+            ) { items -> if (items.isNotEmpty()) TvCardRow(items, onItem = {}) }
         }
         return
     }
@@ -65,7 +66,7 @@ internal fun TvSmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> 
                 Column(modifier = Modifier.padding(horizontal = TvDimens.edge), verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Text(stringResource(R.string.smart_collections_intro), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
                     TvFilterChip(label = stringResource(R.string.smart_collections_new), selected = false,
-                        onClick = { if (state.store.ready) editing = TvEditing(null, ForYouEditSession(state.store)) }, leadingIcon = Icons.Filled.Add)
+                        onClick = { if (state.store.ready && state.isCurrent()) editing = TvEditing(null, ForYouEditSession(state.store)) }, leadingIcon = Icons.Filled.Add)
                     when {
                         !state.store.ready -> TvNote(stringResource(R.string.smart_collections_not_ready))
                         state.store.collections.isEmpty() -> TvNote(stringResource(R.string.smart_collections_empty))
@@ -73,7 +74,8 @@ internal fun TvSmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> 
                 }
             }
             items(state.store.collections, key = { it.id }) { collection ->
-                val items = state.visible(collection)
+                val row = state.row(collection.rules)
+                val items = row.items
                 Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
                     Row(modifier = Modifier.padding(horizontal = TvDimens.edge), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
@@ -84,13 +86,19 @@ internal fun TvSmartCollectionsScreen(onBack: () -> Unit, onItem: (MetaItem) -> 
                         if (collection.home) Text(stringResource(R.string.smart_collections_on_home).uppercase(),
                             style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.accentBright))
                         TvFilterChip(label = stringResource(R.string.smart_collections_edit), selected = false,
-                            onClick = { editing = TvEditing(collection, ForYouEditSession(state.store)) }, leadingIcon = Icons.Filled.Tune)
+                            onClick = { if (state.isCurrent()) editing = TvEditing(collection, ForYouEditSession(state.store)) }, leadingIcon = Icons.Filled.Tune)
                     }
                     if (items.isEmpty()) {
                         Box(modifier = Modifier.padding(horizontal = TvDimens.edge)) {
-                            TvNote(stringResource(if (collection.id in state.loading) R.string.smart_collections_finding else R.string.smart_collections_no_match))
+                            TvNote(stringResource(when (row.status) {
+                                SmartResult.FAILED -> R.string.smart_preview_failed
+                                SmartResult.HISTORY_UNAVAILABLE -> R.string.smart_preview_history
+                                SmartResult.INVALID -> R.string.smart_collections_year_order
+                                SmartResult.READY -> R.string.smart_preview_empty
+                                else -> R.string.smart_collections_finding
+                            }))
                         }
-                    } else TvCardRow(items, onItem)
+                    } else TvCardRow(items) { if (state.isCurrent()) onItem(it) }
                 }
             }
         }

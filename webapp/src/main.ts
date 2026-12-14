@@ -11,7 +11,7 @@ import { close as closePlayer, isPlayerOpen } from "./lib/player";
 import { isDesktop, primeTorrentServer } from "./lib/desktop";
 import { icon } from "./lib/icons";
 import { initCardMenu } from "./lib/cardmenu";
-import { disposeFeatured, loadBoard, renderBoardShell } from "./views/board";
+import { disposeFeatured, initSavedPosters, loadBoard, renderBoardShell } from "./views/board";
 import {
   discoverTypes,
   loadDiscover,
@@ -22,12 +22,12 @@ import {
 import { loadMoreSearch, loadSearch, renderSearchShell, updateSearchSuggestions, hideSuggestions } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
-import { loadLive, renderLive } from "./views/live";
+import { liveChannelLookup, loadLive, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail } from "./views/detail";
 import { handleSettingsClick, renderSettings } from "./views/settings";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
 import { renderApprove, handleApproveClick, disposeApprove } from "./views/approve";
-import { applySettings } from "./lib/settings";
+import { initLocalTheme } from "./lib/localTheme";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
 import { sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
 import { initTvPlatform } from "./lib/tvnav";
@@ -138,8 +138,8 @@ async function renderRoute(route: Route): Promise<void> {
 
   switch (route.name) {
     case "home": {
-      renderBoardShell(mainHost(), addons);
-      await loadBoard(addons);
+      const order = renderBoardShell(mainHost(), addons);
+      await loadBoard(addons, order);
       return;
     }
     case "discover": {
@@ -157,7 +157,7 @@ async function renderRoute(route: Route): Promise<void> {
     }
     case "addons": {
       const host = mainHost();
-      renderAddons(host, addons, () => void reloadAddonsAndRender());
+      renderAddons(host, addons, checked => void reloadAddonsAndRender(false, checked));
       wireAddons(host);
       return;
     }
@@ -188,16 +188,16 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id);
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id));
       return;
     }
   }
 }
 
 /** Reload the installed add-ons (after an install/remove) and re-render the current route. */
-async function reloadAddonsAndRender(preservePlayback = false): Promise<void> {
+async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon): Promise<void> {
   const generation = ++addonReloadGeneration;
-  const loaded = await loadInstalledAddons();
+  const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
   if (preservePlayback && isPlayerOpen()) return;
@@ -265,7 +265,7 @@ function wireGlobalClicks(): void {
           const item = nativeWatchlistItems().find((row) => row.id === id && row.type === hit.node.dataset.type);
           if (!item || !setAccountWatchlist(item, false)) return;
         } else if (hit.node.dataset.kind === "cw") clearProgress(id);
-        else removeFromLibrary(id);
+        else if (!removeFromLibrary(id)) return;
         hit.node.closest(".card-wrap")?.remove();
       }
       return;
@@ -388,10 +388,11 @@ async function start(): Promise<void> {
   if (!app) return;
   normalizeApproveEntry(); // rescue the legacy /approve?c=..&k=.. path form into the hash route (#153)
   adoptWatchPath(location, history); // a shared vortx.tv/watch/... link opens its title page
-  applySettings(); // theme + text size live before first paint (overrides the default :root tokens)
+  initLocalTheme(); // Apply presets and this viewer's local colours before first paint.
   dismissSplash();
   app.innerHTML = APP_SHELL;
   wireGlobalClicks();
+  initSavedPosters();
   initCardMenu(); // right-click / long-press context menu on poster cards
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
   initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on

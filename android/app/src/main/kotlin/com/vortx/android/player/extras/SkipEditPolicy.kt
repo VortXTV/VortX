@@ -14,7 +14,7 @@ import kotlin.math.roundToInt
  */
 object SkipEditPolicy {
 
-    private val TT_ID = Regex("^tt\\d{7,8}$")
+    private val TT_ID = Regex("tt[0-9]{7,8}")
 
     /** IMDb `tt#######` shape: only an IMDb id has something to submit against (add-on / kitsu / tmdb ids
      * have no key). */
@@ -31,12 +31,43 @@ object SkipEditPolicy {
      */
     fun submissionDurationMs(playerDurationSeconds: Double, fallbackRuntimeSeconds: Double?): Int? {
         if (playerDurationSeconds.isFinite() && playerDurationSeconds > 0) {
-            return (playerDurationSeconds * 1000).roundToInt()
+            return (playerDurationSeconds * 1000).takeIf { it <= Int.MAX_VALUE }?.roundToInt()
         }
         val runtime = fallbackRuntimeSeconds
         if (runtime != null && runtime.isFinite() && runtime > 0) {
-            return (runtime * 1000).roundToInt()
+            return (runtime * 1000).takeIf { it <= Int.MAX_VALUE }?.roundToInt()
         }
         return null
+    }
+
+    /** A missing coordinate on an episode must never turn the submission into a movie edit. */
+    data class Submission(
+        val isSeries: Boolean,
+        val imdbId: String,
+        val season: Int?,
+        val episode: Int?,
+        val kind: String,
+        val startMs: Long,
+        val endMs: Long,
+        val durationMs: Long?,
+    ) {
+        val issue: String?
+            get() = when {
+                !isSubmittableContentId(imdbId) || kind !in listOf("intro", "recap", "outro", "preview") ->
+                    "Unavailable for this title."
+                isSeries && (season == null || season !in 0..1000 || episode == null || episode !in 1..100000) ->
+                    "Check the season and episode."
+                !isSeries && (season != null || episode != null) -> "Check the title and episode."
+                !isSeries && kind == "recap" -> "Recaps require an episode."
+                startMs < 0 || endMs <= startMs || endMs > Int.MAX_VALUE -> "Check the start and end times."
+                durationMs != null && (endMs > durationMs || durationMs > Int.MAX_VALUE) -> "Check the stream duration."
+                else -> null
+            }
+
+        val compatible: Boolean
+            get() {
+                val maximum = if (kind == "intro" || kind == "recap") 300_000L else 900_000L
+                return issue == null && endMs - startMs in 5_000L..maximum
+            }
     }
 }

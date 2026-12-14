@@ -26,7 +26,7 @@ object AniSkipService {
         val res = SkipHttp.request("GET", url)
         if (res.status != 200) return emptyList()
         val obj = runCatching { JSONObject(res.body) }.getOrNull() ?: run {
-            Log.i(TAG, "aniskip mal $mal ep $episode: decode failed")
+            Log.i(TAG, "AniSkip decode failed")
             return emptyList()
         }
         // AniSkip omits `found` / `results` on a not-found episode ({"found": false}); a genuinely absent

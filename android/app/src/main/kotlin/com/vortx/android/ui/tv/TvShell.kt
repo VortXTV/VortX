@@ -53,6 +53,7 @@ import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.DebridLibraryScreen
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.network.HomeWithPinnedFolders
 import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 import com.vortx.android.ui.viewmodel.AddonStoreViewModel
 import com.vortx.android.ui.viewmodel.AddonsViewModel
@@ -109,13 +110,14 @@ fun TvShell(
     onPlayLocal: (Playable) -> Unit = {},
     syncManager: VortXSyncManager? = null,
     onProfileSelected: (ProfileSelectionRequest) -> Unit = {},
-    onDirectResume: (MetaItem) -> Unit = onItem,
+    onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onItem(item) },
     onImportedCollections: ((Boolean) -> Unit)? = null,
     importedCollectionsOpen: Boolean = false,
     importedFromHome: Boolean = true,
     importedReturnSignal: Int = 0,
     onOpenProfilePickerTools: (() -> Unit)? = null,
     onLocalResume: (MetaItem) -> Unit = onItem,
+    onLiveItem: (LiveViewModel, MetaItem) -> Unit = { _, item -> onItem(item) },
 ) {
     val appContext = LocalContext.current.applicationContext
     // Bumped when the active tab is re-selected on the rail. A depth-aware destination (Add-ons) pops its own
@@ -258,7 +260,7 @@ fun TvShell(
                     }
                     if (mergeHomeDiscover && homeBrowseSelected && !hiddenTabs.hideDiscover) {
                         TvDiscoverScreen(viewModel<DiscoverViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), signedIn = signedIn, reselectSignal = reselectSignal)
-                    } else {
+                    } else HomeWithPinnedFolders(tv = true, onPlay = onPlayDownloaded) {
                         TvHomeScreen(viewModel<HomeViewModel>(factory = factory), onItem, modifier = Modifier.weight(1f), reselectSignal = reselectSignal,
                             onImportedCollections = onImportedCollections?.let { open -> { open(true) } },
                             importedReturnSignal = if (importedFromHome) importedReturnSignal else 0,
@@ -272,8 +274,10 @@ fun TvShell(
                         signedIn = signedIn,
                         reselectSignal = reselectSignal,
                     )
-                TvDestination.LIVE ->
-                    TvLiveScreen(viewModel<LiveViewModel>(factory = factory), onItem)
+                TvDestination.LIVE -> {
+                    val vm = viewModel<LiveViewModel>(factory = factory)
+                    TvLiveScreen(vm, { onLiveItem(vm, it) })
+                }
                 TvDestination.LIBRARY -> {
                     val landingViewModel = viewModel<LibraryLandingViewModel>(factory = factory)
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -282,7 +286,7 @@ fun TvShell(
                             viewModel = viewModel<LibraryViewModel>(factory = factory),
                             landingViewModel = landingViewModel,
                             onItem = onItem,
-                            onDirectResume = onDirectResume,
+                            onRandomPlay = onRandomPlay,
                             onLocalResume = onLocalResume,
                             pickerActive = libraryRoute == TvLibraryRoute.LANDING,
                             onDownloads = { openLibraryRoute(TvLibraryRoute.DOWNLOADS) },
@@ -312,7 +316,7 @@ fun TvShell(
                             onItem = onItem,
                         )
                         TvLibraryRoute.SMART_COLLECTIONS -> TvSmartCollectionsScreen(onBack = ::closeLibraryRoute, onItem = onItem)
-                        TvLibraryRoute.NETWORK_SHARES -> TvNetworkSharesScreen(onBack = ::closeLibraryRoute, onPlay = onPlayLocal)
+                        TvLibraryRoute.NETWORK_SHARES -> TvNetworkSharesScreen(onBack = ::closeLibraryRoute, onPlay = onPlayDownloaded)
                     }
                     }
                 }
@@ -480,6 +484,7 @@ private fun TvAddonsDestination(
     modifier: Modifier = Modifier,
 ) {
     var route by remember { mutableStateOf(TvAddonsRoute.ROOT) }
+    var pairingViewer by remember(repo) { mutableStateOf<Any?>(null) }
     LaunchedEffect(reselectSignal) { route = TvAddonsRoute.ROOT }
     when (route) {
         TvAddonsRoute.STORE -> {
@@ -490,7 +495,8 @@ private fun TvAddonsDestination(
         TvAddonsRoute.PAIRING -> {
             BackHandler { route = TvAddonsRoute.ROOT }
             val pairingVm: AddonPairingViewModel = viewModel(factory = StremioXViewModelFactory(repo = repo))
-            TvAddonPairingScreen(viewModel = pairingVm, onBack = { route = TvAddonsRoute.ROOT }, modifier = modifier)
+            TvAddonPairingScreen(viewModel = pairingVm, viewerToken = pairingViewer,
+                onBack = { route = TvAddonsRoute.ROOT }, modifier = modifier)
         }
         TvAddonsRoute.ACCOUNT -> {
             BackHandler { route = TvAddonsRoute.ROOT }
@@ -502,7 +508,7 @@ private fun TvAddonsDestination(
                 viewModel = addonsVm,
                 onBack = onExit,
                 onDiscover = { route = TvAddonsRoute.STORE },
-                onInstallByQr = { route = TvAddonsRoute.PAIRING },
+                onInstallByQr = { pairingViewer = it; route = TvAddonsRoute.PAIRING },
                 onOpenAccount = if (syncManager != null) ({ route = TvAddonsRoute.ACCOUNT }) else null,
                 modifier = modifier,
             )

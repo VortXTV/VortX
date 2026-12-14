@@ -1,5 +1,17 @@
 import Foundation
 
+/// One explicit sound choice per profile. During account adoption the device
+/// stamp can be missing or unclaimed, so even a matching profile UUID must wait.
+@MainActor enum DeviceAudioPresetSlot {
+    static let audioPresetPrefix = "vortx.audio.savedPreset."
+
+    static func key(profile: UUID, account: UUID?, defaults: UserDefaults) -> String? {
+        let owner = account?.uuidString.lowercased() ?? DevicePlaybackMemory.signedOutOwner
+        guard defaults.string(forKey: DevicePlaybackMemory.ownerKey) == owner else { return nil }
+        return audioPresetPrefix + profile.uuidString
+    }
+}
+
 /// Playback material that only this device remembers: the stream each title last played, the prepared
 /// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series, the
 /// source list chips Remember filters keeps, the Live TV favourites, recent channels and reminders, the pending
@@ -30,7 +42,7 @@ enum DevicePlaybackMemory {
     /// One saved value per profile: `<prefix><profile id>`, plus any suffixed copy kept under the same key.
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
-        SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix,
+        SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, the usenet releases this
     /// device remembers as missing everywhere or played, and the verified track facts of the files it played.

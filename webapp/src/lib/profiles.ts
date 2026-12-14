@@ -6,11 +6,14 @@
 // the next phases. No engine, no account dependency - works signed out.
 
 import { getSettings, updateSettings, onSettingsChange, type Settings, type Background, type SubtitlesMode } from "./settings";
+import { BADGE_DEFAULTS, BADGE_KEYS, badgeSettings, type BadgeSettings } from "./sourceBadgeSettings";
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 import { forgetLiveProfile } from "./liveGuide";
+import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
 /** The subset of Settings a profile owns (its "look" + preferred languages). */
-type ProfileLook = Pick<Settings, "accentID" | "background" | "textScale" | "audioLang" | "subtitleLang" | "subtitlesMode">;
+type ProfileLook = BadgeSettings & Pick<Settings, "accentID" | "background" | "textScale" | "audioLang" | "subtitleLang" | "subtitlesMode">;
 
 export interface Profile {
   id: string;
@@ -19,8 +22,11 @@ export interface Profile {
   look: ProfileLook;
   /** Native PIN/parental enforcement is unavailable here; never open that profile's resources. */
   restricted?: boolean;
+  kids?: boolean;
   /** Credential-free native account-binding revision; local look intent never crosses a rebind. */
   nativeBinding?: string;
+  /** The legacy roster reuses its local owner ID between accounts. Only its owner holds this digest. */
+  badgeAccount?: string;
 }
 
 export const PROFILE_AVATARS = [
@@ -29,12 +35,21 @@ export const PROFILE_AVATARS = [
 
 const KEY = "vortx.web.profiles.v1";
 const ACTIVE_KEY = "vortx.web.activeProfile.v1";
-const NATIVE_LOOK_DEFAULTS: ProfileLook = { accentID: "ember", background: "warm", textScale: 1, audioLang: "", subtitleLang: "", subtitlesMode: "always" };
+const NATIVE_LOOK_DEFAULTS: ProfileLook = { ...BADGE_DEFAULTS, accentID: "ember", background: "warm", textScale: 1, audioLang: "", subtitleLang: "", subtitlesMode: "always" };
 
 const listeners = new Set<() => void>();
 let nativeLookPusher: ((profileId: string, binding: string, patch: Partial<ProfileLook>) => void) | undefined;
 export function registerNativeLookSyncPusher(pusher: typeof nativeLookPusher): void { nativeLookPusher = pusher; }
-export function pendingNativeLookIntent(profileId: string, binding: string): Partial<ProfileLook> { return nativeLookIntent(profileId, binding); }
+// The native event schema only accepts the original appearance and language fields.
+// Keep badge choices in the same binding-scoped look overlay until the account supports them.
+function writableNativeLook(look: Partial<ProfileLook>): Partial<ProfileLook> {
+  const patch = { ...look };
+  for (const key of BADGE_KEYS) delete patch[key];
+  return patch;
+}
+export function pendingNativeLookIntent(profileId: string, binding: string): Partial<ProfileLook> {
+  return writableNativeLook(nativeLookIntent(profileId, binding));
+}
 export function retireNativeLookIntent(scope: string, profileId: string, binding: string, accepted: Partial<ProfileLook>): void {
   if (nativeScope !== scope) return;
   const pending = nativeLookIntent(profileId, binding);
@@ -45,6 +60,7 @@ export function retireNativeLookIntent(scope: string, profileId: string, binding
   } catch { /* A live newer edit must never be retired by this receipt. */ }
 }
 let cache: Profile[] | null = null;
+let temporaryGuest: Profile | undefined;
 let nativeRoster: Profile[] | null = null;
 let nativeScope = "";
 const activeKey = (): string => nativeRoster ? `${ACTIVE_KEY}.${nativeScope}` : ACTIVE_KEY;
@@ -59,7 +75,7 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
   const previous = JSON.stringify(nativeRoster);
   nativeScope = scope;
   nativeRoster = roster ? roster.map((profile) => ({ id: profile.id, name: profile.name,
-    avatar: profile.avatar || "🍿", look: { ...NATIVE_LOOK_DEFAULTS, ...Object.fromEntries(Object.keys(NATIVE_LOOK_DEFAULTS)
+    avatar: profile.avatar || "🍿", kids: profile.kids, look: { ...NATIVE_LOOK_DEFAULTS, ...Object.fromEntries(Object.keys(NATIVE_LOOK_DEFAULTS)
       .filter((key) => key in profile.look).map((key) => [key, profile.look[key as keyof ProfileLook]])),
       ...nativeLookIntent(profile.id, profile.binding) }, restricted: profile.restricted, nativeBinding: profile.binding })) : null;
   if (nativeRoster && (!nativeRoster.some((profile) => profile.id === activeProfileId() && !profile.restricted))) {
@@ -71,6 +87,7 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
 /** Snapshot the look fields out of the live Settings (used to seed a new profile / the default). */
 function lookFromSettings(s: Settings = getSettings()): ProfileLook {
   return {
+    ...badgeSettings(s),
     accentID: s.accentID,
     background: s.background,
     textScale: s.textScale,
@@ -101,7 +118,8 @@ function persist(profiles: Profile[]): void {
       }
       try { if (Object.keys(patch).length) localStorage.setItem(nativeLookKey(profile.id, profile.nativeBinding), JSON.stringify(patch)); }
       catch { /* Network journal and current live look remain available when storage is blocked. */ }
-      if (Object.keys(changed).length) nativeLookPusher?.(profile.id, profile.nativeBinding, changed);
+      const writable = writableNativeLook(changed);
+      if (Object.keys(writable).length) nativeLookPusher?.(profile.id, profile.nativeBinding, writable);
     }
     nativeRoster = profiles;
     listeners.forEach((fn) => fn());
@@ -110,6 +128,7 @@ function persist(profiles: Profile[]): void {
   cache = profiles;
   try {
     localStorage.setItem(KEY, JSON.stringify(profiles));
+    temporaryGuest = undefined;
   } catch {
     /* private mode / quota: keep the in-memory roster for this session */
   }
@@ -134,8 +153,10 @@ export function profiles(): Profile[] {
   if (nativeRoster) return nativeRoster;
   if (cache) return cache;
   let parsed: Profile[] = [];
+  let firstVisit = false;
   try {
     const raw = localStorage.getItem(KEY);
+    firstVisit = raw === null;
     parsed = raw ? (JSON.parse(raw) as Profile[]) : [];
   } catch {
     parsed = [];
@@ -144,10 +165,11 @@ export function profiles(): Profile[] {
   if (!valid.length) {
     const def: Profile = { id: randomId(), name: "You", avatar: PROFILE_AVATARS[0], look: lookFromSettings() };
     cache = [def];
+    if (firstVisit) temporaryGuest = def;
     persist(cache);
     return cache;
   }
-  cache = valid;
+  cache = valid.map(p => ({ ...p, look: { ...p.look, ...badgeSettings(p.look ?? {}) } }));
   return cache;
 }
 
@@ -173,11 +195,76 @@ export function activeProfile(): Profile {
   return profiles().find((p) => p.id === id) ?? profiles()[0];
 }
 
+/** A second tab may have restricted or removed this profile while our roster is cached.
+ *  Discover previews require agreement without changing the active profile or its cache. */
+export function canPreviewDiscover(profile: Profile): boolean {
+  if (profile.kids || profile.restricted) return false;
+  if (nativeScope || nativeRoster) return nativeRoster?.includes(profile) ?? false;
+  try {
+    const rows: unknown = JSON.parse(localStorage.getItem(KEY) ?? "null");
+    if (!Array.isArray(rows) || rows[0]?.badgeAccount !== cache?.[0]?.badgeAccount) return false;
+    const matches = rows.filter(row => row?.id === profile.id);
+    const [saved] = matches;
+    return matches.length === 1 && typeof saved.name === "string" && !saved.kids && !saved.restricted &&
+      saved.badgeAccount === profile.badgeAccount;
+  } catch {
+    return false;
+  }
+}
+
 /** Storage scope for per-profile data: "" for the owner (base keys), else the profile id. Consumed by
  *  store.ts to namespace library / continue-watching / recent searches per profile. */
 export function activeScope(): string {
   const id = activeProfileId();
   return isOwnerProfile(id) ? "" : id;
+}
+
+/** Only the default created in this tab on an empty first visit may keep
+ *  browsing after its roster write failed. This never supplies a storage key. */
+export function temporaryGuestProfile(): Profile | null {
+  const guest = temporaryGuest;
+  if (!guest || nativeScope || nativeRoster || cache?.length !== 1 || cache[0] !== guest ||
+      guest.kids || guest.restricted || guest.badgeAccount || guest.nativeBinding) return null;
+  try {
+    return localStorage.getItem(KEY) === null && localStorage.getItem(ACTIVE_KEY) === null ? guest : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the active key once. Navigation can fall back to Owner, but a failed or
+ *  stale selection cannot authorise a library or progress edit. */
+export function selectedStorageProfile(initialise = false): {
+  id: string; owner: boolean; kids: boolean; nativeScope: string; binding?: string;
+} | null {
+  try {
+    if (!!nativeRoster !== !!nativeScope) return null;
+    const selected = localStorage.getItem(activeKey());
+    const raw = nativeRoster ? null : localStorage.getItem(KEY);
+    if (initialise && !nativeRoster && !cache && selected === null && raw === null) {
+      profiles(); // First visit only. Require the new roster to have persisted.
+      return selectedStorageProfile();
+    }
+    const live: Profile[] = nativeRoster ?? JSON.parse(raw ?? "null");
+    if (!Array.isArray(live) || !live.length) return null;
+    const roster = nativeRoster ?? cache ?? live;
+    if (live[0]?.id !== roster[0]?.id || live[0]?.badgeAccount !== roster[0]?.badgeAccount) return null;
+    const id = selected ?? roster[0]?.id;
+    if (!id || typeof id !== "string") return null;
+    const kids = !!roster.find(row => row?.id === id)?.kids;
+    for (const rows of [roster, live]) {
+      const matches = rows.filter(row => row?.id === id);
+      if (matches.length !== 1 || !!matches[0].kids !== kids || matches[0].restricted || typeof matches[0].name !== "string") return null;
+    }
+    return { id, owner: roster[0].id === id, kids, nativeScope, binding: nativeRoster?.find(row => row.id === id)?.nativeBinding };
+  } catch {
+    return null;
+  }
+}
+
+export function savedPosterProfile(scope: string) {
+  const selected = selectedStorageProfile();
+  return selected && !selected.kids && selected.nativeScope === scope ? selected : null;
 }
 
 /** Switch the active profile and apply its look + languages to the live Settings. */
@@ -199,7 +286,7 @@ export function setActiveProfile(id: string): void {
 /** Create a new profile seeded from the current look, switch to it, and return it. */
 export function addProfile(name: string, avatar: string): Profile {
   if (hasNativeProfiles()) throw new Error("Manage account profiles in VortX; native profile edit events are not supported here yet.");
-  const p: Profile = { id: randomId(), name: name.trim() || "New profile", avatar, look: lookFromSettings() };
+  const p: Profile = { id: randomId(), name: name.trim() || "New profile", avatar, look: { ...lookFromSettings(), ...BADGE_DEFAULTS } };
   persist([...profiles(), p]);
   setActiveProfile(p.id);
   return p;
@@ -215,17 +302,89 @@ export function updateProfileMeta(id: string, patch: { name?: string; avatar?: s
   );
 }
 
+/** A deleted secondary may be reimported with the same id. Derive only its local overlay
+ *  key, even when another profile is selected. Keep other accounts and native bindings intact. */
+function forgetSavedMoments(id: string): void {
+  try {
+    const { session, revision, mode } = sessionOwner();
+    const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
+    if (!owns()) return;
+    // Mirror viewerLocal("saved-moments") with the non-owner slot from captionStyleProfile.
+    const digest = canonicalJSONHashSync([session?.account.id ?? null, id, null, `captions.${id}`], "saved-moments-v1");
+    const prefix = `vortx.web.saved-moments.${digest}.`;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(prefix) || !/^[a-f0-9]{64}$/.test(key.slice(prefix.length))) continue;
+      if (!owns()) return;
+      try { localStorage.removeItem(key); } catch { /* Other files may still be removable. */ }
+    }
+  } catch { /* Refused storage must not prevent profile deletion. */ }
+}
+
 /** Delete a profile. The owner (index 0) cannot be deleted; deleting the active one falls back to the owner. */
 export function deleteProfile(id: string): void {
   if (hasNativeProfiles()) return;
   if (isOwnerProfile(id) || profiles().length <= 1) return;
+  const wasActive = activeProfileId() === id;
   const next = profiles().filter((p) => p.id !== id);
+  if (next.length + 1 === profiles().length) forgetSavedMoments(id);
   persist(next);
   // Its saved subtitle timing (device-local, under store.ts's `${base}.${scope}` key) goes with it.
   try { localStorage.removeItem(`${SUBTITLE_TIMING_STORE_KEY}.${id}`); } catch { /* storage unavailable */ }
   // So do its Live TV favourites, recent channels and reminders.
   forgetLiveProfile(id);
-  if (activeProfileId() === id) setActiveProfile(next[0].id);
+  if (wasActive) setActiveProfile(next[0].id);
+}
+
+/** Preserve an overlay across reloads only when the stored browser roster belongs to this account. */
+export function bindBadgeAccount(id: string | undefined): { owner: BadgeSettings; active: BadgeSettings } {
+  const account = id ? canonicalJSONHashSync(id, "badge-account-v1") : undefined;
+  const rows = profiles();
+  if (rows[0].badgeAccount !== account) {
+    persist(rows.map((p, index) => ({
+      ...p, badgeAccount: index === 0 ? account : undefined, look: { ...p.look, ...BADGE_DEFAULTS },
+    })));
+  }
+  return { owner: badgeSettings(profiles()[0].look), active: badgeSettings(activeProfile().look) };
+}
+
+// Backups contain just the three display fields, keyed by a digest of the existing
+// profile and account binding. Do not export names, account IDs or native intent data.
+function badgeOwner(p: Profile): string {
+  const scope = nativeScope || profiles()[0].badgeAccount || "";
+  return canonicalJSONHashSync([scope, p.id, p.nativeBinding ?? ""], "source-badges-v1");
+}
+
+export function backupBadgeLooks(): Record<string, BadgeSettings> {
+  if (nativeScope && !nativeRoster) return {};
+  return Object.fromEntries(profiles().filter(p => !p.restricted).map(p => [badgeOwner(p), badgeSettings(p.look)]));
+}
+
+// Plan writes for store.ts to apply and roll back with the rest of a local import.
+// Derive every storage key locally. A file cannot create a profile or select another binding.
+export function planBadgeRestore(saved: unknown): { active: BadgeSettings; writes: Record<string, string> } {
+  const writes: Record<string, string> = {};
+  if (nativeScope && !nativeRoster) return { active: BADGE_DEFAULTS, writes };
+  const activeId = activeProfileId();
+  let active = badgeSettings(activeProfile().look);
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return { active, writes };
+  const restored = new Map<string, BadgeSettings>();
+  for (const p of profiles()) {
+    const entry = (saved as Record<string, Partial<BadgeSettings>>)[badgeOwner(p)];
+    if (p.restricted || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const look = badgeSettings(entry);
+    if (p.id === activeId) active = look;
+    if (nativeRoster && p.nativeBinding) {
+      const key = nativeLookKey(p.id, p.nativeBinding);
+      writes[key] = JSON.stringify({ ...JSON.parse(localStorage.getItem(key) ?? "{}"), ...look });
+    } else if (!nativeRoster) restored.set(p.id, look);
+  }
+  if (restored.size) {
+    const rows: Profile[] = JSON.parse(localStorage.getItem(KEY) ?? "[]");
+    writes[KEY] = JSON.stringify(rows.map(p => restored.has(p.id)
+      ? { ...p, look: { ...p.look, ...restored.get(p.id) } } : p));
+  }
+  return { active, writes };
 }
 
 /** A synced profile from the account doc (doc.vortx.profiles, normalized by account.ts): the roster the
@@ -235,6 +394,7 @@ export interface SyncedProfile {
   name: string;
   main?: boolean;
   avatar?: string;
+  kids?: boolean;
 }
 
 /** Reconcile the account-synced roster into the local profile store, so a signed-in user finally sees
@@ -256,16 +416,17 @@ export function mergeSyncedProfiles(roster: SyncedProfile[]): boolean {
   const byId = new Map(local.map((p) => [p.id, p] as const));
   const next: Profile[] = [];
   // Owner row: keep the local id + base storage, adopt the synced main's name/avatar.
-  next.push({ ...owner, name: main.name.trim() || owner.name, avatar: main.avatar || owner.avatar });
+  next.push({ ...owner, kids: main.kids, name: main.name.trim() || owner.name, avatar: main.avatar || owner.avatar });
   // Secondary synced profiles, keyed by their synced id (so scoped storage matches).
   for (const sp of valid) {
     if (sp.id === main.id) continue;
     const existing = byId.get(sp.id);
     next.push({
       id: sp.id,
+      kids: sp.kids,
       name: sp.name.trim() || existing?.name || "Profile",
       avatar: sp.avatar || existing?.avatar || PROFILE_AVATARS[next.length % PROFILE_AVATARS.length],
-      look: existing?.look ?? lookFromSettings(),
+      look: existing?.look ?? { ...lookFromSettings(), ...BADGE_DEFAULTS },
     });
   }
   // Keep purely-local overlay profiles the synced roster does not include.

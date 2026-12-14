@@ -3,6 +3,11 @@ package com.vortx.android.engine
 import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.model.*
+import com.vortx.android.mediaserver.MediaServerConfig
+import com.vortx.android.mediaserver.MediaServerHit
+import com.vortx.android.mediaserver.MediaServerKind
+import com.vortx.android.mediaserver.MediaServerSelection
+import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.nzb.*
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -36,6 +41,7 @@ import org.junit.Test
 class NativeNzbSourcesTest {
     private val account = "00000000-0000-0000-0000-000000000001"
     private val scope = VortxAccountScope("account.$account", "owner")
+    private val peerUrl = "https://peer1.invalid/manifest.json"
     private fun config(id: String, enabled: Boolean = true) = NzbIndexerConfig(id, id, "https://$id.invalid/api", enabled)
     private fun release(name: String = "Fixture S01E02") = NzbRelease(name, "https://fixture.invalid/nzb", 1024L)
     private class ConfigSource(val account: String) {
@@ -44,20 +50,65 @@ class NativeNzbSourcesTest {
         var revision = 1L
         var configs = emptyList<NzbIndexerConfig>()
         var beforeRead: (() -> Unit)? = null
+        var beforeKey: (() -> Unit)? = null
         val calls = AtomicInteger()
         var search: suspend (NzbIndexerConfig, String, NzbSearch) -> Result<List<NzbRelease>> = { _, _, _ -> Result.success(emptyList()) }
         fun scope() = profile?.let { NzbIndexerStore.Scope(owner, it) }
-        fun aggregator() = NzbSourceAggregator(
+        fun aggregator(client: NzbIndexerClient? = null) = NzbSourceAggregator(
             captureScope = ::scope,
             readScope = { captured ->
                 beforeRead?.invoke()
                 if (captured == scope()) NzbIndexerStore.Read.Ready(NzbIndexerStore.Document(revision, configs)) else NzbIndexerStore.Read.Stale
             },
-            keyFor = { _, captured -> "synthetic-key".takeIf { captured == scope() } },
+            keyFor = { _, captured, _ -> beforeKey?.invoke(); "synthetic-key".takeIf { captured == scope() } },
             scopeCurrent = { it == scope() },
-            searchReleases = { config, key, search -> calls.incrementAndGet(); this.search(config, key, search) },
+            searchReleases = { config, key, search, current ->
+                calls.incrementAndGet()
+                client?.searchReport(config, key, search, current) ?: NzbSearchReport(this.search(config, key, search))
+            },
         )
     }
+    @Test fun replacedHostBetweenSnapshotAndKeyLookupCannotReceiveTheNewKey() = runBlocking {
+        val source = ConfigSource(account)
+        val first = config("one")
+        source.configs = listOf(first)
+        source.beforeKey = {
+            source.configs = listOf(first.copy(endpoint = "https://replacement.invalid/api"))
+            source.revision++
+        }
+        source.aggregator().aggregate(NzbSearch("Movie"))
+        assertEquals(0, source.calls.get())
+    }
+
+    @Test fun everySearchLegRequiresTheSameOwnerProfileAndSavedRevision() = runBlocking {
+        for (mode in listOf(NzbSearchMode.AUTO, NzbSearchMode.BOTH)) {
+            for (change in listOf("host", "port", "path", "key", "mode", "removed", "owner", "profile")) {
+                val source = ConfigSource(account)
+                val initial = config("one").copy(searchPlan = NzbSearchPlan(mode, NzbSearchSupport(title = true, movieId = true)))
+                source.configs = listOf(initial)
+                var requests = 0
+                val client = NzbIndexerClient { _, _ ->
+                    requests++
+                    when (change) {
+                        "owner" -> source.owner = DebridOwnerToken(DebridOwnerScope.Account(account), 2)
+                        "profile" -> source.profile = "guest"
+                        "host" -> source.configs = listOf(initial.copy(endpoint = "https://replacement.invalid/api"))
+                        "port" -> source.configs = listOf(initial.copy(endpoint = "https://one.invalid:8443/api"))
+                        "path" -> source.configs = listOf(initial.copy(endpoint = "https://one.invalid/other"))
+                        "mode" -> source.configs = listOf(initial.copy(searchPlan = null))
+                        "removed" -> source.configs = emptyList()
+                    }
+                    if (change !in setOf("owner", "profile")) source.revision++
+                    val xml = if (mode == NzbSearchMode.AUTO) """<error code="203"/>""" else "<rss><channel/></rss>"
+                    NzbHttpResponse(200, xml.toByteArray())
+                }
+                val result = source.aggregator(client).aggregate(NzbSearch("Movie", movieImdbId = "tt123"))
+                assertEquals("$mode $change", 1, requests)
+                assertTrue(result.groups.isEmpty())
+            }
+        }
+    }
+
     private class Store : VortxCheckpointStore {
         var snapshot: String? = null
         override fun read(scope: VortxAccountScope) = snapshot
@@ -68,6 +119,7 @@ class NativeNzbSourcesTest {
         private var sequence = 0L
         private val states = mutableMapOf<Long, JSONObject>()
         private fun profile(id: String, owner: Boolean) = JSONObject().put("id", id).put("name", id).put("owner", owner).put("deleted", false)
+            .put("account", JSONObject().put("kind", "local_only"))
             .put("addons", "share_primary").put("parental", JSONObject().put("kids", kids)).put("settings", JSONObject().put("disabledAddons", JSONArray()))
         private fun library() = JSONObject().put("items", JSONArray()).put("history", JSONArray()).put("resume", JSONObject()).put("watched", JSONObject()).put("cwBoard", JSONArray())
         override fun create(ownerId: String, ownerName: String) = hydrate(JSONObject().put("roster", JSONObject().put("profiles", JSONObject()
@@ -116,10 +168,12 @@ class NativeNzbSourcesTest {
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request")
             beforeLoad(input)
-            val addonId = input.getJSONArray("addons").getJSONObject(0).getString("id")
+            val addon = input.getJSONArray("addons").getJSONObject(0)
+            // Route synthetic replies by the configured URL and echo the opaque wire ID unchanged.
+            val addonId = addon.getString("id")
             val stream = request.getString("resource") == "stream"
             if (stream) streamCalls.incrementAndGet()
-            val content = contentOverride(request, addonId) ?: if (stream) JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://addon.invalid/video").put("name", "Addon source")))
+            val content = contentOverride(request, addon.getString("transportUrl")) ?: if (stream) JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://addon.invalid/video").put("name", "Addon source")))
             else JSONObject().put("meta", JSONObject().put("id", request.getString("id")).put("type", request.getString("type")).put("name", "Fixture")
                 .put("releaseInfo", "2024").put("videos", JSONArray().put(JSONObject().put("id", "tt123456:1:2").put("season", 1).put("episode", 2).put("title", "Second"))))
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
@@ -134,6 +188,270 @@ class NativeNzbSourcesTest {
         nzbSourceAggregator = source.aggregator(), sessionProvider = session,
     )
 
+    @Test fun serverResumeRequiresAnAcceptedReportFromTheExactForegroundMount() = runBlocking {
+        val base = Runtime()
+        var stamp = 4L
+        var position = 12000L // Existing title progress belongs to an unknown version.
+        var editionQueries = 0
+        var reject = false
+        var enabled = true
+        val runtime = object : VortxRuntimeBindings by base {
+            override fun dispatch(handle: Long, action: String): String {
+                val value = JSONObject(action)
+                if (value.getString("type") != "report_progress") return base.dispatch(handle, action)
+                assertFalse(action.contains("edition", ignoreCase = true))
+                if (reject) return """{"ok":false}"""
+                position = value.getLong("positionMs")
+                stamp++
+                return """{"ok":true}"""
+            }
+            override fun resolve(handle: Long, request: String): String {
+                val input = JSONObject(request)
+                return when (input.getString("kind")) {
+                    "profile_playback" -> """{"kind":"profile_playback","profileId":"owner","history":[]}"""
+                    "resume_point" -> JSONObject().put("kind", "resume_point")
+                        .put("resume", if (position >= 90000L) JSONObject.NULL else JSONObject()
+                            .put("offsetMs", position).put("durationMs", 100000).put("updatedAt", stamp)).toString()
+                    "edition_resume" -> {
+                        editionQueries++
+                        assertEquals("tt123456", input.getString("id"))
+                        assertEquals(stamp, input.getLong("updatedAt"))
+                        assertEquals(position, input.getLong("offsetMs"))
+                        JSONObject().put("kind", "edition_resume").put("version", 1).put("offsetMs", position).toString()
+                    }
+                    else -> base.resolve(handle, request)
+                }
+            }
+        }
+        VortxNativeSession.open(scope, "Owner", runtime, Store(), Transport(), true).use { session ->
+            val fixture = EditionFixture()
+            val repo = NativeCatalogRepository(editionResume = fixture.gate { enabled }) { session }
+            suspend fun mount(expected: Long): com.vortx.android.data.PlaybackSessionToken {
+                val playable = fixture.play(repo)
+                try {
+                    assertEquals(expected, playable.startPositionMs)
+                    return repo.beginPlaybackSession(playable.playbackContext, repo.continueWatchingOwner()).getOrThrow()
+                } finally { playable.playbackLease?.close() }
+            }
+            val ordinary = fixture.selection(hit = fixture.hit.copy(itemId = "one", mediaSourceCount = 1,
+                streamUrl = "https://server.invalid/Videos/one/stream?static=true&mediaSourceId=one", hasAlternateCuts = false))
+            val defaultOff = fixture.play(NativeCatalogRepository { session }, ordinary)
+            try { assertEquals(0L, defaultOff.startPositionMs) } finally { defaultOff.playbackLease?.close() }
+            val first = mount(0)
+            repo.reportProgress(first, 20001, 100000).getOrThrow()
+            val next = mount(20001)
+            repo.reportProgress(first, 40000, 100000).getOrThrow()
+            repo.endPlaybackSession(next, 21002, 100000).getOrThrow()
+            val completing = mount(21002)
+            repo.endPlaybackSession(completing, 95000, 100000).getOrThrow()
+            val rejected = mount(0)
+            reject = true
+            assertTrue(repo.reportProgress(rejected, 21002, 100000).isFailure)
+            reject = false
+            val switched = mount(0)
+            repo.reportProgress(switched, 25347, 100000).getOrThrow()
+            val alternative = fixture.selection(hit = fixture.hit.copy(itemVersion = "rev-2"))
+            val other = fixture.play(repo, alternative)
+            try { assertEquals(0L, other.startPositionMs) } finally { other.playbackLease?.close() }
+            repo.endPlaybackSession(switched, 30800, 100000).getOrThrow()
+            val picker = mount(0)
+            repo.endPlaybackSession(picker, 31000, 100000).getOrThrow()
+            fixture.access = Any() // Reconfirmed the same viewer, native profile and revision.
+            val disabled = mount(0)
+            repo.reportProgress(disabled, 32000, 100000).getOrThrow()
+            enabled = false
+            assertEquals(2, editionQueries)
+            mount(0)
+            assertEquals(2, editionQueries)
+        }
+    }
+
+    @Test fun addonRouteAuthorityIsBoundToTheExactPublishedInstallationAndRawNzb() = runBlocking {
+        val hash = "a".repeat(40)
+        val nzbHash = "b".repeat(32)
+        val transport = Transport().apply {
+            contentOverride = { request, _ ->
+                if (request.getString("resource") != "stream") null
+                else JSONObject().put("streams", JSONArray()
+                    .put(JSONObject().put("name", "Same").put("infoHash", hash)
+                        .put("sources", JSONArray().put("usenethash:" + nzbHash))
+                        .put("nzbUrl", "https://index.invalid/episode.nzb"))
+                    .put(JSONObject().put("name", "Torrent").put("infoHash", hash)))
+            }
+        }
+        open(transport, addonCount = 2).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            val management = repo.addonManagementSnapshot().getOrThrow()
+            val slots = management.addons.map { repo.usenetRouteSlot(management, it) }
+            assertEquals(2, slots.filterNotNull().distinct().size)
+            val groups = repo.streams(MediaType.MOVIE, "tt123456", null).getOrThrow()
+            val sources = groups.flatMap { it.streams }.filter { it.isUsenet }
+            assertEquals(2, sources.size)
+            // The torrent cache probe and decorator only see the torrent hash on the actual torrent.
+            assertTrue(sources.all { it.infoHash == null && it.usenetKnownHash == nzbHash })
+            val torrents = groups.flatMap { it.streams }.filter { it.isTorrent }
+            assertEquals(listOf(hash, hash), torrents.map { it.infoHash })
+            assertEquals(slots.toSet(), sources.map { it.sourceInstallation?.usenetRouteSlot }.toSet())
+            val row = sources.first()
+            assertTrue(repo.resolve(row, null).isSuccess)
+            assertTrue(repo.resolve(row.copy(sourceInstallation = null), null).isFailure)
+            assertTrue(repo.resolve(row.copy(sourceInstallation = sources.last().sourceInstallation), null).isFailure)
+            assertTrue(repo.resolve(row.copy(usenetServers = listOf("nntps://other.invalid:563/4")), null).isFailure)
+            assertTrue(repo.resolve(row.copy(nzbUrl = "https://other.invalid/file"), null).isFailure)
+        }
+    }
+
+    @Test fun downloadPreparationIsIsolatedCannotBeAdoptedAndRetiresOnOwnerABA() = runBlocking {
+        for (type in listOf(MediaType.MOVIE, MediaType.SERIES)) {
+            val episode = if (type == MediaType.SERIES) Episode("tt123456:1:2", "Second", 1, 2) else null
+            val name = if (episode != null) "Fixture.S01E02.mkv" else "Fixture.2024.mkv"
+            val transport = Transport().apply {
+                contentOverride = { request, _ ->
+                    if (request.getString("resource") == "stream") JSONObject().put("streams",
+                        JSONArray().put(JSONObject().put("url", "https://media.invalid/$name").put("name", "Fixture")))
+                    else null
+                }
+            }
+            open(transport).use { session ->
+                val resolves = AtomicInteger()
+                val indexers = ConfigSource(account)
+                val repo = NativeCatalogRepository(playbackResolver = NativePlaybackResolver { source, _ ->
+                    resolves.incrementAndGet()
+                    requireNotNull(nativeDirectPlayable(source))
+                }, nzbSourceAggregator = indexers.aggregator(), sessionProvider = { session })
+                val previous = repo.streams(type, "tt123456", episode?.id).getOrThrow().first().streams.first()
+                indexers.configs = listOf(config("one"))
+                val prepared = requireNotNull(repo.openDownloadPreparation(type, "tt123456", episode))
+                prepared.updates().collect {}
+                assertEquals(0, indexers.calls.get())
+                val source = prepared.groups.single().streams.single()
+                assertNull(prepared.adopt())
+                assertTrue(prepared.resolve(source.copy()).isFailure)
+                assertTrue(prepared.resolve(previous).isFailure)
+                assertEquals(0, resolves.get())
+                val result = prepared.resolve(source).getOrThrow()
+                assertEquals(episode?.id ?: "tt123456", result.playbackContext?.videoId)
+                assertEquals(episode?.episode, result.playbackContext?.episode)
+                val failed = DownloadRecord(contentId = "tt123456", videoId = episode?.id ?: "tt123456",
+                    type = type.id, name = "Fixture", season = episode?.season, episode = episode?.episode,
+                    remoteURL = "https://old.invalid/failed", localFilename = "old.mp4", state = DownloadState.FAILED)
+                assertNotNull(com.vortx.android.downloads.DownloadReplacement.confirmed(failed, source, result, prepared.owner))
+                assertTrue(repo.resolve(previous).isSuccess)
+                assertTrue(repo.resolve(source).isFailure)
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")), session.read().owner)
+                assertFalse(prepared.isCurrent())
+                assertTrue(prepared.resolve(source).isFailure)
+                prepared.close()
+            }
+        }
+    }
+
+    @Test fun downloadPreparationRequiresOneFreshApprovedEpisodeAndMatchingCoordinates() = runBlocking {
+        val episode = Episode("tt123456:1:2", "Second", 1, 2)
+        for (conflict in listOf("id", "number", "duplicate", "blocked", "missing")) {
+            val transport = Transport().apply {
+                contentOverride = { request, _ ->
+                    if (request.getString("resource") == "meta") {
+                        fun row(id: String, number: Int) = JSONObject().put("id", id).put("title", "Second")
+                            .put("season", 1).put("episode", number)
+                        val rows = JSONArray().put(row(episode.id, 2))
+                        when (conflict) {
+                            "id" -> rows.put(row(episode.id, 3))
+                            "number" -> rows.put(row("other", 2))
+                            "duplicate" -> rows.put(row(episode.id, 2))
+                            "missing" -> rows.remove(0)
+                        }
+                        JSONObject().put("meta", JSONObject().put("id", "tt123456").put("name", "Fixture")
+                            .put("type", "series").put("videos", rows))
+                    } else null
+                }
+            }
+            open(transport, kids = conflict == "blocked", blockedMeta = conflict == "blocked").use { session ->
+                val repo = repository(ConfigSource(account)) { session }
+                assertNull(repo.openDownloadPreparation(MediaType.SERIES, "tt123456", null))
+                assertNull(repo.openDownloadPreparation(MediaType.MOVIE, "tt123456", episode))
+                assertNull(repo.openDownloadPreparation(MediaType.TV, "tt123456", null))
+                val prepared = requireNotNull(repo.openDownloadPreparation(MediaType.SERIES, "tt123456", episode))
+                val result = runCatching { prepared.updates().collect {} }
+                assertTrue(conflict, result.isFailure)
+                assertTrue(conflict, prepared.groups.isEmpty())
+                prepared.close()
+            }
+        }
+    }
+
+    @Test fun downloadPreparationRechecksRestrictedMetadataEvenWithoutAnOwnerChange() = runBlocking {
+        val runtime = Runtime(kids = true)
+        val transport = Transport().apply {
+            contentOverride = { request, _ ->
+                if (request.getString("resource") == "stream") JSONObject().put("streams",
+                    JSONArray().put(JSONObject().put("url", "https://media.invalid/Fixture.S01E02.mkv").put("name", "Fixture")))
+                else null
+            }
+        }
+        VortxNativeSession.open(scope, "Owner", runtime, Store(), transport, true).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            val episode = Episode("tt123456:1:2", "Second", 1, 2)
+            repo.streams(MediaType.SERIES, "tt123456", episode.id).getOrThrow()
+            val prep = requireNotNull(repo.openDownloadPreparation(MediaType.SERIES, "tt123456", episode))
+            prep.updates().collect {}
+            val selected = prep.groups.single().streams.single()
+            val target = requireNotNull(prep.resolve(selected).getOrThrow().playbackContext)
+            assertTrue(repo.admitDownloadReplacement(prep, target) { true })
+            runtime.blockedMeta = true
+            assertTrue(repo.streams(MediaType.SERIES, "tt123456", episode.id).isFailure)
+            assertEquals(prep.owner, repo.continueWatchingOwner())
+            assertFalse(repo.admitDownloadReplacement(prep, target) { error("Retired approval reached commit") })
+            prep.close()
+        }
+    }
+
+    @Test fun downloadPreparationRejectsMovieEpisodeClaimsMismatchedPeerTitlesAndDifferentYears() = runBlocking {
+        for (conflict in listOf("coordinates", "live", "scheduled", "future", "duplicate", "title", "year", "edition",
+            "series", "null-type", "movie", "absent-type")) {
+            val transport = Transport().apply {
+                contentOverride = { request, base ->
+                    val file = if (conflict == "edition") "Fixture.2023.mkv" else "Fixture.2024.mkv"
+                    val files = JSONArray().put(JSONObject().put("url", "https://media.invalid/$file").put("name", "Fixture"))
+                    if (request.getString("resource") == "stream") JSONObject().put("streams", files)
+                    else {
+                        val peer = base == peerUrl
+                        val video = JSONObject().put("id", "tt123456").put("streams", files)
+                        val videos = JSONArray().put(video)
+                        if (peer) when (conflict) {
+                            "series" -> video.put("type", "series")
+                            "null-type" -> video.put("type", JSONObject.NULL)
+                            "movie" -> video.put("type", "movie")
+                            "coordinates" -> video.put("season", 1).put("episode", 2)
+                            "live" -> video.put("isLive", true)
+                            "scheduled" -> video.put("behaviorHints", JSONObject().put("hasScheduledVideos", true))
+                            "future" -> video.put("released", "2999-12-31")
+                            "duplicate" -> videos.put(video)
+                        }
+                        JSONObject().put("meta", JSONObject().put("id", "tt123456").put("type", "movie")
+                            .put("name", if (peer && conflict == "title") "Fixture 2" else "Fixture")
+                            .put("releaseInfo", if (peer && conflict == "year") "1995" else "2024")
+                            .put("videos", videos))
+                    }
+                }
+            }
+            open(transport, addonCount = 2).use { session ->
+                val repo = repository(ConfigSource(account)) { session }
+                val prep = requireNotNull(repo.openDownloadPreparation(MediaType.MOVIE, "tt123456", null))
+                val result = runCatching { prep.updates().collect {} }
+                if (conflict == "movie" || conflict == "absent-type") {
+                    assertTrue(conflict, result.isSuccess)
+                    assertTrue(conflict, prep.groups.any { it.streams.isNotEmpty() })
+                } else {
+                    if (conflict != "edition") assertTrue(conflict, result.isFailure)
+                    assertTrue(conflict, prep.groups.none { it.streams.isNotEmpty() })
+                }
+                prep.close()
+            }
+        }
+    }
+
     private class QueuedDispatcher : CoroutineDispatcher() {
         private val queue = LinkedBlockingQueue<Runnable>()
         override fun dispatch(context: CoroutineContext, block: Runnable) { queue.put(block) }
@@ -144,7 +462,11 @@ class NativeNzbSourcesTest {
         for (path in listOf("prepared", "source", "direct", "magnet")) for (cancelAtReturn in listOf(true, false)) {
             open().use { session ->
                 val produced = AtomicInteger(); val closes = AtomicInteger()
+                // A fast IO result can complete inline before withContext suspends the caller.
+                // Hold the fake until the first caller turn ends, forcing a separate return turn.
+                val allowReturn = CompletableDeferred<Unit>()
                 val repo = NativeCatalogRepository(playbackResolver = NativePlaybackResolver { _, _ ->
+                    allowReturn.await()
                     produced.incrementAndGet()
                     Playable("https://fixture.invalid/prepared", "Prepared", playbackLease = AutoCloseable { closes.incrementAndGet() })
                 }, sessionProvider = { session })
@@ -163,6 +485,7 @@ class NativeNzbSourcesTest {
                     }.getOrThrow()
                 }
                 dispatcher.next().run()
+                allowReturn.complete(Unit)
                 val returning = dispatcher.next()
                 assertEquals(1, produced.get())
                 if (cancelAtReturn) pending.cancel()
@@ -333,12 +656,16 @@ class NativeNzbSourcesTest {
                 val preparation = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt123456", Episode("tt123456:1:2", "Second", 1, 2)))
                 preparation.updates().collect {}
                 val pending = async { preparation.resolve(preparation.groups.first().streams.first()) }
-                withTimeout(2_000) { entered.await() }
-                if (changeOwner) {
-                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
-                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")), session.read().owner)
-                } else preparation.close()
-                release.complete(Unit)
+                try {
+                    withTimeout(2_000) { entered.await() }
+                    if (changeOwner) {
+                        session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
+                        session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")), session.read().owner)
+                    } else preparation.close()
+                } finally {
+                    // A failed switch must not strand the non-cancellable resolver inside runBlocking.
+                    release.complete(Unit)
+                }
                 assertTrue(withTimeout(2_000) { pending.await() }.isFailure)
                 assertFalse(preparation.isCurrent())
                 assertNull(preparation.adopt())
@@ -358,8 +685,8 @@ class NativeNzbSourcesTest {
         }
         val transport = Transport().also { it.beforeLoad = { input ->
             val resource = input.getJSONObject("request").getString("resource")
-            val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
-            if (resource == "stream" || "peer" in addon) {
+            val addon = input.getJSONArray("addons").getJSONObject(0).getString("transportUrl")
+            if (resource == "stream" || addon == peerUrl) {
                 check(gate.await(3, TimeUnit.SECONDS)) { "Synthetic provider gate expired" }
             }
         } }
@@ -631,12 +958,12 @@ class NativeNzbSourcesTest {
         val transport = Transport().also {
             it.beforeLoad = { input ->
                 val resource = input.getJSONObject("request").getString("resource")
-                val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
+                val addon = input.getJSONArray("addons").getJSONObject(0).getString("transportUrl")
                 if (resource == "stream") check(streamGate.await(3, TimeUnit.SECONDS))
-                else if ("peer" in addon) check(metaGate.await(3, TimeUnit.SECONDS))
+                else if (addon == peerUrl) check(metaGate.await(3, TimeUnit.SECONDS))
             }
             it.contentOverride = { request, addon ->
-                if (request.getString("resource") == "meta" && "peer" !in addon) JSONObject().put("meta", JSONObject()
+                if (request.getString("resource") == "meta" && addon != peerUrl) JSONObject().put("meta", JSONObject()
                     .put("id", request.getString("id")).put("type", request.getString("type")).put("name", "Blocked")) else null
             }
         }
@@ -663,6 +990,7 @@ class NativeNzbSourcesTest {
 
     @Test fun malformedMetadataPeerCannotDiscardFastIndexerOrFinalRegistryOrder() = runBlocking {
         val gate = CountDownLatch(1)
+        val malformedReplies = AtomicInteger()
         val source = ConfigSource(account).also { it.configs = listOf(config("first"), config("failed"), config("last")) }
         source.search = { config, _, _ ->
             if (config.id == "failed") Result.failure(IllegalStateException("Synthetic failed indexer"))
@@ -673,8 +1001,10 @@ class NativeNzbSourcesTest {
                 check(gate.await(3, TimeUnit.SECONDS))
             } }
             it.contentOverride = { request, addon ->
-                if (request.getString("resource") == "meta" && "peer" in addon) JSONObject().put("meta", JSONObject()
-                    .put("id", "wrong-title").put("type", "series").put("name", "Malformed")) else null
+                if (request.getString("resource") == "meta" && addon == peerUrl) {
+                    malformedReplies.incrementAndGet()
+                    JSONObject().put("meta", JSONObject().put("id", "wrong-title").put("type", "series").put("name", "Malformed"))
+                } else null
             }
         }
         open(transport, addonCount = 2).use { session ->
@@ -692,6 +1022,7 @@ class NativeNzbSourcesTest {
                 gate.countDown(); withTimeout(2_000) { pending.await() }
                 val final = generateSequence { updates.tryReceive().getOrNull() }.last()
                 assertTrue(final.terminal)
+                assertEquals(1, malformedReplies.get())
                 assertEquals(listOf("addon.invalid", "peer1.invalid", "first", "last"), final.groups.map(StreamGroup::addon))
                 assertEquals(3, source.calls.get())
             } finally { gate.countDown(); pending.cancelAndJoin(); updates.close() }
@@ -718,10 +1049,10 @@ class NativeNzbSourcesTest {
         // The runtime cases below prove repository behavior; this separate source contract makes
         // the real application factory mandatory, rather than passing only injected test instances.
         val relative = "android/app/src/main/kotlin/com/vortx/android/VortXApplication.kt"
-        val source = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
-            .map { File(it, relative) }.firstOrNull(File::isFile)?.readText()
+        val application = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+            .map { File(it, relative) }.firstOrNull(File::isFile)
             ?: error("Actual application factory source is unavailable")
-        val factory = source.substringAfter("private val nativeRepository: NativeCatalogRepository by lazy", "")
+        val factory = application.readText().substringAfter("private val nativeRepository: NativeCatalogRepository by lazy", "")
             .substringBefore("override fun onCreate()").filterNot(Char::isWhitespace)
             .replace(Regex(",(?=[)}])"), "") // Kotlin trailing commas do not change the wiring contract.
         assertTrue("Native factory must inject the production aggregator", factory.contains("nzbSourceAggregator=run{valkeys=DebridKeys(this)"))
@@ -731,8 +1062,14 @@ class NativeNzbSourcesTest {
         assertFalse("Unavailable profile must not retarget to owner", factory.contains("UserProfile.OWNER_ID"))
         assertFalse("Fallback profile helper must not authorize indexers", factory.contains("ProfileStore.sharedOrNull()?.activeProfileId"))
         val injection = factory.indexOf("nzbSourceAggregator=")
-        val trailingSession = factory.indexOf("nativeAccounts.session().also{it.read()}")
+        val trailingSession = factory.indexOf("}){nativeAccounts.session()}}")
         assertTrue("Captured store injection must precede the native session closure", injection >= 0 && trailingSession > injection)
+        val context = File(application.parentFile, "engine/NativeCatalogRepository.kt").readText()
+            .substringAfter("private fun sourceContext(", "").substringBefore("override fun openSourcePreparation(")
+            .filterNot(Char::isWhitespace)
+        assertTrue("Source loading must read and own the captured session",
+            context.contains("valsession=session();valread=session.read()") &&
+                context.contains("returnsession.owned(read.owner){check(sessionProvider()===session)"))
     }
 
     @Test fun emptyDisabledAndExplicitNullScopeNeverSearchOrRetarget() = runBlocking {
@@ -770,6 +1107,99 @@ class NativeNzbSourcesTest {
         assertNull(nativeNzbSearch(detail, MediaType.SERIES, detail.id, "missing"))
         assertNull(nativeNzbSearch(detail.copy(videos = detail.videos + detail.videos), MediaType.SERIES, detail.id, "tt123456:1:2"))
         assertEquals(2024, nativeNzbSearch(MetaDetail("tt123456", MediaType.MOVIE, "Fixture", releaseInfo = "2024"), MediaType.MOVIE, "tt123456", null)!!.year)
+    }
+
+    @Test fun serverEpisodeRequiresAnUnambiguousSlotAndAnAgreeingExplicitIdentity() {
+        val ep = Episode("tt123456:1:2", "Second", 1, 2)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))
+        assertEquals(ep, detail.serverEpisode(ep.id))
+        val opaque = ep.copy(id = "opaque-video")
+        assertEquals(opaque, detail.copy(videos = listOf(opaque)).serverEpisode(opaque.id))
+        val tmdb = ep.copy(id = "tmdb:9876:1:2")
+        assertEquals(tmdb, detail.copy(id = "tmdb:9876", videos = listOf(tmdb)).serverEpisode(tmdb.id))
+        for (target in listOf("", " ", detail.id, "tt123456:1:3", "tt123456:2:2", "tt999999:1:2",
+            "tt123456:1:bad", "tt123456:1:2:3", "tt123456:1:2 ", "tt123456:1:999999999999999")) {
+            assertNull(detail.copy(videos = listOf(ep.copy(id = target))).serverEpisode(target))
+        }
+        assertNull(detail.copy(videos = listOf(ep, opaque)).serverEpisode(ep.id))
+        assertNull(detail.copy(videos = listOf(ep, ep.copy(episode = 3))).serverEpisode(ep.id))
+    }
+
+    @Test fun contradictoryEpisodeSkipsPrivateLookupButKeepsOrdinarySources() = runBlocking {
+        val ep = Episode("tt123456:1:2", "Third", 1, 3)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))
+        open().use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            var groups = emptyList<StreamGroup>()
+            repo.mediaServerStreams(detail, ep.id) { _, _, _, _, _ -> error("Contradictory lookup") }
+                .collect { groups = it.groups }
+            assertTrue(groups.flatMap { it.streams }.any { !it.isMediaServer })
+            assertTrue(groups.all { group -> group.streams.none(StreamSource::isMediaServer) })
+        }
+    }
+
+    @Test fun serverRowsRequireActualForegroundBindingOwnerEpisodeAndUnchangedIdentity() = runBlocking {
+        val ep = Episode("tt123456:1:2", "Second", 1, 2)
+        val detail = MetaDetail("tt123456", MediaType.SERIES, "Fixture", videos = listOf(ep))
+        val config = MediaServerConfig(MediaServerKind.JELLYFIN, "https://server.invalid", "fixture-secret", "me",
+            java.util.UUID.randomUUID(), "Server", emptyList())
+        val hit = MediaServerHit(config.kind, "file", "Episode", "episode", null, 720,
+            "https://server.invalid/Videos/file/stream?static=true", config.id, config.displayName, null, null)
+        var current = true
+        val selection = MediaServerSelection(config, hit, { current }, {})
+        open().use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            var groups = emptyList<StreamGroup>()
+            repo.mediaServerStreams(detail, ep.id) { id, season, episode, _, _ ->
+                assertEquals("tt123456", id)
+                assertEquals(1, season)
+                assertEquals(2, episode)
+                listOf(selection)
+            }.collect { groups = it.groups }
+            val rows = groups.flatMap { it.streams }
+            val server = rows.single { it.isMediaServer }
+            val addon = rows.first { !it.isMediaServer }
+            assertNotNull(server.nativePlaybackToken)
+            val candidates = listOf(addon, selection.row, server.copy(id = "other"),
+                server.copy(nativePlaybackToken = addon.nativePlaybackToken),
+                addon.copy(nativePlaybackToken = server.nativePlaybackToken), server)
+            val copies = repo.currentServerCopies(detail.id, ep, candidates)
+            assertTrue(copies.single() === server)
+            assertTrue(repo.currentServerCopies("other", ep, candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, null, candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, ep.copy(id = "other"), candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, ep.copy(season = 9), candidates).isEmpty())
+            assertTrue(repo.currentServerCopies(detail.id, ep.copy(episode = 9), candidates).isEmpty())
+            assertTrue(repo.resolve(selection.row, ep).isFailure)
+            assertTrue(repo.resolve(server.copy(id = "other"), ep).isFailure)
+            assertTrue(repo.resolve(server.copy(nativePlaybackToken = addon.nativePlaybackToken), ep).isFailure)
+            assertTrue(repo.resolve(addon.copy(nativePlaybackToken = server.nativePlaybackToken), ep).isFailure)
+            assertTrue(repo.resolve(server, ep.copy(id = "other")).isFailure)
+            assertTrue(repo.resolve(server, null).isFailure)
+            assertTrue(repo.resolve(server, ep.copy(season = 9)).isFailure)
+            assertTrue(repo.resolve(server, ep.copy(episode = 9)).isFailure)
+            assertTrue(repo.resolveForDownload(server, ep).isFailure)
+            val playable = repo.resolveExplicitPick(server, ep).getOrThrow()
+            assertEquals(ep.id, playable.playbackContext!!.videoId)
+            assertTrue(playable.playbackLease is MediaServerPlayback)
+            assertTrue(playable.providerIsCurrent())
+            assertFalse(playable.url.contains(config.apiKey))
+            assertNull(repo.resolve(addon, ep).getOrThrow().playbackLease)
+            current = false
+            assertTrue(repo.currentServerCopies(detail.id, ep, candidates).isEmpty())
+            assertFalse(playable.providerIsCurrent())
+            assertTrue(repo.resolve(server, ep).isFailure)
+            playable.playbackLease!!.close()
+            current = true
+            repo.streams(detail.type, detail.id, ep.id).getOrThrow()
+            assertTrue(repo.currentServerCopies(detail.id, ep, candidates).isEmpty())
+            assertTrue(repo.resolve(server, ep).isFailure)
+        }
+        open(kids = true).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            repo.mediaServerStreams(detail, ep.id) { _, _, _, _, _ -> error("Kids lookup forbidden") }
+                .collect { assertTrue(it.groups.all { group -> group.streams.none(StreamSource::isMediaServer) }) }
+        }
     }
 
     @Test fun repositoryAppendsDirectSourcesWithNativeTokenAndExactPlaybackContext() = runBlocking {
@@ -867,6 +1297,49 @@ class NativeNzbSourcesTest {
                 }
                 unblock.complete(Unit); assertTrue(stale.await().isFailure)
             } }
+        }
+    }
+
+    @Test fun downloadAndPlaybackDoNotSupersedeEachOtherButBothRetireWithTheirSource() = runBlocking {
+        for (retire in listOf(false, true)) {
+            val entered = Channel<() -> Boolean>(Channel.UNLIMITED)
+            val release = CompletableDeferred<Unit>()
+            val closed = AtomicInteger()
+            val resolver = object : NativePlaybackResolver {
+                override suspend fun resolve(source: StreamSource, episode: Episode?): Playable = error("missing admission")
+                override suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
+                    playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
+                    assertFalse(permitsUsenetFallbackCreate)
+                    entered.send(isCurrent)
+                    release.await()
+                    return Playable(source.url!!, source.title, playbackLease = AutoCloseable { closed.incrementAndGet() })
+                }
+            }
+            open().use { session ->
+                val repo = NativeCatalogRepository(playbackResolver = resolver, sessionProvider = { session })
+                val source = repo.streams(MediaType.SERIES, "tt123456", "tt123456:1:2").getOrThrow().single().streams.single()
+                withTimeout(5_000) {
+                    val play = async { repo.resolve(source) }
+                    val playing = entered.receive()
+                    val file = async { repo.resolveForDownload(source) }
+                    val saving = entered.receive()
+                    assertTrue(playing() && saving())
+                    val nextPlay = async { repo.resolve(source) }
+                    val replacement = entered.receive()
+                    assertFalse(playing())
+                    assertTrue(saving() && replacement())
+                    if (retire) repo.streams(MediaType.SERIES, "tt123456", "tt123456:1:2", forceRefresh = true).getOrThrow()
+                    assertEquals(!retire, saving())
+                    assertEquals(!retire, replacement())
+                    release.complete(Unit)
+                    assertTrue(play.await().isFailure)
+                    for (result in listOf(file.await(), nextPlay.await())) {
+                        assertEquals(!retire, result.isSuccess)
+                        result.getOrNull()?.playbackLease?.close()
+                    }
+                    assertEquals(3, closed.get())
+                }
+            }
         }
     }
 

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -21,6 +22,7 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.sources.SourcePreviewModel
+import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -64,6 +66,9 @@ internal fun SmartSourceSelectionSection(
         )
     }
     DisposableEffect(Unit) { onDispose { preview.close() } }
+    // Imported exclusions are committed by a sibling section outside the chip callbacks.
+    val revision by remember(context) { SourceSettingsRevision.observe(context) }.collectAsState()
+    LaunchedEffect(revision) { preview.refresh() }
     val rows by preview.rows.collectAsState()
     val hiddenCount by preview.hiddenCount.collectAsState()
 

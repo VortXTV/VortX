@@ -55,6 +55,7 @@ struct PlayerSubtitleAlignmentOwner: Sendable {
         completion: @escaping (PlayerExternalSubtitleSelectionResult) -> Void) -> UInt64?
     func cancelAutomaticSubtitleAlignment(ifRequestGeneration: UInt64)
     func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        sourcePermit: (@Sendable () -> Bool)?,
         completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64?
 }
 // INSERT_PRESENTATION
@@ -193,16 +194,19 @@ enum SubtitlePoolClient {
     struct PreparedMount {
         let file: URL
         let mount: SubtitleMountID
+        let sourcePermit: (@Sendable () -> Bool)?
         let completion: @MainActor @Sendable (Int?) -> Void
     }
     var preparedMounts: [PreparedMount] = []
     func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        sourcePermit: (@Sendable () -> Bool)?,
         completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
-        preparedMounts.append(.init(file: file, mount: mount, completion: completion))
+        preparedMounts.append(.init(file: file, mount: mount, sourcePermit: sourcePermit, completion: completion))
         return UInt64(preparedMounts.count)
     }
     func finishPreparedMount(track: Int?) {
-        preparedMounts.removeFirst().completion(track)
+        let pending = preparedMounts.removeFirst()
+        pending.completion(pending.sourcePermit?() == false ? nil : track)
     }
     func attemptMount(_ result: PlayerExternalSubtitleSelectionResult) {
         let request = localRequests.removeFirst()
@@ -234,6 +238,7 @@ enum SubtitlePoolClient {
     }
     func cancelAutomaticSubtitleAlignment(ifRequestGeneration: UInt64) {}
     func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        sourcePermit: (@Sendable () -> Bool)?,
         completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
         preparedMounts += 1
         return nil
@@ -439,6 +444,19 @@ extension PooledPicking {
         player.finishPreparedMount(track: 3)
         expect(timing.answers == [true] && harness.addedPooledIDs.contains(7) && harness.subtitleLoadingURL == nil,
             "the original file on screen keeps the pick and releases the loading row")
+    }
+    // The exact original source permit also reaches a queued no-alignment mount.
+    do {
+        let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
+        harness.selectPooledSubtitle(subtitle, auto: true)
+        await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
+        await settle { timing.picks.count == 1 }; timing.runMount(attempt: nil)
+        expect(player.preparedMounts.first?.sourcePermit?() == true, "prepared mount carries the live source permit")
+        Lifecycle.shared.revokeConsentAndRegrant()
+        expect(player.preparedMounts.first?.sourcePermit?() == false, "the queued permit cannot adopt a new grant")
+        player.finishPreparedMount(track: 3)
+        expect(timing.answers == [false] && harness.addedPooledIDs.isEmpty, "the retired pick never registers")
     }
     // The coordinator writes the delay to zero (and Back to automatic reselects the original) before it runs the
     // mount; on the real engines both retire alignment work and move the alignment revision. The pick's fences

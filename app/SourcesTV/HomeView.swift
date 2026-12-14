@@ -341,16 +341,19 @@ struct HomeView: View {
     /// Second pass: the release-calendar / meta-source triggers and the focus-settled hero trailer.
     private var homeChangeHandlers: some View {
         homeSeedHandlers
-        // Rebuild "Upcoming Episodes" when the library changes (a new follow) or the meta add-ons hydrate,
-        // the same two inputs the model sweeps over. The bases come from `account.addons`, which loads
-        // async after sign-in, so key on its count too (matching the notification sweep's input set).
-        .onChange(of: core.library?.catalog.count ?? 0) { refreshReleaseCalendar() }
-        .onChange(of: account.addons.count) { refreshReleaseCalendar() }
+        // A profile change or a same-size replacement can invalidate the entire release schedule.
+        .onValueChange(of: ReleaseCalendarModel.scope(core, account, profiles)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshReleaseCalendar() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in refreshReleaseCalendar() }
         .onChange(of: account.isSignedIn) { refreshTopPicks() }
         .onChange(of: becauseYouWatchedOwnerKey) { refreshTopPicks() }
         // StremioAccount deliberately suppresses true -> true isSignedIn publication during a same-slot
         // replacement. Email is published by the successful sign-in path, so observe that event directly.
         .onReceive(account.$email) { _ in refreshTopPicks() }
+        .onReceive(MediaServerStore.shared.objectWillChange) { _ in
+            Task { @MainActor in mediaServerRails.refresh() }
+        }
+        .onValueChange(of: MediaServerOwner.current) { _ in mediaServerRails.refresh() }
         // A same-slot credential replacement can retain the same email and isSignedIn=true. The
         // non-secret account-boundary generation is published by StremioAccount and is the refresh edge
         // for that replacement; CoreBridge rotates its settled binding before a history receipt is accepted.
@@ -482,28 +485,13 @@ struct HomeView: View {
         }
     }
 
-    /// Recompute "Upcoming Episodes" from the series library + the installed meta add-on bases, derived
-    /// EXACTLY like the new-episode notification sweep (series-typed library ids + names, `providesMeta`
-    /// add-on base URLs). The model no-ops when the series set is unchanged, so this is cheap to re-call.
     private func refreshReleaseCalendar() {
-        let catalog = core.library?.catalog ?? []
-        let bases = account.addons.filter { $0.providesMeta }.map(\.baseUrl)
-        let series = catalog.filter { $0.type == "series" }
-        let seriesNames = Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let movies = catalog.filter { $0.type == "movie" }
-        let movieNames = Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
-        let moviePosters = Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a })
-        // Fold the local watchlist into both Upcoming rails (refreshUpcoming) so a bookmarked-but-not-in-library
-        // title still surfaces its next air / release date; library ids win on name / poster.
-        releaseCalendar.refreshUpcoming(librarySeriesIDs: series.map(\.id), librarySeriesNames: seriesNames,
-                                        libraryMovieIDs: movies.map(\.id), libraryMovieNames: movieNames,
-                                        libraryMoviePosters: moviePosters, metaBases: bases)
+        releaseCalendar.refreshUpcoming(core: core, account: account, profiles: profiles)
     }
 
     /// The hero enrichment asks the user's own meta add-ons, so every id scheme resolves.
     private func configureMetaSources() {
         let metaUrls = core.addons.filter(\.providesMeta).map(\.transportUrl)
-        FocusedItemModel.configureMetaSources(transportUrls: metaUrls)
         heroTrailer.configureMetaSources(transportUrls: metaUrls)
     }
 
@@ -627,6 +615,9 @@ struct HomeView: View {
             }
         case .mediaServers:
             // "Recently added on <server>": client-side rails from the user's own Plex/Jellyfin/Emby servers.
+            ForEach(mediaServerRails.notices) { notice in
+                Text("\(notice.name) · \(notice.state.message)").font(Theme.Typography.label)
+            }
             ForEach(mediaServerRails.rails) { rail in
                 StreamingRow(title: rail.title, items: rail.items, focusModel: focusModel)
             }
@@ -639,12 +630,12 @@ struct HomeView: View {
             }
         case .upcomingEpisodes:
             // "Upcoming Episodes": next-airing episode of each library series within 45 days, soonest first.
-            if !releaseCalendar.upcoming.isEmpty {
-                UpcomingEpisodesRow(items: releaseCalendar.upcoming, focusModel: focusModel)
+            if releaseCalendar.isCurrent, !releaseCalendar.upcoming.isEmpty {
+                UpcomingEpisodesRow(items: releaseCalendar.upcoming, calendar: releaseCalendar, focusModel: focusModel)
             }
         case .upcomingMovies:
             // "Upcoming Movies": library movies with a future release date in the next 45 days.
-            if !releaseCalendar.upcomingMovies.isEmpty {
+            if releaseCalendar.isCurrent, !releaseCalendar.upcomingMovies.isEmpty {
                 upcomingMoviesSection
             }
         case .addonCatalogs:
@@ -662,14 +653,22 @@ struct HomeView: View {
     /// "Upcoming Movies" rail (extracted from the body so the section switch stays small).
     private var upcomingMoviesSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Movies"))
+            HStack {
+                RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Movies"))
+                Spacer()
+                UpcomingCalendarLink(model: releaseCalendar).padding(.trailing, Theme.Space.screenEdge)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(releaseCalendar.upcomingMovies) { m in
-                        PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
-                                   onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
-                                                                           backdrop: m.poster, metaLine: m.releaseDateLabel,
-                                                                           overview: nil, genreLine: nil)) })
+                        VStack(alignment: .leading, spacing: 6) {
+                            PosterCard(title: m.name, poster: m.poster, type: "movie", id: m.id, menu: .catalog,
+                                       onFocus: { focusModel.focus(FocusedHero(id: m.id, type: "movie", title: m.name,
+                                                                               backdrop: m.poster, metaLine: m.releaseDateLabel,
+                                                                               overview: nil, genreLine: nil)) })
+                            Text(m.releaseDateLabel).font(Theme.Typography.label)
+                                .foregroundStyle(Theme.Palette.textSecondary)
+                        }
                     }
                 }
                 .padding(.horizontal, Theme.Space.screenEdge).padding(.vertical, Theme.Space.lg)
@@ -770,12 +769,13 @@ private struct TopShelfHandoff: ViewModifier {
 /// The hero's ambient trailer, observing the trailer model itself so a resolved or cleared clip re-renders
 /// only this layer.
 private struct HomeHeroTrailerLayer: View {
+    @Environment(\.ambientShowing) private var ambientShowing
     @ObservedObject var model: HomeHeroTrailerModel
     @EnvironmentObject private var presenter: PlayerPresenter
     let enabled: Bool
 
     private var presentation: UUID? {
-        enabled && presenter.request == nil ? presenter.requestGeneration : nil
+        enabled && !ambientShowing && presenter.request == nil ? presenter.requestGeneration : nil
     }
 
     var body: some View {
@@ -1223,7 +1223,7 @@ struct CoreContinueWatchingRow: View {
     /// plays. Nil (with one diagnostics line) keeps the detail-page path. The same decision as iPhone: the
     /// finished episode, a live web link, the binge keep-source choice the pick was ranked under, torrents
     /// allowed, thirty-minute freshness, plus the Kids setting the ranking ran under.
-    private func preparedUpNextEntry(_ item: CoreCWItem, profileID pid: UUID?) -> LastStreamStore.Entry? {
+    private func preparedUpNextEntry(_ item: CoreCWItem, profileID pid: UUID?) -> PreparedEpisodeLaunch? {
         let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
         let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
         let decision = PreparedEpisodePickPolicy.upNextDecision(
@@ -1231,20 +1231,23 @@ struct CoreContinueWatchingRow: View {
             finishedVideoID: item.state.videoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
             choice: PreparedEpisodePickPolicy.KeepSourceChoice(
                 addon: sticky.addon, bingeGroup: sticky.bingeGroup, audioLanguage: sticky.audioLanguage,
-                resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue
+                resolution: sticky.resolution, watchedClass: sticky.watchedClass?.rawValue,
+                installation: sticky.installation, measuredResolution: sticky.measuredResolution,
+                displayedHeight: sticky.displayedHeight
             ),
             torrentsDisabled: PlaybackSettings.torrentsDisabled,
             now: Date(),
             activeIsKids: ProfileStore.activeIsKids()
         )
-        guard decision == .startDirectly, let pick else {
+        guard decision == .startDirectly, let pick,
+              EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).admitsPick(pick, choice: sticky) else {
             if case .fallback(let reason) = decision {
                 LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
             }
             return nil
         }
         LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
-        return LastStreamStore.Entry(
+        let entry = LastStreamStore.Entry(
             videoId: pick.videoID, url: pick.url, title: pick.title,
             season: pick.season, episode: pick.episode, name: pick.name,
             poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
@@ -1253,12 +1256,13 @@ struct CoreContinueWatchingRow: View {
             debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
             fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
         )
+        return PreparedEpisodeLaunch(entry: entry, choice: sticky)
     }
 
     /// An Up next press. The card was decided when it rendered, so decide again now, then capture the profile,
     /// PIN and Kids setting the press belongs to. A pick that no longer fits opens the detail page, the same
     /// place an Up next card without a pick goes.
-    private func startPreparedUpNext(_ item: CoreCWItem, entry rendered: LastStreamStore.Entry, profileID pid: UUID?) {
+    private func startPreparedUpNext(_ item: CoreCWItem, entry rendered: PreparedEpisodeLaunch, profileID pid: UUID?) {
         guard isActive, detailTarget == nil, presenter.request == nil,
               intent?.isCurrent(core: core, profiles: profiles) != false else { return }
         guard let lock = currentProfileLock(), lock.profileID == pid, upNextStartIsCurrent(lock),
@@ -1266,7 +1270,7 @@ struct CoreContinueWatchingRow: View {
             openDetails(item)
             return
         }
-        startRemembered(item, entry: rendered, profileID: pid, upNextLock: lock)
+        startRemembered(item, entry: rendered.entry, profileID: pid, upNextLock: lock, preparedChoice: rendered.choice)
     }
 
     private func currentProfileLock() -> PreparedEpisodePickPolicy.ProfileLock? {
@@ -1288,7 +1292,8 @@ struct CoreContinueWatchingRow: View {
 
     /// Start a remembered link (or a prepared Up next episode, with `upNextLock`) straight into the player.
     private func startRemembered(_ item: CoreCWItem, entry: LastStreamStore.Entry, profileID pid: UUID?,
-                                 upNextLock: PreparedEpisodePickPolicy.ProfileLock?) {
+                                 upNextLock: PreparedEpisodePickPolicy.ProfileLock?,
+                                 preparedChoice: SeriesSourceSticky.Snapshot? = nil) {
         let hasEpisodicPhysicalIdentity = EpisodePlaybackIdentity.isEpisodicContext(
             type: entry.type, season: entry.season, episode: entry.episode,
             videoID: entry.videoId
@@ -1345,7 +1350,7 @@ struct CoreContinueWatchingRow: View {
                   intent?.isCurrent(core: core, profiles: profiles) != false,
                   traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
             let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
-            let (resolvedURL, refreshed) = await CWResume.resolvedURL(for: entry)
+            let (resolvedURL, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
             guard !Task.isCancelled, continueWatchingRequestID == requestID,
                   presenter.requestGeneration == presentation, presenter.request == nil,
                   !resolvedURL.isFileURL, upNextStartIsCurrent(upNextLock),
@@ -1386,7 +1391,7 @@ struct CoreContinueWatchingRow: View {
                                      groups: groups, resolvedURL: resolvedURL)
                 }
                 let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
-                                            torrentId: entry.debridTorrentId, fileId: entry.debridFileId,
+                                            torrentId: verifiedTorrentId, fileId: verifiedFileId,
                                             fileIdx: entry.fileIdx)
                 presenter.request = PlaybackRequest(
                     url: resolvedURL, title: entry.title, meta: meta, episodes: eps,
@@ -1395,7 +1400,7 @@ struct CoreContinueWatchingRow: View {
                     debridRef: ref, sourceStream: source,
                     enginePlayerVideoId: engineVideoID,
                     // A prepared Up next episode continues the binge's own choice; it is not a manual pick.
-                    wasExplicitPick: !startsUpNext, wasResume: true,
+                    wasExplicitPick: !startsUpNext, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
                     // Resume at the exact offset printed on this card. For Trakt-sourced cards this
                     // deliberately overrides the unrelated local/account position for this one play.
                     startAtSeconds: startAt)
@@ -1423,7 +1428,19 @@ struct CoreContinueWatchingRow: View {
                   intent?.isCurrent(core: core, profiles: profiles) != false else { return }
             guard traktSessionID == nil
                     || TraktAuth.storedSessionID == traktSessionID else { return }
-            let groups = bridge.streamGroups(forStreamId: entry.videoId)
+            var groups = bridge.streamGroups(forStreamId: entry.videoId)
+            if startsUpNext {
+                guard isActive, detailTarget == nil, upNextStartIsCurrent(upNextLock) else { return }
+                guard let fresh = preparedUpNextEntry(item, profileID: pid),
+                      fresh.entry == entry, fresh.choice == preparedChoice,
+                      let proof = EpisodeSourceOwner(legacySources: [], legacyIsCurrent: { true }).watchedRelease(preparedChoice),
+                      let exact = proof.preparedRow(in: groups, url: resolvedURL, season: entry.season, episode: entry.episode),
+                      (exact.streams.first?.requestHeaders ?? [:]) == (entry.headers ?? [:]) else {
+                    openDetails(item)
+                    return
+                }
+                groups = [exact]
+            }
             let source = resumeSource(entry: entry, url: resolvedURL, groups: groups)
             let engineVideoID = source.flatMap {
                 bindResumeEngine(bridge, source: $0, entry: entry, libraryID: item.id,
@@ -1434,8 +1451,10 @@ struct CoreContinueWatchingRow: View {
             presenter.request = PlaybackRequest(
                 url: resolvedURL, title: entry.title, meta: meta,
                 episodes: eps, sourceHint: entry.qualityText, torrent: entry.torrent ?? false,
-                headers: entry.headers, sourceStream: source,
-                enginePlayerVideoId: engineVideoID, wasResume: true,
+                headers: entry.debridService == nil ? entry.headers : nil,
+                sourceStream: source, sourceInstallation: preparedChoice?.installation,
+                enginePlayerVideoId: engineVideoID, wasResume: !startsUpNext, preparedUpNext: startsUpNext,
+                preparedChoice: preparedChoice,
                 startAtSeconds: startAt)
         }
     }
@@ -1747,6 +1766,7 @@ struct StreamingRow: View {
 /// poster through `PosterArtwork`), with a small "S2E5 · Jun 30" caption under it. Series-only.
 struct UpcomingEpisodesRow: View {
     let items: [ReleaseCalendarModel.UpcomingEpisode]
+    let calendar: ReleaseCalendarModel
     var focusModel: FocusedItemModel? = nil
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var catalogPrefs = CatalogPreferences.shared
@@ -1760,7 +1780,11 @@ struct UpcomingEpisodesRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Episodes"))
+            HStack {
+                RailHeader(eyebrow: String(localized: "Coming soon"), title: String(localized: "Upcoming Episodes"))
+                Spacer()
+                UpcomingCalendarLink(model: calendar).padding(.trailing, Theme.Space.screenEdge)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: Theme.Space.lg) {
                     ForEach(items) { item in

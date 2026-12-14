@@ -34,10 +34,10 @@ import org.junit.Test
 
 /**
  * Press and hold to play faster on the player's real touch layers: the tap layer and the drag layer PlayerScreen.kt hands
- * to PlayerTouchSurface, then the hold layer it adds. Each event goes through the three pointer passes in the order the
+ * to PlayerTouchSurface, then the hold and pinch layers it adds. Each event goes through the three pointer passes in the order the
  * UI uses for a chain of pointerInput modifiers (Initial from the outer layer in, Main from the inner layer out, Final
  * from the outer layer in), and every layer sees the same changes, so a change one layer consumes is consumed for all.
- * The tap, drag and hold detectors are the real ones; only the delivery of events and time is the test's own.
+ * The tap, drag, hold and pinch detectors are the real ones; only the delivery of events and time is the test's own.
  */
 class PlayerHoldGestureChainTest {
 
@@ -106,6 +106,124 @@ class PlayerHoldGestureChainTest {
         assertEquals(emptyList<Double>(), surface.holdStarts)
     }
 
+    @Test fun `pinching out fills once, pinching in again restores fit without tapping or seeking`() = runTest {
+        val surface = HoldChainSurface(this)
+        surface.down(CENTRE)
+        surface.down(Offset(700f, 300f), id = 1L)
+        surface.move(Offset(708f, 300f), id = 1L)
+        assertTrue(surface.scaleModes.isEmpty())
+        surface.move(Offset(800f, 300f), id = 1L)
+        surface.move(Offset(590f, 300f), id = 1L)
+        surface.up(id = 1L)
+        surface.up()
+        assertEquals(listOf(VideoScaleMode.ZOOM), surface.scaleModes)
+        surface.down(CENTRE)
+        surface.down(Offset(800f, 300f), id = 1L)
+        surface.move(Offset(640f, 300f), id = 1L)
+        surface.up()
+        surface.move(Offset(430f, 300f), id = 1L)
+        surface.up(id = 1L)
+        surface.letPass(SETTLE_MS)
+        assertEquals(listOf(VideoScaleMode.ZOOM, VideoScaleMode.FIT), surface.scaleModes)
+        assertTrue(surface.seeks.isEmpty())
+        assertTrue(surface.levels.isEmpty())
+        assertEquals(0, surface.taps + surface.doubleTaps)
+    }
+
+    @Test fun `even a stationary second contact drops an in-flight seek before either release order`() = runTest {
+        for (firstUp in listOf(0L, 1L)) {
+            val surface = HoldChainSurface(this)
+            surface.down(CENTRE)
+            surface.move(CENTRE + Offset(100f, 0f))
+            assertTrue(surface.hud is PlayerGestureHud.Seek)
+            surface.down(Offset(250f, 200f), id = 1L)
+            assertEquals(null, surface.hud)
+            surface.up(id = firstUp)
+            surface.up(id = 1L - firstUp)
+            surface.letPass(SETTLE_MS)
+            assertTrue(surface.seeks.isEmpty())
+            assertTrue(surface.scaleModes.isEmpty())
+            assertEquals(0, surface.taps + surface.doubleTaps)
+            surface.down(CENTRE)
+            surface.move(CENTRE + Offset(120f, 0f))
+            surface.up()
+            assertEquals(1, surface.seeks.size)
+        }
+    }
+
+    @Test fun `a pinch stops live level changes and never turns the remaining finger into a swipe`() = runTest {
+        for (x in listOf(200f, 800f)) {
+            val surface = HoldChainSurface(this)
+            surface.down(Offset(x, 400f))
+            surface.move(Offset(x, 300f))
+            assertTrue(if (x < 500f) surface.hud is PlayerGestureHud.Brightness else surface.hud is PlayerGestureHud.Volume)
+            val original = surface.levels.toList()
+            assertTrue(original.isNotEmpty())
+            surface.down(CENTRE, id = 1L)
+            assertEquals(null, surface.hud)
+            surface.move(Offset(x, 100f))
+            surface.up(id = 1L)
+            surface.move(Offset(x, 500f))
+            surface.up()
+            surface.letPass(SETTLE_MS)
+            assertEquals(original, surface.levels)
+            assertTrue(surface.seeks.isEmpty())
+            assertEquals(0, surface.taps + surface.doubleTaps)
+        }
+    }
+
+    @Test fun `the second finger ends active speed immediately and may then pinch`() = runTest {
+        val surface = HoldChainSurface(this)
+        surface.down(CENTRE)
+        surface.letPass(HOLD_WAIT_MS)
+        assertEquals(listOf(HOLD_SPEED), surface.holdStarts)
+        surface.down(Offset(730f, 300f), id = 1L)
+        assertEquals(listOf(true), surface.holdEnds)
+        surface.move(Offset(900f, 300f), id = 1L)
+        surface.up()
+        surface.up(id = 1L)
+        surface.letPass(SETTLE_MS)
+        assertEquals(listOf(true), surface.holdEnds)
+        assertEquals(listOf(VideoScaleMode.ZOOM), surface.scaleModes)
+        assertEquals(0, surface.taps + surface.doubleTaps)
+        assertTrue(surface.seeks.isEmpty())
+    }
+
+    @Test fun `a third finger, interrupted pinch or disabled zoom cannot drain into a new gesture`() = runTest {
+        for (case in listOf("extra", "interrupted", "blocked", "revoked")) {
+            val surface = HoldChainSurface(this)
+            surface.pinchEnabled = case != "blocked"
+            surface.down(CENTRE)
+            surface.down(Offset(730f, 300f), id = 1L)
+            when (case) {
+                "extra" -> {
+                    surface.down(Offset(100f, 300f), id = 2L)
+                    surface.up(id = 2L)
+                }
+                "interrupted" -> {
+                    surface.up(id = 1L)
+                    surface.down(Offset(730f, 300f), id = 1L)
+                }
+                "revoked" -> {
+                    surface.pinchEnabled = false
+                    surface.move(Offset(740f, 300f), id = 1L)
+                    surface.pinchEnabled = true
+                }
+            }
+            surface.move(Offset(900f, 300f), id = 1L)
+            surface.up(id = 1L)
+            surface.move(Offset(500f, 110f))
+            surface.letPass(HOLD_WAIT_MS)
+            surface.up()
+            surface.letPass(SETTLE_MS)
+            assertTrue(case, surface.scaleModes.isEmpty())
+            assertTrue(case, surface.seeks.isEmpty())
+            assertTrue(case, surface.levels.isEmpty())
+            assertTrue(case, surface.holdStarts.isEmpty())
+            assertEquals(case, 0, surface.taps + surface.doubleTaps)
+        }
+    }
+
     @Test fun `when a hold is not allowed a long press is still a tap`() = runTest {
         val surface = HoldChainSurface(this, holdSpeed = null)
         surface.down(CENTRE)
@@ -114,6 +232,63 @@ class PlayerHoldGestureChainTest {
         surface.letPass(SETTLE_MS)
         assertEquals(emptyList<Double>(), surface.holdStarts)
         assertEquals(1, surface.taps)
+    }
+
+    @Test fun `a control contact cancels the picture seek without activating the control`() = runTest {
+        val surface = HoldChainSurface(this)
+        surface.down(CENTRE)
+        surface.move(CENTRE + Offset(100f, 0f))
+        assertTrue(surface.hud is PlayerGestureHud.Seek)
+        surface.control(true)
+        assertEquals(null, surface.hud)
+        surface.control(false)
+        surface.up()
+        surface.letPass(SETTLE_MS)
+        assertTrue(surface.seeks.isEmpty())
+        assertEquals(0, surface.controlTaps)
+        assertTrue(surface.scaleModes.isEmpty())
+        surface.control(true)
+        surface.control(false)
+        surface.letPass(SETTLE_MS)
+        assertEquals(1, surface.controlTaps)
+    }
+
+    @Test fun `a separate control path cancels even a stationary active or pending hold`() = runTest {
+        for (active in listOf(true, false)) {
+            val surface = HoldChainSurface(this)
+            surface.down(CENTRE)
+            if (active) surface.letPass(HOLD_WAIT_MS)
+            surface.control(true)
+            assertEquals(if (active) listOf(true) else emptyList(), surface.holdEnds)
+            surface.letPass(HOLD_WAIT_MS)
+            surface.control(false)
+            surface.up()
+            surface.letPass(SETTLE_MS)
+            assertEquals(if (active) listOf(HOLD_SPEED) else emptyList(), surface.holdStarts)
+            assertEquals(if (active) listOf(true) else emptyList(), surface.holdEnds)
+            assertTrue(surface.scaleModes.isEmpty())
+            assertEquals(0, surface.controlTaps + surface.taps + surface.doubleTaps)
+        }
+    }
+
+    @Test fun `a second contact on the picture cannot act while a control owns the press`() = runTest {
+        for (gesture in listOf("hold", "seek", "tap")) {
+            val surface = HoldChainSurface(this)
+            surface.control(true)
+            surface.down(CENTRE)
+            when (gesture) {
+                "hold" -> surface.letPass(HOLD_WAIT_MS)
+                "seek" -> surface.move(CENTRE + Offset(150f, 0f))
+            }
+            surface.control(false)
+            surface.up()
+            surface.letPass(SETTLE_MS)
+            assertEquals(gesture, 1, surface.controlTaps)
+            assertTrue(gesture, surface.holdStarts.isEmpty())
+            assertTrue(gesture, surface.seeks.isEmpty())
+            assertTrue(gesture, surface.scaleModes.isEmpty())
+            assertEquals(gesture, 0, surface.taps + surface.doubleTaps)
+        }
     }
 
     @Test fun `the layers run here in the order the player stacks them`() {
@@ -129,6 +304,13 @@ class PlayerHoldGestureChainTest {
         assertTrue("the hold sits inside the host's layers",
             Regex("""modifier = modifier\s*\.playerHoldToSpeed\(""").containsMatchIn(surface))
         assertTrue(Regex("""\)\s*\.playerWheelSeek\(""").containsMatchIn(surface))
+        assertTrue(screen.substringAfter("PlayerSurfaceBox(").substringBefore("PlayerTouchSurface(")
+            .contains("guardPictureContacts(touchGuard)"))
+        assertTrue(surface.indexOf("detectPlayerPinch(") > surface.indexOf(".playerWheelSeek("))
+        assertTrue(surface.contains("pinchEnabled && !touchExploration"))
+        val pinch = screen.substringAfter("pinchEnabled = ").substringBefore("partyState =")
+        listOf("!isTvPlayer", "!controlsLocked", "!overlayOpen", "!pip.isInPip", "!effectiveError",
+            "!playerExitRequested", "onPinch = ::setPlayerScaleMode").forEach { assertTrue(it, it in pinch) }
     }
 }
 
@@ -138,12 +320,16 @@ private const val HOLD_SPEED = 2.0
 private const val HOLD_WAIT_MS = 600L
 private const val SETTLE_MS = 1_000L
 
-/// The player's bare picture: the tap layer (outermost), the drag layer and the hold layer, with what each reported.
+/// The player's bare picture: the tap layer (outermost), the drag, hold and pinch layers, with what each reported.
 @OptIn(ExperimentalCoroutinesApi::class)
 private class HoldChainSurface(private val test: TestScope, holdSpeed: Double? = HOLD_SPEED) {
     val holdStarts = mutableListOf<Double>()
     val holdEnds = mutableListOf<Boolean>()
     val seeks = mutableListOf<Long>()
+    var pinchEnabled = true
+    val scaleModes = mutableListOf<VideoScaleMode>()
+    val levels = mutableListOf<Float>()
+    var hud: PlayerGestureHud? = null
     var taps = 0
     var doubleTaps = 0
 
@@ -151,6 +337,15 @@ private class HoldChainSurface(private val test: TestScope, holdSpeed: Double? =
 
     private val contacts = linkedMapOf<Long, Contact>()
 
+    var controlTaps = 0
+    private val button = HoldChainLayer(test.backgroundScope) {
+        detectTapGestures(onTap = { controlTaps++ })
+    }
+
+    private val guard = PlayerTouchGuard()
+    private val parent = HoldChainLayer(test.backgroundScope) {
+        guardPictureContacts(guard) { hud = null }
+    }
     private val layers = listOf(
         HoldChainLayer(test.backgroundScope) {
             detectTapGestures(onTap = { taps++ }, onDoubleTap = { doubleTaps++ })
@@ -161,20 +356,32 @@ private class HoldChainSurface(private val test: TestScope, holdSpeed: Double? =
                 currentDurationMs = { 3_600_000L },
                 currentBrightness = { 0.5f },
                 currentVolumeFraction = { 0.5f },
-                onBrightness = {},
-                onVolumeFraction = {},
+                onBrightness = { levels += it },
+                onVolumeFraction = { levels += it },
                 onSeekCommit = { seeks += it },
-                onHud = {},
+                onHud = { hud = it },
             )
         },
         HoldChainLayer(test.backgroundScope) {
             detectPlayerHoldToSpeed(
-                holdSpeedFor = { holdSpeed },
-                onHoldStart = { holdStarts += it },
-                onHoldEnd = { holdEnds += it },
+                holdSpeedFor = { if (guard.multiple) null else holdSpeed },
+                onHoldStart = { speed ->
+                    holdStarts += speed
+                    guard.endHold = { holdEnds += it }
+                },
+                onHoldEnd = guard::finishHold,
+            )
+        },
+        HoldChainLayer(test.backgroundScope) {
+            detectPlayerPinch(
+                enabled = { pinchEnabled },
+                guard = guard,
+                onPinch = { scaleModes += it },
             )
         },
     )
+
+    fun control(pressed: Boolean) = send(9L, Offset(960f, 50f), pressed)
 
     fun down(position: Offset, id: Long = 0L) = send(id, position, pressed = true)
 
@@ -210,7 +417,18 @@ private class HoldChainSurface(private val test: TestScope, holdSpeed: Double? =
             val pointer = change.id.value
             if (change.pressed) contacts[pointer] = Contact(change.position, now) else contacts.remove(pointer)
         }
-        deliver(PointerEvent(changes))
+        // A control and the picture are siblings. Only the ancestor gets both contacts.
+        // Leave a stationary picture with no event when the control alone changes.
+        val all = PointerEvent(changes)
+        parent.offer(all, PointerEventPass.Initial)
+        if (id == 9L) {
+            val controlEvent = PointerEvent(changes.filter { it.id.value == 9L })
+            for (pass in PointerEventPass.entries) button.offer(controlEvent, pass)
+        } else {
+            deliver(PointerEvent(changes.filter { it.id.value != 9L }))
+        }
+        parent.offer(all, PointerEventPass.Main)
+        parent.offer(all, PointerEventPass.Final)
     }
 
     private fun deliver(event: PointerEvent) {

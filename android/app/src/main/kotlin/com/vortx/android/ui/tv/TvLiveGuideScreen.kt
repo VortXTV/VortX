@@ -31,7 +31,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,7 +58,6 @@ import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveGuideProgramme
 import com.vortx.android.iptv.LiveGuideSegment
 import com.vortx.android.iptv.LiveGuideWindow
-import com.vortx.android.iptv.LiveReminderPolicy
 import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.key
 import com.vortx.android.ui.components.LiveChannelMenu
@@ -67,6 +65,7 @@ import com.vortx.android.ui.components.LiveNumberOverlay
 import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.liveChannelActions
 import com.vortx.android.ui.components.rememberDueReminder
+import com.vortx.android.ui.components.rememberLiveGuideLoader
 import com.vortx.android.ui.components.rememberLiveNumberInput
 import com.vortx.android.ui.components.rememberLiveTVPreferences
 import com.vortx.android.ui.theme.VortXIcons
@@ -93,15 +92,14 @@ private const val PAGE_HALF_HOURS = 3
 internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel) -> Unit, onBack: () -> Unit) {
     val numberInput = rememberLiveNumberInput(channels, onOpen)
     BackHandler { if (numberInput.isShowing) numberInput.cancel() else onBack() }
-    val scope = rememberCoroutineScope()
-    val loader = remember { LiveGuideLoader(scope) }
-    val schedules by loader.schedules.collectAsStateWithLifecycle()
     var window by remember { mutableStateOf(LiveGuidePolicy.window(System.currentTimeMillis(), HOURS)) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
     val timeFormat = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
     val live = rememberLiveTVPreferences()
     val state by live.state.collectAsStateWithLifecycle()
+    val loader = rememberLiveGuideLoader(channels, live, state)
+    val schedules = androidx.compose.runtime.key(loader) { loader.schedules.collectAsStateWithLifecycle().value }
     val due = rememberDueReminder(live)
     var favouritesOnly by remember { mutableStateOf(false) }
     val numbers = remember(channels) { LiveChannelNumbers.numbers(channels) }
@@ -139,12 +137,12 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                 maxLines = 1)
         }
         due?.let { (reminder, at) ->
-            val available = channels.any { it.key == reminder.channelKey }
+            val available = channels.any { reminder.matches(it) }
             LiveReminderBanner(reminder, at, Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs).fillMaxWidth(),
                 available = available) {
                 if (available) {
                     TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
-                        live.watchReminder(reminder) { key -> channels.firstOrNull { it.key == key } }?.let(onOpen)
+                        live.watchReminder(reminder) { channels.firstOrNull { reminder.matches(it) } }?.let(onOpen)
                     })
                 }
                 TvFilterChip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
@@ -179,8 +177,8 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                     ) {
                         items(shown, key = { "${it.type}|${it.id}" }) { channel ->
-                            LaunchedEffect(channel.id) { loader.request(channel) }
-                            TvGuideRow(channel, numbers[channel.key], state, live, schedules[channel.id], window, dpPerMinute, trackWidth,
+                            LaunchedEffect(loader, channel.stationKey, now) { loader.request(channel) }
+                            TvGuideRow(channel, numbers[channel.key], state, live, schedules[channel.stationKey], window, dpPerMinute, trackWidth,
                                 now, timeFormat) { onOpen(channel) }
                         }
                     }
@@ -233,7 +231,8 @@ private fun TvGuideRow(
             if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(20.dp))
         }
         val cell: @Composable (String, String?, Dp, Boolean, LiveGuideProgramme?) -> Unit = { title, detail, width, onAir, programme ->
-            TvGuideCell(channel, title, detail, width, onAir, programme, state, live, now, onOpen)
+            TvGuideCell(channel, title, detail, width, onAir, programme, state, live, now,
+                (schedule as? LiveGuideLoader.Schedule.Loaded)?.programmes, onOpen)
         }
         Box(modifier = Modifier.width(trackWidth).height(ROW_HEIGHT), contentAlignment = Alignment.CenterStart) {
             when (schedule) {
@@ -278,14 +277,17 @@ private fun TvGuideCell(
     state: LiveTVPreferences.State,
     live: LiveTVPreferences,
     now: Long,
+    schedule: List<LiveGuideProgramme>?,
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
-    var menuOpen by remember { mutableStateOf(false) }
-    val reminded = programme != null && LiveReminderPolicy.id(channel.key, programme.startMs) in state.reminderIds
+    var menuOpen by remember(state.binding, channel.stationKey, programme) { mutableStateOf(false) }
+    val reminded = programme != null && state.reminded(channel.key, programme)
     val actions = liveChannelActions(channel.key, channel.name, state, live, programme, now)
     val reminderSet = stringResource(R.string.live_reminder_set)
-    LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now, onWatch = onClick)
+    LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now,
+            preview = if (menuOpen && schedule != null) LiveGuidePolicy.preview(channel, schedule, now) else null,
+            onWatch = onClick)
     Surface(
         onClick = onClick,
         onLongClick = { menuOpen = true },

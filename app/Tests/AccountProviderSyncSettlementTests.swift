@@ -41,6 +41,18 @@ private final class SyntheticCredentialBackend: @unchecked Sendable {
 
 // Only legacy methods compile against these inert collaborators. Settled methods get the explicit
 // fixture IO; none of this enum's methods is an alternate successful settlement implementation.
+final class CredentialScopeRegistry: @unchecked Sendable {
+    struct Capture: Equatable, Sendable {
+        var namespace: String
+        var generation: Int
+    }
+    static let shared = CredentialScopeRegistry()
+    private let lock = NSLock()
+    private var owner = Capture(namespace: "fixture-a", generation: 0)
+    func capture() -> Capture { lock.withLock { owner } }
+    func isMigrationEligible(_ value: Capture) -> Bool { lock.withLock { owner == value && owner.namespace != "unbound" } }
+    func bind(_ name: String) { lock.withLock { owner = Capture(namespace: name, generation: owner.generation + 1) } }
+}
 enum Keychain {
     static func string(_ slot: String) -> String? { nil }
     static func confirmedString(_ slot: String) -> CredentialDurableReadResult { .failure }
@@ -119,7 +131,11 @@ enum Keychain {
 @main private enum AccountProviderSyncSettlementTests {
     static let id = UUID(uuidString: "10000000-0000-0000-0000-000000000001")!
     static let sibling = UUID(uuidString: "10000000-0000-0000-0000-000000000002")!
-    static func ms(_ id: UUID) -> String { "vortx.mediaserver." + id.uuidString + ".token" }
+    static func ms(_ id: UUID) -> String {
+        let record = MediaServerRecord(id: id, name: "", kind: id == sibling ? .plex : .jellyfin,
+                                       urls: id == sibling ? [] : ["https://synthetic.invalid"], userId: "")
+        return MediaServerStore.tokenAccount(record, namespace: "fixture-a")
+    }
     static let iptvSlot = "vortx.iptv.cred.synthetic-playlist"
     static func media(_ added: Int = 1000, token: String? = "synthetic-remote", name: String = "Remote") throws -> String {
         var row: [String: Any] = ["id": id.uuidString, "kind": "jellyfin", "name": name, "urls": ["https://synthetic.invalid"], "addedAt": added]
@@ -135,11 +151,83 @@ enum Keychain {
     static func settled(_ result: MediaServerStore.SyncSettlement) -> Bool { if case .settled = result { return true }; return false }
     static func settled(_ result: IPTVPlaylistStore.SyncSettlement) -> Bool { if case .settled = result { return true }; return false }
     @MainActor static func main() async throws {
+        do {
+            let world = World()
+            let store = MediaServerStore(settlementFixtureIO: world.mediaIO())
+            world.secure.values["vortx.mediaserver." + id.uuidString + ".token"] = "unproven"
+            check(settled(store.applySyncBlobSettled(try media(token: nil), operationID: UUID(), isCurrent: { world.active })),
+                  "metadata-only restore succeeds without claiming legacy credentials")
+            check(store.servers.first?.needsReauth == true && world.installed.isEmpty,
+                  "unproven credentials are never adopted on a fresh restore")
+        }
+        do {
+            let world = World()
+            let ownerA = MediaServerStore(settlementFixtureIO: world.mediaIO())
+            let source = try media()
+            check(settled(ownerA.applySyncBlobSettled(source, operationID: UUID(), isCurrent: { world.active })),
+                  "authoritative account A restore")
+            let previous = ownerA.servers
+            let firstList = ownerA.listKey
+            let original = world.secure.values[ms(id)]
+            let registry = CredentialScopeRegistry.shared
+            registry.bind("fixture-b")
+            check(ownerA.servers.isEmpty && ownerA.syncBlob() == nil &&
+                  !settled(ownerA.applySyncBlobSettled(source, operationID: UUID(), isCurrent: { true })),
+                  "an old account cannot enumerate, export or restore after replacement")
+            let ownerB = MediaServerStore(settlementFixtureIO: world.mediaIO())
+            check(firstList != ownerB.listKey && ownerB.servers.isEmpty &&
+                  MediaServerStore.tokenAccount(previous[0], namespace: registry.capture().namespace) != ms(id),
+                  "shared server UUID has separate durable slot and metadata for account B")
+            registry.bind("unbound")
+            let unbound = MediaServerStore(settlementFixtureIO: world.mediaIO(), servers: previous)
+            check(unbound.servers.isEmpty && unbound.syncBlob() == nil && !unbound.syncLogins &&
+                  !settled(unbound.applySyncBlobSettled(source, operationID: UUID(), isCurrent: { true })),
+                  "unverified cold start cannot access a previously bound server")
+            registry.bind("fixture-a")
+            let back = MediaServerStore(settlementFixtureIO: world.mediaIO(), servers: previous)
+            check(firstList == back.listKey && ownerA.servers.isEmpty && back.servers == previous &&
+                  world.secure.values[ms(id)] == original && !original!.isEmpty,
+                  "returning to A retains the durable slot but never revives the original owner epoch")
+            for variant in ["origin", "kind", "principal", "machine"] {
+                var changed = previous[0]
+                switch variant {
+                case "origin": changed.urls[0] += "/other"
+                case "kind": changed = .init(id: changed.id, name: changed.name, kind: .emby, urls: changed.urls, userId: changed.userId)
+                case "principal": changed.userId = "other"
+                default: changed.machineId = "other"
+                }
+                check(MediaServerStore.tokenAccount(changed, namespace: "fixture-a") != ms(id),
+                      "server slot binds exact " + variant)
+            }
+            let changed = try media(3000, token: nil).replacingOccurrences(of: "synthetic.invalid", with: "replacement.invalid")
+            check(settled(back.applySyncBlobSettled(changed, operationID: UUID(), isCurrent: { world.active })) &&
+                  back.servers.first?.needsReauth == true && world.installed.isEmpty && world.secure.values[ms(id)] == original,
+                  "changed origin loses all previous authority without destroying an earlier token")
+        }
+        do {
+            let world = World()
+            let store = MediaServerStore(settlementFixtureIO: world.mediaIO())
+            check(settled(store.applySyncBlobSettled(try media(token: nil), operationID: UUID(), isCurrent: { world.active })) &&
+                  store.servers.first?.needsReauth == true && world.installed.isEmpty,
+                  "server without a shared login waits for credentials")
+            check(settled(store.applySyncBlobSettled(try media(), operationID: UUID(), isCurrent: { world.active })) &&
+                  store.servers.first?.needsReauth == false && world.installed.first?.apiKey == "synthetic-remote" &&
+                  world.secure.values[ms(id)] == "synthetic-remote" && world.secure.writes == 1,
+                  "first verified shared login enables a metadata-only server")
+            var denied = store.servers[0]
+            denied.needsReauth = true
+            world.list = try JSONEncoder().encode([denied])
+            let expired = MediaServerStore(settlementFixtureIO: world.mediaIO(), servers: [denied])
+            check(settled(expired.applySyncBlobSettled(try media(), operationID: UUID(), isCurrent: { world.active })) &&
+                  expired.servers.first?.needsReauth == true && world.installed.isEmpty &&
+                  world.secure.values[ms(id)] == "synthetic-remote" && world.secure.writes == 1,
+                  "replaying a previously denied credential cannot silently reconnect")
+        }
         // F3 composition: select the actual manager exclusion policy, then execute the whole actual
         // checked store against its original persisted planning rows. All IO is the declared synthetic
         // backend; the credential deletion still runs the actual capability/CAS implementation.
         do {
-            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: [], userId: "", addedAt: Date(timeIntervalSince1970: 1))
+            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: ["https://synthetic.invalid"], userId: "", addedAt: Date(timeIntervalSince1970: 1))
             let kept = MediaServerRecord(id: sibling, name: "kept", kind: .plex, urls: [], userId: "", addedAt: Date(timeIntervalSince1970: 3))
             let world = World(), prior = "10000000-0000-0000-0000-000000000003"
             world.list = try JSONEncoder().encode([old, kept]); world.removed = [prior: 500]
@@ -380,7 +468,7 @@ enum Keychain {
         }
         for sameValue in [false, true] {
             let world = World(), slot = ms(id)
-            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: [], userId: "", addedAt: Date(timeIntervalSince1970: 1))
+            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: ["https://synthetic.invalid"], userId: "", addedAt: Date(timeIntervalSince1970: 1))
             if sameValue { world.list = try JSONEncoder().encode([old]); world.secure.values[slot] = "local" }
             let secure = world.secure.store
             world.afterPlanningRead = { _ = secure.set("local", for: slot) }
@@ -405,7 +493,7 @@ enum Keychain {
                 "retired IPTV plan preserves raw credential and original records")
         }
         do {
-            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: [], userId: "", addedAt: Date(timeIntervalSince1970: 1))
+            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: ["https://synthetic.invalid"], userId: "", addedAt: Date(timeIntervalSince1970: 1))
             let world = World(); world.list = try JSONEncoder().encode([old]); world.secure.values[ms(id)] = "old-token"
             let store = MediaServerStore(settlementFixtureIO: world.mediaIO(), servers: [old])
             var root = try OwnerHistoryExactJSON.Object(Data(media(3000, token: "new-token").utf8))
@@ -475,14 +563,14 @@ enum Keychain {
             check(store.servers.map(\.id) == [sibling] && world.secure.values[ms(id)] == nil, "media tombstone removes only older local record/credential")
         }
         do {
-            let newest = MediaServerRecord(id: id, name: "newer local", kind: .jellyfin, urls: [], userId: "", addedAt: Date(timeIntervalSince1970: 4))
+            let newest = MediaServerRecord(id: id, name: "newer local", kind: .jellyfin, urls: ["https://synthetic.invalid"], userId: "", addedAt: Date(timeIntervalSince1970: 4))
             let world = World(); world.list = try JSONEncoder().encode([newest]); world.secure.values[ms(id)] = "newer-token"
             let store = MediaServerStore(settlementFixtureIO: world.mediaIO(), servers: [newest])
             var root = try OwnerHistoryExactJSON.Object(Data(media().utf8)); root.set("removed", try JSONSerialization.data(withJSONObject: [id.uuidString: 2000]))
             check(settled(store.applySyncBlobSettled(String(decoding: try root.encoded(), as: UTF8.self), operationID: UUID(), isCurrent: { world.active })) && store.servers == [newest] && world.secure.values[ms(id)] == "newer-token", "older remote row/tombstone cannot delete newer local re-add")
         }
         do {
-            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: [], userId: "", addedAt: Date(timeIntervalSince1970: 1))
+            let old = MediaServerRecord(id: id, name: "old", kind: .jellyfin, urls: ["https://synthetic.invalid"], userId: "", addedAt: Date(timeIntervalSince1970: 1))
             let world = World(); world.list = try JSONEncoder().encode([old]); world.secure.values[ms(id)] = "old-token"
             let secure = world.secure.store
             world.secure.runPurgeHookAt = 2

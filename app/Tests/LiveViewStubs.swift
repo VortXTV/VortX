@@ -11,7 +11,13 @@ struct CoreDescriptor {
     var providesMeta: Bool { true }
 }
 
+enum VortxNativeCoreFacade {
+    struct RegistryBinding: Equatable { let profileID: String; let generation: UUID }
+}
+
+
 extension CoreBridge {
+    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nil }
     var liveBoardRows: [CoreBoardRow] { [] }
     var addons: [CoreDescriptor] { [] }
     func ensureLiveCatalogsLoaded() {}

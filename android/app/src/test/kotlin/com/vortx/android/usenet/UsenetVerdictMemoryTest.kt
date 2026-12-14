@@ -1,5 +1,9 @@
 package com.vortx.android.usenet
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -97,7 +101,8 @@ class UsenetVerdictMemoryTest {
         assertFalse("the old guessed field is not read",
             NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"releaseOutcomes":{"version":1}}"""))
 
-        val opened = NativeNzbTransport.releaseReport(200, """{"key":"abc","postHash":"$hashA"}""")
+        val opened = NativeNzbTransport.releaseReport(200, """{"key":"${"a".repeat(32)}","postHash":"$hashA"}""")
+        assertFalse(NativeNzbTransport.releaseReport(200, """{"key":"abc","postHash":"$hashA"}""").opened)
         assertEquals(NativeNzbTransport.ReleaseReport(hashA, missingOnEveryProvider = false, opened = true), opened)
         val missing = NativeNzbTransport.releaseReport(502, """{"error":"missing_on_every_provider","postHash":"$hashB"}""")
         assertEquals(NativeNzbTransport.ReleaseReport(hashB, missingOnEveryProvider = true, opened = false), missing)
@@ -191,6 +196,82 @@ class UsenetVerdictMemoryTest {
         memory.remember(link, listOf(missing, opened), opened = true)
         assertTrue(UsenetReleaseMemory.linkKey(link[0]) in memory.staleEngineLinks())
         assertEquals(UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(link))
+    }
+
+    @Test
+    fun keyOnlyOpensAndPartialMissingReportsCannotChangePostHistory() {
+        val memory = memory()
+        val urls = listOf("https://indexer.example/nzb")
+        memory.recordDead(urls, hashA)
+        val before = memory.revision
+        val keyOnly = NativeNzbTransport.releaseReport(200, """{"key":"${"a".repeat(32)}"}""")
+        assertFalse(keyOnly.opened)
+        val missing = NativeNzbTransport.ReleaseReport(hashB, missingOnEveryProvider = true, opened = false)
+        val unknown = NativeNzbTransport.ReleaseReport(hashB, missingOnEveryProvider = false, opened = false)
+        for (reports in listOf(listOf(missing, keyOnly), listOf(null, missing), listOf(missing, null),
+            listOf(unknown, missing), listOf(missing, unknown), listOf(missing.copy(postHash = hashA), missing))) {
+            memory.remember(urls, reports, opened = reports.last() == keyOnly)
+            assertEquals(before, memory.revision)
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(urls))
+            assertTrue(memory.staleEngineLinks().isEmpty())
+        }
+        memory.remember(urls, listOf(keyOnly.copy(postHash = hashA, opened = true)), opened = true)
+        assertNull(memory.verdict(urls))
+    }
+
+    @Test
+    fun forgettingDropsKnownHashesButAProviderEditKeepsThePostIdentity() {
+        val urls = listOf("https://indexer.example/nzb")
+        val memory = memory()
+        memory.link(urls, hashA)
+        memory.clearDead()
+        assertEquals(listOf(hashA), memory.knownPostHashes(urls))
+        memory.forgetAll()
+        assertEquals(listOf(null), memory.knownPostHashes(urls))
+    }
+
+    @Test
+    fun noInlineObserverCanRetainARetiredLocalVerdictUnderTheNewGeneration() = runBlocking {
+        for (forget in listOf(false, true)) {
+            val memory = memory()
+            val urls = listOf("https://indexer.example/nzb")
+            memory.recordDead(urls, hashA)
+            val seen = mutableListOf<UsenetReleaseMemory.Snapshot>()
+            val listener = launch(Dispatchers.Unconfined) {
+                memory.changesFlow.collect { seen += memory.snapshot() }
+            }
+            try {
+                assertEquals(UsenetReleaseMemory.Verdict.DEAD, seen.single().verdict(urls))
+                if (forget) memory.forgetAll() else memory.clearDead()
+                assertTrue(seen.size >= 2)
+                for (snapshot in seen) assertNull(snapshot.verdict(urls))
+            } finally { listener.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun stalePositiveAndNegativeReportsCannotRepopulateForgottenOrRetiredMemory() {
+        var owner = "viewer-a"
+        val memory = UsenetReleaseMemory(Saved(), owner = { owner }, now = { start })
+        val urls = listOf("https://indexer.example/nzb")
+        val generation = memory.engineGeneration
+        val missing = NativeNzbTransport.ReleaseReport(hashA, missingOnEveryProvider = true, opened = false)
+        val opened = NativeNzbTransport.ReleaseReport(hashB, missingOnEveryProvider = false, opened = true)
+        memory.rememberCurrent(owner, generation, urls, listOf(missing), false)
+        assertEquals(listOf(hashA), memory.knownPostHashes(urls))
+        memory.forgetAll()
+        val next = memory.engineGeneration
+        for (report in listOf(missing, opened)) {
+            memory.rememberCurrent(owner, generation, urls, listOf(report), report.opened)
+        }
+        owner = "viewer-b"
+        for (report in listOf(missing, opened)) {
+            memory.rememberCurrent("viewer-a", next, urls, listOf(report), report.opened)
+        }
+        assertTrue(memory.staleEngineLinks().isEmpty())
+        assertEquals(listOf(null), memory.knownPostHashes(urls))
+        memory.rememberCurrent(owner, next, urls, listOf(opened), true)
+        assertEquals(listOf(hashB), memory.knownPostHashes(urls))
     }
 
     @Test

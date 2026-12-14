@@ -8,6 +8,7 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.Episode
 import com.vortx.android.data.*
 import com.vortx.android.player.*
+import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.sources.SourceRequestFence
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -64,6 +65,43 @@ class PreparedEpisodeSlotTest {
             }
         }
         override fun close() { if (!adopted && current) { current = false; closes++ } }
+    }
+
+    @Test fun speculativeWinnerKeepsMetadataButCannotFallThroughToAProviderOrAnotherChoice() = runTest {
+        var owner = 0
+        var staged = 0
+        repeat(100) { focus ->
+            val preparation = Preparation()
+            val direct = preparation.source
+            preparation.resolveAction = { Playable(requireNotNull(direct.url), direct.title) }
+            val candidates = listOf(direct, direct.copy(isTorrent = true, infoHash = "a".repeat(40)),
+                direct.copy(infoHash = "hash"), direct.copy(fileIdx = 0), direct.copy(nzbUrl = "nzb"),
+                direct.copy(nzbUrls = listOf("nzb")), direct.copy(ytId = "clip"), direct.copy(externalUrl = "link"),
+                direct.copy(communityJsTransport = true), direct.copy(usenetKnownHash = "hash"),
+                direct.copy(usenetServers = listOf("server")), direct.copy(fileMustInclude = "file"))
+            val pick = candidates[focus % candidates.size]
+            val slot = PreparedEpisodeSlot<Int>({ it == owner },
+                warmTorrent = { error("unexpected torrent warm") },
+                transportUserAgent = { "fixture".takeIf { SourceWarmer.canReadMediaBeforePlay } },
+                probeTransport = { _, _ -> error("unexpected speculative media read") })
+            val ticket = slot.begin(++owner)
+            if (focus % 7 == 0) owner++
+            val ok = slot.prepare(ticket, "episode", preparation, {
+                if (focus % 5 == 0) owner++
+                pick.takeIf(SourceWarmer::canStageLocally)
+            }, alternates = {
+                if (focus % 8 == 0) owner++
+                listOf(direct)
+            })
+            val allowed = focus % 7 != 0 && focus % 5 != 0 && focus % 8 != 0 && pick === direct
+            assertEquals(if (focus % 7 == 0) 0 else 1, preparation.fetches)
+            assertEquals(allowed, ok)
+            assertEquals(if (allowed) 1 else 0, preparation.resolves)
+            if (ok) staged++
+            slot.invalidate()
+            assertEquals(1, preparation.closes)
+        }
+        assertTrue(staged > 0)
     }
 
     @Test fun instantPlaybackRejectsResolvedPeerBeforeWarmingAndReleasesExactlyOnce() = runTest {
@@ -131,6 +169,7 @@ class PreparedEpisodeSlotTest {
             val claim = requireNotNull(slot.claim("episode-2"))
             assertNull(slot.claim("episode-2"))
             var installedGroups = emptyList<StreamGroup>()
+            var published = 0
             var history = 0
             var outgoingCloses = 0
             val coordinator = PlayerSourceSwitchCoordinator()
@@ -140,7 +179,8 @@ class PreparedEpisodeSlotTest {
                 Episode("episode-2", "Second", 1, 2), requireNotNull(coordinator.beginRequest(outer)), automatic)
             var host = pendingState
             val resolution = preparedEpisodeHandoff(claim.episode, commitGate = PlayerSourceSwitchCommitGate(),
-                isCurrent = { slot.accepts(ticket) }, install = { installedGroups = it }, rollback = {})
+                isCurrent = { slot.accepts(ticket) }, install = { installedGroups = it }, rollback = {},
+                onPublished = { published++ })
             resolveAndApplyPlayerEpisodeSwitch(coordinator, requireNotNull(host.pendingEpisodeSwitch),
                 resolver = { Result.success(resolution) }, currentState = { host }, publishState = { accepted, acknowledge ->
                     assertEquals("Outgoing intact for automatic=$automatic", 0, outgoingCloses)
@@ -155,6 +195,7 @@ class PreparedEpisodeSlotTest {
             assertEquals(listOf("https://fixture.invalid/subtitle.vtt"), host.playable.externalSubtitles)
             assertEquals(1, history)
             assertEquals(preparation.groups, installedGroups)
+            assertEquals(1, published)
             assertEquals(1, preparation.fetches)
             assertEquals(1, preparation.resolves)
             assertEquals(1, preparation.adoptions)
@@ -176,7 +217,8 @@ class PreparedEpisodeSlotTest {
         var history = 0
         var outgoingCloses = 0
         val resolution = preparedEpisodeHandoff(claim.episode, commitGate = PlayerSourceSwitchCommitGate(),
-            isCurrent = { slot.accepts(ticket) }, install = { installs++ }, rollback = {})
+            isCurrent = { slot.accepts(ticket) }, install = { installs++ }, rollback = {},
+            onPublished = { installs++ })
         val coordinator = PlayerSourceSwitchCoordinator()
         val outer = coordinator.replaceOuterSession()
         val outgoing = Playable("https://fixture.invalid/old", "Old", startPositionMs = 900,
@@ -210,7 +252,8 @@ class PreparedEpisodeSlotTest {
         val gate = PlayerSourceSwitchCommitGate().also { it.invalidate() }
         var installs = 0
         val resolution = preparedEpisodeHandoff(claim.episode, commitGate = gate, isCurrent = { slot.accepts(ticket) },
-            install = { installs++ }, rollback = {})
+            install = { installs++ }, rollback = {},
+            onPublished = { installs++ })
         assertFalse(resolution.commitIfCurrent { true })
         resolution.discard(); claim.episode.close(); slot.invalidate()
         assertEquals(0, installs)

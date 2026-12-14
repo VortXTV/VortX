@@ -33,17 +33,20 @@ enum UsenetProviderStore {
     }
 
     /// Load and decode the current owner's FULL saved server list (priority order, enabled and disabled),
-    /// or nil when nothing is saved / a value is malformed. Pure and thread-safe (the Keychain boundary is
-    /// lock-backed). A legacy single-server value migrates transparently into a one-server list here.
+    /// empty for a confirmed missing item, nil for an unreadable one. The Keychain boundary is
+    /// lock-backed. A legacy single-server value migrates transparently into a one-server list here.
     static func loadServerList() -> UsenetProviderServerList? {
         loadServerList(ownerCapture: CredentialScopeRegistry.shared.capture())
     }
 
     static func loadServerList(ownerCapture capture: CredentialScopeRegistry.Capture) -> UsenetProviderServerList? {
-        guard let ownerAccount = account(capture), case .value(let json) = Keychain.confirmedString(ownerAccount),
-              let data = json.data(using: .utf8) else { return nil }
-        guard CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
-        let decoded = UsenetProviderServerList.decode(data)
+        guard let ownerAccount = account(capture) else { return nil }
+        let decoded: UsenetProviderServerList?
+        switch Keychain.confirmedString(ownerAccount) {
+        case .missing: decoded = UsenetProviderServerList(servers: [])
+        case .failure: return nil
+        case .value(let json): decoded = UsenetProviderServerList.decode(Data(json.utf8))
+        }
         guard CredentialScopeRegistry.shared.isCurrent(capture) else { return nil }
         return decoded
     }
@@ -52,11 +55,11 @@ enum UsenetProviderStore {
     /// must capture this BEFORE their first await and pass the array through, never re-read the account
     /// mid-flight.
     static func loadEnabledServers() -> [UsenetProviderServer] {
-        loadEnabledServers(ownerCapture: CredentialScopeRegistry.shared.capture())
+        loadEnabledServers(ownerCapture: CredentialScopeRegistry.shared.capture()) ?? []
     }
 
-    static func loadEnabledServers(ownerCapture capture: CredentialScopeRegistry.Capture) -> [UsenetProviderServer] {
-        loadServerList(ownerCapture: capture)?.enabledServers ?? []
+    static func loadEnabledServers(ownerCapture capture: CredentialScopeRegistry.Capture) -> [UsenetProviderServer]? {
+        loadServerList(ownerCapture: capture)?.enabledServers
     }
 
     /// Compatibility entry point for existing callers: the FIRST enabled server as a legacy single
@@ -67,7 +70,11 @@ enum UsenetProviderStore {
     }
 
     /// True when at least one enabled valid provider is configured for the current owner.
-    static var isConfigured: Bool { loadCredentials() != nil }
+    static var isConfigured: Bool {
+        let enabled = loadEnabledServers()
+        return enabled.contains { $0.canConnect && $0.usage == .unmetered }
+            && (UsenetLocalResolver.usesProtectedControl || enabled.allSatisfy { $0.usage == .unmetered })
+    }
 
     /// Persist the whole ordered server list (Keychain only, one JSON blob, one write). Returns false on
     /// an encoding failure or a Keychain write failure; a failed write leaves the previous value — old or
@@ -98,19 +105,15 @@ enum UsenetProviderStore {
         case .missing: previous = []
         }
         let ok = Keychain.set(json, for: ownerAccount) == .success
-        // An added, edited or re-enabled provider may carry what the others lost, so releases remembered as
-        // missing everywhere are tried again. Played marks stay.
-        if ok, UsenetReleaseMemory.providersAddedOrChanged(previous: releaseIdentities(previous),
-                                                           current: releaseIdentities(list.enabledServers)) {
+        if ok { UsenetLocalResolver.providersChanged() }
+        // A changed login can change access even at the same endpoint. Keep
+        // played marks, and discard answers from the previous provider set.
+        let enabled = list.enabledServers
+        if ok, previous.sorted(by: { $0.id < $1.id }) != enabled.sorted(by: { $0.id < $1.id }) {
             UsenetReleaseMemory.shared.clearDead()
         }
         refreshAvailability()
         return ok
-    }
-
-    private static func releaseIdentities(_ servers: [UsenetProviderServer]) -> [String] {
-        servers.map { UsenetReleaseMemory.providerIdentity(host: $0.host, port: $0.port, username: $0.username,
-                                                           useSSL: $0.useSSL) }
     }
 
     /// Remove the current owner's saved servers and republish availability.
@@ -124,6 +127,10 @@ enum UsenetProviderStore {
     static func clear(ownerCapture capture: CredentialScopeRegistry.Capture) -> Bool {
         guard let ownerAccount = account(capture), CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
         let ok = Keychain.set(nil, for: ownerAccount) == .success
+        if ok {
+            UsenetLocalResolver.providersChanged()
+            UsenetReleaseMemory.shared.clearDead()
+        }
         refreshAvailability()
         return ok
     }
@@ -153,12 +160,25 @@ enum UsenetProviderStore {
 /// `test/server-nntp.test.js`). Local routing therefore submits the user's enabled servers in priority
 /// order as ONE saved-route create instead of blindly re-downloading the NZB once per server.
 enum UsenetLocalResolver {
-    /// The last local route's fixed failure reason, written from the routed create closure.
-    private final class LastFailure: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: String?
-        var reason: String? { lock.withLock { value } }
-        func record(_ reason: String) { lock.withLock { value = reason } }
+    /// Test the original membership before choosing the usable backups.
+    /// One malformed slot must not disappear inside a later deduplication.
+    private static func providers(_ candidates: [String], preservingOrdinals: Bool = false)
+        -> (usable: [String], complete: Bool) {
+        guard candidates.count <= UsenetNodeClient.providerLimit else { return ([], false) }
+        var valid: [String] = []
+        var seen = Set<String>()
+        var complete = true
+        for raw in candidates {
+            guard let server = UsenetStreamValidation.nntpServers([raw]).first,
+                  UsenetNodeClient.outcomeServer(server) != nil else {
+                complete = false
+                continue
+            }
+            if preservingOrdinals || seen.insert(UsenetRoutingPolicy.normalizedServerIdentity(server)).inserted {
+                valid.append(server)
+            }
+        }
+        return (valid, complete)
     }
 
     /// The release report each routed attempt ended with (nil for an attempt whose engine sent none).
@@ -167,9 +187,16 @@ enum UsenetLocalResolver {
         private let lock = NSLock()
         private var current: UsenetNodeClient.ReleaseReport?
         private var finished: [UsenetNodeClient.ReleaseReport?] = []
+        private var reasons: [String] = []
         func begin() { lock.withLock { current = nil } }
         func heard(_ report: UsenetNodeClient.ReleaseReport) { lock.withLock { current = report } }
-        func finish() { lock.withLock { finished.append(current) } }
+        func finish(failure: String? = nil) {
+            lock.withLock {
+                finished.append(current)
+                if let failure { reasons.append(failure) }
+            }
+        }
+        var failures: [String] { lock.withLock { reasons } }
         var attempts: [UsenetNodeClient.ReleaseReport?] { lock.withLock { finished } }
     }
 
@@ -179,13 +206,18 @@ enum UsenetLocalResolver {
     /// dead from a report: it ties the links to the post the engine read and asks the engine about these links
     /// again, which marks the row in every open list.
     static func rememberRelease(nzbURLs: [String], attempts: [UsenetNodeClient.ReleaseReport?], opened: Bool,
-                                memory: UsenetReleaseMemory) {
-        guard attempts.contains(where: { $0 != nil }) else { return }
-        memory.engineAnswersStale(nzbURLs: nzbURLs)
-        if opened, let report = attempts.last ?? nil, report.opened {
-            memory.recordOpened(nzbURLs: nzbURLs, postHash: report.postHash)
-        } else if let hash = attempts.compactMap({ $0?.postHash }).last {
-            memory.link(nzbURLs: nzbURLs, postHash: hash)
+                                memory: UsenetReleaseMemory, generation: Int? = nil) {
+        guard let report = attempts.last ?? nil else { return }
+        // A pending create may finish after Forget or a provider edit. Retain the
+        // same generation across notifications as observers may edit memory too.
+        let asked = generation ?? memory.engineGeneration
+        if opened, report.opened, report.postHash != nil {
+            memory.engineAnswersStale(nzbURLs: nzbURLs, generation: asked)
+            memory.recordOpened(nzbURLs: nzbURLs, postHash: report.postHash, generation: asked)
+        } else if !opened, let hash = report.postHash,
+                  attempts.allSatisfy({ $0?.missingOnEveryProvider == true && $0?.postHash == hash }) {
+            memory.engineAnswersStale(nzbURLs: nzbURLs, generation: asked)
+            memory.link(nzbURLs: nzbURLs, postHash: hash, generation: asked)
         }
     }
 
@@ -193,7 +225,7 @@ enum UsenetLocalResolver {
         case unavailable          // compiled out (Lite) or no usable servers
         case createFailed(Int)    // engine could not start the stream (e.g. segments missing) -> clear failure
         case badResponse          // engine answered without a usable key
-        case attemptsFailed(String) // every local route failed; the last route's fixed reason code
+        case attemptsFailed(String, complete: Bool)
     }
 
     /// Bounded network budget, just above the engine's own 30 s preparation window (NZB fetch plus a probe
@@ -221,14 +253,23 @@ enum UsenetLocalResolver {
                         credentials: UsenetProviderCredentials? = nil,
                         waitForNode: Bool = false) async throws -> RoutedStream {
         let savedServers = credentials.map { [UsenetProviderServer(legacy: $0)] } ?? []
-        let owner = captureNativeOwner()
+        let owner = captureNativeOwner().forUsenet()
         guard let resolved = try await resolveRouted(nzbURLs: nzbURLs, servers: servers,
                                                      savedServers: savedServers,
                                                      waitForNode: waitForNode,
-                                                     ownerIsCurrent: owner.isCurrent) else {
+                                                     owner: owner, ownerIsCurrent: owner.isCurrent) else {
             throw ResolveError.unavailable
         }
         return resolved
+    }
+
+    @MainActor private static var providerRevision = UUID()
+
+    @MainActor static func providersChanged() {
+        providerRevision = UUID()
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        VortxNativeServer.protectedSession?.invalidateOwner()
+        #endif
     }
 
     struct NativeOwner: Sendable {
@@ -237,6 +278,28 @@ enum UsenetLocalResolver {
         /// Which check no longer holds ("credential", "profile" or "playback_context"), nil while current.
         /// Fixed labels only, for diagnostics; `isCurrent` is false exactly when this is non-nil.
         let failedCheck: @Sendable () async -> String?
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        fileprivate var admission: ProtectedNzbSession.Admission?
+        fileprivate var providerFence: ProtectedNzbControl.Current?
+        #endif
+        fileprivate var providers: UUID?
+
+        func forUsenet() -> Self {
+            guard let providers else { return self }
+            let failure: @Sendable () async -> String? = {
+                if let stale = await failedCheck() { return stale }
+                #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+                if providerFence?() == false { return "provider_revision" }
+                #endif
+                return await UsenetLocalResolver.providerRevision == providers ? nil : "provider_revision"
+            }
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            return Self(credential: credential, isCurrent: { await failure() == nil },
+                        failedCheck: failure, admission: admission)
+            #else
+            return Self(credential: credential, isCurrent: { await failure() == nil }, failedCheck: failure)
+            #endif
+        }
 
         func validate() async throws {
             guard !Task.isCancelled, await isCurrent(), !Task.isCancelled else { throw CancellationError() }
@@ -257,7 +320,7 @@ enum UsenetLocalResolver {
         let credential = CredentialScopeRegistry.shared.capture()
         let failure = nativeOwnerFailure(capture: credential)
         let coherent = CredentialScopeRegistry.shared.isCurrent(credential)
-        return NativeOwner(credential: credential,
+        let captured = NativeOwner(credential: credential,
                            isCurrent: {
                                guard coherent else { return false }
                                return await failure() == nil
@@ -265,7 +328,48 @@ enum UsenetLocalResolver {
                            failedCheck: {
                                guard coherent else { return "credential" }
                                return await failure()
-                           })
+                           }, providers: providerRevision)
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        var owner = captured
+        owner.providerFence = VortxNativeServer.protectedSession?.providerFence()
+        if coherent, let session = VortxNativeServer.protectedSession,
+           let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
+           let witness = CoreBridge.shared.captureNativePlaybackReadCapability(.capture(core: CoreBridge.shared)) {
+            // Negative worker fence only. Keep the initiating actor's full playback
+            // owner checks before admission and whenever a result is published.
+            owner.admission = session.capture {
+                CredentialScopeRegistry.shared.isCurrent(credential)
+                    && LegacyWatchOwnership.applicationEpochIsCurrent(epoch) && witness.isCurrent()
+            }
+        }
+        return owner
+        #else
+        return captured
+        #endif
+    }
+
+    static var usesProtectedControl: Bool {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        return VortxNativeServer.protectedSession != nil
+        #else
+        return false
+        #endif
+    }
+
+    private static func channel(for owner: NativeOwner?, wait: Bool,
+                                deadline: ContinuousClock.Instant) async throws -> UsenetNodeClient.Channel {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if let session = VortxNativeServer.protectedSession {
+            guard let owner, let admission = owner.admission else { throw ResolveError.unavailable }
+            try await owner.validate()
+            let binding = try await session.binding(for: admission)
+            try await owner.validate()
+            return .native(binding)
+        }
+        #endif
+        let endpoint = if wait { try await waitForLocalEndpoint(until: deadline) } else { StremioServer.usenetEndpoint }
+        guard let endpoint else { throw ResolveError.unavailable }
+        return .legacy(endpoint)
     }
 
     /// Add-on route first, then the saved servers in the user's priority order as ONE create each.
@@ -273,12 +377,14 @@ enum UsenetLocalResolver {
     /// `savedServers` must be the caller's ONE-TIME snapshot (captured before any await), never re-read
     /// from the Keychain inside this function.
     static func resolveRouted(nzbURLs: [String], servers: [String],
-                              savedServers: [UsenetProviderServer] = [],
+                              savedServers: [UsenetProviderServer]? = [],
                               waitForNode: Bool = false,
                               excluding: Set<DebridUsenetRoute> = [],
                               selection: UsenetNodeClient.Selection = .init(),
                               onAttempt: @escaping @Sendable (DebridUsenetRoute, String, Int) -> Void = { _, _, _ in },
+                              routeTimeout: TimeInterval = requestTimeout,
                               releaseMemory: UsenetReleaseMemory = .shared,
+                              owner: NativeOwner? = nil,
                               ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> RoutedStream? {
         #if VORTX_NO_EMBEDDED_SERVER
         throw ResolveError.unavailable
@@ -288,33 +394,75 @@ enum UsenetLocalResolver {
             return (scheme == "http" || scheme == "https") && url.host?.isEmpty == false
                 && url.user == nil && url.password == nil
         }
-        let addonServers = UsenetStreamValidation.nntpServers(servers)
-        let savedServerURLs = UsenetStreamValidation.nntpServers(
-            savedServers.filter { $0.enabled && $0.isValid }.map(\.nntpServerURL))
-        let attempts = UsenetRoutingPolicy.localAttempts(addonServers: addonServers,
-                                                         savedServers: savedServerURLs,
+        let addon = providers(servers)
+        let enabled = (savedServers ?? []).filter(\.enabled)
+        let restricted = enabled.contains { $0.usage != .unmetered }
+        let saved = providers(enabled.filter(\.canConnect).map(\.nntpServerURL), preservingOrdinals: restricted)
+        let representable = enabled.count <= UsenetNodeClient.providerLimit && enabled.allSatisfy(\.canConnect) && saved.complete
+        let complete = savedServers != nil && !restricted && representable && addon.complete
+            && (!excluding.contains(.addonNNTP) || servers.isEmpty)
+            && (!excluding.contains(.savedNNTP) || enabled.isEmpty)
+        let ordinary = !restricted && enabled.count <= UsenetNodeClient.providerLimit
+        var attempts = UsenetRoutingPolicy.localAttempts(addonServers: addon.usable,
+                                                         savedServers: ordinary ? saved.usable : [],
                                                          excluding: excluding)
-        guard !validNZBs.isEmpty, !attempts.isEmpty else { throw ResolveError.unavailable }
-        let endpoint = if waitForNode { try await waitForLocalEndpoint() } else { StremioServer.usenetEndpoint }
-        guard let endpoint else { throw ResolveError.unavailable }
+        // Eligibility addresses every enabled account in its original position,
+        // including duplicates. Never send a subset or an unlabelled retry.
+        if restricted, usesProtectedControl, representable, !excluding.contains(.savedNNTP),
+           enabled.contains(where: { $0.usage == .unmetered }) {
+            attempts.append(.init(route: .savedNNTP, servers: saved.usable))
+        }
+        guard !validNZBs.isEmpty, let first = attempts.first, routeTimeout.isFinite, routeTimeout > 0 else { throw ResolveError.unavailable }
+        let generation = releaseMemory.engineGeneration
+        let allowance = Duration.seconds(min(requestTimeout, routeTimeout))
+        // Initial listener readiness and the owner binding belong to the first permitted route,
+        // which can be saved-only. Subsequent attempts reuse the channel.
+        let firstStart = ContinuousClock.now
+        let channel = try await channel(for: owner, wait: waitForNode, deadline: firstStart.advanced(by: allowance))
+        let playbackOwner = owner?.isCurrent ?? ownerIsCurrent
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = requestTimeout
         configuration.timeoutIntervalForResource = requestTimeout
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let lastFailure = LastFailure()
         let releases = ReleaseReports()
         let hearRelease: @Sendable (UsenetNodeClient.ReleaseReport) -> Void = { releases.heard($0) }
 
+        let requireTimely: @Sendable (UsenetNodeClient.CreatedStream, ContinuousClock.Instant) throws -> Void = { stream, deadline in
+            guard !Task.isCancelled, ContinuousClock.now < deadline else {
+                stream.lease?.close()
+                try Task.checkCancellation()
+                if usesProtectedControl { throw UsenetNodeClient.ClientError.nativeUnavailable }
+                throw URLError(.timedOut)
+            }
+        }
         // This is the same serial/cancellation policy exercised by the injected transport regression test.
-        guard let (route, created) = try await UsenetRoutingPolicy.firstSuccessful(attempts, create: { attempt in
-            let started = Date()
-            releases.begin()
-            func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
+        guard let (route, (created, deadline)) = try await UsenetRoutingPolicy.firstSuccessful(attempts, terminal: { error in
+            // A channel refusal is final even when another local provider exists.
+            usesProtectedControl && (error as? UsenetNodeClient.ClientError) == .nativeUnavailable
+        }, create: { attempt in
+            // A different route gets its own allowance. Selector retries on this route share it.
+            let started = attempt.route == first.route ? firstStart : ContinuousClock.now
+            let deadline = started.advanced(by: allowance)
+            func elapsed() -> Int {
+                let parts = started.duration(to: .now).components
+                return Int(parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000)
+            }
             func create(_ chosen: UsenetNodeClient.Selection) async throws -> UsenetNodeClient.CreatedStream {
-                try await UsenetNodeClient.createStream(
-                    endpoint: endpoint, nzbURLs: validNZBs, servers: attempt.servers, session: session, timeout: requestTimeout,
-                    selection: chosen, onRelease: hearRelease, ownerIsCurrent: ownerIsCurrent
+                releases.begin()
+                return try await UsenetNodeClient.createStream(
+                    channel: channel, addon: attempt.route == .addonNNTP, nzbURLs: validNZBs,
+                    servers: attempt.servers,
+                    savedEligibility: restricted && attempt.route == .savedNNTP ? enabled.map { $0.usage.rawValue } : nil,
+                    session: session, timeout: requestTimeout, routeDeadline: deadline,
+                    selection: chosen, onRelease: hearRelease,
+                    segmentHealth: .init(enabled: {
+                        RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: false)
+                    }, warn: { count in
+                        DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count)")
+                    }, warnBytes: { count, bytes in
+                        DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count), selected gap bytes=\(bytes)")
+                    }), complete: complete, ownerIsCurrent: playbackOwner
                 )
             }
             do {
@@ -339,20 +487,38 @@ enum UsenetLocalResolver {
                     result = retried
                 }
                 onAttempt(attempt.route, "ready", elapsed())
+                try requireTimely(result, deadline)
                 releases.finish()
-                return result
+                return (result, deadline)
             } catch {
                 let reason = UsenetNodeClient.failureReason(error)
-                lastFailure.record(reason)
                 onAttempt(attempt.route, reason, elapsed())
-                releases.finish()
+                releases.finish(failure: reason)
                 throw error
             }
         }) else {
-            rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: false, memory: releaseMemory)
-            throw ResolveError.attemptsFailed(lastFailure.reason ?? "resolver_error")
+            let reasons = releases.failures
+            let reports = releases.attempts
+            let post = reports.first.flatMap { $0?.postHash }
+            let covered = complete && reasons.count == attempts.count && reports.count == attempts.count
+                && !reasons.contains(where: { UsenetLocalFailure(reason: $0) == .providerTimeout })
+                && post != nil && reports.allSatisfy { $0?.postHash == post }
+            let allMissing = covered && reasons.allSatisfy { $0 == "http_502_missing_on_every_provider" }
+            if allMissing {
+                rememberRelease(nzbURLs: validNZBs, attempts: reports, opened: false, memory: releaseMemory, generation: generation)
+            }
+            // The last backup cannot turn an earlier refusal or an unclassified
+            // error into consent. A mixed result never means missing everywhere.
+            let reason = reasons.first(where: UsenetLocalFailure.isIndexerRefusal)
+                ?? reasons.first(where: { !UsenetLocalFailure.cloudCanRecover($0) })
+                ?? reasons.last(where: { UsenetLocalFailure(reason: $0) != .missingOnEveryProvider })
+                ?? (allMissing ? "http_502_missing_on_every_provider" : "provider_coverage_incomplete")
+            throw ResolveError.attemptsFailed(reason, complete: covered)
         }
-        rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory)
+        try await created.lease?.validateOwner()
+        try requireTimely(created, deadline)
+        rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory, generation: generation)
+        try requireTimely(created, deadline)
         return RoutedStream(url: created.url, route: route, nativeLease: created.lease)
         #endif
     }
@@ -388,7 +554,12 @@ enum UsenetLocalResolver {
             guard let base = StremioServer.usenetEndpoint?.base else { return false }
             return await UsenetReleaseOutcomes.forget(base: base)
         }
-        let retire: @Sendable () -> Void = { UsenetNodeClient.OperationLease.retireAll() }
+        let retire: @Sendable () -> Void = {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            VortxNativeServer.protectedSession?.invalidateOwner()
+            #endif
+            UsenetNodeClient.OperationLease.retireAll()
+        }
         let settle: @Sendable () async -> Void = { await UsenetNodeClient.OperationLease.settleCancels() }
         UsenetReleaseMemory.installOperationRetirement(retire: retire, settle: settle)
         #endif
@@ -396,13 +567,15 @@ enum UsenetLocalResolver {
 
     /// An explicit tap waits briefly for the selected local engine to publish its endpoint.
     /// It never starts a different runtime or forwards credentials to the custom remote server.
-    private static func waitForLocalEndpoint() async throws -> UsenetNodeClient.Endpoint? {
+    private static func waitForLocalEndpoint(until deadline: ContinuousClock.Instant) async throws -> UsenetNodeClient.Endpoint? {
         for _ in 0..<15 {
             if let endpoint = StremioServer.usenetEndpoint { return endpoint }
             try Task.checkCancellation()
-            try await Task.sleep(for: .milliseconds(100))
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(until: min(deadline, ContinuousClock.now.advanced(by: .milliseconds(100))), clock: .continuous)
         }
         try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         return StremioServer.usenetEndpoint
     }
 }
@@ -432,6 +605,7 @@ struct UsenetProviderView: View {
 
     @State private var isAdding = false
     @State private var editingID: String?
+    @State private var usage: UsenetProviderServer.AutomaticUse = .unmetered
     @State private var confirmingDeleteID: String?
 
     // Editor form state (used by both Add and Edit).
@@ -441,11 +615,11 @@ struct UsenetProviderView: View {
     @State private var username = ""
     @State private var password = ""
     @State private var maxConnText = "10"
-    @State private var useSSL = true
 
     @State private var statusMessage: String?
     @State private var isError = false
     @State private var rememberedReleases = 0
+    @State private var forgetOrigin: (@Sendable () -> Bool)?
 
     var body: some View {
         ScrollView {
@@ -492,7 +666,7 @@ struct UsenetProviderView: View {
                 if !CredentialScopeRegistry.shared.isCurrent(ownerCapture) { boundaryReset() }
             }
         }
-        .onDisappear { password = ""; pendingUndo = nil }
+        .onDisappear { password = ""; pendingUndo = nil; forgetOrigin = nil }
     }
 
     // MARK: Remembered releases
@@ -509,16 +683,27 @@ struct UsenetProviderView: View {
     #endif
 
     private var rememberedReleasesSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.md) {
+        let origin = ownerCapture, authorise = forgetOrigin
+        return VStack(alignment: .leading, spacing: Theme.Space.md) {
             Text(Self.rememberedReleasesNote)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textTertiary)
             Button("Forget remembered releases") {
-                UsenetReleaseMemory.shared.forgetAll()
-                Self.forgetEngineReleases()
+                guard CredentialScopeRegistry.shared.isCurrent(origin) else { boundaryReset(); return }
+                if UsenetLocalResolver.usesProtectedControl {
+                    guard authorise?() == true else {
+                        fail("Playback settings changed. Reopen this screen to forget remembered releases.")
+                        return
+                    }
+                    UsenetReleaseMemory.shared.forgetPendingDiskConfirmation()
+                    statusMessage = "Device marks cleared. Stored server history still needs confirmation."
+                } else {
+                    UsenetReleaseMemory.shared.forgetAll()
+                    Self.forgetEngineReleases()
+                    statusMessage = "Remembered releases forgotten."
+                }
                 rememberedReleases = UsenetReleaseMemory.shared.recordCount
                 isError = false
-                statusMessage = "Remembered releases forgotten."
             }
             .buttonStyle(ChipButtonStyle(selected: false))
             .disabled(rememberedReleases == 0 && !Self.engineMayRemember)
@@ -531,7 +716,7 @@ struct UsenetProviderView: View {
         #if VORTX_NO_EMBEDDED_SERVER
         return false
         #else
-        return StremioServer.usenetEndpoint != nil
+        return UsenetLocalResolver.usesProtectedControl || StremioServer.usenetEndpoint != nil
         #endif
     }
 
@@ -541,8 +726,9 @@ struct UsenetProviderView: View {
         #if !VORTX_NO_EMBEDDED_SERVER
         guard let base = StremioServer.usenetEndpoint?.base else { return }
         let memory = UsenetReleaseMemory.shared
+        let generation = memory.engineGeneration
         Task.detached(priority: .utility) {
-            _ = await UsenetReleaseOutcomes.forgetOnEngine(base: base, memory: memory)
+            _ = await UsenetReleaseOutcomes.forgetOnEngine(base: base, memory: memory, generation: generation)
         }
         #endif
     }
@@ -554,9 +740,19 @@ struct UsenetProviderView: View {
             ForEach(Array(servers.enumerated()), id: \.element.id) { index, server in
                 serverCard(server, index: index)
             }
-            Text("Enabled servers are used top to bottom. The first one is your main server; the rest are fallbacks.")
+            Text("Primaries are tried first. List order sets priority within each group.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textTertiary)
+            if servers.contains(where: { $0.enabled && $0.usage == .backup }) {
+                if !servers.contains(where: { $0.enabled && $0.useSSL && $0.usage == .unmetered && storedPasswordIDs.contains($0.id) }) {
+                    Text("Backups are paused. Enable an unmetered primary with a secure login.")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.danger)
+                }
+                Text("Playback engines without backup support pause all saved servers while a backup is enabled. Add-on servers work separately.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+            }
         }
     }
 
@@ -579,6 +775,20 @@ struct UsenetProviderView: View {
                         .tint(Theme.Palette.accent)
                         .labelsHidden()
                 }
+            }
+            if server.usage == .backup {
+                Text("Backup · confirmed missing articles only")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            } else if server.usage != .unmetered {
+                Text(server.usage == .metered ? "Metered · automatic use paused" : "Blocked · automatic use paused")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
+            if !server.useSSL {
+                Text("Login paused. Edit this server to use its secure port.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textSecondary)
             }
             if editingID != server.id {
                 HStack(spacing: Theme.Space.md) {
@@ -632,7 +842,7 @@ struct UsenetProviderView: View {
                     #endif
 
                 fieldLabel("Password")
-                SecureField((editingID.map { storedPasswordIDs.contains($0) } ?? false)
+                SecureField(canKeepStoredPassword
                             ? "Saved - leave blank to keep" : "Your provider password", text: $password)
                     .font(.system(size: 15, design: .monospaced))
                     #if os(iOS)
@@ -646,6 +856,21 @@ struct UsenetProviderView: View {
             .vortxSettingsCard()
 
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Picker("Server use", selection: $usage) {
+                    Text("Unmetered primary").tag(UsenetProviderServer.AutomaticUse.unmetered)
+                    Text("Backup when missing").tag(UsenetProviderServer.AutomaticUse.backup)
+                    Text("Metered").tag(UsenetProviderServer.AutomaticUse.metered)
+                    Text("Blocked").tag(UsenetProviderServer.AutomaticUse.blocked)
+                }
+                if usage == .backup {
+                    Text("Choose an unmetered account. A backup is used only after every primary confirms the same article is missing. Timeouts and login errors never trigger it.")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                }
+                Text("This device skips metered and blocked servers. Playback engines that cannot enforce an enabled restriction pause all saved servers.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+
                 fieldLabel("Port")
                 TextField("563", text: $portText)
                     .font(.system(size: 15, design: .monospaced))
@@ -660,11 +885,7 @@ struct UsenetProviderView: View {
                     .keyboardType(.numberPad)
                     #endif
 
-                Toggle("Use SSL", isOn: $useSSL)
-                    .tint(Theme.Palette.accent)
-                    .onValueChange(of: useSSL) { applySSLDefaultPort($0) }
-
-                Text("Most providers use SSL on port 563, or plain NNTP on port 119. Keep connections at or below your provider's limit.")
+                Text("Logins are encrypted. Most providers use port 563. Check your provider’s secure port before saving.")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textTertiary)
             }
@@ -697,6 +918,15 @@ struct UsenetProviderView: View {
             return
         }
         let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        forgetOrigin = nil
+        if let session = VortxNativeServer.protectedSession, let epoch = LegacyWatchOwnership.captureApplicationEpoch() {
+            let origin = ownerCapture
+            forgetOrigin = session.captureForget {
+                CredentialScopeRegistry.shared.isCurrent(origin) && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+            }
+        }
+        #endif
         rememberedReleases = UsenetReleaseMemory.shared.recordCount
         storedPasswordIDs = Set(stored.filter { !$0.password.isEmpty }.map(\.id))
         servers = stored.map { var redacted = $0; redacted.password = ""; return redacted }
@@ -708,10 +938,13 @@ struct UsenetProviderView: View {
     /// server with no stored secret must carry a non-empty entered password (enforced in `canSaveEditor`).
     private func persist() -> Bool {
         guard CredentialScopeRegistry.shared.isCurrent(ownerCapture) else { boundaryReset(); return false }
-        let storedPasswords = Dictionary((UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []).map { ($0.id, $0.password) }, uniquingKeysWith: { first, _ in first })
+        let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []
         let merged = servers.map { server in
             var full = server
-            if full.password.isEmpty { full.password = storedPasswords[server.id] ?? "" }
+            if full.password.isEmpty, let old = stored.first(where: { $0.id == server.id }),
+               old.canKeepPassword(host: server.host, port: server.port, username: server.username) {
+                full.password = old.password
+            }
             return full
         }
         let ok = UsenetProviderStore.save(UsenetProviderServerList(servers: merged), ownerCapture: ownerCapture)
@@ -729,34 +962,40 @@ struct UsenetProviderView: View {
         closeEditor()
         isAdding = true
         name = ""; host = ""; username = ""; password = ""
-        portText = "563"; maxConnText = "10"; useSSL = true
+        portText = "563"; maxConnText = "10"
     }
 
     private func beginEdit(_ server: UsenetProviderServer) {
         pendingUndo = nil
         closeEditor()
         editingID = server.id
+        usage = server.usage
         name = server.name
         host = server.host
-        portText = String(server.port)
+        portText = String(server.suggestedSecurePort)
         username = server.username
         maxConnText = String(server.maxConnections)
-        useSSL = server.useSSL
         password = "" // never prefill the stored secret; blank keeps it
     }
 
     private func closeEditor() {
         password = ""
+        usage = .unmetered
         isAdding = false
         editingID = nil
         confirmingDeleteID = nil
     }
 
+    private var canKeepStoredPassword: Bool {
+        guard let id = editingID, storedPasswordIDs.contains(id), let port = Int(portText),
+              let old = servers.first(where: { $0.id == id }) else { return false }
+        return old.canKeepPassword(host: host, port: port, username: username)
+    }
+
     private var canSaveEditor: Bool {
-        let hasStoredPassword = editingID.map { storedPasswordIDs.contains($0) } ?? false
         return UsenetProviderConfiguration.isBareHost(host)
             && !username.isEmpty
-            && (!password.isEmpty || hasStoredPassword)
+            && (!password.isEmpty || canKeepStoredPassword)
             && (Int(portText).map { (1...65535).contains($0) } ?? false)
             && (Int(maxConnText).map { (1...100).contains($0) } ?? false)
     }
@@ -772,7 +1011,7 @@ struct UsenetProviderView: View {
         if let id = editingID, let index = servers.firstIndex(where: { $0.id == id }) {
             // Blank password keeps exactly THIS server's stored password; id, position and enabled state
             // are preserved so the stable identity (and priority slot) survive the edit.
-            guard structural, !password.isEmpty || storedPasswordIDs.contains(id) else {
+            guard structural, !password.isEmpty || canKeepStoredPassword else {
                 fail("Fill in the host, username, and password.")
                 return
             }
@@ -783,7 +1022,8 @@ struct UsenetProviderView: View {
             edited.username = username
             if !password.isEmpty { edited.password = password }
             edited.maxConnections = maxConns
-            edited.useSSL = useSSL
+            edited.useSSL = true
+            edited.usage = usage
             servers[index] = edited
             if persist() {
                 closeEditor()
@@ -795,9 +1035,10 @@ struct UsenetProviderView: View {
                 fail("Fill in the host, username, and password.")
                 return
             }
-            let added = UsenetProviderServer(name: name.isEmpty ? trimmedHost : name, host: trimmedHost,
+            var added = UsenetProviderServer(name: name.isEmpty ? trimmedHost : name, host: trimmedHost,
                                              port: port, username: username, password: password,
-                                             maxConnections: maxConns, useSSL: useSSL, enabled: true)
+                                             maxConnections: maxConns, useSSL: true, enabled: true)
+            added.usage = usage
             servers.append(added)
             if persist() {
                 closeEditor()
@@ -853,13 +1094,6 @@ struct UsenetProviderView: View {
         }
     }
 
-    private func applySSLDefaultPort(_ ssl: Bool) {
-        // Only auto-nudge the port when it still holds the other mode's canonical default, so a custom port
-        // is never overwritten.
-        if ssl, portText == "119" { portText = "563" }
-        if !ssl, portText == "563" { portText = "119" }
-    }
-
     private func statusOk(_ message: String) {
         isError = false
         statusMessage = message
@@ -875,6 +1109,7 @@ struct UsenetProviderView: View {
         storedPasswordIDs = []
         pendingUndo = nil
         password = ""
+        usage = .unmetered
         isAdding = false
         editingID = nil
         ownerCapture = CredentialScopeRegistry.shared.capture()

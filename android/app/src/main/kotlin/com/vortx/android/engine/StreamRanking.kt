@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.ResolvedPin
@@ -74,7 +75,10 @@ object StreamRanking {
 
     /// What this device remembers about a usenet row, null for any other row or a release it never tried.
     fun releaseVerdict(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): UsenetReleaseMemory.Verdict? =
-        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)
+        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)?.takeUnless {
+            // A saved-only lookup may have answered a different row sharing this link.
+            it == UsenetReleaseMemory.Verdict.DEAD && s.usenetServers.isNotEmpty()
+        }
 
     /// The row labels for what this device remembers about a usenet release.
     const val RELEASE_DEAD_LABEL = "Unavailable"
@@ -518,8 +522,9 @@ object StreamRanking {
 
     /// A short resolution tag for the quality badge ("4K" / "1080p" / …), or "Other" when the resolution
     /// can't be determined. Mirrors Apple `qualityLabel`.
-    fun qualityLabel(source: StreamSource): String {
-        val t = qualityText(source)
+    fun qualityLabel(source: StreamSource): String = qualityLabel(qualityText(source))
+
+    private fun qualityLabel(t: String): String {
         explicitResolution(t)?.let { r ->
             if (r >= 4000) return if (implausibleForResolution(t)) "Other" else "4K"
             return "${r}p"
@@ -531,8 +536,9 @@ object StreamRanking {
     /// The flavour tags WITHOUT the resolution label (Remux · HDR · Atmos · HEVC · Cached, plus a junk
     /// class when the name reads as a low-quality release), for the source row's detail line. Mirrors Apple
     /// `flavorTags`.
-    fun flavorTags(source: StreamSource): List<String> {
-        val t = qualityText(source)
+    fun flavorTags(source: StreamSource): List<String> = flavorTags(source, qualityText(source))
+
+    private fun flavorTags(source: StreamSource, t: String): List<String> {
         val tags = mutableListOf<String>()
         if (t.contains("remux")) tags += "Remux"
         else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
@@ -596,6 +602,52 @@ object StreamRanking {
         return null
     }
 
+    // A provider's file hint is never an observed transfer length. Do not parse a
+    // bitrate, a neighbouring variant, or a season/episode size conflict as a file.
+    private val advertisedSize = Regex(
+        """(?<![\p{L}\d.,+\-])(\d{1,12}(?:\.\d{1,6})?)\s*(GiB|MiB|GB|MB)(?![\p{L}\d]|\s*(?:/|per\s))""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val advertisedRange = Regex(
+        """\d\s*(?:[GM]i?B\s*)?(?:\p{Pd}|[~/−]|to|or)\s*\d{1,12}(?:\.\d{1,6})?\s*[GM]i?B\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun downloadSizeHint(source: StreamSource): String {
+        if (source.isMediaServer) return "Download unavailable"
+        if (source.isYouTubeTrailer || (!source.isTorrent && source.url?.let(DownloadManager::isHLSPlaylistURL) == true))
+            return "Size unknown"
+        source.videoSize?.let { bytes ->
+            if (bytes <= 0) return "Size unknown"
+            val unit = when {
+                bytes >= 1_000_000_000 -> 1_000_000_000L to "GB"
+                bytes >= 1_000_000 -> 1_000_000L to "MB"
+                bytes >= 1_000 -> 1_000L to "KB"
+                else -> 1L to "B"
+            }
+            val amount = bytes.toBigDecimal().divide(unit.first.toBigDecimal(), 2, java.math.RoundingMode.HALF_UP)
+            return "Est. " + amount.stripTrailingZeros().toPlainString() + " " + unit.second
+        }
+        val fields = listOfNotNull(source.title, source.description, source.quality, source.filename).distinct()
+        if (fields.any(advertisedRange::containsMatchIn)) return "Size unknown"
+        val candidates = fields.flatMap { field ->
+            advertisedSize.findAll(field).map { match ->
+                val amount = match.groupValues[1].toBigDecimal()
+                val unit = when (match.groupValues[2].lowercase()) {
+                    "gib" -> "GiB"
+                    "mib" -> "MiB"
+                    "gb" -> "GB"
+                    else -> "MB"
+                }
+                val scale = when (unit) { "GiB" -> 1L shl 30; "MiB" -> 1L shl 20; "GB" -> 1_000_000_000L; else -> 1_000_000L }
+                if (amount.signum() <= 0 || amount * scale.toBigDecimal() > Long.MAX_VALUE.toBigDecimal()) return@map null
+                amount.stripTrailingZeros().toPlainString() + " " + unit
+            }
+        }.distinct()
+        return candidates.singleOrNull()?.let { "Est. $it" } ?: "Size unknown"
+    }
+
     /// Everything a switcher row should say: the resolution label plus the flavor tags, and the file size
     /// when advertised. Mirrors Apple `sourceDetail`.
     fun sourceDetail(
@@ -632,7 +684,9 @@ object StreamRanking {
         if (prefs.typeOrder.firstOrNull() == sourceType(source, t)) why += "your preferred source type"
         prefs.preferTerms.firstOrNull { t.contains(it) }?.let { why += "preferred: $it" }
         if (prefs.avoidBehavior == "rank") {
-            if (prefs.keywordsAreRegex) {
+            if (!prefs.useAddonOrder && prefs.patterns.matches(t)) {
+                why += "ranked down by your imported list"
+            } else if (prefs.keywordsAreRegex) {
                 prefs.excludeRegex?.let { if (it.containsMatchIn(t)) why += "ranked down" }
             } else {
                 prefs.excludeTerms.firstOrNull { t.contains(it) }?.let { why += "ranked down: $it" }
@@ -641,18 +695,43 @@ object StreamRanking {
         return if (why.isEmpty()) null else why.joinToString(" · ")
     }
 
-    /// The pills and the facts line one source row shows, read from a single [flavorTags] call. Seeders
-    /// come from the display-only [displaySeeders] reading and show for torrents only; the viewer's audio
-    /// languages lead the advertised language codes, in the viewer's order. Display only: ranking never reads it.
+    /** Preserve the shared v1 corpus's capped readings. Live lists only report exact counts. */
     fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
-        SourceRowFacts.from(
-            tags = flavorTags(source),
-            qualityLabel = qualityLabel(source),
+        rowFacts(source, prefs, exact = false)
+
+    internal fun badgeFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
+        rowFacts(source, prefs, exact = true)
+
+    private fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot, exact: Boolean): SourceRowFacts {
+        val text = qualityText(source)
+        val tags = flavorTags(source, text)
+        return SourceRowFacts.from(
+            tags = tags,
+            qualityLabel = qualityLabel(text),
             size = sizeText(source),
-            seeders = if (source.isTorrent) displaySeeders(source) else null,
+            seeders = swarmCount(source, tags, exact),
             languageCodes = audioLanguageCodes(source),
             viewerLanguages = prefs.audioLanguages,
         )
+    }
+
+    /** Only a raw torrent can advertise a swarm. A resolved or mixed transport is insufficient.
+     * Read the whole integer token once. The sorting parser can truncate fractions and cap overflow. */
+    private fun swarmCount(source: StreamSource, tags: List<String>, exact: Boolean): Int? {
+        if ("Cached" in tags || !SourceRowFacts.rawSwarm(source)) return null
+        // An unnamed stream repeats its description as its title. Never splice a label in one
+        // field to unrelated digits in another or read a grouped/fractional number as a prefix.
+        val labelled = re("""(?:👤[:\s]*|(?<![a-z0-9])seed(?:er)?s?\s*:\s*)([0-9]+)(?=$|\s|[|/,])(?![\s,/]+[0-9])""")
+        val paired = re(DISPLAY_SEEDERS)
+        val fields = listOfNotNull(source.title, source.description, source.filename, source.quality).distinct()
+        val reports = fields.asSequence().flatMap { field ->
+            val text = cleanedText(listOf(field))
+            labelled.findAll(text) + paired.findAll(text)
+        }
+        val digits = reports.singleOrNull()?.groupValues?.get(1) ?: return null
+        val count = digits.toIntOrNull()?.takeIf { it > 0 } ?: return null
+        return if (exact) count.takeIf { it <= 1_000_000 } else count.coerceAtMost(1_000_000)
+    }
 
     /// The audio language codes a row shows, read the way [languageScore] reads audio: only in the technical
     /// tags after the year or resolution, so a title word ("The English Patient") is not a language, and
@@ -661,6 +740,19 @@ object StreamRanking {
     private fun audioLanguageCodes(source: StreamSource): List<String> {
         val tags = streamTechnicalTags(source)
         return langTokens.keys.filter { claimsAudioLanguage(tags, it) }.sorted()
+    }
+
+    /** A badge can list possible languages. An automatic change needs a single unambiguous audio tag. */
+    internal fun continuityLanguage(source: StreamSource): String? {
+        val text = qualityText(source)
+        if (boundedMatch(text, """(?:multi|hard|soft)?[ ._-]?sub(?:s|bed|titles?|titling)?|cc|sdh|captions?|vostfr|korsub|legendado""") ||
+            text.contains("中字") || text.contains("字幕")) return null
+        val tags = streamTechnicalTags(source)
+        return langTokens.keys.singleOrNull { code ->
+            langTokens.getValue(code).any { token ->
+                token !in subtitleContextTokens && token.any(Char::isLetter) && boundedMatch(tags, token)
+            }
+        }
     }
 
     /// "1 seeder", "1,402 seeders": en-US grouping on every device so all platforms print the same text.
@@ -757,9 +849,8 @@ object StreamRanking {
             best[label] = sc to s
         }
         return best.map { entry ->
-            val size = sourceDetail(entry.value.second).second
-            val label = if (size != null) "${entry.key}  ·  $size" else entry.key
-            label to entry.value.second
+            val selected = entry.value.second
+            (entry.key + "  ·  " + downloadSizeHint(selected)) to selected
         }
             .sortedByDescending { score(it.second) }
             .take(8)
@@ -798,6 +889,17 @@ object StreamRanking {
     /// Whether a source plays instantly (debrid-cached / direct), parsing the quality text for the caller.
     /// Mirrors Apple `isCachedSource`.
     fun isCachedSource(s: StreamSource): Boolean = isCached(s, qualityText(s))
+
+    /** Read this exact occurrence without consulting or populating the host's text cache. */
+    internal fun comparisonTokens(source: StreamSource): Pair<String, Boolean> {
+        val text = cleanedText(listOf(source.title, source.description, source.quality, source.filename))
+        val grade = qualityLabel(text)
+        val tags = flavorTags(source, text)
+        val allowed = listOf("Remux", "BluRay", "WEB", "DV", "HDR10+", "HDR10", "HDR", "Atmos", "HEVC", "AV1", "H.264")
+        val tokens = mutableListOf(if (grade == "4K") "2160p" else grade)
+        for (tag in allowed) if (tag in tags) tokens += if (tag == "WEB") "WEB-DL" else tag
+        return tokens.joinToString(" ") to isCached(source, text)
+    }
 
     /// A raw torrent that would play peer to peer: no add-on link, and not marked cached by the viewer's debrid
     /// service (a confirmed-cached hash resolves through debrid at play time). Cached and uncached debrid
@@ -881,6 +983,7 @@ object StreamRanking {
         // sink the score in computeScore. On a Kids profile the Avoid words always DROP (a parental hide
         // tool), whatever avoidBehavior says.
         val avoidRanks = prefs.avoidBehavior == "rank" && !kids
+        if (!avoidRanks && prefs.patterns.matches(text)) return false
         if (prefs.keywordsAreRegex) {
             if (!avoidRanks) prefs.excludeRegex?.let { if (it.containsMatchIn(text)) return false }
             prefs.includeRegex?.let { if (!it.containsMatchIn(text)) return false }
@@ -920,7 +1023,7 @@ object StreamRanking {
             val gb = if (sizeGB(text) > 0) sizeGB(text) else sizeMB(text) / 1024
             if (gb > 0 && gb > prefs.maxFileSizeGB) return false // unknown-size sources pass
         }
-        return true
+        return !prefs.limits.active || prefs.limits.admits(s)
     }
 
     /// Explicit-content blocklist for Kids profiles, matched as bounded tokens. Mirrors Apple
@@ -981,6 +1084,7 @@ object StreamRanking {
     /// Whether the stream text matches the viewer's Avoid (Hide / exclude) terms, honoring regex vs
     /// substring mode. Used only by the "rank" Avoid path. Mirrors Apple `avoidMatches`.
     private fun avoidMatches(text: String, prefs: SourcePrefsSnapshot): Boolean {
+        if (prefs.patterns.matches(text)) return true
         if (prefs.keywordsAreRegex) {
             return prefs.excludeRegex?.containsMatchIn(text) ?: false
         }
@@ -1131,7 +1235,9 @@ object StreamRanking {
     /// The score for [source] under [prefs]. Memoized by (stream id + preference fingerprint) so two
     /// different snapshots never share a cached score, mirroring Apple's per-preference cache invalidation.
     fun score(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): Int {
-        val key = source.id + "\u0000" + prefs.cacheTag
+        // Add-ons may reuse a handle for a changed title. Never reuse a demotion after a list match changes.
+        val demoted = prefs.patterns.active && prefs.avoidBehavior == "rank" && prefs.patterns.matches(qualityText(source))
+        val key = source.id + "\u0000" + prefs.cacheTag + if (demoted) "|imported" else ""
         scoreCache[key]?.let { return it }
         val value = computeScore(source, prefs)
         if (scoreCache.size > 32_768) scoreCache.clear()
@@ -1257,7 +1363,7 @@ object StreamRanking {
     // ---- Text parsing ----
 
     private val regexCache = ConcurrentHashMap<String, Regex>()
-    private val textCache = ConcurrentHashMap<String, String>()
+    private val textCache = ConcurrentHashMap<List<String?>, String>()
 
     private fun re(pattern: String): Regex = regexCache.getOrPut(pattern) {
         runCatching { Regex(pattern) }.getOrElse { Regex(Regex.escape(pattern)) }
@@ -1276,13 +1382,13 @@ object StreamRanking {
 
     /// The stream's quality text: name + description + quality + filename, lowercased, with the variation
     /// selector + container extensions stripped and add-on template blobs removed BEFORE any token is
-    /// parsed. Mirrors Apple `qualityText` (name + description + behaviorHints.filename); memoized per stream
-    /// id. The [StreamSource.filename] (behaviorHints.filename) carries the real release tags many
-    /// debrid/torrent add-ons put there, so it is folded in exactly as Apple does.
+    /// parsed. Mirrors Apple `qualityText` (name + description + behaviorHints.filename). Two installed
+    /// add-ons can share a handle but disagree about the tracks, so cache only by the actual text.
+    /// [StreamSource.filename] carries the real release tags many debrid/torrent add-ons put there.
     private fun qualityText(source: StreamSource): String {
-        val key = source.id
+        val key = listOf(source.title, source.description, source.quality, source.filename)
         textCache[key]?.let { return it }
-        val text = cleanedText(listOf(source.title, source.description, source.quality, source.filename))
+        val text = cleanedText(key)
         if (textCache.size > 32_768) textCache.clear()
         textCache[key] = text
         return text

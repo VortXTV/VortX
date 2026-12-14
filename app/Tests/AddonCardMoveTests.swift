@@ -1,0 +1,275 @@
+// Run with bash scripts/test-addon-card-moves.sh. No engine or network.
+import Foundation
+
+struct CoreDescriptor {
+    let transportUrl: String
+    let name = "Same title"
+    var disabled = false
+}
+
+enum VortXSyncManager {
+    @MainActor static var applied: [String] = []
+    @MainActor static func orderedByApplied<T>(_ rows: [T], url: (T) -> String) -> [T] {
+        ProfileAddonPreferencesPolicy.sorted(rows, order: applied, key: url)
+    }
+}
+
+typealias PlaybackMutationTarget = UUID
+typealias UserProfile = ProfileStore.Profile
+enum VortxNativeError: Error { case invalidSnapshot }
+final class CredentialScopeRegistry {
+    static let shared = CredentialScopeRegistry()
+    var onValidate: (() -> Void)?
+    func isCurrent(_ token: UUID) -> Bool {
+        let hook = onValidate
+        onValidate = nil
+        hook?()
+        return true
+    }
+}
+
+// Only the storage and queue are synthetic. Admission, bucket choice and wire action are production.
+final class VortxNativeCoreFacade: @unchecked Sendable {
+    struct Scope: Equatable { var ownerProfileID = "" }
+    struct Session { var scope = Scope() }
+    struct RegistryBinding: Equatable { let scope: Scope; let profileID: String; let generation: UUID }
+    let lock = NSRecursiveLock()
+    var session = Session()
+    var values: [String: VortxJSON] = [:]
+    var addonInventories: [String: [VortxJSON]] = [:]
+    var registryGeneration = UUID()
+    var resourceRegistryValid = true
+    var checkpointReopenRequired = false
+    var closed = false
+    var pendingProfileTransitions = 0
+    var writes: [([String], UUID)] = []
+    var beforeFIFO: (() -> Void)?
+    func profileSnapshot() -> (state: VortxJSON, generation: UUID)? {
+        values["native_state"].map { ($0, registryGeneration) }
+    }
+    func string(_ value: VortxJSON?) -> String? { if case .string(let text) = value { return text }; return nil }
+    func fail(_ code: String) -> Bool { false }
+    func enqueueMutation(type: String, raw: String, admission: (@Sendable () throws -> Bool)? = nil) -> Bool {
+        beforeFIFO?()
+        beforeFIFO = nil
+        if let admission, (try? admission()) != true { return false }
+        let action = try! JSONDecoder().decode(VortxJSON.self, from: Data(raw.utf8))
+        precondition(action["type"] == .string("reorder_addons"))
+        writes.append((try! action["transportUrls"]!.decode([String].self), UUID(uuidString: string(action["profileId"])!)!))
+        return true
+    }
+    func acknowledge(_ profile: UserProfile, account: String, addons: String, rows: [CoreDescriptor],
+                     kids: Bool = false, conflictingSlot: Bool = false) {
+        let id = profile.id.uuidString
+        if profile.isOwner { session.scope.ownerProfileID = id }
+        var mode: [String: VortxJSON] = ["kind": .string(account)]
+        if account == "shared" { mode["value"] = .string(session.scope.ownerProfileID) }
+        if account == "own" { mode["value"] = .string("fixture-viewer") }
+        let record: VortxJSON = .object(["owner": .bool(profile.isOwner), "deleted": .bool(false),
+            "account": .object(mode), "addons": .string(addons), "parental": .object(["kids": .bool(kids)])])
+        var state: [String: VortxJSON] = ["activeProfileId": .string(id),
+            "roster": .object(["profiles": .object([id: record])])]
+        if conflictingSlot {
+            let slot: VortxJSON = .object(["account": .object(["kind": .string("pending_own")]),
+                                           "revision": .integer(0), "transactionId": .null])
+            state["nativeSync"] = .object(["accountSlots": .object([id: .object(["activeBinding": slot])])])
+        }
+        values["native_state"] = .object(state)
+        addonInventories[addons == "share_primary" ? session.scope.ownerProfileID : id] =
+            rows.map { .object(["transportUrl": .string($0.transportUrl)]) }
+        registryGeneration = UUID()
+    }
+}
+
+@MainActor final class CoreBridge {
+    struct NativeNavigationTarget { let generation: UUID }
+    static let shared = CoreBridge()
+    let nativeFacadeStorage: VortxNativeCoreFacade? = VortxNativeCoreFacade()
+    var nativeFacade: VortxNativeCoreFacade? { nativeFacadeStorage }
+    let nativeFacadeLock = NSLock()
+    let nativeCredentialCapture: UUID? = UUID()
+    var enginePublicationBlocked = false
+    var writes: [([String], UUID)] { nativeFacade!.writes }
+    var session = UUID()
+    var generation = UUID()
+    var available = true
+    var restoring = false
+    var addonsForManagement: [CoreDescriptor] = []
+    func captureNativePlaybackTarget() -> PlaybackMutationTarget { session }
+    func nativePlaybackTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { available && !restoring && session == target }
+    func captureNativeNavigationTarget() -> NativeNavigationTarget? {
+        available ? NativeNavigationTarget(generation: generation) : nil
+    }
+    func nativeNavigationTargetIsCurrent(_ target: NativeNavigationTarget) -> Bool { generation == target.generation }
+}
+
+@MainActor final class ProfileStore {
+    struct Profile {
+        let id: UUID
+        var isOwner = false
+        var usesOwnAccount = false
+        var isKids = false
+        var addonPreferences: ProfileAddonPreferences?
+    }
+    static let shared = ProfileStore()
+    var active: Profile? = Profile(id: UUID(), isOwner: true)
+    var activeID: UUID? { active?.id }
+    var needsPicker = false
+    var updates: [Profile] = []
+    func addonPreferences(for profile: Profile) -> ProfileAddonPreferences {
+        profile.addonPreferences ?? .init(disabledAddonURLsOverride: ["off"])
+    }
+    func effectiveAddonRanking(for profile: Profile) -> ProfileAddonRanking {
+        .init(sourceTypeOrder: ["direct"], useAddonOrder: true)
+    }
+    func update(_ profile: Profile) { updates.append(profile) }
+}
+
+@main enum AddonCardMoveTests {
+    @MainActor static func main() throws {
+        let core = CoreBridge.shared, profiles = ProfileStore.shared, facade = core.nativeFacade!
+        let a = "https://fixture.invalid/Config,A/manifest.json"
+        let b = "https://fixture.invalid/config,A/manifest.json"
+        let c = "https://other.invalid/manifest.json"
+        let main = profiles.active!
+        let secondary = ProfileStore.Profile(id: UUID())
+        let installed = [CoreDescriptor(transportUrl: a), CoreDescriptor(transportUrl: b, disabled: true),
+                         CoreDescriptor(transportUrl: c)]
+        core.addonsForManagement = installed
+        facade.acknowledge(main, account: "local_only", addons: "own", rows: installed)
+        var revision = 0
+        func capture() -> AddonCardOrder { AddonCardOrder(core: core, profiles: profiles, revision: revision) }
+        func press(_ order: AddonCardOrder, _ index: Int, _ delta: Int, signedIn: Bool = true) {
+            order.move(at: index, by: delta, core: core, profiles: profiles, revision: revision, signedIn: signedIn)
+        }
+        let cards = capture()
+        precondition(cards.canMove && cards.rows.count == 3 && Set(cards.rows.map(\.id)).count == 3)
+        precondition(cards.rows[1].addon.disabled)
+        press(cards, 0, -1)
+        press(cards, 2, 1)
+        press(cards, 1, 2)
+        press(cards, -1, 1)
+        press(cards, 1, 1, signedIn: false)
+        precondition(core.writes.isEmpty && profiles.updates.isEmpty)
+        press(cards, 1, -1)
+        precondition(core.writes.count == 1 && core.writes[0].0 == [b, a, c] && core.writes[0].1 == main.id)
+
+        // A later account or inherited profile never receives the outgoing card action.
+        profiles.active = secondary
+        press(cards, 1, 1)
+        profiles.active = main
+        core.generation = UUID()
+        press(cards, 1, 1)
+        let account = capture()
+        core.session = UUID()
+        press(account, 1, 1)
+        let owned = capture()
+        profiles.active?.isOwner = false
+        press(owned, 1, 1)
+        profiles.active = secondary
+        facade.acknowledge(secondary, account: "shared", addons: "share_primary", rows: installed)
+        let shared = capture()
+        profiles.needsPicker = true
+        precondition(!capture().canMove)
+        press(shared, 1, 1)
+        profiles.needsPicker = false
+        profiles.active?.isKids = true
+        precondition(!capture().canMove)
+        press(shared, 1, 1)
+        profiles.active?.isKids = false
+        core.available = false
+        precondition(!capture().canMove)
+        press(shared, 1, 1)
+        core.available = true
+        core.restoring = true
+        precondition(!capture().canMove, "Wait for an admitted mutation target before offering Move")
+        press(shared, 1, 1)
+        core.restoring = false
+        precondition(core.writes.count == 1 && profiles.updates.isEmpty)
+
+        // A remote update can arrive before the published wake counter catches up.
+        VortXSyncManager.applied = [c, b, a]
+        press(shared, 1, 1)
+        let remote = capture()
+        precondition(remote.rows.map(\.addon.transportUrl) == [c, b, a])
+        precondition(remote.rows[2].id == cards.rows[0].id)
+        VortXSyncManager.applied = []
+        revision += 1
+        press(shared, 1, 1)
+        VortXSyncManager.applied = [c, b, a]
+        press(remote, 1, 1)
+        let refreshed = capture()
+        core.addonsForManagement[1] = CoreDescriptor(transportUrl: "https://replacement.invalid/manifest.json")
+        press(refreshed, 1, 1)
+        core.addonsForManagement = installed
+        precondition(core.writes.count == 1 && profiles.updates.isEmpty)
+        press(capture(), 1, 1)
+        precondition(profiles.updates.count == 1 && profiles.updates[0].id == secondary.id)
+        let prefs = profiles.updates[0].addonPreferences
+        precondition(prefs?.rankingOverride?.addonOrder == [c, a, b])
+        precondition(prefs?.rankingOverride?.sourceTypeOrder == ["direct"] && prefs?.disabledAddonURLsOverride == ["off"])
+
+        // An own-account viewer may still use Main's installations. Never reorder Main for them.
+        let personal = ProfileStore.Profile(id: UUID(), usesOwnAccount: true)
+        profiles.active = personal
+        facade.acknowledge(personal, account: "own", addons: "share_primary", rows: installed)
+        precondition(!capture().canMove, "An independent account can still share Main's add-ons")
+        press(capture(), 1, 1)
+        facade.acknowledge(personal, account: "pending_own", addons: "own", rows: installed)
+        precondition(!capture().canMove)
+        facade.acknowledge(personal, account: "own", addons: "own", rows: installed, conflictingSlot: true)
+        precondition(!capture().canMove)
+        facade.acknowledge(personal, account: "own", addons: "own", rows: installed, kids: true)
+        precondition(!capture().canMove)
+        facade.acknowledge(personal, account: "own", addons: "own", rows: installed)
+        facade.resourceRegistryValid = false
+        precondition(!capture().canMove)
+        facade.resourceRegistryValid = true
+        facade.pendingProfileTransitions = 1
+        precondition(!capture().canMove)
+        facade.pendingProfileTransitions = 0
+        let previous = capture()
+        precondition(previous.canMove)
+        facade.acknowledge(personal, account: "own", addons: "share_primary", rows: installed)
+        press(previous, 1, 1)
+        facade.acknowledge(personal, account: "own", addons: "own", rows: installed)
+        press(previous, 1, 1) // Same restored binding, older generation.
+        let stale = capture()
+        facade.acknowledge(personal, account: "own", addons: "own", rows: installed.reversed())
+        press(stale, 1, 1)
+        precondition(!capture().canMove, "Management cards have not caught up with native inventory")
+        facade.acknowledge(personal, account: "own", addons: "own", rows: installed)
+        CredentialScopeRegistry.shared.onValidate = {
+            facade.acknowledge(personal, account: "own", addons: "share_primary", rows: installed)
+        }
+        press(capture(), 1, 1) // New binding between card validation and enqueue.
+        precondition(CredentialScopeRegistry.shared.onValidate == nil)
+        facade.acknowledge(personal, account: "own", addons: "own", rows: installed)
+        facade.beforeFIFO = { facade.registryGeneration = UUID() }
+        press(capture(), 1, 1)
+        precondition(facade.beforeFIFO == nil && core.writes.count == 1 && profiles.updates.count == 1)
+        press(capture(), 1, 1)
+        precondition(core.writes.count == 2 && core.writes.last?.0 == [c, a, b] && core.writes.last?.1 == personal.id)
+        profiles.active = main
+        facade.acknowledge(main, account: "local_only", addons: "share_primary", rows: installed)
+        press(capture(), 1, 1)
+        precondition(core.writes.count == 3 && core.writes.last?.1 == main.id)
+
+        for invalid in [a, "https://FIXTURE.invalid/Config,A/manifest.json", "  "] {
+            core.addonsForManagement = installed + [CoreDescriptor(transportUrl: invalid)]
+            facade.acknowledge(main, account: "local_only", addons: "own", rows: core.addonsForManagement)
+            let duplicate = capture()
+            precondition(!duplicate.canMove && Set(duplicate.rows.map(\.id)).count == 4)
+            press(duplicate, 2, 1)
+        }
+        core.addonsForManagement = [installed[0]]
+        precondition(!capture().canMove && core.writes.count == 3 && profiles.updates.count == 1)
+        let source = try String(contentsOfFile: "app/SourcesShared/AddonsView.swift", encoding: .utf8)
+        for token in ["ForEach(cards.rows)", ".contextMenu", ".accessibilityActions", "Label(\"Move Up\"",
+                      "Label(\"Move Down\"", "cards.move(at:", "AddonReorderMove.upEnabled(",
+                      "AddonReorderMove.downEnabled(", ".onMove(perform: move)", "focused = result.focus"] {
+            precondition(source.contains(token), "Missing card or existing editor wiring: \(token)")
+        }
+        print("Installed add-on card order, duplicate handling, live owner, remote reorder and existing controls passed")
+    }
+}

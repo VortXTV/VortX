@@ -1,0 +1,760 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+import { Storage, seedOwned, session } from "./auth-adoption.fixtures.mjs";
+
+// Real HTML player, menu, profile selection and authority checks. Only the native shell and video device are absent.
+registerHooks({ resolve(name, context, next) {
+  if (/\/player\.ts/.test(context.parentURL ?? "") && ["./desktop", "./nativePlayer"].includes(name)) {
+    return { url: "data:text/javascript,export const nativePlaybackOwned=()=>false,releaseNative=()=>{}", shortCircuit: true };
+  }
+  if (name === "hls.js" && globalThis.TestAnimationHls) {
+    return { url: "data:text/javascript,export default globalThis.TestAnimationHls#" + realm, shortCircuit: true };
+  }
+  return next(name, context);
+} });
+let realm = 0;
+const rateKeys = () => [...localStorage.values].filter(([key]) => key.startsWith("vortx.web.playback-rate."));
+async function fixture(t, account) {
+  const timers = new Map();
+  let id = 0;
+  globalThis.HTMLElement = class extends EventTarget {};
+  const dom = createFakeDom({ Base: HTMLElement, createElement: tag => tag === "video" ? media() : undefined });
+  function media() {
+    return Object.assign(new dom.FakeElement("video"), {
+      duration: NaN, currentTime: 0, videoWidth: 1280, videoHeight: 720, readyState: 4,
+      ended: false, paused: true, muted: false, volume: 1, playbackRate: 1, textTracks: [], buffered: { length: 0 },
+      play() { this.paused = false; this.dispatchEvent(new FakeEvent("play")); return Promise.resolve(); },
+      pause() { this.paused = true; }, load() {}, canPlayType() { return ""; },
+    });
+  }
+  Object.assign(globalThis, {
+    document: dom.document, localStorage: new Storage(), sessionStorage: new Storage(),
+    window: Object.assign(new EventTarget(), {
+      setTimeout(fn, ms) { timers.set(++id, { fn, ms }); return id; }, clearTimeout(i) { timers.delete(i); },
+    }),
+    fetch() { throw Error("unexpected network"); },
+  });
+  document.documentElement.style = { setProperty() {}, removeProperty() {} };
+  const host = document.createElement("div");
+  host.id = "player";
+  host.className = "hidden";
+  document.body.appendChild(host);
+  const query = "?auth-fixture=speed-" + (++realm);
+  if (account) seedOwned(session(account));
+  const auth = await import("./vault.ts" + query);
+  auth.startSessionAuthority();
+  localStorage.setItem("vortx.web.profiles.v1", JSON.stringify(["first", "second"].map(id => ({ id, name: id, look: {} }))));
+  localStorage.setItem("vortx.web.activeProfile.v1", "first");
+  const profiles = await import("./profiles.ts" + query);
+  const player = await import("./player.ts" + query);
+  const store = await import("./store.ts" + query);
+  const { mountControls, hidePlayerControls } = await import("./playerControls.ts" + query);
+  t.after(() => player.close());
+  const find = selector => host.querySelector(selector);
+  const video = () => find("video");
+  const open = () => {
+    if (find("#pl-menu-settings").hidden) find("#pl-settings-btn").click();
+    return find("#pl-menu-settings");
+  };
+  const button = value => open().querySelector('[data-action="player-speed"][data-value="' + value + '"]');
+  const choose = value => {
+    const control = button(value);
+    assert.ok(control && !control.disabled, "enabled speed control " + value);
+    control.focus();
+    control.click();
+  };
+  const play = async (episode, duration = 1500, options = {}) => {
+    await player.play("https://media.invalid/a", "Test", {
+      item: { id: "series", type: "series", resumeId: episode, name: "Test" }, ...options,
+    });
+    const v = video();
+    v.duration = duration;
+    v.dispatchEvent(new FakeEvent("loadedmetadata"));
+    return v;
+  };
+  const hold = () => {
+    find("#pl-stage").dispatchEvent(new FakeEvent("pointerdown", { button: 0, pointerId: 4, bubbles: true, isPrimary: true }));
+    const job = [...timers.values()].find(t => t.ms === 450);
+    assert.ok(job);
+    job.fn();
+  };
+  const closeMenu = () => {
+    if (!find("#pl-menu-settings").hidden) find("#pl-settings-btn").click();
+    find("#pl-stage").focus();
+  };
+  const { captionEditor } = await import("./captionStyle.ts" + query);
+  return { choose, button, play, video, open, profiles, player, find, store, hold, closeMenu, host, mountControls, hidePlayerControls, timers, captionEditor };
+}
+
+test("normal speed starts at 1, custom controls keep focus and enforce 0.05 steps inside 0.5–2", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play("E1");
+  assert.equal(video.playbackRate, 1);
+  ui.choose("faster");
+  assert.equal(video.playbackRate, 1.05);
+  assert.equal(document.activeElement, ui.button("faster"));
+  assert.match(ui.open().textContent, /1\.05×/);
+  assert.equal(ui.button("remember").getAttribute("role"), "menuitemcheckbox");
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
+  ui.choose("slower");
+  ui.choose("0.5");
+  assert.ok(ui.button("slower").disabled);
+  ui.choose("2");
+  assert.ok(ui.button("faster").disabled);
+  ui.choose("slower");
+  assert.equal(video.playbackRate, 1.95);
+  ui.choose("faster");
+  assert.ok(document.activeElement.isConnected && !document.activeElement.disabled, "the upper bound keeps usable focus");
+  assert.equal(rateKeys().length, 0);
+  assert.equal((await ui.play("E2")).playbackRate, 1, "unsaved changes last one play");
+});
+
+test("remembered normal speed reaches Next, brackets and reset, never a temporary hold or an external rate", async t => {
+  const ui = await fixture(t);
+  let started;
+  const video = await ui.play("E1", 1500, { onNextEpisode() { started = ui.play("E2"); } });
+  const backup = ui.store.exportBackup();
+  ui.choose("1.25");
+  ui.choose("faster");
+  ui.choose("remember");
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "true");
+  assert.equal(ui.store.exportBackup(), backup);
+  assert.equal(rateKeys().length, 1);
+  const saved = rateKeys();
+  ui.closeMenu();
+  ui.hold();
+  assert.equal(video.playbackRate, 2);
+  video.dispatchEvent(new FakeEvent("ratechange"));
+  assert.deepEqual(rateKeys(), saved);
+  window.dispatchEvent(new Event("blur"));
+  assert.equal(video.playbackRate, 1.3);
+  video.playbackRate = 1.6;
+  video.dispatchEvent(new FakeEvent("ratechange"));
+  assert.match(ui.open().textContent, /1\.6×/);
+  assert.deepEqual(rateKeys(), saved);
+  ui.closeMenu();
+  document.body.dispatchEvent(keydown("]", { code: "BracketRight" }));
+  assert.equal(video.playbackRate, 1.75);
+  video.ended = true;
+  video.dispatchEvent(new FakeEvent("ended"));
+  assert.equal((await started).playbackRate, 1.75);
+  ui.choose("reset");
+  assert.equal(ui.video().playbackRate, 1);
+  assert.equal(rateKeys().length, 0);
+  assert.equal((await ui.play("E3")).playbackRate, 1);
+});
+
+test("unsaved speed follows one source rebuild and a retired menu cannot save it", async t => {
+  const ui = await fixture(t);
+  const first = await ui.play("E1", 1500, { fallbacks: ["https://media.invalid/a", "https://media.invalid/b"] });
+  ui.choose("slower");
+  const old = ui.button("remember");
+  first.dispatchEvent(new FakeEvent("error"));
+  const current = ui.video();
+  assert.notEqual(current, first);
+  current.duration = 1500;
+  current.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.equal(current.playbackRate, 0.95);
+  old.click();
+  assert.equal(rateKeys().length, 0);
+  assert.equal((await ui.play("E2")).playbackRate, 1);
+});
+
+test("another profile and an A to B to A switch never retarget an old editor", async t => {
+  const ui = await fixture(t, "account-first");
+  const first = await ui.play("E1");
+  ui.choose("1.5");
+  ui.choose("remember");
+  const stale = ui.button("reset"), saved = rateKeys();
+  assert.doesNotMatch(JSON.stringify(saved), /account-first|second/);
+  ui.profiles.setActiveProfile("second");
+  ui.profiles.setActiveProfile("first");
+  stale.click();
+  ui.button("1.75")?.click();
+  assert.deepEqual(rateKeys(), saved);
+  assert.equal(first.playbackRate, 1);
+  ui.profiles.setActiveProfile("second");
+  assert.equal((await ui.play("E2")).playbackRate, 1);
+  ui.choose("0.75");
+  ui.choose("remember");
+  ui.profiles.setActiveProfile("first");
+  assert.equal((await ui.play("E3")).playbackRate, 1.5);
+  ui.choose("remember");
+  assert.equal(ui.video().playbackRate, 1.5, "opting out preserves the current speed");
+  assert.equal((await ui.play("E4")).playbackRate, 1);
+});
+
+test("a guest editor cannot save or recall across a tab sign-in before a storage event", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const reset = ui.button("reset");
+  const before = rateKeys();
+  seedOwned(session("another"));
+  sessionStorage.values.clear();
+  reset.click();
+  assert.deepEqual(rateKeys(), before);
+  assert.equal((await ui.play("E2")).playbackRate, 1);
+  assert.ok(ui.button("remember").disabled);
+});
+
+test("unknown and live durations and a finite HLS live window never inherit saved speed", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.75");
+  ui.choose("remember");
+  const saved = rateKeys();
+  const v = await ui.play("live", NaN);
+  assert.equal(v.playbackRate, 1);
+  v.duration = Infinity;
+  v.dispatchEvent(new FakeEvent("durationchange"));
+  assert.ok(ui.button("faster").disabled);
+  ui.closeMenu();
+  document.body.dispatchEvent(keydown("]", { code: "BracketRight" }));
+  assert.equal(v.playbackRate, 1);
+  v.duration = 400;
+  v.dispatchEvent(new FakeEvent("durationchange"));
+  assert.equal(v.playbackRate, 1.75);
+  v.duration = Infinity;
+  v.dispatchEvent(new FakeEvent("durationchange"));
+  assert.equal(v.playbackRate, 1);
+  ui.player.close();
+  const media = document.createElement("video");
+  ui.host.appendChild(media);
+  const controller = ui.mountControls(ui.host, media, { title: "Live", skipStep: 10, onSelectSubtitle() {} });
+  controller.setHls({ latestLevelDetails: { live: true } });
+  media.duration = 450;
+  media.dispatchEvent(new FakeEvent("loadedmetadata"));
+  assert.equal(media.playbackRate, 1);
+  assert.ok(ui.button("faster").disabled);
+  assert.deepEqual(rateKeys(), saved);
+  controller.dispose();
+});
+
+for (const kind of ["throw", "ignore", "clamp"]) {
+  test("an unsupported rate must report the actual speed and leave saved settings intact on " + kind, async t => {
+    const ui = await fixture(t);
+    const v = await ui.play("E1");
+    ui.choose("1.25");
+    ui.choose("remember");
+    const before = rateKeys();
+    let actual = 1.25;
+    Object.defineProperty(v, "playbackRate", {
+      get() { return actual; },
+      set(value) {
+        if (value === 1.25) actual = value;
+        else if (kind === "throw") throw Error("unsupported");
+        else if (kind === "clamp") actual = 1.1;
+      },
+    });
+    ui.choose("1.75");
+    assert.equal(actual, 1.25);
+    assert.deepEqual(rateKeys(), before);
+    assert.match(ui.open().textContent, /unavailable/i);
+    assert.equal(ui.button("1.25").getAttribute("aria-checked"), "true");
+    ui.closeMenu();
+    ui.hold();
+    assert.ok(ui.find("#pl-rate").hidden);
+    assert.equal(actual, 1.25);
+  });
+}
+
+test("a finite channel never adopts VOD speed, while a new episode confirms the rate at first playback", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.75");
+  ui.choose("remember");
+  const channel = await ui.play("channel", 120, { item: { id: "station", type: "TV", name: "Live" } });
+  assert.equal(channel.playbackRate, 1);
+  assert.ok(ui.button("faster").disabled);
+  const episode = await ui.play("E2");
+  assert.equal(episode.playbackRate, 1.75);
+  episode.playbackRate = 1; // a browser reset between durationchange and the first frame
+  episode.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(episode.playbackRate, 1.75);
+  episode.playbackRate = 1.1;
+  episode.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(episode.playbackRate, 1.1, "ordinary resume does not fight external controls");
+});
+
+test("a changed viewer during the preference read blocks the old rate and its editor", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.75");
+  ui.choose("remember");
+  const before = rateKeys();
+  localStorage.fault = (op, key) => {
+    if (op === "get" && key === before[0][0]) localStorage.values.set("vortx.web.activeProfile.v1", "second");
+  };
+  const v = await ui.play("E2");
+  assert.equal(v.playbackRate, 1);
+  assert.ok(ui.button("remember").disabled);
+  localStorage.fault = undefined;
+  localStorage.values.set("vortx.web.activeProfile.v1", "first");
+  ui.button("reset").click();
+  assert.deepEqual(rateKeys(), before);
+});
+
+test("one observed silent viewer change retires both speed and caption editors through A to B to A", async t => {
+  const ui = await fixture(t);
+  const v = await ui.play("E1");
+  ui.choose("1.5");
+  ui.choose("remember");
+  const stale = ui.button("reset");
+  const captions = ui.captionEditor();
+  const before = rateKeys();
+  localStorage.values.set("vortx.web.activeProfile.v1", "second");
+  assert.ok(ui.captionEditor().current());
+  localStorage.values.set("vortx.web.activeProfile.v1", "first");
+  assert.equal(captions.current(), false);
+  stale.click();
+  assert.deepEqual(rateKeys(), before);
+  assert.equal(v.playbackRate, 1);
+  assert.ok(ui.button("remember").disabled);
+});
+
+test("a fixed profile id in a different account or native binding cannot borrow a speed", async t => {
+  const a = await fixture(t, "account-a");
+  await a.play("E1");
+  a.choose("1.75");
+  a.choose("remember");
+  const [key, value] = rateKeys()[0];
+  a.player.close();
+  const b = await fixture(t, "account-b");
+  localStorage.values.set(key, value);
+  assert.equal((await b.play("E2")).playbackRate, 1);
+  const select = binding => {
+    const profile = { id: "first", name: "Viewer", binding, look: {} };
+    b.profiles.setNativeProfiles("account.account-b", [profile]);
+    b.store.setNativeAccountProjection({ scope: "account.account-b", profiles: [profile], watchRemovalsByProfile: {}, continueByProfile: {} });
+  };
+  select("original");
+  await b.play("E3");
+  b.choose("1.25");
+  b.choose("remember");
+  select("new");
+  assert.equal((await b.play("E4")).playbackRate, 1);
+  select("original");
+  assert.equal((await b.play("E5")).playbackRate, 1.25);
+});
+
+test("malformed preferences and a denied save never manufacture a chosen speed", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.75");
+  ui.choose("remember");
+  const [key] = rateKeys()[0];
+  for (const value of ["1.01", "3", "1e0", "NaN", "<script>"]) {
+    localStorage.values.set(key, value);
+    assert.equal((await ui.play("E2")).playbackRate, 1);
+    assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
+    assert.doesNotMatch(ui.open().innerHTML, /<script>/);
+  }
+  localStorage.fault = (op, name) => { if (op === "before-set" && name === key) throw Error("full"); };
+  ui.choose("remember");
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
+  assert.match(ui.open().textContent, /could not save/i);
+});
+
+test("pausing or choosing normal speed during a hold cannot leave it active or persist its rate", async t => {
+  const ui = await fixture(t);
+  const v = await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const saved = rateKeys();
+  ui.closeMenu();
+  ui.hold();
+  v.paused = true;
+  v.dispatchEvent(new FakeEvent("pause"));
+  assert.equal(v.playbackRate, 1.25);
+  assert.deepEqual(rateKeys(), saved);
+  await v.play();
+  ui.hold();
+  document.body.dispatchEvent(keydown("]", { code: "BracketRight" }));
+  assert.equal(v.playbackRate, 1.5);
+  assert.ok(ui.find("#pl-rate").hidden);
+  assert.equal((await ui.play("E2")).playbackRate, 1.5);
+});
+
+test("a refused hold release falls back to normal and cannot replace the remembered rate", async t => {
+  const ui = await fixture(t);
+  const v = await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const saved = rateKeys();
+  ui.closeMenu();
+  ui.hold();
+  let rate = v.playbackRate;
+  Object.defineProperty(v, "playbackRate", { get: () => rate, set(value) {
+    if (value === 1.25) throw Error("no longer supported");
+    rate = value;
+  } });
+  window.dispatchEvent(new Event("blur"));
+  assert.equal(v.playbackRate, 1);
+  assert.match(ui.open().textContent, /unavailable/i);
+  assert.deepEqual(rateKeys(), saved);
+  assert.equal((await ui.play("E2")).playbackRate, 1.25);
+});
+
+test("a profile change during a preference write check refuses the edit", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const before = rateKeys();
+  localStorage.fault = (op, key) => {
+    if (op === "get" && key === before[0][0]) localStorage.values.set("vortx.web.activeProfile.v1", "second");
+  };
+  ui.choose("reset");
+  assert.deepEqual(rateKeys(), before);
+  assert.ok(ui.button("remember").disabled);
+});
+
+test("an open live menu withdraws a retired profile's remember state without changing live playback", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const live = await ui.play("Live", Infinity);
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "true");
+  ui.profiles.setActiveProfile("second");
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
+  assert.ok(ui.button("remember").disabled);
+  assert.equal(live.playbackRate, 1);
+});
+
+const storage = key => window.dispatchEvent(Object.assign(new Event("storage"), { key, storageArea: localStorage }));
+const activeKey = "vortx.web.activeProfile.v1";
+
+test("cross-tab active A to B to A retires the open speed and caption controls immediately", async t => {
+  const ui = await fixture(t);
+  const v = await ui.play("E1");
+  ui.choose("1.75");
+  ui.choose("remember");
+  const saved = rateKeys(), stale = ui.button("reset"), caption = ui.captionEditor();
+  storage("unrelated");
+  assert.equal(v.playbackRate, 1.75);
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "true");
+  localStorage.values.set(activeKey, "second");
+  storage(activeKey);
+  assert.equal(v.playbackRate, 1);
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
+  assert.ok(ui.button("remember").disabled);
+  localStorage.values.set(activeKey, "first");
+  storage(activeKey);
+  stale.click();
+  ui.button("1.5").click();
+  assert.equal(caption.current(), false);
+  assert.equal(v.playbackRate, 1);
+  assert.deepEqual(rateKeys(), saved);
+  assert.equal((await ui.play("E2")).playbackRate, 1.75);
+});
+
+for (const key of [activeKey + ".account.account-a", "vortx.web.profiles.v1", null]) {
+  test("delayed cross-tab change ends a hold even if the same selection is back: " + key, async t => {
+    const ui = await fixture(t);
+    const v = await ui.play("E1");
+    ui.choose("1.75");
+    ui.choose("remember");
+    const saved = rateKeys();
+    ui.closeMenu();
+    ui.hold();
+    assert.equal(v.playbackRate, 2);
+    storage(key);
+    assert.equal(v.playbackRate, 1);
+    assert.ok(ui.find("#pl-rate").hidden);
+    window.dispatchEvent(new Event("blur"));
+    assert.equal(v.playbackRate, 1);
+    assert.deepEqual(rateKeys(), saved);
+  });
+}
+
+test("a live menu withdraws remembered state on a cross-tab change and close removes its listener", async t => {
+  const ui = await fixture(t);
+  const listeners = new Set();
+  const add = window.addEventListener.bind(window), remove = window.removeEventListener.bind(window);
+  window.addEventListener = (type, fn, ...rest) => {
+    if (type === "storage") listeners.add(fn);
+    add(type, fn, ...rest);
+  };
+  window.removeEventListener = (type, fn, ...rest) => {
+    if (type === "storage") listeners.delete(fn);
+    remove(type, fn, ...rest);
+  };
+  await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const live = await ui.play("live", Infinity);
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "true");
+  storage(activeKey);
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
+  assert.equal(live.playbackRate, 1);
+  ui.player.close();
+  assert.equal(listeners.size, 0);
+});
+
+test("the explicit schedule hint blocks a finite media speed independently of the progress item type", async t => {
+  const ui = await fixture(t);
+  await ui.play("E1");
+  ui.choose("1.5");
+  ui.choose("remember");
+  const v = await ui.play("E2", 7200, { live: true });
+  assert.ok(ui.button("faster").disabled);
+  assert.equal(v.playbackRate, 1);
+  assert.equal((await ui.play("E3")).playbackRate, 1.5);
+});
+
+test("a playing source drops its applied rate before a delayed storage event", async t => {
+  const ui = await fixture(t);
+  const v = await ui.play("E1");
+  ui.choose("1.75");
+  ui.choose("remember");
+  localStorage.values.set(activeKey, "second");
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+  assert.equal(v.playbackRate, 1);
+  assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
+  assert.ok(ui.button("remember").disabled);
+});
+
+test("H holds the configured speed only for an active picture and never saves the temporary rate", async t => {
+  const ui = await fixture(t);
+  const video = await ui.play("E1");
+  ui.choose("1.25");
+  ui.choose("remember");
+  const saved = rateKeys();
+  const press = (init = {}, target = ui.find("#pl-stage")) => {
+    const event = keydown("h", init);
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  const release = (key, code) => document.body.dispatchEvent(new FakeEvent("keyup", { key, code, bubbles: true }));
+  assert.equal(press(), false, "open menu");
+  ui.closeMenu();
+  for (const flag of ["repeat", "isComposing", "metaKey", "altKey", "ctrlKey", "shiftKey"]) {
+    assert.equal(press({ [flag]: true }), false, flag);
+  }
+  for (const target of [ui.find("#pl-play"), ui.find("#pl-vol"), ui.find("#pl-subfile")]) {
+    assert.ok(target);
+    assert.equal(press({}, target), false);
+  }
+  assert.equal(press(), true);
+  assert.equal(video.playbackRate, 2);
+  assert.equal(ui.find("#pl-rate").hidden, false);
+  press({ repeat: true });
+  release("x");
+  assert.equal(video.playbackRate, 2);
+  release("H");
+  assert.equal(video.playbackRate, 1.25);
+  assert.equal(ui.find("#pl-rate").hidden, true);
+  assert.deepEqual(rateKeys(), saved);
+  assert.equal(press({ code: "KeyJ" }), true);
+  release("d", "KeyH");
+  release("h", "KeyK");
+  assert.equal(video.playbackRate, 2, "unrelated physical keys cannot release a remapped H");
+  release("j", "KeyJ");
+  assert.equal(video.playbackRate, 1.25, "the original key releases even after a layout change");
+  assert.equal(press({ code: "" }), true);
+  release("x", "KeyH");
+  assert.equal(video.playbackRate, 2);
+  release("H", "KeyJ");
+  assert.equal(video.playbackRate, 1.25, "missing physical identity falls back to the logical key");
+  for (const interrupt of [
+    () => window.dispatchEvent(new Event("blur")),
+    () => window.dispatchEvent(new Event("pagehide")),
+    () => document.dispatchEvent(new FakeEvent("visibilitychange")),
+    () => video.dispatchEvent(new FakeEvent("pause")),
+    () => video.dispatchEvent(new FakeEvent("emptied")),
+    () => ui.find("#pl-subs-btn").click(),
+  ]) {
+    assert.equal(press(), true);
+    interrupt();
+    assert.equal(video.playbackRate, 1.25);
+    assert.equal(press({ repeat: true }), false);
+  }
+  ui.find("#pl-subs-btn").click();
+  video.paused = true;
+  assert.equal(press(), false);
+  video.paused = false;
+  assert.equal(press(), true);
+  const live = await ui.play("E2", 120, { live: true });
+  assert.equal(video.playbackRate, 1.25);
+  assert.equal(press(), false);
+  assert.equal(live.playbackRate, 1);
+  assert.deepEqual(rateKeys(), saved);
+});
+
+test("only current live playback admits a channel press, with menus, focus and retired nodes fenced", async t => {
+  const ui = await fixture(t);
+  const opened = [];
+  const liveChannel = step => ({ label: step < 0 ? "One" : "Two <img>", open: () => opened.push(step) });
+  const item = { type: "tv", id: "news", resumeId: "news", name: "News" };
+  const video = await ui.play("news", 60, { live: true, item, liveChannel });
+  const next = ui.find("#pl-channel-next");
+  const previous = ui.find("#pl-channel-previous");
+  assert.ok(next?.hidden && previous?.hidden);
+  video.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(next.hidden, false);
+  assert.match(next.getAttribute("aria-label"), /Next channel.*Two <img>/);
+  assert.equal(next.querySelector("img"),null);
+  next.focus();
+  ui.open();
+  previous.click();
+  assert.deepEqual(opened,[]);
+  ui.closeMenu();
+  previous.click();
+  assert.deepEqual(opened,[-1]);
+  const vod = await ui.play("vod", 1200, { liveChannel });
+  vod.dispatchEvent(new FakeEvent("playing"));
+  next.click();
+  assert.deepEqual(opened,[-1],"the old channel control cannot move the new player");
+  assert.equal(ui.find("#pl-channel-next"),null);
+  const catchup = await ui.play("show", 1200, { live: true, liveChannel, item:{ ...item, resumeId:"programme" } });
+  catchup.dispatchEvent(new FakeEvent("playing"));
+  assert.equal(ui.find("#pl-channel-next"),null);
+});
+
+for (const key of ["vortx.web.addons.v1", "vortx.web.addon-order.viewer.catalog"]) {
+  test("a hidden channel control is inert and storage changes remove its programme cue on " + key, async t => {
+    const ui = await fixture(t);
+    let allowed = true;
+    const liveChannel = () => allowed ? { label: "One · Now News", open: () => assert.fail("hidden activation") } : undefined;
+    const item = { type: "tv", id: "news", resumeId: "news", name: "News" };
+    const video = await ui.play("news", 60, { live: true, item, liveChannel });
+    video.dispatchEvent(new FakeEvent("playing"));
+    const next = ui.find("#pl-channel-next");
+    const stage = ui.find("#pl-stage");
+    const cue = ui.find("#pl-channel-preview");
+    const focus = () => {
+      next.focus();
+      next.dispatchEvent(new FakeEvent("focus"));
+      next.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+      assert.match(cue.textContent,/Now News/);
+    };
+    focus();
+    const hide = [...ui.timers.values()].find(job => job.ms === 3000);
+    assert.ok(hide);
+    hide.fn();
+    assert.equal(document.activeElement, stage);
+    assert.ok(stage.classList.contains("pl-hidden"));
+    assert.ok(cue.hidden);
+    next.click();
+    assert.ok(!stage.classList.contains("pl-hidden"));
+    focus();
+    assert.ok(ui.hidePlayerControls());
+    assert.equal(document.activeElement, stage);
+    const enter = keydown("Enter");
+    next.dispatchEvent(enter);
+    assert.ok(enter.defaultPrevented);
+    focus();
+    allowed = false;
+    storage(key);
+    assert.ok(cue.hidden && next.hidden);
+    assert.equal(cue.textContent, "");
+    assert.equal(next.title, "");
+    assert.equal(next.getAttribute("aria-label"), null);
+    assert.equal(document.activeElement, stage);
+    next.click();
+  });
+}
+
+test("animation upscaling reaches Settings only on an eligible current HLS movie, clears on key or account changes", async t => {
+  const ui = await fixture(t);
+  const selector = '[data-action="player-animation"]';
+  let stream, pending = 0, releases = 0;
+  const oldLocation = globalThis.location;
+  t.after(() => { delete globalThis.TestAnimationHls; globalThis.location = oldLocation; });
+  globalThis.location = { origin: "https://app.invalid" };
+  document.pictureInPictureElement = null;
+  Object.assign(window, {
+    WebGL2RenderingContext: class {}, devicePixelRatio: 1,
+    getComputedStyle: () => ({ objectFit: "contain", objectPosition: "50% 50%" }),
+  });
+  const create = document.createElement.bind(document);
+  document.createElement = tag => {
+    const element = create(tag);
+    if (tag === "canvas") element.getContext = () => ({
+      getExtension: () => ({ loseContext() { releases++; } }),
+      createProgram: () => ({}), createShader: () => ({}), createTexture: () => ({}),
+      getShaderParameter: () => true, getProgramParameter: () => true,
+      shaderSource() {}, compileShader() {}, attachShader() {}, deleteShader() {},
+      linkProgram() {}, useProgram() {}, bindTexture() {}, texParameteri() {}, texStorage2D() {},
+    });
+    return element;
+  };
+  globalThis.TestAnimationHls = class {
+    static isSupported() { return true; }
+    static Events = { MANIFEST_LOADED: "master", KEY_LOADING: "key", AUDIO_TRACKS_UPDATED: "tracks",
+      MEDIA_ATTACHED: "attached", ERROR: "error" };
+    handlers = new Map();
+    config = { emeEnabled: false };
+    latestLevelDetails = { live: false, fragments: [{ encrypted: false }], encryptedFragments: [], m3u8: "#EXTM3U\n#EXT-X-ENDLIST" };
+    levels = [{ attrs: { "HDCP-LEVEL": "NONE" }, _attrs: [{}], videoRange: "SDR", videoCodec: "avc1.4d401f", width: 1280, height: 720, details: this.latestLevelDetails }];
+    currentLevel = 0;
+    audioTracks = [];
+    on(type, handler) { this.handlers.set(type, handler); }
+    loadSource(url) {
+      this.handlers.get("master")?.("master", { sessionKeys: null, url, levels: this.levels, iframeVariants: [],
+        networkDetails: { responseText: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1," + declaration + "\nlevel.m3u8" } });
+    }
+    attachMedia(video) {
+      stream = this;
+      this.media = video;
+      ui.host.clientWidth = 1920;
+      ui.host.clientHeight = 1080;
+      Object.assign(video, {
+        clientWidth: 1920, clientHeight: 1080, duration: 600, paused: false,
+        src: "blob:https://app.invalid/asset", currentSrc: "blob:https://app.invalid/asset", mediaKeys: null, srcObject: null,
+        requestVideoFrameCallback() { return ++pending; }, cancelVideoFrameCallback() { pending--; },
+        getVideoPlaybackQuality: () => ({ totalVideoFrames: 1, droppedVideoFrames: 0 }),
+      });
+    }
+    destroy() {}
+  };
+  let declaration = "HDCP-LEVEL=NONE";
+  const play = async (live = false, permitted = true) => {
+    await ui.player.play("https://media.invalid/movie.m3u8", "Film", {
+      live, item: { id: "film", type: "movie", resumeId: "film", name: "Film" },
+      animationEligible: () => permitted,
+      sourcePresentation: () => ({ quality: "720p", pills: [], facts: [], factsLine: "", showsCached: false }),
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        choose() {}, measured() {}, audioChanged() {} },
+    });
+    ui.video().dispatchEvent(new FakeEvent("loadedmetadata"));
+    ui.video().dispatchEvent(new FakeEvent("playing"));
+    return ui.open().querySelector(selector);
+  };
+  await ui.play("direct");
+  assert.equal(ui.open().querySelector(selector), null);
+  assert.equal(await play(true), null);
+  assert.equal(await play(false, false), null);
+  for (const bad of ["HDCP-LEVEL=TYPE-1,HDCP-LEVEL=NONE", "HDCP-LEVEL=UNKNOWN", "VIDEO-RANGE=HLG",
+    "HDCP-LEVEL=TYPE-0", 'SUPPLEMENTAL-CODECS="dvh1.08.06/db4h"']) {
+    declaration = bad;
+    assert.equal(!!(await play()), false, bad);
+  }
+  declaration = "HDCP-LEVEL=NONE";
+  const off = await play();
+  assert.equal(off?.getAttribute("role"), "menuitemcheckbox");
+  assert.equal(off.getAttribute("aria-checked"), "false");
+  assert.equal(pending, 0);
+  off.focus();
+  stream.handlers.get("key")();
+  assert.equal(ui.open().querySelector(selector), null);
+  assert.equal(document.activeElement, ui.find("#pl-settings-btn"));
+  off.click();
+  assert.equal(pending, 0);
+  const toggle = await play();
+  toggle.focus();
+  toggle.click();
+  assert.equal(pending, 1);
+  assert.equal(ui.open().querySelector(selector).getAttribute("aria-checked"), "true");
+  assert.equal(document.activeElement, ui.open().querySelector(selector));
+  ui.profiles.setActiveProfile("second");
+  assert.equal(ui.open().querySelector(selector), null);
+  assert.equal(pending, 0);
+  assert.equal(releases, 1);
+  assert.equal(ui.video().paused, false);
+});

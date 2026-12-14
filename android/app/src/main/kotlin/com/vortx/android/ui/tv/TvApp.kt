@@ -1,7 +1,11 @@
 package com.vortx.android.ui.tv
 
+import com.vortx.android.iptv.LiveViewModel
+import com.vortx.android.iptv.LiveChannelVisit
+import com.vortx.android.ui.components.playerChannelSteps
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,6 +33,7 @@ import com.vortx.android.data.PlaybackSessionLifecycle
 import com.vortx.android.data.PreviewAuthRepository
 import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.deeplink.VortXDeepLinkEvent
 import com.vortx.android.deeplink.admit
 import com.vortx.android.model.MetaDetail
@@ -40,11 +45,15 @@ import com.vortx.android.downloads.isDownloadedPlaybackAdmissionCurrent
 import com.vortx.android.downloads.nextDownloadedPlayback
 import com.vortx.android.downloads.DownloadedContinueWatchingRequest
 import com.vortx.android.downloads.DownloadedContinueWatchingResult
+import com.vortx.android.downloads.DownloadStore
+import com.vortx.android.downloads.continueWatchingDownloadTarget
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.VortXApplication
+import com.vortx.android.player.atSourceSwitchPosition
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueToken
 import com.vortx.android.player.queue.PlaybackQueueAcceptedTarget
+import com.vortx.android.ui.ManualSourcePickOverlay
 import com.vortx.android.ui.components.PlaybackQueueSheet
 import com.vortx.android.ui.components.rememberPlaybackQueuePresentation
 import com.vortx.android.ui.screens.SavedPlaylistScreen
@@ -69,6 +78,8 @@ import com.vortx.android.profile.ProfilePickerEntry
 import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
+import com.vortx.android.ui.components.LocalSavedPosters
+import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
 import com.vortx.android.ui.profilepicker.ProfileSelectionSurface
 import com.vortx.android.ui.profilepicker.PickerFileRecoveryLanding
@@ -153,8 +164,15 @@ fun TvApp(
         val pickerEntry = profilePickerEntry(nativePickerHost,
             sessionUiState == VortXSyncManager.SessionUiState.SignedOut, pickerRoster)
         var manualPicker by remember(pickerRoster?.mount) { mutableStateOf(false) }
-        val showPicker = pickerEntry == ProfilePickerEntry.CHOOSE || (manualPicker && pickerRoster != null)
-        val pickerUnavailable = pickerEntry == ProfilePickerEntry.UNAVAILABLE
+        val marker = rememberTvPinPrompt(LocalContext.current.applicationContext, pickerRoster?.takeIf {
+            nativePickerHost && !it.launchConfirmed
+        }) ?: return@VortXTheme
+        val privatePicker = TvPinPrompt.requiresChoice(marker, pickerRoster)
+        val showPicker = pickerEntry == ProfilePickerEntry.CHOOSE || privatePicker || (manualPicker && pickerRoster != null)
+        val protectSignedOut = if (nativePickerHost && sessionUiState == VortXSyncManager.SessionUiState.SignedOut) {
+            rememberSignedOutTvPrivacy(LocalContext.current.applicationContext) ?: return@VortXTheme
+        } else false
+        val pickerUnavailable = pickerEntry == ProfilePickerEntry.UNAVAILABLE || protectSignedOut
         val pickerFileRecoveryPaused = fileRecoveryPausedNow()
         val pickerAccountOpen by (pickerAccountModel?.pickerPresentationOpen?.collectAsStateWithLifecycle()
             ?: remember { mutableStateOf(false) })
@@ -214,7 +232,8 @@ fun TvApp(
                     } else if (pickerUnavailable || pickerRoster == null) {
                         PickerProfilesUnavailable(isTv = true, accountControl = control, toolsEntry = toolsEntry)
                     } else TvWhosWatching(pickerRoster, onDone = { manualPicker = false },
-                        onSelected = { profileSelection = it }, accountControl = control)
+                        onSelected = { profileSelection = it }, accountControl = control,
+                        allowShortcut = !manualPicker, marker = marker)
                 }
             }
             return@VortXTheme
@@ -242,6 +261,7 @@ fun TvApp(
                 confirmButton = { androidx.compose.material3.TextButton(onClick = { unavailableContinueWatching = null }) { androidx.compose.material3.Text("OK") } })
         }
         var detailGeneration by remember { mutableStateOf(0L) }
+        var liveVisit by remember(activeProfile) { mutableStateOf<LiveChannelVisit?>(null) }
         var importedCollectionsEntry by rememberSaveable { mutableStateOf<String?>(null) }
         var importedFromHome by rememberSaveable { mutableStateOf(true) }
         var importedReturnSignal by remember { mutableStateOf(0) }
@@ -332,7 +352,12 @@ fun TvApp(
                 }
             }
         }
-        fun openLibraryPlay(item: MetaItem) {
+        fun openLiveItem(vm: LiveViewModel, item: MetaItem) {
+            if (fileRecoveryPausedNow()) return
+            openDetail(item)
+            liveVisit = vm.channelVisit(item, detailGeneration)
+        }
+        fun openLibraryPlay(item: MetaItem, randomPlay: Boolean = false, providerGesture: (() -> Boolean)? = null) {
             if (fileRecoveryPausedNow()) return
             retireLibraryPlayRoute()
             val store = profileStore ?: return
@@ -348,6 +373,8 @@ fun TvApp(
                 owner = repo.continueWatchingOwner(),
                 profile = profile,
                 detailGeneration = detailGeneration + 1,
+                randomPlay = randomPlay,
+                providerGesture = providerGesture,
             )
             if (!request.isCurrent(
                     currentOwner = repo.continueWatchingOwner(),
@@ -360,6 +387,18 @@ fun TvApp(
             detailGeneration = request.detailGeneration
             detail = item
             pendingLibraryPlay = request
+        }
+        // Ambient screen Select on a Continue Watching title (TvAmbientScreen.kt): a downloaded copy plays straight
+        // away, as Home's tile does; otherwise the title opens and plays from where the viewer stopped, the same
+        // Library Play route Library's Continue Watching uses.
+        fun openAmbientResume(item: MetaItem) {
+            if (fileRecoveryPausedNow()) return
+            val target = continueWatchingDownloadTarget(item)
+            if (target != null && DownloadStore.records.value.any(target::matches)) {
+                openDetail(item, tryLocalResume = true)
+            } else {
+                openLibraryPlay(item)
+            }
         }
         LaunchedEffect(repo, profileStore, activeProfile, playbackQueue, queueState?.revision) {
             fun retireIfChanged() {
@@ -518,13 +557,14 @@ fun TvApp(
                 profile != queueProfileForComposition || queuePolicyEpoch != queuePolicyForComposition ||
                 repo.continueWatchingOwner() != token.owner || !queue.accepts(token) ||
                 !visible.ready || visible.owner != token.owner || visible.revision != token.revision ||
-                visible.entries.none { it == token.entry }) return false
+                visible.order.epoch != token.orderEpoch || visible.entries.none { it == token.entry }) return false
             // Revoke the outgoing resolver before moving to an ordinary detail/source route.
             // The item carries only catalog metadata; it cannot reuse another viewer's resolved URL.
+            val gesture = if (automatic) null else captureProviderGesture()
             playerVm?.abandonPlaybackRoute()
             playing = null
             playingMeta = null
-            openLibraryPlay(token.entry.item)
+            openLibraryPlay(token.entry.item, providerGesture = gesture)
             val request = pendingLibraryPlay
             if (request == null || request.owner != token.owner || !isLibraryPlayCurrent(request) ||
                 !queue.accepts(token)) {
@@ -558,8 +598,13 @@ fun TvApp(
                     }
                 },
                 onPlay = { entry ->
-                    if (queueOwnerIsSelected(currentQueueOwner)) {
-                        playbackQueue?.capture(currentQueueOwner, entry.id)?.let { openQueuePlay(it) }
+                    if (showingPlaybackQueueFor == currentQueueOwner && queueOwnerIsSelected(currentQueueOwner)) {
+                        playbackQueue?.captureVisible(visibleQueueState, entry)?.let { openQueuePlay(it) }
+                    }
+                },
+                onOrder = { action ->
+                    if (showingPlaybackQueueFor == currentQueueOwner && queueOwnerIsSelected(currentQueueOwner)) {
+                        playbackQueue?.toggleOrder(visibleQueueState, action)
                     }
                 },
                 onMove = { id, delta ->
@@ -587,6 +632,12 @@ fun TvApp(
                         queue = requireNotNull(playbackQueue),
                         owner = playlistOwner,
                         ownerIsCurrent = currentQueueOwner == playlistOwner,
+                        onOpenQueue = {
+                            if (showingSavedPlaylistFor == playlistOwner && queueOwnerIsSelected(playlistOwner)) {
+                                showingSavedPlaylistFor = null
+                                showingPlaybackQueueFor = playlistOwner
+                            }
+                        },
                         onBack = { showingSavedPlaylistFor = null },
                     )
                 }
@@ -649,6 +700,10 @@ fun TvApp(
                 onDispose { cancelPreload() }
             }
             var retryingSource by remember(playable) { mutableStateOf(false) }
+            var manualSourcePick by remember(playable) { mutableStateOf(false) }
+            fun ownsReplacement(): Boolean = playing === playable && playerVm === launchedPlayerViewModel &&
+                launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken &&
+                playerVm?.isRouteAdmissionCurrent() == true
             var advancingEpisode by remember(playable) { mutableStateOf(false) }
             var episodeHandoffSequence by remember(playable) { mutableStateOf(0L) }
             var episodeResolveSequence by remember(playable) { mutableStateOf(0L) }
@@ -664,6 +719,7 @@ fun TvApp(
                 advancingEpisode = false
                 episodeHandoffRequest = null
                 retryingSource = false
+                manualSourcePick = false
                 autoAdvanceStreak[0] = 0
                 returnToBrowse()
             }
@@ -683,20 +739,32 @@ fun TvApp(
                 if (!retryingSource || playerVm == null || launchedPlayerViewModel !== playerVm || launchedPlayerPrincipal != currentPlayerPrincipal) return@LaunchedEffect
                 when (val state = retryPlayback) {
                     is Playback.Ready -> {
-                        if (playing !== playable || !playerVm.isRouteAdmissionCurrent()) {
+                        if (playerVm.playback.value !== state) return@LaunchedEffect
+                        if (!ownsReplacement() || !state.isAdmitted()) {
+                            playerVm.clearPlayback()
+                            retryingSource = false
+                            manualSourcePick = false
                             state.playable.playbackLease?.close()
                             return@LaunchedEffect
                         }
+                        playerVm.acceptPlayerMount(state.playable)
                         playerVm.clearPlayback()
                         retryingSource = false
-                        playing = state.playable
+                        playing = if (manualSourcePick) {
+                            state.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
+                        } else state.playable
+                        manualSourcePick = false
                     }
                     is Playback.Failed -> {
                         playerVm.clearPlayback()
-                        // SAME-SOURCE TIER FIRST (audit 05.1), then the hop ladder (see VortXApp note).
-                        val healed = playerVm.retrySameSource(retryResumePositionMs) ||
-                            playerVm.retryNextSource(retryResumePositionMs)
-                        if (!healed) retryingSource = false
+                        if (!ownsReplacement()) {
+                            exitPlayer()
+                        } else if (!manualSourcePick && !playerVm.retryNextSource(retryResumePositionMs)) {
+                            manualSourcePick = true
+                        }
+                    }
+                    Playback.Idle -> if (!manualSourcePick && playerVm.playback.value === Playback.Idle) {
+                        if (ownsReplacement()) manualSourcePick = true else exitPlayer()
                     }
                     else -> Unit
                 }
@@ -710,6 +778,8 @@ fun TvApp(
                     if (beginHistory) playbackHistory.end()
                 }
             }
+            val queueMount = remember(playable) { pendingQueuePlay?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
+            DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
             PlayerScreen(
                 playable = playable,
                 onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
@@ -725,6 +795,13 @@ fun TvApp(
                     playing = next
                     true
                 },
+                liveChannels = playerChannelSteps(
+                    liveVisit, playerDetail, playable, historyOwnerToken, profileStore,
+                    onRoute = { detailGeneration == it && shellDestination == TvDestination.LIVE && !fileRecoveryPausedNow() },
+                    ownsMount = { ownsReplacement() && !retryingSource && !manualSourcePick && !advancingEpisode &&
+                        episodeHandoffRequest == null && showingPlaybackQueueFor == null },
+                    open = ::openLiveItem,
+                ),
                 queueCount = visibleQueueState?.entries?.size ?: 0,
                 onShowQueue = visibleQueueState?.let { {
                     if (queueOwnerIsSelected(currentQueueOwner)) showingPlaybackQueueFor = currentQueueOwner
@@ -732,14 +809,13 @@ fun TvApp(
                 onQueueNaturalEnd = {
                     // PlayerScreen only invokes this after its original real-completion gates.
                     // A new profile/account or abandoned source may never advance this old file.
-                    if (playing !== playable || playerDetail == null || playingMeta?.id != playerDetail.id ||
+                    if (!ownsReplacement() || manualSourcePick || playerDetail == null || playingMeta?.id != playerDetail.id ||
                         playingMeta?.type != playerDetail.type || advancingEpisode || retryingSource ||
-                        episodeHandoffRequest != null || launchedPlayerPrincipal != currentPlayerPrincipal ||
-                        launchedPlayerViewModel !== playerVm || repo.continueWatchingOwner() != historyOwnerToken) {
+                        episodeHandoffRequest != null) {
                         false
                     } else {
-                        val next = visibleQueueState?.takeIf { it.ready && it.owner == historyOwnerToken }
-                            ?.entries?.firstOrNull()?.let { playbackQueue?.capture(historyOwnerToken, it.id) }
+                        val next = playbackQueue?.captureNext(visibleQueueState, historyOwnerToken,
+                            queueMount, historyIdentity.playable)
                         if (next == null) false else {
                             cancelPreload()
                             openQueuePlay(next, automatic = true)
@@ -753,24 +829,42 @@ fun TvApp(
                 qualityOptions = playerQualityOptions,
                 episodeOptions = playerEpisodeOptions,
                 currentSource = playerVm?.currentPlayerSource(),
+                automaticSwitches = { _ ->
+                    if (ownsReplacement() && !retryingSource && !advancingEpisode) {
+                        playerVm?.admittedAutomaticSwitches().orEmpty()
+                    } else emptyList()
+                },
+                onEpisodeSources = { episodeId ->
+                    if (ownsReplacement() && !retryingSource) {
+                        cancelPreload()
+                        pendingQueuePlay = null
+                        pendingQueueAccepted = false
+                        pendingQueueAutomatic = false
+                        pendingLibraryPlay = null
+                        pendingUpNextStart = null
+                        autoAdvanceStreak[0] = 0
+                        playerVm?.showEpisodeSources(episodeId)
+                        playing = null
+                    }
+                },
                 onSwitchSource = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { source ->
+                    { source, playAdmission, automatic ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         advancingEpisode = false
                         autoAdvanceStreak[0] = 0
-                        try { vm.resolveSourceSwitch(source) } finally { cancelPreload() }
+                        try { vm.resolveSourceSwitch(source, playAdmission, automatic) } finally { cancelPreload() }
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId ->
+                    { episodeId, playAdmission, automatic ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         val sequence = ++episodeResolveSequence
                         advancingEpisode = true
-                        try { vm.resolveEpisodeSwitch(episodeId) } finally {
+                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic) } finally {
                             if (sequence == episodeResolveSequence) advancingEpisode = false
                         }
                     }
@@ -781,7 +875,7 @@ fun TvApp(
                 },
                 onAudioIntentChanged = { intent ->
                     cancelPreload()
-                    launchedPlayerViewModel?.notePlaybackAudioIntent(intent.language)
+                    if (ownsReplacement()) launchedPlayerViewModel?.notePlaybackAudioIntent(intent)
                 },
                 onEpisodeSwitched = { replacement, acceptedRevision, automatic ->
                     autoAdvanceStreak[0] = if (automatic) autoAdvanceStreak[0] + 1 else 0
@@ -851,14 +945,16 @@ fun TvApp(
                 },
                 onSourceFailed = if (playerVm != null && playerVm === launchedPlayerViewModel && !advancingEpisode && BadSourceAutoRetrySetting.isEnabled(appContext)) {
                     { positionMs ->
-                        if (launchedPlayerPrincipal != currentPlayerPrincipal) {
+                        if (!ownsReplacement()) {
                             exitPlayer()
-                        } else {
-                        cancelPreload()
-                        advancingEpisode = false
-                        retryResumePositionMs = positionMs
-                        // SAME-SOURCE TIER FIRST (audit 05.1), then the hop ladder (see VortXApp note).
-                        retryingSource = playerVm.retrySameSource(positionMs) || playerVm.retryNextSource(positionMs)
+                        } else if (!retryingSource) {
+                            cancelPreload()
+                            advancingEpisode = false
+                            retryResumePositionMs = positionMs
+                            retryingSource = true
+                            if (!playerVm.retrySameSource(positionMs) && !playerVm.retryNextSource(positionMs)) {
+                                manualSourcePick = true
+                            }
                         }
                     }
                 } else {
@@ -872,6 +968,25 @@ fun TvApp(
                 shareLink = tvStreamShareLink(playable),
                 isTvPlayer = true,
             )
+            if (manualSourcePick && playerVm != null && ownsReplacement()) {
+                androidx.compose.ui.window.Dialog(
+                    onDismissRequest = ::exitPlayer,
+                    properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+                ) {
+                    ManualSourcePickOverlay(
+                        sources = playerVm.manualSourceOptions(),
+                        resolving = retryPlayback is Playback.Resolving,
+                        onPick = { if (ownsReplacement()) playerVm.play(it) },
+                        onRefind = {
+                            if (ownsReplacement()) {
+                                playerVm.refreshSources()
+                                playing = null
+                            }
+                        },
+                        onClose = ::exitPlayer,
+                    )
+                }
+            }
             }
             return@VortXTheme
         }
@@ -881,6 +996,7 @@ fun TvApp(
         // any default not passed explicitly). VortXTheme still supplies every VortX design token the content
         // reads (colors/type/spacing); the two themes coexist -- one owns tv-component defaults, the other
         // owns the brand tokens.
+        CompositionLocalProvider(LocalSavedPosters provides rememberSavedPosters(repo, pickerRoster)) {
         TvMaterialTheme(colorScheme = tvDarkColorScheme()) {
             // The launch update prompt (sideload channel): floated over the browse/detail shell but never the
             // player (this block only composes when nothing is playing -- the player branch returns above).
@@ -1002,6 +1118,8 @@ fun TvApp(
                                     mpvAvailable = MpvEngineFactory.isBundled,
                                 )
                                 playingMeta = loadedMeta
+                                detailVm.acceptPlayerMount(resolved)
+                                if (firstQueueAcceptance) queuePlayRequest?.bindMount(resolved)
                                 playing = resolved
                                 // Keep the consumed Random request and original token live for lease
                                 // admission/retries. Later edits affect future entries, not this stream.
@@ -1010,6 +1128,11 @@ fun TvApp(
                         autoWatch = pendingLibraryPlay?.let { request ->
                             !request.consumed && isLibraryPlayCurrent(request)
                         } == true,
+                        autoWatchUserPlay = when {
+                            queuePlayRequest != null && !queuePlayAutomatic -> libraryPlayRequest?.providerGesture
+                            libraryPlayRequest?.randomPlay == true && !libraryPlayRequest.consumed -> libraryPlayRequest.providerGesture
+                            else -> null
+                        },
                         autoWatchAdmission = {
                             libraryPlayRequest != null && libraryPlayRequest.sameIntent(pendingLibraryPlay) &&
                                 isLibraryPlayCurrent(libraryPlayRequest)
@@ -1126,48 +1249,60 @@ fun TvApp(
                 // Library / Search / Settings). It sits UNDER this detail/player block, so opening a title
                 // from ANY surface routes through the same `detail` slot and the existing Home -> Detail ->
                 // Play flow is unchanged.
-                TvShell(
-                    onOpenProfilePickerTools = if (shellDestination == TvDestination.SETTINGS)
-                        pickerRestoreStatusEntryAction(syncManager, pickerToolsModel.controller.restoreAvailable,
-                            fileRecoveryPausedNow, pickerToolsModel::openRestoreStatus)
-                    else null,
-                    onProfileSelected = {
-                        retireLibraryPlayRoute()
-                        profileSelection = it
-                    },
+                // The ambient screen wraps only the browse shell: playback, a title page and the profile picker
+                // replace it, so ambient can never show over them; open sheets and alerts hold it back too.
+                TvAmbientHost(
                     repo = repo,
                     auth = auth,
-                    destination = shellDestination,
-                    onDestinationChange = {
-                        retireLibraryPlayRoute()
-                        shellDestination = it
-                    },
-                    searchFocusRestoreSignal = searchFocusRestoreSignal,
-                    onRestoreSearchFocus = { searchFocusRestoreSignal++ },
-                    onImportedCollections = ::openImportedCollections,
-                    importedCollectionsOpen = importedCollectionsEntry != null,
-                    importedFromHome = importedFromHome,
-                    importedReturnSignal = importedReturnSignal,
-                    onItem = { openDetail(it) },
-                    onLocalResume = { openDetail(it, tryLocalResume = true) },
-                    onDirectResume = ::openLibraryPlay,
-                    // A finished download plays straight into the shared player slot (no detail page), the same
-                    // slot a streamed source resolves into. Clears any stale detail meta so the player reads the
-                    // local file, not a previous title's badges.
-                    onPlayLocal = { local ->
-                        val downloaded = local.downloadedPlaybackAdmission != null
-                        if (!downloaded || (playing == null && detail == null && !fileRecoveryPausedNow() &&
-                                isDownloadedPlaybackAdmissionCurrent(local))) {
+                    blocked = fileRecoveryPausedNow() || unavailableContinueWatching != null ||
+                        showingPlaybackQueueFor != null || showingSavedPlaylistFor != null,
+                    onResume = ::openAmbientResume,
+                ) {
+                    TvShell(
+                        onLiveItem = ::openLiveItem,
+                        onOpenProfilePickerTools = if (shellDestination == TvDestination.SETTINGS)
+                            pickerRestoreStatusEntryAction(syncManager, pickerToolsModel.controller.restoreAvailable,
+                                fileRecoveryPausedNow, pickerToolsModel::openRestoreStatus)
+                        else null,
+                        onProfileSelected = {
                             retireLibraryPlayRoute()
-                            autoAdvanceStreak[0] = 0
-                            playingEngineOverride = automaticEngineFor(local)
-                            playingMeta = null
-                            playing = local
-                        }
-                    },
-                    syncManager = syncManager,
-                )
+                            profileSelection = it
+                        },
+                        repo = repo,
+                        auth = auth,
+                        destination = shellDestination,
+                        onDestinationChange = {
+                            retireLibraryPlayRoute()
+                            shellDestination = it
+                        },
+                        searchFocusRestoreSignal = searchFocusRestoreSignal,
+                        onRestoreSearchFocus = { searchFocusRestoreSignal++ },
+                        onImportedCollections = ::openImportedCollections,
+                        importedCollectionsOpen = importedCollectionsEntry != null,
+                        importedFromHome = importedFromHome,
+                        importedReturnSignal = importedReturnSignal,
+                        onItem = { openDetail(it) },
+                        onLocalResume = { openDetail(it, tryLocalResume = true) },
+                        onRandomPlay = { item, gesture -> openLibraryPlay(item, randomPlay = true, providerGesture = gesture) },
+                        // A finished download plays straight into the shared player slot (no detail page), the same
+                        // slot a streamed source resolves into. Clears any stale detail meta so the player reads the
+                        // local file, not a previous title's badges.
+                        onPlayLocal = { local ->
+                            val downloaded = local.downloadedPlaybackAdmission != null
+                            if (playing == null && detail == null && !fileRecoveryPausedNow() &&
+                                local.providerIsCurrent() && (!downloaded || isDownloadedPlaybackAdmissionCurrent(local))) {
+                                retireLibraryPlayRoute()
+                                autoAdvanceStreak[0] = 0
+                                playingEngineOverride = automaticEngineFor(local)
+                                playingMeta = null
+                                playing = local
+                            }
+                        },
+                        syncManager = syncManager,
+                    )
+                }
             }
+        }
         }
     }
 }

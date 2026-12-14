@@ -48,7 +48,8 @@ object SourceSettingsRevision {
      * missing channel can be caught without an Android SharedPreferences runtime.
      */
     internal fun affectsSourceResults(key: String?): Boolean =
-        key == null || key in RESULT_KEYS || key.startsWith(SourcePinStore.PREFS_KEY_PREFIX)
+        key == null || key in RESULT_KEYS || key.startsWith(SourcePinStore.PREFS_KEY_PREFIX) ||
+            key.startsWith(SOURCE_LIMIT_PREFIX)
 
     private val RESULT_KEYS = setOf(
         SourcePreferencesStore.ORDER_KEY,

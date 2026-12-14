@@ -1,0 +1,177 @@
+// Actions are stable across wording changes. Only public labels and these terms enter the index.
+const aliases: Record<string, string> = {
+  "Audio & Subtitles": "subtitle captions closed captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
+  "Subtitle Style": "saved styles preview subtitles captions cc subs subtítulos sous-titres Untertitel उपशीर्षक",
+  "Backup & Restore": "backups export import local account encrypted download recovery copia de seguridad sauvegarde बैकअप",
+  "Game controller": "gamepad remote joystick",
+  "Profiles": "manage switch change household profile avatar add rename remove",
+  "Metadata": "api access token ratings",
+  "Appearance": "theme",
+  "Streams": "stream filters",
+  "source-move": "source order priority reorder ranking orden de fuentes ordre des sources",
+  "toggle-addon-order": "addon add-on order",
+  "toggle-auto-quality": "automatic playback quality autoplay SD cam",
+  "toggle-unknown-size": "missing unknown file size",
+  "toggle-unknown-audio": "missing unknown audio language",
+  "toggle-keyword-patterns": "regex regular expressions",
+  "set-sub-color": "font colour text",
+  "set-sub-edge": "outline box shadow",
+  "set-sub-size": "font text",
+  "set-bg": "dark oled",
+  "set-accent": "color colour",
+  "import-theme": "palette color colour file preview apply reset",
+  "badge-style": "source badges colours colors tints",
+  "source-marks": "custom badges symbols star heart diamond preview rules",
+  "set-skip": "seek jump seconds",
+  "playback-sample": "diagnostic sample local clip troubleshoot H.264",
+  "set-time-label": "remaining duration ends at",
+  "set-hold-speed": "playback speed",
+  "toggle-bad-source-auto-retry": "automatic retry failed bad source fallback stall recovery",
+  "toggle-still-watching": "idle binge",
+  "toggle-alerts": "notifications reminders",
+  "toggle-sub-timing": "sync delay",
+  "set-quality": "resolution 4k",
+  "set-source-sort": "sort sources seeders",
+  "forget-usenet-releases": "forget history links",
+  "require": "include keywords",
+  "hide": "exclude keywords",
+  "prefer": "preferred keywords",
+};
+
+// The profile's look and languages travel with a switch. Shared controls mirror account.ts's
+// settings lists, including the three account-only overrides and the mixed quality preset.
+const profile = new Set(["set-accent", "set-bg", "text-size", "badge-style", "audio-lang", "subtitle-lang", "subtitles-mode"]);
+const shared = new Set([
+  "mdblist", "tmdb", "source-move", "toggle-addon-order", "set-safety", "hide", "require", "toggle-keyword-patterns",
+  "toggle-instant", "toggle-dead", "toggle-hdr", "toggle-av1", "set-maxq", "set-maxsize",
+  "set-sub-font", "set-sub-size", "sub-size", "set-sub-color", "set-sub-edge",
+]);
+const accountOverrides = new Set(["toggle-direct", "toggle-autoplay", "set-perf"]);
+
+function scopeFor(key: string, signedIn: boolean, accountProfiles: boolean): string {
+  if (!key) return "";
+  if (["import-theme", "source-marks", "caption-style", "forget-usenet-releases", "toggle-bad-source-auto-retry", "toggle-auto-quality", "toggle-unknown-size", "toggle-unknown-audio"].includes(key)) return "This profile on this browser";
+  if (profile.has(key)) return "This profile";
+  if (signedIn && (key === "set-preset" || key === "account-sync")) return "Account and this browser";
+  if (signedIn && (shared.has(key) || (accountProfiles && accountOverrides.has(key)))) return "Account";
+  return "This browser";
+}
+
+function normalize(text: string): string {
+  return text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\s&-]+/g, " ").trim();
+}
+
+const owners = new WeakMap<HTMLInputElement, string>();
+
+/** Filter whole sections in place. A jump focuses the matching row, never a switch or a destructive action. */
+export function wireSettingsSearch(
+  host: HTMLElement, previous: HTMLInputElement | null, owner: string, signedIn: boolean, accountProfiles: boolean,
+): void {
+  const page = host.querySelector<HTMLElement>(".settings-page");
+  const input = page?.querySelector<HTMLInputElement>("#settings-search");
+  if (!page || !input) return;
+  const go = page.querySelector<HTMLButtonElement>("[data-settings-go]")!;
+  const clear = page.querySelector<HTMLButtonElement>("[data-settings-clear]")!;
+  const status = page.querySelector<HTMLElement>("[data-settings-status]")!;
+  const back = page.querySelector<HTMLButtonElement>("[data-settings-return]")!;
+  input.value = previous && owners.get(previous) === owner ? previous.value : "";
+  owners.set(input, owner);
+
+  let scopeNumber = 0;
+  const sections = Array.from(page.querySelectorAll<HTMLElement>(".settings-section"), section => {
+    const title = section.querySelector(".settings-eyebrow")!.textContent!;
+    const extra = title === "Profiles" && accountProfiles ? "PIN Kids pending locked" :
+      title === "Account" ? (signedIn ? "sync now sign out log out" : "sign in log in") : "";
+    const heading = normalize(`${title} ${aliases[title] ?? ""} ${extra}`);
+    const rows = Array.from(section.querySelectorAll<HTMLElement>("[data-setting-label]"), label => {
+      const node = label.closest<HTMLElement>(".settings-row")!;
+      const control = node.querySelector<HTMLElement>("[data-text-input],[data-select],[data-action]");
+      const key = control?.dataset.textInput ?? control?.dataset.select ?? control?.dataset.action ?? "";
+      const name = label.dataset.settingLabel!;
+      const scope = scopeFor(key, signedIn, accountProfiles);
+      const colours = key === "badge-style" ? section.querySelector(".sb-options") : null;
+      if (scope) {
+        const badge = document.createElement("span");
+        badge.className = "settings-scope";
+        badge.id = `settings-scope-${++scopeNumber}`;
+        badge.textContent = scope;
+        label.appendChild(badge);
+        const controls = "button,input,select";
+        const fields = [...node.querySelectorAll<HTMLElement>(controls), ...(colours?.querySelectorAll<HTMLElement>(controls) ?? [])];
+        fields.forEach(field => {
+          const ids = field.getAttribute("aria-describedby");
+          field.setAttribute("aria-describedby", ids ? `${ids} ${badge.id}` : badge.id);
+          if (name && (field.getAttribute("role") === "switch" || field.tagName === "SELECT") && !field.hasAttribute("aria-label")) {
+            field.setAttribute("aria-label", name);
+          }
+        });
+      }
+      const reset = colours?.querySelector('[data-action="badge-reset"]')?.textContent ?? "";
+      return { node, name, words: normalize(`${name} ${aliases[key] ?? ""} ${reset}`) };
+    });
+    return { section, title, heading, rows };
+  });
+
+  let first: HTMLElement | undefined;
+  function filter(): void {
+    const terms = normalize(input!.value).split(" ").filter(Boolean);
+    const matches = (words: string) => terms.every(term => words.includes(term));
+    let count = 0;
+    first?.removeAttribute("role");
+    first?.removeAttribute("aria-label");
+    first?.removeAttribute("tabindex");
+    first = undefined;
+    // A title such as “Backup & Restore” should outrank a row such as “Backup audio language”.
+    const titleMatch = terms.length ? sections.find(item => matches(normalize(item.title))) : undefined;
+    for (const { section, title, heading, rows } of sections) {
+      const row = rows.find(item => matches(item.words)) ?? rows.find(item => matches(heading + " " + item.words));
+      section.hidden = !row && !matches(heading);
+      if (section.hidden) continue;
+      count++;
+      if (!first && terms.length && (!titleMatch || titleMatch.section === section)) {
+        first = row && !matches(heading) ? row.node : section;
+        first.setAttribute("tabindex", "-1");
+        first.setAttribute("role", "group");
+        first.setAttribute("aria-label", first === section ? title : `${title} · ${row!.name}`);
+      }
+    }
+    if (first) first.appendChild(back);
+    back.hidden = !first;
+    clear.hidden = !input!.value;
+    go.disabled = !first;
+    status.textContent = !terms.length ? "" : !count ? "No settings found. Try another word." :
+      count === 1 ? "1 matching section" : `${count} matching sections`;
+  }
+  function jump(): void {
+    if (!first) return;
+    back.hidden = false;
+    first.focus({ preventScroll: true });
+    first.scrollIntoView({ block: "center" });
+  }
+  function returnToSearch(): void {
+    back.hidden = true;
+    input!.focus({ preventScroll: true });
+    input!.scrollIntoView({ block: "center" });
+  }
+  function reset(): void {
+    input!.value = "";
+    filter();
+    returnToSearch();
+  }
+  input.addEventListener("input", filter);
+  input.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing) return;
+    event.preventDefault();
+    if (!event.repeat) jump();
+  });
+  page.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || event.isComposing || !input.value) return;
+    event.preventDefault();
+    if (event.target === input) reset();
+    else returnToSearch();
+  });
+  go.addEventListener("click", jump);
+  back.addEventListener("click", returnToSearch);
+  clear.addEventListener("click", reset);
+  filter();
+}

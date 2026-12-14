@@ -57,7 +57,7 @@ enum SubtitleFileFetcher {
     static var next: FakeAetherBridge!
     static func makePlayer() throws -> any VortXAetherBridging { next }
 }
-@MainActor final class FakeAetherBridge: NSObject, VortXAetherBridging {
+@MainActor class FakeAetherBridge: NSObject, VortXAetherBridging {
     struct Load { let start: Double?; let autoplay: Bool; let live: Bool; let keepsPlayingInBackground: Bool }
     var loads: [Load] = []
     var sidecars: [URL] = []
@@ -149,6 +149,11 @@ enum SubtitleFileFetcher {
     var videoDecoder: String?, audioDecoder: String?
     var isDolbyVisionPresented = false
 }
+// This fixture delivers seek completion synchronously so the last actor hop can
+// be revoked independently of the bridge's own dispatch guard.
+@MainActor final class AdmittedBridge: FakeAetherBridge {
+    @objc func authoriseNextLoad(_ current: @escaping () -> Bool) { precondition(current()) }
+}
 @MainActor final class Delegate: MPVPlayerDelegate {
     var properties: [String] = []
     var positions: [PlayerTimePositionEvent] = []
@@ -187,6 +192,37 @@ enum SubtitleFileFetcher {
         return completion
     }
     static func main() async {
+        for protected in [false, true] {
+            let fake = AdmittedBridge(); AetherEngineLoader.next = fake
+            let controller = AetherEngineController(), delegate = Delegate()
+            let live = OSAllocatedUnfairLock(initialState: true)
+            if protected { controller.nextNativeMediaAdmission = { live.withLock { $0 } } }
+            controller.playDelegate = delegate
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.loads.count == 1, "seek fixture has an accepted load")
+            fake.holdsSeek = true
+            controller.seek(to: 55)
+            fake.currentTime = 55
+            fake.canSeek = false
+            let count = delegate.properties.count
+            fake.seekCompletions.removeFirst()()
+            live.withLock { $0 = false }
+            for _ in 0..<30 { await Task.yield() }
+            if protected {
+                check(delegate.properties.count == count, "retired seek cannot emit time or seekability after its actor hop")
+            } else {
+                check(delegate.positions.last?.seconds == 55 && delegate.seekable.last == false,
+                      "ordinary seek without a native witness publishes the actual landing")
+            }
+        }
+        do {
+            let (controller, fake) = fresh()
+            controller.nextNativeMediaAdmission = { true }
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.loads.count == 1, "a bridge without the admission selector cannot open a protected source")
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.loads.count == 2, "the older bridge remains available for ordinary playback")
+        }
         do {
             // The background choice is set before every load, so nothing an earlier session left behind
             // decides it. Off iOS it is the engine default even with the synced iOS choice off.

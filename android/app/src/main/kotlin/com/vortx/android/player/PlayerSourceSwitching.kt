@@ -1,10 +1,15 @@
 package com.vortx.android.player
 
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.SourceRowFacts
+import com.vortx.android.sources.SourcePrefsSnapshot
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.engine.withBingeTransport
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
+import com.vortx.android.mediaserver.MediaServerPlayback
+import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
@@ -36,6 +41,12 @@ internal class PlayerSourceSwitchCoordinator {
     }
 
     fun ownsOuterSession(outerSessionId: Long): Boolean = liveAuthority.get()?.outerSessionId == outerSessionId
+
+    /** Background item reads cannot adopt a later source request, even after a failed switch settles. */
+    fun captureSourceWitness(outerSessionId: Long): (() -> Boolean)? {
+        val captured = liveAuthority.get()?.takeIf { it.outerSessionId == outerSessionId } ?: return null
+        return { liveAuthority.get() === captured }
+    }
 
     fun beginRequest(outerSessionId: Long): PlayerSourceSwitchAuthority? = synchronized(lock) {
         val live = liveAuthority.get()?.takeIf { it.outerSessionId == outerSessionId } ?: return@synchronized null
@@ -82,16 +93,21 @@ internal data class PendingPlayerSourceSwitch(
     val automatic: Boolean = false,
 ) {
     val sourceHandle: String = playerSourceHandle(source)
+    val providerGesture = if (automatic) null else captureProviderGesture()
 }
 
 internal data class PendingPlayerEpisodeSwitch(
     val authority: PlayerSourceSwitchAuthority,
     val episode: Episode,
     val automatic: Boolean = false,
+    val retry: Boolean = false,
+    val providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
 )
 
 /** A shell's Up Next request enters the same pending/accepted host state as an episode-menu pick. */
-data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false)
+data class PlayerEpisodeHandoffRequest(val sequence: Long, val episode: Episode, val automatic: Boolean = false) {
+    internal val providerGesture = if (automatic) null else captureProviderGesture()
+}
 
 /**
  * Invalidated with the producing ViewModel. This prevents a resolution returned by an obsolete ViewModel
@@ -153,7 +169,8 @@ class PlayerSourceSwitchResolution internal constructor(
                 // Keep an uninstalled resource pending, but block duplicate/reentrant commit callbacks.
                 accepting = true
                 try {
-                    if (!commitGate.isValid() || !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent()) {
+                    if (!commitGate.isValid() || !playable.providerIsCurrent() ||
+                        !commitAuthorityIsCurrent() || !hostAuthorityIsCurrent()) {
                         discard()
                         return@synchronized false
                     }
@@ -228,9 +245,16 @@ internal data class PlayerPlaybackSessionKey(
 internal data class PlayerSourceChoice(
     val source: StreamSource,
     val label: String,
-    val detail: String,
     val selected: Boolean,
-)
+    private val reading: SourcePrefsSnapshot,
+) {
+    // Only the visible style needs a reading. The row survives sheet dismissal on this player.
+    val facts: SourceRowFacts by lazy { StreamRanking.badgeFacts(source, reading) }
+    val detail: String by lazy {
+        val (tags, size) = StreamRanking.sourceDetail(source)
+        listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · ")
+    }
+}
 
 internal data class PlayerQualityChoice(
     val source: StreamSource,
@@ -241,7 +265,6 @@ internal data class PlayerQualityChoice(
 
 internal data class PlayerEpisodeChoice(
     val episode: Episode,
-    val label: String,
     val selected: Boolean,
 )
 
@@ -291,7 +314,6 @@ internal fun playerEpisodeChoices(
         .map { episode ->
             PlayerEpisodeChoice(
                 episode = episode,
-                label = "S${episode.season} E${episode.episode} · ${episode.title}",
                 selected = episode.season == current.season && episode.episode == current.episode,
             )
         }
@@ -312,15 +334,15 @@ internal fun playerSourceChoices(
     sources: List<StreamSource>,
     currentSource: StreamSource?,
     audioLanguageHint: String? = null,
+    reading: SourcePrefsSnapshot = StreamRanking.reading(),
 ): List<PlayerSourceChoice> = playerSourcesRankedByAudioHint(sources, audioLanguageHint).map { source ->
-    val (tags, size) = StreamRanking.sourceDetail(source)
     val title = source.title.lineSequence().firstOrNull()?.trim().orEmpty()
         .ifBlank { source.addon }
         .take(SOURCE_LABEL_LIMIT)
     PlayerSourceChoice(
         source = source,
         label = title,
-        detail = listOfNotNull(source.addon.takeIf(String::isNotBlank), tags, size).distinct().joinToString(" · "),
+        reading = reading,
         selected = playerSourceIsCurrent(source, currentSource),
     )
 }
@@ -337,12 +359,21 @@ internal fun playerSourcesRankedByAudioHint(
     audioLanguageHint: String?,
 ): List<StreamSource> {
     val wanted = TrackSelector.canonical(audioLanguageHint).takeIf(String::isNotEmpty) ?: return sources
-    return sources.withIndex()
-        .sortedWith(
-            compareByDescending<IndexedValue<StreamSource>> { playerSourceAudioHintPriority(it.value, wanted) }
-                .thenBy(IndexedValue<StreamSource>::index),
-        )
-        .map(IndexedValue<StreamSource>::value)
+    if (sources.size < 2) return sources
+    // Parse each occurrence once. Appending in input order preserves ranking within each priority.
+    val matches = ArrayList<StreamSource>(sources.size)
+    val uncertain = ArrayList<StreamSource>()
+    val other = ArrayList<StreamSource>()
+    for (source in sources) {
+        when (playerSourceAudioHintPriority(source, wanted)) {
+            2 -> matches.add(source)
+            1 -> uncertain.add(source)
+            else -> other.add(source)
+        }
+    }
+    matches.addAll(uncertain)
+    matches.addAll(other)
+    return matches
 }
 
 private fun playerSourceAudioHintPriority(source: StreamSource, wanted: String): Int {
@@ -411,9 +442,11 @@ internal fun beginPlayerEpisodeSwitch(
     episode: Episode,
     authority: PlayerSourceSwitchAuthority,
     automatic: Boolean = false,
+    retry: Boolean = false,
+    providerGesture: (() -> Boolean)? = if (automatic || retry) null else captureProviderGesture(),
 ): PlayerSourceSwitchState = state.copy(
     pendingSwitch = null,
-    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic),
+    pendingEpisodeSwitch = PendingPlayerEpisodeSwitch(authority, episode, automatic, retry, providerGesture),
     errorMessage = null,
 )
 
@@ -493,8 +526,16 @@ internal fun applyPlayerEpisodeSwitchCompletion(
         completion.resolution?.discard()
         return currentState
     }
+    // A server refusal can race a warmed Up Next or arrive while the resolver is suspended.
+    // Keep the interruption visible instead of opening the next episode's recovery sheet.
+    if (currentState.playable.serverAccessEnded()) {
+        completion.resolution?.discard()
+        return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null)
+    }
     val resolution = completion.resolution ?: return completion.state
-    if (resolution.commitIfCurrent(hostAuthorityIsCurrent) { publishAccepted(completion.state, it) }) return completion.state
+    val mayAdvance = { hostAuthorityIsCurrent() && !currentState.playable.serverAccessEnded() }
+    if (resolution.commitIfCurrent(mayAdvance) { publishAccepted(completion.state, it) }) return completion.state
+    if (currentState.playable.serverAccessEnded()) return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = null)
     return currentState.copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, errorMessage = "")
 }
 
@@ -541,11 +582,13 @@ internal fun acceptedEpisodeReplacement(
     null
 }
 
-internal fun Playable.isBingeEpisode(): Boolean =
-    mediaRef?.isSeries == true || playbackContext?.type == "series" || bingeQualityFloor != null
+/** A label or a resolution by itself cannot prove which release the viewer watched. */
+internal fun StreamSource.sameAutomaticRelease(candidate: StreamSource): Boolean =
+    addon.isNotBlank() && addon == candidate.addon && !bingeGroup.isNullOrBlank() && bingeGroup == candidate.bingeGroup
 
 internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean {
     val current = currentSource ?: return false
+    if (playable.serverAccessEnded() || !current.sameAutomaticRelease(candidate)) return false
     val preference = SeriesSourceSticky.Preference(
         current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
     )
@@ -571,7 +614,7 @@ internal fun completePlayerSourceSwitch(
     }
     return result.fold(
         onSuccess = { resolution ->
-            val incompatible = pending.automatic && state.playable.isBingeEpisode() && (
+            val incompatible = pending.automatic && (
                 (!state.playable.isTorrent && resolution.playable.isTorrent) ||
                     !state.admitsAutomaticSource(pending.source)
                 )
@@ -584,10 +627,15 @@ internal fun completePlayerSourceSwitch(
             } else {
                 resolution.automaticSelection = pending.automatic
                 val replacement = resolution.playable
-                    .atSourceSwitchPosition(latestPositionMs)
+                    .atSourceSwitchPosition(latestPositionMs, state.playable)
                     .copy(
-                        userForcedSource = !pending.automatic || resolution.playable.userForcedSource,
-                        bingeQualityFloor = if (pending.automatic) state.playable.bingeQualityFloor else null,
+                        userForcedSource = !pending.automatic,
+                        bingeQualityFloor = if (pending.automatic) {
+                            resolution.playable.bingeQualityFloor ?: state.playable.bingeQualityFloor
+                        } else null,
+                        bingeMeasuredHeight = if (pending.automatic) {
+                            resolution.playable.bingeMeasuredHeight ?: state.playable.bingeMeasuredHeight
+                        } else null,
                     )
                 PlayerSourceSwitchCompletion(
                     state = state.copy(
@@ -633,7 +681,8 @@ internal fun applyPlayerSourceSwitchCompletion(
         return currentState
     }
     val resolution = completion.resolution ?: return completion.state
-    if (resolution.commitIfCurrent(hostAuthorityIsCurrent) { publishAccepted(completion.state, it) }) return completion.state
+    val maySwitch = { hostAuthorityIsCurrent() && (!pending.automatic || !currentState.playable.serverAccessEnded()) }
+    if (resolution.commitIfCurrent(maySwitch) { publishAccepted(completion.state, it) }) return completion.state
     return currentState.copy(pendingSwitch = null, errorMessage = "")
 }
 
@@ -653,14 +702,15 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
     val resolutionContext = currentCoroutineContext()
     val result = try {
         val state = currentState()
-        val binge = pending.automatic && state.playable.isBingeEpisode()
+        val binge = pending.automatic
         if (binge && !state.admitsAutomaticSource(pending.source)) {
             Result.failure(IllegalStateException("Choose another source to continue."))
         } else {
             withBingeTransport(binge && !state.playable.isTorrent) { resolver(pending.source) }
         }
     } catch (cancelled: CancellationException) {
-        throw cancelled
+        resolutionContext.ensureActive()
+        Result.failure(IllegalStateException("Choose another source to continue."))
     } catch (error: Throwable) {
         Result.failure(error)
     }
@@ -711,9 +761,12 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
 ) {
     val resolutionContext = currentCoroutineContext()
     val result = try {
-        resolver(pending.episode)
+        if (currentState().playable.serverAccessEnded()) {
+            Result.failure(IllegalStateException("Choose another source to continue."))
+        } else resolver(pending.episode)
     } catch (cancelled: CancellationException) {
-        throw cancelled
+        resolutionContext.ensureActive()
+        Result.failure(IllegalStateException("Choose another source to continue."))
     } catch (error: Throwable) {
         Result.failure(error)
     }
@@ -743,8 +796,13 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
     }
 }
 
-/** The replacement resumes exactly where the outgoing engine is when its resolution is accepted. */
-internal fun Playable.atSourceSwitchPosition(positionMs: Long): Playable =
-    copy(startPositionMs = positionMs.coerceAtLeast(0L))
+/** Preserve the live offset within an edition. A different cut may have a different timeline. */
+internal fun Playable.atSourceSwitchPosition(positionMs: Long, outgoing: Playable? = null): Playable {
+    val from = outgoing?.playbackLease as? MediaServerPlayback
+    val to = playbackLease as? MediaServerPlayback
+    val sameTimeline = (from == null && to == null) ||
+        (from?.editionHandle != null && from.editionHandle == to?.editionHandle)
+    return copy(startPositionMs = if (sameTimeline) positionMs.coerceAtLeast(0L) else 0L)
+}
 
 private const val SOURCE_LABEL_LIMIT = 72

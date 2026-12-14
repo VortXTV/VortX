@@ -93,6 +93,9 @@ function menuChoices(menu: QuickMenu, filters: SourceQuickFilters, index: Source
 
 export interface SourceToolsView {
   sort: SourceSort;
+  otherSort?: SourceSort;
+  extra: number;
+  limited: boolean;
   filters: SourceQuickFilters;
   menu: QuickMenu | null;
   /** The listed groups before the range and codec filters, for the counts: only the chosen add-on's when one is. */
@@ -102,14 +105,23 @@ export interface SourceToolsView {
 /** The order buttons, the range and codec chips (plus Reset once one is used), the open choices, and the note. */
 export function sourceTools(view: SourceToolsView): string {
   const active = quickFiltersActive(view.filters);
-  const sortButtons = SORT_CHOICES.map(({ id, label }) => {
-    const on = view.sort === id;
-    return `<button class="seg${on ? " selected" : ""}" data-action="source-sort" data-sort="${id}" aria-pressed="${on}">${label}</button>`;
-  }).join("");
+  function sortButtons(sort: SourceSort, action: string, title: string): string {
+    const buttons = SORT_CHOICES.map(({ id, label }) =>
+      `<button class="seg${sort === id ? " selected" : ""}" data-action="${action}" data-sort="${id}" aria-pressed="${sort === id}">${label}</button>`
+    ).join("");
+    return `<div class="segmented" role="group" aria-label="${title}">${buttons}</div>`;
+  }
+  const order = view.otherSort
+    ? `<span class="muted small">Instant filter</span>${sortButtons(view.sort, "source-sort", "Sort links matching the Instant filter")}
+       <span class="muted small">Other sources</span>${sortButtons(view.otherSort, "source-other-sort", "Sort other sources")}`
+    : sortButtons(view.sort, "source-sort", "Sort sources by");
+  const limit = view.extra ? `<button class="chip" data-action="source-limit" aria-pressed="${view.limited}">${view.limited
+    ? "Show " + view.extra + " more" : view.otherSort ? "Top 3 per add-on in each group" : "Top 3 per add-on"}</button>` : "";
   const reset = active ? `<button class="chip" data-action="quick-reset">Reset list filters</button>` : "";
   const help = active || view.menu ? `<p class="muted small source-help">${escapeHtml(LIST_ONLY_HELP)}</p>` : "";
   return `<div class="source-tools">
-      <div class="segmented" role="group" aria-label="Sort sources by">${sortButtons}</div>
+      ${order}
+      <button class="chip" data-action="source-separate" aria-pressed="${!!view.otherSort}">${view.otherSort ? "Combine sources" : "Group by Instant filter"}</button>${limit}
       <div class="source-quick" role="group" aria-label="Source list filters">${
         menuChip("range", view.filters, view.menu)}${menuChip("codec", view.filters, view.menu)}${reset}</div>
     </div>${view.menu ? menuChoices(view.menu, view.filters, view.index) : ""}${help}`;

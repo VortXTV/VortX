@@ -1,7 +1,7 @@
+import CryptoKit
 import Foundation
 
-/// The viewer's last explicit primary subtitle state for one series. Codable plain values only, so the same
-/// record can later travel in a sync document without a schema change.
+/// Device-only primary subtitle memory. Never serialise this record into a profile field.
 struct SeriesSubtitleChoice: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable {
         case embedded, addon, community
@@ -11,7 +11,7 @@ struct SeriesSubtitleChoice: Codable, Equatable, Sendable {
     var enabled: Bool
     /// Canonical base language (`en`, `ja`), nil when the chosen track carried no usable tag.
     var language: String?
-    /// Where the chosen subtitle came from. Kept for add-on preference and a later synced model.
+    /// Where the chosen subtitle came from. A choice adopted from the profile has no source.
     var kind: Kind?
     /// Whether the chosen track was a forced (foreign-parts-only) subtitle.
     var forced: Bool
@@ -26,7 +26,7 @@ struct SeriesSubtitleChoice: Codable, Equatable, Sendable {
 /// Deliberately a SIBLING of `SeriesSourceSticky`, never a field of its `Snapshot`: binge preparation admits a
 /// prepared next episode only while that snapshot is unchanged, so a subtitle toggle stored there would discard
 /// the prepared episode. Only explicit viewer picks are recorded (never an automatic selection), and the store is
-/// device-local for now (`SettingsBackup.deviceLocalKeyPrefixes`). Same namespace, cap and main-actor ownership
+/// device-local (`SettingsBackup.deviceLocalKeyPrefixes`). Same namespace, cap and main-actor ownership
 /// as `SeriesSourceSticky`.
 ///
 /// Every account has the same owner profile id, so the choices belong with the device playback memory:
@@ -102,6 +102,15 @@ enum SeriesSubtitleMemory {
         }
     }
 
+    /// Only an explicit Use action imports a profile preference. No originating track or provider is implied.
+    @MainActor
+    fileprivate static func adopt(series: String, language: String?, forced: Bool) {
+        guard let language else { return recordOff(seriesKey: series) }
+        store(seriesKey: series) { _ in
+            SeriesSubtitleChoice(enabled: true, language: language, kind: nil, forced: forced, ts: Date())
+        }
+    }
+
     @MainActor
     private static func store(seriesKey: String, _ make: (SeriesSubtitleChoice?) -> SeriesSubtitleChoice) {
         guard !seriesKey.isEmpty else { return }
@@ -130,4 +139,109 @@ enum SeriesSubtitleMemory {
         let code = AudioLanguagePolicy.canonical(trimmed)
         return unknown.contains(code) ? nil : code
     }
+}
+
+/// A single explicit transfer between this device and one signed-in profile. Neither opening
+/// the page nor the arrival of a newer cloud register can change the current player or memory.
+struct SeriesSubtitleShare: Equatable, Sendable {
+    static let prefix = "seriesSubtitles.v1."
+    static func field(account: UUID, profile: UUID, series: String) -> String? {
+        guard (1...160).contains(series.utf8.count), series.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                || [45, 46, 58, 95].contains($0)
+        }) else { return nil }
+        let identity = "\(account.uuidString)/\(profile.uuidString)/\(series)"
+        return prefix + SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    enum Action: String, Sendable { case save, use, remove }
+    private struct Preference: Equatable, Sendable {
+        private static let knownCodes = Set(Locale.LanguageCode.isoLanguageCodes.map(\.identifier))
+        let language: String?
+        let forced: Bool
+        var wire: String { language.map { (forced ? "forced." : "full.") + $0 } ?? "off" }
+        var label: String {
+            guard let language else { return "Off" }
+            return language.uppercased() + (forced ? " (forced)" : "")
+        }
+
+        init?(_ wire: String) {
+            if wire == "off" { language = nil; forced = false; return }
+            guard wire.utf8.count <= 10 else { return nil }
+            let parts = wire.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 2, parts[0] == "full" || parts[0] == "forced" else { return nil }
+            let code = String(parts[1])
+            guard (2...3).contains(code.utf8.count), code.utf8.allSatisfy({ (97...122).contains($0) }),
+                  SeriesSubtitleMemory.canonicalLanguage(code) == code, Self.knownCodes.contains(code) else { return nil }
+            language = code
+            forced = parts[0] == "forced"
+        }
+
+        init?(_ choice: SeriesSubtitleChoice) {
+            if !choice.enabled { self.init("off"); return }
+            guard let code = choice.language else { return nil }
+            self.init((choice.forced ? "forced." : "full.") + code)
+        }
+    }
+
+    private let original: SeriesSubtitleChoice?
+    private let device: Preference?
+    private let saved: Preference?
+    var localValue: String? { device?.wire }
+    init?(local: SeriesSubtitleChoice?, saved: String?) {
+        original = local
+        device = local.flatMap { Preference($0) }
+        if let saved {
+            guard let parsed = Preference(saved) else { return nil }
+            self.saved = parsed
+        } else {
+            self.saved = nil
+        }
+    }
+
+    var actions: [Action] {
+        var result: [Action] = []
+        if device != saved {
+            if device != nil { result.append(.save) }
+            if saved != nil { result.append(.use) }
+        }
+        if saved != nil { result.append(.remove) }
+        return result
+    }
+
+    func row(_ action: Action) -> (label: String, detail: String) {
+        switch action {
+        case .save: return ("Save to profile", device?.label ?? "")
+        case .use: return ("Use on next load", saved?.label ?? "")
+        case .remove: return ("Remove from profile", saved?.label ?? "")
+        }
+    }
+
+    @MainActor
+    func adopt(series: String, profile: UUID, holdForCurrentLoad: (SeriesSubtitleChoice?) -> Void = { _ in }) -> Bool {
+        guard let saved, actions.contains(.use), !series.isEmpty, ProfileStore.shared.activeID == profile,
+              SeriesSubtitleMemory.choice(for: series) == original else { return false }
+        holdForCurrentLoad(original)
+        SeriesSubtitleMemory.adopt(series: series, language: saved.language, forced: saved.forced)
+        return true
+    }
+}
+
+/// A Use action persists immediately, but this load's first track pass and any late
+/// add-on or pool callback must keep the same decision. A frozen nil means global policy.
+struct SeriesSubtitleLoadHold<Load: Equatable> {
+    private var held: (series: String, load: Load, choice: SeriesSubtitleChoice?)?
+
+    mutating func freeze(_ original: SeriesSubtitleChoice?, series: String, load: Load) {
+        guard held?.series != series || held?.load != load else { return }
+        held = (series, load, original)
+    }
+
+    func memory(series: String?, load: Load?, current: @autoclosure () -> SeriesSubtitleChoice?) -> SeriesSubtitleChoice? {
+        guard let series else { return nil }
+        guard let held, held.series == series, held.load == load else { return current() }
+        return held.choice
+    }
+
+    mutating func clear() { held = nil }
 }

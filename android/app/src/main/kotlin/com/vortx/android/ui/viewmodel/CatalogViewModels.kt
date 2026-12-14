@@ -1,6 +1,8 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.foryou.SmartWatched
 import com.vortx.android.foryou.englishForYouTitle
+import com.vortx.android.foryou.smartWatched
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -9,6 +11,8 @@ import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.CatalogPreferencesStore
 import com.vortx.android.data.ContinueWatchingDismissal
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.ui.tv.TvLibraryFocus
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.data.HomeUpdate
 import com.vortx.android.home.BecauseYouWatchedModel
@@ -84,6 +88,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -260,6 +265,7 @@ class HomeViewModel internal constructor(
     private var simklWatchlist: List<MetaItem> = emptyList()
     private var becauseYouWatchedRail: Catalog? = null
     private var mediaServerRails: List<Catalog> = emptyList()
+    private var mediaServerOwner: com.vortx.android.player.PlaybackOwnerToken? = null
     // Editorial rails are GLOBAL (not profile-specific), like Apple's CuratedCollectionsModel, so they are
     // never cleared on an owner change; the model's own StateFlow keeps this field current.
     private var editorialRails: List<Catalog> = emptyList()
@@ -276,7 +282,8 @@ class HomeViewModel internal constructor(
     // For You: rows from the profile's interests and smart collections pinned to Home (Apple parity).
     private var forYouCatalogs: List<Catalog> = emptyList()
     private var forYouOwned: Set<String> = emptySet()
-    private var forYouWatched: Set<String> = emptySet()
+    private var forYouHistory: Pair<ContinueWatchingOwner, SmartWatched>? = null
+    private var forYouHistoryJob: Job? = null
     private val forYouRows = forYouStore?.let {
         com.vortx.android.foryou.ForYouRowsModel(scope = scope, onRows = { rows ->
             forYouCatalogs = com.vortx.android.foryou.forYouCatalogs(rows, forYouTitle)
@@ -340,6 +347,8 @@ class HomeViewModel internal constructor(
                     .drop(1)
                     .collectLatest {
                         clearSelectedContinueWatching()
+                        mediaServerCatalogs.clear()
+                        mediaServerRails = emptyList()
                         publishHome()
                         refreshPersonalizedRails()
                     }
@@ -374,8 +383,7 @@ class HomeViewModel internal constructor(
         }
         scope.launch {
             MediaServerRepository.configurationBoundary.drop(1).collectLatest {
-                mediaServerCatalogs.clear()
-                mediaServerRails = emptyList()
+                mediaServerRails = mediaServerCatalogs.configurationChanged(mediaServerOwner)
                 publishHome()
                 refreshPersonalizedRails()
             }
@@ -523,17 +531,14 @@ class HomeViewModel internal constructor(
             val library = libraryResult.getOrNull()?.items.orEmpty()
             val continueWatching = rows.firstOrNull { it.id == "continue" }?.items.orEmpty()
             val watchlist = watchlistStore?.items?.value.orEmpty()
-            if (libraryResult.isSuccess) {
-                forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
-                forYouWatched = library.filter { it.watched }.mapTo(hashSetOf()) { it.id }
-                refreshForYou()
-            }
             fun requestIsCurrent(): Boolean =
                 generation == personalizedGeneration &&
                     owner == currentReleaseOwner() &&
                     historyOwner == repo.continueWatchingOwner()
 
             if (!requestIsCurrent()) return@launch
+            if (libraryResult.isSuccess) forYouOwned = (continueWatching + library).mapTo(hashSetOf()) { it.id }
+            refreshForYou()
             val topPicksWork = async {
                 topPicks.refresh(continueWatching, library) {
                     topPicksItems = emptyList()
@@ -555,6 +560,7 @@ class HomeViewModel internal constructor(
             }
             val traktWork = async { traktRails.refresh() }
             val simklWork = async { simklRails.refresh() }
+            val viewer = com.vortx.android.player.PlaybackOwnerEpoch.capture()
             val mediaServerWork = async { mediaServerCatalogs.refresh() }
             val releaseWork = async {
                 val addonsResult = addonsWork.await()
@@ -588,12 +594,15 @@ class HomeViewModel internal constructor(
             }
             val upcomingChanged = upcoming?.let(::applyReleaseCalendar) == true
             if (because.changed) becauseYouWatchedRail = because.rail
-            if (media.changed) mediaServerRails = media.rails
+            val serverRows = if (viewer?.isActive == true) media.rails else emptyList()
+            val serverChanged = serverRows != mediaServerRails || mediaServerOwner !== viewer
+            mediaServerOwner = viewer
+            mediaServerRails = serverRows
             val externalChanged = traktWatchlist != trakt.items || simklWatchlist != simkl.items
             traktWatchlist = trakt.items
             simklWatchlist = simkl.items
             if (
-                refreshed.changed || because.changed || media.changed || upcomingChanged ||
+                refreshed.changed || because.changed || serverChanged || upcomingChanged ||
                 trakt.changed || simkl.changed || externalChanged
             ) {
                 publishHome()
@@ -617,9 +626,28 @@ class HomeViewModel internal constructor(
     private fun refreshForYou() {
         val store = forYouStore ?: return
         val state = store.state.value
-        val enabled = state.ready && state.profileId?.equals(activeProfileId(), ignoreCase = true) == true &&
-            ProfileStore.sharedOrNull()?.active?.isKids != true
-        forYouRows?.refresh(state.profileId, state.interests, state.collections, forYouOwned, forYouWatched, enabled)
+        val profile = state.profileId
+        fun admitted() = state.ready && profile?.equals(activeProfileId(), ignoreCase = true) == true &&
+            ProfileStore.sharedOrNull()?.let { it.active?.isKids != true && !it.needsPicker } != false
+        val enabled = admitted()
+        val owner = renderedOwner?.takeIf { candidate ->
+            enabled && profile != null && state.origin?.owner != null &&
+                state.collections.any { it.home && it.rules.hideWatched } &&
+                continueWatchingOwnerIsKnown(candidate, profile) && repo.continueWatchingOwner() == candidate
+        }
+        forYouHistoryJob?.cancel()
+        if (forYouHistory?.first != owner) forYouHistory = null
+        val mounted = renderedOwner?.let { state.origin?.owner == null || it.profileId == profile } == true
+        forYouRows?.refresh(profile, state.interests, state.collections, forYouOwned, forYouHistory?.second, enabled && mounted)
+        if (owner != null) forYouHistoryJob = scope.launch {
+            val history = repo.playbackHistorySnapshot(owner).getOrNull()
+            coroutineContext.ensureActive()
+            if (renderedOwner == owner && store.state.value == state && admitted()) {
+                val watched = if (repo.continueWatchingOwner() == owner) smartWatched(owner, history) else null
+                forYouHistory = watched?.let { owner to it }
+                forYouRows?.updateWatched(watched)
+            }
+        }
         _forYouUi.value = com.vortx.android.foryou.forYouOpeningUi(state, enabled,
             railPreferences?.state?.value?.hidden?.contains(HomeRail.FOR_YOU) == true)
     }
@@ -704,6 +732,13 @@ class HomeViewModel internal constructor(
         }
     }
 
+    /** A collected row list may still belong to the previous viewer during an account or profile change. */
+    internal fun ownsAmbientRows(rows: List<Catalog>, profileId: String): Boolean {
+        val owner = renderedOwner ?: return false
+        return (_state.value as? UiState.Success)?.data === rows && continueWatchingOwnerIsKnown(owner, profileId) &&
+            owner == repo.continueWatchingOwner()
+    }
+
     internal fun localContinueWatchingResume(item: MetaItem, renderedDownloadId: String? = null): MetaItem? {
         val ownerToken = com.vortx.android.player.PlaybackOwnerEpoch.capture() ?: return null
         val original = currentContinueWatchingPermit()
@@ -768,6 +803,12 @@ class HomeViewModel internal constructor(
 
     /** Clear every owner-derived client rail before the replacement owner can render. */
     private fun clearOwnerPersonalizedRows() {
+        forYouHistoryJob?.cancel()
+        forYouHistory = null
+        forYouOwned = emptySet()
+        // The replacement base rows have not been installed yet. Do not publish the old board.
+        forYouCatalogs = emptyList()
+        forYouRows?.clear(notify = false)
         personalizedJob?.cancel()
         personalizedGeneration += 1
         becauseYouWatched.clear()
@@ -829,7 +870,10 @@ class HomeViewModel internal constructor(
             }) else row
         } else selectedRows
         val externalRows = withExternalWatchlistRails(traktContinueWatchingRows, traktWatchlist, simklWatchlist)
-        val serverRows = withMediaServerRails(externalRows, mediaServerRails)
+        val serverRows = withMediaServerRails(
+            externalRows,
+            if (mediaServerOwner?.isActive == true) mediaServerCatalogs.visibleRails(mediaServerRails) else emptyList(),
+        )
         val importedRows = withImportedCatalogRails(serverRows, importedRails)
         val calendarRows = withReleaseCalendarRails(importedRows, upcomingEpisodes, upcomingMovies)
         // Editorial rails are spliced last; HomeRailPreferences.arrange re-groups everything by HomeRail and
@@ -1230,6 +1274,38 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
     private var genreProfileID: String? = null
     private val _genreScope = MutableStateFlow<Pair<String?, ContinueWatchingOwner?>>(null to null)
     internal val genreScope = _genreScope.asStateFlow()
+    internal var tvReturnFocus: TvLibraryFocus? = null
+        private set
+
+    internal fun rememberTvCard(focus: TvLibraryFocus, item: MetaItem, open: (() -> Unit)?, mark: Boolean?,
+                                onRefresh: (TvLibraryFocus) -> Unit) {
+        val library = (_state.value as? UiState.Success)?.data ?: return
+        val live = focus.rebind(item, library.owner, library.items) ?: return
+        if (!focus.current() || repo.continueWatchingOwner() != focus.owner) return
+        tvReturnFocus = focus
+        if (open != null) {
+            open()
+            return
+        }
+        val native = repo as? NativeCatalogRepository ?: return
+        val request = currentRequestJson
+        viewModelScope.launch {
+            if (mark == null) native.removeLibraryCard(live.id, focus.owner, live.type, focus::current)
+            else native.markLibraryCard(live, mark, focus.owner, focus::current)
+            if (tvReturnFocus !== focus || currentRequestJson != request || !focus.current()) return@launch
+            val result = repo.library(request)
+            if (tvReturnFocus === focus && currentRequestJson == request &&
+                result.getOrNull()?.owner == focus.owner && focus.current()) {
+                publishLibrary(result)
+                onRefresh(focus)
+            }
+        }
+    }
+
+    internal fun finishTvFocus(focus: TvLibraryFocus) {
+        if (tvReturnFocus === focus) tvReturnFocus = null
+    }
+
     private val randomPicker = RandomLibraryPickModel(
         scope = viewModelScope,
         captureOwner = repo::continueWatchingOwner,

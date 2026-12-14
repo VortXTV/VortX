@@ -25,15 +25,18 @@ const mocks = {
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
     const s = globalThis.__playerStallHop;
-    const control = { ctx, video, setHls() {}, dispose() {}, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {},
+    const control = { ctx, video, episodeEnds: 0, atEpisodeEnd(next) { this.episodeEnds++; next(); },
+      setHls() {}, dispose() {}, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {},
       consumeAutoMuted() { return false; }, toast(msg) { s.toasts.push(msg); }, timingNotice() {}, notice() {}, setSkipSegments() {},
+      gamepadTarget() { return video; }, gamepad(event) { return event.action === "sources" && !!ctx.onShowSources?.(); },
+      isPrompting() { return false; },
       dismissSurface() { return false; } };
     s.controls.push(control); return control;
   }`,
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|subtitleCues|subtitleFile|subtitleTiming)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|subtitleCues|subtitleFile|subtitleTiming|seriesSubtitles|addon|nativeProfileEvents|store|profiles|settings)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -48,8 +51,14 @@ class Video extends EventTarget {
   setAttribute() {} removeAttribute() {} load() {} canPlayType() { return ""; }
   appendChild() {} play() { this.paused = false; return Promise.resolve(); } pause() { this.paused = true; }
 }
-class Node {
-  constructor(tag) { this.tag = tag; this.textContent = ""; this.attributes = {}; this.style = {}; }
+class Node extends EventTarget {
+  children = [];
+  appendChild(child) { this.children.push(child); }
+  remove() { state.host.children = state.host.children.filter(child => child !== this); }
+  contains(node) { return this.children.includes(node); }
+  focus() { document.activeElement = this; }
+  click() { this.dispatchEvent(new Event("click")); }
+  constructor(tag) { super(); this.tag = tag; this.textContent = ""; this.attributes = {}; this.style = {}; }
   setAttribute(name, value) { this.attributes[name] = value; }
 }
 const classes = new Set(["hidden"]);
@@ -107,6 +116,25 @@ function withClock(run) {
 const CHAIN = ["https://media.test/a-1080.mp4", "https://media.test/b-720.mp4", "https://media.test/c-1080.mp4", "https://media.test/d-2160.mp4"];
 const CHAIN_FACTS = facts([[CHAIN[0], 1080], [CHAIN[1], 720], [CHAIN[2], 1080], [CHAIN[3], 2160]]);
 
+test("controller delivery belongs to the mounted player and expires at a replacement or close", withClock(async () => {
+  let shown = 0;
+  const event = { action: "sources" };
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, onShowSources: () => { shown++; return true; } });
+  const first = current();
+  const old = state.controls.at(-1).ctx.onShowSources;
+  assert.equal(player.playerGamepadTarget(), first);
+  assert.equal(player.handlePlayerGamepad(event), true);
+  assert.equal(current(), first, "the command cannot try the next file");
+  await player.play(CHAIN[1], "Another title");
+  assert.notEqual(player.playerGamepadTarget(), first);
+  assert.equal(old(), false);
+  assert.equal(player.handlePlayerGamepad(event), false);
+  assert.equal(shown, 1);
+  player.close();
+  assert.equal(player.playerGamepadTarget(), null);
+  assert.equal(player.handlePlayerGamepad(event), false);
+}));
+
 test("a source buffering with no progress hands over to the next source at or above its picture, at the same place", withClock(async () => {
   await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS });
   const first = current();
@@ -163,9 +191,13 @@ test("an ended event from a retired source cannot trigger the current episode's 
   const retired = current();
   playFor(60);
   stallFor(30);
+  const active = state.controls.at(-1);
+  assert.notEqual(active.video, retired);
   retired.dispatchEvent(new Event("ended"));
+  assert.equal(active.episodeEnds, 0);
   assert.equal(next, 0);
   current().dispatchEvent(new Event("ended"));
+  assert.equal(active.episodeEnds, 1);
   assert.equal(next, 1);
 }));
 
@@ -393,4 +425,255 @@ test("a file source reports its decoded picture with its first frame; an adaptiv
   Object.assign(current(), { videoWidth: 640, videoHeight: 360 });
   current().dispatchEvent(new Event("playing"));
   assert.deepEqual(outcomes.at(-1), { url: "https://media.test/live.m3u8", outcome: { kind: "played" } });
+}));
+
+const prompt = () => state.host.children.find(node => node.attributes?.role === "group");
+const button = name => prompt()?.children.find(node => !node.hidden && node.textContent === name);
+async function interrupted(overrides = {}) {
+  const run = { live: true, offered: 0, played: [], chosen: 0 };
+  const continuity = {
+    current: () => run.live, automatic: () => true, minimumHeight: null, minimumFloor: null,
+    measured() {}, audioChanged() {}, choose() { run.chosen++; },
+    reviewLower(url, height) {
+      assert.equal(url, CHAIN[0]);
+      assert.equal(height, 1080);
+      run.offered++;
+      return { resolution: 720, current: () => run.live, play: seconds => run.played.push(seconds) };
+    },
+  };
+  await player.play(CHAIN[0], "Episode", { item: { id: "series", name: "Episode", type: "series", resumeId: "series:1:2" },
+    sourceFacts: CHAIN_FACTS, continuity, ...overrides });
+  Object.assign(current(), { videoWidth: 1920, videoHeight: 1080 });
+  current().dispatchEvent(new Event("playing"));
+  playFor(60);
+  return run;
+}
+
+test("Back dismisses a quality review without closing the menu underneath", withClock(async () => {
+  const run = await interrupted();
+  const control = state.controls.at(-1);
+  let dismissed = 0;
+  control.dismissSurface = () => { dismissed++; return true; };
+  stallFor(8); playFor(2); stallFor(8);
+  button("Review 720p").click();
+  assert.equal(player.dismissPlayerSurface(), true);
+  assert.equal(prompt(), undefined);
+  assert.equal(dismissed, 0);
+  assert.deepEqual(run.played, []);
+  assert.equal(player.dismissPlayerSurface(), true);
+  assert.equal(dismissed, 1);
+}));
+
+test("two separate buffering spells offer a review, then only explicit Play can change the picture", withClock(async () => {
+  const run = await interrupted();
+  const first = current();
+  stallFor(11);
+  assert.equal(prompt(), undefined);
+  playFor(3); stallFor(7);
+  const offer = button("Review 720p");
+  assert.ok(offer);
+  assert.notEqual(document.activeElement, offer);
+  offer.focus();
+  assert.deepEqual(run.played, []);
+  offer.click();
+  assert.deepEqual(run.played, []);
+  assert.equal(current(), first);
+  assert.equal(run.offered, 1);
+  const play = button("Play 720p");
+  play.click(); play.click();
+  assert.deepEqual(run.played, [63]);
+  assert.equal(prompt(), undefined);
+}));
+
+test("one long interruption, a seek, offline, pause, live media or no progress never proves repeated stalls", withClock(async () => {
+  for (const transition of ["one", "seek", "offline", "pause", "live", "hidden", "credits"]) {
+    const run = await interrupted();
+    const vid = current();
+    stallFor(9);
+    if (transition === "one") stallFor(75);
+    else {
+      if (transition === "seek") vid.dispatchEvent(new Event("seeking"));
+      if (transition === "offline") navigator.onLine = false;
+      if (transition === "pause") vid.paused = true;
+      if (transition === "live") vid.duration = Infinity;
+      if (transition === "hidden") document.hidden = true;
+      if (transition === "credits") vid.currentTime = vid.duration - 9;
+      playFor(3); stallFor(9);
+    }
+    navigator.onLine = true;
+    document.hidden = false;
+    assert.equal(run.offered, 0, transition);
+    assert.equal(run.chosen, transition === "one" ? 1 : 0, transition);
+    assert.equal(current(), vid);
+  }
+}));
+
+test("dismissal, Escape, expiry, owner retirement and a replacement all invalidate old offer presses", withClock(async () => {
+  for (const action of ["keep", "escape", "back", "expire", "owner", "seek", "offline", "replace", "pause", "resumed", "captions"]) {
+    const run = await interrupted();
+    stallFor(8); playFor(2); stallFor(8);
+    button("Review 720p").click();
+    const confirm = button("Play 720p");
+    assert.equal(player.playerGamepadTarget(), null, "the review owns the player until dismissed");
+    assert.equal(player.handlePlayerGamepad({ action: "sources" }), false);
+    if (action === "keep") button("Keep watching").click();
+    if (action === "escape") document.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+    if (action === "back") assert.equal(player.dismissPlayerSurface(), true);
+    if (action === "expire") stallFor(48);
+    if (action === "owner") run.live = false;
+    if (action === "seek") current().dispatchEvent(new Event("seeking"));
+    if (action === "offline") navigator.onLine = false;
+    if (action === "replace") await player.play(CHAIN[3], "Another episode");
+    if (action === "pause") current().paused = true;
+    if (action === "resumed") playFor(2);
+    if (action === "captions") state.controls.at(-1).ctx.onSelectSubtitle(null);
+    confirm.click();
+    navigator.onLine = true;
+    assert.deepEqual(run.played, [], action);
+    assert.equal(prompt(), undefined, action);
+    assert.equal(run.chosen, 0, action);
+    playFor(8); stallFor(8); playFor(2); stallFor(8);
+    assert.equal(run.offered, 1, action);
+  }
+}));
+
+test("a safe automatic mirror has priority over offering a lower picture", withClock(async () => {
+  const run = await interrupted({ fallbacks: CHAIN });
+  stallFor(8); playFor(2); stallFor(8);
+  assert.equal(run.offered, 0);
+  stallFor(22);
+  assert.equal(current().src, CHAIN[2]);
+  assert.deepEqual(run.played, []);
+}));
+
+test("a sustained stall still returns to choices after a dismissed lower offer", withClock(async () => {
+  const run = await interrupted();
+  stallFor(8); playFor(2); stallFor(35);
+  assert.equal(run.chosen, 0);
+  button("Keep watching").click();
+  stallFor(29);
+  assert.equal(run.chosen, 0);
+  stallFor(1);
+  assert.equal(run.chosen, 1);
+  assert.equal(run.offered, 1);
+  assert.deepEqual(run.played, []);
+}));
+
+test("a late autoplay rejection cannot mute a successor or restart a retired video", withClock(async () => {
+  const prior = Video.prototype.play;
+  let reject, attempts = 0;
+  Video.prototype.play = function() {
+    if (++attempts === 1) return new Promise((_, fail) => { reject = fail; });
+    return prior.call(this);
+  };
+  try {
+    await player.play(CHAIN[0], "Lower");
+    const old = current();
+    await player.play(CHAIN[1], "New");
+    let muted = 0;
+    state.controls.at(-1).setAutoMuted = () => muted++;
+    reject(new Error("retired"));
+    await settle();
+    assert.deepEqual([muted, attempts, old.muted], [0, 2, false]);
+  } finally { Video.prototype.play = prior; }
+}));
+
+for (const failure of ["decode", "silent", "stall"]) {
+  test("switching off retry during playback stops automatic recovery after " + failure, withClock(async () => {
+    let enabled = true, choices = 0;
+    await player.play(CHAIN[0], "Episode", {
+      fallbacks: CHAIN, sourceFacts: CHAIN_FACTS, badSourceAutoRetry: () => enabled,
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        measured() {}, audioChanged() {}, choose() { choices++; } },
+    });
+    const first = current();
+    Object.assign(first, { videoWidth: 1920, videoHeight: 1080 });
+    if (failure === "silent") first.webkitAudioDecodedByteCount = 0;
+    first.dispatchEvent(new Event("playing"));
+    enabled = false;
+    playFor(failure === "stall" ? 60 : 3);
+    if (failure === "stall") stallFor(31);
+    if (failure === "decode") first.dispatchEvent(new Event("error"));
+    await settle();
+    assert.equal(current(), first);
+    assert.deepEqual(state.toasts, []);
+    assert.equal(choices, failure === "decode" ? 1 : 0);
+    const before = choices;
+    state.controls.at(-1).ctx.onTryNextSource();
+    assert.equal(choices, before + 1, "the manual chooser stays available");
+  }));
+}
+
+test("retry on still skips lower sources and off still allows an explicit manual pick", withClock(async () => {
+  await interrupted({ fallbacks: CHAIN, badSourceAutoRetry: () => true });
+  current().dispatchEvent(new Event("error"));
+  assert.equal(current().src, CHAIN[2]);
+  await player.play(CHAIN[0], "Episode", { fallbacks: CHAIN, sourceFacts: CHAIN_FACTS, badSourceAutoRetry: () => false });
+  state.controls.at(-1).ctx.onTryNextSource();
+  assert.equal(current().src, CHAIN[1]);
+}));
+
+test("retry off still lets a viewer review and confirm a lower resolution after repeated buffering", withClock(async () => {
+  const run = await interrupted({ fallbacks: CHAIN, badSourceAutoRetry: () => false });
+  stallFor(11);
+  playFor(3);
+  stallFor(7);
+  button("Review 720p").click();
+  assert.deepEqual(run.played, []);
+  button("Play 720p").click();
+  assert.deepEqual(run.played, [63]);
+}));
+
+for (const type of ["network", "media", "other"]) {
+  test("fatal HLS " + type + " offers manual choice without restarting when retry is off", withClock(async () => {
+    let recoveries = 0, choices = 0;
+    const url = "https://media.test/start.m3u8";
+    await player.play(url, "Episode", {
+      fallbacks: [url, CHAIN[2]], sourceFacts: facts([[url, 1080], [CHAIN[2], 1080]]),
+      badSourceAutoRetry: () => false,
+      continuity: { minimumHeight: null, minimumFloor: null, current: () => true, automatic: () => true,
+        language: "en", measured() {}, audioChanged() {}, choose() { choices++; } },
+    });
+    const first = current();
+    Object.assign(first, { videoWidth: 1920, videoHeight: 1080 });
+    first.dispatchEvent(new Event("playing"));
+    const hls = state.hls.at(-1);
+    assert.equal(hls.url, url, "the deliberate first load still starts");
+    hls.startLoad = hls.recoverMediaError = () => { recoveries++; };
+    const error = hls.handlers.get("error");
+    error("error", { fatal: false, type });
+    assert.equal(choices, 0);
+    error("error", { fatal: true, type });
+    assert.equal(current(), first);
+    assert.equal(recoveries, 0);
+    assert.equal(choices, 1);
+  }));
+}
+
+test("a deliberate HLS start and a pending automatic HLS retry check different permissions", withClock(async () => {
+  const url = "https://media.test/mirror.m3u8";
+  const chain = [CHAIN[0], url];
+  let enabled = false, choices = 0;
+  const options = {
+    fallbacks: chain, sourceFacts: facts(chain.map(source => [source, 1080])),
+    badSourceAutoRetry: () => enabled,
+    continuity: { minimumHeight: 1080, minimumFloor: 1080, current: () => true, automatic: () => true,
+      language: "en", measured() {}, audioChanged() {}, choose() { choices++; } },
+  };
+  const count = state.hls.length;
+  await player.play(url, "Picked mirror", options);
+  assert.equal(state.hls.length, count + 1);
+  assert.equal(choices, 0);
+  enabled = true;
+  await player.play(CHAIN[0], "Episode", options);
+  Object.assign(current(), { videoWidth: 1920, videoHeight: 1080 });
+  current().dispatchEvent(new Event("playing"));
+  playFor(5);
+  const first = current();
+  first.dispatchEvent(new Event("error"));
+  assert.notEqual(first, current(), "the retry reached the lazy HLS import");
+  enabled = false;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.hls.length, count + 1);
+  assert.equal(choices, 1);
 }));

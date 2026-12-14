@@ -25,8 +25,9 @@ struct PosterImageNegativeCacheKey: Hashable, Sendable {
     let normalizedURLDigest: String
     let variant: Variant
     let maxPixel: Int
+    let grant: UUID?
 
-    init(url: URL, variant: Variant, maxPixel: Int) {
+    init(url: URL, variant: Variant, maxPixel: Int, grant: UUID? = nil) {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         if var resolved = components {
             resolved.scheme = resolved.scheme?.lowercased()
@@ -43,6 +44,7 @@ struct PosterImageNegativeCacheKey: Hashable, Sendable {
         normalizedURLDigest = digest.map { String(format: "%02x", $0) }.joined()
         self.variant = variant
         self.maxPixel = maxPixel
+        self.grant = grant
     }
 }
 
@@ -296,6 +298,19 @@ enum PosterImageLoader {
         return URLSession(configuration: cfg)
     }()
 
+    // A provider can serve different bytes at the same URL for different viewers.
+    // Scoped images reuse the bounded decoded cache only, never shared HTTP responses.
+    private static let scopedSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.timeoutIntervalForRequest = 20
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+
     /// Fetch bytes and own the shared response/error policy for both poster and tint variants.
     private static func fetchData(
         for request: URLRequest,
@@ -303,11 +318,12 @@ enum PosterImageLoader {
         rawURL: String
     ) async -> Data? {
         do {
-            let (data, response) = try await session.data(for: request)
+            let transport = key.grant == nil ? session : scopedSession
+            let (data, response) = try await transport.data(for: request)
             if Task.isCancelled { return nil }
             if let http = response as? HTTPURLResponse,
                let failure = PosterImageNegativeCachePolicy.failure(forHTTPStatus: http.statusCode) {
-                cache.removeCachedResponse(for: request)
+                if key.grant == nil { cache.removeCachedResponse(for: request) }
                 await negativeCache.record(key, failure: failure)
                 VXProbe.log(
                     "poster",
@@ -476,13 +492,14 @@ enum PosterImageLoader {
     /// Load + decode a poster image for `urlString`, off the main thread, bounded, cached. Returns nil on a
     /// real failure OR on cancellation (the caller treats nil-from-cancel as "retry next appear", so a
     /// scroll-away never latches a blank card). `maxPixel` downsamples very large art to a sane on-card size.
-    static func load(_ urlString: String?, maxPixel: CGFloat = 900) async -> VXPosterImage? {
+    static func load(_ urlString: String?, maxPixel: CGFloat = 900, grant: UUID? = nil) async -> VXPosterImage? {
         guard let raw = urlString, !raw.isEmpty, let url = URL(string: raw) else {
             VXProbe.log("poster", "load BAIL bad/empty host=\(probeHost(urlString)) -> nil")
             return nil
         }
         let pixel = Int(maxPixel)
-        let cacheKey = HeroArtworkQualityPolicy.decodedCacheIdentity(url: url, maxPixel: pixel)
+        let identity = HeroArtworkQualityPolicy.decodedCacheIdentity(url: url, maxPixel: pixel)
+        let cacheKey = grant.map { "\(identity)#grant=\($0)" } ?? identity
         let imageMemory = decodedMemory(maxPixel: pixel)
         if let hit = imageMemory.value(forKey: cacheKey) {
             return hit
@@ -490,7 +507,8 @@ enum PosterImageLoader {
         let key = PosterImageNegativeCacheKey(
             url: url,
             variant: .poster,
-            maxPixel: pixel
+            maxPixel: pixel,
+            grant: grant
         )
         if await negativeCache.shouldSuppress(key) {
             return nil
@@ -524,7 +542,7 @@ enum PosterImageLoader {
         }
 
         var req = URLRequest(url: url)
-        req.cachePolicy = .returnCacheDataElseLoad   // poster art is immutable; prefer the (now large) disk cache
+        req.cachePolicy = grant == nil ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData
         // Sign via HEADERS (not a query signature) for our gated art hosts (poster.vortx.tv / erdb.vortx.tv):
         // this path owns the URLRequest, and headers are NOT part of the URLCache key, so the large disk
         // cache above stays warm. A query-signed URL would carry a per-second `vts` and change the cache key
@@ -537,7 +555,7 @@ enum PosterImageLoader {
         // Decode + downsample OFF the main thread so scrolling never blocks on a poster decode.
         guard !Task.isCancelled else { return nil }
         guard let image = decode(data, maxPixel: maxPixel) else {
-            cache.removeCachedResponse(for: req)
+            if grant == nil { cache.removeCachedResponse(for: req) }
             await negativeCache.record(key, failure: .terminal)
             VXProbe.log("poster", "decode FAILED host=\(probeHost(raw)) bytes=\(data.count) -> nil-because-failed")
             return nil

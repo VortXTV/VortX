@@ -1,5 +1,6 @@
 package com.vortx.android.ui.screens
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
@@ -16,34 +18,52 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.vortx.android.R
+import com.vortx.android.VortXApplication
+import com.vortx.android.engine.ServerEditionTrial
+import com.vortx.android.mediaserver.serverProfileEligible
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.mediaserver.MediaServerAuthException
+import com.vortx.android.mediaserver.serverSignInMessage
 import com.vortx.android.mediaserver.MediaServerAuthResult
 import com.vortx.android.mediaserver.MediaServerAddResult
 import com.vortx.android.mediaserver.MediaServerKind
+import com.vortx.android.mediaserver.MediaServerHttp
 import com.vortx.android.mediaserver.MediaServerRecord
 import com.vortx.android.mediaserver.MediaServerRemovalResult
 import com.vortx.android.mediaserver.MediaServerRepository
 import com.vortx.android.mediaserver.MediaServerResolve
+import com.vortx.android.mediaserver.ServerLibrary
+import com.vortx.android.mediaserver.ServerSettingsViewer
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.mediaserver.PlexClient
 import com.vortx.android.mediaserver.PlexServerCandidate
 import com.vortx.android.mediaserver.JellyfinClient
@@ -52,12 +72,17 @@ import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.vortxGlassRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 /// Settings > Media servers: connect and manage the user's own Plex, Jellyfin, and Emby servers so a title
@@ -67,18 +92,50 @@ import java.util.UUID
 /// navigates away from is simply cancelled with the composition scope; once a token is stored, reopening shows
 /// the server connected.
 ///
-/// DORMANT: with no server connected the app makes zero media-server network calls anywhere; this screen is
-/// the only surface that originates one (in an add flow).
+/// Browsing is on demand. Only a connected server can open a library.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     val appContext = LocalContext.current.applicationContext
     LaunchedEffect(Unit) { MediaServerRepository.init(appContext) }
 
-    var servers by remember { mutableStateOf(MediaServerRepository.servers()) }
-    var adding by remember { mutableStateOf<MediaServerKind?>(null) }
+    val store = ProfileStore.sharedOrNull()
+    val roster = store?.pickerRoster?.collectAsState()?.value
+    val boundary by MediaServerRepository.configurationBoundary.collectAsState()
+    val profile = store?.preparedPlaybackAccess
+    val current = roster?.let { MediaServerRepository.viewer() }
+    val viewer = remember(current, profile) {
+        if (current != null && profile != null) ServerSettingsViewer(current, profile) else null
+    }
+    // A temporary picker or access change can retire the grant between two roster emissions.
+    var expired by remember(viewer) { mutableStateOf(false) }
+    LaunchedEffect(viewer) {
+        if (viewer == null) return@LaunchedEffect
+        while (viewer.current()) delay(100L)
+        expired = true
+    }
+    key(viewer, expired) {
+        MediaServersContent(viewer?.takeUnless { expired }, boundary, onBack, modifier)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, onBack: () -> Unit, modifier: Modifier) {
+    val appContext = LocalContext.current.applicationContext
+    val current = viewer?.owner
+    val refused by MediaServerRepository.refused.collectAsState()
+    var servers by remember(current, boundary) { mutableStateOf(MediaServerRepository.servers(current)) }
+    var browsing by remember(current, boundary) { mutableStateOf<Pair<String, ServerLibrary>?>(null) }
+    var adding by remember(current) { mutableStateOf<MediaServerKind?>(null) }
     var mutationError by remember { mutableStateOf<String?>(null) }
-    fun refresh() { servers = MediaServerRepository.servers() }
+    fun refresh() { servers = MediaServerRepository.servers(current) }
+
+    val selected = browsing
+    if (selected != null && current != null && selected.second.current()) {
+        ServerLibraryScreen(selected.first, selected.second, onBack = { browsing = null }, modifier = modifier)
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -98,22 +155,46 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
+            if (viewer == null || !viewer.current()) {
+                Text("Media server connections are available to the owner and shared adult profiles.")
+                return@Column
+            }
             Text(
                 "Connect your own Plex, Jellyfin, or Emby server to play what you already own straight from " +
                     "your box. Your logins stay on this device (encrypted) and playback streams directly from " +
                     "the server to this device. Your servers rank against your other sources.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
             )
+            if (MediaServerRepository.hasUnboundServers) {
+                Text("Older server connections have no verified account. Sign in to each server again to link it to this account.",
+                    style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+            }
             mutationError?.let {
                 Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger))
+            }
+
+            if (adding == null && servers.any { !it.needsReauth && it.id !in refused }) {
+                ServerEditionSwitch(viewer, boundary)
             }
 
             servers.forEach { record ->
                 ServerCard(
                     record = record,
+                    refusal = refused[record.id],
+                    onBrowse = if (adding != null || record.needsReauth || record.id in refused) null else ({
+                        val native = (appContext as? com.vortx.android.VortXApplication)?.catalogRepository as?
+                            com.vortx.android.engine.NativeCatalogRepository
+                        val library = ServerLibrary.open(record.id, viewer, boundary, native)
+                        if (library == null) mutationError = "This library changed. Reopen Media servers."
+                        else {
+                            mutationError = null
+                            browsing = record.name to library
+                        }
+                    }),
                     onRemove = {
+                        if (!viewer.current()) return@ServerCard false
                         mutationError = null
-                        val result = MediaServerRepository.remove(record.id)
+                        val result = MediaServerRepository.remove(record.id, viewer)
                         refresh()
                         when (result) {
                             MediaServerRemovalResult.REMOVED -> true
@@ -135,6 +216,7 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             val kind = adding
             if (kind != null) {
                 AddServerFlow(
+                    viewer = viewer,
                     kind = kind,
                     onDone = { refresh(); adding = null },
                     onCancel = { adding = null },
@@ -143,6 +225,67 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 AddSection(hasServers = servers.isNotEmpty(), onPick = { adding = it })
             }
         }
+    }
+}
+
+// Retain no screen, server record, credential or native session. The resolver can run under its
+// own monitor, so check only published state there. The settings click also checks viewer.current().
+private fun serverEditionPermission(
+    app: VortXApplication, viewer: ServerSettingsViewer, boundary: Long, mount: WeakReference<Any>,
+): (String?) -> Boolean = proof@{ requested ->
+    val store = ProfileStore.sharedOrNull() ?: return@proof false
+    val roster = store.pickerRoster.value ?: return@proof false
+    val active = store.active ?: return@proof false
+    (requested == null || requested == active.id) &&
+        serverProfileEligible(active, store.needsPicker || roster.needsSelection) &&
+        store.profiles === roster.profiles && active.id == roster.activeID && roster.mount === mount.get() &&
+        app.nativeStreamingAccounts().isPickerMountCurrent(roster.mount, roster.account) &&
+        app.syncManager?.sessionOwnerPresentation?.value == roster.account &&
+        MediaServerRepository.configurationBoundary.value == boundary &&
+        viewer.matches(PlaybackOwnerEpoch.capture(), store.preparedPlaybackAccess) && store.pickerRoster.value === roster
+}
+
+@Composable
+private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long) {
+    val app = LocalContext.current.applicationContext as? VortXApplication ?: return
+    val mount = ProfileStore.sharedOrNull()?.pickerRoster?.value?.mount ?: return
+    val permission = remember(viewer, boundary, mount) {
+        serverEditionPermission(app, viewer, boundary, WeakReference(mount))
+    }
+    val trial = ServerEditionTrial.local
+    // Capture the rendered identity. A queued click must not read a newer choice from the delegate.
+    val expected = trial.state.collectAsState().value
+    val checked = trial.checked(expected)
+    val enabled = expected.available && permission(null)
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var focused by remember { mutableStateOf(false) }
+    val colors = VortXTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .vortxGlassRow(focused = focused)
+            .then(if (focused) Modifier.border(2.dp, colors.accent, VortXShapes.card) else Modifier)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch) { next ->
+                if (scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                    viewer.current() && permission(null)) {
+                    trial.change(expected, if (next) permission else null)
+                }
+            }
+            .padding(VortXTheme.spacing.md),
+        horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.server_edition_resume_title), style = VortXTheme.type.cardTitle)
+            Text(
+                stringResource(if (expected.available) R.string.server_edition_resume_detail
+                    else R.string.server_edition_resume_unavailable),
+                style = VortXTheme.type.label.copy(color = colors.textSecondary),
+            )
+        }
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
@@ -164,7 +307,7 @@ private fun AddSection(hasServers: Boolean, onPick: (MediaServerKind) -> Unit) {
 }
 
 @Composable
-private fun ServerCard(record: MediaServerRecord, onRemove: () -> Boolean) {
+private fun ServerCard(record: MediaServerRecord, refusal: Int?, onBrowse: (() -> Unit)?, onRemove: () -> Boolean) {
     val colors = VortXTheme.colors
     var confirmRemove by remember { mutableStateOf(false) }
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -183,7 +326,9 @@ private fun ServerCard(record: MediaServerRecord, onRemove: () -> Boolean) {
             record.urls.firstOrNull()?.let {
                 Text(it, style = VortXTheme.type.label.copy(color = colors.textTertiary))
             }
-            if (record.needsReauth) {
+            if (refusal == 403) {
+                Text("Access denied. Check your permissions on this server.", style = VortXTheme.type.label.copy(color = colors.danger))
+            } else if (record.needsReauth || refusal == 401) {
                 Text("Sign in again to use this server.", style = VortXTheme.type.label.copy(color = colors.danger))
             }
             if (confirmRemove) {
@@ -200,7 +345,10 @@ private fun ServerCard(record: MediaServerRecord, onRemove: () -> Boolean) {
                     Chip(label = "Keep", selected = false, onClick = { confirmRemove = false })
                 }
             } else {
-                Chip(label = "Remove", selected = false, onClick = { confirmRemove = true })
+                Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                    if (onBrowse != null) Chip(label = "Browse library", selected = false, onClick = onBrowse)
+                    Chip(label = "Remove", selected = false, onClick = { confirmRemove = true })
+                }
             }
         }
     }
@@ -209,16 +357,16 @@ private fun ServerCard(record: MediaServerRecord, onRemove: () -> Boolean) {
 // MARK: - Add-server flows
 
 @Composable
-private fun AddServerFlow(kind: MediaServerKind, onDone: () -> Unit, onCancel: () -> Unit) {
+private fun AddServerFlow(viewer: ServerSettingsViewer, kind: MediaServerKind, onDone: () -> Unit, onCancel: () -> Unit) {
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(VortXTheme.spacing.lg),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
             when (kind) {
-                MediaServerKind.PLEX -> PlexAddFlow(onDone)
-                MediaServerKind.JELLYFIN -> JellyfinAddFlow(onDone)
-                MediaServerKind.EMBY -> EmbyAddFlow(onDone)
+                MediaServerKind.PLEX -> PlexAddFlow(viewer, onDone)
+                MediaServerKind.JELLYFIN -> JellyfinAddFlow(viewer, onDone)
+                MediaServerKind.EMBY -> EmbyAddFlow(viewer, onDone)
             }
             Chip(label = "Cancel", selected = false, onClick = onCancel)
         }
@@ -226,7 +374,7 @@ private fun AddServerFlow(kind: MediaServerKind, onDone: () -> Unit, onCancel: (
 }
 
 @Composable
-private fun PlexAddFlow(onDone: () -> Unit) {
+private fun PlexAddFlow(viewer: ServerSettingsViewer, onDone: () -> Unit) {
     val colors = VortXTheme.colors
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
@@ -238,8 +386,10 @@ private fun PlexAddFlow(onDone: () -> Unit) {
     val retryIdentities = remember { MediaServerRetryIdentities() }
 
     fun connect(candidate: PlexServerCandidate) {
+        if (!viewer.current()) return
         val retryKey = candidate.machineId.ifEmpty { candidate.urls.joinToString(separator = "|") }
         val result = MediaServerRepository.add(
+            expectedViewer = viewer,
             record = MediaServerRecord(
                 id = retryIdentities.idFor(retryKey),
                 name = candidate.name,
@@ -282,6 +432,7 @@ private fun PlexAddFlow(onDone: () -> Unit) {
             instruction = "On plex.tv/link, enter this code to connect your Plex account.",
             openLabel = "Open plex.tv/link",
             onOpen = { uriHandler.openUri("https://plex.tv/link") },
+            status = "Checking Plex sign-in…",
         )
 
         else -> {
@@ -293,16 +444,21 @@ private fun PlexAddFlow(onDone: () -> Unit) {
                 text = "Connect Plex",
                 loading = busy,
                 onClick = {
+                    if (busy || !viewer.current() || code != null || candidates.isNotEmpty()) return@PrimaryButton
+                    busy = true
                     scope.launch {
-                        busy = true
                         error = null
                         try {
+                            if (!viewer.current()) return@launch
                             val clientId = MediaServerRepository.plexClientId
-                            val pin = PlexClient.requestPin(clientId)
+                            val pin = PlexClient.requestPin(clientId, viewer::current)
+                            if (!viewer.current()) return@launch
                             code = pin.code
-                            val token = PlexClient.pollForToken(pin, clientId)
+                            val token = PlexClient.pollForToken(pin, clientId, current = viewer::current)
+                            if (!viewer.current()) return@launch
                             accountToken = token
-                            val found = PlexClient.discoverServers(token, clientId)
+                            val found = PlexClient.discoverServers(token, clientId, viewer::current)
+                            if (!viewer.current()) return@launch
                             code = null
                             when {
                                 found.size == 1 -> connect(found.first())
@@ -312,8 +468,10 @@ private fun PlexAddFlow(onDone: () -> Unit) {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
+                            if (!viewer.current()) return@launch
                             code = null
-                            error = e.message ?: "Could not connect to Plex."
+                            accountToken = null
+                            error = serverSignInMessage(e)
                         } finally {
                             busy = false
                         }
@@ -327,7 +485,7 @@ private fun PlexAddFlow(onDone: () -> Unit) {
 }
 
 @Composable
-private fun JellyfinAddFlow(onDone: () -> Unit) {
+private fun JellyfinAddFlow(viewer: ServerSettingsViewer, onDone: () -> Unit) {
     val colors = VortXTheme.colors
     val scope = rememberCoroutineScope()
     val quickConnectLifecycle = remember(scope) { JellyfinQuickConnectLifecycle(scope) }
@@ -339,16 +497,22 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var qcCode by remember { mutableStateOf<String?>(null) }
+    var checkingApproval by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var pendingResult by remember { mutableStateOf<MediaServerAuthResult?>(null) }
     val retryIdentities = remember { MediaServerRetryIdentities() }
+    val client = remember(viewer) { JellyfinClient(MediaServerHttp(signInCurrent = viewer::current)) }
+
+    fun isCurrent(server: String) = viewer.current() && server == base
 
     fun finish(result: MediaServerAuthResult) {
         val root = MediaServerResolve.normalizedBase(base)
-        if (root == null) { error = MediaServerAuthException.BadUrl.message; return }
+        if (root == null || result.authenticatedBase != root) { error = MediaServerAuthException.BadUrl.message; return }
+        if (!viewer.current()) return
         val retryKey = "jellyfin|$root|${result.serverId}|${result.userId}"
         val addResult = MediaServerRepository.add(
+            expectedViewer = viewer,
             record = MediaServerRecord(
                 id = retryIdentities.idFor(retryKey),
                 name = result.serverName ?: hostOf(root) ?: "Jellyfin",
@@ -384,40 +548,59 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
     Text("Jellyfin", style = VortXTheme.type.cardTitle)
     when (phase) {
         Phase.URL -> {
-            ServerUrlField(base) { base = it }
+            ServerUrlField(base) { if (!busy) base = it }
             PrimaryButton(
                 text = "Continue",
                 enabled = MediaServerResolve.normalizedBase(base) != null && !busy,
                 loading = busy,
                 onClick = {
+                    val server = base
+                    if (busy || !isCurrent(server)) return@PrimaryButton
                     quickConnectLifecycle.cancel()
+                    busy = true
                     scope.launch {
-                        busy = true
                         error = null
                         try {
+                            if (!isCurrent(server)) return@launch
                             val deviceId = MediaServerRepository.deviceId
-                            if (!JellyfinClient.quickConnectEnabled(base, deviceId)) {
+                            val enabled = client.quickConnectEnabled(server, deviceId)
+                            if (!isCurrent(server)) return@launch
+                            if (!enabled) {
                                 phase = Phase.PASSWORD
                             } else {
-                                val init = JellyfinClient.initiateQuickConnect(base, deviceId)
+                                val init = client.initiateQuickConnect(server, deviceId)
+                                if (!isCurrent(server)) return@launch
+                                checkingApproval = true
                                 qcCode = init.code
                                 phase = Phase.QUICK_CONNECT
                                 quickConnectLifecycle.start(
                                     await = {
-                                        JellyfinClient.awaitQuickConnect(base, init.secret, deviceId)
+                                        client.awaitQuickConnect(server, init.secret, deviceId, init.code,
+                                            current = { isCurrent(server) },
+                                            onPending = { checkingApproval = false })
                                     },
-                                    onSuccess = ::finish,
-                                    onFailure = {
+                                    onSuccess = {
+                                        if (!isCurrent(server)) return@start
+                                        qcCode = null
                                         phase = Phase.PASSWORD
-                                        error = it.message ?: "Could not finish Quick Connect."
+                                        finish(it)
+                                    },
+                                    onFailure = {
+                                        if (isCurrent(server)) {
+                                            qcCode = null
+                                            phase = Phase.PASSWORD
+                                            error = serverSignInMessage(it)
+                                        }
                                     },
                                 )
                             }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            phase = Phase.PASSWORD
-                            error = e.message
+                            if (isCurrent(server)) {
+                                phase = Phase.PASSWORD
+                                error = serverSignInMessage(e)
+                            }
                         } finally {
                             busy = false
                         }
@@ -434,6 +617,7 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
                     instruction = "In your Jellyfin app or on the web, open Quick Connect and enter this code.",
                     openLabel = null,
                     onOpen = {},
+                    status = if (checkingApproval) "Checking Quick Connect…" else "Waiting for approval in Jellyfin…",
                 )
             }
             Chip(
@@ -450,21 +634,28 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
         }
 
         Phase.PASSWORD -> {
-            CredentialFields(username, password, { username = it }, { password = it })
+            CredentialFields(username, password, { if (!busy) { username = it; pendingResult = null } },
+                { if (!busy) { password = it; pendingResult = null } })
             PrimaryButton(
                 text = "Sign in",
                 enabled = username.isNotEmpty() && password.isNotEmpty() && !busy,
                 loading = busy,
                 onClick = {
+                    val server = base
+                    if (busy || !isCurrent(server)) return@PrimaryButton
+                    val login = username
+                    val pass = password
+                    busy = true
+                    pendingResult = null
                     scope.launch {
-                        busy = true
                         error = null
                         try {
-                            finish(JellyfinClient.authByPassword(base, username, password, MediaServerRepository.deviceId))
+                            if (!isCurrent(server)) return@launch
+                            finish(client.authByPassword(server, login, pass, MediaServerRepository.deviceId))
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            error = e.message ?: "Could not sign in."
+                            if (isCurrent(server)) error = serverSignInMessage(e, password = true)
                         } finally {
                             busy = false
                         }
@@ -477,7 +668,7 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
     pendingResult?.let { result ->
         PrimaryButton(
             text = "Retry saving server",
-            onClick = { finish(result) },
+            onClick = { if (!busy && pendingResult === result) finish(result) },
             modifier = Modifier.fillMaxWidth(),
         )
     }
@@ -485,7 +676,7 @@ private fun JellyfinAddFlow(onDone: () -> Unit) {
 }
 
 @Composable
-private fun EmbyAddFlow(onDone: () -> Unit) {
+private fun EmbyAddFlow(viewer: ServerSettingsViewer, onDone: () -> Unit) {
     val colors = VortXTheme.colors
     val scope = rememberCoroutineScope()
     var base by remember { mutableStateOf("") }
@@ -498,9 +689,11 @@ private fun EmbyAddFlow(onDone: () -> Unit) {
 
     fun finish(result: MediaServerAuthResult) {
         val root = MediaServerResolve.normalizedBase(base)
-        if (root == null) { error = MediaServerAuthException.BadUrl.message; return }
+        if (root == null || result.authenticatedBase != root) { error = MediaServerAuthException.BadUrl.message; return }
+        if (!viewer.current()) return
         val retryKey = "emby|$root|${result.serverId}|${result.userId}"
         val addResult = MediaServerRepository.add(
+            expectedViewer = viewer,
             record = MediaServerRecord(
                 id = retryIdentities.idFor(retryKey),
                 name = result.serverName ?: hostOf(root) ?: "Emby",
@@ -534,22 +727,28 @@ private fun EmbyAddFlow(onDone: () -> Unit) {
     }
 
     Text("Emby", style = VortXTheme.type.cardTitle)
-    ServerUrlField(base) { base = it }
-    CredentialFields(username, password, { username = it }, { password = it })
+    ServerUrlField(base) { if (!busy) { base = it; pendingResult = null } }
+    CredentialFields(username, password, { if (!busy) { username = it; pendingResult = null } },
+        { if (!busy) { password = it; pendingResult = null } })
     PrimaryButton(
         text = "Sign in",
         enabled = MediaServerResolve.normalizedBase(base) != null && username.isNotEmpty() && !busy,
         loading = busy,
         onClick = {
+            if (busy || !viewer.current()) return@PrimaryButton
+            val server = base
+            val login = username
+            val pass = password
+            busy = true
+            pendingResult = null
             scope.launch {
-                busy = true
                 error = null
                 try {
-                    finish(EmbyClient.authByPassword(base, username, password, MediaServerRepository.deviceId))
+                    finish(EmbyClient.authByPassword(server, login, pass, MediaServerRepository.deviceId, viewer::current))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    error = e.message ?: "Could not sign in."
+                    if (viewer.current()) error = serverSignInMessage(e, password = true)
                 } finally {
                     busy = false
                 }
@@ -560,7 +759,7 @@ private fun EmbyAddFlow(onDone: () -> Unit) {
     pendingResult?.let { result ->
         PrimaryButton(
             text = "Retry saving server",
-            onClick = { finish(result) },
+            onClick = { if (!busy && pendingResult === result) finish(result) },
             modifier = Modifier.fillMaxWidth(),
         )
     }
@@ -627,7 +826,8 @@ internal class JellyfinQuickConnectLifecycle(private val scope: CoroutineScope) 
 }
 
 @Composable
-private fun PairingPanel(code: String, instruction: String, openLabel: String?, onOpen: () -> Unit) {
+private fun PairingPanel(code: String, instruction: String, openLabel: String?, onOpen: () -> Unit,
+                         status: String = "Waiting for you to authorize…") {
     val colors = VortXTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
         Text(
@@ -641,7 +841,7 @@ private fun PairingPanel(code: String, instruction: String, openLabel: String?, 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CircularProgressIndicator(color = colors.accent, modifier = Modifier.size(20.dp))
-            Text("Waiting for you to authorize…", style = VortXTheme.type.body.copy(color = colors.textSecondary))
+            Text(status, style = VortXTheme.type.body.copy(color = colors.textSecondary))
         }
         if (openLabel != null) {
             PrimaryButton(text = openLabel, onClick = onOpen, modifier = Modifier.fillMaxWidth())

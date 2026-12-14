@@ -1,5 +1,31 @@
 // Inert native installation/profile environment for the mechanically extracted production owner check.
 import Foundation
+import os
+
+enum RemoteConfig {
+    #if VORTX_PROTECTED_CONTROL_TEST
+    static var protectedUsenetGate: UUID? {
+        MobileProbe.enabled.withLock { $0 } ? MobileProbe.gate.withLock { $0 } : nil
+    }
+    #endif
+    static let segment = OSAllocatedUnfairLock(initialState: false)
+    struct Snapshot {
+        func isFeatureOn(_ key: String, default fallback: Bool) -> Bool {
+            #if VORTX_PROTECTED_CONTROL_TEST
+            if key == "protectedUsenetControl" { return MobileProbe.enabled.withLock { $0 } }
+            #endif
+            precondition(key == "usenetSegmentHealth" && !fallback)
+            return RemoteConfig.segment.withLock { $0 }
+        }
+    }
+    static let snapshot = Snapshot()
+}
+enum DiagnosticsLog {
+    static let warnings = OSAllocatedUnfairLock(initialState: [String]())
+    static func log(_ category: String, _ message: String) {
+        warnings.withLock { $0.append(category + " " + message) }
+    }
+}
 
 final class CredentialScopeRegistry: @unchecked Sendable {
     struct Capture: Sendable, Equatable { let generation: UUID }
@@ -117,9 +143,17 @@ actor ProviderCircuitBreaker {
     }
     func recordSuccess(provider: String, sourceID: String) {}
 }
-struct FixtureStream: Sendable {
+struct FixtureStream: Sendable, Equatable {
     let usenetURLs: [String]
-    let usenetServers: [String]
+    let servers: [String]?
+    var usenetServers: [String] { UsenetStreamValidation.nntpServers(servers) }
+
+    init(usenetURLs: [String], usenetServers: [String], fileIdx: Int?, fileMustInclude: String?) {
+        self.usenetURLs = usenetURLs
+        self.servers = usenetServers
+        self.fileIdx = fileIdx
+        self.fileMustInclude = fileMustInclude
+    }
     let fileIdx: Int?
     let fileMustInclude: String?
     var isUsenet: Bool { !usenetURLs.isEmpty }
@@ -139,9 +173,11 @@ enum DebridProbe {
     static func since(_ start: Date) -> Int { 0 }
     static func usenetFailure(_ error: Error) -> String { UsenetNodeClient.failureReason(error) }
 }
+#if !VORTX_PROTECTED_CONTROL_TEST
 enum StremioServer {
     nonisolated(unsafe) static var usenetEndpoint: UsenetNodeClient.Endpoint?
 }
+#endif
 extension DebridPlaybackRef {
     init(nativeUsenetLease: UsenetNodeClient.OperationLease?) {
         self.init(url: URL(string: "http://127.0.0.1:1/nzb/stream")!, service: .torBox, infoHash: "",

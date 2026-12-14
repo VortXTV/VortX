@@ -66,20 +66,23 @@ enum AppleNativeDownloadLeaseTests {
         let client = try read("app/SourcesShared/UsenetNodeClient.swift", productionRoot: producer)
         let models = try read("app/SourcesShared/DownloadModels.swift")
         let classifier = try read("app/SourcesShared/DownloadFailureClassifier.swift")
-        var source = "import Foundation\n"
+        var source = "import Foundation\nimport Combine\n"
         source += "let fixtureRoot = URL(fileURLWithPath: \(String(reflecting: output.path)))\n"
         source += dependencies
         source += "\nenum UsenetNodeClient { final class NoRedirects {}\n"
         source += try function(client, "final class OperationLease:") + "\n}\n"
         source += try function(resolver, "struct DebridPlaybackRef:") + "\n"
         source += models + "\n" + classifier + "\n"
-        if baseline.isEmpty { source += try read("app/SourcesShared/DownloadAccountBoundary.swift") + "\n" }
+        if baseline.isEmpty {
+            source += try read("app/SourcesShared/DownloadAccountBoundary.swift") + "\n"
+            source += try function(manager, "enum HLSBackgroundRecoveryPolicy") + "\n"
+        }
         source += try section(manager, "enum DownloadStartDisposition:", "/// The file-writing core")
         source += "\n@MainActor final class DebridCoordinator { static let shared = DebridCoordinator()\n"
-        source += "weak var lastLease: UsenetNodeClient.OperationLease?; var lastOperationID: String?\n"
-        source += "func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil, confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil) async -> DebridPlaybackRef? { let lease = makeLease(); lastLease = lease; lastOperationID = lease.id; return DebridPlaybackRef(url: mediaURL, service: .torBox, infoHash: \"\", torrentId: nil, fileId: nil, fileIdx: nil, nativeUsenetLease: lease) }\n"
+        source += "weak var lastLease: UsenetNodeClient.OperationLease?; var lastOperationID: String?; var permitsSubmission = false\n"
+        source += "func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil, confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil, providerEvidence: DebridProviderEvidence? = nil, permitsProviderCreate: Bool = false) async -> DebridPlaybackRef? { permitsSubmission = permitsProviderCreate; let lease = makeLease(); lastLease = lease; lastOperationID = lease.id; return DebridPlaybackRef(url: mediaURL, service: .torBox, infoHash: \"\", torrentId: nil, fileId: nil, fileIdx: nil, nativeUsenetLease: lease) }\n"
         source += try function(resolver, "func resolvedPlaybackURL(") + "\n}\n"
-        source += "\n@MainActor final class DownloadManager {\n" + managerFields + "\n"
+        source += "\n@MainActor final class DownloadManager: ObservableObject {\n" + managerFields + "\n"
         if baseline.isEmpty {
             source += try section(manager, "private struct NativeSource {", "/// A session-namespaced task key")
             source += try section(manager, "private struct MacExternalTask {", "#endif")
@@ -110,6 +113,8 @@ enum AppleNativeDownloadLeaseTests {
                            "private func boundaryPlan(", "private func disown(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
                            "private var credentialOwnerAccountID:", "private func credentialOwnerDidChange(", "private func resumeHeld(",
+                           "func retryAction(for record:", "private func recoveryCandidate(", "private func reconnectRecordID(",
+                           "private func reconcileByteTasks(", "private func reconcileStuckDownloading(",
                            "private func discardUnrecordedFile(",
                            "private func retryDownloadsAwaitingUnlock("] {
                 source += try function(manager, marker) + "\n"
@@ -117,7 +122,7 @@ enum AppleNativeDownloadLeaseTests {
         }
         source += "}\n"
         source += try function(manager, "final class DownloadDestinationMap:") + "\n"
-        source += "\n@MainActor final class MovieCaller { var meta: MovieMeta? = nil; let id = \"movie\"; let title = \"Synthetic\"; let seedBackdrop: String? = nil; var torrentPrime: Task<Void, Never>?\n"
+        source += "\n@MainActor final class MovieCaller { let debridCache = FixtureCache(); var meta: MovieMeta? = nil; let id = \"movie\"; let title = \"Synthetic\"; let seedBackdrop: String? = nil; var torrentPrime: Task<Void, Never>?\n"
         source += try function(movie, "private func downloadStream(_ stream: CoreStream, url: URL")
             .replacingOccurrences(of: "private func downloadStream", with: "func downloadStream")
         source += "\n}\n" + cases
@@ -172,10 +177,13 @@ struct CoreCWItem {
     let id: String; let type: String; let state: State; let resumeSeconds: Double
     let progress: Double; let isFinished: Bool; let isUpNext: Bool
 }
+struct DebridProviderEvidence {}
+struct FixtureCache { func providerEvidence(for stream: CoreStream) -> DebridProviderEvidence? { nil } }
 struct MovieMeta { let id: String; let name: String; let poster: String? }
 struct CoreStream {
     struct Hints { var filename: String? = nil }
     var isTorrent = false
+    var mediaServerPlaybackURL: URL?
     var isUsenet = true
     var name: String? = "Synthetic"
     var requestHeaders: [String: String]? = nil
@@ -264,6 +272,7 @@ class URLSessionTask: @unchecked Sendable {
 final class URLSessionDownloadTask: URLSessionTask, @unchecked Sendable {
     var pauseCallback: (@Sendable (Data?) -> Void)?
     var request: URLRequest?
+    var originalRequest: URLRequest? { request }
     func cancel(byProducingResumeData callback: @escaping @Sendable (Data?) -> Void) { cancelled = true; pauseCallback = callback }
     func deliverPause() { pauseCallback?(Data([1, 2, 3])); pauseCallback = nil }
 }
@@ -410,6 +419,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         await MovieCaller().downloadStream(CoreStream(), url: mediaURL)
         #else
         await MovieCaller().downloadStream(CoreStream(), url: mediaURL, owner: NativeDownloadOwner())
+        check("deliberate movie download keeps its provider permission", DebridCoordinator.shared.permitsSubmission)
         #endif
         await flush()
         check("actual movie handoff retains native operation beyond resolver", DebridCoordinator.shared.lastLease?.isClosed == false)
@@ -597,6 +607,128 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         var direct = CoreStream(); direct.isUsenet = false
         direct.requestHeaders = ["Authorization": "ordinary-direct-header"]
         check("native owner gate leaves ordinary direct download unchanged", ownerCapture.allows(direct))
+        let localPlayback = URL(string: "http://127.0.0.1:19001/jellyfin/test-route")!
+        var personal = direct
+        personal.mediaServerPlaybackURL = localPlayback
+        check("server playback is not download authority", !ownerCapture.allows(personal))
+        for (candidate, url) in [(personal, localPlayback), (direct, localPlayback),
+                                 (personal, URL(string: "https://invalid.example/ordinary.mp4")!)] {
+            let count = manager.foregroundSession.requests.count + manager.backgroundSession.requests.count
+            let refused = await manager.download(stream: candidate, meta: meta(), resolvedURL: url,
+                sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
+            check("no personal route, row, or automatic download from a playback grant",
+                  refused.state == .failed && manager.store.record(id: refused.id) == nil &&
+                  manager.foregroundSession.requests.count + manager.backgroundSession.requests.count == count)
+            if manager.store.record(id: refused.id) != nil { manager.cancel(id: refused.id) }
+        }
+        for hls in [false, true] {
+            for downloading in [false, true] {
+                for playbackOnly in [false, true] {
+                    let candidate = HLSBackgroundRecoveryPolicy.Candidate(
+                        id: "fixture", taskIdentifier: 1, isHLS: hls, isTorrent: false,
+                        playbackOnly: playbackOnly, downloading: downloading)
+                    check("byte and HLS recovery require both a running transfer and offline authority",
+                          HLSBackgroundRecoveryPolicy.accepts(candidate, for: hls ? .hlsAsset : .byteBackground)
+                              == (downloading && !playbackOnly))
+                }
+            }
+        }
+        check("unrelated signed download is still allowed",
+              !NativeDownloadOwner.isPersonalFile("https://invalid.example/file.mp4?api_key=unrelated"))
+        for path in ["/prefix/Videos/id/stream?static=true&api_key=old", "/Videos/id/stream?ApiKey=new&Static=True",
+                     "/library/parts/123/file.mkv?X-Plex-Token=old"] {
+            let count = manager.foregroundSession.requests.count + manager.backgroundSession.requests.count
+            let rowID = UUID()
+            var paused = DownloadRecord(id: rowID, contentId: "fixture", videoId: "fixture", type: "movie", name: "Fixture",
+                                        poster: nil, season: nil, episode: nil, sourceName: nil, qualityText: nil,
+                                        isTorrent: false, headers: nil, remoteURL: "https://invalid.example" + path,
+                                        localFilename: rowID.uuidString + ".mp4")
+            if let account = NativeDownloadOwner().accountID { paused.ownerAccountID = account }
+            else { paused.queuedSignedOut = true }
+            paused.state = .paused
+            manager.store.upsert(paused)
+            var signed = paused
+            signed.remoteURL = "https://invalid.example/file.mp4?api_key=unrelated"
+            check("a paused ordinary signed file can still start", manager.retryAction(for: signed) == .start)
+            check("a paused personal server file cannot offer a start", manager.retryAction(for: paused) == nil)
+            manager.resume(id: paused.id)
+            signed.state = .failed
+            check("a failed ordinary signed file can still retry", manager.retryAction(for: signed) == .retry)
+            if let failed = manager.store.record(id: paused.id) {
+                check("a failed personal server file cannot offer a retry", manager.retryAction(for: failed) == nil)
+            }
+            check("legacy personal row cannot resume on a playback grant",
+                  manager.store.record(id: paused.id)?.state == .failed &&
+                  manager.foregroundSession.requests.count + manager.backgroundSession.requests.count == count)
+            let staleTask = URLSessionDownloadTask(id: 8675309)
+            staleTask.taskDescription = paused.localFilename
+            paused.state = .downloading
+            paused.taskIdentifier = staleTask.taskIdentifier
+            manager.store.upsert(paused)
+            check("a legacy server callback cannot credit a completed download by filename",
+                  manager.recoverRecordID(for: staleTask, on: manager.backgroundSession, filename: paused.localFilename) == nil)
+            check("a legacy server task cannot be recovered by identifier or filename",
+                  manager.reconnectRecordID(for: staleTask, filename: nil) == nil &&
+                  manager.reconnectRecordID(for: URLSessionDownloadTask(id: 8675310), filename: paused.localFilename) == nil)
+            let destination = manager.store.fileURL(for: paused)
+            func deliverLegacyCompletion() async throws {
+                manager.urlSession(manager.backgroundSession, downloadTask: staleTask,
+                                   didFinishDownloadingTo: try bytes("legacy-" + rowID.uuidString + ".bin"))
+                await flush()
+            }
+            try await deliverLegacyCompletion()
+            check("a legacy completion before reconciliation cannot install bytes even without its original request",
+                  !FileManager.default.fileExists(atPath: destination.path) &&
+                  manager.store.record(id: paused.id)?.state == .downloading)
+            try? FileManager.default.removeItem(at: destination)
+            manager.reconcileByteTasks([staleTask])
+            check("reconciliation cancels an old server task and leaves no adopted mapping",
+                  staleTask.cancelled && manager.taskForRecord[paused.id] == nil &&
+                  manager.store.record(id: paused.id)?.state == .paused)
+            try await deliverLegacyCompletion()
+            check("a late legacy completion cannot install bytes after reconciliation paused the record",
+                  !FileManager.default.fileExists(atPath: destination.path) &&
+                  manager.store.record(id: paused.id)?.state == .paused)
+            let preserved = Data([0, 0, 0, 24, 102, 116, 121, 112, 99])
+            try preserved.write(to: destination)
+            paused.state = .completed
+            manager.store.upsert(paused)
+            try await deliverLegacyCompletion()
+            check("an existing completed server file is untouched by an unidentified late callback",
+                  (try? Data(contentsOf: destination)) == preserved && manager.store.record(id: paused.id)?.state == .completed)
+            paused.remoteURL = "https://invalid.example/file.mp4?api_key=unrelated"
+            manager.store.upsert(paused)
+            try preserved.write(to: destination)
+            try await deliverLegacyCompletion()
+            check("an ordinary completed file is never replaced by a duplicate relaunch callback",
+                  (try? Data(contentsOf: destination)) == preserved && manager.store.record(id: paused.id)?.state == .completed)
+            paused.state = .downloading
+            paused.taskIdentifier = staleTask.taskIdentifier + 1
+            manager.store.upsert(paused)
+            try preserved.write(to: destination)
+            try await deliverLegacyCompletion()
+            check("a stale callback cannot overwrite a successor with the same filename",
+                  (try? Data(contentsOf: destination)) == preserved &&
+                  manager.store.record(id: paused.id)?.state == .downloading)
+            staleTask.request = URLRequest(url: URL(string: "https://invalid.example" + path)!)
+            paused.taskIdentifier = nil
+            manager.store.upsert(paused)
+            try preserved.write(to: destination)
+            try await deliverLegacyCompletion()
+            check("a known playback-only request cannot complete a different record by filename",
+                  (try? Data(contentsOf: destination)) == preserved &&
+                  manager.store.record(id: paused.id)?.state == .downloading)
+            try FileManager.default.removeItem(at: destination)
+            staleTask.request = URLRequest(url: URL(string: paused.remoteURL)!)
+            try await deliverLegacyCompletion()
+            check("ordinary signed background completion still installs its own bytes after relaunch",
+                  (try? Data(contentsOf: destination)) == Data([0, 0, 0, 24, 102, 116, 121, 112]) &&
+                  manager.store.record(id: paused.id)?.state == .completed)
+            let names = try FileManager.default.contentsOfDirectory(atPath: fixtureRoot.path)
+            check("background finalisation removes its temporary files on refusal and success",
+                  !names.contains { $0.hasPrefix(".recovered-") })
+            manager.cancel(id: paused.id)
+        }
         let staleReplacement = await manager.download(stream: direct, meta: meta(), resolvedURL: URL(string: "https://invalid.example/replacement.mp4")!, sourceName: nil, qualityText: nil, nativeOwner: ownerCapture, requiresNativeOwner: true)
         check("retired native-origin retry cannot start a cloud/direct replacement", staleReplacement.state == .failed && manager.taskForRecord[staleReplacement.id] == nil)
 
@@ -611,6 +743,9 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         manager.recordForTask.removeAll(); manager.taskForRecord.removeAll()
         let recovered = manager.recoverRecordID(for: httpTask, on: manager.backgroundSession, filename: http.localFilename)
         check("ordinary background completion still recovers persisted filename", recovered == http.id)
+        check("ordinary background task remains eligible for adoption by identifier and filename",
+              manager.reconnectRecordID(for: httpTask, filename: nil) == http.id &&
+              manager.reconnectRecordID(for: URLSessionDownloadTask(id: 8675310), filename: http.localFilename) == http.id)
 
         manager.resume(id: retiring.id)
         check("cold native resume requires source reselection", manager.store.record(id: retiring.id)?.state == .failed && manager.taskForRecord[retiring.id] == nil)

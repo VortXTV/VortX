@@ -1,185 +1,221 @@
 package com.vortx.android.engine
 
-import android.content.Context
-import android.content.SharedPreferences
-import android.util.Log
+import com.vortx.android.config.RemoteConfig
+import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.model.MediaType
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
-import com.vortx.android.sources.SourcePrefsSnapshot
-import com.vortx.android.sources.SourcePreferencesStore
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
-/// The vortx-core SHADOW ranking lane (engine cutover Phase 7 slice 1, the Android analogue of the
-/// Apple VortxBridge shadow): behind a DEFAULT-OFF flag, every source rank ALSO runs through the
-/// own-engine kernel (`{"kind":"streams"}` resolve over [VortxCore]) and the two orders are
-/// compared and LOGGED. It changes NOTHING the app shows:
-///
-///   * flag OFF (the default): [enabled] is false and the call site's guard is a single volatile
-///     read; no library load, no JNI call, no allocation. The app is byte-identical in behavior.
-///   * flag ON: the compare runs FIRE-AND-FORGET on its own scope, off the rank path; the ranked
-///     list the UI renders is still [StreamRanking]'s, always. The only output is a logcat line.
-///
-/// What is compared: the SAME filtered stream universe [StreamRanking] ranks (user filters applied,
-/// YouTube trailers excluded), as one flat list. The Kotlin order is the app's own scorer
-/// ([StreamRanking.score] descending, stable); the engine order is the kernel's `ranked[].raw_index`
-/// under its DEFAULT ranking profile with the cached-availability vector supplied from
-/// [StreamRanking.isCachedSource]. The two rankers own different preference models (the Kotlin side
-/// folds the full user-preference layer; the shadow engine handle carries the frozen default video
-/// profile), so a non-zero diff under customized preferences is EXPECTED signal, not a bug: the
-/// readout measures where the kernels agree, feeding the parity work before any cutover.
-object VortxRankingShadow {
+/** Compare the displayed order with a default video profile. No pick, provider or account operations. */
+internal class VortxRankingShadow(
+    enabled: (() -> Boolean)? = null,
+    private val bindings: VortxRuntimeBindings = VortxJniBindings,
+    private val report: (String) -> Unit = { message -> DiagnosticsLog.probe("sources") { message } },
+    private val timeoutMs: Long = 250,
+    private val gradeEnabled: () -> Boolean = { false },
+) {
+    enum class Mode { LEGACY, GRADE }
 
-    private const val TAG = "VortxShadowRank"
+    private val injected = enabled
 
-    /// The flag key, in the app's flat `vortx.*` settings namespace (the same `vortx_settings` file
-    /// every other streaming preference lives in). Default OFF. The Android equivalent of Apple's
-    /// `vortxShadowRanking` toggle.
-    const val FLAG_KEY = "vortx.engine.shadowRanking"
+    fun enabled(): Boolean = mode() != null
 
-    /// Bound the JSON we build per compare so a 1200+ stream title cannot make the shadow lane
-    /// allocate megabytes; the head of the ranked order is where agreement matters most anyway.
-    private const val MAX_STREAMS = 512
-
-    /// The flag, mirrored into a volatile so the call-site guard costs one field read. Private set:
-    /// flips only via [configure]'s SharedPreferences read + change listener.
-    @Volatile
-    var enabled: Boolean = false
-        private set
-
-    /// STRONG reference to the prefs listener: SharedPreferences holds listeners weakly, so a local
-    /// would be collected and the flag would silently stop tracking Settings edits.
-    private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
-
-    /// The shadow lane's own scope: compares never block the rank path even when the flag is ON.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-    /// The lazy shadow engine handle (0 = not created / unavailable). Process-lifetime, like the
-    /// main engine's native singletons; never freed (the OS reclaims it with the process).
-    private var handle: Long = 0
-    private var handleTried = false
-
-    /// One-shot warn guards so a broken lane logs once, not once per rank.
-    @Volatile private var warnedUnavailable = false
-
-    /// Read the flag and start tracking edits. Idempotent; call once with any context (the
-    /// application context is taken). Reading is the ONLY thing this does: it never loads the
-    /// native library (that happens lazily on the first enabled compare).
-    @Synchronized
-    fun configure(context: Context) {
-        if (prefsListener != null) return
-        val prefs = context.applicationContext
-            .getSharedPreferences(SourcePreferencesStore.PREFS_FILE, Context.MODE_PRIVATE)
-        enabled = prefs.getBoolean(FLAG_KEY, false)
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
-            if (key == FLAG_KEY) enabled = p.getBoolean(FLAG_KEY, false)
+    fun mode(): Mode? {
+        if (injected != null) {
+            if (!injected()) return null
+            return if (gradeEnabled()) Mode.GRADE else Mode.LEGACY
         }
-        prefs.registerOnSharedPreferenceChangeListener(listener)
-        prefsListener = listener
+        // Both switches must come from one validated configuration.
+        val config = RemoteConfig.current()
+        if (!config.isFeatureOn(FLAG_KEY, false) || !DiagnosticsLog.probeEnabled) return null
+        return if (config.isFeatureOn(GRADE_KEY, false)) Mode.GRADE else Mode.LEGACY
     }
 
-    /// Fire-and-forget shadow compare over the SAME inputs [StreamRanking.rankedGroups] just
-    /// ranked: the pre-rank [groups] and the frozen [prefs] snapshot. Call site guards on
-    /// [enabled]; this re-checks defensively and never throws into the caller.
-    fun compareAsync(groups: List<StreamGroup>, prefs: SourcePrefsSnapshot) {
-        if (!enabled) return
-        scope.launch {
-            runCatching { compareAndLog(groups, prefs) }
-                .onFailure { Log.w(TAG, "shadow compare failed (app ranking unaffected)", it) }
+    companion object {
+        const val FLAG_KEY = "sourceOrderComparison"
+        const val GRADE_KEY = "sourceGradeComparison"
+        val shared = VortxRankingShadow()
+        private const val MAX_ROWS = 64
+
+        fun capture(eligible: List<StreamGroup>, displayed: List<StreamGroup>, owner: PlaybackOwnerToken,
+                    mode: Mode, type: MediaType?, target: String?): Input? {
+            val series = when (mode) {
+                Mode.LEGACY -> target != null
+                Mode.GRADE -> when (type) {
+                    MediaType.MOVIE -> false
+                    MediaType.SERIES -> if (target.isNullOrBlank()) return null else true
+                    else -> return null
+                }
+            }
+            return Input(eligible, displayed, series, owner, mode)
         }
+
+        fun bounded(groups: List<StreamGroup>): Boolean =
+            groups.size <= MAX_ROWS && groups.sumOf { it.streams.size.toLong() } in 2L..MAX_ROWS
     }
 
-    // ---- The compare (shadow scope; one at a time per the handle discipline) ----
+    class Input(
+        val eligible: List<StreamGroup>,
+        val displayed: List<StreamGroup>,
+        val series: Boolean,
+        val owner: PlaybackOwnerToken,
+        val mode: Mode = Mode.LEGACY,
+    )
 
-    @Synchronized
-    private fun compareAndLog(groups: List<StreamGroup>, prefs: SourcePrefsSnapshot) {
-        if (!VortxCore.isAvailable()) {
-            warnOnce("libvortx_ffi.so not packaged; shadow lane idle")
-            return
-        }
-        // The same stream universe the Kotlin ranker ordered: user filters applied, trailers out.
-        val input = StreamRanking.applyUserFilters(groups, prefs)
-            .flatMap { it.streams }
-            .filter { !it.isYouTubeTrailer }
-            .take(MAX_STREAMS)
-        if (input.size < 2) return // nothing to disagree about
+    private val busy = AtomicBoolean()
 
-        // Kotlin's order over that universe: the app's own scorer, descending, stable on ties
-        // (identical scores to what rankedGroups/best used; score() is memoized so this is cheap).
-        val kotlinOrder = input.indices.sortedWith(
-            compareByDescending<Int> { StreamRanking.score(input[it], prefs) }.thenBy { it },
-        )
-
-        val engineHandle = ensureHandle() ?: run {
-            warnOnce("vortx-core init_runtime returned 0; shadow lane idle")
-            return
-        }
-        val request = JSONObject()
-            .put("kind", "streams")
-            .put("streams", JSONArray().also { arr -> input.forEach { arr.put(engineStreamJson(it)) } })
-            .put("cached", JSONArray().also { arr -> input.forEach { arr.put(StreamRanking.isCachedSource(it)) } })
-
-        val responseJson = VortxCore.nativeResolveJson(engineHandle, request.toString())
-            ?: run { warnOnce("vortx-core resolve returned null (native panic guard)"); return }
-        val response = JSONObject(responseJson)
-        if (response.optString("kind") != "streams") {
-            Log.w(TAG, "unexpected resolve response kind=${response.optString("kind")} error=${response.optString("error")}")
-            return
-        }
-        val ranked = response.getJSONArray("ranked")
-        val engineOrder = ArrayList<Int>(ranked.length())
-        for (i in 0 until ranked.length()) engineOrder.add(ranked.getJSONObject(i).getInt("raw_index"))
-
-        // Agreement readout: positional diff over the two permutations of the same input, plus the
-        // signals that matter most for a cutover (top pick, top 5).
-        val n = minOf(kotlinOrder.size, engineOrder.size)
-        var diff = 0
-        for (i in 0 until n) if (kotlinOrder[i] != engineOrder[i]) diff++
-        val top1 = n > 0 && kotlinOrder[0] == engineOrder[0]
-        val top5 = kotlinOrder.take(5).toSet() == engineOrder.take(5).toSet()
-        Log.i(
-            TAG,
-            "shadow rank n=$n agree=${n - diff}/$n diff=$diff top1Agree=$top1 top5SetAgree=$top5 " +
-                "kotlinTop=${input.getOrNull(kotlinOrder.firstOrNull() ?: -1)?.title?.take(60)} " +
-                "engineTop=${input.getOrNull(engineOrder.firstOrNull() ?: -1)?.title?.take(60)}",
-        )
+    /** The viewer's scope owns the job. A slow synchronous call holds the single slot until it returns. */
+    fun compare(scope: CoroutineScope, input: Input, current: () -> Boolean): Job? {
+        fun admitted() = mode() == input.mode && PlaybackOwnerEpoch.isCurrent(input.owner)
+        if (!admitted() || !busy.compareAndSet(false, true)) return null
+        return scope.launch {
+            if (!admitted() || !current()) return@launch
+            // The publication witness belongs to the caller. Keep the timeout job when hopping back.
+            val caller = currentCoroutineContext().minusKey(Job)
+            val start = System.nanoTime()
+            val result = withTimeoutOrNull(timeoutMs) {
+                withContext(Dispatchers.Default) {
+                    try {
+                        compareOrder(input) { withContext(caller) { admitted() && current() } }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        "compared=0 agreeing=0 rejected=1"
+                    } catch (_: LinkageError) {
+                        "compared=0 agreeing=0 rejected=1"
+                    }
+                }
+            } ?: return@launch
+            currentCoroutineContext().ensureActive()
+            val elapsed = (System.nanoTime() - start) / 1_000_000
+            if (elapsed < timeoutMs && current() && admitted()) {
+                val category = if (input.mode == Mode.GRADE) "source_grade" else "source_order"
+                report("$category $result durationMs=$elapsed")
+            }
+        }.also { it.invokeOnCompletion { busy.set(false) } }
     }
 
-    /// Create the shadow engine once (0 stays 0 after a failed try; [warnOnce] reported it).
-    private fun ensureHandle(): Long? {
-        if (handle != 0L) return handle
-        if (handleTried) return null
-        handleTried = true
-        handle = VortxCore.nativeInitRuntime("""{"ownerId":"shadow","ownerName":"Shadow"}""")
-        return if (handle != 0L) handle else null
+    private class Row(val group: StreamGroup, val source: StreamSource) {
+        fun matches(other: Row): Boolean = group.addon == other.group.addon &&
+            group.base == other.group.base && source === other.source
     }
 
-    /// One engine-wire stream document for [s], on the protocol's camelCase keys. The free-text
-    /// fields are folded the way [StreamRanking]'s own qualityText assembles them (title +
-    /// description + quality + filename), so the compare measures RANKING logic, not which field an
-    /// add-on happened to put its release tags in.
-    private fun engineStreamJson(s: StreamSource): JSONObject {
-        val o = JSONObject()
-        s.url?.let { o.put("url", it) }
-        s.ytId?.let { o.put("ytId", it) }
-        s.infoHash?.let { o.put("infoHash", it) }
-        s.fileIdx?.let { o.put("fileIdx", it) }
-        s.externalUrl?.let { o.put("externalUrl", it) }
-        o.put("title", s.title)
-        listOfNotNull(s.description, s.quality, s.filename)
-            .joinToString(" ")
-            .takeIf { it.isNotBlank() }
-            ?.let { o.put("description", it) }
-        return o
+    private fun rows(groups: List<StreamGroup>): List<Row>? {
+        if (!bounded(groups)) return null
+        return groups.flatMap { group -> group.streams.filterNot { it.isYouTubeTrailer }.map { Row(group, it) } }
+            .takeIf { it.size >= 2 }
     }
 
-    private fun warnOnce(message: String) {
-        if (warnedUnavailable) return
-        warnedUnavailable = true
-        Log.w(TAG, message)
+    private suspend fun compareOrder(input: Input, current: suspend () -> Boolean): String? {
+        val grades = input.mode == Mode.GRADE
+        val before = rows(input.eligible) ?: return null
+        val shown = rows(input.displayed) ?: return null
+        if (before.size != shown.size) return null
+        // Preserve occurrences even for tied labels, repeated instances and different files in one pack.
+        val used = BooleanArray(before.size)
+        val order = shown.map { row ->
+            val index = before.indices.firstOrNull { !used[it] && before[it].matches(row) } ?: return null
+            used[index] = true
+            index
+        }
+        val streams = JSONArray()
+        val cached = JSONArray()
+        for (original in before) {
+            val row = original.source
+            if (row.title.length > 1024 || (row.description?.length ?: 0) > 1024 ||
+                (row.quality?.length ?: 0) > 1024 || (row.filename?.length ?: 0) > 1024) return null
+            val (tokens, instant) = if (grades) GradeTokens.project(row) else StreamRanking.comparisonTokens(row)
+            streams.put(JSONObject().put("title", tokens))
+            cached.put(instant)
+        }
+        val kind = if (grades) "compare_streams" else "streams"
+        val request = JSONObject().put("kind", kind).put("streams", streams).put("cached", cached)
+            .put("contentKind", if (input.series) "series" else "movie")
+        if (grades) request.put("version", 1) else request.put("prefs", JSONObject())
+        currentCoroutineContext().ensureActive()
+        if (!current() || mode() != input.mode || !PlaybackOwnerEpoch.isCurrent(input.owner)) return null
+        val raw = VortxNativeRuntime.create(bindings, "comparison", "Comparison").use {
+            if (!current() || mode() != input.mode || !PlaybackOwnerEpoch.isCurrent(input.owner)) return null
+            currentCoroutineContext().ensureActive()
+            it.resolve(request.toString())
+        }
+        currentCoroutineContext().ensureActive()
+        require(raw.length <= 128 * 1024)
+        val response = OHJson.Obj(raw.toByteArray())
+        require(response.text("kind") == kind)
+        val ranked = if (grades) {
+            require(response.keys == setOf("kind", "version", "order") && OHJson.integer(response.raw("version")) == 1L)
+            OHJson.array(response.raw("order"))
+        } else {
+            require(response.keys == setOf("kind", "ranked"))
+            OHJson.array(response.raw("ranked"))
+        }
+        require(ranked.size == order.size)
+        val seen = BooleanArray(order.size)
+        var agreeing = 0
+        ranked.forEachIndexed { position, bytes ->
+            val index = OHJson.integer(if (grades) bytes else OHJson.Obj(bytes).raw("raw_index"))
+            require(index < order.size && !seen[index.toInt()])
+            seen[index.toInt()] = true
+            if (index.toInt() == order[position]) agreeing++
+        }
+        return "compared=${order.size} agreeing=$agreeing rejected=0"
+    }
+}
+
+/** A closed diagnostic vocabulary. Never copy text, URLs, names or playback handles to the query. */
+private object GradeTokens {
+    private val heights = listOf(2160, 1440, 1080, 720, 576, 540, 480)
+    private val template = Regex("""\{[^{}]*\}""")
+
+    fun project(row: StreamSource): Pair<String, Boolean> {
+        var text = listOfNotNull(row.title, row.description, row.quality, row.filename)
+            .joinToString(" ").lowercase().replace("\uFE0F", "")
+        repeat(4) { if ('{' in text) text = template.replace(text, " ") }
+        fun has(pattern: String) = StreamRanking.boundedMatch(text, pattern)
+
+        // An explicit height or image dimension wins over marketing labels. Bare numbers may be counts.
+        val height = heights.firstOrNull { has("""[0-9]{3,5}\s*[x×]\s*${it}p?|${it}p""") }
+        val grade = height?.let { "${it}p" } ?: if (has("4k|uhd")) "2160p" else "Other"
+        val tokens = mutableListOf(grade)
+        when {
+            has("remux") -> tokens += "Remux"
+            has("blu[ ._-]?ray") -> tokens += "BluRay"
+            has("web[ ._-]?dl") -> tokens += "WEB-DL"
+            has("web[ ._-]?rip") -> tokens += "WebRip"
+            has("hdtv") -> tokens += "HDTV"
+        }
+        if (has("dv|dovi|dolby[ ._-]?vision")) tokens += "DV"
+        when {
+            has("""hdr10(?:\+|p|plus)""") -> tokens += "HDR10+"
+            has("hdr10") -> tokens += "HDR10"
+            has("hdr") -> tokens += "HDR"
+        }
+        if (has("atmos")) tokens += "Atmos"
+        when {
+            has("""hevc|[xh]\.?265""") -> tokens += "HEVC"
+            has("av1") -> tokens += "AV1"
+            has("""[xh]\.?264|avc""") -> tokens += "H.264"
+        }
+
+        // Observe only an already direct row. A marker or an unverified cache revision proves no hit.
+        val instant = !row.url.isNullOrBlank() && row.infoHash == null &&
+            !has("""(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") &&
+            !StreamRanking.matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+        return tokens.joinToString(" ") to instant
     }
 }

@@ -92,9 +92,12 @@ test("segmented controls encode labels and quoted values without changing known 
   const markup = segmented([{ value: attack, label: attack, on: true }], attack, "quality");
   assert.equal(markup.includes("<img data-dom-xss-probe"), false);
   assert.equal((markup.match(/&lt;img data-dom-xss-probe/g) ?? []).length, 3);
-  assert.ok(markup.includes('class="seg selected"'));
+  assert.ok(markup.includes('class="seg selected" aria-pressed="true"'));
   assert.equal(segmented([{ value: "1080", label: "1080p", on: false }], "set-quality", "quality"),
-    '<div class="segmented" role="group"><button class="seg" data-action="set-quality" data-quality="1080">1080p</button></div>');
+    '<div class="segmented" role="group"><button class="seg" aria-pressed="false" data-action="set-quality" data-quality="1080">1080p</button></div>');
+  const named = segmented([{ value: "5", label: "5s", on: true }], "set-auto-skip", "delay", attack);
+  assert.equal(named.includes("<img data-dom-xss-probe"), false, "a group name is encoded too");
+  assert.ok(named.startsWith('<div class="segmented" role="group" aria-label="&quot;&gt;&lt;img data-dom-xss-probe'), named);
 });
 
 test("priority rows tolerate malformed or future saved values without changing the saved input", () => {
@@ -140,7 +143,7 @@ test("invalid priority movements cannot write settings or rerender", () => {
 
 // Subtitle files (design S5, task W0): add-on languages become menu labels and file text becomes cues.
 function subtitleListing() {
-  const source = sourcePart("./addon.ts", "export function keepSubtitleTracks(", "/** Fetch subtitle options");
+  const source = sourcePart("./addon.ts", "const subtitleOrigins =", "/** Fetch subtitle options");
   const js = stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;";
   return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", js)(timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS);
 }

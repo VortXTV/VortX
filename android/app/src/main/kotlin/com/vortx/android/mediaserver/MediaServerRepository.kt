@@ -2,8 +2,14 @@ package com.vortx.android.mediaserver
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.vortx.android.player.PlaybackOwnerEpoch
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.integrations.CredentialStoreAccess
 import com.vortx.android.integrations.SecureTokenStore
+import com.vortx.android.model.SourceMeasurement
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
@@ -19,6 +25,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+/** Same-profile changes to PIN, Kids or picker access can revoke settings without retiring playback. */
+internal class ServerSettingsViewer(val owner: PlaybackOwnerToken, private val profile: Any) {
+    fun current() = matches(MediaServerRepository.viewer(), ProfileStore.sharedOrNull()?.preparedPlaybackAccess)
+    fun matches(liveOwner: PlaybackOwnerToken?, liveProfile: Any?) =
+        owner.isActive && liveOwner === owner && liveProfile === profile
+}
+
 /// The single facade the app talks to for personal media servers (Plex / Jellyfin / Emby). It is the Android
 /// fusion of the Apple `MediaServerStore` (the connected-servers record + Keychain tokens) and
 /// `MediaServerCoordinator` (build providers, fan a lookup out across servers), plus the `MediaServerSource`
@@ -32,20 +45,24 @@ import java.util.UUID
 /// therefore never enter a settings backup and never leave the device except straight to the user's own
 /// server / plex.tv.
 ///
-/// DORMANT BY DEFAULT: with no server recorded, [hasServers] is false, [find] returns `[]` synchronously
+/// DORMANT BY DEFAULT: with no server recorded, [hasServers] is false, [selections] returns `[]` synchronously
 /// before any provider work, and nothing here touches the network. The store is the single gate the detail
 /// source contributor checks (`hasServers == false` -> zero media-server network anywhere in the app).
 object MediaServerRepository {
 
-    private const val META_PREFS = "vortx_mediaserver_meta"
-    private const val TOKEN_PREFS = "vortx_mediaserver_tokens"
-    private const val RECORDS_KEY = "records"
+    internal const val META_PREFS = "vortx_mediaserver_meta"
+    internal const val ACCOUNTS_PREFS = "vortx_mediaserver_accounts"
+    internal const val TOKEN_PREFS = "vortx_mediaserver_tokens"
     private const val DEVICE_ID_KEY = "deviceId"
     private const val PLEX_CLIENT_KEY = "plexClientId"
-    private const val PLEX_ACCOUNT_TOKEN_KEY = "vortx.mediaserver.plexAccount.token"
-    private const val PENDING_REMOVALS_KEY = "pendingRemovals"
-    private const val PENDING_ADDS_KEY = "pendingAdds"
+    private val plexTokenKey get() = checkNotNull(accountKeys).plexToken
 
+    @Volatile private var application: com.vortx.android.VortXApplication? = null
+    @Volatile private var mountedAccount: SessionOwnerSnapshot.Account? = null
+    private var accountKeys: MediaServerAccountKeys? = null
+    // A rejected SharedPreferences commit must stay poisoned across A -> B -> A in this process.
+    private val confirmedStores = mutableMapOf<String, ConfirmedMediaServerMetadata>()
+    private val accountFileWrites = MediaServerMetadataWrites()
     @Volatile private var metaPrefs: SharedPreferences? = null
     @Volatile private var metadataState: ConfirmedMediaServerMetadata? = null
     @Volatile private var tokenStore: CredentialStoreAccess? = null
@@ -75,44 +92,104 @@ object MediaServerRepository {
     private val _configurationBoundary = MutableStateFlow(0L)
     internal val configurationBoundary: StateFlow<Long> = _configurationBoundary.asStateFlow()
 
-    internal fun catalogSnapshot(): CatalogSnapshot = catalogState
+    internal fun catalogSnapshot(): CatalogSnapshot {
+        val captured = catalogState
+        if (viewer() == null || captured !== catalogState) return CatalogSnapshot(captured.generation, emptyList())
+        return captured.copy(configs = captured.configs.filterNot { it.id in refused.value })
+    }
+    private val _refused = MutableStateFlow<Map<UUID, Int>>(emptyMap())
+    internal val refused = _refused.asStateFlow()
 
-    /// Idempotent init: build the plain metadata prefs + encrypted token store, load persisted records, and
-    /// warm the providers so a server connected in a previous run is queryable after a restart WITHOUT the
-    /// user opening settings. Safe to call from every entry point (the Application, the settings screen).
-    fun init(context: Context) {
-        synchronized(this) {
-            if (metaPrefs == null) {
-                val prefs =
-                    context.applicationContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
-                metaPrefs = prefs
-                metadataState = ConfirmedMediaServerMetadata(
-                    readPersisted = { readMetadataSnapshot(prefs) },
-                    writePersisted = { snapshot -> writeMetadataSnapshot(prefs, snapshot) },
-                )
-            }
-            if (tokenStore == null) tokenStore = SecureTokenStore(context.applicationContext, TOKEN_PREFS)
-            val snapshot = confirmedMetadata()
-            if (snapshot == null) {
-                records = emptyList()
-                rebuildProviders()
-                return@synchronized
-            }
-            records = snapshot.records
-            resumePendingAdds()
-            resumePendingRemovals()
-            rebuildProviders()
+    // Installation identity is independent of the server grants. Never adopt a legacy grant
+    // merely because the next person opening this device has a valid VortX session.
+    fun init(context: Context) = synchronized(this) {
+        application = context.applicationContext as? com.vortx.android.VortXApplication
+        if (metaPrefs == null) metaPrefs = context.applicationContext.getSharedPreferences(META_PREFS, Context.MODE_PRIVATE)
+        if (tokenStore == null) {
+            val store = SecureTokenStore(context.applicationContext, TOKEN_PREFS)
+            tokenStore = store
+            val prefs = checkNotNull(metaPrefs)
+            // Only finish already-journalled operations. Never mount or rewrite legacy records.
+            val legacy = MetadataFile(prefs, "")
+            val unbound = ConfirmedMediaServerMetadata(
+                readPersisted = legacy::readMetadataSnapshot,
+                writePersisted = legacy::writeMetadataSnapshot,
+            )
+            recoverUnboundJournals(unbound, store)
         }
+    }
+
+    internal val hasUnboundServers: Boolean get() = runCatching {
+        val raw = metaPrefs?.getString("records", null)
+        raw != null && JSONArray(raw).length() > 0
+    }.getOrDefault(true)
+
+    /** The account observer retires memory on sign-out. Tokens, metadata and crash recovery
+     * are partitioned by durable account, independently of this session's rotating generation. */
+    internal fun activateAccount(owner: SessionOwnerSnapshot?) = synchronized(this) {
+        val next = owner as? SessionOwnerSnapshot.Account
+        if (mountedAccount == next) return@synchronized
+        mountedAccount = null
+        records = emptyList()
+        metadataState = null
+        accountKeys = MediaServerAccountKeys.forOwner(next)
+        _refused.value = emptyMap()
+        // Storage corruption cannot tear down the shared account/Watch Next observer
+        // or publish the previous account's providers under a replacement account.
+        try {
+            mountAccount(next, accountKeys)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            records = emptyList()
+            metadataState = null
+            accountKeys = null
+            rebuildProviders(publishOwner = null)
+        }
+    }
+
+    private fun mountAccount(next: SessionOwnerSnapshot.Account?, keys: MediaServerAccountKeys?) {
+        if (keys != null) {
+            val prefs = application?.getSharedPreferences(ACCOUNTS_PREFS, Context.MODE_PRIVATE)
+            if (prefs != null) {
+                metadataState = confirmedStores.getOrPut(keys.metadata) {
+                    val file = MetadataFile(prefs, keys.metadata)
+                    ConfirmedMediaServerMetadata(
+                        readPersisted = file::readMetadataSnapshot,
+                        writePersisted = { snapshot -> accountFileWrites.commit { file.writeMetadataSnapshot(snapshot) } },
+                    )
+                }
+                confirmedMetadata()?.let { snapshot ->
+                    records = snapshot.records
+                    val state = checkNotNull(metadataState)
+                    tokenStore?.let { recoverJournals(state, it, keys::token, keys::backup, keys.plexToken) }
+                }
+            }
+        }
+        rebuildProviders(publishOwner = next.takeIf { keys != null })
     }
 
     // MARK: - Public state
 
-    /// True when at least one server is connected. The dormancy gate: the detail source contributor + the
-    /// catalog rails check this and make zero media-server calls when it is false.
-    val hasServers: Boolean get() = records.isNotEmpty()
+    /** Only a settled primary-account viewer can activate server grants on this device. */
+    internal fun viewer(): PlaybackOwnerToken? {
+        val owner = PlaybackOwnerEpoch.capture() ?: return null
+        val store = ProfileStore.sharedOrNull() ?: return null
+        val roster = store.pickerRoster.value ?: return null
+        val active = store.active ?: return null
+        if (!serverProfileEligible(active, store.needsPicker || roster.needsSelection) ||
+            store.profiles !== roster.profiles || active.id != roster.activeID ||
+            roster.account != mountedAccount || application?.ownsMediaServerRoster(roster) != true) return null
+        return owner.takeIf { it.isActive && store.pickerRoster.value === roster }
+    }
+
+    val hasServers: Boolean get() = records.isNotEmpty() && viewer() != null
 
     /// A snapshot of the connected servers, newest first, for the settings screen.
-    fun servers(): List<MediaServerRecord> = records
+    internal fun servers(expected: PlaybackOwnerToken?): List<MediaServerRecord> = synchronized(this) {
+        if (expected == null || viewer() !== expected) return@synchronized emptyList()
+        records.map { if (it.id in providerState.activeIds) it else it.copy(needsReauth = true) }
+    }
 
     /// A stable per-install id used as the Jellyfin/Emby `DeviceId` and (separately) the Plex client id.
     /// Persisted so a Plex token (anchored to the client id) survives relaunches.
@@ -132,12 +209,15 @@ object MediaServerRepository {
 
     /// Record a freshly-connected server: stash its token (+ the Plex account token) in the encrypted store,
     /// prepend the metadata, persist, and rebuild the providers. Idempotent by id.
-    fun add(
+    internal fun add(
+        expectedViewer: ServerSettingsViewer,
         record: MediaServerRecord,
         token: String,
         plexAccountToken: String? = null,
     ): MediaServerAddResult =
         synchronized(this) {
+            if (!expectedViewer.current()) return@synchronized MediaServerAddResult.NOT_CONNECTED
+            if (token.isBlank()) return@synchronized MediaServerAddResult.NOT_CONNECTED
             val store = tokenStore ?: return@synchronized MediaServerAddResult.NOT_CONNECTED
             val current = confirmedMetadata()
                 ?: return@synchronized MediaServerAddResult.NOT_CONNECTED
@@ -151,8 +231,8 @@ object MediaServerRepository {
                 store = store,
                 tokenKey = tokenKey,
                 backupKey = backupKey,
-                token = token,
-                plexAccountTokenKey = PLEX_ACCOUNT_TOKEN_KEY,
+                token = checkNotNull(accountKeys).boundCredential(record, token),
+                plexAccountTokenKey = plexTokenKey,
                 plexAccountToken = plexAccountToken,
             )
             val values = when (preparation) {
@@ -196,20 +276,22 @@ object MediaServerRepository {
                     store = store,
                     tokenKey = tokenKey,
                     backupKey = backupKey,
-                    plexAccountTokenKey = PLEX_ACCOUNT_TOKEN_KEY,
+                    plexAccountTokenKey = plexTokenKey,
                     disposition = MediaServerAddDisposition.ROLLBACK,
                 )
                 return@synchronized MediaServerAddResult.RECOVERY_PENDING
             }
 
             records = nextRecords
+            _refused.value -= record.id
             rebuildProviders()
             finishAddJournal(committed)
             MediaServerAddResult.CONNECTED
         }
 
     /// Forget a server: drop its token and metadata, persist, rebuild the providers.
-    fun remove(id: UUID): MediaServerRemovalResult = synchronized(this) {
+    internal fun remove(id: UUID, expectedViewer: ServerSettingsViewer): MediaServerRemovalResult = synchronized(this) {
+        if (!expectedViewer.current() || records.none { it.id == id }) return@synchronized MediaServerRemovalResult.UNCHANGED
         val store = tokenStore ?: return@synchronized MediaServerRemovalResult.UNCHANGED
         val current = confirmedMetadata()
             ?: return@synchronized MediaServerRemovalResult.UNCHANGED
@@ -227,6 +309,7 @@ object MediaServerRepository {
                     false
                 } else {
                     records = nextRecords
+                    _refused.value -= id
                     rebuildProviders()
                     true
                 }
@@ -239,25 +322,55 @@ object MediaServerRepository {
         )
     }
 
-    private fun resumePendingAdds() {
-        val store = tokenStore ?: return
-        val pending = confirmedMetadata()?.pendingAdds ?: return
-        resumeMediaServerAddJournals(
-            journals = pending,
-            resolveCredentials = { journal ->
-                resolveMediaServerAddCredentials(
-                    store = store,
-                    tokenKey = tokenKey(journal.serverId),
-                    backupKey = addBackupKey(journal.serverId),
-                    plexAccountTokenKey = PLEX_ACCOUNT_TOKEN_KEY,
-                    disposition = journal.disposition,
-                )
-            },
-            publishRemaining = { remaining ->
-                val latest = confirmedMetadata() ?: return@resumeMediaServerAddJournals false
-                persistRepositoryState(latest.copy(pendingAdds = remaining))
-            },
+    internal fun recoverUnboundJournals(metadata: ConfirmedMediaServerMetadata, store: CredentialStoreAccess) {
+        recoverJournals(
+            metadata, store,
+            tokenKey = { "vortx.mediaserver.$it.token" },
+            backupKey = { "vortx.mediaserver.$it.addRollback.previous" },
+            plexKey = "vortx.mediaserver.plexAccount.token",
         )
+    }
+
+    private fun recoverJournals(
+        metadata: ConfirmedMediaServerMetadata,
+        store: CredentialStoreAccess,
+        tokenKey: (UUID) -> String,
+        backupKey: (UUID) -> String,
+        plexKey: String,
+    ) {
+        fun confirmed() = (metadata.read() as? MediaServerMetadataRead.Available)?.snapshot
+        fun resumePendingAdds() {
+            val pending = confirmed()?.pendingAdds ?: return
+            resumeMediaServerAddJournals(
+                journals = pending,
+                resolveCredentials = { journal ->
+                    resolveMediaServerAddCredentials(
+                        store, tokenKey(journal.serverId), backupKey(journal.serverId), plexKey, journal.disposition,
+                    )
+                },
+                publishRemaining = { remaining ->
+                    val latest = confirmed() ?: return@resumeMediaServerAddJournals false
+                    metadata.publish(latest.copy(pendingAdds = remaining))
+                },
+            )
+        }
+
+        fun resumePendingRemovals() {
+            val latest = confirmed() ?: return
+            val protectedIds = latest.records.mapTo(mutableSetOf()) { it.id }
+            // A still-pending rollback can restore this token on restart. Retain the
+            // removal until the corresponding add journal is durably resolved.
+            latest.pendingAdds.mapTo(protectedIds) { it.serverId }
+            resumeMediaServerRemovals(
+                pendingIds = latest.pendingRemovals,
+                activeIds = protectedIds,
+                clearCredential = { store.clear(tokenKey(it)) },
+                publishPending = { ids -> metadata.publish(latest.copy(pendingRemovals = ids)) },
+            )
+        }
+
+        resumePendingAdds()
+        resumePendingRemovals()
     }
 
     private fun finishAddJournal(journal: MediaServerAddJournal): Boolean {
@@ -266,7 +379,7 @@ object MediaServerRepository {
                 store = store,
                 tokenKey = tokenKey(journal.serverId),
                 backupKey = addBackupKey(journal.serverId),
-                plexAccountTokenKey = PLEX_ACCOUNT_TOKEN_KEY,
+                plexAccountTokenKey = plexTokenKey,
                 disposition = journal.disposition,
             )
         ) {
@@ -280,29 +393,24 @@ object MediaServerRepository {
         )
     }
 
-    private fun resumePendingRemovals() {
-        val store = tokenStore ?: return
-        val pending = confirmedMetadata()?.pendingRemovals ?: return
-        resumeMediaServerRemovals(
-            pendingIds = pending,
-            activeIds = records.mapTo(linkedSetOf()) { it.id },
-            clearCredential = { id -> store.clear(tokenKey(id)) },
-            publishPending = { ids ->
-                val latest = confirmedMetadata() ?: return@resumeMediaServerRemovals false
-                persistRepositoryState(latest.copy(pendingRemovals = ids))
-            },
-        )
+    /// A late denial must not revoke a replacement login. Discard only this server's rows.
+    /// A 403 is an access decision, never sufficient proof of device exclusion or login expiry.
+    internal fun refused(id: UUID, generation: Long, viewer: PlaybackOwnerToken, status: Int,
+                         settings: ServerSettingsViewer? = null) = synchronized(this) {
+        if (settings?.current() == false || this.viewer() !== viewer || generation != catalogState.generation ||
+            id !in providerState.activeIds || status != 401 && status != 403) return@synchronized
+        _refused.value += id to status
+        if (status == 401) markNeedsReauth(id)
+        _configurationBoundary.value += 1
     }
 
-    /// Mark a server as needing re-auth (a provider 401/403). Surfaced as a settings badge; never blocks the
-    /// other servers. No-op if already flagged or unknown.
-    fun markNeedsReauth(id: UUID) = synchronized(this) {
+    private fun markNeedsReauth(id: UUID) {
         // Called from concurrent provider fan-out coroutines (off the main thread), so serialize the
         // copy-on-write against a second server failing at the same instant.
         val idx = records.indexOfFirst { it.id == id }
-        if (idx < 0 || records[idx].needsReauth) return@synchronized
+        if (idx < 0 || records[idx].needsReauth) return
         val next = records.toMutableList().also { it[idx] = it[idx].copy(needsReauth = true) }
-        val current = confirmedMetadata() ?: return@synchronized
+        val current = confirmedMetadata() ?: return
         if (persistRepositoryState(current.copy(records = next))) {
             records = next
         }
@@ -315,8 +423,13 @@ object MediaServerRepository {
     /// providers (the dormancy path). Each provider fails soft: a thrown error from one server is dropped
     /// (an AuthFailed additionally badges that server needs-reauth), so one bad server never sinks the rest.
     /// Mirrors the Apple `MediaServerCoordinator.find`.
-    suspend fun find(detailId: String?, season: Int?, episode: Int?, title: String?, year: Int?): List<MediaServerHit> {
+    internal suspend fun selections(detailId: String, season: Int?, episode: Int?, title: String, year: Int?): List<MediaServerSelection> {
+        val viewer = viewer() ?: return emptyList()
+        val profile = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return emptyList()
         val snapshot = providerState
+        val configs = catalogState
+        fun current() = viewer.isActive && ProfileStore.sharedOrNull()?.preparedPlaybackAccess === profile &&
+            configs.generation == snapshot.generation && providerState === snapshot
         if (snapshot.providers.isEmpty()) return emptyList()
         // Off the main thread: library-sized `/Items` and `/allLeaves` responses are parsed here (the Apple
         // flowOn discipline: never decode a library-sized response on the main thread). Network itself
@@ -326,49 +439,46 @@ object MediaServerRepository {
                 snapshot.providers.map { sp ->
                     async {
                         try {
-                            var hit = if (!detailId.isNullOrEmpty()) {
-                                sp.provider.findByImdb(detailId, season, episode)
-                            } else {
-                                null
+                            if (!current() || sp.id in refused.value) return@async null
+                            sp.provider.editionsByImdb(detailId, season, episode) {
+                                if (title.isNotEmpty() && current() && sp.id !in refused.value)
+                                    sp.provider.editionsByTitle(title, year, season, episode, detailId)
+                                else emptyList()
                             }
-                            if (hit == null && !title.isNullOrEmpty()) {
-                                hit = sp.provider.findByTitle(title, year, season, episode)
-                            }
-                            hit
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: MediaServerProviderException.AuthFailed) {
-                            markNeedsReauth(sp.id)
+                            refused(sp.id, snapshot.generation, viewer, 401)
+                            null
+                        } catch (e: MediaServerProviderException.Denied) {
+                            refused(sp.id, snapshot.generation, viewer, 403)
                             null
                         } catch (e: Exception) {
                             null // fail soft: a flaky/unreachable server never breaks the others
                         }
                     }
-                }.awaitAll().filterNotNull()
+                }.awaitAll().filterNotNull().flatten()
             }
-            val current = providerState
+            if (!current()) return@withContext emptyList()
+            val latest = providerState
             fenceMediaServerHits(
                 startGeneration = snapshot.generation,
-                currentGeneration = current.generation,
-                activeIds = current.activeIds,
+                currentGeneration = latest.generation,
+                activeIds = latest.activeIds,
                 hits = hits,
-            )
+            ).mapNotNull { hit ->
+                val config = configs.configs.singleOrNull { it.id == hit.serverId && it.kind == hit.kind }
+                    ?: return@mapNotNull null
+                if (hit.serverId in refused.value) return@mapNotNull null
+                val version = if (hits.size > 1) hit.copy(hasAlternateCuts = true) else hit
+                MediaServerSelection(config, version,
+                    current = { current() && hit.serverId !in refused.value },
+                    refusal = { refused(hit.serverId, snapshot.generation, viewer, it) })
+            }
         }
     }
 
-    /// Resolve the current title on the connected servers and map the hits to per-server direct-play source
-    /// GROUPS ready to merge into the detail source list (one group per server, labelled with the server's
-    /// display name so each row is badged by server). Dormant + fail-soft: `[]` with no server connected.
-    suspend fun directPlayGroups(detailId: String?, season: Int?, episode: Int?, title: String?, year: Int?): List<StreamGroup> {
-        if (!hasServers) return emptyList()
-        return buildGroups(find(detailId, season, episode, title, year))
-    }
-
-    // MARK: - Hit -> source mapping (mirrors Apple MediaServerSource.buildGroups / synthetic)
-
-    /// One [StreamGroup] per server. Each [StreamSource] carries the DIRECT stream URL as its id handle
-    /// (`<url>#<name>#<desc>`), so the engine's existing resolve() plays it straight through (the URL is
-    /// self-authenticating; no extra headers). [StreamSource.isMediaServer] tags it for the ranker's top tier.
+    /// Public source rows carry opaque identities only. The resolver retains each transport privately.
     fun buildGroups(hits: List<MediaServerHit>): List<StreamGroup> {
         if (hits.isEmpty()) return emptyList()
         val order = mutableListOf<UUID>()
@@ -387,29 +497,46 @@ object MediaServerRepository {
         }
     }
 
-    private fun synthetic(hit: MediaServerHit): StreamSource {
+    internal fun synthetic(hit: MediaServerHit): StreamSource {
         val descParts = buildList {
             add("Direct Play")
+            add("Media3 only · private server login")
             hit.container?.takeIf { it.isNotEmpty() }?.let { add(it) }
-            hit.sizeBytes?.let { add(byteSize(it)) }
+            hit.sizeBytes?.takeIf { it > 0 }?.let { add(byteSize(it)) }
+            hit.videoRange?.let { add(it) }
+            hit.videoProfile?.let { add(it) }
+            if (hit.hasAlternateCuts) add("Resume needs a matching version")
         }
         // The file name carries remux/HDR/codec tags the ranker parses; the resolution feeds its quality
-        // label. The URL is the id handle so resolve() extracts it verbatim.
-        val title = hit.fileName?.takeIf { it.isNotEmpty() } ?: hit.name
+        // label. Stable identity deliberately excludes the locator, credential and human labels.
+        val file = serverFileLabel(hit.fileName) ?: serverFileLabel(hit.name) ?: "Server file"
+        val title = listOfNotNull(hit.editionLabel?.takeUnless { it == file }, file).joinToString(" · ")
+        val legacyId = "${hit.serverId}\u0000${hit.itemId}\u0000${hit.mediaSourceId.orEmpty()}"
+        // Jellyfin and Emby already included the media-source id. Plex needs both Media and Part.
+        val identity = if (hit.kind == MediaServerKind.PLEX && hit.editionId != null)
+            "$legacyId\u0000${hit.editionId}\u0000${hit.partId}" else legacyId
         val quality = hit.resolution?.let { "${it}p" }
-        return StreamSource(
-            id = "${hit.streamUrl}#${hit.serverName}#${title}",
+        val rowId = "server-${hit.kind.wire}-" + UUID.nameUUIDFromBytes(identity.toByteArray())
+        val source = StreamSource(
+            id = rowId,
+            serverDecoderRow = rowId.takeIf { hit.kind == MediaServerKind.JELLYFIN && hit.decoderMatch },
             addon = hit.serverName.ifEmpty { "My Server" },
             title = title,
             description = descParts.joinToString(" · "),
             quality = quality,
             isTorrent = false,
             isMediaServer = true,
-            // Apple's synthetic media-server stream carries the direct link in CoreStream.url, and the
-            // ranker's isCached shape test (`url != nil && infoHash == nil`) treats it instant (+8000
-            // within the media-server tier). Carry it here too so the Android ranker scores the same.
-            url = hit.streamUrl,
+            vortxProvider = hit.serverId.toString(),
         )
+        // Only one identified server file has a meaningful full-file rate. Never use a quality tier,
+        // catalogue runtime, advertised bitrate or total bytes across multiple parts.
+        val height = hit.height?.takeIf { it > 0 } ?: return source
+        val bytes = hit.sizeBytes?.takeIf { it > 0L } ?: return source
+        if (hit.partCount != 1 || hit.editionId.isNullOrBlank() || hit.partId.isNullOrBlank()) return source
+        return source.copy(measurement = SourceMeasurement.File(
+            source.id, hit.serverId.toString(), hit.type, height, bytes, hit.durationMs?.takeIf { it > 0L },
+            hit.durationTicks,
+        ))
     }
 
     private fun byteSize(bytes: Long): String {
@@ -424,10 +551,11 @@ object MediaServerRepository {
 
     // MARK: - Providers (coordinator build)
 
-    private fun rebuildProviders() {
+    private fun rebuildProviders(publishOwner: SessionOwnerSnapshot.Account? = mountedAccount) {
         val store = tokenStore
         val next = records.mapNotNull { r ->
-            val token = store?.confirmedString(tokenKey(r.id)).orEmpty()
+            if (r.needsReauth || r.id in _refused.value) return@mapNotNull null
+            val token = accountKeys?.credentialFor(r, store?.confirmedString(tokenKey(r.id))).orEmpty()
             if (token.isEmpty()) return@mapNotNull null
             val base = r.urls.firstOrNull() ?: return@mapNotNull null
             val config = MediaServerConfig(
@@ -438,6 +566,7 @@ object MediaServerRepository {
                 id = r.id,
                 displayName = r.name,
                 urls = r.urls,
+                deviceId = deviceId,
             )
             val provider: MediaServerProvider = when (r.kind) {
                 MediaServerKind.JELLYFIN, MediaServerKind.EMBY -> JellyfinProvider(config)
@@ -455,11 +584,12 @@ object MediaServerRepository {
         // immutable snapshot before the boundary tick so collectors can never observe a new generation with
         // the old account's configs. Tokens remain process-memory only and never enter logs or plain prefs.
         catalogState = CatalogSnapshot(generation, next.map { it.first })
-        _configurationBoundary.value = generation
+        mountedAccount = publishOwner
+        _configurationBoundary.value += 1
     }
 
-    private fun tokenKey(id: UUID): String = "vortx.mediaserver.$id.token"
-    private fun addBackupKey(id: UUID): String = "vortx.mediaserver.$id.addRollback.previous"
+    private fun tokenKey(id: UUID): String = checkNotNull(accountKeys).token(id)
+    private fun addBackupKey(id: UUID): String = checkNotNull(accountKeys).backup(id)
 
     // MARK: - Persistence
 
@@ -486,53 +616,58 @@ object MediaServerRepository {
     private fun persistRepositoryState(next: MediaServerMetadataSnapshot): Boolean =
         metadataState?.publish(next) ?: false
 
-    private fun writeMetadataSnapshot(
-        prefs: SharedPreferences,
-        snapshot: MediaServerMetadataSnapshot,
-    ): Boolean =
-        runCatching {
-            prefs.edit()
-                .putString(RECORDS_KEY, encodeRecords(snapshot.records))
-                .putStringSet(
-                    PENDING_REMOVALS_KEY,
-                    snapshot.pendingRemovals.mapTo(linkedSetOf()) { it.toString() },
-                )
-                .putString(PENDING_ADDS_KEY, encodePendingAdds(snapshot.pendingAdds))
-                .commit()
-        }.getOrDefault(false)
+    // Only the two fixed metadata files are opened, so backup policy can name both.
+    // The empty prefix is reserved for journal-only recovery of unbound legacy links.
+    internal class MetadataFile(private val prefs: SharedPreferences, private val prefix: String) {
+        private val RECORDS_KEY = prefix + "records"
+        private val PENDING_REMOVALS_KEY = prefix + "pendingRemovals"
+        private val PENDING_ADDS_KEY = prefix + "pendingAdds"
 
-    private fun readMetadataSnapshot(prefs: SharedPreferences): MediaServerMetadataRead =
-        try {
-            val records = prefs.getString(RECORDS_KEY, null)
-                ?.let(::decodeRecords)
-                ?: if (prefs.contains(RECORDS_KEY)) {
-                    return MediaServerMetadataRead.Unavailable
-                } else {
-                    emptyList()
+        fun writeMetadataSnapshot(snapshot: MediaServerMetadataSnapshot): Boolean =
+            runCatching {
+                prefs.edit()
+                    .apply { if (prefix.isNotEmpty()) putString(RECORDS_KEY, encodeRecords(snapshot.records)) }
+                    .putStringSet(
+                        PENDING_REMOVALS_KEY,
+                        snapshot.pendingRemovals.mapTo(linkedSetOf()) { it.toString() },
+                    )
+                    .putString(PENDING_ADDS_KEY, encodePendingAdds(snapshot.pendingAdds))
+                    .commit()
+            }.getOrDefault(false)
+
+        fun readMetadataSnapshot(): MediaServerMetadataRead =
+            try {
+                val records = prefs.getString(RECORDS_KEY, null)
+                    ?.let(::decodeRecords)
+                    ?: if (prefs.contains(RECORDS_KEY)) {
+                        return MediaServerMetadataRead.Unavailable
+                    } else {
+                        emptyList()
+                    }
+                val pendingRemovals = linkedSetOf<UUID>()
+                for (value in prefs.getStringSet(PENDING_REMOVALS_KEY, emptySet()).orEmpty()) {
+                    val id = runCatching { UUID.fromString(value) }.getOrNull()
+                        ?: return MediaServerMetadataRead.Unavailable
+                    pendingRemovals += id
                 }
-            val pendingRemovals = linkedSetOf<UUID>()
-            for (value in prefs.getStringSet(PENDING_REMOVALS_KEY, emptySet()).orEmpty()) {
-                val id = runCatching { UUID.fromString(value) }.getOrNull()
-                    ?: return MediaServerMetadataRead.Unavailable
-                pendingRemovals += id
+                val pendingAdds = prefs.getString(PENDING_ADDS_KEY, null)
+                    ?.let(::decodePendingAdds)
+                    ?: if (prefs.contains(PENDING_ADDS_KEY)) {
+                        return MediaServerMetadataRead.Unavailable
+                    } else {
+                        emptyList()
+                    }
+                MediaServerMetadataRead.Available(
+                    MediaServerMetadataSnapshot(
+                        records = records,
+                        pendingRemovals = pendingRemovals,
+                        pendingAdds = pendingAdds,
+                    ),
+                )
+            } catch (_: Exception) {
+                MediaServerMetadataRead.Unavailable
             }
-            val pendingAdds = prefs.getString(PENDING_ADDS_KEY, null)
-                ?.let(::decodePendingAdds)
-                ?: if (prefs.contains(PENDING_ADDS_KEY)) {
-                    return MediaServerMetadataRead.Unavailable
-                } else {
-                    emptyList()
-                }
-            MediaServerMetadataRead.Available(
-                MediaServerMetadataSnapshot(
-                    records = records,
-                    pendingRemovals = pendingRemovals,
-                    pendingAdds = pendingAdds,
-                ),
-            )
-        } catch (_: Exception) {
-            MediaServerMetadataRead.Unavailable
-        }
+    }
 
     private fun decodeRecords(raw: String): List<MediaServerRecord>? {
         val array = runCatching { JSONArray(raw) }.getOrNull() ?: return null
@@ -589,6 +724,10 @@ object MediaServerRepository {
         )
     }
 }
+
+/** Existing logins belong to the primary account. An independent profile cannot inherit them. */
+internal fun serverProfileEligible(active: UserProfile?, pending: Boolean): Boolean =
+    !pending && active != null && !active.isKids && (active.isOwner || !active.usesOwnAccount)
 
 internal fun fenceMediaServerHits(
     startGeneration: Long,

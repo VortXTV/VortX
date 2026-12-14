@@ -255,6 +255,11 @@ export class ControllerInputState {
     this.stickDirection = null;
   }
 
+  /** Remember the physical positions sampled on entry without repeating them into a new surface. */
+  suppressHeld(): void {
+    this.held.clear();
+  }
+
   press(button: ControllerButton, atMs: number): ControllerInputEvent[] {
     if (systemOwns(button, this.platform)) return [];
     return this.begin(button, button, atMs);
@@ -408,7 +413,11 @@ export function glyphFamilyForGamepadId(id: string): GlyphFamily {
 /** The Settings row's description, with the button names printed on the connected pad. */
 export function controllerSettingDescription(family: GlyphFamily | null): string {
   const pad = family ?? "generic";
-  return `Move around VortX with a gamepad. The D-pad or left stick moves, ${controllerGlyph("a", pad).label} chooses and ${controllerGlyph("b", pad).label} goes back.`;
+  const key = (button: ControllerButton) => controllerGlyph(button, pad).label;
+  return `Move around VortX with a gamepad. The D-pad or left stick moves, ${key("a")} chooses and ${key("b")} goes back. ` +
+    `In the web player, ${key("start")} plays or pauses, ${key("x")} opens subtitles and ${key("select")} opens settings and audio. ` +
+    `Where available, ${key("y")} returns to sources, ${key("l2")}/${key("r2")} seek and ${key("l1")}/${key("r1")} change chapters. ` +
+    `${key("r1")} can also start the next episode after the last chapter or when there are no chapters.`;
 }
 
 // ---- The Gamepad API ----
@@ -440,6 +449,7 @@ export interface GamepadPollerOptions {
 }
 
 export interface GamepadPoller {
+  reset(): void;
   /** Read every pad once and deliver what changed. True while a usable pad is connected. */
   poll(): boolean;
   /** The glyph family of the pad used last, or null before any pad was seen. */
@@ -480,6 +490,9 @@ export function createGamepadPoller(options: GamepadPollerOptions): GamepadPolle
   }
 
   return {
+    reset() {
+      pads.clear();
+    },
     get family() {
       return family;
     },
@@ -496,15 +509,14 @@ export function createGamepadPoller(options: GamepadPollerOptions): GamepadPolle
       const context = options.context();
       for (const pad of connected) {
         let state = pads.get(pad.index);
-        if (!state) {
+        if (!state || state.input.context !== context) {
           state = { input: new ControllerInputState(platform, context), down: new Set() };
-          // A button already down when the pad is first read (or the switch turned on) must be let go first.
-          for (const [index, button] of Object.entries(STANDARD_BUTTONS)) {
-            if (!ANALOG_BUTTONS.has(button) && pad.buttons[Number(index)]?.pressed) state.down.add(button);
-          }
+          // Seed digital buttons, analogue trigger gates and the stick before accepting a fresh press.
+          read(pad, state, at);
+          state.input.suppressHeld();
           pads.set(pad.index, state);
+          continue;
         }
-        if (state.input.context !== context) state.input.setContext(context);
         const events = [...read(pad, state, at), ...state.input.tick(at)];
         if (events.length) family = glyphFamilyForGamepadId(pad.id);
         for (const event of events) options.onAction(event);

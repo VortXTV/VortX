@@ -13,8 +13,6 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.downloads.DownloadedTitleAvailability
 import com.vortx.android.downloads.downloadedTitleAvailability
 import com.vortx.android.player.PlaybackOwnerEpoch
@@ -33,7 +31,7 @@ internal fun rememberCompletedTitleDownloads(
 ): DownloadedTitleAvailability {
     val context = LocalContext.current
     val token = PlaybackOwnerEpoch.capture()
-    val index by DownloadStore.records.collectAsStateWithLifecycle()
+    val index = com.vortx.android.downloads.visibleDownloads()
     val candidates = remember(index, contentIds, type) {
         index.filter { it.state == DownloadState.COMPLETED && it.contentId in contentIds && it.type == type.id }
     }

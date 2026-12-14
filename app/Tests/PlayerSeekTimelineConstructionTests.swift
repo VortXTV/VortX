@@ -23,7 +23,7 @@ struct ProbeValue<Value>: Sendable {
     }
 }
 
-struct PlaybackMeta { var libraryId = "tt-probe"; var season: Int? = 1; var episode: Int? = 2 }
+struct PlaybackMeta { var type = "series"; var libraryId = "tt-probe"; var season: Int? = 1; var episode: Int? = 2 }
 enum ProbePanel: String { case speed, subtitles, audio, video, quality, sources, episodes, chapters, sleep, playerSettings }
 final class ProbeEffects {
     var events: [String] = []
@@ -73,6 +73,7 @@ struct PlayerScreen {
     }()
     let effects = ProbeEffects()
     let scrubThumbnails = ProbeThumbnails()
+    func showScrubPreview(at time: Double) { scrubThumbnails.show(time: time) }
     var coordinator: ProbeCoordinator { ProbeCoordinator(player: effects) }
     @ProbeValue var hideTask: Task<Void, Never>? = nil
     @ProbeValue var isLive = false
@@ -124,7 +125,10 @@ struct PlayerScreen {
     @ProbeValue var skipDBEditType = SkipDBSubmitView.SegmentType.intro
     @ProbeValue var skipDBShowEndTime = true
     @ProbeValue var skipDBSubmitResult: Bool? = nil
-    @ProbeValue var skipDBSubmitError: String? = nil
+    @ProbeValue var skipDBReceipt: String? = nil
+    var skipDBSubmitError: String? = nil
+    func skipDBIssue(_ meta: PlaybackMeta) -> String? { skipDBSubmitError }
+    func skipDBSummary(_ meta: PlaybackMeta) -> String? { "Send to VortX" }
     @ProbeValue var skipDBPreviewing = false
     @ProbeValue var skipDBPreviewReturnPosition: Double? = nil
     @ProbeValue var skipDBPreviewWasPaused = false
@@ -149,7 +153,7 @@ struct PlayerScreen {
     func restartFromBeginning() { effects.events.append("restart") }
     func seedSkipDBEditor() { effects.events.append("seed-editor") }
     func engageLock() { effects.events.append("lock") }
-    func doSkipDBSubmit(meta: PlaybackMeta) async { effects.events.append("submit") }
+    func doSkipDBSubmit(meta: PlaybackMeta) { effects.events.append("submit") }
     func trickplayPopup(time: Double) -> some View { Text("\(time)") }
     func trickplayBubbleOffset(sliderWidth: CGFloat) -> CGFloat { 0 }
 }
@@ -224,6 +228,8 @@ enum PlayerBottomBarConstructionProbe {
                 }
             }
         }
+        precondition(SkipDBSubmitView.SegmentType.available(in: "movie") == [.intro, .outro, .preview])
+        precondition(SkipDBSubmitView.SegmentType.available(in: "series") == [.intro, .recap, .outro, .preview])
         // Exercise actual production editor closures even if a platform postpones child layout.
         for type in SkipDBSubmitView.SegmentType.allCases {
             for showEnd in [false, true] {

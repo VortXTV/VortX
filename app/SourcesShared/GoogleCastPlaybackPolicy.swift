@@ -101,6 +101,63 @@ struct GoogleCastPlaybackPolicy {
     }
 }
 
+/// A device picker can close without ever choosing a receiver. During a real load the local player
+/// keeps running until the selected receiver reports playable media for this exact command.
+enum GoogleCastStartPolicy {
+    static func canTransfer(playing: Bool, paused: Bool, currentReceipt: Bool) -> Bool {
+        currentReceipt && (playing || paused)
+    }
+
+    static func timeout(attemptedConnection: Bool, loadIssued: Bool) -> String? {
+        if loadIssued {
+            return "The receiver did not start this source. Try an SDR MP4 or HLS source. Playback stays on this device."
+        }
+        return attemptedConnection ? "Google Cast could not connect. Check that both devices use the same Wi-Fi." : nil
+    }
+}
+
+/// Match only a track already on the receiver. No subtitle URL, title, language or file leaves
+/// this device. Local decoder IDs and receiver IDs are separate namespaces.
+enum GoogleCastCaptionPolicy {
+    enum Selection: Equatable {
+        case off, localOnly
+        case primary(id: Int, revision: UInt64, language: String, title: String)
+    }
+    struct Track {
+        enum Kind { case caption, text, other }
+        let id: Int
+        let kind: Kind
+        var language = ""
+        var title = ""
+    }
+    enum Action: Equatable {
+        case off, unavailable, active
+        case offer(owner: UUID, ids: [Int])
+    }
+
+    static func action(for selected: Selection, current: Selection, owner: UUID, tracks: [Track], active: [Int]?) -> Action {
+        if current == .off { return .off }
+        guard selected == current, case let .primary(_, _, language, title) = selected, !language.isEmpty,
+              language.lowercased() != "und", tracks.count <= 128,
+              let active, active.count <= tracks.count, Set(active).count == active.count,
+              tracks.allSatisfy({ $0.id >= 0 }), Set(tracks.map(\.id)).count == tracks.count,
+              Set(active).isSubset(of: tracks.map(\.id)) else { return .unavailable }
+        let matches = tracks.filter {
+            $0.kind == .caption && $0.language.lowercased() == language.lowercased() && $0.title == title
+        }
+        guard matches.count == 1, let id = matches.first?.id else { return .unavailable }
+        if active.contains(id) { return .active }
+        // Leave the receiver's own active caption choice alone. Retain every other active ID.
+        guard !tracks.contains(where: { $0.kind != .other && active.contains($0.id) }) else { return .unavailable }
+        return .offer(owner: owner, ids: active + [id])
+    }
+
+    static func permits(_ offered: Action, now: Action, selected: Selection, current: Selection) -> Bool {
+        guard case .offer = offered, case .primary = selected else { return false }
+        return offered == now && selected == current
+    }
+}
+
 enum GoogleCastFormatPolicy {
     static func contentType(responseType: String?, url: URL) -> String? {
         let type = responseType?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() }

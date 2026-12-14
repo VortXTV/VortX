@@ -1,4 +1,8 @@
 import SwiftUI
+#if !os(tvOS)
+import UniformTypeIdentifiers
+import os
+#endif
 
 /// One series' full meta, fetched directly over the add-on protocol from the first meta add-on that
 /// answers. Never touches the engine, so the open detail page's engine meta slot is untouched. nil if
@@ -9,12 +13,14 @@ import SwiftUI
 enum SeriesMetaFetcher {
     static func fetch(id: String, bases: [String]) async -> CoreMetaItem? {
         struct Wrap: Decodable { let meta: CoreMetaItem? }
-        let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        guard let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))) else { return nil }
         for base in bases {
+            guard !Task.isCancelled else { return nil }
             guard let url = URL(string: "\(base)/meta/series/\(escaped).json") else { continue }
             var req = URLRequest(url: url); req.timeoutInterval = 12
-            if let (data, _) = try? await URLSession.shared.data(for: req),
-               let wrap = try? JSONDecoder().decode(Wrap.self, from: data), let meta = wrap.meta {
+            if let (data, response) = try? await URLSession.shared.data(for: req),
+               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let wrap = try? JSONDecoder().decode(Wrap.self, from: data), let meta = wrap.meta, meta.type == "series", meta.id == id {
                 return meta
             }
         }
@@ -22,36 +28,32 @@ enum SeriesMetaFetcher {
     }
 }
 
-/// One MOVIE's release date (+ name/poster), fetched the same add-on way as `SeriesMetaFetcher`, decoding only
-/// the fields the Upcoming-Movies rail needs (CoreMetaItem does not surface a movie's top-level `released` /
-/// `releaseInfo`). Returns the title only when it is genuinely upcoming inside the window: a full ISO `released`
-/// timestamp or a `yyyy-MM-dd` `releaseInfo`. A bare year is ignored so far-future films never falsely enter the
-/// 45-day horizon. nil on no meta / no parseable date / not-upcoming. Fresh formatters per call (DateFormatter +
-/// ISO8601DateFormatter are not thread-safe and this runs off the main actor).
+/// Only the absence of a matching successful response is a fetch failure. A matching
+/// movie with no usable release date must also supersede any previous prediction.
 enum MovieMetaFetcher {
-    static func upcoming(id: String, bases: [String], now: Date, horizon: Date) async -> (name: String, poster: String?, date: Date)? {
-        struct MovieMeta: Decodable { let name: String?; let poster: String?; let released: String?; let releaseInfo: String? }
+    struct MovieMeta: Decodable {
+        let id: String
+        let type: String
+        let name: String?
+        let poster: String?
+        let released: String?
+        let releaseInfo: String?
+    }
+
+    static func fetch(id: String, bases: [String]) async -> MovieMeta? {
         struct Wrap: Decodable { let meta: MovieMeta? }
-        let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        guard let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%?#"))) else { return nil }
         for base in bases {
+            guard !Task.isCancelled else { return nil }
             guard let url = URL(string: "\(base)/meta/movie/\(escaped).json") else { continue }
             var req = URLRequest(url: url); req.timeoutInterval = 12
-            guard let (data, _) = try? await URLSession.shared.data(for: req),
+            guard let (data, response) = try? await URLSession.shared.data(for: req),
+                  let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                   let wrap = try? JSONDecoder().decode(Wrap.self, from: data), let m = wrap.meta else { continue }
-            guard let date = isoDate(m.released) ?? dayDate(m.releaseInfo), date > now, date < horizon else { return nil }
-            return (m.name ?? "", m.poster, date)
+            guard m.id == id, m.type == "movie" else { continue }
+            return m
         }
         return nil
-    }
-    private static func isoDate(_ s: String?) -> Date? {
-        guard let s, !s.isEmpty else { return nil }
-        return ISO8601DateFormatter().date(from: s)
-    }
-    private static func dayDate(_ s: String?) -> Date? {
-        guard let s, s.count >= 10 else { return nil }   // need yyyy-MM-dd; a bare year (4 chars) is ignored
-        let f = DateFormatter(); f.calendar = Calendar(identifier: .iso8601)
-        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: String(s.prefix(10)))
     }
 }
 
@@ -63,7 +65,7 @@ enum MovieMetaFetcher {
 ///
 /// Everything fails soft: an empty library, no meta add-ons, or a flaky network all leave `upcoming`
 /// empty, and the Home views hide the rail entirely when it's empty (the default no-content path renders
-/// nothing). Series-only by design: there is no movie-release source wired, so movies are out of scope.
+/// nothing). Movie and episode rails stay separate from Continue Watching.
 @MainActor
 final class ReleaseCalendarModel: ObservableObject {
     /// The upcoming episodes to render, sorted by air date ascending. Empty hides the rail.
@@ -73,27 +75,153 @@ final class ReleaseCalendarModel: ObservableObject {
     /// series id (so the card's poster resolves through `PosterArtwork`, exactly like every other rail)
     /// and routes to the series' `DetailView`.
     struct UpcomingEpisode: Identifiable {
-        /// Per-row id: the episode's own id from the add-on. Stable across sweeps when the add-on
-        /// populates the episode `id` field (Stremio/Cinemeta always do), so SwiftUI keeps card identity.
+        /// One card per series. Distinct providers may reuse the same episode identifier.
         let id: String
         let seriesId: String
         let seriesName: String
         let video: CoreVideo
         let airDate: Date
+        let stamp: ReleaseAgenda.Stamp
         /// "S2E5" style label, or "E5" when the add-on omits the season.
         let episodeLabel: String
         /// Localised short air date ("Jun 30"), precomputed so the caption is a plain string.
         let airDateLabel: String
     }
 
-    /// Same 45-day horizon the notification sweep uses, so the two surfaces agree on what "upcoming" means.
-    private static let horizonDays: TimeInterval = 45
+    /// Exact current inputs, including same-count library replacements and profile retirement.
+    struct Scope: Equatable {
+        let target: PlaybackMutationTarget
+        let account: UInt64
+        let library: [[String]]
+        let bases: [String]
+        let zone: String
+        let profileKey: String
+        var cacheKey: String { ReleaseAgenda.digest([profileKey] + bases) }
+    }
+
+    private static func savedLibrary(_ core: CoreBridge) -> [CoreCWItem] {
+        (core.library?.catalog ?? []).filter { item in
+            (item.type == "series" || item.type == "movie") && !item.id.isEmpty
+                && ReleaseAgenda.isSaved(removed: item.removed, temp: item.temp, previouslyWatched: item.previouslyWatched)
+        }
+    }
+
+    static func scope(_ core: CoreBridge, _ account: StremioAccount, _ profiles: ProfileStore) -> Scope? {
+        let target = PlaybackMutationTarget.capture(core: core)
+        guard !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              let profile = profiles.active, !profile.isKids, !ProfileStore.activeIsKids(),
+              case let .native(binding?) = target, binding.profileID == profile.id,
+              target.stillOwnsCurrentContext(core: core) else { return nil }
+        let disabled = ProfileStore.activeDisabledAddons()
+        let bases = account.addons.filter {
+            $0.providesMeta && !disabled.contains(ProfileAddonPreferencesPolicy.identity($0.baseUrl))
+        }.map(\.baseUrl)
+        let key = ReleaseAgenda.digest([binding.credential.namespace, profile.id.uuidString])
+        let library = savedLibrary(core).map { [$0.type, $0.id] }
+        return Scope(target: target, account: account.credentialBoundaryGeneration, library: library,
+                     bases: bases, zone: TimeZone.current.identifier, profileKey: key)
+    }
+
+    @Published private(set) var owner: Scope?
+    private var current: (() -> Bool)?
+    var isCurrent: Bool {
+        current?() == true && (simklSeeds.isEmpty || simklSeedSessionID == SIMKLAuth.storedSessionID)
+    }
+
+    // Only hashed membership and dates survive an offline launch. Rehydrate titles and
+    // artwork from the current library, never from a previous account or a removed entry.
+    private struct Cached: Codable {
+        let stamp: ReleaseAgenda.Stamp
+        let season: Int?
+        let episode: Int?
+    }
+
+    private func restoreCalendar(_ catalog: [CoreCWItem], owner: Scope, now: Date) {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: "vortx.releaseDates." + owner.cacheKey), data.count < 100_000,
+              let saved = try? JSONDecoder().decode([String: Cached].self, from: data), saved.count <= 120 else { return }
+        let horizon = ReleaseAgenda.horizon(from: now, calendar: .current)
+        var seen = Set<String>()
+        for item in catalog {
+            let key = ReleaseAgenda.digest([item.type, item.id])
+            guard let record = saved[key], seen.insert(key).inserted else { continue }
+            let date = record.stamp.date(in: .current)
+            guard date > now && date < horizon else { continue }
+            if item.type == "series", let season = record.season, let episode = record.episode {
+                let video = CoreVideo(id: key, title: nil, released: nil, overview: nil, thumbnail: nil,
+                                      season: season, episode: episode)
+                upcoming.append(.init(id: item.id, seriesId: item.id, seriesName: item.name, video: video,
+                    airDate: date, stamp: record.stamp, episodeLabel: Self.episodeLabel(for: video), airDateLabel: Self.dateLabel(for: date)))
+            } else if item.type == "movie" {
+                upcomingMovies.append(.init(id: item.id, name: item.name, poster: item.poster, releaseDate: date,
+                    stamp: record.stamp, releaseDateLabel: Self.dateLabel(for: date)))
+            }
+        }
+        upcoming.sort { $0.airDate < $1.airDate }
+        upcomingMovies.sort { $0.releaseDate < $1.releaseDate }
+        scheduleExpiry()
+    }
+
+    private func saveCalendar() {
+        guard let owner, isCurrent else { return }
+        var entries = [String: Cached]()
+        let members = Set(owner.library)
+        for row in upcoming where members.contains(["series", row.seriesId]) {
+            entries[ReleaseAgenda.digest(["series", row.seriesId])] = Cached(stamp: row.stamp,
+                season: row.video.season, episode: row.video.episode)
+        }
+        for row in upcomingMovies where members.contains(["movie", row.id]) {
+            entries[ReleaseAgenda.digest(["movie", row.id])] = Cached(stamp: row.stamp, season: nil, episode: nil)
+        }
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: "vortx.releaseDates." + owner.cacheKey)
+        }
+    }
+
+    func refreshUpcoming(core: CoreBridge, account: StremioAccount, profiles: ProfileStore) {
+        guard let scope = Self.scope(core, account, profiles) else { clear(); return }
+        let catalog = Self.savedLibrary(core)
+        if owner != scope {
+            clear()
+            owner = scope
+            current = { [weak core, weak account, weak profiles] in
+                guard let core, let account, let profiles else { return false }
+                return Self.scope(core, account, profiles) == scope
+            }
+            restoreCalendar(catalog, owner: scope, now: Date())
+        }
+        let series = catalog.filter { $0.type == "series" }
+        let movies = catalog.filter { $0.type == "movie" }
+        refreshUpcoming(librarySeriesIDs: series.map(\.id),
+            librarySeriesNames: Dictionary(series.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a }),
+            libraryMovieIDs: movies.map(\.id),
+            libraryMovieNames: Dictionary(movies.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a }),
+            libraryMoviePosters: Dictionary(movies.compactMap { m in m.poster.map { (m.id, $0) } }, uniquingKeysWith: { a, _ in a }),
+            metaBases: scope.bases)
+    }
+
+    private var expiryTask: Task<Void, Never>?
+    private func scheduleExpiry() {
+        expiryTask?.cancel()
+        let dates = upcoming.map(\.airDate) + upcomingMovies.map(\.releaseDate)
+        guard let next = dates.min() else { return }
+        expiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow))) } catch { return }
+            guard let self, self.isCurrent else { return }
+            let now = Date()
+            self.upcoming.removeAll { $0.airDate <= now }
+            self.upcomingMovies.removeAll { $0.releaseDate <= now }
+            self.scheduleExpiry()
+        }
+    }
+
     /// Same prefix cap as `NewEpisodeNotifications.sweepLibrary`, keeping the fan-out bounded on a large library.
     private static let seriesPrefix = 60
 
     /// The signature of the last successful build (ordered series ids + horizon day), so a routine re-emit
     /// with the same library doesn't refetch every series' meta over the network.
-    private var lastSignature: String?
+    private struct Signature: Equatable { let day: Date; let ids: [String] }
+    private var lastSignature: Signature?
     private var loadTask: Task<Void, Never>?
     private let simklBoundaryObserverKey = "release-calendar-model-\(UUID().uuidString)"
 
@@ -109,6 +237,7 @@ final class ReleaseCalendarModel: ObservableObject {
     /// Cancel any in-flight sweep when the owning Home view is torn down, so a slow fetch can't keep the
     /// model (and its captured state) alive for up to the per-series timeout after the view disappears.
     deinit {
+        expiryTask?.cancel()
         loadTask?.cancel()
         movieLoadTask?.cancel()
         simklSeedTask?.cancel()
@@ -122,35 +251,34 @@ final class ReleaseCalendarModel: ObservableObject {
     ///
     /// No-ops when the series set is unchanged. Empty inputs clear the rail.
     func refresh(seriesIDs: [String], seriesNames: [String: String], metaBases: [String], reference: Date = Date()) {
-        guard !seriesIDs.isEmpty, !metaBases.isEmpty else { upcoming = []; lastSignature = nil; return }
-
-        // Bucket by the calendar day so two refreshes within the same day (a routine re-emit) share a
-        // signature and don't refetch; the air-date filter still uses the precise `reference` instant.
-        let dayBucket = Int(reference.timeIntervalSinceReferenceDate / 86_400)
-        let ids = Array(seriesIDs.prefix(Self.seriesPrefix))
-        let signature = "\(dayBucket)|" + ids.joined(separator: ",")
-        if signature == lastSignature, !upcoming.isEmpty { return }
-
+        let ids = ReleaseAgenda.boundedIDs(seriesIDs, maximum: Self.seriesPrefix)
+        let signature = Signature(day: Calendar.current.startOfDay(for: reference), ids: ids)
+        if owner == nil && metaBases.isEmpty { loadTask?.cancel(); lastSignature = nil; upcoming = []; return }
+        if signature == lastSignature && (owner != nil || !upcoming.isEmpty) { return }
         loadTask?.cancel()
-        loadTask = Task {
+        lastSignature = signature
+        upcoming.removeAll { !ids.contains($0.seriesId) || $0.airDate <= reference }
+        guard !ids.isEmpty, !metaBases.isEmpty else { return }
+        loadTask = Task { [weak self] in
             let built = await Self.build(seriesIDs: ids, seriesNames: seriesNames,
-                                         metaBases: metaBases, reference: reference)
-            if Task.isCancelled { return }
-            // Keep whatever we had on a fully empty fetch (flaky network) rather than blanking a populated
-            // rail, but clear the signature so the next refresh retries. An honest empty (library has no
-            // dated upcoming episodes) still publishes empty so the rail disappears.
-            if built.isEmpty, !upcoming.isEmpty {
-                lastSignature = nil
-            } else {
-                upcoming = built
-                lastSignature = signature
-            }
+                                               metaBases: metaBases, reference: reference)
+            guard !Task.isCancelled, let self, self.lastSignature == signature, self.owner == nil || self.isCurrent else { return }
+            // Ambient has its own model and intentionally includes earlier releases from today.
+            if self.owner == nil { self.upcoming = built.rows.sorted { $0.airDate < $1.airDate }; return }
+            if !built.unavailable.isEmpty { self.lastSignature = nil }
+            self.upcoming = ReleaseAgenda.merged(built.rows, cached: self.upcoming,
+                unavailable: built.unavailable, by: \.airDate, now: Date())
+            self.scheduleExpiry()
+            self.saveCalendar()
         }
     }
 
     /// Clear when the library empties or the meta add-ons go away.
     func clear() {
+        expiryTask?.cancel()
+        current = nil; owner = nil
         loadTask?.cancel(); movieLoadTask?.cancel(); simklSeedTask?.cancel()
+        simklSeedTask = nil
         upcoming = []; upcomingMovies = []
         lastSignature = nil; lastMovieSignature = nil
         simklSeedGeneration &+= 1
@@ -162,24 +290,31 @@ final class ReleaseCalendarModel: ObservableObject {
     /// the notification sweep), take the SOONEST not-yet-aired episode within the horizon, and return them
     /// sorted by air date. Pure transform + network, no main-actor state, runs entirely off the caller's actor.
     private static func build(seriesIDs: [String], seriesNames: [String: String],
-                              metaBases: [String], reference: Date) async -> [UpcomingEpisode] {
-        let horizon = reference.addingTimeInterval(Self.horizonDays * 86_400)
+                              metaBases: [String], reference: Date) async -> (rows: [UpcomingEpisode], unavailable: Set<String>) {
+        var unavailable = Set<String>()
+        let horizon = ReleaseAgenda.horizon(from: reference, calendar: .current)
         var out: [UpcomingEpisode] = []
         for id in seriesIDs {
-            guard let meta = await SeriesMetaFetcher.fetch(id: id, bases: metaBases) else { continue }
-            // The SOONEST not-yet-aired dated episode within the 45-day horizon, the exact filter the
-            // notification sweep uses (`releasedDate > now && < now + 45d`, earliest wins).
-            let next = (meta.videos ?? [])
-                .compactMap { v -> (CoreVideo, Date)? in v.releasedDate.map { (v, $0) } }
-                .filter { $0.1 > reference && $0.1 < horizon }
-                .min { $0.1 < $1.1 }
-            guard let (video, air) = next else { continue }
+            guard !Task.isCancelled else { break }
+            guard let meta = await SeriesMetaFetcher.fetch(id: id, bases: metaBases) else {
+                unavailable.insert(id)
+                continue
+            }
+            guard meta.behaviorHints?.hasScheduledVideos != true else { continue }
+            // Retain the original date precision for offline viewing and all-day exports.
+            let next = (meta.videos ?? []).compactMap { video -> (CoreVideo, Date, ReleaseAgenda.Stamp)? in
+                guard let stamp = ReleaseAgenda.Stamp.parse(video.released) else { return nil }
+                let date = stamp.date(in: .current)
+                guard date > reference && date < horizon else { return nil }
+                return (video, date, stamp)
+            }.min { $0.1 < $1.1 }
+            guard let (video, air, stamp) = next else { continue }
             let name = meta.name.isEmpty ? (seriesNames[id] ?? meta.name) : meta.name
-            out.append(UpcomingEpisode(id: video.id, seriesId: id, seriesName: name, video: video,
-                                       airDate: air, episodeLabel: Self.episodeLabel(for: video),
+            out.append(UpcomingEpisode(id: id, seriesId: id, seriesName: name, video: video,
+                                       airDate: air, stamp: stamp, episodeLabel: Self.episodeLabel(for: video),
                                        airDateLabel: Self.dateLabel(for: air)))
         }
-        return out.sorted { $0.airDate < $1.airDate }
+        return (out, unavailable)
     }
 
     /// "S{season}E{episode}" when the season is known, else "E{episode}"; when the add-on omits the episode
@@ -210,10 +345,11 @@ final class ReleaseCalendarModel: ObservableObject {
         let name: String
         let poster: String?
         let releaseDate: Date
+        let stamp: ReleaseAgenda.Stamp
         let releaseDateLabel: String
     }
 
-    private var lastMovieSignature: String?
+    private var lastMovieSignature: Signature?
     private var movieLoadTask: Task<Void, Never>?
 
     /// Build the Upcoming-Movies rail from the library's MOVIE ids (+ names/posters as fallbacks) and the same
@@ -221,30 +357,44 @@ final class ReleaseCalendarModel: ObservableObject {
     /// and tearing down one rail never cancels the other. Empty inputs clear the movie rail; fail-soft like the
     /// episode rail (a flaky empty fetch keeps a populated rail, an honest empty publishes empty so it disappears).
     func refreshMovies(movieIDs: [String], movieNames: [String: String] = [:], moviePosters: [String: String] = [:], metaBases: [String], reference: Date = Date()) {
-        guard !movieIDs.isEmpty, !metaBases.isEmpty else { upcomingMovies = []; lastMovieSignature = nil; return }
-        let dayBucket = Int(reference.timeIntervalSinceReferenceDate / 86_400)
-        let ids = Array(movieIDs.prefix(Self.seriesPrefix))
-        let signature = "\(dayBucket)|" + ids.joined(separator: ",")
-        if signature == lastMovieSignature, !upcomingMovies.isEmpty { return }
+        let ids = ReleaseAgenda.boundedIDs(movieIDs, maximum: Self.seriesPrefix)
+        let signature = Signature(day: Calendar.current.startOfDay(for: reference), ids: ids)
+        if signature == lastMovieSignature { return }
         movieLoadTask?.cancel()
-        movieLoadTask = Task {
-            let built = await Self.buildMovies(movieIDs: ids, movieNames: movieNames, moviePosters: moviePosters, metaBases: metaBases, reference: reference)
-            if Task.isCancelled { return }
-            if built.isEmpty, !upcomingMovies.isEmpty { lastMovieSignature = nil }
-            else { upcomingMovies = built; lastMovieSignature = signature }
+        lastMovieSignature = signature
+        upcomingMovies.removeAll { !ids.contains($0.id) || $0.releaseDate <= reference }
+        guard !ids.isEmpty, !metaBases.isEmpty else { return }
+        movieLoadTask = Task { [weak self] in
+            let built = await Self.buildMovies(movieIDs: ids, movieNames: movieNames, moviePosters: moviePosters,
+                                               metaBases: metaBases, reference: reference)
+            guard !Task.isCancelled, let self, self.isCurrent, self.lastMovieSignature == signature else { return }
+            if !built.unavailable.isEmpty { self.lastMovieSignature = nil }
+            self.upcomingMovies = ReleaseAgenda.merged(built.rows, cached: self.upcomingMovies,
+                unavailable: built.unavailable, by: \.releaseDate, now: Date())
+            self.scheduleExpiry()
+            self.saveCalendar()
         }
     }
 
-    private static func buildMovies(movieIDs: [String], movieNames: [String: String], moviePosters: [String: String], metaBases: [String], reference: Date) async -> [UpcomingMovie] {
-        let horizon = reference.addingTimeInterval(Self.horizonDays * 86_400)
+    private static func buildMovies(movieIDs: [String], movieNames: [String: String], moviePosters: [String: String], metaBases: [String], reference: Date) async -> (rows: [UpcomingMovie], unavailable: Set<String>) {
+        var unavailable = Set<String>()
+        let horizon = ReleaseAgenda.horizon(from: reference, calendar: .current)
         var out: [UpcomingMovie] = []
         for id in movieIDs {
-            guard let found = await MovieMetaFetcher.upcoming(id: id, bases: metaBases, now: reference, horizon: horizon) else { continue }
-            let name = found.name.isEmpty ? (movieNames[id] ?? "") : found.name
-            out.append(UpcomingMovie(id: id, name: name, poster: found.poster ?? moviePosters[id],
-                                     releaseDate: found.date, releaseDateLabel: Self.dateLabel(for: found.date)))
+            guard !Task.isCancelled else { break }
+            guard let found = await MovieMetaFetcher.fetch(id: id, bases: metaBases) else {
+                unavailable.insert(id)
+                continue
+            }
+            guard let stamp = ReleaseAgenda.Stamp.parse(found.released) ?? ReleaseAgenda.Stamp.parse(found.releaseInfo) else { continue }
+            let date = stamp.date(in: .current)
+            guard date > reference, date < horizon else { continue }
+            let name = found.name ?? ""
+            out.append(UpcomingMovie(id: id, name: name.isEmpty ? (movieNames[id] ?? "") : name,
+                poster: found.poster ?? moviePosters[id], releaseDate: date,
+                stamp: stamp, releaseDateLabel: Self.dateLabel(for: date)))
         }
-        return out.sorted { $0.releaseDate < $1.releaseDate }
+        return (out, unavailable)
     }
 
     // MARK: - Combined watchlist + library entry point
@@ -350,7 +500,7 @@ final class ReleaseCalendarModel: ObservableObject {
         simklSeedGeneration &+= 1
         let generation = simklSeedGeneration
         simklSeedTask = Task { [weak self] in
-            defer { self?.simklSeedTask = nil }
+            defer { if self?.simklSeedGeneration == generation { self?.simklSeedTask = nil } }
             let resolved: [SIMKLUpcomingSeeds.Seed]
             do {
                 resolved = try await Self.resolveSIMKLSeeds(expectedSession: sessionID)
@@ -388,7 +538,7 @@ final class ReleaseCalendarModel: ObservableObject {
 
     /// Re-run the last build with the updated SIMKL seeds (a no-op when no `refreshUpcoming` has run yet).
     private func rebuildAfterSIMKLChange() {
-        guard let inputs = lastUpcomingInputs else { return }
+        guard isCurrent, let inputs = lastUpcomingInputs else { return }
         buildUpcoming(from: inputs)
     }
 
@@ -429,111 +579,309 @@ final class ReleaseCalendarModel: ObservableObject {
 
 // MARK: - UpcomingView (self-contained calendar-style list)
 
-/// A self-contained "Upcoming" screen: the model's upcoming EPISODES and MOVIES merged into one chronological
-/// list, grouped by calendar day, soonest first: the calendar/agenda shape the feature calls for, rather than
-/// the two horizontal home rails. Pure presentation over the same published `upcoming` / `upcomingMovies`, so a
-/// host just hands it the model (already refreshed via `refreshUpcoming(...)` or the two library-only methods)
-/// and an `onSelect` that routes to the title's `DetailView`. The `onSelect` closure keeps this view free of any
-/// per-platform navigation, so the ONE view compiles and renders on tvOS, iPhone, iPad, and Mac unchanged;
-/// wiring passes decide where it is presented and how the row routes.
-///
-/// Fail-soft and honest: an empty model renders a friendly empty state (the host can present it unconditionally),
-/// and every poster resolves through the shared `PosterArtwork` / `PosterImageLoader` path so it matches every
-/// other surface's art and cache.
-struct UpcomingView: View {
-    @ObservedObject var model: ReleaseCalendarModel
-    /// Routes a tapped row to its detail page: (catalog id, "series" | "movie"). Default no-op so the view can be
-    /// previewed / dropped in before a host wires navigation.
-    var onSelect: (String, String) -> Void = { _, _ in }
+/// The Home shortcut uses the same model as the rail, including the current in-flight sweep.
+struct UpcomingCalendarLink: View {
+    let model: ReleaseCalendarModel
 
     var body: some View {
-        Group {
-            if sections.isEmpty {
-                emptyState
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: Theme.Space.sm, pinnedViews: [.sectionHeaders]) {
-                        ForEach(sections) { section in
-                            Section {
-                                ForEach(section.rows) { row in
-                                    UpcomingCalendarRowView(row: row, onSelect: onSelect)
-                                }
-                            } header: {
-                                Text(section.label)
-                                    .eyebrowStyle(Theme.Palette.textSecondary)
-                                    .padding(.vertical, Theme.Space.xs)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Theme.Palette.canvas)
-                            }
-                        }
+        NavigationLink {
+            UpcomingView(model: model, opensMonth: true)
+        } label: {
+            Label("Calendar", systemImage: "calendar").font(Theme.Typography.label)
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(ChipButtonStyle())
+    }
+}
+
+#if !os(tvOS)
+/// The system saves a one-off document. There is no Calendar permission, account feed or subscription.
+private struct UpcomingFile: FileDocument {
+    static let contentType = UTType(filenameExtension: "ics") ?? UTType(exportedAs: "org.vortx.upcoming", conformingTo: .plainText)
+    static var readableContentTypes: [UTType] { [contentType] }
+    private let data: Data
+    private let permitted: @Sendable () -> Bool
+    private let valid = OSAllocatedUnfairLock(initialState: true)
+
+    init(data: Data, permitted: @escaping @Sendable () -> Bool) {
+        self.data = data
+        self.permitted = permitted
+    }
+
+    init(configuration: ReadConfiguration) throws { throw CocoaError(.fileReadUnsupportedScheme) }
+    func revoke() { valid.withLock { $0 = false } }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        guard permitted(), valid.withLock({ $0 }) else { throw CocoaError(.userCancelled) }
+        return FileWrapper(regularFileWithContents: data)
+    }
+}
+#endif
+
+struct UpcomingView: View {
+    @ObservedObject var model: ReleaseCalendarModel
+    var opensMonth = false
+    @EnvironmentObject private var core: CoreBridge
+    @EnvironmentObject private var account: StremioAccount
+    @EnvironmentObject private var profiles: ProfileStore
+    @Environment(\.calendar) private var calendar
+    @Environment(\.scenePhase) private var phase
+    @State private var showsMonth = false
+    @State private var libraryOnly = false
+    @State private var day = Date()
+    @State private var detail: UpcomingCalendarRow?
+    #if !os(tvOS)
+    @State private var selected = Set<ReleaseAgenda.Event>()
+    @State private var document: UpcomingFile?
+    @State private var exporting = false
+    @State private var saveFailed = false
+    #endif
+
+    private var scope: ReleaseCalendarModel.Scope? { ReleaseCalendarModel.scope(core, account, profiles) }
+
+    private var rows: [UpcomingCalendarRow] {
+        guard model.isCurrent, let owner = model.owner else { return [] }
+        let members = Set(owner.library)
+        let all = model.upcoming.map(UpcomingCalendarRow.init(episode:))
+            + model.upcomingMovies.map(UpcomingCalendarRow.init(movie:))
+        let now = Date()
+        return all.filter { $0.date > now && (!libraryOnly || members.contains([$0.type, $0.metaId])) }
+            .sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+    }
+
+    var body: some View {
+        let releases = rows
+        let sections = Dictionary(grouping: releases) { calendar.startOfDay(for: $0.date) }
+        let dates = sections.keys.sorted()
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
+                if scope == nil {
+                    Text("Upcoming is unavailable for this profile.")
+                } else {
+                    controls
+                    if showsMonth { grid(days: Set(dates)) }
+                    #if !os(tvOS)
+                    if !releases.isEmpty { exportControls }
+                    #endif
+                    if dates.isEmpty {
+                        Text("Nothing upcoming").font(Theme.Typography.sectionTitle)
+                        Text("Add a series or movie to your library to see its next release in the coming 45 days.")
+                    } else if showsMonth && sections[calendar.startOfDay(for: day)] == nil {
+                        Text("No releases on this day.")
                     }
-                    .padding(.horizontal, Theme.Space.screenInset)
-                    .padding(.vertical, Theme.Space.md)
+                    ForEach(dates.filter { !showsMonth || calendar.isDate($0, inSameDayAs: day) }, id: \.self) { date in
+                        Text(date, format: .dateTime.weekday(.wide).month(.wide).day())
+                            .font(.headline)
+                        ForEach(sections[date] ?? []) { row in calendarRow(row) }
+                    }
+                }
+            }
+            .padding(.horizontal, Theme.Space.screenInset)
+            .padding(.vertical, Theme.Space.md)
+        }
+        .navigationTitle("Upcoming")
+        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .onAppear { reload() }
+        .onValueChange(of: scope) { _ in reload() }
+        .onValueChange(of: phase) { if $0 == .active { refresh() } }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: LibraryAutoAdd.watchlistChangedNote)) { _ in
+            retireSelection()
+            refresh()
+        }
+        .onValueChange(of: releases.map(\.event)) { before, after in
+            if before.isEmpty, let first = after.first { day = first.stamp.date(in: calendar) }
+            #if !os(tvOS)
+            if before.filter({ selected.contains($0) }) != after.filter({ selected.contains($0) }) {
+                retireSelection()
+            }
+            #endif
+        }
+        .sheet(item: $detail) { row in
+            if model.isCurrent, rows.contains(where: { $0.id == row.id }) {
+                NavigationStack {
+                    #if os(tvOS)
+                    DetailView(type: row.type, id: row.metaId)
+                    #else
+                    iOSDetailView(id: row.metaId, type: row.type, title: row.title)
+                    #endif
+                }
+            }
+        }
+        #if !os(tvOS)
+        .fileExporter(isPresented: $exporting, document: document, contentType: UpcomingFile.contentType,
+                      defaultFilename: "VortX Upcoming.ics") { result in
+            if case .failure = result { saveFailed = true }
+            retireSelection()
+        }
+        .alert("Could not save the calendar", isPresented: $saveFailed) { Button("OK") {} }
+        .onDisappear { retireSelection() }
+        #endif
+    }
+
+    private func refresh() {
+        model.refreshUpcoming(core: core, account: account, profiles: profiles)
+    }
+
+    private func reload() {
+        retireSelection()
+        detail = nil
+        refresh()
+        guard let owner = model.owner else { return }
+        let defaults = UserDefaults.standard
+        showsMonth = opensMonth || defaults.bool(forKey: "vortx.releaseMonth." + owner.profileKey)
+        libraryOnly = defaults.bool(forKey: "vortx.releaseLibrary." + owner.profileKey)
+        day = rows.first?.date ?? Date()
+    }
+
+    private func retireSelection() {
+        #if !os(tvOS)
+        document?.revoke()
+        document = nil
+        exporting = false
+        selected.removeAll()
+        #endif
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            HStack {
+                Button {
+                    guard model.isCurrent, let owner = model.owner else { return }
+                    showsMonth = true
+                    UserDefaults.standard.set(true, forKey: "vortx.releaseMonth." + owner.profileKey)
+                } label: { Label("Month", systemImage: "calendar") }
+                .buttonStyle(ChipButtonStyle(selected: showsMonth))
+                Button {
+                    guard model.isCurrent, let owner = model.owner else { return }
+                    showsMonth = false
+                    UserDefaults.standard.set(false, forKey: "vortx.releaseMonth." + owner.profileKey)
+                } label: { Label("Agenda", systemImage: "list.bullet") }
+                .buttonStyle(ChipButtonStyle(selected: !showsMonth))
+            }
+            Toggle("Library only", isOn: Binding(get: { libraryOnly }, set: { value in
+                guard model.isCurrent, let owner = model.owner else { return }
+                retireSelection()
+                libraryOnly = value
+                UserDefaults.standard.set(value, forKey: "vortx.releaseLibrary." + owner.profileKey)
+            }))
+        }
+    }
+
+    private func grid(days: Set<Date>) -> some View {
+        let cells = ReleaseAgenda.month(containing: day, calendar: calendar)
+        let weekdays = calendar.veryShortStandaloneWeekdaySymbols
+        let start = ReleaseAgenda.shift(day, months: 0, calendar: calendar)
+        let next = ReleaseAgenda.shift(day, months: 1, calendar: calendar)
+        let now = Date()
+        return VStack(spacing: Theme.Space.xs) {
+            HStack {
+                Button { day = ReleaseAgenda.shift(day, months: -1, calendar: calendar) } label: {
+                    Image(systemName: "chevron.left").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Previous month")
+                .disabled(start <= now)
+                Spacer()
+                Text(day, format: .dateTime.month(.wide).year()).font(Theme.Typography.sectionTitle)
+                Spacer()
+                Button { day = next } label: {
+                    Image(systemName: "chevron.right").frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel("Next month")
+                .disabled(next >= ReleaseAgenda.horizon(from: now, calendar: calendar))
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 7), spacing: Theme.Space.xs) {
+                ForEach(0..<7, id: \.self) { index in
+                    Text(weekdays[(calendar.firstWeekday - 1 + index) % 7])
+                        .foregroundStyle(Theme.Palette.textSecondary).accessibilityHidden(true)
+                }
+                ForEach(cells.indices, id: \.self) { index in
+                    if let date = cells[index] {
+                        let chosen = calendar.isDate(date, inSameDayAs: day)
+                        Button { day = date } label: {
+                            VStack(spacing: 2) {
+                                Text(date, format: .dateTime.day()).lineLimit(1)
+                                Circle().fill(Theme.Palette.accent).frame(width: 6, height: 6)
+                                    .opacity(days.contains(date) ? 1 : 0)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(chosen ? Theme.Palette.accent.opacity(0.22) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: Theme.Radius.chip))
+                            .contentShape(Rectangle())
+                        }
+                        #if os(tvOS)
+                        .vortxCardButton(radius: Theme.Radius.chip)
+                        #else
+                        .buttonStyle(.plain)
+                        #endif
+                        .accessibilityLabel(Text(date, format: .dateTime.weekday(.wide).month(.wide).day()))
+                        .accessibilityValue(days.contains(date) ? Text("Releases") : Text("No releases"))
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
+                    } else { Color.clear.frame(height: 1) }
                 }
             }
         }
     }
 
-    // MARK: derived calendar model (presentation only)
-
-    /// Both rails flattened into one chronological list. Episode rows carry the SERIES id (so tapping opens the
-    /// show); movie rows carry the movie id. Cheap to recompute (<=120 items) on a publish.
-    private var rows: [UpcomingCalendarRow] {
-        let eps = model.upcoming.map(UpcomingCalendarRow.init(episode:))
-        let movies = model.upcomingMovies.map(UpcomingCalendarRow.init(movie:))
-        return (eps + movies).sorted { $0.date < $1.date }
-    }
-
-    /// The list grouped by calendar day, each section headed by a friendly day label ("Today", "Tomorrow", a
-    /// weekday within a week, else "Wed, Jul 30"), days ascending. A struct (not a tuple) so `ForEach` can key
-    /// on the day directly (Swift has no key path to a tuple element).
-    private var sections: [UpcomingDaySection] {
-        let calendar = Calendar.current
-        let grouped = Dictionary(grouping: rows) { calendar.startOfDay(for: $0.date) }
-        return grouped.keys.sorted().map { day in
-            UpcomingDaySection(id: day, label: Self.dayHeader(day, calendar: calendar),
-                               rows: (grouped[day] ?? []).sorted { $0.date < $1.date })
+    private func calendarRow(_ row: UpcomingCalendarRow) -> some View {
+        HStack {
+            UpcomingCalendarRowView(row: row) { _, _ in
+                guard model.isCurrent, rows.contains(where: { $0.event == row.event }) else { return }
+                detail = row
+            }
+            #if !os(tvOS)
+            Button {
+                guard model.isCurrent, rows.contains(where: { $0.event == row.event }) else { return }
+                if !selected.insert(row.event).inserted { selected.remove(row.event) }
+            } label: {
+                Image(systemName: selected.contains(row.event) ? "checkmark.circle.fill" : "circle")
+                    .font(.title2).frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Select \(row.title) for export")
+            .accessibilityAddTraits(selected.contains(row.event) ? .isSelected : [])
+            #endif
         }
     }
 
-    /// A short, locale-aware section header for a day. Fresh `DateFormatter` per section (<=~105 days spanned,
-    /// negligible) keeps this free of shared mutable formatter state.
-    private static func dayHeader(_ day: Date, calendar: Calendar, now: Date = Date()) -> String {
-        if calendar.isDateInToday(day) { return "Today" }
-        if calendar.isDateInTomorrow(day) { return "Tomorrow" }
-        let formatter = DateFormatter()
-        let daysAway = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: day).day ?? 99
-        formatter.setLocalizedDateFormatFromTemplate(daysAway < 7 ? "EEEE" : "EEEMMMd")
-        return formatter.string(from: day)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: Theme.Space.sm) {
-            Image(systemName: "calendar").font(.system(size: 40)).foregroundStyle(Theme.Palette.textTertiary)
-            Text("Nothing upcoming")
-                .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
-            Text("Add series and movies to your watchlist or library to see their next air and release dates here.")
-                .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
-                .multilineTextAlignment(.center).frame(maxWidth: 420)
+    #if !os(tvOS)
+    private var exportControls: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button { saveSelection() } label: {
+                Label("Export selected (\(selected.count))", systemImage: "square.and.arrow.up")
+            }
+            .disabled(selected.isEmpty)
+            Text("Select releases to save a one-time .ics file. Imported dates won’t update automatically.")
+                .font(.footnote).foregroundStyle(Theme.Palette.textSecondary)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(Theme.Space.xl)
     }
-}
 
-/// One day's worth of calendar rows under a friendly header. `id` is the day's start (unique per section), so
-/// `ForEach` keys on it without a key path to a tuple element (which Swift does not allow).
-private struct UpcomingDaySection: Identifiable {
-    let id: Date
-    let label: String
-    let rows: [UpcomingCalendarRow]
+    private func saveSelection() {
+        guard let owner = model.owner, owner == scope,
+              let capability = core.captureNativePlaybackReadCapability(owner.target) else { retireSelection(); return }
+        let events = rows.map(\.event)
+        let now = Date()
+        guard selected.isSubset(of: Set(events)),
+              let data = ReleaseAgenda.export(events, selected: Set(selected.map(\.id)), authorised: model.isCurrent,
+                                              now: now, calendar: calendar),
+              let first = events.filter({ selected.contains($0) }).map({ $0.stamp.date(in: calendar) }).min()
+        else { retireSelection(); return }
+        let session = SIMKLAuth.storedSessionID
+        document = UpcomingFile(data: data) {
+            capability.isCurrent() && !ProfileStore.activeIsKids() && SIMKLAuth.storedSessionID == session
+                && Date() < first && TimeZone.current.identifier == owner.zone
+        }
+        exporting = true
+    }
+    #endif
 }
 
 /// One flattened calendar row (an episode air date or a movie release date), carrying everything a row needs
 /// pre-derived so the list body stays a pure render. `posterFallback` is the add-on art (episode still / movie
 /// poster) the `PosterArtwork`-by-id resolution falls back to.
 private struct UpcomingCalendarRow: Identifiable {
-    let id: String
+    var id: String { event.id }
+    let event: ReleaseAgenda.Event
     let metaId: String
     let type: String        // "series" | "movie", passed straight to onSelect / DetailView routing
     let title: String
@@ -543,7 +891,9 @@ private struct UpcomingCalendarRow: Identifiable {
     let posterFallback: String?
 
     init(episode e: ReleaseCalendarModel.UpcomingEpisode) {
-        id = "ep:" + e.id
+        let coordinates = e.video.episode.map { "S" + (e.video.season.map(String.init) ?? "?") + "E" + String($0) }
+        event = .init(kind: "series", titleID: e.seriesId, episodeID: coordinates ?? e.video.id,
+                      title: e.seriesName, stamp: e.stamp, episodeLabel: coordinates)
         metaId = e.seriesId
         type = "series"
         title = e.seriesName.isEmpty ? "Untitled" : e.seriesName
@@ -554,7 +904,7 @@ private struct UpcomingCalendarRow: Identifiable {
     }
 
     init(movie m: ReleaseCalendarModel.UpcomingMovie) {
-        id = "mv:" + m.id
+        event = .init(kind: "movie", titleID: m.id, episodeID: nil, title: m.name, stamp: m.stamp)
         metaId = m.id
         type = "movie"
         title = m.name.isEmpty ? "Untitled" : m.name

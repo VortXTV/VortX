@@ -536,3 +536,79 @@ internal object PublicAddressPolicy {
         return false
     }
 }
+
+/**
+ * A resource name from the add-on protocol. `player` and `library` belong to tracking add-ons: VortX
+ * recognises them so it can describe what an add-on offers, but it never calls them. Only [AddonManifestResources.ACTED_ON]
+ * resources are ever fetched. Apple mirrors this in `app/SourcesShared/AddonManifestResources.swift`, and both run
+ * `test-fixtures/addon-manifest-resources.json`.
+ */
+internal enum class AddonResourceKind(val wire: String) {
+    CATALOG("catalog"),
+    META("meta"),
+    STREAM("stream"),
+    SUBTITLES("subtitles"),
+    ADDON_CATALOG("addon_catalog"),
+    PLAYER("player"),
+    LIBRARY("library");
+
+    companion object {
+        /** Exact match, as the protocol spells the name. */
+        fun fromWire(raw: String): AddonResourceKind? = entries.firstOrNull { it.wire == raw }
+    }
+}
+
+/** One `resources` entry as the manifest declared it. [kind] is null for a name VortX does not know. */
+internal data class AddonDeclaredResource(
+    val name: String,
+    val kind: AddonResourceKind?,
+    val types: List<String>,
+    val idPrefixes: List<String>,
+)
+
+/** What a manifest declares, in declaration order. */
+internal data class AddonManifestResourceSummary(val resources: List<AddonDeclaredResource>) {
+    /** A tracking add-on that wants to hear about playback. Recognised only: VortX never calls it. */
+    val declaresPlayer: Boolean get() = resources.any { it.kind == AddonResourceKind.PLAYER }
+    /** A tracking add-on that wants the viewer's library. Recognised only: VortX never calls it. */
+    val declaresLibrary: Boolean get() = resources.any { it.kind == AddonResourceKind.LIBRARY }
+    /** Names VortX does not know, kept as sent so a later version can explain them. */
+    val unknownNames: List<String> get() = resources.filter { it.kind == null }.map { it.name }
+    /** The declared resources VortX actually fetches, in declaration order. */
+    val actedOnNames: List<String>
+        get() = resources.mapNotNull { resource -> resource.kind?.takeIf { it in AddonManifestResources.ACTED_ON }?.wire }
+}
+
+/**
+ * Reads `resources` from a manifest [AddonManifestFetcher.fetch] returned: a bare string, or an object with `name`
+ * and optional `types` and `idPrefixes`. A number, an object without a name or an empty name is skipped rather
+ * than hiding the rest. Recognition only: what VortX calls is still decided by the resource checks elsewhere.
+ */
+internal object AddonManifestResources {
+    /** The only resources VortX calls. `addon_catalog`, `player` and `library` are recognised, never fetched. */
+    val ACTED_ON: List<AddonResourceKind> = listOf(
+        AddonResourceKind.CATALOG,
+        AddonResourceKind.META,
+        AddonResourceKind.STREAM,
+        AddonResourceKind.SUBTITLES,
+    )
+
+    fun summary(manifest: JSONObject): AddonManifestResourceSummary {
+        val array = manifest.optJSONArray("resources") ?: return AddonManifestResourceSummary(emptyList())
+        val resources = (0 until array.length()).mapNotNull { index ->
+            when (val entry = array.opt(index)) {
+                is String -> entry.takeIf(String::isNotEmpty)?.let { AddonDeclaredResource(it, AddonResourceKind.fromWire(it), emptyList(), emptyList()) }
+                is JSONObject -> (entry.opt("name") as? String)?.takeIf(String::isNotEmpty)?.let { name ->
+                    AddonDeclaredResource(name, AddonResourceKind.fromWire(name), strings(entry.opt("types")), strings(entry.opt("idPrefixes")))
+                }
+                else -> null
+            }
+        }
+        return AddonManifestResourceSummary(resources)
+    }
+
+    private fun strings(value: Any?): List<String> {
+        val array = value as? org.json.JSONArray ?: return emptyList()
+        return (0 until array.length()).mapNotNull { array.opt(it) as? String }
+    }
+}

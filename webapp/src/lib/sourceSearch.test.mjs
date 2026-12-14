@@ -41,6 +41,16 @@ test("every query reads the same terms and finds the same rows", () => {
   assert.equal(bad.length, 0, `${bad.length} mismatches over ${fixture.queries.length} queries:\n${bad.join("\n")}`);
 });
 
+test("plain links have no inferred cache keyword and add-on text stays searchable", () => {
+  const query = search.sourceSearchQuery("cached");
+  assert.ok(search.matchesSourceSearch(query, search.sourceSearchDocument("Harbor", {
+    title: "Cached", description: "English", url: "https://media.invalid/file" })));
+  for (const [name, expected] of [["1080p", false], ["1080p Cached", true]]) {
+    const document = search.sourceSearchDocument("Harbor", { name, url: "https://media.invalid/file" });
+    assert.equal(search.matchesSourceSearch(query, document), expected);
+  }
+});
+
 test("a long query and a long release text are read only up to their limits", () => {
   const long = "kestrel ".repeat(64);
   assert.equal(search.sourceSearchQuery(long).text, long);

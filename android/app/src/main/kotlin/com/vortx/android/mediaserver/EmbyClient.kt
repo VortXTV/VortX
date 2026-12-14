@@ -10,8 +10,9 @@ package com.vortx.android.mediaserver
 /// password is used for the one exchange and never stored; only the returned token is persisted (Keychain).
 object EmbyClient {
 
-    suspend fun authByPassword(base: String, username: String, password: String, deviceId: String): MediaServerAuthResult =
-        JellyfinClient.authenticateByName(
+    suspend fun authByPassword(base: String, username: String, password: String, deviceId: String,
+                              current: () -> Boolean = { true }): MediaServerAuthResult =
+        JellyfinClient(MediaServerHttp(signInCurrent = current)).authenticateByName(
             base = base,
             username = username,
             password = password,

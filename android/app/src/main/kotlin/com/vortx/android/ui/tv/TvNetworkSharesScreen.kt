@@ -49,6 +49,8 @@ import com.vortx.android.network.NetworkShare
 import com.vortx.android.network.NetworkShareStore
 import com.vortx.android.ui.network.addReportingError
 import com.vortx.android.ui.network.rememberNetworkShareBrowser
+import com.vortx.android.ui.network.NetworkFolderPinControl
+import com.vortx.android.ui.network.NetworkShareBrowserState
 import com.vortx.android.ui.network.sizeLabel
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -59,11 +61,12 @@ import kotlinx.coroutines.launch
  * and a folder browser that plays a video straight from the share. Long-press a share to remove it.
  */
 @Composable
-internal fun TvNetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit) {
-    val browser = rememberNetworkShareBrowser()
+internal fun TvNetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Unit,
+                                   homeBrowser: NetworkShareBrowserState? = null) {
+    val browser = homeBrowser ?: rememberNetworkShareBrowser()
     val shares by browser.store.shares.collectAsStateWithLifecycle()
-    var adding by remember { mutableStateOf(false) }
-    var removing by remember { mutableStateOf<NetworkShare?>(null) }
+    var adding by remember(browser) { mutableStateOf(false) }
+    var removing by remember(browser) { mutableStateOf<NetworkShare?>(null) }
     val leave = { if (!browser.back()) onBack() }
     if (adding) {
         BackHandler { adding = false }
@@ -71,16 +74,20 @@ internal fun TvNetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Uni
         return
     }
     removing?.let { share ->
+        var failed by remember(share) { mutableStateOf(false) }
         BackHandler { removing = null }
         Column(
             modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas).padding(TvDimens.edge),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
             Text("Remove ${share.name}?", style = VortXTheme.type.sectionTitle)
-            Text("Its address and saved password are deleted from this device. Nothing on the share changes.",
+            Text(if (failed) "Couldn’t remove this share. Reopen Network shares and try again."
+                else "This deletes its address, saved password and all Home pins on this device. Files on the share stay unchanged.",
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
             Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                TvFilterChip(label = "Remove", selected = false, onClick = { browser.store.remove(share); removing = null })
+                TvFilterChip(label = "Remove", selected = false, onClick = {
+                    if (browser.remove(share)) removing = null else failed = true
+                })
                 TvFilterChip(label = "Cancel", selected = false, onClick = { removing = null })
             }
         }
@@ -90,6 +97,10 @@ internal fun TvNetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Uni
     val level = browser.current
     Column(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
         TvLibraryRouteHeader(level?.title ?: "Network shares", onBack = leave)
+        if (browser.viewer == null) {
+            TvShareNote("Network shares are unavailable for this profile.")
+            return@Column
+        }
         LazyColumn(
             contentPadding = PaddingValues(start = TvDimens.edge, end = TvDimens.edge, bottom = TvDimens.edge),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
@@ -108,6 +119,9 @@ internal fun TvNetworkSharesScreen(onBack: () -> Unit, onPlay: (Playable) -> Uni
                         onClick = { browser.open(share) }, onLongClick = { removing = share })
                 }
             } else {
+                if (level.folder != null && (browser.entries != null || browser.error != null)) {
+                    item { NetworkFolderPinControl(browser, tv = true) }
+                }
                 browser.playError?.let { message ->
                     item { Text(message, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger)) }
                 }

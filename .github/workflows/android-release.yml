@@ -120,7 +120,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: VortXTV/vortx-core
-          ref: 4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac
+          ref: e398eb352b9396ae02e86557a9edd191d51065e9
           token: ${{ secrets.ENGINE_REPO_TOKEN }}
           path: _vortx_core_src
           persist-credentials: false
@@ -129,7 +129,7 @@ jobs:
         run: |
           set -euo pipefail
           vortx_sha="$(git -C _vortx_core_src rev-parse HEAD^{commit})"
-          test "$vortx_sha" = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac" \
+          test "$vortx_sha" = "e398eb352b9396ae02e86557a9edd191d51065e9" \
             || { echo "::error::vortx-core checkout does not match the reviewed private pin"; exit 1; }
           echo "VORTX_ENGINE_SOURCE_SHA=$vortx_sha" >> "$GITHUB_ENV"
           rm -rf vortx-core
@@ -165,7 +165,7 @@ jobs:
       - name: Install Rust nightly + Android targets
         uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly branch, 2026-12-10
         with:
-          toolchain: nightly-2026-07-19
+          toolchain: nightly-2026-12-13
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
           components: rust-src
 
@@ -189,7 +189,7 @@ jobs:
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          test "$VORTX_ENGINE_SOURCE_SHA" = 4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac
+          test "$VORTX_ENGINE_SOURCE_SHA" = e398eb352b9396ae02e86557a9edd191d51065e9
           test "$(git rev-parse HEAD^{commit})" = "$SOURCE_COMMIT"
           target="$(mktemp -d "$RUNNER_TEMP/native-sync-host.XXXXXXXX")"
           proof="$GITHUB_WORKSPACE/android/app/build/reports/native-sync-host"
@@ -198,7 +198,7 @@ jobs:
           find vortx-core \( -path vortx-core/target -o -path vortx-core/target-andx \) -prune -o \
             -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > "$source_manifest"
           test -s "$source_manifest"
-          nice -n 15 cargo +nightly-2026-07-19 build --locked \
+          nice -n 15 cargo +nightly-2026-12-13 build --locked \
             --manifest-path vortx-core/Cargo.toml -p vortx-ffi --no-default-features \
             --features jni,server,resource-host --release --target x86_64-unknown-linux-gnu \
             --target-dir "$target" --jobs 1
@@ -209,13 +209,13 @@ jobs:
           test -s "$library" && test ! -L "$library"
           # Host architecture + the production JNI call surface, without printing private inputs.
           readelf -h "$library" | grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64'
-          READELF=readelf bash scripts/verify-native-engine-abi.sh android "$library" owner-history
+          READELF=readelf bash scripts/verify-native-engine-abi.sh android "$library" protected-server
           library_sha="$(sha256sum "$library" | cut -d' ' -f1)"
           source_sha="$(sha256sum "$source_manifest" | cut -d' ' -f1)"
           jq -n --arg app "$SOURCE_COMMIT" --arg source "$VORTX_ENGINE_SOURCE_SHA" \
             --arg path "$library" --arg sha "$library_sha" --arg inputs "$source_sha" \
             '{schema:1,appSource:$app,engineSource:$source,features:"jni,server,resource-host",
-              toolchain:"nightly-2026-07-19",hostTarget:"x86_64-unknown-linux-gnu",
+              toolchain:"nightly-2026-12-13",hostTarget:"x86_64-unknown-linux-gnu",
               libraryPath:$path,librarySha256:$sha,sourceInputsSha256:$inputs}' > "$proof/host-jni.json"
           echo "VORTX_JNI_LIBRARY=$library" >> "$GITHUB_ENV"
           echo "VORTX_JNI_EXPECTED_SHA256=$library_sha" >> "$GITHUB_ENV"

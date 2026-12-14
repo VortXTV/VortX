@@ -24,6 +24,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
+import com.vortx.android.data.addonViewers
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -243,13 +247,20 @@ private fun BatchAddonImportScreen(
     modifier: Modifier = Modifier,
     signInCard: (@Composable () -> Unit)? = null,
 ) {
+    val viewer = remember(repo) { repo.addonViewers() }.collectAsStateWithLifecycle(initialValue = null).value
+    if (viewer?.canEdit != true || !viewer.isCurrent()) {
+        ImportScaffold(title = title, onBack = onBack, modifier = modifier) {
+            Text(if (viewer == null) "Open Add-ons to check your account." else stringResource(R.string.addon_shared_profile))
+        }
+        return
+    }
     val scope = rememberCoroutineScope()
     val colors = VortXTheme.colors
 
-    var urlsText by remember { mutableStateOf("") }
-    var installing by remember { mutableStateOf(false) }
-    var summary by remember { mutableStateOf<String?>(null) }
-    var summaryIsError by remember { mutableStateOf(false) }
+    var urlsText by remember(viewer) { mutableStateOf("") }
+    var installing by remember(viewer) { mutableStateOf(false) }
+    var summary by remember(viewer) { mutableStateOf<String?>(null) }
+    var summaryIsError by remember(viewer) { mutableStateOf(false) }
 
     fun trimmedUrls(): List<String> {
         val seen = HashSet<String>()
@@ -260,14 +271,16 @@ private fun BatchAddonImportScreen(
 
     fun installAll() {
         val urls = trimmedUrls()
-        if (urls.isEmpty() || installing) return
+        if (urls.isEmpty() || installing || !viewer.isCurrent()) return
         installing = true
         summary = null
         scope.launch {
             var installed = 0
             val failures = ArrayList<String>()
             for (url in urls) {
-                val result = repo.installAddon(url)
+                if (!viewer.isCurrent()) return@launch
+                val result = viewer.repo.installAddon(url)
+                if (!viewer.isCurrent()) return@launch
                 if (result.isFailure) {
                     failures.add(result.exceptionOrNull()?.message ?: "Could not add this add-on.")
                 } else {

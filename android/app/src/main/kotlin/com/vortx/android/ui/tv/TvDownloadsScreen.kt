@@ -22,6 +22,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,7 +41,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.downloads.DownloadGroup
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
@@ -48,6 +48,8 @@ import com.vortx.android.downloads.openDownloadedPlayback
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.Playable
+import com.vortx.android.ui.screens.rememberDownloadRetryAction
+import com.vortx.android.ui.screens.DownloadReplacementAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -75,9 +77,9 @@ fun TvDownloadsScreen(
     onPlay: (Playable) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val records by DownloadStore.records.collectAsStateWithLifecycle()
+    val records = com.vortx.android.downloads.visibleDownloads()
     // groupedDownloads() derives from the record list; re-derive only when it changes, not on every recomposition.
-    val groups = remember(records) { DownloadStore.groupedDownloads() }
+    val groups = remember(records) { DownloadStore.groupedDownloads(records) }
     val totalSize = remember(records) { DownloadStore.formattedTotalSize() }
     val colors = VortXTheme.colors
     var showLinkSheet by remember { mutableStateOf(false) }
@@ -275,6 +277,7 @@ private fun tvEpisodeTitle(record: DownloadRecord): String {
 /// `SurfaceCard`); focus lands only on the action pills, so the D-pad steps action -> action -> next row.
 @Composable
 private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playable) -> Unit) {
+    val retry = rememberDownloadRetryAction(record)
     val context = LocalContext.current
     val colors = VortXTheme.colors
     val scope = rememberCoroutineScope()
@@ -313,6 +316,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                     )
                 }
             }
+            retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
             if (record.state == DownloadState.DOWNLOADING || record.state == DownloadState.PAUSED) {
                 // An unknown total (bytesTotal == 0: a torrent loopback transfer, or any debrid link streamed
                 // without a Content-Length) renders INDETERMINATE. A determinate bar pinned at 0% would claim we
@@ -345,13 +349,12 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                         onClick = { DownloadManager.pause(record.id) },
                     )
                     // resume() covers both PAUSED and FAILED (it re-queues a failed transfer), matching the phone.
-                    DownloadState.PAUSED, DownloadState.FAILED -> TvFilterChip(
-                        label = "Resume",
-                        selected = false,
-                        onClick = { DownloadManager.resume(record.id) },
-                    )
+                    DownloadState.PAUSED, DownloadState.FAILED -> if (retry != null) {
+                        TvFilterChip(label = retry.action.label, selected = false, onClick = retry.onClick)
+                    }
                     DownloadState.QUEUED -> Unit
                 }
+                DownloadReplacementAction(record, tv = true)
                 // cancel() IS the delete action: it stops any transfer, removes the row, and frees the queue slot.
                 TvFilterChip(
                     label = "Delete",
@@ -370,6 +373,7 @@ private fun tvDownloadStateIcon(state: DownloadState) = when (state) {
     else -> VortXIcons.download
 }
 
+@Composable
 private fun tvDownloadSubtitle(record: DownloadRecord): String {
     val parts = when (record.state) {
         DownloadState.COMPLETED -> listOfNotNull(
@@ -377,13 +381,7 @@ private fun tvDownloadSubtitle(record: DownloadRecord): String {
             record.qualityText,
             DownloadStore.formatBytes(maxOf(record.bytesDone, record.bytesTotal)),
         )
-        DownloadState.DOWNLOADING -> listOf(
-            if (record.bytesTotal > 0) {
-                "Downloading ${(record.fractionComplete * 100).toInt()}%"
-            } else {
-                "Downloading ${DownloadStore.formatBytes(record.bytesDone)}"
-            },
-        )
+        DownloadState.DOWNLOADING -> listOf(activeDownloadLine(record))
         DownloadState.PAUSED -> listOf(record.errorText ?: "Paused")
         DownloadState.FAILED -> listOf(record.errorText ?: "Failed")
         DownloadState.QUEUED -> listOf("Queued")

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="usenet_tls_blocked">Blocked until you set up TLS. Choose Edit to repair this server.</string>
+    <string name="usenet_tls_repair">Check which TLS port your provider uses. Most use 563. The server stays blocked until you save.</string>
+    <string name="usenet_tls_use_563">Use port 563</string>
+    <string name="usenet_tls_save">Save with TLS</string>
+    <string name="usenet_tls_edit_hint">Leave both login fields blank to keep the saved login on this server. Changing the username requires a password.</string>
+    <string name="usenet_tls_reenter">Enter the login for this server. A different host or port requires both fields, except when upgrading from port 119 to TLS on 563.</string>
+</resources>

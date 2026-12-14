@@ -51,6 +51,7 @@ struct AetherEngineView: PlatformViewRepresentable {
         view.attach(engine)
         engine.contentIsDolbyVision = coordinator.contentIsDolbyVision
         if let url = coordinator.playUrl {
+            coordinator.prepareNativeLoad(url, lease: coordinator.nativePlaybackLease, on: engine)
             engine.configureResumeOrigin(seconds: resumeOriginSeconds)
             engine.holdsNextLoadPaused = startsPaused
             engine.loadFile(url, headers: coordinator.playHeaders, live: coordinator.playLive,

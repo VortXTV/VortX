@@ -109,6 +109,16 @@ enum SettingsBackup {
         // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
         "vortx.input.controllerEnabled",
+        // Settings > Ambient screen (AmbientIdle): whether this television shows ambient when idle, after how
+        // long, and with personal or generic art. Chosen for the screen in this room, and the pinned engine's
+        // website parser rejects unknown synced keys, so none of the three travels. Android lists the same keys.
+        "vortx.ambient.enabled",
+        "vortx.ambient.delayMinutes",
+        "vortx.ambient.genericArt",
+        // My MDBList lists (MDBListUserLists.shownListsKey): which of the viewer's own MDBList lists show as
+        // Home rows. The ids belong to the MDBList key on THIS device, and the pinned engine's website parser
+        // rejects unknown synced keys (Android twin lists the same).
+        "vortx.mdblist.shownLists",
         // Settings > Playback: the time beside the progress bar, the clock and the press and hold speed. The
         // pinned engine's website parser rejects unknown synced playback keys, so for now each device keeps its
         // own, like the controller choice above. Written out so runners that compile this file alone still do;
@@ -143,6 +153,13 @@ enum SettingsBackup {
     /// VortXSyncManager writes on push and applies on pull. The blob was never its transport.
     static let deviceLocalKeyPrefixes: [String] = [
         "vortx.sync.",
+        // A local colour overlay. The profile keeps its portable, built-in appearance.
+        "vortx.localTheme.v1.",
+        // Never move an install identity, legacy unclaimed collection or private
+        // account partition through generic settings. Only verified account
+        // settlement may restore a server grant.
+        "vortx.mediaServers.",
+        "vortx.mediaserver.",
         // Per-account receipt that THIS device converted legacy account data into its native store.
         // A peer's receipt must not suppress this device's conversion or appear as a user settings edit.
         "vortx.native.legacyConversion.",
@@ -175,6 +192,8 @@ enum SettingsBackup {
         // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory), `<prefix><profile id>`. They
         // name this device's profiles, and the account boundary forgets them with this device's playback memory.
         "vortx.streams.savedQuickFilters.",
+        // Explicitly saved sound preset for a profile on this device only.
+        "vortx.audio.savedPreset.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.
@@ -218,9 +237,33 @@ enum SettingsBackup {
     ///    reach a backup file already written to a user's disk. Those stay compromised and always will.
     static let secretKeyPrefixes: [String] = [Keychain.fallbackKeyPrefix]
 
+    // These per-profile maps belong in a file export. The account profile
+    // contract does not carry badge choices yet, so keep them out of sync.
+    private static let profileBadgeKeys: Set<String> = [
+        "vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen", "vortx.streams.badgeTints"
+    ]
+
+    static func fileDomain(_ values: [String: Any], badgeOwnerPrefix: String?) -> [String: Any] {
+        var result = values.filter { isSyncable($0.key) }
+        guard let prefix = badgeOwnerPrefix, !prefix.isEmpty else { return result }
+        for key in profileBadgeKeys {
+            guard let choices = values[key] as? [String: Any] else { continue }
+            let owned = choices.filter { $0.key.hasPrefix(prefix) }
+            if !owned.isEmpty { result[key] = owned }
+        }
+        return result
+    }
+
+    static func restoredValue(_ value: Any, key: String, previous: Any?, badgeOwnerPrefix: String?) -> Any {
+        guard let prefix = badgeOwnerPrefix, !prefix.isEmpty, profileBadgeKeys.contains(key),
+              let incoming = value as? [String: Any], let current = previous as? [String: Any] else { return value }
+        return current.filter { !$0.key.hasPrefix(prefix) }.merging(incoming) { _, new in new }
+    }
+
     /// An app preference that is ALSO safe to sync/transfer (i.e. not per-device-local, and not a secret).
     static func isSyncable(_ key: String) -> Bool {
         isAppPref(key)
+            && !profileBadgeKeys.contains(key)
             && !deviceLocalKeys.contains(key)
             && !deviceLocalKeyPrefixes.contains { key.hasPrefix($0) }
             && !secretKeyPrefixes.contains { key.hasPrefix($0) }
@@ -283,7 +326,7 @@ enum SettingsBackup {
     }
 
     /// Validate and unwrap a backup file back into a defaults dictionary (app keys only).
-    static func decodeDomain(from data: Data) throws -> [String: Any] {
+    static func decodeDomain(from data: Data, badgeOwnerPrefix: String? = nil) throws -> [String: Any] {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         guard let env = try? dec.decode(Envelope.self, from: data), env.format == formatTag else {
@@ -295,7 +338,23 @@ enum SettingsBackup {
         else {
             throw RestoreError.corruptPayload
         }
-        return pairs.filter { isSyncable($0.key) }   // never apply a peer's per-device keys (cache size, server URL)
+        var domain = fileDomain(pairs, badgeOwnerPrefix: badgeOwnerPrefix)
+        // The received-provider overlap check still needs the exact prior rows
+        // and tombstones. Keep these two readable without applying them locally.
+        for key in ["vortx.mediaServers.list", "vortx.mediaServers.removed"] {
+            domain[key] = pairs[key]
+        }
+        return domain
+    }
+
+    /// The file panel can remain open after the exporting account leaves.
+    /// Keep the original snapshot and metadata, omitting its profile badge maps.
+    static func withoutSourceBadges(_ data: Data) throws -> Data {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let envelope = try decoder.decode(Envelope.self, from: data)
+        return try encode(domain: decodeDomain(from: data), bundleID: envelope.bundleID,
+                          app: envelope.app, now: envelope.createdAt)
     }
 
     // MARK: App I/O
@@ -314,10 +373,10 @@ enum SettingsBackup {
     /// This is a snapshot of ONE DEVICE. That is exactly right for the export-to-a-file feature it was built
     /// for, and exactly wrong as a thing to PUSH at a shared account: see `mergedSyncBlob(onto:)`, which is
     /// what the sync push path must use.
-    static func makeBackup() throws -> Data {
+    static func makeBackup(badgeOwnerPrefix: String? = nil) throws -> Data {
         let bundleID = Bundle.main.bundleIdentifier ?? "unknown"
         let full = UserDefaults.standard.persistentDomain(forName: bundleID) ?? [:]
-        let domain = full.filter { isSyncable($0.key) }   // exclude per-device keys (cache size, server URL)
+        let domain = fileDomain(full, badgeOwnerPrefix: badgeOwnerPrefix)   // exclude per-device keys (cache size, server URL)
         let app = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String) ?? "VortX"
         return try encode(domain: domain, bundleID: bundleID, app: app)
     }
@@ -442,8 +501,9 @@ enum SettingsBackup {
     @discardableResult
     @MainActor
     static func restore(from data: Data, skipping dirtyKeys: Set<String> = [],
-                        excluding excludedKeys: Set<String> = []) throws -> Int {
-        let pairs = try decodeDomain(from: data)
+                        excluding excludedKeys: Set<String> = [], badgeOwnerPrefix: String? = nil) throws -> Int {
+        let pairs = try decodeDomain(from: data, badgeOwnerPrefix: badgeOwnerPrefix)
+            .filter { !$0.key.hasPrefix("vortx.mediaServers.") }
             .filter { dirtyKeys.isEmpty || !dirtyKeys.contains(migratedKey($0.key)) }
             .filter { !excludedKeys.contains(migratedKey($0.key)) }
         var restoredConsent: Bool?
@@ -465,7 +525,13 @@ enum SettingsBackup {
         )
         let defaults = UserDefaults.standard
         for (key, value) in pairs {
-            defaults.set(value, forKey: migratedKey(key))
+            let destination = migratedKey(key)
+            if profileBadgeKeys.contains(destination) {
+                defaults.set(restoredValue(value, key: destination, previous: defaults.dictionary(forKey: destination),
+                                           badgeOwnerPrefix: badgeOwnerPrefix), forKey: destination)
+            } else {
+                defaults.set(value, forKey: destination)
+            }
         }
         return pairs.count
     }
@@ -479,7 +545,7 @@ enum SettingsBackup {
     /// have applied nothing, so the baseline it stamps is empty too.
     static func appliedKeys(from data: Data, excluding excludedKeys: Set<String> = []) -> Set<String> {
         guard let pairs = try? decodeDomain(from: data) else { return [] }
-        return Set(pairs.keys.map(migratedKey).filter { !excludedKeys.contains($0) })
+        return Set(pairs.keys.map(migratedKey).filter { !excludedKeys.contains($0) && !$0.hasPrefix("vortx.mediaServers.") })
     }
 
     /// Re-read the restored `UserDefaults` into every store that caches it at init, so a restore is actually

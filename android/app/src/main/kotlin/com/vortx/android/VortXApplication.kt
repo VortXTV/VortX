@@ -29,6 +29,7 @@ import com.vortx.android.net.VortXEdgeAuth
 import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.addonViewers
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.data.PreviewAuthRepository
 import com.vortx.android.data.PreviewCatalogRepository
@@ -199,6 +200,10 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         val admit: (() -> Boolean) -> Boolean,
     )
 
+    internal fun ownsMediaServerRoster(roster: com.vortx.android.profile.AdmittedPickerRoster): Boolean =
+        nativeAccounts.isPickerMountCurrent(roster.mount, roster.account) &&
+            syncManager?.sessionOwnerSnapshot() == roster.account
+
     /** Capture the one exact Session, authenticated account, native binding and playback epoch. */
     internal fun captureWatchNextMount(epoch: PlaybackOwnerToken): WatchNextMount? = runCatching {
         val session = nativeAccounts.session()
@@ -310,7 +315,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             read?.let { com.vortx.android.usenet.NativeNzbInputs.lookupServers(it.servers.servers) }.orEmpty()
         }
         com.vortx.android.usenet.UsenetOutcomeLookups.install(
-            com.vortx.android.usenet.UsenetOutcomeLookups(memory, engine, servers, boundary = applicationScope))
+            com.vortx.android.usenet.UsenetOutcomeLookups(memory, engine, servers, boundary = applicationScope,
+                protectedRuntime = com.vortx.android.engine.VortxServer.protectedRuntime))
     }
 
     /// Warm the media-server store from disk at process start (idempotent), so a Plex/Jellyfin/Emby server
@@ -338,6 +344,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         // Fail closed until the encrypted session store has produced a definitive account or sign-out.
         // This process-wide binding precedes every lazy repository, resolver, and settings consumer.
         DebridKeys.bindAccountOwnerSource { DebridAccountOwnerState.UnknownOrUnavailable }
+        com.vortx.android.engine.VortxServer.installProtectedTrial(this)
         DebridKeys.bindUsenetOwnerAdmission(null)
         // Stand up the multi-profile core once, before anything touches the engine (the engine session is
         // built lazily on first catalog/auth access, after this). ProfileStore.init makes
@@ -412,12 +419,13 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         launchIPTVStartupCleanup(
             scope = applicationScope,
             initialize = { IPTVPlaylists.init(this) },
-            resumeAll = {
+            resumeAll = replay@{
                 awaitAccountSyncStartup()
-                val repo = catalogRepository
+                val viewer = catalogRepository.addonViewers().first()
+                if (viewer?.mainOwnerDigest == null || !viewer.canEdit || !viewer.isCurrent()) return@replay false
                 IPTVCleanupCoordinator(
                     store = IPTVPlaylists.cleanupStore(),
-                    actions = iptvCleanupActions(repo),
+                    actions = iptvCleanupActions(viewer),
                 ).resumeAll()
             },
             onFailure = {
@@ -524,6 +532,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             }.collect { state ->
                 if (syncManager !== manager) return@collect
                 val current = runCatching { manager.sessionOwnerSnapshot() }.getOrNull()
+                MediaServerRepository.activateAccount(current)
                 if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)
                 val watchNextAccount = current as? SessionOwnerSnapshot.Account
                 if (watchNextAccount == null) {

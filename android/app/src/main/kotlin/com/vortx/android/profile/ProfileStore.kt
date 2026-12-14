@@ -843,7 +843,17 @@ class ProfileStore private constructor(context: Context) {
 
     /** Remove a profile (never the last one). Mirrors Apple `remove`. */
     fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {
+        val priorityOwner = LastStreamStore.confirmedOwner()
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
+        com.vortx.android.model.TrackPreferencesStore.forgetPriorities(appContext, priorityOwner, profile.id)
+        com.vortx.android.player.forgetCaptionLooks(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
+        acknowledgedNativeAccount?.id?.takeIf { account ->
+            account.isNotBlank() && profiles.none { it.id == profile.id }
+        }?.let {
+            com.vortx.android.downloads.DownloadCaptions.removeViewer(appContext.noBackupFilesDir,
+                com.vortx.android.downloads.ServerDownloads.owner(it, profile.id))
+        }
+        com.vortx.android.player.forgetSavedSoundPreset(com.vortx.android.player.captionFile(appContext), profile.id, priorityOwner)
         // The removed profile's saved source, per-series subtitle choices and remembered source list chips must not
         // outlive it. The settings file refuses edits while an account Restore holds it; they then stay unreadable
         // to every other owner.
@@ -857,6 +867,7 @@ class ProfileStore private constructor(context: Context) {
         }
         try {
             com.vortx.android.sources.SourceQuickFilterMemory.forget(prefs, profile.id)
+            com.vortx.android.ui.badges.forgetSourceBadges(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }
         com.vortx.android.player.subtitles.SubtitleTimingMemory.purgeProfile(prefs, profile.id)

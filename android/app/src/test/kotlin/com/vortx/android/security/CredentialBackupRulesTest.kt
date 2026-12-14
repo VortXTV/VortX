@@ -1,5 +1,6 @@
 package com.vortx.android.security
 
+import com.vortx.android.mediaserver.MediaServerRepository
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.usenet.UsenetReleaseMemory
 import java.io.File
@@ -59,6 +60,24 @@ class CredentialBackupRulesTest {
         assertFalse(settings in excludes(xml, parentTag = "device-transfer"))
     }
 
+    @Test
+    fun theViewerTorrentPriorityNeverTravelsInAnOsBackupOrTransfer() {
+        val file = com.vortx.android.debrid.TorrentCacheOrder.PREFS_FILE + ".xml"
+        val xml = readXml("data_extraction_rules.xml")
+        assertTrue(file in excludes(readXml("backup_rules.xml"), parentTag = "full-backup-content"))
+        assertTrue(file in excludes(xml, parentTag = "cloud-backup"))
+        assertTrue(file in excludes(xml, parentTag = "device-transfer"))
+    }
+
+    @Test
+    fun localAddonRouteRulesNeverTravelInOsBackupOrTransfer() {
+        val directory = com.vortx.android.usenet.AddonUsenetStore.DIRECTORY
+        val xml = readXml("data_extraction_rules.xml")
+        assertTrue(directory in excludes(readXml("backup_rules.xml"), "full-backup-content", "file"))
+        assertTrue(directory in excludes(xml, "cloud-backup", "file"))
+        assertTrue(directory in excludes(xml, "device-transfer", "file"))
+    }
+
     private fun readXml(name: String): Element {
         val candidates = listOf(
             File("src/main/res/xml/$name"),
@@ -70,7 +89,7 @@ class CredentialBackupRulesTest {
         return DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file).documentElement
     }
 
-    private fun excludes(root: Element, parentTag: String): Set<String> {
+    private fun excludes(root: Element, parentTag: String, domain: String = "sharedpref"): Set<String> {
         val parents =
             if (root.tagName == parentTag) listOf(root) else {
                 val nodes = root.getElementsByTagName(parentTag)
@@ -79,7 +98,7 @@ class CredentialBackupRulesTest {
         return parents.flatMap { parent ->
             val nodes = parent.getElementsByTagName("exclude")
             (0 until nodes.length).mapNotNull { nodes.item(it) as? Element }
-        }.filter { it.getAttribute("domain") == "sharedpref" }
+        }.filter { it.getAttribute("domain") == domain }
             .map { it.getAttribute("path") }
             .filter { it.startsWith("vortx_") }
             .toSet()
@@ -101,10 +120,14 @@ class CredentialBackupRulesTest {
             "vortx_trakt_tokens_plain.xml",
             "vortx_simkl_tokens.xml",
             "vortx_simkl_tokens_plain.xml",
+            MediaServerRepository.META_PREFS + ".xml",
+            MediaServerRepository.ACCOUNTS_PREFS + ".xml",
             "vortx_mediaserver_tokens.xml",
             "vortx_mediaserver_tokens_plain.xml",
             "vortx_iptv_creds.xml",
             "vortx_iptv_creds_plain.xml",
+            com.vortx.android.network.NetworkShareStore.ENCRYPTED_FILE + ".xml",
+            com.vortx.android.network.NetworkShareStore.ENCRYPTED_FILE + "_plain.xml",
             // A restored LAN-server choice would silently enroll network/Cast authority on another device.
             "vortx_streaming_server_device.xml",
         )
@@ -119,6 +142,10 @@ class CredentialBackupRulesTest {
             "vortx_verified_track_facts.xml",
             // The next episodes this device prepared for Up next, per profile (PreparedEpisodePickStore.PREFS_FILE).
             "vortx_prepared_episode_picks.xml",
+            // The active viewer's local caption looks and accessibility priorities.
+            "vortx_caption_looks.xml",
+            "vortx_track_priorities.xml",
+            "vortx_torrent_order.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles

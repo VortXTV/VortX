@@ -65,7 +65,7 @@ class FakeVideo extends EventTarget {
   pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new Event("pause")); }
 }
 
-function mount({ segments = [], paused = false, duration = 3000 } = {}) {
+function mount({ segments = [], paused = false, duration = 3000, context = {} } = {}) {
   timers = new Map();
   now = NOW;
   store.delete("vortx.web.player.volume.v2");
@@ -74,7 +74,7 @@ function mount({ segments = [], paused = false, duration = 3000 } = {}) {
   const video = new FakeVideo();
   video.paused = paused;
   video.duration = duration;
-  const controller = mountControls(host, video, { title: "Clock", skipStep: 10, skipSegments: segments, onSelectSubtitle() {} });
+  const controller = mountControls(host, video, { title: "Clock", skipStep: 10, skipSegments: segments, onSelectSubtitle() {}, ...context });
   const stage = host.querySelector("#pl-stage");
   return {
     host, video, controller, stage,
@@ -299,6 +299,18 @@ test("a hold whose release never reaches the picture still ends: a lost pointer,
   ui.stage.setPointerCapture = (id) => captured.push(id);
   ui.video.playbackRate = 1.25;
 
+  ui.pointer("pointerdown", { pointerId: 7, pointerType: "mouse" });
+  ui.pointer("pointerleave", { pointerId: 8 });
+  assert.equal(pending(450).length, 1, "another pointer cannot cancel the press");
+  ui.pointer("pointerleave", { pointerId: 7 });
+  assert.equal(pending(450).length, 0, "leaving before capture cancels the pending hold");
+  ui.stage.hasPointerCapture = () => false;
+  ui.pointer("pointerdown", { pointerId: 7 });
+  fire(450);
+  assert.equal(ui.video.playbackRate, 1.25, "a browser that ignored capture must not leave speed stuck");
+  delete ui.stage.hasPointerCapture;
+  captured.length = 0;
+
   ui.pointer("pointerdown", { pointerId: 7 });
   assert.deepEqual(captured, [], "a press that is not yet a hold leaves the pointer alone");
   fire(450);
@@ -398,4 +410,390 @@ test("the wheel seeks by the skip step, Shift and the wheel changes the volume, 
   live.wheel({ deltaY: -100, shiftKey: true });
   assert.equal(live.video.volume, 0.55, "but the volume still changes");
   live.dispose();
+});
+
+const padPress = (ui, action, multiplier = 1, repeat = false) => ui.controller.gamepad({ action, repeat, multiplier });
+
+test("gamepad actions affect the actual video, respect the seek step and stop with the session", () => {
+  let admitted = true, shown = 0, tried = 0;
+  const ui = mount({ context: {
+    skipStep: 15, canSeek: () => admitted, onTryNextSource: () => tried++,
+    onShowSources: () => { shown++; return true; },
+  } });
+  try {
+    assert.equal(ui.controller.gamepadTarget(), ui.stage);
+    assert.equal(padPress(ui, "playPause"), true);
+    assert.equal(ui.video.paused, true);
+    assert.equal(padPress(ui, "playPause", 1, true), false);
+    assert.equal(ui.video.paused, true);
+    padPress(ui, "playPause");
+    assert.equal(ui.video.paused, false);
+    padPress(ui, "seekForward", 4, true);
+    assert.equal(ui.video.currentTime, 660);
+    padPress(ui, "seekBack", 80, true);
+    assert.equal(ui.video.currentTime, 0);
+    padPress(ui, "seekForward", 300, true);
+    assert.equal(ui.video.currentTime, 3000);
+    assert.equal(padPress(ui, "sources"), true);
+    admitted = false;
+    for (const command of ["playPause", "sources", "seekBack", "tracks", "info", "select"]) {
+      assert.equal(padPress(ui, command), false, command);
+    }
+    assert.equal(ui.video.currentTime, 3000);
+    assert.equal(shown, 1);
+    assert.equal(tried, 0);
+    admitted = true;
+  } finally { ui.dispose(); }
+  assert.equal(ui.controller.gamepadTarget(), null);
+  assert.equal(padPress(ui, "playPause"), false);
+});
+
+test("gamepad shoulders prefer chapters, use the real next episode and refuse live or unreadable tracks", () => {
+  let advanced = 0;
+  const context = { hasNextEpisode: true, onNextEpisode: () => advanced++ };
+  const ui = mount({ context });
+  try {
+    const chapters = { kind: "chapters", mode: "hidden", cues: [{ startTime: 0 }, { startTime: 340 }, { startTime: 720 }] };
+    ui.video.textTracks = [chapters];
+    padPress(ui, "previous");
+    assert.equal(ui.video.currentTime, 340);
+    padPress(ui, "next");
+    assert.equal(ui.video.currentTime, 720);
+    assert.equal(advanced, 0);
+    padPress(ui, "next");
+    assert.equal(advanced, 1);
+    ui.video.textTracks = [{ kind: "chapters", mode: "hidden", get cues() { throw Error("not readable"); } }];
+    assert.equal(padPress(ui, "next"), false);
+    for (const [mode, cues] of [["disabled", null], ["hidden", []], ["showing", null]]) {
+      const unavailable = { kind: "chapters", mode, cues };
+      ui.video.textTracks = [unavailable];
+      assert.equal(padPress(ui, "next"), false, mode);
+      assert.equal(advanced, 1, "declared chapters are not an invitation to start the next episode");
+      assert.equal(ui.video.currentTime, 720);
+      assert.equal(unavailable.mode, mode, "the controller never enables a track");
+    }
+    ui.video.textTracks = [];
+    assert.equal(padPress(ui, "previous"), false, "no previous episode action exists");
+    assert.equal(padPress(ui, "next"), true);
+    assert.equal(advanced, 2);
+  } finally { ui.dispose(); }
+  const live = mount({ context: { ...context, live: true } });
+  try {
+    for (const command of ["next", "previous", "seekForward", "seekBack"]) assert.equal(padPress(live, command), false);
+    assert.equal(live.video.currentTime, 600);
+    assert.equal(advanced, 2);
+  } finally { live.dispose(); }
+});
+
+test("a focused volume range still allows controller navigation, while a text editor owns the input", () => {
+  const ui = mount();
+  try {
+    ui.host.querySelector("#pl-vol").focus();
+    assert.equal(padPress(ui, "seekForward"), true);
+    assert.equal(ui.video.currentTime, 610);
+    assert.equal(padPress(ui, "moveLeft"), true);
+    assert.equal(document.activeElement.id, "pl-play");
+    const field = document.createElement("input");
+    ui.stage.appendChild(field);
+    field.focus();
+    assert.equal(ui.controller.gamepadTarget(), null);
+    assert.equal(padPress(ui, "seekForward"), false);
+    assert.equal(ui.video.currentTime, 610);
+    ui.host.querySelector("#pl-play").focus();
+    assert.equal(ui.controller.gamepadTarget(), ui.stage);
+  } finally { ui.dispose(); }
+});
+
+test("gamepad focus stays in the active player surface and never chooses a hidden button", () => {
+  const ui = mount();
+  try {
+    const play = ui.host.querySelector("#pl-play");
+    play.focus();
+    fire(3000);
+    assert.equal(ui.hidden(), true);
+    assert.equal(padPress(ui, "select"), true);
+    assert.equal(ui.video.paused, false);
+    assert.equal(document.activeElement, play);
+    padPress(ui, "select");
+    assert.equal(ui.video.paused, true);
+    const prompt = ui.host.querySelector("#pl-still");
+    prompt.hidden = false;
+    assert.equal(ui.controller.gamepadTarget(), prompt);
+    for (const command of ["playPause", "seekForward", "tracks", "info", "sources"]) assert.equal(padPress(ui, command), false);
+    padPress(ui, "select");
+    assert.equal(document.activeElement.id, "pl-still-stop");
+    padPress(ui, "moveRight");
+    assert.equal(document.activeElement.id, "pl-still-go");
+    assert.equal(ui.video.paused, true);
+  } finally { ui.dispose(); }
+});
+
+test("gamepad track and info buttons open the real subtitle and audio menus, which own subsequent presses", () => {
+  const track = { label: "English", kind: "captions", mode: "disabled", language: "en" };
+  let selected, audio;
+  const ui = mount({ context: {
+    subtitleMenu: () => ({ tracks: [track], reason: "" }),
+    onSelectSubtitle: item => { selected = item; },
+    audioMenu: () => ({ reason: "", tracks: [{ label: "Audio", active: false, choose: () => { audio = true; } }] }),
+  } });
+  try {
+    ui.video.textTracks = [track];
+    assert.equal(padPress(ui, "tracks"), true);
+    const menu = ui.host.querySelector("#pl-menu-subs");
+    assert.equal(ui.controller.gamepadTarget(), menu);
+    assert.equal(document.activeElement.dataset.value, "-1");
+    for (const command of ["info", "playPause", "seekForward", "next", "sources"]) assert.equal(padPress(ui, command), false);
+    assert.equal(ui.video.currentTime, 600);
+    assert.equal(ui.video.paused, false);
+    padPress(ui, "moveDown");
+    padPress(ui, "select");
+    assert.equal(selected, track);
+    if (!menu.hidden) ui.controller.dismissSurface();
+    assert.equal(padPress(ui, "info"), true);
+    assert.equal(ui.controller.gamepadTarget(), ui.host.querySelector("#pl-menu-settings"));
+    ui.host.querySelector('[data-action="player-audio"]').focus();
+    padPress(ui, "select");
+    assert.equal(audio, true);
+  } finally { ui.dispose(); }
+});
+
+test("track menus explain the applied rule and choose the displayed track even when rows are filtered", () => {
+  const manual = { label: "Selected", kind: "captions", language: "hi", mode: "showing" };
+  const other = { label: "Hidden", kind: "subtitles", language: "de", mode: "disabled" };
+  let chosen, audio;
+  const ui = mount({ context: {
+    audioMenu: () => ({ reason: "Backup audio language", tracks: [
+      { label: "EN", active: false, choose: () => { audio = "en"; } },
+      { label: "ES", active: true, choose: () => { audio = "es"; } },
+    ] }),
+    subtitleMenu: () => ({ reason: "Your choice", tracks: [manual] }),
+    onSelectSubtitle: track => { chosen = track; }, onSubtitleFile() {},
+  } });
+  try {
+    ui.video.textTracks = [other, manual];
+    ui.host.querySelector("#pl-settings-btn").click();
+    assert.match(ui.host.textContent, /Backup audio language/);
+    ui.host.querySelector('[data-action="player-audio"][data-value="0"]').click();
+    assert.equal(audio, "en");
+    ui.host.querySelector("#pl-subs-btn").click();
+    assert.match(ui.host.textContent, /Your choice/);
+    assert.doesNotMatch(ui.host.textContent, /Hidden/);
+    assert.ok(ui.host.querySelector('[data-action="player-subtitle-file"]'));
+    assert.ok(ui.host.querySelector('[data-action="player-subtitle"][data-value="-1"]'));
+    ui.host.querySelector('[data-action="player-subtitle"][data-value="0"]').click();
+    assert.equal(chosen, manual);
+  } finally { ui.dispose(); }
+});
+
+test("the subtitle picker follows the focused match as files arrive and offers removal only for local additions", () => {
+  const own = { kind: "subtitles", label: "My <img> file", language: "", mode: "showing" };
+  const zip = { kind: "subtitles", label: "Episode", language: "fr", mode: "disabled" };
+  const tracks = [own], removed = [];
+  const matches = new Map([
+    [own, { origin: "Your file", local: true, endSeconds: 125 }],
+    [zip, { origin: "Add-on 2 · ZIP", forced: true, endSeconds: 70 }],
+  ]);
+  const ui = mount({ context: {
+    subtitleMenu: () => ({ tracks: tracks.slice(), reason: "Your choice", matches }),
+    onRemoveSubtitle(track) { removed.push(track); tracks.splice(tracks.indexOf(track), 1); return true; },
+  } });
+  try {
+    ui.video.textTracks = tracks;
+    ui.video.duration = 100;
+    ui.host.querySelector("#pl-subs-btn").click();
+    const menu = ui.host.querySelector("#pl-menu-subs");
+    const remove = () => menu.querySelector('[data-action="player-subtitle-remove"]');
+    const first = remove();
+    first.focus();
+    tracks.unshift(zip);
+    ui.controller.refreshSubtitles();
+    assert.equal(document.activeElement, remove());
+    assert.equal(remove().dataset.value, "1");
+    assert.equal(menu.querySelectorAll('[data-action="player-subtitle-remove"]').length, 1);
+    assert.match(menu.textContent, /Add-on 2 · ZIP · FR · Forced/);
+    assert.match(menu.textContent, /Your file · Language unknown/);
+    assert.match(menu.textContent, /2:05.*past video end/);
+    assert.equal(menu.querySelector("img"), null);
+    first.click();
+    assert.deepEqual(removed, []);
+    remove().click();
+    assert.deepEqual(removed, [own]);
+    assert.equal(remove(), null);
+    assert.equal(menu.hidden, false);
+    assert.equal(document.activeElement, menu.querySelector('[data-action="player-subtitle"][data-value="-1"]'));
+    assert.match(menu.textContent, /Episode/);
+  } finally { ui.dispose(); }
+});
+
+test("playback settings show only reported source badges on demand, without adding focus targets", async () => {
+  const { STYLE } = await import("./sourceBadgeSettings.ts");
+  const before = getSettings()[STYLE];
+  let reads = 0;
+  let fact = {quality:"720p",pills:["DV","SECRET"],facts:["HEVC","SECRET","ZZ ZZ"],factsLine:"SECRET",showsCached:false};
+  updateSettings({[STYLE]:"tinted"});
+  const ui = mount({context:{sourcePresentation:()=>{ reads++; return fact; }}});
+  const open = () => ui.host.querySelector("#pl-settings-btn").click();
+  const menu = ui.host.querySelector("#pl-menu-settings");
+  try {
+    assert.equal(reads,0);
+    open();
+    assert.equal(reads,1);
+    assert.ok(menu.querySelector('[data-badge="quality.720p"]'));
+    assert.equal(menu.querySelector('[data-badge="range.dv"]').getAttribute("aria-label"),"Dolby Vision");
+    assert.match(menu.textContent,/Reported source/);
+    assert.doesNotMatch(menu.innerHTML,/SECRET|ZZ ZZ|cached\.cached/);
+    const buttons = menu.querySelectorAll("button").length;
+    open();
+    updateSettings({[STYLE]:"classic"});
+    open();
+    assert.equal(menu.querySelector(".source-badge"),null);
+    assert.match(menu.textContent,/720p.*DV.*HEVC/);
+    assert.doesNotMatch(menu.innerHTML,/SECRET|ZZ ZZ/);
+    open();
+    fact = {quality:"SECRET",pills:[],facts:[],factsLine:"SECRET",showsCached:false};
+    open();
+    assert.match(menu.textContent,/No source details reported/);
+    assert.doesNotMatch(menu.innerHTML,/SECRET|quality\.720p/);
+    open();
+    fact = null;
+    open();
+    assert.doesNotMatch(menu.innerHTML,/Reported source|No source details reported/);
+    assert.equal(menu.querySelectorAll("button").length,buttons);
+  } finally { ui.dispose(); updateSettings({[STYLE]:before}); }
+});
+
+for (const event of ["vortx:profile-changed","vortx:addons-changed"]) {
+  test(`an open playback menu drops revoked facts on ${event} without disturbing playback or focus`, () => {
+    const fact = { quality:"720p", pills:["DV"], facts:["HEVC"], factsLine:"HEVC", showsCached:false };
+    let allowed = true, reads = 0;
+    const ui = mount({context:{sourcePresentation:()=>{ reads++; return allowed ? fact : null; }}});
+    const menu = ui.host.querySelector("#pl-menu-settings");
+    const notify = () => window.dispatchEvent(new Event(event));
+    try {
+      notify();
+      assert.equal(reads,0,"the closed sheet does not parse optional details");
+      ui.host.querySelector("#pl-settings-btn").click();
+      const button = menu.querySelector('[data-action="player-speed"]');
+      button.focus();
+      notify();
+      assert.match(menu.textContent,/Reported source/,"still admitted");
+      allowed = false;
+      notify();
+      assert.doesNotMatch(menu.innerHTML,/Reported source|720p|HEVC/);
+      assert.equal(document.activeElement,button);
+      assert.ok(button.isConnected);
+      assert.equal(menu.hidden,false);
+      assert.equal(ui.video.paused,false);
+      assert.equal(ui.video.currentTime,600);
+      allowed = true;
+      ui.video.dispatchEvent(new Event("ratechange"));
+      assert.doesNotMatch(menu.innerHTML,/Reported source|720p|HEVC/,"an obsolete menu cannot regain its lease");
+    } finally { ui.dispose(); }
+    const final = reads;
+    notify();
+    assert.equal(reads,final);
+  });
+}
+
+test("the subtitle picker remembers and forgets a series without accepting retired buttons", () => {
+  const track = { label: "English", language: "en", mode: "showing", kind: "subtitles" };
+  const actions = [];
+  let remembered = false;
+  const ui = mount({ context: {
+    subtitleMenu: () => ({ tracks: [track], reason: "Your choice", series: remembered
+      ? { forget() { actions.push("forget"); remembered = false; return true; } }
+      : { remember() { actions.push("remember"); remembered = true; return true; } } }),
+  } });
+  try {
+    ui.video.textTracks = [track];
+    ui.host.querySelector("#pl-subs-btn").click();
+    const remember = ui.host.querySelector('[data-action="player-series-remember"]');
+    remember.click();
+    remember.click();
+    assert.deepEqual(actions, ["remember"]);
+    ui.host.querySelector('[data-action="player-series-forget"]').click();
+    assert.deepEqual(actions, ["remember", "forget"]);
+  } finally { ui.dispose(); }
+});
+
+test("right-side touch volume requires opt-in and a single vertical drag, separate from holds and taps", () => {
+  reset();
+  const ui = mount();
+  const surface = ui.host.querySelector("#pl-touch-volume");
+  const drag = (type, init = {}) => ui.pointer(type, { target: surface, pointerType: "touch", clientX: 300, clientY: 180, ...init });
+  ui.stage.getBoundingClientRect = () => ({ width: 400, height: 360, left: 0, top: 0 });
+  assert.ok(surface?.hidden);
+  updateSettings({ verticalSwipes: true });
+  try {
+    assert.equal(surface.hidden, false);
+    drag("pointerdown");
+    drag("pointermove", { clientY: 175 });
+    assert.equal(ui.video.volume, 0.5);
+    drag("pointermove", { clientX: 240 });
+    drag("pointermove", { clientY: 0 });
+    drag("pointerup");
+    assert.equal(ui.video.volume, 0.5, "horizontal movement stays outside the gesture");
+    drag("pointerdown");
+    drag("pointermove", { clientY: 90 });
+    assert.equal(pending(450).length, 0);
+    assert.ok(ui.video.volume > 0.5 && ui.video.volume < 1);
+    assert.match(ui.pill().textContent, /Volume .*%/);
+    drag("pointermove", { clientY: 600 });
+    assert.equal(ui.video.volume, 0);
+    assert.ok(ui.video.muted);
+    drag("pointermove", { clientY: -200 });
+    assert.equal(ui.video.volume, 1);
+    assert.equal(ui.video.muted, false);
+    drag("pointerup");
+    assert.equal(ui.pill().hidden, true);
+    surface.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+    assert.equal(ui.video.paused, false, "swiping does not also toggle playback");
+    drag("pointerdown");
+    fire(450);
+    drag("pointermove", { clientY: 330 });
+    assert.equal(ui.video.volume, 1, "a speed hold owns the press");
+    drag("pointerup");
+    assert.equal(ui.video.playbackRate, 1);
+    for (const cancel of [
+      () => drag("pointercancel"),
+      () => drag("lostpointercapture"),
+      () => drag("pointerdown", { pointerId: 2, isPrimary: false }),
+      () => window.dispatchEvent(new Event("blur")),
+      () => dom.document.dispatchEvent(new FakeEvent("visibilitychange")),
+    ]) {
+      drag("pointerdown");
+      cancel();
+      drag("pointermove", { clientY: 350 });
+      assert.equal(ui.video.volume, 1);
+      assert.equal(pending(450).length, 0);
+    }
+    drag("pointerdown");
+    updateSettings({ verticalSwipes: false });
+    drag("pointermove", { clientY: 350 });
+    assert.ok(surface.hidden);
+    assert.equal(ui.video.volume, 1);
+  } finally {
+    updateSettings({ verticalSwipes: false });
+    ui.dispose();
+  }
+});
+
+test("a browser that fixes media volume leaves mute alone and directs viewers to device buttons", () => {
+  updateSettings({ verticalSwipes: true });
+  const ui = mount();
+  const surface = ui.host.querySelector("#pl-touch-volume");
+  try {
+    ui.video.muted = true;
+    for (const set of [() => {}, () => { throw new Error("read only"); }]) {
+      Object.defineProperty(ui.video, "volume", { configurable: true, get: () => 0.5, set });
+      ui.pointer("pointerdown", { target: surface, pointerType: "touch" });
+      ui.pointer("pointermove", { target: surface, pointerType: "touch", clientY: 0 });
+      assert.equal(ui.video.muted, true);
+      assert.match(ui.pill().textContent, /device/i);
+      ui.pointer("pointerup", { target: surface, pointerType: "touch" });
+    }
+  } finally {
+    updateSettings({ verticalSwipes: false });
+    ui.dispose();
+  }
 });

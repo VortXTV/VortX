@@ -17,6 +17,7 @@ const shell = {
 };
 const desktop = await import("./desktop.ts");
 const HASH = "0123456789abcdef0123456789abcdef01234567";
+const movie = { type: "movie", id: "tt5" };
 
 test("a browser is not the desktop shell and cannot play torrents", async () => {
   assert.equal(desktop.isDesktop(), false);
@@ -38,12 +39,32 @@ test("only a numeric loopback base unlocks torrents", async () => {
 
 test("the torrent route is exact and validated", () => {
   assert.equal(desktop.torrentUrl({ infoHash: HASH.toUpperCase(), fileIdx: 3 }), `http://127.0.0.1:54321/${HASH}/3`);
-  assert.equal(desktop.torrentUrl({ infoHash: HASH }), `http://127.0.0.1:54321/${HASH}/0`);
+  assert.equal(desktop.torrentUrl({ infoHash: HASH }, movie), `http://127.0.0.1:54321/${HASH}/0`);
   assert.equal(desktop.torrentUrl({ infoHash: "not-a-hash" }), null);
   assert.equal(desktop.torrentUrl({ infoHash: HASH, fileIdx: -1 }), null);
   assert.equal(desktop.torrentUrl({ infoHash: HASH, fileIdx: 1.5 }), null);
   assert.equal(desktop.torrentUrl({ infoHash: HASH, fileIdx: 2 ** 32 }), null);
   assert.equal(desktop.torrentUrl({ url: "https://cdn.example/a.mkv", infoHash: HASH }), null, "url streams stay in the webview");
+});
+
+test("only standalone films may omit the index and only own numeric uint32 indexes are files", () => {
+  const missing = { infoHash: HASH };
+  for (const context of [undefined, { type: "series", id: "tt5" }, { type: "movie", id: "" },
+    { ...movie, resumeId: "tt5:1:2" }]) {
+    assert.equal(desktop.torrentUrl(missing, context), null);
+  }
+  for (const fileIdx of [undefined, null, "0", false, true, [], {}, -1, 1.5, NaN, Infinity, 2 ** 32]) {
+    assert.equal(desktop.torrentUrl({ infoHash: HASH, fileIdx }, movie), null, String(fileIdx));
+  }
+  const inherited = Object.assign(Object.create({ fileIdx: 0 }), missing);
+  assert.equal(desktop.torrentUrl(inherited), null);
+  assert.equal(desktop.torrentUrl(inherited, movie), null);
+  for (const infoHash of [true, [HASH], {}, 1, "a".repeat(41), HASH + "\n"]) {
+    assert.equal(desktop.torrentUrl({ infoHash, fileIdx: 0 }), null);
+  }
+  for (const fileIdx of [0, 4294967295]) {
+    assert.equal(desktop.torrentUrl({ infoHash: HASH, fileIdx }), `http://127.0.0.1:54321/${HASH}/${fileIdx}`);
+  }
 });
 
 test("tracker sources add DHT, HTTP twins of udp trackers and the defaults, de-duplicated", () => {
@@ -65,7 +86,7 @@ test("play stops the previous session first and passes the resume position", asy
 });
 
 test("a newer request supersedes an older one and stop ends the session", async () => {
-  const older = desktop.playTorrent({ infoHash: HASH }, 0);
+  const older = desktop.playTorrent({ infoHash: HASH }, 0, movie);
   const newer = desktop.playTorrent({ infoHash: HASH, fileIdx: 2 }, 0);
   assert.equal(await older, false);
   assert.equal(await newer, true);

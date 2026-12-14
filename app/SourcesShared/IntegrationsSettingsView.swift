@@ -14,6 +14,9 @@ import SwiftUI
 ///   6. My Trakt lists: pick your OWN Trakt lists (private ones included) and the ones you liked, and show
 ///      them as Home rows (TraktMyListsCard, opens TraktMyListsView). Read-only, and it sits right after
 ///      list import because it is the same feature reached without pasting a URL.
+///   7. My MDBList lists: pick your OWN MDBList lists, read with the key saved for ratings (no sign in),
+///      and show them as live Home rows with their title counts and the daily quota left
+///      (MDBListMyListsCard, opens MDBListMyListsView).
 ///
 /// Cross-platform (iPhone / iPad / Mac / Apple TV): hosted here in SourcesShared and pushed from both the
 /// iOS and tvOS settings screens, so both surfaces get the same section by construction (settings parity).
@@ -45,6 +48,10 @@ struct IntegrationsSettingsView: View {
                 // 6. My Trakt lists: the same Home-row mechanism, reached from your connected account rather
                 //    than from a pasted link, so private lists (which have no shareable public URL) work too.
                 TraktMyListsCard()
+
+                // 7. My MDBList lists: the same Home-row mechanism, read with the MDBList key saved for
+                //    ratings. No sign-in; rows are live and memory only.
+                MDBListMyListsCard()
             }
             .padding(.horizontal, Theme.Space.screenInset)
             .padding(.vertical, Theme.Space.xl)
@@ -146,6 +153,38 @@ private struct TraktMyListsCard: View {
             .buttonStyle(.plain)
             #endif
         }
+    }
+}
+
+/// "My MDBList lists" card: opens `MDBListMyListsView`. Always present, because the picker itself explains
+/// how to add a key when none is saved, and says why nothing shows on a Kids profile.
+private struct MDBListMyListsCard: View {
+    var body: some View {
+        NavigationLink {
+            MDBListMyListsView()
+            #if os(macOS)
+            .macBackAffordance()
+            #endif
+        } label: {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                HStack(spacing: Theme.Space.sm) {
+                    Text("My MDBList lists").font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundStyle(Theme.Palette.textTertiary)
+                        .accessibilityHidden(true)
+                }
+                Text("Show your own MDBList lists as rows on Home, using the API key you saved for ratings. No sign in, and your lists stay on MDBList.")
+                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
+            }
+            .padding(Theme.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .vortxSettingsCard()
+        }
+        #if os(tvOS)
+        .vortxCardButton()
+        #else
+        .buttonStyle(.plain)
+        #endif
     }
 }
 

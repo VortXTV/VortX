@@ -1,0 +1,23 @@
+<resources>
+    <string name="pad_title">Game controller</string>
+    <string name="pad_enable_detail">Use a gamepad during playback on this device. See Player Settings for the buttons available in each video.</string>
+    <string name="pad_hints">Gamepad controls</string>
+    <string name="pad_hints_back">Back to Player Settings</string>
+    <string name="pad_play">Play or pause</string>
+    <string name="pad_tracks">Subtitles and audio</string>
+    <string name="pad_audio">Audio tracks and settings</string>
+    <string name="pad_info">Playback info</string>
+    <string name="pad_rewind">Back %1$d seconds · hold for more</string>
+    <string name="pad_forward">Forward %1$d seconds · hold for more</string>
+    <string name="pad_chapter_next">Next chapter</string>
+    <string name="pad_chapter_previous">Restart or go to previous chapter</string>
+    <string name="pad_episode_next">Next episode</string>
+    <string name="pad_episode_previous">Previous episode</string>
+    <string name="pad_back">Close the current menu</string>
+    <string name="seek_use_default">Use skip step</string>
+    <string name="seek_back_step">Skip back</string>
+    <string name="seek_forward_step">Skip forward</string>
+    <string name="seek_chapter_edges">Jump by chapter</string>
+    <string name="seek_chapter_detail">Double-tap, use remote rewind or fast-forward, or press left or right with controls hidden. If there is no chapter to jump to, your skip time applies.</string>
+    <string name="seek_controls_detail">Set separate jumps or use the same skip step in both directions. The volume slider in the player also sets the starting volume.</string>
+</resources>

@@ -1,0 +1,146 @@
+// Standalone harness. Every submission uses a synthetic transport and fixed provider settings.
+import Foundation
+import os
+
+struct PlaybackMeta {}
+struct PlayerLoadToken: Equatable { let id: Int }
+struct CredentialScopeRegistry {
+    static let shared = CredentialScopeRegistry()
+    typealias Capture = Int
+    private let generation = OSAllocatedUnfairLock(initialState: 0)
+    func capture() -> Capture { generation.withLock { $0 } }
+    func isCurrent(_ capture: Capture) -> Bool { generation.withLock { $0 == capture } }
+    func retire() { generation.withLock { $0 += 1 } }
+}
+enum ApiKeys {
+    static func skipDBKey() -> String? { nil }
+    static func customSkipKey() -> String? { nil }
+}
+enum CustomSkipProvider { static func baseURL() -> String? { nil } }
+enum VortXEdgeAuth {
+    static func sign(_ request: inout URLRequest) { request.setValue("signed", forHTTPHeaderField: "X-Stub") }
+}
+enum SkipTimestampService {
+    static func vortxCacheKey(imdbId: String, season: Int?, episode: Int?, durationSeconds: Double) -> String { "test" }
+}
+actor SkipTimestampStore {
+    static let shared = SkipTimestampStore()
+    func invalidate(for key: String) {}
+}
+
+@main struct SkipSubmissionTests {
+    @MainActor static func main() async throws {
+        typealias Client = SkipDBClient
+        let editor = Client.Editor(meta: PlaybackMeta(), load: .init(id: 1), session: "first", sourceGeneration: 0, episodeGeneration: 0)
+        precondition(editor.owns(load: .init(id: 1), session: "first", sourceGeneration: 0, episodeGeneration: 0))
+        precondition(!editor.owns(load: .init(id: 2), session: "first", sourceGeneration: 0, episodeGeneration: 0))
+        precondition(!editor.owns(load: .init(id: 1), session: "second", sourceGeneration: 0, episodeGeneration: 0))
+        precondition(!editor.owns(load: .init(id: 1), session: "first", sourceGeneration: 1, episodeGeneration: 0))
+        precondition(!editor.owns(load: .init(id: 1), session: "first", sourceGeneration: 0, episodeGeneration: 1))
+        CredentialScopeRegistry.shared.retire()
+        CredentialScopeRegistry.shared.retire() // signing back into the same account must not revive this edit
+        precondition(!editor.owns(load: .init(id: 1), session: "first", sourceGeneration: 0, episodeGeneration: 0))
+        let all = Client.Destinations(communityKey: "community-test", customBase: "https://mirror.invalid", customKey: "mirror-test")
+        let none = Client.Destinations.configured()
+        let film = SkipEditPolicy.Submission(mediaType: "movie", imdbId: "tt1234567", season: nil, episode: nil,
+                                             kind: "intro", startSeconds: 1, endSeconds: 21, durationMs: nil)
+        let episode = SkipEditPolicy.Submission(mediaType: "series", imdbId: film.imdbId, season: 0, episode: 1,
+                                                kind: "recap", startSeconds: 0, endSeconds: 20, durationMs: 20_000)
+        precondition(all.summary(for: film) == "Send to VortX · Community · Custom")
+        precondition(none.summary(for: film) == "Send to VortX")
+        let duplicate = Client.Destinations(communityKey: "community-test", customBase: "https://API.SKIPDB.TV:443/", customKey: nil)
+        precondition(duplicate.enabled == [.primary, .community])
+        let changed = Client.Destinations(communityKey: "other-test", customBase: "https://other.invalid", customKey: nil)
+        let revoked = await Client.submit(film, to: all, current: { true }, configured: { changed }) { request in
+            precondition(request.url!.host == "skip.vortx.tv")
+            return (403, Data())
+        }
+        precondition(revoked.receipts.map(\.outcome) == [.rejected, .cancelled, .cancelled])
+        let keyless = Client.Destinations(communityKey: nil, customBase: "https://mirror.invalid", customKey: nil)
+        let optional = await Client.submit(episode, to: keyless, current: { true }, configured: { keyless }) { request in
+            precondition(request.value(forHTTPHeaderField: "Authorization") == nil)
+            let json = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            precondition(json["season"] as? Int == 0 && json["episode"] as? Int == 1)
+            if request.url!.host == "skip.vortx.tv" { return (429, Data()) }
+            precondition(request.url!.host == "mirror.invalid")
+            return (201, Data(#"{"status":"approved"}"#.utf8))
+        }
+        precondition(optional.receipts.map(\.outcome) == [.limited, .approved] && !optional.stored)
+        for mask in 0..<8 {
+            var sent: [String: Int] = [:]
+            let result = await Client.submit(film, to: all, current: { true }, configured: { all }) { request in
+                let host = request.url!.host!
+                sent[host, default: 0] += 1
+                let index = ["skip.vortx.tv", "api.skipdb.tv", "mirror.invalid"].firstIndex(of: host)!
+                precondition(request.httpMethod == "POST")
+                precondition(request.value(forHTTPHeaderField: "Authorization") == [nil, "Bearer community-test", "Bearer mirror-test"][index])
+                precondition(request.value(forHTTPHeaderField: "X-Stub") == (index == 0 ? "signed" : nil))
+                let json = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+                precondition(Set(json.keys) == ["imdb_id", "segment_type", "start_ms", "end_ms"])
+                precondition(json["start_ms"] as? Int == 1000 && json["end_ms"] as? Int == 21000)
+                return mask & (1 << index) != 0 ? (201, Data(#"{"ok":true}"#.utf8)) : (403, Data(#"{"error":"test-private"}"#.utf8))
+            }
+            precondition(sent.count == 3 && sent.values.allSatisfy { $0 == 1 })
+            precondition(result.stored == (mask & 1 != 0) && result.receipts.count == 3)
+            for (i, receipt) in result.receipts.enumerated() {
+                precondition(receipt.outcome == (mask & (1 << i) != 0 ? .submitted : .rejected))
+            }
+            precondition(!result.message.contains("test-") && !result.message.contains("tt1234567"))
+        }
+        let testCases: [(Int, String, Client.Outcome)] = [
+            (201, #"{"status":"pending"}"#, .pending), (200, #"{"status":"approved"}"#, .approved),
+            (409, #"{"status":"already_approved"}"#, .duplicate), (409, #"{"error":"hidden","conflicting_segment_id":17}"#, .conflict),
+            (409, "unknown", .rejected), (200, #"{"error":"private"}"#, .rejected),
+            (422, "private", .invalid), (429, "private", .limited), (307, "", .rejected),
+            (200, #"{"ok":false}"#, .rejected), (200, "not JSON", .uncertain), (202, "", .pending)
+        ]
+        for (status, body, expected) in testCases {
+            let report = await Client.submit(episode, to: none, current: { true }, configured: { all }) { request in
+                let json = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+                precondition(json["season"] as? Int == 0 && json["episode"] as? Int == 1 && json["duration_ms"] as? Int == 20000)
+                return (status, Data(body.utf8))
+            }
+            precondition(report.receipts.map(\.outcome) == [expected])
+            precondition(report.stored == (expected == .approved))
+        }
+        let mixed = await Client.submit(episode, to: all, current: { true }, configured: {
+            .init(communityKey: "community-test", customBase: nil, customKey: nil)
+        }) { request in
+            if request.url!.host == "skip.vortx.tv" { return (204, Data()) }
+            precondition(request.url!.host == "api.skipdb.tv")
+            throw URLError(.timedOut)
+        }
+        precondition(mixed.stored && mixed.receipts.map(\.outcome) == [.submitted, .uncertain, .cancelled])
+        let retired = await Client.submit(film, to: all, current: {
+            editor.owns(load: .init(id: 1), session: "first", sourceGeneration: 0, episodeGeneration: 0)
+        }, configured: { all }) { _ in fatalError("retired editor sent a request") }
+        precondition(retired.receipts.map(\.outcome) == [.cancelled, .cancelled, .cancelled])
+        let invalid = SkipEditPolicy.Submission(mediaType: "movie", imdbId: film.imdbId, season: nil, episode: nil,
+                                                kind: "recap", startSeconds: 1, endSeconds: 21, durationMs: nil)
+        let rejected = await Client.submit(invalid, to: all, current: { true }, configured: { all }) { _ in fatalError("invalid editor sent a request") }
+        precondition(rejected.receipts.map(\.outcome) == [.invalid, .invalid, .invalid])
+        let short = SkipEditPolicy.Submission(mediaType: "movie", imdbId: film.imdbId, season: nil, episode: nil,
+                                              kind: "intro", startSeconds: 1, endSeconds: 3, durationMs: nil)
+        let partial = await Client.submit(short, to: all, current: { true }, configured: { all }) { request in
+            precondition(request.url!.host == "skip.vortx.tv")
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        precondition(partial.receipts.map(\.outcome) == [.submitted, .invalid, .invalid])
+        precondition(!all.summary(for: short).hasPrefix("Send to VortX · Community"))
+        let url = URL(string: "https://provider.invalid")!
+        var redirect = URLRequest(url: URL(string: "https://other.invalid")!)
+        redirect.httpBody = Data("synthetic".utf8)
+        redirect.setValue("Bearer secret-test", forHTTPHeaderField: "Authorization")
+        let session = URLSession(configuration: .ephemeral)
+        let task = session.dataTask(with: url) // suspended, never resumed
+        let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil, headerFields: nil)!
+        let refused: Bool = await withCheckedContinuation { continuation in
+            Client.NoRedirect().urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: redirect) {
+                continuation.resume(returning: $0 == nil)
+            }
+        }
+        session.invalidateAndCancel()
+        precondition(refused)
+        print("PASS skip submission, all 8 destination combinations, response mapping, ownership, payloads and redirects")
+    }
+}

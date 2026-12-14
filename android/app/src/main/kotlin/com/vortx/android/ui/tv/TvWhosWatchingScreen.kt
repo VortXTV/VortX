@@ -81,6 +81,8 @@ internal fun TvWhosWatching(
     onSelected: (ProfileSelectionRequest) -> Unit,
     accountControl: ProfilePickerAccountControl?,
     modifier: Modifier = Modifier,
+    allowShortcut: Boolean = false,
+    marker: String = "",
 ) {
     val (gateway, loading) = rememberTvProfileGateway(admittedRoster)
     val snapshot = gateway?.read()
@@ -103,11 +105,18 @@ internal fun TvWhosWatching(
             LaunchedEffect(backFocus) { withFrameNanos { }; runCatching { backFocus.requestFocus() } }
         return
     }
+    val privatePicker = TvPinPrompt.requiresChoice(marker, admittedRoster)
     if (admittedRoster.profiles.size <= 1 && !admittedRoster.selectionPending) {
-        LaunchedEffect(Unit) { onDone() }
-        return
+        if (!privatePicker) {
+            LaunchedEffect(Unit) { onDone() }
+            return
+        }
     }
-    TvProfilePicker(gateway, onDone, accountControl, onSelected, modifier)
+    androidx.compose.runtime.key(admittedRoster) {
+        TvProfilePicker(gateway, onDone, accountControl, onSelected, modifier,
+            shortcutTarget = if (allowShortcut) TvPinPrompt.target(marker, admittedRoster) else null,
+            privatePicker = privatePicker)
+    }
 }
 
 @Composable
@@ -117,6 +126,8 @@ internal fun TvProfilePicker(
     accountControl: ProfilePickerAccountControl?,
     onSelected: (ProfileSelectionRequest) -> Unit = {},
     modifier: Modifier = Modifier,
+    shortcutTarget: UserProfile? = null,
+    privatePicker: Boolean = false,
 ) {
     var refresh by remember { mutableStateOf(0) }
     @Suppress("UNUSED_VARIABLE") val redraw = refresh
@@ -224,6 +235,7 @@ internal fun TvProfilePicker(
         }
     }
     BackHandler {
+        if (privatePicker) return@BackHandler
         roster.find { it.id == activeId }?.let { profile ->
             val captured = gateway.capture(profile, selection = true)
             if (captured == null) {
@@ -248,10 +260,24 @@ internal fun TvProfilePicker(
         return
     }
 
+    var chooseAnother by remember(shortcutTarget) { mutableStateOf(false) }
+    val shortcut = remember(gateway, shortcutTarget, chooseAnother) {
+        shortcutTarget?.takeIf { !chooseAnother && it.hasPin && it.id == activeId &&
+            !snapshot.selectionPending && roster.singleOrNull { row -> row.id == it.id } == it }?.let { profile ->
+            gateway.capture(profile, selection = true)?.let { TvPendingPinAction.Select(profile, it) }
+        }
+    }
+    if (shortcut != null) {
+        Box(modifier.fillMaxSize().background(Color.Black))
+        TvWhosWatchingPinGate(profile = shortcut.profile, privatePrompt = true,
+            onUnlock = { chooseAnother = true; commit(shortcut.profile, shortcut.admission) },
+            onCancel = { chooseAnother = true })
+        return
+    }
     val lifecycleActive = rememberProfilePickerLifecycleActive()
     val reducedMotion = rememberReducedMotion()
     val artworkVisible = lifecycleActive && pinTarget == null
-    val movie = rememberProfilePickerMovie(visible = artworkVisible, reducedMotion = reducedMotion)
+    val movie = if (privatePicker) null else rememberProfilePickerMovie(visible = artworkVisible, reducedMotion = reducedMotion)
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val largeText = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.25f
@@ -547,7 +573,8 @@ private fun TvPickerActionTile(
 /// the launch picker, so both profile paths use the same remote gate.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> Unit) {
+internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, onCancel: () -> Unit,
+                                  privatePrompt: Boolean = false) {
     val colors = VortXTheme.colors
     var input by remember { mutableStateOf("") }
     var wrong by remember { mutableStateOf(false) }
@@ -566,7 +593,8 @@ internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, o
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            Text("Enter PIN for ${profile.name}", style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(if (privatePrompt) androidx.compose.ui.res.stringResource(com.vortx.android.R.string.tv_pin_prompt_title)
+                else "Enter PIN for ${profile.name}", style = VortXTheme.type.sectionTitle, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(
                 text = if (input.isEmpty()) "----" else "•".repeat(input.length).padEnd(4, '-'),
                 style = VortXTheme.type.hero.copy(color = colors.textPrimary),

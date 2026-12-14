@@ -1,0 +1,16 @@
+<resources>
+    <string name="nzb_search_totals">This session · %1$d successful searches · %2$d results · %3$d refusals</string>
+    <string name="nzb_search_paused">This indexer refused a request. Automatic searches pause for up to a minute. Check your API key or request allowance if this keeps happening.</string>
+    <string name="usenet_login_hint">Test a saved login over TLS. This checks sign-in only and downloads no articles.</string>
+    <string name="usenet_login_test">Test saved login for %1$s</string>
+    <string name="usenet_login_cancel">Cancel login test for %1$s</string>
+    <string name="usenet_login_success">The server accepted the saved username and password.</string>
+    <string name="usenet_login_user_only">The server accepted the username without asking for a password. The password was not tested.</string>
+    <string name="usenet_login_local">This address works for the login check. The native playback engine requires a public server address.</string>
+    <string name="usenet_login_refused">The server refused this login. Check the saved credentials and account status.</string>
+    <string name="usenet_login_invalid">Check the saved login for empty fields, line breaks or credentials longer than 1,024 bytes.</string>
+    <string name="usenet_login_tls">A secure connection failed. Check the server name, certificate and TLS port.</string>
+    <string name="usenet_login_timeout">The server took too long to respond. Check the network and try again.</string>
+    <string name="usenet_login_unavailable">Could not reach the server. Check the host, TLS port and network.</string>
+    <string name="usenet_login_unexpected">The server did not complete NNTP sign-in. Check that this is the provider’s TLS port.</string>
+</resources>

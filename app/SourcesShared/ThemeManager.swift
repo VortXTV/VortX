@@ -25,6 +25,22 @@ struct AccentOption: Identifiable, Sendable {
 final class ThemeManager: ObservableObject {
     static let shared = ThemeManager()
 
+    // An imported palette overlays the saved choices. Keep the three published
+    // profile settings intact so applying or removing it never writes a profile.
+    struct LocalAppearance {
+        let accent, bright, onAccent, canvas, surface1, surface2, surface3, hairline, focusRing, playerAccent: Color
+        let oled: Bool
+        let textScale: Double
+        let isCurrent: @MainActor () -> Bool
+    }
+    @Published var localAppearance: LocalAppearance?
+    var imported: LocalAppearance? {
+        guard let localAppearance, localAppearance.isCurrent() else { return nil }
+        return localAppearance
+    }
+    var effectiveTextScale: Double { imported?.textScale ?? textScale }
+    var focusRing: Color { imported?.focusRing ?? option.bright }
+
     @Published var accentID: String { didSet { UserDefaults.standard.set(accentID, forKey: Self.accentKey) } }
     @Published var oled: Bool { didSet { UserDefaults.standard.set(oled, forKey: Self.oledKey) } }
     /// UI text scale, 0.80 to 1.40. @Published so a change repaints the whole app LIVE (every screen
@@ -113,21 +129,22 @@ final class ThemeManager: ObservableObject {
 
     private var option: AccentOption { Self.accents.first { $0.id == accentID } ?? Self.accents[0] }
 
-    var accent: Color { option.base }
-    var accentBright: Color { option.bright }
+    var accent: Color { imported?.accent ?? option.base }
+    var accentBright: Color { imported?.bright ?? option.bright }
 
     /// Player-only refinement of the existing Crimson selection. Palette IDs, saved profile choices,
     /// the default VortX gold and every non-Crimson accent retain their existing values.
-    var playerGlassUsesCrimson: Bool { accentID == "crimson" }
+    var playerGlassUsesCrimson: Bool { imported == nil && accentID == "crimson" }
     var playerGlassAccent: Color {
-        playerGlassUsesCrimson ? themeRGB(0.706, 0.075, 0.208) : accent // #B41335
+        if let imported { return imported.playerAccent }
+        return playerGlassUsesCrimson ? themeRGB(0.706, 0.075, 0.208) : accent // #B41335
     }
 
     /// Ink that sits ON the accent fill, primary-button labels (Watch/Play/Save/Sign In), on-accent
     /// spinners, the profile "current" check, the BEST, Instant and Pinned pills. It was a hardcoded
     /// warm-brown literal, so it kept an orange cast on top of ANY accent, the "still looks orange after
     /// switching to pink" report. Re-reads live when the accent changes, like `accent` itself.
-    var onAccent: Color { Self.onAccent(for: option) }
+    var onAccent: Color { imported?.onAccent ?? Self.onAccent(for: option) }
 
     /// The ink for one accent, pure so every accent can be checked without touching the saved choice.
     /// VortX and Ember keep their brand inks. Any other accent takes the neutral near-black or near-white
@@ -174,11 +191,11 @@ final class ThemeManager: ObservableObject {
 
     // Chrome: a dark near-black tinted toward the accent's hue (so "Warm" now follows the accent:
     // Ocean reads cool, Forest green, Mono near-neutral), or true black for OLED / AMOLED panels.
-    var canvas: Color   { oled ? themeRGB(0, 0, 0)             : tintedDark(0.085) }
-    var surface1: Color { oled ? themeRGB(0.055, 0.055, 0.057) : tintedDark(0.130) }
-    var surface2: Color { oled ? themeRGB(0.094, 0.094, 0.098) : tintedDark(0.175) }
-    var surface3: Color { oled ? themeRGB(0.141, 0.141, 0.149) : tintedDark(0.225) }
-    var hairline: Color { oled ? themeRGB(0.196, 0.196, 0.204) : tintedDark(0.260) }
+    var canvas: Color   { imported?.canvas ?? (oled ? themeRGB(0, 0, 0)             : tintedDark(0.085)) }
+    var surface1: Color { imported?.surface1 ?? (oled ? themeRGB(0.055, 0.055, 0.057) : tintedDark(0.130)) }
+    var surface2: Color { imported?.surface2 ?? (oled ? themeRGB(0.094, 0.094, 0.098) : tintedDark(0.175)) }
+    var surface3: Color { imported?.surface3 ?? (oled ? themeRGB(0.141, 0.141, 0.149) : tintedDark(0.225)) }
+    var hairline: Color { imported?.hairline ?? (oled ? themeRGB(0.196, 0.196, 0.204) : tintedDark(0.260)) }
 
     /// The translucent glass VEIL: the tone `VortXGlass` composites over a backdrop to make a raised
     /// surface. It lives HERE, next to the surface ladder and behind the same `tintedDark` generator, on
@@ -205,7 +222,7 @@ final class ThemeManager: ObservableObject {
     /// Ocean chrome is cool and Forest green). A hardcoded warm veil laid a brown film over cool chrome on
     /// Ocean / Forest / Royal / Mono. Sharing the generator keeps all 9 accents x 2 chrome modes coherent.
     /// OLED goes near-neutral to match the neutral OLED surfaces above.
-    var glassVeil: Color { oled ? themeRGB(0.188, 0.188, 0.196) : tintedDark(0.265) }
+    var glassVeil: Color { (imported?.oled ?? oled) ? themeRGB(0.188, 0.188, 0.196) : tintedDark(0.265) }
 
     /// A dark surface at `brightness`, hued toward the current accent. Subtle (like the original warm
     /// near-black) but it now shifts with the chosen accent. Saturation is half the accent's, capped, so

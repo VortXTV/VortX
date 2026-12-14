@@ -29,6 +29,7 @@ repository_source="${VORTX_NATIVE_NZB_REPO_SOURCE:-$source_dir/engine/NativeCata
     "$source_dir/engine/VortxResourceBridge.kt" "$source_dir/engine/VortxResourceProjection.kt" "$source_dir/engine/EngineState.kt" \
     "$source_dir/data/CatalogRepository.kt" "$source_dir/data/SourcePreparation.kt" \
     "$repository_source" "$source_dir/engine/NzbSourceAggregator.kt" \
+    "$source_dir/engine/ServerEditionResume.kt" "$test_source/engine/ServerEditionResumeTest.kt" \
     "$test_source/engine/NativeNzbSourcesTest.kt" \
     -d "$test_dir/classes" 2>&1 | tee "$test_dir/compile.log"
 cd "$repo_root/android/app"

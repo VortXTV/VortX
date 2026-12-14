@@ -326,7 +326,24 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     settings.updateSettings({ accentID: "gold" }); // No main profile: settings must remain pending.
     store.recordProgress({ id: "owner-title", type: "movie", name: "Owner" }, 20, 100);
     const overlay = profiles.addProfile("Synthetic overlay", "🦊");
-    store.recordProgress({ id: "overlay-title", type: "movie", name: "Overlay" }, 30, 100);
+    const admitted = store.captureProgressAdmission();
+    const { getItem, setItem } = localStorage;
+    let saved = false;
+    try {
+      // A later storage error must not reassign an already accepted edit to Owner.
+      localStorage.setItem = (key, value) => {
+        setItem(key, value);
+        if (key === "vortx.web.cw.v1." + overlay.id) saved = true;
+      };
+      localStorage.getItem = key => {
+        if (saved && key === "vortx.web.activeProfile.v1") throw new Error("unreadable");
+        return getItem(key);
+      };
+      store.recordProgress({ id: "overlay-title", type: "movie", name: "Overlay" }, 30, 100, admitted);
+      assert.equal(saved, true);
+    } finally {
+      Object.assign(localStorage, { getItem, setItem });
+    }
     await advance(1_000); const doc = await server.read();
     assert.deepEqual(doc.webProgress.owner.map((e) => e.id), ["owner-title"]);
     assert.deepEqual(doc.webProgress.byProfile[overlay.id].map((e) => e.id), ["overlay-title"]);
@@ -800,6 +817,40 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     const value = (await server.read()).nativeHostPreferences.profiles[owner].fields.playback.value;
     assert.equal(value.includeKeywords, "second"); assert.equal(value.excludeKeywords, "first"); assert.equal(value.subBrightness, "85"); assert.equal(value.peerOnly, "preserve");
     assert.equal(hostJournal(s).length, 0); assert.equal(server.puts.length, 3);
+  });
+
+  await t.test("a verified legacy profile accepts all three badge fields beside its accent", async () => {
+    await clean();
+    const s = makeSession(), server = await serverFor(s, legacyDoc("ocean"));
+    await admit(vault, s, account);
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "legacy profile loaded");
+    const chosen = { "vortx.streams.badgeStyle": "tinted", "vortx.streams.badgeStyleChooserSeen": true,
+      "vortx.streams.badgeTints": '{"range":"#456789"}' };
+    settings.updateSettings(chosen);
+    await advance(900);
+    const saved = (await server.read()).profileEdits.roster[0].settings;
+    assert.deepEqual(saved, { ...legacyDoc("ocean").vortx.profiles[0].settings, ...chosen });
+    assert.equal(journalsFor(s).length, 0);
+  });
+
+  await t.test("badge choices never enter native events, including before the first profile projection", async () => {
+    await clean();
+    const s = makeSession(), doc = playbackDoc(s), server = await serverFor(s, doc);
+    await admit(vault, s, account);
+    const chosen = { "vortx.streams.badgeStyle": "plain", "vortx.streams.badgeStyleChooserSeen": true };
+    settings.updateSettings(chosen);
+    assert.equal(journalsFor(s).length, 0, "an unbound badge choice cannot poison the native sync journal");
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "native profile loaded");
+    profiles.setActiveProfile(doc.nativeSync.ownerProfileId);
+    settings.updateSettings({ ...chosen, "vortx.streams.badgeTints": '{"audio":"#223344"}' });
+    await advance(900);
+    assert.equal(server.puts.length, 0);
+    assert.equal(journalsFor(s).length, 0);
+    settings.updateSettings({ accentID: "royal" });
+    await advance(900);
+    assert.deepEqual((await server.read()).profileEditEvents.events[0].roster[0].settings, { accent: "royal" });
   });
 
   await t.test("six-field native look event remains pending after publication and retires only exact paired native receipt", async () => {

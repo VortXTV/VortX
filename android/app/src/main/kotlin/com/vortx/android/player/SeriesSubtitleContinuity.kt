@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.R
 import com.vortx.android.model.Playable
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.sources.SeriesSubtitleChoice
@@ -27,7 +28,8 @@ object SeriesSubtitleContinuity {
      * current selection. libmpv keeps [track] selected but hidden when [visible] is false, so a later On flips
      * only visibility; engines without that switch select Off instead.
      */
-    data class Decision(val track: Int, val visible: Boolean, val external: External, val source: Source)
+    data class Decision(val track: Int, val visible: Boolean, val external: External, val source: Source,
+                        val reason: Int = R.string.track_reason_series)
 
     fun decide(
         audio: List<PlayerTrack>,
@@ -37,13 +39,12 @@ object SeriesSubtitleContinuity {
         preferAddonSubtitles: Boolean = false,
         matchAudioSub: Boolean = false,
     ): Decision {
-        val chainCandidate = firstMatch(subtitles.filterNot { it.forced }, preferences.subtitleLanguages,
-            preferences.rejectTerms)
-        val policy = TrackSelector.select(audio, subtitles, preferences, matchAudioSub).subtitleId
-            ?: TrackSelector.SUBTITLE_OFF
+        val chainCandidate = TrackSelector.preferredCaption(subtitles.filterNot { it.forced }, preferences)
+        val selection = TrackSelector.select(audio, subtitles, preferences, matchAudioSub)
+        val policy = selection.subtitleId ?: TrackSelector.SUBTITLE_OFF
         if (memory == null) {
-            return if (policy >= 0) Decision(policy, true, External.Policy, Source.POLICY)
-            else Decision(chainCandidate?.id ?: TrackSelector.SUBTITLE_OFF, false, External.Policy, Source.POLICY)
+            return Decision(if (policy >= 0) policy else chainCandidate?.id ?: TrackSelector.SUBTITLE_OFF,
+                policy >= 0, External.Policy, Source.POLICY, selection.subtitleReason)
         }
         val remembered = memory.language?.let { rememberedTrack(subtitles, it, memory.forced, preferences.rejectTerms) }
         if (!memory.enabled) {
@@ -87,11 +88,6 @@ object SeriesSubtitleContinuity {
         }
         return sameKind.firstOrNull { !TrackSelector.isRejected(it, reject) } ?: sameKind.firstOrNull()
     }
-
-    private fun firstMatch(tracks: List<PlayerTrack>, languages: List<String>, reject: List<String>): PlayerTrack? =
-        languages.firstNotNullOfOrNull { language ->
-            tracks.firstOrNull { TrackSelector.matches(it.lang, language) && !TrackSelector.isRejected(it, reject) }
-        }
 }
 
 /** The show identity that keys per-series memory (the same id source memory uses); null for a movie. */

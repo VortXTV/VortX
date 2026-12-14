@@ -42,7 +42,8 @@ fs.appendFileSync(process.argv[4], ['enum VortxProviderLegPolicy {', 'struct Vor
 NODE
 awk '/^    private static func describeResourceError\(/ {emit=1} /^    \/\/\/ Cache of the addon/ {emit=0} emit {print}' \
     "$receipt_test_dir/CoreBridge.swift" > "$receipt_test_dir/ActualFormatter.swift"
-awk '/^    private func invalidateScreens\(/ {emit=1} /^    func invalidateResources\(/ {emit=0}
+awk '/^    private var observedStreamRows = / {emit=1; print "    #if DEBUG"}
+    /^    private func invalidateScreens\(/ {emit=1} /^    func invalidateResources\(/ {emit=0}
     /^    private func begin\(/ {emit=1} /^    \/\/\/ One screen operation/ {emit=0}
     /^    func loadMeta\(/ {emit=1} /^    \/\/\/ Independent, non-UI metadata lookup/ {emit=0}
     emit {print}' \
@@ -52,13 +53,13 @@ awk -v directory="$receipt_test_dir" '
     /\/\/ INSERT_ACTUAL_FORMATTER/ {while ((getline line < (directory "/ActualFormatter.swift")) > 0) print line; next}
     /\/\/ INSERT_ACTUAL_SESSION/ {while ((getline line < (directory "/ActualSession.swift")) > 0) print line; next}
     {print}' "$receipt_test_dir/Fixture.swift" > "$receipt_test_dir/CompiledTests.swift"
-xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+xcrun swiftc -D DEBUG -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
     -j 1 -num-threads 1 -I "$receipt_sdk_headers" "$receipt_sdk_library" \
     -framework Security -framework SystemConfiguration -lresolv -liconv \
     "$receipt_test_dir/VortxResourceBridge.swift" "$receipt_test_dir/VortxResourceProjection.swift" \
     "$receipt_test_dir/CompiledTests.swift" -o "$receipt_test_dir/native-addon-error-receipts"
 set +e
-"$receipt_test_dir/native-addon-error-receipts" 2>&1 | tee "$receipt_test_dir/test.log"
+VORTX_STREAM_ROWS=1 "$receipt_test_dir/native-addon-error-receipts" 2>&1 | tee "$receipt_test_dir/test.log"
 receipt_test_status=${PIPESTATUS[0]}
 set -e
 shasum -a 256 -c "$receipt_test_dir/native-sdk.sha256"

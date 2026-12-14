@@ -1,0 +1,40 @@
+package com.vortx.android.usenet
+
+import org.junit.Assert.*
+import org.junit.Test
+import java.security.MessageDigest
+
+class RecoveryInputTest {
+    private val media = byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte()).copyOf(40)
+    private val packets = "PAR2\u0000PKT".toByteArray().copyOf(64)
+    private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it) }
+
+    @Test fun knownExactLocalLengthsOnlyAndCloseClearsOriginalAndParity() {
+        for (length in listOf(-1L, 0L, 39L, 41L, RecoveryInput.LIMIT + 1L)) {
+            assertTrue(runCatching { RecoveryInput.read(media.inputStream(), length) { true } }.isFailure)
+        }
+        var polls = 0
+        assertTrue(runCatching { RecoveryInput.read(media.inputStream(), 40) { ++polls < 3 } }.isFailure)
+        val input = RecoveryInput(RecoveryInput.read(media.inputStream(), 40) { true }, packets.copyOf(), hash(media))
+        assertTrue(input.valid())
+        assertEquals("mkv", input.verifiedContainer(media))
+        assertNull(input.verifiedContainer(ByteArray(media.size)))
+        assertNull(input.allowance(null to null))
+        assertNull(input.allowance(0L to 500L))
+        assertNull(input.allowance(200L to 159L))
+        assertEquals(40L * 1024 * 1024 to Long.MAX_VALUE, input.allowance(null to Long.MAX_VALUE))
+        assertFalse(input.toString().contains(input.digest))
+        input.close()
+        assertTrue(input.original.all { it == 0.toByte() } && input.parity.all { it == 0.toByte() })
+    }
+
+    @Test fun noDigestInferenceFromParityOrFilename() {
+        for (digest in listOf("", "0".repeat(64), "a".repeat(63), "f".repeat(65), "g".repeat(64)))
+            assertFalse(RecoveryInput(media, packets, digest).valid())
+        assertFalse(RecoveryInput(media, ByteArray(64), hash(media)).valid())
+        assertFalse(RecoveryInput(media, packets.copyOf(RecoveryInput.LIMIT + 1), hash(media)).valid())
+        val text = "<html>fixture</html>".toByteArray()
+        assertNull(RecoveryInput(text, packets, hash(text)).verifiedContainer(text))
+    }
+}

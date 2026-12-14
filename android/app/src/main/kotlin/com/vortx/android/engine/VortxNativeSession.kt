@@ -774,6 +774,10 @@ internal class VortxNativeSession private constructor(
     private var acknowledgedCheckpoint: NativeCheckpointRead? = null
     private val changes = MutableStateFlow(0L)
     val updates: StateFlow<Long> get() = changes
+    // A batch or QR session can install several add-ons. A roster, binding or viewer change
+    // retires that authority even if the same profile is selected again before the UI observes it.
+    private val addonViewerIdentity = MutableStateFlow(Any())
+    internal val addonViewer: StateFlow<Any> get() = addonViewerIdentity
     private val playlistRevisions = MutableStateFlow(0L)
     // Read-only receipt identity: profile changes, including an ABA, advance this epoch.
     // Same-profile peer merges may invalidate mutation/resource revisions without replacing it.
@@ -785,6 +789,7 @@ internal class VortxNativeSession private constructor(
     private fun enterCheckpointUncertainty() {
         if (checkpointUncertain) return
         checkpointUncertain = true
+        addonViewerIdentity.value = Any()
         retireXperienceObservations()
         signalPlaylistInvalidation()
     }
@@ -1076,6 +1081,10 @@ internal class VortxNativeSession private constructor(
             rawHostMerge?.fill(0); rawHostMerge = null; rawHostMergeActive = false
         }
     }
+    /** Only recheck an already admitted owner. Profile and registry invalidation advance revision. */
+    @Synchronized internal fun retainsPlaybackOwner(owner: VortxNativeOwner): Boolean =
+        !closed && !requiresRecovery() && owner.scope == scope && owner.revision == revision && isAccountCurrent()
+
     @Synchronized fun accepts(owner: VortxNativeOwner): Boolean = !closed && !requiresRecovery() && isAccountCurrent() && read().owner == owner
 
     private fun requireCompleteAccountExportRoute(genericReadAvailable: Boolean = false) {
@@ -1783,9 +1792,9 @@ internal class VortxNativeSession private constructor(
             } else replace() } finally { xperiencePreview?.close(); prospectiveHost?.fill(0); prospectiveRawHost?.fill(0) }
             check(isAccountCurrent()) { "Native account changed" }
             val rosterChanged = prior.getJSONObject("roster").toString() != state.getJSONObject("roster").toString()
-            val profileOrRegistryChanged = rosterChanged ||
-                prior.getJSONObject("nativeSync").getJSONObject("addons").toString() != state.getJSONObject("nativeSync").getJSONObject("addons").toString() ||
-                !NativeHostPreferences.equal(bindingSelections(prior), bindingSelections(state))
+            val bindingChanged = !NativeHostPreferences.equal(bindingSelections(prior), bindingSelections(state))
+            val profileOrRegistryChanged = rosterChanged || bindingChanged ||
+                prior.getJSONObject("nativeSync").getJSONObject("addons").toString() != state.getJSONObject("nativeSync").getJSONObject("addons").toString()
             val hostChanged = preferences.toString() != hostProfilePreferences.toString()
             val activeProfileChanged = state.getString("activeProfileId") != owner.profileID
             if (activeProfileChanged) { playlistReceiptProfileEpoch += 1; retireXperienceObservations() }
@@ -1803,7 +1812,7 @@ internal class VortxNativeSession private constructor(
             val ownerInvalidated = hostChanged || profileOrRegistryChanged || activeProfileChanged || actions.any {
                     it.getString("type") in setOf("patch_profile", "delete_profile", "install_addon", "remove_addon", "reorder_addons")
                 }
-            if (ownerInvalidated) invalidate()
+            if (ownerInvalidated) invalidate(resetAddonViewer = activeProfileChanged || rosterChanged || bindingChanged)
             // Full host merges are infrequent account-sync boundaries. Signal them without a
             // per-frame/per-resource full-family comparison; local playlist writes and profile
             // ownership changes signal only after the checkpoint and in-memory swap succeeded.
@@ -1829,7 +1838,8 @@ internal class VortxNativeSession private constructor(
             slots.keys().forEach { result.put(it, slots.getJSONObject(it).getJSONObject("activeBinding")) }
         }
     }
-    @Synchronized private fun invalidate() {
+    @Synchronized private fun invalidate(resetAddonViewer: Boolean = true) {
+        if (resetAddonViewer) addonViewerIdentity.value = Any()
         beforeOwnerChange()
         revision = nextRevision.incrementAndGet()
         slots.values.forEach { it.close() }; slots.clear()
@@ -1957,6 +1967,11 @@ internal class VortxNativeSession private constructor(
         slot.close()
     }
 
+    /** UI choices are ephemeral. Recheck the slot without serialising the native checkpoint on Main. */
+    @Synchronized internal fun retainsMetaTicket(owner: VortxNativeOwner, ticket: UUID): Boolean =
+        !closed && !requiresRecovery() && owner.revision == revision &&
+            slots["meta"]?.let { it.ticket == ticket && it.owner == owner } == true
+
     /** Parsing may occur off-lock; publication must still belong to the exact latest consumer load. */
     @Synchronized fun <T> publish(name: String, owner: VortxNativeOwner, pages: List<VortxResourceSnapshot>, action: () -> T): T =
         publish(name, owner, pages, null, action)
@@ -2028,15 +2043,19 @@ internal class VortxNativeSession private constructor(
 
     /** Source/metadata fanout has one publication lease, but one fresh native budget per provider. */
     suspend fun loadProviders(name: String, owner: VortxNativeOwner, legs: List<NativeProviderLeg>,
+                              remainingPeerMs: (() -> Long?)? = null,
                               onUpdate: suspend (NativeProviderUpdate, UUID) -> Unit) {
         val slot = begin(name, owner)
         var completed = false
         try {
-            collectNativeProviderBatch(legs, load = { leg ->
+            val observeRows = NativeStreamRows.enabled() &&
+                legs.count { it.request.resource == VortxResourceRequest.Resource.STREAM } in 1..32
+            collectNativeProviderBatch(legs, remainingPeerMs = remainingPeerMs, load = { leg ->
                 val bridge = bridge(name, slot)
                 try {
                     bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request, listOf(leg.addon),
-                        budgetMs = nativeProviderBudgetMs(leg.request.resource), maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES).also {
+                        budgetMs = nativeProviderBudgetMs(leg.request.resource), maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES,
+                        observeStreamRows = observeRows && NativeStreamRows.enabled()).also {
                         check(current(name, slot) && bridge.accepts(it)) { "Native request superseded" }
                     }
                 } finally { retire(slot, bridge) }

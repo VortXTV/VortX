@@ -18,6 +18,28 @@ enum DownloadState: String, Codable, Sendable {
     case failed
 }
 
+/// Display only. A resume token or suspended task may allow byte reuse. The server can still refuse.
+enum DownloadRetryAction: String {
+    case start = "Start", retry = "Retry", resume = "Resume", restart = "Restart"
+
+    static func forTransfer(state: DownloadState, bytesDone: Int64, canResume: Bool,
+                            external: Bool, held: Bool) -> Self? {
+        guard !held, state == .paused || state == .failed else { return nil }
+        if external { return .restart }
+        if canResume { return .resume }
+        if bytesDone > 0 { return .restart }
+        return state == .failed ? .retry : .start
+    }
+
+    var note: String? {
+        switch self {
+        case .restart: return String(localized: "Restart downloads the whole file again. Data charges may apply.")
+        case .resume: return String(localized: "Resume may download the whole file again.")
+        case .start, .retry: return nil
+        }
+    }
+}
+
 /// Exact unfinished local history eligible to open an indexed copy when connectivity is down.
 struct DownloadedContinueWatchingTarget: Equatable {
     let libraryID: String

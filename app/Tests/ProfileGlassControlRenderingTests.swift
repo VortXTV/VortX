@@ -60,6 +60,46 @@ enum ProfileGlassControlRenderingTests {
             }
         }
     }
+    // AppKit's detached cacheDisplay can return a fully transparent bitmap for a
+    // ScrollView. ImageRenderer draws the SwiftUI bar and backdrop. Measure the
+    // scroll layout independently because its native pixels can be omitted.
+    private static func renderShell<V: View>(_ view: V) -> NSBitmapImageRep {
+        let renderer = ImageRenderer(content: view.environment(\.colorScheme, .dark))
+        renderer.scale = 1
+        renderer.proposedSize = ProposedViewSize(width: 390, height: 844)
+        guard let image = renderer.cgImage else { preconditionFailure("compact shell render unavailable") }
+        return NSBitmapImageRep(cgImage: image)
+    }
+    private final class ShellLayout {
+        var viewport: CGFloat = -1
+        var reserved: CGFloat = -1
+        var menuHeight: CGFloat = -1
+        var content: CGFloat = -1
+    }
+    private static func screen(_ layout: ShellLayout) -> some View {
+        // Match the GeometryReader in measuredTabContent at the real call site.
+        GeometryReader { view in
+            let _ = layout.viewport = view.size.height
+            let _ = layout.reserved = view.safeAreaInsets.bottom
+            ScrollView {
+                Color.blue.frame(height: 1200).background {
+                    GeometryReader { content in
+                        let _ = layout.content = content.size.height
+                        Color.clear
+                    }
+                }
+            }
+            .background(Color(.sRGB, red: 1, green: 0, blue: 1).ignoresSafeArea(.container, edges: .bottom))
+        }
+    }
+    private static func measuredMenu(_ layout: ShellLayout) -> some View {
+        menu().background {
+            GeometryReader { bar in
+                let _ = layout.menuHeight = bar.size.height
+                Color.clear
+            }
+        }
+    }
     static func main() throws {
         _ = NSApplication.shared
         NSApplication.shared.setActivationPolicy(.prohibited)
@@ -105,27 +145,41 @@ enum ProfileGlassControlRenderingTests {
                              width: 180, height: 110), 90, 55)
         check(delta(blue, red) > 0.025, "production control face resolves the live profile accent")
 
+        let inset = ShellLayout()
         let shell = CinemaCompactNavigationShell {
-            ScrollView { Color.blue.frame(height: 1200) }
-                .background(Color.magenta.ignoresSafeArea(.container, edges: .bottom))
-        } navigation: { menu() }
+            screen(inset)
+        } navigation: { measuredMenu(inset) }
         .frame(width: 390, height: 844).background(Color.black)
-        let bitmap = render(shell, width: 390, height: 844)
+        let bitmap = renderShell(shell)
         let margin = rgb(bitmap, 4, 815)
         check(margin.redComponent > 0.85 && margin.blueComponent > 0.85,
               "outside floating pill remains the screen backdrop, not the black parent")
         check(bitmap.pixelsWide == 390 && bitmap.pixelsHigh == 844, "navigation inset preserves exact viewport")
+        check(margin.alphaComponent >= 0.98 && delta(margin, rgb(bitmap, 190, 815)) > 0.25,
+              "an opaque backdrop and the pill are both visible")
+        check(inset.menuHeight > 0 && inset.reserved == inset.menuHeight && inset.viewport + inset.reserved == 844,
+              "the compact screen reserves the measured navigation height")
         try bitmap.representation(using: .png, properties: [:])!
             .write(to: URL(fileURLWithPath: out + "/proposed-compact-shell.png"))
-        // Negative control models the previous sibling strip. Its black margin proves the pixel probe
-        // can distinguish the defect; it is explicitly not an extraction of shipping production code.
+        // Keep the screen, backdrop and bar identical. Only their layout changes.
+        let sibling = ShellLayout()
         let legacy = VStack(spacing: 0) {
-            ScrollView { Color.blue.frame(height: 1200) }.background(Color.magenta)
-            menu()
+            screen(sibling)
+            measuredMenu(sibling)
         }.frame(width: 390, height: 844).background(Color.black)
-        let legacyMargin = rgb(render(legacy, width: 390, height: 844), 4, 815)
+        let legacyBitmap = renderShell(legacy)
+        let legacyMargin = rgb(legacyBitmap, 4, 815)
         check(legacyMargin.redComponent < 0.2 && legacyMargin.blueComponent < 0.2,
               "negative sibling-strip control rejects black backing")
+        check(legacyMargin.alphaComponent >= 0.98 && legacyMargin.greenComponent < 0.2,
+              "a missing render cannot pass as the black sibling strip")
+        check(sibling.reserved == 0 && sibling.menuHeight == inset.menuHeight && sibling.viewport == inset.viewport,
+              "the old sibling strip has no bottom safe-area inset")
+        check(sibling.content == 1200 && inset.content == 1200, "both screens lay out the full scroll content")
+        try legacyBitmap.representation(using: .png, properties: [:])!
+            .write(to: URL(fileURLWithPath: out + "/legacy-compact-shell.png"))
+        print("Compact inset \(inset.reserved), sibling inset \(sibling.reserved), menu \(inset.menuHeight), viewport \(inset.viewport)")
+        print("Margin at (4,815) in sRGB: \(margin) versus \(legacyMargin)")
         print("PASS \(checks) offscreen macOS production control/palette checks; compact shell adopted=\(adopted); no device render")
     }
 }

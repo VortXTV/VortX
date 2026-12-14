@@ -49,7 +49,8 @@ NATIVE_BETA15_TAG = "v0.5.6-beta.15"
 NATIVE_058_BETA1_TAG = "v0.5.8-beta.1"
 NATIVE_058_BETA2_TAG = "v0.5.8-beta.2"
 NATIVE_058_TAGS = (NATIVE_058_BETA1_TAG, NATIVE_058_BETA2_TAG)
-NATIVE_058_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
+NATIVE_058_BETA1_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
+NATIVE_058_BETA2_ENGINE = "e398eb352b9396ae02e86557a9edd191d51065e9"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
     NATIVE_BETA12_TAG: ("v0.5.6-beta.12-candidate.3", "283", "beta12-candidate-preflight"),
@@ -274,6 +275,15 @@ BETA058_JNI_ADDED = {
 }
 BETA058_JNI_CLASSES = {**BETA12_JNI_CLASSES, **BETA058_JNI_ADDED}
 BETA058_JNI_SUBSET = {**BETA12_JNI_SUBSET, **BETA058_JNI_ADDED}
+# Build 304 adds three real repository mutations. Preserve the earlier class and subset counts.
+MUTATION_JNI_CLASS = "com.vortx.android.engine.NativeRepositoryMutationJniTest"
+BETA058_2_MUTATION_CASES = {
+    "saved poster keys follow live typed membership and retire on profile or parental change",
+    "TV series preview preserves a dismissed pause and existing watches with one exact undo",
+    "TV series cannot claim a standalone completed film with the same video key",
+}
+BETA058_2_JNI_CLASSES = {**BETA058_JNI_CLASSES, MUTATION_JNI_CLASS: 21}
+BETA058_2_JNI_SUBSET = {**BETA058_JNI_SUBSET, MUTATION_JNI_CLASS: 21}
 
 
 def require(ok, message):
@@ -434,8 +444,10 @@ def build_tag(tag):
 
 def expected_engine(tag):
     # Exact reviewed tag interpretation, never a caller-supplied/fallback engine pin.
-    if tag in NATIVE_058_TAGS:
-        return NATIVE_058_ENGINE
+    if tag == NATIVE_058_BETA1_TAG:
+        return NATIVE_058_BETA1_ENGINE
+    if tag == NATIVE_058_BETA2_TAG:
+        return NATIVE_058_BETA2_ENGINE
     if tag in NATIVE_TAGS:
         return NATIVE_BETA7_ENGINE
     if tag == "v0.5.6-beta.2":
@@ -448,8 +460,12 @@ def expected_engine(tag):
 
 def jni_tables(tag):
     """Exact hosted Android JNI roster for a protected tag: classes, real JNI subset, executed and real totals."""
-    classes, subset = ((BETA058_JNI_CLASSES, BETA058_JNI_SUBSET) if tag in NATIVE_058_TAGS
-                       else (BETA12_JNI_CLASSES, BETA12_JNI_SUBSET))
+    if tag == NATIVE_058_BETA2_TAG:
+        classes, subset = BETA058_2_JNI_CLASSES, BETA058_2_JNI_SUBSET
+    elif tag == NATIVE_058_BETA1_TAG:
+        classes, subset = BETA058_JNI_CLASSES, BETA058_JNI_SUBSET
+    else:
+        classes, subset = BETA12_JNI_CLASSES, BETA12_JNI_SUBSET
     return classes, subset, sum(classes.values()), sum(subset.values())
 
 
@@ -757,10 +773,11 @@ def protected_apple_gate(contents, pointer, tag, source):
 
 def protected_android_gate(contents, tag, source):
     reports = "reports/native-sync-host/"
+    toolchain = "nightly-2026-12-13" if tag == NATIVE_058_BETA2_TAG else "nightly-2026-07-19"
     host, accepted = (json.loads(contents[reports + name]) for name in ("host-jni.json", "host-jni-accepted.json"))
     require(host.get("schema") == 1 and host.get("appSource") == source and
             host.get("engineSource") == expected_engine(tag) and host.get("features") == "jni,server,resource-host" and
-            host.get("toolchain") == "nightly-2026-07-19" and host.get("hostTarget") == "x86_64-unknown-linux-gnu" and
+            host.get("toolchain") == toolchain and host.get("hostTarget") == "x86_64-unknown-linux-gnu" and
             all(accepted.get(key) == value for key, value in host.items()), "Android host JNI identity differs")
     library, source_inputs = sha(host["librarySha256"]), sha(host["sourceInputsSha256"])
     classes, subset, executed, real = jni_tables(tag)
@@ -788,6 +805,8 @@ def protected_android_gate(contents, tag, source):
                 not any(node.tag in ("failure", "error", "skipped", "disabled") for node in suite.iter()) and
                 isinstance(required, list) and len(set(required)) == len(required) == subset.get(class_name, 0) and
                 set(required) <= cases, "Android JUnit exact roster or real JNI subset differs")
+        if tag == NATIVE_058_BETA2_TAG and class_name == MUTATION_JNI_CLASS:
+            require(BETA058_2_MUTATION_CASES <= set(required), "Android Beta 2 mutation cases missing")
         observed[class_name] = len(required)
         xml_hashes[name] = hashlib.sha256(raw).hexdigest()
     require(accepted.get("junitXmlSha256") == xml_hashes, "Android original JUnit bytes differ")

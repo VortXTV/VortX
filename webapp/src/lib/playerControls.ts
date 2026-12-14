@@ -1,9 +1,36 @@
 import type Hls from "hls.js";
+import { animationScale } from "./animationScale";
+import type { LiveChannelLookup } from "./liveGuide";
 import { icon } from "./icons";
+import { sourceBadgeSummary } from "./sourceBadges";
+import type { SourceRowFacts } from "./streamRanking";
+import { chapterAt, createKeySeek } from "./playerSeek";
+import { resolveShoulder, type ControllerInputEvent } from "./gamepad";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
+import { normalSpeed, setRate, speedChoice, SPEEDS, type SpeedMemory } from "./playbackSpeed";
+import { onSessionAuthority } from "./vault";
+import { onProfilesChange } from "./profiles";
+import { savedMoments, type MomentSource } from "./savedMoments";
+import { viewerStorageChanged } from "./viewerLocal";
+import { captionEditor, captionRows, sample } from "./captionStyle";
+import { mountCaptions } from "./captionRenderer";
+import { captureLegacyTarget, hasRtl, repairLegacyCaptions } from "./legacyCaptions";
+import {
+  advanceAutoSkip,
+  autoSkipState,
+  cancelAutoSkip,
+  cancelAutoSkipLabel,
+  completeAutoSkip,
+  invalidatePendingAutoSkip,
+  isAutoSkipSuppressed,
+  skipButtonView,
+  type AutoSkipState,
+} from "./autoSkip";
 import { skipLabel } from "./skip";
+import { nearCredits } from "./nextEpisodeTiming";
+import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
 import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, nextTimeLabelMode, timeLabel } from "./playerTimeLabel";
@@ -30,7 +57,6 @@ import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, 
 // poisoned state so affected devices reset to sound-on; going forward the auto-mute is never persisted.
 const VOL_KEY = "vortx.web.player.volume.v2";
 const ASPECT_KEY = "vortx.web.player.aspect.v1";
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 // Aspect / zoom, mirroring the apps' "Aspect Ratio" panel (original / fill / stretch).
 const ASPECTS: Array<{ label: string; value: "contain" | "cover" | "fill" }> = [
   { label: "Fit", value: "contain" },
@@ -83,15 +109,38 @@ export interface SkipSegment {
 export interface PlayerControlsCtx {
   title: string;
   skipStep: number;
+  canSeek?: () => boolean;
+  onShowSources?: () => boolean;
+  speedMemory?: SpeedMemory;
+  live?: boolean;
+  liveChannel?: LiveChannelLookup;
+  animationSource?: () => Hls | null;
+  sourcePresentation?: () => SourceRowFacts | null;
+  momentSource?: MomentSource;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
   /** Show a Next Episode affordance (series with a following episode). */
   hasNextEpisode?: boolean;
   /** Play the next episode. */
   onNextEpisode?: () => void;
+  /** A single episode's automatic advance. A retired source has no authority. */
+  autoAdvance?: { status(): "ready" | "stay" | "requested" | null; stay(): void };
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
+  /** The play session's automatic skip memory (player.ts), so a source fallback keeps the segments the viewer
+   *  cancelled or that were skipped. Absent: these controls keep their own. */
+  autoSkipMemory?: { get(): AutoSkipState; set(state: AutoSkipState): void };
   onSelectSubtitle: (track: TextTrack | null) => void;
+  audioMenu?: () => { tracks: { label: string; active: boolean; choose: () => void }[]; reason: string };
+  subtitleMenu?: () => {
+    tracks: TextTrack[];
+    reason: string;
+    series?: { remember?: () => boolean; forget?: () => boolean };
+    matches?: ReadonlyMap<TextTrack, {
+      origin: string; local: boolean; language: string; forced: boolean; endSeconds: number | undefined;
+    }>;
+  };
+  onRemoveSubtitle?: (track: TextTrack) => boolean;
   /** The subtitle timing for the Timing group: the machine, its status line and the app file it times. */
   timing?: () => TimingSnapshot | null;
   /** Ask for a timing change from the Timing group or a tool; false when nothing changed. */
@@ -101,6 +150,13 @@ export interface PlayerControlsCtx {
 }
 
 export interface PlayerController {
+  gamepadTarget(): HTMLElement | null;
+  gamepad(event: ControllerInputEvent): boolean;
+  isPrompting(): boolean;
+  retireAnimation(): void;
+  holdKey(event: KeyboardEvent): boolean;
+  stepSpeed(direction: 1 | -1): boolean;
+  seekKey(event: KeyboardEvent, delta: number): boolean;
   /** Wire the Quality + Audio-track menus from an hls.js instance (call once it exists; null for direct). */
   setHls(hls: Hls | null): void;
   /** Rebuild the Subtitles menu from the video's current text tracks (call after tracks are added). */
@@ -115,8 +171,8 @@ export interface PlayerController {
    *  replaces the one showing and gets its own full time. */
   timingNotice(text: string): void;
   /** Close the innermost open player surface, as Escape does: the ear bar, else a Timing view inside the
-   *  Subtitles menu (back to its main list), else an open menu. False when none was open. For a key that is not
-   *  Escape, such as a TV remote's BACK. */
+   *  Subtitles menu (back to its main list), else an open menu, else a running automatic skip countdown (which
+   *  it cancels). False when none was open. For a key that is not Escape, such as a TV remote's BACK. */
   dismissSurface(): boolean;
   /** Update the Timing group's status line, and close a timing tool opened for a subtitle no longer showing. */
   setTimingStatus(text: string): void;
@@ -125,6 +181,8 @@ export interface PlayerController {
   /** Replace the intro/outro skip segments after mount (they are fetched off the click -> play gesture path
    *  so autoplay-with-sound isn't broken, then fed in here once resolved). */
   setSkipSegments(segments: SkipSegment[]): void;
+  /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
+  atEpisodeEnd(next: () => void): void;
   /** Remove listeners + timers. */
   dispose(): void;
 }
@@ -155,11 +213,12 @@ function fmt(sec: number): string {
   return (h ? `${h}:` : "") + `${mm}:${String(s).padStart(2, "0")}`;
 }
 
-function menuItems(rows: Array<{ label: string; value: string; active: boolean }>, action: string): string {
+function menuItems(rows: Array<{ label: string; value: string; active: boolean; detail?: string }>, action: string, disabled = false): string {
   return rows
     .map(
       (r) =>
-        `<button class="pl-menu-item${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}">${escapeHtml(r.label)}</button>`,
+        `<button class="pl-menu-item${r.detail ? " pl-menu-two" : ""}${r.active ? " is-active" : ""}" role="menuitemradio" aria-checked="${r.active}" data-action="${action}" data-value="${escapeHtml(r.value)}"${disabled ? " disabled" : ""}>${escapeHtml(r.label)}` +
+        (r.detail ? `<span class="pl-menu-detail">${escapeHtml(r.detail)}</span>` : "") + "</button>",
     )
     .join("");
 }
@@ -167,7 +226,10 @@ function menuItems(rows: Array<{ label: string; value: string; active: boolean }
 export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: PlayerControlsCtx): PlayerController {
   let hls: Hls | null = null;
   let hideTimer = 0;
-  let scrubbing = false;
+  let scrubPointer: number | null = null;
+  let previewTime: number | null = null;
+  let previewSource: string | undefined;
+  let disposed = false;
   let openMenu: "settings" | "subs" | null = null;
   let sleepTimer = 0;
   let sleepMins = 0;
@@ -181,6 +243,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stageRoot.className = "pl-stage";
   stageRoot.id = "pl-stage";
   stageRoot.innerHTML = `
+      <div class="pl-touch-volume" id="pl-touch-volume" aria-hidden="true" hidden></div>
       <div class="pl-spinner" id="pl-spinner" aria-hidden="true"></div>
       <div class="pl-toptint" aria-hidden="true"></div>
       <div class="pl-bottomtint" aria-hidden="true"></div>
@@ -188,12 +251,29 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-top">
         <button class="pl-icon pl-back" data-action="close-player" aria-label="Back" aria-keyshortcuts="Escape" title="Back (Escape)">${icon("chevron-left") || "‹"}<span>Back</span></button>
         <div class="pl-title" id="pl-title"></div>
+        ${ctx.liveChannel ? `
+          <button type="button" class="pl-icon pl-channel" id="pl-channel-previous" hidden>CH−</button>
+          <button type="button" class="pl-icon pl-channel" id="pl-channel-next" hidden>CH+</button>
+          <span id="pl-channel-preview" aria-hidden="true" hidden></span>` : ""}
       </div>
 
       <button class="pl-unmute" id="pl-unmute" hidden aria-label="Tap for sound">${icon("volume-x") || "🔇"}<span>Tap for sound</span></button>
 
+      <div class="pl-still" id="pl-still" role="dialog" aria-modal="true" aria-labelledby="pl-still-title" aria-describedby="pl-still-text" hidden>
+        <div class="pl-still-card">
+          <h2 class="pl-still-title" id="pl-still-title">Still watching?</h2>
+          <p class="pl-still-text" id="pl-still-text"></p>
+          <div class="pl-still-actions">
+            <button class="pl-still-stop" id="pl-still-stop" aria-label="Stop watching">Stop</button>
+            <button class="pl-still-go" id="pl-still-go" aria-label="Continue watching">${icon("play")}<span>Continue</span></button>
+          </div>
+        </div>
+      </div>
+
       <div class="pl-corner">
         <button class="pl-skipseg" id="pl-skipseg" hidden aria-keyshortcuts="S" title="Skip segment (S)"></button>
+        <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" aria-keyshortcuts="Escape" hidden>${icon("close")}</button>
+        ${ctx.autoAdvance ? '<button class="pl-stay" id="pl-stay" aria-label="Stay here, cancel the next episode" aria-keyshortcuts="Escape" hidden>Stay here</button>' : ""}
         ${ctx.hasNextEpisode ? `<button class="pl-next" id="pl-next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">${icon("fast-forward") || "⟳"}<span>Next Episode</span></button>` : ""}
       </div>
 
@@ -206,7 +286,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-bottom">
         <div class="pl-seek" id="pl-seek" role="slider" tabindex="0" aria-label="Seek" aria-keyshortcuts="ArrowLeft ArrowRight" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" title="Seek (Left/Right Arrow)">
           <div class="pl-seek-track"><div class="pl-seek-buffered" id="pl-buffered"></div><div class="pl-seek-played" id="pl-played"></div><div class="pl-seek-handle" id="pl-handle"></div></div>
-          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true">0:00</div>
+          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">0:00</div>
         </div>
         <div class="pl-bar">
           <button class="pl-icon" id="pl-play" aria-label="Play/pause" aria-keyshortcuts="Space K" title="Play/pause (Space/K)"></button>
@@ -231,6 +311,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
       <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
       <div class="pl-rate-pill" id="pl-rate" aria-hidden="true" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
+      <div id="pl-seek-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       <div id="pl-rate-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;
   host.appendChild(stageRoot);
@@ -240,11 +321,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;
+  const touchVolume = $("pl-touch-volume")!;
+  touchVolume.hidden = !getSettings().verticalSwipes;
+  const picture = (target: EventTarget | null) => target === stage || (target === touchVolume && !touchVolume.hidden);
+  // OK launches from a still-mounted button on TV. Start on a neutral surface so the next key
+  // reaches playback, while buttons and sliders keep their own keys when focused deliberately.
+  stage.tabIndex = -1;
+  stage.setAttribute("role", "group");
+  stage.setAttribute("aria-labelledby", "pl-title");
+  stage.setAttribute("aria-keyshortcuts", "H");
   const seek = $("pl-seek")!;
   const played = $("pl-played")!;
   const buffered = $("pl-buffered")!;
   const handle = $("pl-handle")!;
   const tip = $("pl-tip")!;
+  const seekStatus = $("pl-seek-status")!;
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
   const earBar = $("pl-earbar")!;
@@ -291,45 +382,104 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   $("pl-rew")!.addEventListener("click", () => (video.currentTime = Math.max(0, video.currentTime - ctx.skipStep)));
   $("pl-ff")!.addEventListener("click", () => (video.currentTime = Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep)));
 
-  // ---- seek (played + buffered + drag + hover tip) ----
-  const pctFromEvent = (clientX: number) => {
-    const r = seek.getBoundingClientRect();
-    return Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+  // ---- seek (preview locally, commit only on release) ----
+  const canSeek = () => !disposed && stage.isConnected && video.isConnected !== false && !document.hidden && !openMenu &&
+    (previewTime === null || previewSource === video.src) &&
+    earBar.hidden && $("pl-still")?.hidden !== false && (ctx.canSeek?.() ?? true);
+  const pointerTime = (clientX: number) => {
+    const { width, left } = seek.getBoundingClientRect();
+    const fraction = (clientX - left) / width;
+    const d = video.duration;
+    return width > 0 && Number.isFinite(fraction) && Number.isFinite(d) && d > 0
+      ? Math.min(1, Math.max(0, fraction)) * d : null;
   };
   const renderProgress = () => {
     const d = video.duration;
-    if (!isFinite(d) || d <= 0) return;
-    played.style.width = `${(video.currentTime / d) * 100}%`;
-    handle.style.left = `${(video.currentTime / d) * 100}%`;
+    if (!isFinite(d) || d <= 0) {
+      played.style.width = handle.style.left = buffered.style.width = "0%";
+      seek.setAttribute("aria-valuemax", "0");
+      seek.setAttribute("aria-valuenow", "0");
+      seek.removeAttribute("aria-valuetext");
+      return;
+    }
+    const time = previewTime ?? video.currentTime;
+    played.style.width = `${(time / d) * 100}%`;
+    handle.style.left = played.style.width;
     let end = 0;
     for (let i = 0; i < video.buffered.length; i++) {
       if (video.buffered.start(i) <= video.currentTime) end = Math.max(end, video.buffered.end(i));
     }
     buffered.style.width = `${(end / d) * 100}%`;
     seek.setAttribute("aria-valuemax", String(Math.floor(d)));
-    seek.setAttribute("aria-valuenow", String(Math.floor(video.currentTime)));
-    seek.setAttribute("aria-valuetext", fmt(video.currentTime));
+    seek.setAttribute("aria-valuenow", String(Math.floor(time)));
+    seek.setAttribute("aria-valuetext", previewTime === null ? fmt(time) : `Preview ${tip.textContent}`);
   };
-  const seekTo = (clientX: number) => {
-    const d = video.duration;
-    if (isFinite(d) && d > 0) video.currentTime = pctFromEvent(clientX) * d;
+  const showTip = (time: number) => {
+    const segment = skipSegments.find(s => time >= s.start && time < s.end);
+    const label = chapterAt(video, time) || (segment ? skipLabel(segment.kind).replace(/^Skip /, "") : "");
+    const fraction = time / video.duration;
+    setText(tip, label ? `${fmt(time)} · ${label}` : fmt(time));
+    tip.style.left = `${fraction * 100}%`;
+    tip.style.transform = `translateX(-${fraction * 100}%)`;
   };
+  const preview = (time: number | null) => {
+    if (previewTime === null && time !== null) previewSource = video.src;
+    previewTime = time;
+    if (time !== null) {
+      window.clearTimeout(hideTimer);
+      showTip(time);
+    } else {
+      previewSource = undefined;
+      setText(tip, fmt(video.currentTime));
+      if (!disposed) show();
+    }
+    setText(seekStatus, time !== null && document.activeElement !== seek ? `Preview ${tip.textContent}` : "");
+    tip.style.opacity = time === null ? "" : "1";
+    renderProgress();
+  };
+  const keys = createKeySeek(video, () => scrubPointer === null && canSeek(), preview);
+  function cancelSeek(): boolean {
+    if (scrubPointer === null) return keys.cancel();
+    const pointer = scrubPointer;
+    scrubPointer = null;
+    if (seek.hasPointerCapture?.(pointer)) seek.releasePointerCapture(pointer);
+    preview(null);
+    return true;
+  }
   seek.addEventListener("pointerdown", (e) => {
-    scrubbing = true;
-    seek.setPointerCapture(e.pointerId);
-    seekTo(e.clientX);
+    if (e.button !== 0 || e.isPrimary === false || scrubPointer !== null || !canSeek()) return;
+    const time = pointerTime(e.clientX);
+    if (time === null) return;
+    keys.cancel();
+    try { seek.setPointerCapture(e.pointerId); } catch { return; }
+    scrubPointer = e.pointerId;
+    preview(time);
   });
   seek.addEventListener("pointermove", (e) => {
-    const d = video.duration;
-    if (isFinite(d) && d > 0) {
-      tip.textContent = fmt(pctFromEvent(e.clientX) * d);
-      tip.style.left = `${pctFromEvent(e.clientX) * 100}%`;
-    }
-    if (scrubbing) seekTo(e.clientX);
+    if (scrubPointer !== null && e.pointerId !== scrubPointer) return;
+    const time = pointerTime(e.clientX);
+    if (time === null || !canSeek()) { cancelSeek(); return; }
+    if (scrubPointer !== null) preview(time);
+    else if (previewTime === null) showTip(time);
   });
-  const endScrub = () => (scrubbing = false);
-  seek.addEventListener("pointerup", endScrub);
-  seek.addEventListener("pointercancel", endScrub);
+  seek.addEventListener("pointerup", (e) => {
+    if (e.pointerId !== scrubPointer) return;
+    const time = pointerTime(e.clientX);
+    scrubPointer = null;
+    if (time !== null && canSeek() && seek.hasPointerCapture?.(e.pointerId) !== false) video.currentTime = time;
+    preview(null);
+  });
+  const lost = (e: PointerEvent) => { if (e.pointerId === scrubPointer) cancelSeek(); };
+  seek.addEventListener("pointercancel", lost);
+  seek.addEventListener("lostpointercapture", lost);
+  const outsideSeek = (e: Event) => { if (!seek.contains(e.target as Node)) cancelSeek(); };
+  stage.addEventListener("click", outsideSeek, true);
+  document.addEventListener("focusin", outsideSeek);
+  window.addEventListener?.("blur", cancelSeek);
+  window.addEventListener?.("pagehide", cancelSeek);
+  document.addEventListener("visibilitychange", cancelSeek);
+  const cancelSeekEvents = ["emptied", "seeking", "ended", "loadstart", "durationchange"];
+  for (const event of cancelSeekEvents) video.addEventListener(event, cancelSeek);
 
   // ---- volume ----
   const volSlider = $<HTMLInputElement>("pl-vol")!;
@@ -412,7 +562,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   timeLabelEl.addEventListener("click", () => {
     updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   });
-  const offSettings = onSettingsChange(() => {
+  const captions = captionEditor();
+  const renderer = mountCaptions(video, stage, captions, () => {
+    if (openMenu === "subs") buildSubsMenu();
+  });
+  const offSettings = onSettingsChange((settings) => {
+    if (!settings.verticalSwipes && !touchVolume.hidden) endHold();
+    touchVolume.hidden = !settings.verticalSwipes;
+    renderer.refresh();
     renderTime();
     renderClock();
     scheduleClockTick();
@@ -433,30 +590,193 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- next episode ----
   $("pl-next")?.addEventListener("click", () => ctx.onNextEpisode?.());
+  const stayBtn = $("pl-stay");
+  const backBtn = stage.querySelector<HTMLElement>(".pl-back");
+  let backConsumed = false;
+  const renderStay = () => {
+    if (!stayBtn || disposed) return;
+    const t = video.currentTime;
+    const visible = !video.ended && (nearCredits(t, video.duration) ||
+      skipSegments.some(s => s.kind === "credits" && t >= s.start && t < s.end)) &&
+      ctx.autoAdvance?.status() === "ready";
+    if (!stayBtn.hidden === visible) return;
+    stayBtn.hidden = !visible;
+    skipCorner?.classList.toggle("up-next", visible);
+  };
+  const dismissUpcoming = (action: "back" | "stay"): boolean => {
+    if (disposed || !stayBtn || stayBtn.hidden || stillWatching.isPrompting() || ctx.autoAdvance?.status() !== "ready") return false;
+    const focused = [stayBtn, backBtn, skipCancel].some(button => button === document.activeElement);
+    // Short episodes can offer Stay during an intro, recap or preview. Back cancels that countdown
+    // first. A direct Stay press always cancels the advance, and also keeps credits playing.
+    const cancelledSkip = action === "back" && activeSeg?.kind !== "credits" && cancelCountdown();
+    if (!cancelledSkip) {
+      ctx.autoAdvance.stay();
+      renderSkip();
+    }
+    if (focused) stage.focus({ preventScroll: true });
+    return true;
+  };
+  // A final-second press can start before ended and release after it. A keyboard or remote can also click directly.
+  stayBtn?.addEventListener("pointerdown", (e) => {
+    if (e.isPrimary && e.button === 0 && dismissUpcoming("stay")) e.preventDefault();
+  });
+  const stayKey = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.isComposing || e.repeat || (e.key !== " " && e.key !== "Enter")) return;
+    if (dismissUpcoming(e.currentTarget === stayBtn ? "stay" : "back")) e.preventDefault();
+  };
+  stayBtn?.addEventListener("keydown", stayKey);
+  stayBtn?.addEventListener("click", () => dismissUpcoming("stay"));
+  backBtn?.addEventListener("keydown", stayKey);
+  backBtn?.addEventListener("pointerdown", (e) => {
+    backConsumed = e.isPrimary && e.button === 0 && dismissUpcoming("back");
+    if (backConsumed) e.preventDefault();
+  });
+  backBtn?.addEventListener("click", (e) => {
+    if ((backConsumed && e.detail > 0) || dismissUpcoming("back")) e.stopPropagation();
+    backConsumed = false;
+  });
 
   // ---- skip intro / outro ----
-  // The button is shown only while playback is inside a known segment; clicking it jumps past the segment.
+  // The button is shown only while playback is inside a known segment; clicking it jumps past the segment. With
+  // automatic skip on (Settings > Playback), it counts down through real playback only and then skips by itself;
+  // the cancel button beside it, Escape or the TV remote's Back stops that for this segment (autoSkip.ts, the apps'
+  // countdown policy). The memory lives with the play session, so a source fallback keeps it; a countdown that was
+  // running starts again on the new source.
   const skipBtn = $("pl-skipseg");
+  const skipCancel = $("pl-skipseg-cancel");
+  const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let activeSeg: SkipSegment | null = null;
+  let skipDisposed = false;
+  let autoSkip = invalidatePendingAutoSkip(ctx.autoSkipMemory?.get() ?? autoSkipState(ctx.title), null);
+  const keepAutoSkip = (next: AutoSkipState): void => {
+    autoSkip = next;
+    if (!skipDisposed) ctx.autoSkipMemory?.set(next);
+  };
+  let shownSkip = "";
+  const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
+    renderStay();
     if (!skipBtn) return;
     const t = video.currentTime;
-    const seg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
-    if (seg === activeSeg) return;
-    activeSeg = seg;
-    if (seg) {
-      skipBtn.textContent = skipLabel(seg.kind);
-      skipBtn.setAttribute("aria-label", `${skipLabel(seg.kind)} (S)`);
-      skipBtn.title = `${skipLabel(seg.kind)} (S)`;
-      skipBtn.hidden = false;
-    } else {
-      skipBtn.hidden = true;
+    activeSeg = skipSegments.find((s) => t >= s.start && t < s.end - 0.5) ?? null;
+    const step = advanceAutoSkip(autoSkip, {
+      mediaId: ctx.title,
+      segment: activeSeg,
+      position: t,
+      duration: video.duration,
+      playbackActive: playbackActive(),
+      // Follow the actual segment on screen, but never auto-seek underneath the preview.
+      delaySeconds: previewTime !== null || (activeSeg?.kind === "credits" && ctx.autoAdvance?.status() === "stay")
+        ? 0 : getSettings().autoSkipDelaySeconds,
+    });
+    keepAutoSkip(step.state);
+    if (step.decision.kind === "skip") {
+      video.currentTime = step.decision.targetSeconds;
+      activeSeg = null;
     }
+    const view = activeSeg
+      ? skipButtonView(activeSeg, skipLabel(activeSeg.kind), step.decision, isAutoSkipSuppressed(autoSkip, activeSeg))
+      : skipButtonView(null, "", step.decision, false);
+    const shown = JSON.stringify(view);
+    if (shown === shownSkip) return;
+    shownSkip = shown;
+    skipBtn.hidden = view.hidden;
+    if (!view.hidden) {
+      skipBtn.textContent = view.text;
+      skipBtn.setAttribute("aria-label", view.ariaLabel);
+      skipBtn.title = view.ariaLabel;
+    }
+    if (skipCancel) {
+      skipCancel.hidden = !view.cancel;
+      if (view.cancel && activeSeg) {
+        skipCancel.setAttribute("aria-label", cancelAutoSkipLabel(activeSeg));
+        skipCancel.title = cancelAutoSkipLabel(activeSeg);
+      }
+    }
+    // A running countdown keeps its corner on screen while the rest of the chrome hides, so a skip never comes
+    // unannounced. A class, not :has(), which the browsers in older TVs drop.
+    skipCorner?.classList.toggle("counting", view.cancel);
+  };
+  /** Cancel a running countdown for the segment playback is in. False when none is running. */
+  const cancelCountdown = (): boolean => {
+    if (!activeSeg || !skipCancel || skipCancel.hidden) return false;
+    const hadFocus = document.activeElement === skipCancel;
+    keepAutoSkip(cancelAutoSkip(autoSkip, activeSeg));
+    renderSkip();
+    if (hadFocus) $("pl-play")?.focus();
+    return true;
   };
   skipBtn?.addEventListener("click", () => {
-    if (activeSeg) video.currentTime = activeSeg.end;
+    if (activeSeg) {
+      keepAutoSkip(completeAutoSkip(autoSkip, activeSeg));
+      video.currentTime = activeSeg.end;
+    }
     renderSkip();
   });
+  skipCancel?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    cancelCountdown();
+  });
+  // A seek the viewer makes starts any countdown again from where playback lands.
+  video.addEventListener("seeking", () => {
+    keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
+  });
+
+  // ---- still watching? ----
+  // The guard (stillWatching.ts) decides; this block only draws its dialog and feeds it presses and the idle poll.
+  const stillDialog = $("pl-still");
+  const stillGo = $<HTMLButtonElement>("pl-still-go");
+  const stillWatching = createStillWatchingGuard({
+    settings: () => ({ enabled: getSettings().stillWatchingPrompt, afterEpisodes: getSettings().stillWatchingAfterEpisodes }),
+    now: () => Date.now(),
+    isPlaying: playbackActive,
+    pause: () => video.pause(),
+    resume: () => void video.play().catch(() => undefined),
+    show: (reason) => {
+      endHold();
+      cancelSeek();
+      const text = $("pl-still-text");
+      if (text) setText(text, STILL_WATCHING_COPY[reason]);
+      if (stillDialog) stillDialog.hidden = false;
+      stillGo?.focus();
+    },
+    hide: () => {
+      if (stillDialog) stillDialog.hidden = true;
+    },
+    leave: () => {
+      if (stayBtn) stayBtn.hidden = true; // Stop watching always exits, even during the credits.
+      host.querySelector<HTMLElement>(".pl-back")?.click();
+    },
+  });
+  const noteStillHere = () => stillWatching.noteInteraction();
+  host.addEventListener("pointerdown", noteStillHere);
+  document.addEventListener("keydown", noteStillHere);
+  // One chained timeout, the same timer idiom as the rest of the controls; dispose stops the chain.
+  let stillPoll = 0;
+  const pollStillWatching = () => {
+    stillWatching.tick();
+    stillPoll = window.setTimeout(pollStillWatching, STILL_WATCHING_POLL_MS);
+  };
+  stillPoll = window.setTimeout(pollStillWatching, STILL_WATCHING_POLL_MS);
+  $("pl-still-go")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!disposed) stillWatching.continueWatching();
+  });
+  $("pl-still-stop")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!disposed) stillWatching.stop();
+  });
+  // The dialog keeps focus on its two buttons: arrows and Tab move between Stop and Continue (keyboards and TV
+  // remotes alike), and a click on the scrim neither moves focus nor reaches the picture's tap to pause.
+  stillDialog?.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Tab") return;
+    e.preventDefault();
+    (document.activeElement === stillGo ? $("pl-still-stop") : stillGo)?.focus();
+  });
+  stillDialog?.addEventListener("pointerdown", (e) => {
+    if (e.target === stillDialog) e.preventDefault();
+  });
+  stillDialog?.addEventListener("click", (e) => e.stopPropagation());
 
   // ---- tap-to-unmute pill (D6 autoplay) ----
   const unmuteBtn = $("pl-unmute");
@@ -472,14 +792,65 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
 
   // ---- menus ----
+  const moments = ctx.momentSource && !ctx.live ? savedMoments(video, ctx.momentSource) : null;
+  let shownMoments: ReturnType<NonNullable<typeof moments>> = null;
+  let momentNotice = "";
   const closeMenus = () => {
     settingsMenu.hidden = true;
+    settingsMenu.querySelector(".pl-moments")?.remove();
+    shownMoments = null;
+    momentNotice = "";
     subsMenu.hidden = true;
     openMenu = null;
     timing.menuClosed();
   };
+  let audioChoices: (() => void)[] = [];
+  let subtitleChoices: TextTrack[] = [];
+  let seriesButtons: { remember?: () => boolean; forget?: () => boolean } | undefined;
+  const explanation = (reason?: string) => reason ? `<div class="pl-menu-empty">${escapeHtml(reason)}</div>` : "";
+  // Remove only this read-only section. Rebuilding the menu would detach the focused TV control.
+  let sourceRetired = false;
+  const scaling = ctx.animationSource && !ctx.live ? animationScale(host, video,
+    () => !disposed && !sourceRetired && getSettings().performance !== "reduced" &&
+      ctx.animationSource?.() === hls ? hls : null,
+    notice => {
+      if (disposed) return;
+      if (openMenu === "settings" && settingsMenu.querySelector('[data-action="player-animation"]')) buildSettingsMenu();
+      if (notice) {
+        flash(notice);
+        rateStatus.textContent = notice;
+      }
+    }) : null;
+  const allowScaling = (source: SourceRowFacts | null | false | undefined) => !!source &&
+    !source.pills.some(p => /HDR|^DV$/i.test(p)) && !!scaling?.available() && speed.current();
+  const checkSource = () => {
+    scaling?.retire();
+    const section = settingsMenu.querySelector(".pl-source-details");
+    if (!section || ctx.sourcePresentation?.()) return;
+    sourceRetired = true;
+    section.remove();
+  };
+  window.addEventListener?.("vortx:addons-changed", checkSource);
+  window.addEventListener?.("vortx:profile-changed", checkSource);
   const buildSettingsMenu = () => {
+    const focused = focusedItem(settingsMenu);
     const sections: string[] = [];
+    const source = !sourceRetired && ctx.sourcePresentation?.();
+    if (source) {
+      sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
+        <div class="sb-sample">${sourceBadgeSummary(getSettings(), source)}</div></div>`);
+    }
+    shownMoments = moments?.() ?? null;
+    if (shownMoments) {
+      const entries = shownMoments.times.map(ms => {
+        const label = fmt(ms / 1000) + (ms % 1000 ? "." + String(ms % 1000).padStart(3, "0") : "");
+        return `<button class="pl-menu-item" role="menuitem" data-action="player-moment-seek" data-value="${ms}">Go to ${label}</button>
+          <button class="pl-menu-item" role="menuitem" data-action="player-moment-remove" data-value="${ms}">Remove ${label}</button>`;
+      });
+      sections.push(`<div class="pl-moments"><div class="pl-menu-h">Saved moments · This device</div>
+        <button class="pl-menu-item" role="menuitem" data-action="player-moment-add">Save moment</button>
+        <div role="status">${explanation(momentNotice)}</div>${entries.join("")}</div>`);
+    }
     // Quality (hls levels). -1 == Auto. levels[].height gives the resolution.
     const levels = (hls?.levels ?? []) as Array<{ height?: number; bitrate?: number }>;
     if (levels.length > 1) {
@@ -493,17 +864,34 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       );
       sections.push(`<div class="pl-menu-h">Quality</div>${menuItems(rows, "player-quality")}`);
     }
-    // Audio tracks (hls). Only when there's a real choice.
-    const audio = (hls?.audioTracks ?? []) as Array<{ name?: string; lang?: string }>;
-    if (audio.length > 1 && hls) {
-      const curA = hls.audioTrack;
-      const rows = audio.map((a, i) => ({ label: a.name || a.lang || `Audio ${i + 1}`, value: String(i), active: curA === i }));
-      sections.push(`<div class="pl-menu-h">Audio</div>${menuItems(rows, "player-audio")}`);
+    const audio = ctx.audioMenu?.();
+    if (audio) {
+      audioChoices = audio.tracks.map(track => track.choose);
+      const rows = audio.tracks.map(({ label, active }, i) => ({ label, active, value: String(i) }));
+      sections.push(`<div class="pl-menu-h">Audio</div>${explanation(audio.reason)}${menuItems(rows, "player-audio")}`);
     }
-    // Speed (always available).
-    const rate = video.playbackRate || 1;
-    const speedRows = SPEEDS.map((s) => ({ label: s === 1 ? "Normal" : `${s}x`, value: String(s), active: Math.abs(s - rate) < 0.01 }));
-    sections.push(`<div class="pl-menu-h">Speed</div>${menuItems(speedRows, "player-speed")}`);
+    const rate = video.playbackRate;
+    const current = speedCurrent();
+    const enabled = current && onDemand();
+    const speedRows = SPEEDS.map(s => ({ label: s === 1 ? "Normal" : `${s}x`, value: String(s), active: s === rate }));
+    const control = (value: string, label: string, disabled: boolean, checked?: boolean) =>
+      `<button type="button" class="pl-menu-item" data-action="player-speed" data-value="${value}"
+        ${checked === undefined ? 'role="menuitem"' : `role="menuitemcheckbox" aria-checked="${checked}"`}${disabled ? " disabled" : ""}>${label}</button>`;
+    const remember = current && speed.remembered();
+    const note = !current ? "Reopen playback to change speed." : !enabled ? "Speed requires on-demand video." : speedNote;
+    sections.push(`<div class="pl-menu-h">Speed · ${rateText()}</div>${explanation(note)}
+      ${control("slower", "Slower by 0.05×", !enabled || rate <= 0.5)}
+      ${control("faster", "Faster by 0.05×", !enabled || rate >= 2)}
+      ${control("remember", "Remember speed on this device · " + (remember ? "On" : "Off"),
+        !current || !speed.canSave() || (!remember && (!enabled || !normalSpeed(rate) || holdUnrestored)), remember)}
+      ${control("reset", "Reset to 1× and forget", !current || (!enabled && !remember))}
+      ${menuItems(speedRows, "player-speed", !enabled)}`);
+    if (scaling && (scaling.active() || allowScaling(source))) {
+      sections.push(`<div class="pl-menu-h">Picture</div>
+        <button type="button" class="pl-menu-item" data-action="player-animation" role="menuitemcheckbox"
+          aria-checked="${scaling.active()}">Animation upscaling · ${scaling.active() ? "On" : "Off"}</button>
+        ${explanation("For this source only. Returns to normal for subtitles, seeking or slow playback.")}`);
+    }
     // Aspect ratio / zoom (object-fit), mirroring the apps' Aspect Ratio panel.
     const fit = video.style.objectFit || "contain";
     const aspectRows = ASPECTS.map((a) => ({ label: a.label, value: a.value, active: fit === a.value }));
@@ -512,6 +900,28 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const sleepRows = SLEEPS.map((s) => ({ label: s.label, value: String(s.mins), active: sleepMins === s.mins }));
     sections.push(`<div class="pl-menu-h">Sleep Timer</div>${menuItems(sleepRows, "player-sleep")}`);
     settingsMenu.innerHTML = sections.join("");
+    if (focused?.action === "player-speed" && ((focused.value === "faster" && rate >= 2) ||
+      (focused.value === "slower" && rate <= 0.5))) focused.value = String(rate);
+    refocus(settingsMenu, focused);
+    if (focused?.action === "player-animation" && !settingsMenu.contains(document.activeElement)) $("pl-settings-btn")?.focus();
+  };
+  // The Timing snapshot identifies an app file. Only its exact, sole showing track is editable.
+  let repair: ReturnType<typeof repairLegacyCaptions> = null;
+  let repairTarget: ReturnType<typeof captureLegacyTarget> = null;
+  let repairRetired = false;
+  const clearRepair = () => { repair?.restore(); repair = null; };
+  const timingSnapshot = (): TimingSnapshot | null => {
+    const snapshot = ctx.timing?.() ?? null;
+    const active = snapshot?.active;
+    if (!snapshot || !active?.track) { clearRepair(); return snapshot; }
+    const showing = Array.from(video.textTracks).filter(t =>
+      t.mode === "showing" && ["captions", "subtitles", "forced"].includes(t.kind));
+    if (disposed || showing.length !== 1 || showing[0] !== active.track || !(ctx.canSeek?.() ?? true)) {
+      clearRepair();
+      return { ...snapshot, active: null };
+    }
+    if (repair && (repair.target.track !== active.track || !repair.target.current())) clearRepair();
+    return repair ? { ...snapshot, active: { ...active, cues: repair.cues } } : snapshot;
   };
   const buildSubsMenu = () => {
     const focused = focusedItem(subsMenu);
@@ -521,28 +931,72 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (!timing.afterRender()) refocus(subsMenu, focused);
       return;
     }
-    const tracks = Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
+    const selection = ctx.subtitleMenu?.();
+    const tracks = selection?.tracks ?? Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
+    // A slower file can insert ahead of the focused row. Follow the track, never the old slot.
+    if (focused && (focused.action === "player-subtitle" || focused.action === "player-subtitle-remove")) {
+      const next = tracks.indexOf(subtitleChoices[Number(focused.value)]);
+      focused.value = String(next);
+      if (next < 0) focused.action = "player-subtitle";
+    }
+    subtitleChoices = tracks;
+    seriesButtons = selection?.series;
+    const series = (seriesButtons?.remember
+      ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-remember">Remember this subtitle for this series<span class="pl-menu-detail">On this device. Uses your preferences if unavailable.</span></button>'
+      : "") + (seriesButtons?.forget
+      ? '<button class="pl-menu-item" role="menuitem" data-action="player-series-forget">Forget series subtitle</button>' : "");
     const anyShowing = tracks.some((t) => t.mode === "showing");
-    const rows = [{ label: "Off", value: "-1", active: !anyShowing }].concat(
-      tracks.map((t, i) => ({ label: t.label || (t.language || `Track ${i + 1}`).toUpperCase(), value: String(i), active: t.mode === "showing" })),
-    );
-    // In-player subtitle style (size + background), mirroring the apps' Subtitle Settings panel. These map
-    // to the global subtitle settings, applied live to the video's cues via CSS vars.
-    const s = getSettings();
+    const rows = menuItems([{ label: "Off", value: "-1", active: !anyShowing }], "player-subtitle") +
+      tracks.map((track, i) => {
+        const match = selection?.matches?.get(track);
+        const name = track.label || (track.language || `Track ${i + 1}`).toUpperCase();
+        const label = track.label && tracks.some(t => t !== track && t.label === track.label) ? `${name} (${i + 1})` : name;
+        const detail: string[] = [];
+        if (match) {
+          const language = (match.language ?? track.language)?.toUpperCase();
+          detail.push(match.origin, language && language !== "UND" ? language : "Language unknown");
+          if (match.forced) detail.push("Forced");
+          if (match.endSeconds !== undefined) {
+            detail.push("Original end " + fmt(match.endSeconds));
+            if (!ctx.live && Number.isFinite(video.duration) && video.duration > 0) {
+              detail.push((match.endSeconds > video.duration ? "past video end " : "video end ") + fmt(video.duration));
+            }
+          } else detail.push("Browser timing");
+        }
+        const remove = match?.local && ctx.onRemoveSubtitle
+          ? `<button type="button" class="pl-menu-item" role="menuitem" data-action="player-subtitle-remove" data-value="${i}" aria-label="Remove ${escapeHtml(label)} from this playback">Remove from this playback</button>`
+          : "";
+        return menuItems([{ label, value: String(i), active: track.mode === "showing", detail: detail.join(" · ") }], "player-subtitle") + remove;
+      }).join("");
+    const active = timingSnapshot()?.active;
+    repairTarget = !repairRetired && active?.track && (repair || hasRtl(active.cues))
+      ? repair?.target ?? captureLegacyTarget(active.track) : null;
+    const legacy = repairTarget ? `<button type="button" class="pl-menu-item" data-action="player-legacy-rtl"
+      role="menuitemcheckbox" aria-checked="${!!repair}">Repair reversed Arabic or Hebrew · ${repair ? "On" : "Off"}
+      <span class="pl-menu-detail">This track only. Switch off to restore the original text.</span></button>` : "";
+    const s = captions.look();
     const sizeRows = SUB_SIZES.map((z) => ({ label: z.label, value: String(z.scale), active: Math.abs(s.subtitleScale - z.scale) < 0.05 }));
+    const background = s.backing === "auto" ? s.subtitleEdge !== "outline" : s.backing !== "0";
     const bgRows = [
-      { label: "On", value: "box", active: s.subtitleEdge === "box" },
-      { label: "Off", value: "outline", active: s.subtitleEdge !== "box" },
+      { label: "On", value: "box", active: background },
+      { label: "Off", value: "outline", active: !background },
     ];
     // "Add subtitle file" ends the subtitle list, whether or not this source has subtitles.
     const addFile = ctx.onSubtitleFile
       ? `<button class="pl-menu-item" role="menuitem" data-action="player-subtitle-file">${escapeHtml(TIMING_COPY.R_ADD_FILE)}</button>`
       : "";
     subsMenu.innerHTML =
-      `<div class="pl-menu-h">Subtitles</div>${tracks.length ? menuItems(rows, "player-subtitle") : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
-      timing.groupMarkup(anyShowing) +
+      `<div class="pl-menu-h">Subtitles</div>${explanation(selection?.reason)}${series}${rows}${tracks.length ? "" : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
+      legacy + timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
-      `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}`;
+      `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}` +
+      `<div class="pl-menu-h">Subtitle style</div>${sample(s)}<p class="caption-note">${renderer.status() ||
+        "Horizontal web text. Your browser may override styling."} These styles stay on this device for this profile.</p>` +
+      captionRows(captions, (label, buttons) => `<div class="pl-menu-h">${label}</div>${buttons}`, !renderer.status());
+    if (!captions.current()) {
+      subsMenu.querySelectorAll<HTMLButtonElement>('[data-action="player-subsize"],[data-action="player-subbg"]')
+        .forEach(button => { button.disabled = true; });
+    }
     if (!timing.afterRender()) refocus(subsMenu, focused);
   };
   // The subtitle Timing group and its tools: drawn in the Subtitles menu, plus the ear bar of their own.
@@ -550,7 +1004,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video,
     menu: subsMenu,
     earBar,
-    snapshot: () => ctx.timing?.() ?? null,
+    snapshot: timingSnapshot,
     act: (action) => ctx.onTimingAction?.(action) ?? false,
     notice: (text) => showTimingNotice(text),
     renderMenu: () => {
@@ -559,21 +1013,42 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     closeMenus: () => closeMenus(),
     restoreFocus: () => $("pl-subs-btn")?.focus(),
   });
+  const trackChanged = () => {
+    if (disposed || (!repair && openMenu !== "subs")) return;
+    timing.sync();
+    if (openMenu === "subs") buildSubsMenu();
+  };
+  const retireRepair = () => {
+    repairRetired = true;
+    repairTarget = null;
+    clearRepair();
+    trackChanged();
+  };
+  const offRepair = onSessionAuthority(retireRepair);
+  window.addEventListener?.("vortx:profile-changed", retireRepair);
+  window.addEventListener?.("vortx:addons-changed", trackChanged);
+  video.textTracks?.addEventListener?.("change", trackChanged);
+  video.textTracks?.addEventListener?.("removetrack", trackChanged);
   $("pl-settings-btn")!.addEventListener("click", () => {
+    endHold();
     const show = openMenu !== "settings";
     timing.closeEar();
     closeMenus();
     if (show) {
+      syncSpeed();
       buildSettingsMenu();
       settingsMenu.hidden = false;
       openMenu = "settings";
     }
   });
   $("pl-subs-btn")!.addEventListener("click", () => {
+    endHold();
     const show = openMenu !== "subs";
     timing.closeEar();
     closeMenus();
     if (show) {
+      captions.refresh();
+      renderer.refresh();
       buildSubsMenu();
       subsMenu.hidden = false;
       openMenu = "subs";
@@ -602,10 +1077,16 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
 
   // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
-  // the Subtitles menu, then a menu.
+  // the Subtitles menu, then a menu, then an upcoming episode or a running automatic skip countdown.
   const dismissSurface = (): boolean => {
+    if (stillWatching.isPrompting()) {
+      // Back offers Stop, but only an explicit choice can leave or resume playback.
+      $("pl-still-stop")?.focus();
+      return true;
+    }
+    if (cancelSeek()) return true;
     if (timing.escape()) return true;
-    if (!openMenu) return false;
+    if (!openMenu) return dismissUpcoming("back") || cancelCountdown();
     closeMenus();
     return true;
   };
@@ -616,8 +1097,23 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing) return;
+    // A key sent to a hidden button may reveal the bar, but must not also navigate.
+    if ((e.key === "Enter" || e.key === " " || e.key === "Select") && stage.classList.contains("pl-hidden") &&
+        channelButtons.some(({ button }) => button === e.target)) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      show();
+      return;
+    }
     // Any key the remote layer has not already handled shows the bar and restarts the wait before it hides.
     show();
+    // Removal restores focus to Save. A held remote button must not activate that new target.
+    if (openMenu === "settings" && e.repeat && (e.key === "Enter" || e.key === " ") &&
+        e.target instanceof HTMLElement && settingsMenu.contains(e.target) && e.target.dataset.action?.startsWith("player-moment-")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
     const typingTarget = e.target instanceof HTMLElement &&
       (e.target.isContentEditable || (typeof e.target.matches === "function" && e.target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
     if (e.key !== "Escape") {
@@ -627,7 +1123,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       }
       return;
     }
-    if (dismissSurface()) {
+    if (e.repeat || dismissSurface()) {
       e.preventDefault();
       e.stopImmediatePropagation();
     } else if (typingTarget) {
@@ -645,23 +1141,74 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const value = btn.dataset.value ?? "";
     // A keyboard or remote activation is a click with no pointer detail.
     if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
-    if (action === "player-quality" && hls) {
+    if (action === "player-moment-add" || action === "player-moment-seek" || action === "player-moment-remove") {
+      if (disposed || !shownMoments || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
+      const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
+      const success = shownMoments.act(kind, Number(value));
+      if (success && kind === "seek") {
+        closeMenus();
+        $("pl-settings-btn")?.focus();
+        return;
+      }
+      momentNotice = success ? (kind === "add" ? "Moment saved." : "Moment removed.") :
+        (kind === "add" ? "Could not save this moment." : "Moment unavailable.");
+      buildSettingsMenu();
+      (settingsMenu.querySelector<HTMLElement>('[data-action="player-moment-add"]') ?? $("pl-settings-btn"))?.focus();
+    } else if (action === "player-animation") {
+      if (disposed || !scaling || openMenu !== "settings" || !settingsMenu.contains(btn) || document.hidden) return;
+      if (scaling.active() || allowScaling(ctx.sourcePresentation?.())) scaling.toggle();
+      buildSettingsMenu();
+    } else if (action === "player-quality" && hls) {
+      scaling?.stop();
       hls.currentLevel = Number(value);
       buildSettingsMenu();
-    } else if (action === "player-audio" && hls) {
-      hls.audioTrack = Number(value);
+    } else if (action === "player-audio") {
+      audioChoices[Number(value)]?.();
       buildSettingsMenu();
     } else if (action === "player-speed") {
-      video.playbackRate = Number(value);
-      buildSettingsMenu();
-    } else if (action === "player-subtitle") {
-      const tracks = Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
-      ctx.onSelectSubtitle(tracks[Number(value)] ?? null);
+      if (openMenu === "settings" && settingsMenu.contains(btn) && !btn.hasAttribute("disabled")) chooseSpeed(value);
+    } else if (action === "player-legacy-rtl") {
+      if (disposed || openMenu !== "subs" || !subsMenu.contains(btn)) return;
+      const active = timingSnapshot()?.active;
+      if (!repairTarget || active?.track !== repairTarget.track || !repairTarget.current()) {
+        buildSubsMenu();
+        return;
+      }
+      if (repair) {
+        if (repair.restore(true)) repair = null;
+        else showTimingNotice("Could not restore this subtitle. Try again.");
+      } else {
+        repair = repairLegacyCaptions(repairTarget, active.cues);
+        if (!repair) showTimingNotice("This subtitle could not be repaired.");
+      }
+      buildSubsMenu();
+    } else if (action === "player-series-remember" || action === "player-series-forget") {
+      if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;
+      const remember = action === "player-series-remember";
+      const saved = (remember ? seriesButtons?.remember : seriesButtons?.forget)?.();
+      showTimingNotice(saved ? (remember ? "Series choice saved." : "Series choice removed.") : "Could not update this series choice.");
+      buildSubsMenu();
+    } else if (action === "player-subtitle" || action === "player-subtitle-remove") {
+      if (disposed || openMenu !== "subs" || !subsMenu.contains(btn) || !(ctx.canSeek?.() ?? true)) return;
+      const track = subtitleChoices[Number(value)];
+      const current = ctx.subtitleMenu?.();
+      if (value === "-1" && action === "player-subtitle") ctx.onSelectSubtitle(null);
+      else if (!track || !Array.from(video.textTracks).includes(track) || (current && !current.tracks.includes(track))) {
+        buildSubsMenu();
+        return;
+      } else if (action === "player-subtitle-remove") {
+        if (current?.matches?.get(track)?.local && ctx.onRemoveSubtitle?.(track)) {
+          showTimingNotice("Removed from this playback. Your file is unchanged.");
+        }
+        buildSubsMenu();
+        return;
+      } else ctx.onSelectSubtitle(track);
       closeMenus();
     } else if (action === "player-subtitle-file") {
       closeMenus();
       subtitleFileInput?.click();
     } else if (action === "player-aspect") {
+      scaling?.stop();
       const fit = value === "cover" || value === "fill" ? value : "contain";
       video.style.objectFit = fit;
       try {
@@ -675,11 +1222,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(sleepTimer);
       if (sleepMins > 0) sleepTimer = window.setTimeout(() => video.pause(), sleepMins * 60_000);
       buildSettingsMenu();
-    } else if (action === "player-subsize") {
-      updateSettings({ subtitleScale: Number(value) });
-      buildSubsMenu();
-    } else if (action === "player-subbg") {
-      updateSettings({ subtitleEdge: value === "box" ? "box" : "outline" });
+    } else if (action === "player-subsize" || action === "player-subbg" || action === "caption-style") {
+      if (skipDisposed || !subsMenu.contains(btn) || btn.hasAttribute("disabled") || !captions.current()) return;
+      if (action === "player-subsize") captions.individual({ subtitleScale: Number(value) });
+      else if (action === "player-subbg") captions.individual({ subtitleEdge: value === "box" ? "box" : "outline" });
+      else captions.edit(value);
+      renderer.refresh();
       buildSubsMenu();
     }
   });
@@ -787,9 +1335,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
   stage.addEventListener("click", (e) => {
-    if (e.target !== stage) return; // only the bare backdrop, not a control
+    if (!picture(e.target)) return; // only the bare backdrop, not a control
     if (suppressClick) {
-      // The click that ends a press and hold is not a tap.
+      // The click that ends a press and hold or dismisses Stay here is not a tap.
       suppressClick = false;
       return;
     }
@@ -816,11 +1364,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     tapTimer = window.setTimeout(() => {
       // Single tap: toggle chrome visibility.
       if (stage.classList.contains("pl-hidden")) show();
-      else stage.classList.add("pl-hidden");
+      else hideNow();
     }, 300);
   });
   stage.addEventListener("dblclick", (e) => {
-    if (e.target !== stage || isTouch) return; // touch double-taps are handled on click above
+    if (!picture(e.target) || isTouch) return; // touch double-taps are handled on click above
     $("pl-fs")!.click();
   });
 
@@ -828,84 +1376,210 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const show = () => {
     stage.classList.remove("pl-hidden");
     window.clearTimeout(hideTimer);
-    if (!video.paused && !openMenu) hideTimer = window.setTimeout(() => stage.classList.add("pl-hidden"), HIDE_AFTER_MS);
+    if (!video.paused && !openMenu && previewTime === null) hideTimer = window.setTimeout(hideNow, HIDE_AFTER_MS);
   };
   stage.addEventListener("pointermove", show);
   stage.addEventListener("pointerdown", show);
   stage.addEventListener("focusin", show);
   const hideNow = (): boolean => {
     if (stage.classList.contains("pl-hidden")) return false;
+    if (channelButtons.some(({ button }) => button === document.activeElement)) stage.focus({ preventScroll: true });
+    clearChannelPreview();
     window.clearTimeout(hideTimer);
     stage.classList.add("pl-hidden");
     return true;
   };
   hideActiveControls = hideNow;
 
-  // ---- press and hold for speed ----
-  // Holding the main button (or a finger) on the bare picture plays at the hold speed with a pill saying so;
-  // letting go gives back the speed from before. Not on a live stream, while paused, or with a menu open, and a
-  // pointer that moves away before the hold starts is left to the other gestures.
-  // The pill is for the eye; a screen reader hears the hold through a status that is always rendered (a live
-  // region announces a change to its text, not a region that appears with its text already in it).
+  // ---- normal playback speed ----
+  const speed = ctx.speedMemory ? ctx.speedMemory.choice ??= speedChoice() : speedChoice();
+  const speedCurrent = () => !disposed && (ctx.canSeek?.() ?? true) && speed.current();
+  // HLS live playlists can have a finite sliding window. Wait for on-demand evidence.
+  const onDemand = () => !ctx.live && Number.isFinite(video.duration) && video.duration > 0 && (!hls || hls.latestLevelDetails?.live === false);
+  const rateText = () => Number.isFinite(video.playbackRate) ? video.playbackRate + "×" : "Unknown";
+  const unavailable = "That speed is unavailable.";
+  let speedNote = "";
+  let speedReady = false;
+  let holdUnrestored = false;
+  const reportSpeed = (note = "") => {
+    speedNote = note;
+    const message = (note ? note + " " : "") + "Playback speed " + rateText();
+    rateStatus.textContent = message;
+    if (openMenu === "settings") buildSettingsMenu();
+    else flash(message);
+  };
+  const syncSpeed = (starting = false) => {
+    if (disposed) return;
+    const ready = onDemand() && speedCurrent();
+    if (ready === speedReady && !(starting && ready && heldRate === null)) return;
+    speedReady = ready;
+    endHold();
+    const desired = ready ? speed.normal : 1;
+    if (desired !== null && !setRate(video, desired)) reportSpeed(unavailable);
+    else if (openMenu === "settings") buildSettingsMenu();
+  };
+  const chooseSpeed = (value: string) => {
+    syncSpeed();
+    if (!speedCurrent()) return;
+    endHold();
+    const rate = video.playbackRate;
+    const failed = "Could not save this speed on this device.";
+    if (value === "remember") {
+      const forget = speed.remembered();
+      if (!forget && (!onDemand() || !normalSpeed(rate) || holdUnrestored)) return;
+      const saved = speed.save(forget ? null : rate);
+      if (saved) speed.normal = rate;
+      reportSpeed(!saved ? failed : forget ? "Speed will not be remembered." : "Speed saved on this device.");
+      return;
+    }
+    const reset = value === "reset";
+    if (!onDemand() && !reset) return;
+    const target = reset ? 1 : value === "faster" ? (Math.floor(rate * 20) + 1) / 20 :
+      value === "slower" ? (Math.ceil(rate * 20) - 1) / 20 : SPEEDS.find(n => String(n) === value);
+    if (target === undefined || !normalSpeed(target)) return;
+    if (onDemand() && !setRate(video, target)) { reportSpeed(unavailable); return; }
+    if (!speedCurrent()) return;
+    holdUnrestored = false;
+    speed.normal = target;
+    const saved = !speed.remembered() || speed.save(reset ? null : target);
+    reportSpeed(!saved ? failed : reset ? "Speed reset." : "");
+  };
+  const stepSpeed = (direction: 1 | -1): boolean => {
+    if (!onDemand() || !speedCurrent()) return false;
+    endHold();
+    const steps = direction > 0 ? SPEEDS : [...SPEEDS].reverse();
+    chooseSpeed(String(steps.find(n => (n - video.playbackRate) * direction > 0) ?? steps[0]));
+    return true;
+  };
+
+  // A single press can become a speed hold or a vertical volume drag, never both. The right-side
+  // surface leaves menus, sliders, the left half and pinch zoom to their normal browser behavior.
   const ratePill = $("pl-rate")!;
   const rateStatus = $("pl-rate-status")!;
   let holdTimer = 0;
-  let holdFrom: { x: number; y: number } | null = null;
+  let holdFrom: {
+    id: number; x: number; y: number; volume: number | null; dragging: boolean; height: number;
+  } | null = null;
   let heldRate: number | null = null;
+  let heldCode = "";
   let suppressClick = false;
-  const cancelHoldTimer = () => {
-    window.clearTimeout(holdTimer);
-    holdTimer = 0;
-    holdFrom = null;
-  };
-  // Lets go of a hold however it ends: the release, a cancelled or lost pointer, another window or a hidden page.
-  // The click that ends the same press is then not a tap (the next press clears that).
+  const canGesture = () => previewTime === null && scrubPointer === null && canSeek() && speed.current() && !video.ended;
+  const speedAvailable = () => onDemand() && !video.paused && !video.seeking && (video.readyState ?? 4) >= 2;
   const endHold = () => {
-    cancelHoldTimer();
-    if (heldRate === null) return;
-    window.removeEventListener("blur", endHold);
-    document.removeEventListener("visibilitychange", endHold);
-    video.playbackRate = heldRate;
-    heldRate = null;
+    window.clearTimeout(holdTimer);
+    if (holdFrom && (holdFrom.dragging || heldRate !== null)) suppressClick = true;
+    holdFrom = null;
+    heldCode = "";
     ratePill.hidden = true;
-    rateStatus.textContent = ""; // so the next hold is a change again and is announced
-    suppressClick = true;
+    if (heldRate === null) return;
+    const restored = setRate(video, heldRate);
+    // If the original rate has become unavailable, try normal. Never offer to save a stuck hold.
+    holdUnrestored = !restored && !setRate(video, 1);
+    heldRate = null;
+    rateStatus.textContent = "";
+    if (!restored && !disposed) reportSpeed(unavailable);
+  };
+  const startHold = () => {
+    const before = video.playbackRate || 1;
+    if (!setRate(video, getSettings().holdSpeed)) {
+      if (holdFrom) suppressClick = true;
+      endHold();
+      reportSpeed(unavailable);
+      return;
+    }
+    heldRate = before;
+    const pill = holdPill(video.playbackRate);
+    ratePill.textContent = pill.text;
+    ratePill.hidden = false;
+    rateStatus.textContent = pill.accessibility;
+  };
+  // The letter H may live on a different physical key. Its label may change before release.
+  const physicalCode = (e: KeyboardEvent) => e.code === "Unidentified" ? "" : e.code;
+  const holdKey = (e: KeyboardEvent) => {
+    if (heldRate !== null || holdFrom || !canGesture() || !speedAvailable()) return false;
+    heldCode = physicalCode(e);
+    startHold();
+    return true;
+  };
+  const releaseKey = (e: KeyboardEvent) => {
+    if (holdFrom || heldRate === null) return;
+    const code = physicalCode(e);
+    if (heldCode && code ? code === heldCode : e.key?.toLowerCase() === "h") endHold();
   };
   const onHoldDown = (e: PointerEvent) => {
-    suppressClick = false;
-    if (e.target !== stage || e.button !== 0 || e.isPrimary === false) return;
-    if (!Number.isFinite(video.duration) || video.paused || openMenu || timing.earOpen()) return;
-    cancelHoldTimer();
-    holdFrom = { x: e.clientX, y: e.clientY };
-    const pointerId = e.pointerId;
+    if (holdFrom || heldRate !== null) endHold();
+    if (e.isPrimary === false) return;
+    // Hiding Stay here on press can retarget the release click to the bare picture.
+    suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
+    if (!picture(e.target) || e.button !== 0 || !canGesture()) return;
+    const swipe = e.pointerType === "touch" && e.target === touchVolume;
+    const speedAllowed = speedAvailable();
+    if (!speedAllowed && !swipe) return;
+    const target = swipe ? touchVolume : stage;
+    holdFrom = {
+      id: e.pointerId, x: e.clientX, y: e.clientY, dragging: false,
+      volume: swipe ? video.volume : null, height: swipe ? stage.getBoundingClientRect().height : 0,
+    };
+    if (!speedAllowed) return;
     holdTimer = window.setTimeout(() => {
-      holdTimer = 0;
-      holdFrom = null;
-      // The hold keeps its pointer, so the release comes back to the picture wherever it happens.
+      if (!holdFrom || holdFrom.id !== e.pointerId || holdFrom.dragging) return;
+      if (!canGesture() || !speedAvailable()) return endHold();
       try {
-        stage.setPointerCapture(pointerId);
-      } catch {
-        return; // the pointer has already gone, so there is no hold to start
-      }
-      window.addEventListener("blur", endHold);
-      document.addEventListener("visibilitychange", endHold);
-      heldRate = video.playbackRate || 1;
-      const speed = getSettings().holdSpeed;
-      video.playbackRate = speed;
-      const pill = holdPill(speed);
-      ratePill.textContent = pill.text;
-      ratePill.hidden = false;
-      rateStatus.textContent = pill.accessibility;
+        target.setPointerCapture(e.pointerId);
+        if (target.hasPointerCapture?.(e.pointerId) === false) return endHold();
+      } catch { return endHold(); }
+      startHold();
     }, HOLD_DELAY_MS);
   };
   const onHoldMove = (e: PointerEvent) => {
-    if (holdFrom && Math.hypot(e.clientX - holdFrom.x, e.clientY - holdFrom.y) > HOLD_SLOP_PX) cancelHoldTimer();
+    const press = holdFrom;
+    if (!press || press.id !== e.pointerId || heldRate !== null) return;
+    const dy = press.y - e.clientY;
+    const dx = e.clientX - press.x;
+    if (!press.dragging) {
+      if (Math.hypot(dx, dy) <= HOLD_SLOP_PX) return;
+      window.clearTimeout(holdTimer);
+      if (press.volume === null || press.height <= 0 || Math.abs(dy) <= Math.abs(dx)) return endHold();
+      try { touchVolume.setPointerCapture(e.pointerId); } catch { return endHold(); }
+      press.dragging = true;
+      lastTap = 0;
+      window.clearTimeout(tapTimer);
+    }
+    if (press.volume === null) return;
+    if (!canGesture() || touchVolume.hidden) return endHold();
+    const value = Math.round(Math.max(0, Math.min(1, press.volume + dy / press.height)) * 100) / 100;
+    // Some mobile browsers ignore or reject volume writes. Do not unmute if the adjustment failed.
+    const previous = video.volume;
+    try { if (value !== previous) video.volume = value; } catch { /* Check the actual level below. */ }
+    if (Math.abs(video.volume - value) > 0.005) {
+      press.volume = null;
+      ratePill.textContent = "Use your device volume buttons";
+    } else {
+      if (value === 0) video.muted = true;
+      else if (value > previous) video.muted = false;
+      ratePill.textContent = (video.muted ? "Muted · " : "Volume ") + Math.round(video.volume * 100) + "%";
+    }
+    ratePill.hidden = false;
   };
+  const releasePointer = (e: PointerEvent) => {
+    if (holdFrom && e.pointerId === holdFrom.id) endHold();
+  };
+  const focusChanged = (e: FocusEvent) => { if (e.target !== stage) endHold(); };
   stage.addEventListener("pointerdown", onHoldDown);
   stage.addEventListener("pointermove", onHoldMove);
-  stage.addEventListener("pointerup", endHold);
-  stage.addEventListener("pointercancel", endHold);
-  stage.addEventListener("lostpointercapture", endHold);
+  stage.addEventListener("pointerleave", (e) => {
+    if (heldRate === null && !holdFrom?.dragging) releasePointer(e);
+  });
+  stage.addEventListener("pointerup", releasePointer);
+  stage.addEventListener("pointercancel", releasePointer);
+  stage.addEventListener("lostpointercapture", releasePointer);
+  const stopEvents = ["ended", "emptied", "error", "loadstart", "seeking", "waiting"];
+  for (const event of stopEvents) video.addEventListener(event, endHold);
+  document.addEventListener("keyup", releaseKey, true);
+  document.addEventListener("focusin", focusChanged);
+  document.addEventListener("visibilitychange", endHold);
+  window.addEventListener?.("blur", endHold);
+  window.addEventListener?.("pagehide", endHold);
 
   // ---- wheel ----
   // Over the picture or the bar, the wheel seeks by the skip step (up is forward), and Shift and the wheel change
@@ -945,11 +1619,75 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const { total, step } = wheelStep(seekWheel, e.deltaY * scale);
     seekWheel = total;
     if (step !== 0 && Number.isFinite(video.duration)) {
+      cancelSeek();
       video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep));
     }
     show();
   };
   stage.addEventListener("wheel", onWheel, { passive: false });
+
+  // Show only the neighbours that belong to this live picture. Focus reads existing guide text,
+  // and a press checks the selection again before handing back to the ordinary detail route.
+  let channelPlaying = false;
+  const channelButtons = ctx.liveChannel ? [
+    { button: $("pl-channel-previous")!, step: -1, name: "Previous channel" },
+    { button: $("pl-channel-next")!, step: 1, name: "Next channel" },
+  ] as const : [];
+  const channelPreview = $("pl-channel-preview");
+  const clearChannelPreview = () => {
+    if (!channelPreview) return;
+    channelPreview.hidden = true;
+    channelPreview.textContent = "";
+  };
+  const renderChannels = () => {
+    clearChannelPreview();
+    for (const { button, step, name } of channelButtons) {
+      const target = !disposed && channelPlaying && ctx.live ? ctx.liveChannel?.(step) : undefined;
+      if (!target && !disposed && button === document.activeElement) stage.focus({ preventScroll: true });
+      button.hidden = !target;
+      button.title = target ? name + " details · " + target.label : "";
+      setLabel(button, target ? button.title : null);
+    }
+  };
+  const releaseChannelButtons = channelButtons.map(({ button, step }) => {
+    const preview = () => {
+      renderChannels();
+      if (!channelPreview || button.hidden || !canGesture()) return;
+      channelPreview.textContent = button.title;
+      channelPreview.hidden = false;
+    };
+    button.addEventListener("focus", preview);
+    button.addEventListener("pointerenter", preview);
+    button.addEventListener("blur", clearChannelPreview);
+    button.addEventListener("pointerleave", clearChannelPreview);
+    const activate = () => {
+      if (!channelPlaying || button.hidden || !ctx.live || video.paused || !canGesture() || heldRate !== null || holdFrom) return;
+      if (stage.classList.contains("pl-hidden")) return show();
+      const target = ctx.liveChannel?.(step);
+      if (target) target.open();
+      else renderChannels();
+    };
+    button.addEventListener("click", activate);
+    return () => {
+      button.removeEventListener("focus", preview);
+      button.removeEventListener("pointerenter", preview);
+      button.removeEventListener("blur", clearChannelPreview);
+      button.removeEventListener("pointerleave", clearChannelPreview);
+      button.removeEventListener("click", activate);
+    };
+  });
+  const hideChannels = () => {
+    channelPlaying = false;
+    renderChannels();
+  };
+  const showChannels = () => {
+    channelPlaying = true;
+    renderChannels();
+  };
+  if (ctx.liveChannel) {
+    video.addEventListener("playing", showChannels);
+    for (const event of [...stopEvents, "pause"]) video.addEventListener(event, hideChannels);
+  }
 
   // ---- buffering spinner ----
   const spinner = $("pl-spinner")!;
@@ -958,13 +1696,61 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- bind video events ----
   const onTime = () => {
-    if (!scrubbing) renderProgress();
+    if (onDemand() !== speedReady || (speedReady && (speed.normal !== null || heldRate !== null) && !speed.current())) syncSpeed();
+    if (previewTime !== null && !canSeek()) cancelSeek();
+    if (previewTime === null) renderProgress();
     renderTime();
     renderSkip();
   };
   video.addEventListener("timeupdate", onTime);
   video.addEventListener("progress", renderProgress);
+  video.addEventListener("seeked", renderStay);
+  const refreshMoments = () => {
+    if (!disposed && moments && openMenu === "settings") {
+      momentNotice = "";
+      buildSettingsMenu();
+    }
+  };
+  const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
+  const refreshSpeed = () => {
+    renderChannels();
+    refreshMoments();
+    const wasReady = speedReady;
+    syncSpeed();
+    // Live playback stays at the same rate on a profile switch, but the previous opt-in must disappear.
+    if (!disposed && !wasReady && !speedReady && openMenu === "settings" && !speed.current()) buildSettingsMenu();
+  };
+  const refreshViewer = (event: StorageEvent) => {
+    if (viewerStorageChanged(event) || event.key?.startsWith("vortx.web.addons.v1") ||
+        event.key?.startsWith("vortx.web.addon-order.")) scaling?.retire();
+    if (event.key?.startsWith("vortx.web.saved-moments.") || event.key?.startsWith("vortx.web.addons.v1")) refreshMoments();
+    if (event.key?.startsWith("vortx.web.addons.v1") || event.key?.startsWith("vortx.web.addon-order.")) renderChannels();
+    if (!viewerStorageChanged(event)) return;
+    retireRepair();
+    refreshSpeed();
+    renderer.refresh();
+  };
+  window.addEventListener?.("storage", refreshViewer);
+  video.addEventListener("loadedmetadata", refreshSpeed);
+  // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
+  video.addEventListener("playing", () => syncSpeed(true), { once: true });
+  window.addEventListener?.("vortx:profile-changed", refreshSpeed);
+  window.addEventListener?.("vortx:addons-changed", refreshSpeed);
+  const offSpeed = onSessionAuthority(() => {
+    scaling?.retire();
+    refreshSpeed();
+  });
+  // The player validates the first picture and a required resume after mounting the controls.
+  const afterAdmission = () => queueMicrotask(refreshMoments);
+  const momentEvents = ["durationchange", "resize", "error", "emptied", "ended"];
+  if (moments) {
+    for (const event of momentEvents) video.addEventListener(event, refreshMoments);
+    video.addEventListener("playing", afterAdmission);
+    video.addEventListener("seeked", afterAdmission);
+  }
   video.addEventListener("durationchange", () => {
+    syncSpeed();
+    renderStay();
     renderProgress();
     renderTime();
   });
@@ -973,6 +1759,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     show();
   });
   video.addEventListener("pause", () => {
+    endHold();
     renderPlay();
     show();
   });
@@ -989,21 +1776,112 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   video.addEventListener("playing", onPlaying);
   video.addEventListener("canplay", onPlaying);
 
+  // Identity only, polled once a frame. Check the viewer and source at the actual press below.
+  const gamepadTarget = () => {
+    if (disposed || !stage.isConnected || video.isConnected === false || document.hidden ||
+        previewTime !== null || scrubPointer !== null || holdFrom || heldRate !== null) return null;
+    if (stillDialog && !stillDialog.hidden) return stillDialog;
+    if (document.activeElement?.closest('input:not([type=range]),textarea,select,[contenteditable],[role=textbox]')) return null;
+    if (timing.earOpen()) return earBar;
+    return openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : stage;
+  };
+  const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement>("button")).filter(btn =>
+    !btn.disabled && !btn.hasAttribute("disabled") && !btn.closest("[hidden]") &&
+    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
+    (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
+
+  const gamepad = ({ action, multiplier, repeat }: ControllerInputEvent): boolean => {
+    const root = gamepadTarget();
+    if (!root || !(ctx.canSeek?.() ?? true)) return false;
+    const move = action === "moveUp" || action === "moveLeft" ? -1 : action === "moveDown" || action === "moveRight" ? 1 : 0;
+    const seek = action === "seekForward" || action === "seekBack";
+    if (repeat && !move && !seek) return false;
+    if (root !== stage && !move && action !== "select") return false;
+    const hidden = root === stage && stage.classList.contains("pl-hidden");
+    noteStillHere();
+    show();
+    if (move || action === "select") {
+      const items = gamepadButtons(root);
+      if (!items.length) return false;
+      const index = hidden ? -1 : items.findIndex(btn => btn === document.activeElement);
+      if (index < 0) (items.find(btn => btn.id === "pl-play") ?? items[0])?.focus();
+      else if (!move) items[index]?.click();
+      else if (items[index + move]) items[index + move]?.focus();
+      else if (root === subsMenu) timing.extendLines(move);
+      return true;
+    }
+    if (action === "playPause") { togglePlay(); return true; }
+    if (action === "sources") return ctx.onShowSources?.() ?? false;
+    if (action === "tracks" || action === "info") {
+      const subs = action === "tracks";
+      $(subs ? "pl-subs-btn" : "pl-settings-btn")!.click();
+      gamepadButtons(subs ? subsMenu : settingsMenu)[0]?.focus();
+      return true;
+    }
+    if (!onDemand() || !canSeek() || !Number.isFinite(video.currentTime)) return false;
+    if (seek) {
+      const delta = ctx.skipStep * multiplier;
+      if (!Number.isFinite(delta) || delta <= 0) return false;
+      video.currentTime = Math.max(0, Math.min(video.duration, video.currentTime + (action === "seekForward" ? delta : -delta)));
+      return true;
+    }
+    if (action !== "previous" && action !== "next") return false;
+    // Only the first loaded chapter track. Never enable or fetch one, or interpret inaccessible cues as Next.
+    const chapters: number[] = [];
+    let declared = false;
+    try {
+      for (const track of Array.from(video.textTracks)) {
+        if (track.kind !== "chapters") continue;
+        declared = true;
+        if (track.mode !== "hidden" && track.mode !== "showing") continue;
+        const cues = track.cues;
+        if (!cues?.length) continue;
+        if (cues.length > 10000) return false;
+        for (const cue of Array.from(cues)) {
+          if (!Number.isFinite(cue.startTime) || cue.startTime < 0 || cue.startTime >= video.duration) return false;
+          chapters.push(cue.startTime);
+        }
+        break;
+      }
+    } catch { return false; }
+    if (declared && !chapters.length) return false;
+    const target = resolveShoulder({
+      direction: action, position: video.currentTime, chapters, live: false,
+      hasPreviousEpisode: false, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
+    });
+    if (target.kind === "none") return false;
+    if (target.kind === "chapter") video.currentTime = target.seconds;
+    else ctx.onNextEpisode?.();
+    return true;
+  };
+
   // initial paint
+  syncSpeed();
   renderPlay();
   renderVolume();
   renderTime();
   renderClock();
   scheduleClockTick();
   show();
+  if (stage.isConnected && !host.contains(document.activeElement)) stage.focus({ preventScroll: true });
 
   return {
+    gamepadTarget,
+    gamepad,
+    isPrompting: stillWatching.isPrompting,
+    holdKey,
+    stepSpeed,
+    seekKey: keys.press,
+    retireAnimation() { scaling?.retire(); },
     setHls(next: Hls | null) {
+      if (hls && next !== hls) scaling?.retire();
       hls = next;
+      syncSpeed();
       if (openMenu === "settings") buildSettingsMenu();
     },
     refreshSubtitles() {
       timing.sync();
+      renderer.refresh();
       if (openMenu === "subs") buildSubsMenu();
     },
     setAutoMuted(on: boolean) {
@@ -1029,18 +1907,59 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     notice(message: string) {
       showNotice(message);
     },
+    atEpisodeEnd(next: () => void) {
+      renderStay();
+      stillWatching.atEpisodeEnd(next);
+    },
     setSkipSegments(segments: SkipSegment[]) {
       skipSegments = segments;
       renderSkip(); // re-evaluate against the current time so a Skip button can appear right away
       renderTime(); // the credits time comes from the same segments
     },
     dispose() {
+      disposed = true;
+      scaling?.dispose();
+      hideChannels();
+      for (const release of releaseChannelButtons) release();
+      video.removeEventListener("playing", showChannels);
+      for (const event of [...stopEvents, "pause"]) video.removeEventListener(event, hideChannels);
+      cancelSeek();
+      keys.dispose();
+      stage.removeEventListener("click", outsideSeek, true);
+      for (const event of cancelSeekEvents) video.removeEventListener(event, cancelSeek);
+      document.removeEventListener("focusin", outsideSeek);
+      window.removeEventListener?.("blur", cancelSeek);
+      window.removeEventListener?.("pagehide", cancelSeek);
+      document.removeEventListener("visibilitychange", cancelSeek);
       window.clearTimeout(hideTimer);
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);
       window.clearTimeout(clockTimer);
+      window.clearTimeout(stillPoll);
+      skipDisposed = true;
+      host.removeEventListener("pointerdown", noteStillHere);
+      document.removeEventListener("keydown", noteStillHere);
       endHold();
+      for (const event of stopEvents) video.removeEventListener(event, endHold);
+      document.removeEventListener("keyup", releaseKey, true);
+      document.removeEventListener("focusin", focusChanged);
+      document.removeEventListener("visibilitychange", endHold);
+      window.removeEventListener?.("blur", endHold);
+      window.removeEventListener?.("pagehide", endHold);
+      offSpeed();
+      offMoments?.();
+      if (moments) {
+        for (const event of momentEvents) video.removeEventListener(event, refreshMoments);
+        video.removeEventListener("playing", afterAdmission);
+        video.removeEventListener("seeked", afterAdmission);
+      }
+      window.removeEventListener?.("storage", refreshViewer);
+      window.removeEventListener?.("vortx:profile-changed", refreshSpeed);
+      window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
+      renderer.dispose();
+      window.removeEventListener?.("vortx:addons-changed", checkSource);
+      window.removeEventListener?.("vortx:profile-changed", checkSource);
       if (hideActiveControls === hideNow) hideActiveControls = null;
       stage.removeEventListener("wheel", onWheel);
       hideTimingNotice();
@@ -1048,6 +1967,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       subtitleFileInput?.removeEventListener("change", onSubtitleFilePicked);
       host.removeEventListener("dragover", onFileDragOver);
       host.removeEventListener("drop", onFileDrop);
+      offRepair();
+      window.removeEventListener?.("vortx:profile-changed", retireRepair);
+      window.removeEventListener?.("vortx:addons-changed", trackChanged);
+      video.textTracks?.removeEventListener?.("change", trackChanged);
+      video.textTracks?.removeEventListener?.("removetrack", trackChanged);
+      clearRepair();
       timing.dispose();
     },
   };

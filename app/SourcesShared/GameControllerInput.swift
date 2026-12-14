@@ -5,7 +5,7 @@ import GameController
 /// Watches connected game controllers and turns their buttons, triggers, D-pad and left stick into
 /// ControllerActionTable actions for one screen at a time.
 ///
-/// Not wired into a screen yet. A screen creates one with its context (browse or player), sets `onAction`, and
+/// A screen creates one with its context (browse or player), sets `onAction`, and
 /// calls `start()` and `stop()` with its own lifetime. Several may be alive at once (SwiftUI often starts a
 /// replacing player before it stops the one it replaces): the most recently started one that has not stopped gets
 /// the presses, and when it stops the one started before it takes over again (ControllerInputOwners). The button
@@ -34,6 +34,7 @@ final class GameControllerInput {
     var isEnabled: Bool { ControllerActionTable.isEnabled(defaults) }
 
     private var state: ControllerInputState
+    private var menuSticks = ControllerMenuSticks<ObjectIdentifier>()
     private let defaults: UserDefaults
     private let origin = ContinuousClock.now
     private var isStarted = false
@@ -79,7 +80,17 @@ final class GameControllerInput {
         cancelRepeat()
     }
 
+    fileprivate func resumeBrowseInput() {
+        guard context == .browse else { return }
+        letGo()
+        menuSticks.handoff(GCController.controllers().compactMap { controller in
+            guard let stick = controller.extendedGamepad?.leftThumbstick else { return nil }
+            return (ObjectIdentifier(controller), Double(stick.xAxis.value), Double(stick.yAxis.value))
+        })
+    }
+
     fileprivate func controllerChanged(to controller: GCController?) {
+        if current !== controller { resumeBrowseInput() }
         current = controller
         family = controller.flatMap { ControllerGlyphFamily(appleProductCategory: $0.productCategory) }
         if controller == nil { letGo() }
@@ -100,12 +111,14 @@ final class GameControllerInput {
         deliver(state.analog(button, value: isEnabled ? value : 0, atMs: elapsedMs()))
     }
 
-    fileprivate func receiveStick(x: Double, y: Double) {
+    fileprivate func receiveStick(_ source: ObjectIdentifier, x: Double, y: Double) {
+        guard context != .browse || menuSticks.admits(source, x: x, y: y) else { return }
         guard isEnabled else { deliver(state.stick(x: 0, y: 0, atMs: elapsedMs())); return }
         deliver(state.stick(x: x, y: y, atMs: elapsedMs()))
     }
 
     private func deliver(_ events: [ControllerInputEvent]) {
+        if context == .browse && (!isStarted || !isEnabled) { letGo(); return }
         for event in events { onAction?(event) }
         scheduleRepeat()
     }
@@ -163,7 +176,7 @@ private final class GameControllerHub {
 
     /// The instance started before `input` gets the presses back. It let go of its holds when it lost them.
     func stop(_ input: GameControllerInput) {
-        owners.stop(input)
+        owners.stop(input)?.resumeBrowseInput()
         guard owners.isEmpty else { return }
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
@@ -213,8 +226,9 @@ private final class GameControllerHub {
             }
         }
         // GameController reports up as positive y; the shared state takes y downwards.
+        let source = ObjectIdentifier(controller)
         pad.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in
-            MainActor.assumeIsolated { self?.owners.current?.receiveStick(x: Double(x), y: -Double(y)) }
+            MainActor.assumeIsolated { self?.owners.current?.receiveStick(source, x: Double(x), y: -Double(y)) }
         }
     }
 

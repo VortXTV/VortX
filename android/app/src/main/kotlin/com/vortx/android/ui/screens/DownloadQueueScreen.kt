@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -61,9 +62,10 @@ import com.vortx.android.ui.theme.vortxGlassStrip
 @Composable
 fun DownloadQueueScreen(
     onBack: () -> Unit,
+    onShowReady: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val records by DownloadStore.records.collectAsStateWithLifecycle()
+    val records = com.vortx.android.downloads.visibleDownloads()
     val maxConcurrent by DownloadManager.maxConcurrentDownloads.collectAsStateWithLifecycle()
     // The reorder order is its own StateFlow: recompute the queued list whenever EITHER the records or the
     // explicit order changes, and not on every recomposition. orderedQueuedRecords() reads both internally.
@@ -98,6 +100,9 @@ fun DownloadQueueScreen(
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
             contentPadding = PaddingValues(vertical = VortXTheme.spacing.sm),
         ) {
+            if (onShowReady != null) {
+                item { Chip(label = "Ready to watch", selected = false, onClick = onShowReady) }
+            }
             item {
                 ConcurrencyCard(
                     max = maxConcurrent,
@@ -247,6 +252,7 @@ private fun SectionHeader(title: String, icon: ImageVector, count: Int) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Boolean = true) {
+    val retry = rememberDownloadRetryAction(record)
     val colors = VortXTheme.colors
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -281,6 +287,7 @@ private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Bo
                     )
                 }
             }
+            retry?.action?.note?.let { Text(it, style = VortXTheme.type.label, color = colors.textSecondary) }
             if (record.state == DownloadState.DOWNLOADING || record.state == DownloadState.PAUSED) {
                 // An unknown total (bytesTotal == 0: every torrent loopback transfer, and any debrid link
                 // that streams without a Content-Length) renders INDETERMINATE. A determinate bar pinned at
@@ -300,7 +307,7 @@ private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Bo
                     )
                 }
             }
-            QueueRowActions(record, isFirst, isLast)
+            QueueRowActions(record, isFirst, isLast, retry)
         }
     }
 }
@@ -312,7 +319,7 @@ private fun QueueRow(record: DownloadRecord, isFirst: Boolean = true, isLast: Bo
 /// removes the on-disk file - never a raw store delete that would strand a running transfer.
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QueueRowActions(record: DownloadRecord, isFirst: Boolean, isLast: Boolean) {
+private fun QueueRowActions(record: DownloadRecord, isFirst: Boolean, isLast: Boolean, retry: DownloadRetryButton?) {
     val colors = VortXTheme.colors
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -348,18 +355,12 @@ private fun QueueRowActions(record: DownloadRecord, isFirst: Boolean, isLast: Bo
                     onClick = { DownloadManager.pause(record.id) },
                 )
             }
-            DownloadState.PAUSED -> Chip(
-                label = "Resume",
-                selected = false,
-                onClick = { DownloadManager.resume(record.id) },
-            )
-            DownloadState.FAILED -> Chip(
-                label = "Retry",
-                selected = false,
-                onClick = { DownloadManager.resume(record.id) },
-            )
+            DownloadState.PAUSED, DownloadState.FAILED -> if (retry != null) {
+                Chip(label = retry.action.label, selected = false, onClick = retry.onClick)
+            }
             DownloadState.COMPLETED -> Unit
         }
+        DownloadReplacementAction(record)
         Chip(
             label = "Delete",
             selected = false,
@@ -404,20 +405,14 @@ private fun stateIcon(state: DownloadState): ImageVector = when (state) {
 
 /// The per-state subtitle. The batch auto-retry note, when present, is appended rather than replacing the
 /// state line: the user should see BOTH that the episode was retried and what it is doing now.
+@Composable
 private fun subtitle(record: DownloadRecord): String {
     val parts = when (record.state) {
-        DownloadState.DOWNLOADING -> listOf(
-            if (record.bytesTotal > 0) {
-                "Downloading ${(record.fractionComplete * 100).toInt()}%"
-            } else {
-                // No declared size: report the bytes we actually have rather than a fake percentage.
-                "Downloading ${DownloadStore.formatBytes(record.bytesDone)}"
-            },
-            record.sourceName,
-        )
+        DownloadState.DOWNLOADING -> listOf(activeDownloadLine(record), record.sourceName)
         DownloadState.QUEUED -> listOf("Waiting", record.qualityText)
         DownloadState.PAUSED -> listOf(
-            if (record.bytesTotal > 0) "Paused at ${(record.fractionComplete * 100).toInt()}%" else "Paused",
+            record.errorText?.takeIf { record.serverOriginal != null } ?:
+                if (record.bytesTotal > 0) "Paused at ${(record.fractionComplete * 100).toInt()}%" else "Paused",
         )
         DownloadState.FAILED -> listOf(record.errorText ?: "Failed")
         DownloadState.COMPLETED -> listOf(record.qualityText ?: "Downloaded")

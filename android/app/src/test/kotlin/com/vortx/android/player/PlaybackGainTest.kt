@@ -1,0 +1,162 @@
+package com.vortx.android.player
+
+import android.media.AudioFormat
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
+import org.junit.Assert.*
+import org.junit.Test
+
+class PlaybackGainTest {
+    @Test fun onlyDecodedLocalMonoOrStereoCanEnterTheLimiter() {
+        fun allowed(encoding: Int = AudioFormat.ENCODING_PCM_16BIT, mask: Int = AudioFormat.CHANNEL_OUT_STEREO,
+                    tunnel: Boolean = false, offload: Boolean = false) =
+            limitedPcmChannels(encoding, mask, tunnel, offload)
+        assertEquals(1, allowed(mask = AudioFormat.CHANNEL_OUT_MONO))
+        assertEquals(2, allowed())
+        assertNull(allowed(mask = AudioFormat.CHANNEL_OUT_5POINT1))
+        assertNull(allowed(tunnel = true))
+        assertNull(allowed(offload = true))
+        for (encoded in listOf(AudioFormat.ENCODING_AC3, AudioFormat.ENCODING_E_AC3, AudioFormat.ENCODING_IEC61937,
+            AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_INVALID)) assertNull(allowed(encoding = encoded))
+    }
+
+    @Test fun everyPcm16ValueIsMonotoneWithinHeadroomAndQuietDialogueGetsLouder() {
+        val input = buffer(65536)
+        for (x in -32768..32767) input.putShort(x.toShort())
+        input.flip()
+        val limiter = LimitedPcm16(1)
+        assertTrue(limiter.write(input) { data ->
+            var previous = -31130
+            for (x in -32768..32767) {
+                val y = data.short.toInt()
+                assertTrue(y >= previous && abs(y) <= 31130)
+                if (x == 0) assertEquals(0, y)
+                if (abs(x) == 1000) assertTrue(abs(y) in 1390..1400)
+                previous = y
+            }
+            true
+        })
+        assertFalse(input.hasRemaining())
+    }
+
+    @Test fun stereoBalanceOriginalBytesAndPartialOutputConsumptionSurviveRetry() {
+        val original = buffer(6).putShort(42).putShort(43).putShort(30000).putShort(15000)
+            .putShort(1000).putShort(-1000)
+        original.flip()
+        original.position(4)
+        val input = original.asReadOnlyBuffer().order(ByteOrder.nativeOrder())
+        val limiter = LimitedPcm16(2)
+        assertFalse(limiter.write(input) { data ->
+            val left = data.short.toInt()
+            val right = data.short.toInt()
+            assertTrue(abs(left - 2 * right) <= 1)
+            false
+        })
+        assertEquals(8, input.position())
+        assertTrue(limiter.write(input) { data ->
+            assertEquals(1399, data.short.toInt())
+            assertEquals(-1399, data.short.toInt())
+            true
+        })
+        assertEquals(12, input.position())
+        assertEquals(30000, original.getShort(4).toInt())
+        assertEquals(1000, original.getShort(8).toInt())
+    }
+
+    @Test fun boostIsBoundToTheCurrentOutputOwnerAndFreshDeviceOnly() {
+        var live = true
+        var device: Int? = 11
+        val gain = PlaybackGain { live }
+        val first = Any()
+        val second = Any()
+        assertNull(gain.offer())
+        gain.attach(first) { device }
+        val old = requireNotNull(gain.offer())
+        assertFalse(old.enabled)
+        assertFalse(gain.enabledFor(first))
+        assertTrue(gain.toggle(old))
+        assertFalse(gain.toggle(old))
+        assertTrue(gain.enabledFor(first))
+        assertTrue(gain.toggle(requireNotNull(gain.offer())))
+        assertFalse(gain.enabledFor(first))
+        assertTrue(gain.toggle(requireNotNull(gain.offer())))
+        device = 12
+        assertFalse(gain.enabledFor(first))
+        device = 11
+        assertFalse(gain.enabledFor(first))
+        assertFalse(gain.toggle(old))
+        val beforeStop = requireNotNull(gain.offer())
+        gain.invalidate()
+        assertFalse(gain.toggle(beforeStop))
+        gain.attach(second) { device }
+        gain.detach(first)
+        assertTrue(gain.toggle(requireNotNull(gain.offer())))
+        gain.invalidate(first)
+        assertFalse(gain.enabledFor(first))
+        assertTrue(gain.enabledFor(second))
+        device = null
+        assertFalse(gain.enabledFor(second))
+        assertNull(gain.offer())
+        device = 11
+        assertTrue(gain.toggle(requireNotNull(gain.offer())))
+        live = false
+        assertFalse(gain.enabledFor(second))
+        assertNull(gain.offer())
+        live = true
+        assertFalse(gain.enabledFor(second))
+        gain.detach(second)
+        assertNull(gain.offer())
+    }
+
+    @Test fun theOutputReceivesOriginalBytesBeforeOptInAndAsSoonAsTheDeviceChanges() {
+        val key = Any()
+        var device = 3
+        val gain = PlaybackGain { true }
+        val limiter = LimitedPcm16(1)
+        gain.attach(key) { device }
+        fun sample(boosted: Boolean) {
+            val original = buffer(1).putShort(1000)
+            original.flip()
+            assertTrue(gain.write(key, limiter, original) { sent ->
+                assertEquals(!boosted, sent === original)
+                assertEquals(if (boosted) 1399 else 1000, sent.short.toInt())
+                true
+            })
+            assertFalse(original.hasRemaining())
+        }
+        sample(false)
+        assertTrue(gain.toggle(requireNotNull(gain.offer())))
+        sample(true)
+        device = 4
+        sample(false)
+        device = 3
+        sample(false)
+    }
+
+    @Test fun theSharedPlayerConnectsTheLiveSettingsRowsToDistinctAdapters() {
+        val root = java.io.File("src/main/kotlin/com/vortx/android")
+        for (host in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
+            assertTrue(java.io.File(root, host).readText().contains("PlayerScreen("))
+        }
+        fun source(name: String) = java.io.File(root, "player/$name.kt").readText()
+        val screen = source("PlayerScreen")
+        val chrome = source("PlayerChrome")
+        assertTrue("ControlSheet.SUBTITLE_SETTINGS }?.option()" in chrome)
+        assertTrue("ControlSheet.AUDIO_SETTINGS }?.option()" in chrome)
+        assertTrue("admitCaptionAction { engine.toggleCaptionOverride(shown) }" in screen)
+        assertTrue("engine.toggleVolumeBoost(shown)" in screen)
+        assertTrue("engine.invalidateVolumeBoost()" in screen.substringAfter("onRouteInvalidated = {").substringBefore("routeChangedAtMs ="))
+        assertTrue("Media3PlaybackGain(context, gain)" in source("ExoPlayerEngine"))
+        val adapter = source("Media3PlaybackGain")
+        assertTrue("limitedPcmChannels(config.encoding, config.channelMask, config.isTunneling, config.isOffload)" in adapter)
+        assertTrue("track.routedDevices.singleOrNull()" in adapter && "track.routedDevice" in adapter)
+        assertTrue("gain.write(track, limiter, buffer) { output.write(it, frames, presentationTimeUs) }" in adapter)
+        assertFalse("setVolume(" in adapter || "setStreamVolume(" in adapter)
+        val mpv = java.io.File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        assertTrue("metadataLoadIdentity.capture" in mpv.substringAfter("private val authoredCaptions =").substringBefore("override fun captionOverride"))
+        assertTrue("synchronized(subtitleGenerationGate) { authoredCaptions.toggle(shown) }" in mpv)
+    }
+
+    private fun buffer(count: Int) = ByteBuffer.allocateDirect(2 * count).order(ByteOrder.nativeOrder())
+}

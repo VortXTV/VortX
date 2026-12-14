@@ -2,6 +2,14 @@ package com.vortx.android.debrid
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamSource
+import com.vortx.android.usenet.AddonUsenetStore
+import com.vortx.android.usenet.AddonUsenetRoutes
+import com.vortx.android.usenet.UsenetProviderRead
+import com.vortx.android.usenet.UsenetProviderServer
+import com.vortx.android.usenet.UsenetProviderServerList
+import com.vortx.android.usenet.UsenetPlaybackProviders
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
 import com.vortx.android.usenet.UsenetFallbackCreates
@@ -35,6 +43,85 @@ class TorBoxUsenetWaitTest {
 
     @After
     fun closeFixture() = fixture.close()
+
+    @Test fun soleWrongEpisodeNeedsAnExplicitAddonMapping() = runBlocking {
+        fixture.listed = true
+        fixture.readyAt = 0
+        val resolver = fixture.resolver()
+        val episode = DebridResolver.Episode(2, 35)
+        assertTrue(runCatching { resolver.resolveUsenet(fixture.nzb, fixture.hash, episode = episode) }.isFailure)
+        assertTrue(fixture.paths.none { it.contains("requestdl") })
+        assertEquals("https://cdn.fixture.invalid/video.mkv", resolver.resolveUsenet(fixture.nzb, fixture.hash,
+            fileMustInclude = "S02E34", episode = episode))
+    }
+
+    @Test fun explicitEpisodeMappingCanTargetTheProviderPathOrShortName() = runBlocking {
+        fixture.listed = true
+        fixture.readyAt = 1
+        fixture.path = "Group/Show - 027.mkv"
+        for (pattern in listOf("/^Group/Show - 027[.]mkv$/i", "^Show - 027[.]mkv$")) {
+            val link = fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, fileMustInclude = pattern,
+                episode = DebridResolver.Episode(2, 35))
+            assertEquals("https://cdn.fixture.invalid/video.mkv", link)
+        }
+    }
+
+    @Test fun completedFlagsDoNotOverrideARejectedUsenetJob() = runBlocking {
+        fixture.listed = true
+        fixture.readyAt = 0
+        fixture.jobState = "failed"
+        assertTrue(runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash) }.isFailure)
+        assertTrue(fixture.paths.none { it.contains("requestdl") })
+    }
+
+    @Test fun disconnectedCreateStaysSingleDispatch() = runBlocking {
+        fixture.createStatus = 0
+        assertTrue(runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash) }.isFailure)
+        assertEquals(1, fixture.paths.count { it.startsWith("createusenetdownload?") })
+    }
+
+    @Test fun redirectOrImmediateServiceRetryCannotReplayACreate() = runBlocking {
+        for (status in listOf(302, 307, 308, 408, 503)) {
+            fixture.reset()
+            fixture.createStatus = status
+            assertTrue(runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash) }.isFailure)
+            assertEquals("one exchange at $status", 1, fixture.paths.count { it.startsWith("createusenetdownload?") })
+            assertTrue(fixture.paths.none { it.startsWith("unexpected?") })
+        }
+    }
+
+    @Test fun uncertainSubmissionHoldsAcrossASecondGestureButOwnedPlaybackStillWorks() = runBlocking {
+        fixture.createStatus = 0
+        repeat(2) {
+            assertTrue(runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash) }.isFailure)
+        }
+        assertEquals(1, fixture.paths.count { it.startsWith("createusenetdownload?") })
+        fixture.listed = true
+        fixture.readyAt = 0
+        assertEquals("https://cdn.fixture.invalid/video.mkv", fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash))
+        assertEquals(1, fixture.paths.count { it.startsWith("createusenetdownload?") })
+    }
+
+    @Test fun exactUsenetRenewalRejectsAReplacementBeforeRequestingTheLink() = runBlocking {
+        fixture.listed = true
+        fixture.readyAt = 0
+        val resolver = fixture.resolver()
+        val proof = withProviderSource({ true }, "profile") {
+            resolver.resolveUsenet(fixture.nzb, fixture.hash)
+            checkNotNull(kotlinx.coroutines.currentCoroutineContext()[ProviderSource]?.renewal)
+        }
+        fixture.paths.clear()
+        withProviderSource({ true }, "profile") {
+            assertEquals("https://cdn.fixture.invalid/video.mkv",
+                resolver.renewPlaying(proof, true, listOf(fixture.hash), null, null, null))
+            val original = fixture.hash
+            fixture.hash = "b".repeat(32)
+            assertTrue(runCatching { resolver.renewPlaying(proof, true, listOf(original), null, null, null) }.isFailure)
+        }
+        assertEquals(1, fixture.paths.count { it.startsWith("requestdl?") })
+        assertEquals(2, fixture.paths.count { it.startsWith("mylist?id=42") })
+        assertEquals(0, fixture.creates.get())
+    }
 
     // ---- progress ----
 
@@ -169,6 +256,207 @@ class TorBoxUsenetWaitTest {
         assertEquals("account:account-a#3", TorBoxUsenetWaitBoard.ownerTag(owner))
     }
 
+    private suspend fun DebridResolver.resolveAsUser(
+        nzb: String, hash: String, allowCreate: Boolean = true, wait: TorBoxUsenetWait? = null,
+        onCreateAcknowledged: () -> Unit = {},
+    ) = withProviderPlay({ true }) {
+        resolveUsenet(nzb, hash, allowCreate = allowCreate, wait = wait, onCreateAcknowledged = onCreateAcknowledged)
+    }
+
+    private fun installedCandidate(servers: List<String> = emptyList()) = DebridCoordinator.DebridCandidate(
+        nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash,
+        source = StreamSource("row", "Same", "Movie", nzbUrl = fixture.nzb, usenetServers = servers,
+            sourceInstallation = SourceInstallation("slot")),
+    )
+
+    private val savedProviders = object : UsenetPlaybackProviders {
+        override fun snapshot(owner: DebridOwnerToken?) = UsenetProviderRead.Available(requireNotNull(owner),
+            UsenetProviderServerList(servers = listOf(UsenetProviderServer(name = "Primary", host = "own.invalid",
+                port = 563, username = "fixture", password = "fixture", maxConnections = 2, useSSL = true))), 1L)
+        override fun isCurrent(owner: DebridOwnerToken, expectedRevision: Long) = expectedRevision == 1L
+    }
+
+    @Test fun disabledRoutesCannotProbeFallbackOrCreateEvenWithACacheHint() = runBlocking {
+        for (mask in 0..7) for (cached in listOf(true, false)) {
+            fixture.reset()
+            val routes = AddonUsenetRoutes(mask and 1 != 0, mask and 2 != 0, mask and 4 != 0)
+            val store = AddonUsenetStore({ routes.encode() }, { _, _ -> false })
+            val localAttempts = AtomicInteger()
+            val transport = NativeNzbTransport(serverBase = { localAttempts.incrementAndGet(); null })
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, usenetProviderStore = savedProviders,
+                nzbTransport = transport, protectedRuntime = null, addonRoutes = store)
+            val candidate = installedCandidate(listOf("nntps://addon.invalid:563/4"))
+            val result = runCatching {
+                withProviderPlay({ true }) {
+                    coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = if (cached) setOf(fixture.nzb) else null,
+                        permitsUsenetFallbackCreate = true)
+                }
+            }.getOrNull()
+            assertNull(result)
+            assertEquals(listOf(routes.addon, routes.saved).count { it }, localAttempts.get())
+            assertEquals(routes.torBox, fixture.paths.isNotEmpty())
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
+    @Test fun legacyCloudAndNormalRenewalNeverBypassDisabledOrReplacedRoutes() = runBlocking {
+        for (native in listOf(true, false)) {
+            fixture.reset()
+            fixture.listed = true
+            fixture.readyAt = 0
+            var setting = AddonUsenetRoutes().encode()
+            val store = AddonUsenetStore({ setting }) { _, value -> setting = value; true }
+            val resolver = fixture.resolver()
+            val coordinator = DebridCoordinator(resolver, fixture.keys, nativeUsenetEnabled = native,
+                protectedRuntime = null, addonRoutes = store)
+            val (ref, proof) = withProviderSource({ true }, "profile") {
+                val result = requireNotNull(coordinator.resolvePlaybackRef(installedCandidate()))
+                result to requireNotNull(kotlinx.coroutines.currentCoroutineContext()[ProviderSource]?.renewal)
+            }
+            fixture.paths.clear()
+            withProviderSource({ true }, "profile") {
+                assertTrue(runCatching {
+                    resolver.renewPlaying(proof, true, listOf(fixture.hash), null, null, null, "other")
+                }.isFailure)
+            }
+            assertTrue(store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes(torBox = false)))
+            assertTrue(coordinator.resumePlaybackURL(ref, ref.url, null).url.isEmpty())
+            assertNull(runCatching { coordinator.resolvePlaybackRef(installedCandidate()) }.getOrNull())
+            assertTrue(store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes()))
+            withProviderSource({ true }, "profile") {
+                assertTrue(runCatching {
+                    resolver.renewPlaying(proof, true, listOf(fixture.hash), null, null, null, "slot")
+                }.isFailure)
+            }
+            assertTrue(fixture.paths.isEmpty())
+            ref.progressiveSession?.close()
+        }
+    }
+
+    @Test fun anOldTapCannotInheritAnEnabledCloudRouteOrReviveAfterTheSettingReturns() = runBlocking {
+        for (native in listOf(true, false)) {
+            fixture.reset()
+            var setting = "110"
+            val store = AddonUsenetStore({ setting }) { _, value -> setting = value; true }
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native,
+                protectedRuntime = null, addonRoutes = store)
+            val disabledTap = requireNotNull(store.capture("slot"))
+            assertTrue(store.save(disabledTap, AddonUsenetRoutes()))
+            val oldEnabled = requireNotNull(store.capture("slot"))
+            assertTrue(store.save(oldEnabled, disabledTap.routes))
+            assertTrue(store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes()))
+            val other = requireNotNull(store.capture("another"))
+            for (tap in listOf(disabledTap, oldEnabled, other)) {
+                kotlinx.coroutines.withContext(tap) {
+                    withProviderPlay({ true }) {
+                        assertNull(runCatching { coordinator.resolvePlaybackRef(installedCandidate(),
+                            permitsUsenetFallbackCreate = true) }.getOrNull())
+                    }
+                }
+            }
+            assertTrue(fixture.paths.isEmpty())
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
+    @Test fun changedRulesDuringCloudReadCannotIssueTheNextRequest() = runBlocking {
+        fixture.listed = true
+        fixture.readyAt = 0
+        var value = "111"
+        val store = AddonUsenetStore({ value }) { _, next -> value = next; true }
+        val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, protectedRuntime = null, addonRoutes = store)
+        fixture.beforeResponse = {
+            store.save(requireNotNull(store.capture("slot")), AddonUsenetRoutes(torBox = false))
+        }
+        assertNull(runCatching { coordinator.resolvePlaybackRef(installedCandidate()) }.getOrNull())
+        assertEquals(1, fixture.paths.size)
+        assertFalse(fixture.paths.any { it.startsWith("requestdl") || it.startsWith("create") })
+    }
+
+    @Test fun blockedAddonLoginCannotTurnExplicitPlayOrACacheHintIntoANewJob() = runBlocking {
+        for (native in listOf(true, false)) {
+            fixture.reset()
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native)
+            val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash,
+                usenetServers = listOf("nntp://viewer:secret@old.invalid:119/4"))
+            fixture.readyAt = 1
+            for (cached in listOf(null, setOf(fixture.nzb))) {
+                val outcome = runCatching {
+                    withProviderPlay({ true }) {
+                        coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = cached, permitsUsenetFallbackCreate = true)
+                    }
+                }
+                assertNull(outcome.getOrNull())
+                val error = outcome.exceptionOrNull() as? NativeNzbTransport.Unavailable
+                assertEquals("secure_login_required", error?.reason)
+                assertFalse(fixture.paths.any { it.startsWith("create") || it.startsWith("requestdl") })
+            }
+            fixture.listed = true
+            val existing = withProviderPlay({ true }) {
+                coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = setOf(fixture.nzb), permitsUsenetFallbackCreate = true)
+            }
+            assertEquals("https://cdn.fixture.invalid/video.mkv", existing?.url)
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
+    @Test fun omittedAddonOnLegacyAndUnavailableNativeAreReuseOnlyEvenOnExplicitPlay() = runBlocking {
+        for (native in listOf(false, true)) for (cached in listOf(false, true)) {
+            fixture.reset()
+            val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash,
+                usenetServers = listOf("nntps://news.invalid:563/4"))
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native)
+            suspend fun explicit() = withProviderPlay({ true }) {
+                coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = if (cached) setOf(fixture.nzb) else null,
+                    permitsUsenetFallbackCreate = true)
+            }
+            fixture.readyAt = 1
+            assertNull(runCatching { explicit() }.getOrNull())
+            assertEquals(0, fixture.creates.get())
+            fixture.listed = true
+            assertEquals("https://cdn.fixture.invalid/video.mkv", explicit()?.url)
+            assertEquals(0, fixture.creates.get())
+        }
+    }
+
+    @Test fun cloudOnlyExplicitPlayStillStartsExactlyOneJob() = runBlocking {
+        for (native in listOf(false, true)) {
+            fixture.reset()
+            val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys, nativeUsenetEnabled = native)
+            val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash)
+            fixture.readyAt = 1
+            val play = withProviderPlay({ true }) { coordinator.resolvePlaybackRef(candidate,
+                confirmedUsenetURLs = setOf(fixture.nzb), permitsUsenetFallbackCreate = true) }
+            assertEquals("https://cdn.fixture.invalid/video.mkv", play?.url)
+            assertEquals(1, fixture.creates.get())
+        }
+    }
+
+    @Test fun automaticCloudPicksOnlyReuseAnExistingJobEvenWithACacheHint() = runBlocking {
+        val coordinator = DebridCoordinator(fixture.resolver(), fixture.keys)
+        val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash)
+        fixture.readyAt = 1
+        for (cached in listOf(null, setOf(fixture.nzb))) {
+            val attempt = runCatching { coordinator.resolvePlaybackRef(candidate, confirmedUsenetURLs = cached) }
+            assertNull(attempt.getOrNull())
+            assertEquals(0, fixture.creates.get())
+            assertFalse(fixture.paths.any { it.startsWith("create") || it.startsWith("requestdl") })
+        }
+        fixture.listed = true
+        assertEquals("https://cdn.fixture.invalid/video.mkv", coordinator.resolvePlaybackRef(candidate)?.url)
+        assertEquals(0, fixture.creates.get())
+    }
+
+    @Test fun aSecondPlayReusesTheJobAndAnUnmatchedPatternNeverMintsALink() = runBlocking {
+        fixture.readyAt = 1
+        val resolver = fixture.resolver()
+        repeat(2) { assertEquals("https://cdn.fixture.invalid/video.mkv", resolver.resolveAsUser(fixture.nzb, fixture.hash)) }
+        assertEquals(1, fixture.creates.get())
+        val result = runCatching { resolver.resolveUsenet(fixture.nzb, fixture.hash, fileMustInclude = "S09E99") }
+        assertTrue(result.exceptionOrNull() === DebridResolver.DebridException.NoMatchingFile)
+        assertEquals(2, fixture.paths.count { it.startsWith("requestdl") })
+    }
+
     // ---- resolver ----
 
     @Test
@@ -177,7 +465,7 @@ class TorBoxUsenetWaitTest {
         fixture.progress = 0.25
         fixture.eta = 120
         val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-        val url = fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates))
+        val url = fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(updates))
         assertEquals("https://cdn.fixture.invalid/video.mkv", url)
         assertEquals(15, fixture.looks.get())
         assertEquals(1, fixture.creates.get())
@@ -195,7 +483,7 @@ class TorBoxUsenetWaitTest {
         fixture.progress = "0.5"
         fixture.eta = 12.6
         val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-        fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates))
+        fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(updates))
         val first = updates.filterIsInstance<TorBoxUsenetWait.Update.Progress>().first().progress
         assertEquals(50, first.percent)
         assertEquals(13, first.secondsRemaining)
@@ -209,7 +497,7 @@ class TorBoxUsenetWaitTest {
         val resolver = fixture.resolver()
         val waiting = async {
             runCatching {
-                resolver.resolveUsenet(fixture.nzb, fixture.hash,
+                resolver.resolveAsUser(fixture.nzb, fixture.hash,
                     wait = TorBoxUsenetWait(token, schedule = TorBoxUsenetWait.Schedule(30_000, 10, 30_000)) { updates += it })
             }
         }
@@ -224,12 +512,12 @@ class TorBoxUsenetWaitTest {
         assertFalse(updates.contains(TorBoxUsenetWait.Update.Ready))
         // The next play continues the same TorBox job.
         fixture.readyAt = 0
-        resolver.resolveUsenet(fixture.nzb, fixture.hash)
+        resolver.resolveAsUser(fixture.nzb, fixture.hash)
         assertTrue(fixture.paths.last().contains("usenet_id=42"))
 
         val early = TorBoxUsenetWaitToken().apply { stop() }
         val before = fixture.paths.size
-        val result = runCatching { resolver.resolveUsenet(fixture.nzb, fixture.hash, wait = TorBoxUsenetWait(early) {}) }
+        val result = runCatching { resolver.resolveAsUser(fixture.nzb, fixture.hash, wait = TorBoxUsenetWait(early) {}) }
         assertTrue("Back before the wait reached TorBox claims nothing about a TorBox job",
             result.exceptionOrNull() === DebridResolver.DebridException.WaitStoppedBeforeJob)
         assertEquals("a wait stopped before it starts sends nothing", before, fixture.paths.size)
@@ -241,7 +529,7 @@ class TorBoxUsenetWaitTest {
         val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
         val started = System.nanoTime()
         val result = runCatching {
-            fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash,
+            fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash,
                 wait = TorBoxUsenetWait(limitMs = 60, schedule = TorBoxUsenetWait.Schedule(5, 10, 5)) { updates += it })
         }
         assertTrue(result.exceptionOrNull() === DebridResolver.DebridException.NotReady)
@@ -258,13 +546,13 @@ class TorBoxUsenetWaitTest {
             fixture.reset()
             fixture.jobState = state
             val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-            val waited = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
+            val waited = runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
             assertEquals(state, "provider error: TorBox Usenet job failed", waited.exceptionOrNull()?.message)
             assertEquals(state, 1, fixture.looks.get())
             assertEquals(state, TorBoxUsenetWait.Update.Failed, updates.last())
             fixture.reset()
             fixture.jobState = state
-            val bounded = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash) }
+            val bounded = runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash) }
             assertEquals(state, "provider error: TorBox Usenet job failed", bounded.exceptionOrNull()?.message)
             assertEquals("$state ends an unattended check too", 1, fixture.looks.get())
         }
@@ -273,7 +561,7 @@ class TorBoxUsenetWaitTest {
     @Test
     fun aRefusedCreateIsAnErrorNotAPendingJob() = runBlocking {
         fixture.createSuccess = false
-        val result = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait()) }
+        val result = runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait()) }
         assertEquals("provider error: TorBox rejected the Usenet create request", result.exceptionOrNull()?.message)
         assertEquals("a refused create is never polled", 0, fixture.looks.get())
     }
@@ -288,7 +576,7 @@ class TorBoxUsenetWaitTest {
             fixture.blips = (2..9).toSet()
             fixture.blipStatus = status
             val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-            fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates))
+            fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(updates))
             assertEquals("a run of failed looks ($status) does not end a wait", TorBoxUsenetWait.Update.Ready, updates.last())
         }
 
@@ -298,7 +586,7 @@ class TorBoxUsenetWaitTest {
         fixture.blipStatus = 0
         val offline = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
         val outage = runCatching {
-            fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash,
+            fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash,
                 wait = TorBoxUsenetWait(schedule = TorBoxUsenetWait.Schedule(5, 10, 5, offlineGraceMs = 80)) { offline += it })
         }
         assertTrue("a long spell offline ends as still preparing", outage.exceptionOrNull() === DebridResolver.DebridException.NotReady)
@@ -306,14 +594,14 @@ class TorBoxUsenetWaitTest {
         assertFalse("a spell offline is never TorBox's failure", offline.contains(TorBoxUsenetWait.Update.Failed))
         fixture.blips = emptySet()
         fixture.readyAt = 0
-        fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash)
+        fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash)
         assertTrue("the next play continues the same job", fixture.paths.last().contains("usenet_id=42"))
 
         fixture.reset()
         fixture.blips = setOf(2)
         fixture.blipStatus = 401
         val refusedUpdates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-        val refused = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(refusedUpdates)) }
+        val refused = runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(refusedUpdates)) }
         assertTrue(refused.exceptionOrNull() === DebridResolver.DebridException.InvalidKey)
         assertEquals(2, fixture.looks.get())
         assertEquals(TorBoxUsenetWait.Update.Failed, refusedUpdates.last())
@@ -325,14 +613,14 @@ class TorBoxUsenetWaitTest {
             fixture.reset()
             fixture.createStatus = status
             val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-            val result = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
+            val result = runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
             assertTrue(result.isFailure)
             assertEquals("a create that never reached TorBox ($status) just ends", listOf(TorBoxUsenetWait.Update.Ended), updates.toList())
         }
         fixture.reset()
         fixture.createSuccess = false
         val refused = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-        runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(refused)) }
+        runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(refused)) }
         assertEquals(listOf(TorBoxUsenetWait.Update.Failed), refused.toList())
     }
 
@@ -341,7 +629,7 @@ class TorBoxUsenetWaitTest {
         fixture.progress = 0.2
         fixture.retireOwnerAtLook = 2
         val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-        val result = runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
+        val result = runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, wait = quickWait(updates)) }
         assertTrue(result.exceptionOrNull() === DebridResolver.DebridException.OwnerChanged)
         assertEquals(TorBoxUsenetWait.Update.Ended, updates.last())
         assertFalse(updates.contains(TorBoxUsenetWait.Update.Failed))
@@ -353,7 +641,7 @@ class TorBoxUsenetWaitTest {
         val resolver = fixture.resolver()
         repeat(ProviderCircuitBreaker.CONSECUTIVE_FAILURE_THRESHOLD + 1) { round ->
             val result = runCatching {
-                resolver.resolveUsenet(fixture.nzb, fixture.hash,
+                resolver.resolveAsUser(fixture.nzb, fixture.hash,
                     wait = TorBoxUsenetWait(limitMs = 20, schedule = TorBoxUsenetWait.Schedule(5, 10, 5)) {})
             }
             assertTrue("round $round is still preparing", result.exceptionOrNull() === DebridResolver.DebridException.NotReady)
@@ -362,7 +650,7 @@ class TorBoxUsenetWaitTest {
         val looked = fixture.looks.get()
         val waiting = async {
             runCatching {
-                resolver.resolveUsenet(fixture.nzb, fixture.hash,
+                resolver.resolveAsUser(fixture.nzb, fixture.hash,
                     wait = TorBoxUsenetWait(token, schedule = TorBoxUsenetWait.Schedule(30_000, 10, 30_000)) {})
             }
         }
@@ -373,7 +661,7 @@ class TorBoxUsenetWaitTest {
             ProviderCircuitBreaker.shared.shouldAttempt(DebridService.TOR_BOX.id, fixture.hash))
         fixture.readyAt = 0
         val sent = fixture.paths.size
-        assertEquals("https://cdn.fixture.invalid/video.mkv", resolver.resolveUsenet(fixture.nzb, fixture.hash))
+        assertEquals("https://cdn.fixture.invalid/video.mkv", resolver.resolveAsUser(fixture.nzb, fixture.hash))
         assertTrue("the next play reaches TorBox", fixture.paths.size > sent)
     }
 
@@ -411,7 +699,7 @@ class TorBoxUsenetWaitTest {
     fun aWaitTorBoxWasNeverAskedAboutReportsNoTorBoxFailure() = runBlocking {
         val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
         val result = runCatching {
-            fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, allowCreate = false, wait = quickWait(updates))
+            fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, allowCreate = false, wait = quickWait(updates))
         }
         assertTrue(result.exceptionOrNull() === DebridResolver.DebridException.NotCached)
         assertEquals("the wait just ends", listOf(TorBoxUsenetWait.Update.Ended), updates.toList())
@@ -423,7 +711,7 @@ class TorBoxUsenetWaitTest {
         fixture.listed = true
         fixture.readyAt = 4
         val updates = CopyOnWriteArrayList<TorBoxUsenetWait.Update>()
-        val url = fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, allowCreate = false, wait = quickWait(updates))
+        val url = fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, allowCreate = false, wait = quickWait(updates))
         assertEquals("https://cdn.fixture.invalid/video.mkv", url)
         assertEquals("no new download is started", 0, fixture.creates.get())
         assertEquals(TorBoxUsenetWait.Update.Ready, updates.last())
@@ -433,12 +721,12 @@ class TorBoxUsenetWaitTest {
     fun anAcknowledgedCreateIsReported() = runBlocking {
         fixture.readyAt = 1
         var acknowledged = 0
-        fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, onCreateAcknowledged = { acknowledged++ })
+        fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, onCreateAcknowledged = { acknowledged++ })
         assertEquals(1, acknowledged)
         fixture.reset()
         fixture.createSuccess = false
         var refusedAcknowledged = 0
-        runCatching { fixture.resolver().resolveUsenet(fixture.nzb, fixture.hash, onCreateAcknowledged = { refusedAcknowledged++ }) }
+        runCatching { fixture.resolver().resolveAsUser(fixture.nzb, fixture.hash, onCreateAcknowledged = { refusedAcknowledged++ }) }
         assertEquals(0, refusedAcknowledged)
     }
 
@@ -451,7 +739,9 @@ class TorBoxUsenetWaitTest {
         val candidate = DebridCoordinator.DebridCandidate(nzbUrl = fixture.nzb, usenetKnownHash = fixture.hash)
         fixture.readyAt = 2
         val wait = board.begin(fixture.hash, tag, schedule = TorBoxUsenetWait.Schedule(0, 10, 0))
-        val ref = coordinator.resolvePlaybackRef(candidate, usenetWait = wait, permitsUsenetFallbackCreate = true)
+        val ref = withProviderPlay({ true }) {
+            coordinator.resolvePlaybackRef(candidate, usenetWait = wait, permitsUsenetFallbackCreate = true)
+        }
         assertEquals("https://cdn.fixture.invalid/video.mkv", ref?.url)
         assertEquals("the ready offer stays", TorBoxUsenetWaitBoard.Status.Ready, board.status(fixture.hash, tag))
 
@@ -492,18 +782,21 @@ class TorBoxUsenetWaitTest {
     fun routingGivesTheClaimBackWhenTheTorBoxLegFails() = runBlocking {
         val released = CopyOnWriteArrayList<String>()
         val result = runCatching {
-            NativeNzbRouting.resolve(
-                mirrors = listOf("https://indexer.invalid/get/1"), addonServers = emptyList(),
-                savedServers = listOf("nntps://news.invalid:563/4"), confirmedCached = null, torBoxConfigured = true,
-                isCurrent = { true },
-                local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
-                torBox = { _, allowCreate ->
-                    assertTrue(allowCreate)
-                    throw DebridResolver.DebridException.Provider("TorBox rejected the Usenet create request")
-                },
-                claimFallbackCreate = { true },
-                releaseFallbackCreate = { url -> released += url },
-            )
+            withProviderPlay({ true }) {
+                NativeNzbRouting.resolve(
+                    mirrors = listOf("https://indexer.invalid/get/1"), addonServers = emptyList(),
+                    savedServers = listOf("nntps://news.invalid:563/4"), confirmedCached = null, torBoxConfigured = true,
+                    isCurrent = { true },
+                    local = { _, _ -> throw NativeNzbTransport.engineFailure(502,
+                        JSONObject().put("error", "missing_on_every_provider").put("postHash", fixture.hash.repeat(2)), true) },
+                    torBox = { _, allowCreate ->
+                        assertTrue(allowCreate)
+                        throw DebridResolver.DebridException.Provider("TorBox rejected the Usenet create request")
+                    },
+                    claimFallbackCreate = { true },
+                    releaseFallbackCreate = { url -> released += url },
+                )
+            }
         }
         assertTrue(result.isFailure)
         assertEquals(listOf("https://indexer.invalid/get/1"), released)
@@ -532,6 +825,7 @@ class TorBoxUsenetWaitTest {
         @Volatile var hash = freshHash()
         val nzb: String get() = "https://indexer.invalid/get/$hash"
         @Volatile var readyAt = Int.MAX_VALUE
+        @Volatile var path = "Show.S02E34.mkv"
         @Volatile var jobState: String? = null
         @Volatile var progress: Any? = null
         @Volatile var eta: Any? = null
@@ -548,6 +842,7 @@ class TorBoxUsenetWaitTest {
         val looks = AtomicInteger()
         val creates = AtomicInteger()
         val paths = CopyOnWriteArrayList<String>()
+        @Volatile var beforeResponse: () -> Unit = {}
         val keys = DebridKeys(InMemoryStore(), DebridAccountOwnerBinding().apply {
             bind { DebridAccountOwnerState.Account("account-a", generation = ownerGeneration) }
         }).also { check(it.setKey(DebridService.TOR_BOX, "fixture-key")) }
@@ -581,10 +876,13 @@ class TorBoxUsenetWaitTest {
             val path = exchange.requestURI.path.substringAfterLast("/")
             val query = exchange.requestURI.rawQuery.orEmpty()
             paths += "$path?$query"
+            beforeResponse()
             when (path) {
                 "createusenetdownload" -> {
                     exchange.requestBody.readBytes()
                     if (createStatus == 0) return
+                    if (createStatus in 300..399) exchange.responseHeaders.add("Location", "/unexpected")
+                    if (createStatus == 503) exchange.responseHeaders.add("Retry-After", "0")
                     if (createStatus != 200) { reply(exchange, createStatus, JSONObject()); return }
                     if (!createSuccess) {
                         reply(exchange, 200, JSONObject().put("success", false).put("error", "fixture refusal").put("data", JSONObject.NULL))
@@ -621,7 +919,7 @@ class TorBoxUsenetWaitTest {
                 .put("progress", if (ready) 1 else progress ?: JSONObject.NULL)
                 .put("eta", if (ready) 0 else eta ?: JSONObject.NULL)
                 .put("files", if (!ready) JSONArray() else JSONArray().put(
-                    JSONObject().put("id", 7).put("name", "Show.S02E34.mkv").put("short_name", "Show.S02E34.mkv").put("size", 1_000_000),
+                    JSONObject().put("id", 7).put("name", path).put("short_name", path.substringAfterLast('/')).put("size", 1_000_000),
                 ))
         }
 

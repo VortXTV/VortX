@@ -30,7 +30,22 @@ struct InfuseHandoff: Codable, Equatable {
     }
 }
 
+/// The exact registration travels with the launch until the platform accepts it.
+struct InfuseLaunch: Sendable {
+    let url: URL
+    let registration: InfuseHandoff?
+}
+
 enum InfuseReturnPolicy {
+    /// Do not prune siblings or erase progress that arrived before the launch completion.
+    static func removingFailed(_ registration: InfuseHandoff?, from pending: [InfuseHandoff]) -> [InfuseHandoff]? {
+        guard let registration, registration.returnedPositionSeconds == nil,
+              let index = pending.firstIndex(of: registration) else { return nil }
+        var remaining = pending
+        remaining.remove(at: index)
+        return remaining
+    }
+
     /// Where the pending handoffs are saved on this device. `DevicePlaybackMemory` purges it.
     static let storeKey = "vortx.infuse.handoffs"
     static let successHost = "infuse-return"

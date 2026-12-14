@@ -35,7 +35,8 @@ interface SmbFileSource : Closeable {
 }
 
 /** A file inside a share and the login that opens it. Not a data class, so no toString can print the password. */
-class SmbTarget(val location: SmbLocation, val login: NetworkShareClient.Login, val name: String)
+class SmbTarget(val location: SmbLocation, val login: NetworkShareClient.Login, val name: String,
+                val current: () -> Boolean = { true }, val admitOpen: () -> Boolean = current)
 
 /**
  * Browses SMB shares and opens their files with smbj. Android's libmpv is built without SMB (Apple's MPVKit
@@ -46,16 +47,21 @@ class SmbTarget(val location: SmbLocation, val login: NetworkShareClient.Login, 
 class NetworkShareSmbClient(private val client: SMBClient = DEFAULT_CLIENT) {
 
     /** The visible contents of [folder] (folders first, then videos). */
-    suspend fun list(folder: String, root: String, login: NetworkShareClient.Login): List<NetworkShareEntry> = withContext(Dispatchers.IO) {
+    suspend fun list(folder: String, root: String, login: NetworkShareClient.Login,
+                     current: () -> Boolean = { true }): List<NetworkShareEntry> = withContext(Dispatchers.IO) {
         if (!NetworkSharePolicy.isInside(folder, root)) throw NetworkShareException(NetworkShareException.Reason.REDIRECTED_AWAY)
         val location = NetworkSharePolicy.smbLocation(folder) ?: throw NetworkShareException(NetworkShareException.Reason.INVALID_ADDRESS)
         val shareName = location.share ?: throw NetworkShareException(NetworkShareException.Reason.SMB_SHARE_REQUIRED)
         val items = translate {
+            if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
             client.connect(location.host, location.port).use { connection ->
+                if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
                 connection.authenticate(authentication(login)).use { session ->
+                    if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
                     val share = session.connectShare(shareName) as? DiskShare
                         ?: throw NetworkShareException(NetworkShareException.Reason.NOT_A_SHARE)
                     share.use { disk ->
+                        if (!current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
                         disk.list(location.path).map { it.fileName to (it.fileAttributes and DIRECTORY != 0L) }
                     }
                 }
@@ -70,10 +76,14 @@ class NetworkShareSmbClient(private val client: SMBClient = DEFAULT_CLIENT) {
         val shareName = location.share ?: throw NetworkShareException(NetworkShareException.Reason.SMB_SHARE_REQUIRED)
         val opened = ArrayList<AutoCloseable>()
         try {
+            if (!target.current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
             val connection = client.connect(location.host, location.port).also { opened += it }
+            if (!target.current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
             val session = connection.authenticate(authentication(target.login)).also { opened += it }
+            if (!target.current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
             val share = (session.connectShare(shareName) as? DiskShare)?.also { opened += it }
                 ?: throw NetworkShareException(NetworkShareException.Reason.NOT_A_SHARE)
+            if (!target.current()) throw NetworkShareException(NetworkShareException.Reason.UNAUTHORIZED)
             val file = share.openFile(location.path, EnumSet.of(AccessMask.GENERIC_READ), null, SMB2ShareAccess.ALL,
                 SMB2CreateDisposition.FILE_OPEN, null)
             opened += file
@@ -198,9 +208,10 @@ class NetworkShareSmbRelay(
             val token = parts[1].removePrefix("/").substringBefore('/')
             val target = synchronized(lock) { grants[token]?.takeIf { it.expiresAtMs > now() }?.target }
                 ?: return reply(client, "404 Not Found")
+            if (!target.admitOpen()) return reply(client, "404 Not Found")
             val rangeHeader = lines.drop(1).firstOrNull { it.startsWith("range:", ignoreCase = true) }?.substringAfter(':')?.trim()
             val source = try { open(target) } catch (_: Exception) { return reply(client, "502 Bad Gateway") }
-            source.use { serve(client, method == "HEAD", rangeHeader, it, contentType(target.name)) }
+            source.use { serve(client, method == "HEAD", rangeHeader, it, contentType(target.name), target.current) }
         } catch (_: IOException) {
             // The player went away mid-transfer; nothing to report.
         } catch (_: NetworkShareException) {
@@ -210,7 +221,9 @@ class NetworkShareSmbRelay(
         }
     }
 
-    private fun serve(client: Socket, headOnly: Boolean, rangeHeader: String?, source: SmbFileSource, type: String) {
+    private fun serve(client: Socket, headOnly: Boolean, rangeHeader: String?, source: SmbFileSource,
+                      type: String, current: () -> Boolean) {
+        if (!current()) return reply(client, "404 Not Found")
         val size = source.size
         val range = when (val requested = byteRange(rangeHeader, size)) {
             null -> return reply(client, "416 Range Not Satisfiable", "Content-Range: bytes */$size\r\n")
@@ -228,10 +241,10 @@ class NetworkShareSmbRelay(
         if (!headOnly && !range.isEmpty()) {
             val buffer = ByteArray(CHUNK_BYTES)
             var position = range.first
-            while (position <= range.last) {
+            while (position <= range.last && current()) {
                 val wanted = minOf(CHUNK_BYTES.toLong(), range.last - position + 1).toInt()
                 val read = source.read(position, buffer, wanted)
-                if (read <= 0) break
+                if (read <= 0 || !current()) break
                 out.write(buffer, 0, read)
                 position += read
             }

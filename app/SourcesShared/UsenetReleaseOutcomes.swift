@@ -56,9 +56,14 @@ enum UsenetReleaseOutcomes {
     /// the lookup fails, or ends as not advertised for an engine without release outcomes, and the debt stays for
     /// an engine that has them.
     static func ask(nzbURLs: [String], base: String, servers: [String], memory: UsenetReleaseMemory,
-                    session: URLSession, generation: Int? = nil,
+                    session: URLSession, generation: Int? = nil, lookupID: UUID? = nil,
                     settle: @Sendable () async -> Void = { await UsenetNodeClient.OperationLease.settleCancels() })
         async -> UsenetNodeClient.OutcomeLookupResult {
+        let asked = generation ?? memory.engineGeneration
+        let keys = nzbURLs.map(UsenetReleaseMemory.linkKey)
+        guard let id = lookupID ?? memory.beginLookup(keys: keys, generation: asked) else { return .failed }
+        defer { memory.finishLookup(keys: keys, id: id) }
+        guard asked == memory.engineGeneration else { return .failed }
         let nothing = UsenetNodeClient.OutcomeLookupResult.answered(.init(links: [], posts: []))
         guard !UsenetNodeClient.outcomeLookup(nzbURLs: [], postHashes: [], servers: servers).servers.isEmpty else {
             return nothing
@@ -66,6 +71,7 @@ enum UsenetReleaseOutcomes {
         // The engine may still hold the previous account's book: it forgets first, or nothing is asked.
         if let owed = memory.owedEngineForget {
             await settle()
+            guard asked == memory.engineGeneration else { return .failed }
             switch await UsenetNodeClient.releaseOutcomesForget(base: base, session: session) {
             case .forgot:
                 // A newer account boundary owes another forget: the next lookup asks for that one.
@@ -80,21 +86,25 @@ enum UsenetReleaseOutcomes {
         var result = UsenetNodeClient.OutcomeLookupResult.failed
         var remaining = nzbURLs
         while !remaining.isEmpty {
-            let batch = Array(remaining.prefix(UsenetNodeClient.outcomeLookupLimit))
-            remaining.removeFirst(batch.count)
+            guard asked == memory.engineGeneration else { return .failed }
+            let next = remaining.prefix(UsenetNodeClient.outcomeLookupLimit)
+            remaining.removeFirst(next.count)
+            let batch = next.filter { memory.isPending(key: UsenetReleaseMemory.linkKey($0), id: id) }
             var posts: [String] = []
             for hash in memory.knownPostHashes(forNZBURLs: batch).compactMap({ $0 }) where !posts.contains(hash) {
                 posts.append(hash)
             }
             let lookup = UsenetNodeClient.outcomeLookup(nzbURLs: batch, postHashes: posts, servers: servers)
             guard !lookup.nzbURLs.isEmpty else { continue }
+            let known = memory.knownPostHashes(forNZBURLs: lookup.nzbURLs)
             result = await UsenetNodeClient.releaseOutcomesLookup(base: base, lookup: lookup, session: session)
+            guard asked == memory.engineGeneration else { return .failed }
             if result == .notAdvertised { memory.noteEngineMarksMissing(false) }
             guard case .answered(let outcomes) = result else { return result }
             memory.noteEngineMarksMissing(true)
             memory.applyEngineAnswers(engineAnswers(
-                nzbURLs: lookup.nzbURLs, knownPostHashes: memory.knownPostHashes(forNZBURLs: lookup.nzbURLs),
-                outcomes: outcomes, postHashes: lookup.postHashes), generation: generation)
+                nzbURLs: lookup.nzbURLs, knownPostHashes: known,
+                outcomes: outcomes, postHashes: lookup.postHashes), generation: asked, lookup: id)
         }
         return result
     }
@@ -110,12 +120,13 @@ enum UsenetReleaseOutcomes {
     /// owed. Unlike a lookup it does not wait for the cancels of the operations that boundary closed: it relies on
     /// the engine's outcome epoch, under which the engine records nothing after a forget for a create admitted
     /// before it or for that create's stream. True once the engine confirmed.
-    static func forgetOnEngine(base: String, memory: UsenetReleaseMemory,
+    static func forgetOnEngine(base: String, memory: UsenetReleaseMemory, generation: Int? = nil,
                                session: URLSession = UsenetReleaseLookups.sharedSession) async -> Bool {
+        let asked = generation ?? memory.engineGeneration
         let owed = memory.owedEngineForget
-        guard await forget(base: base, session: session) else { return false }
+        guard asked == memory.engineGeneration, await forget(base: base, session: session) else { return false }
         if let owed { memory.engineForgot(paying: owed) }
-        memory.forgetAll()
+        memory.forgetAll(ifGeneration: asked)
         return true
     }
 }
@@ -146,7 +157,7 @@ final class UsenetReleaseLookups {
     /// Link digests asked (or being asked) for the current list.
     private var asked = Set<String>()
     /// Link digests in a lookup that has not finished.
-    private var pending = Set<String>()
+    private var pending: [String: UUID] = [:]
     private var notAdvertised = false
     private var running: Task<Void, Never>?
 
@@ -168,6 +179,7 @@ final class UsenetReleaseLookups {
             self.list = list
             self.generation = generation
             asked = []
+            pending.removeAll()
             notAdvertised = false
         }
         guard !notAdvertised, let base = endpoint() else { return }
@@ -176,23 +188,28 @@ final class UsenetReleaseLookups {
         var keys: [String] = []
         for url in UsenetReleaseOutcomes.lookupLinks(nzbURLs) {
             let key = UsenetReleaseMemory.linkKey(url)
-            guard !pending.contains(key), !keys.contains(key), !asked.contains(key) || stale.contains(key) else { continue }
+            if let id = pending[key], memory.isPending(key: key, id: id) { continue }
+            guard !keys.contains(key), !asked.contains(key) || stale.contains(key) else { continue }
             wanted.append(url)
             keys.append(key)
         }
-        guard !wanted.isEmpty else { return }
+        guard !wanted.isEmpty, let id = memory.beginLookup(keys: keys, generation: generation) else { return }
         asked.formUnion(keys)
-        pending.formUnion(keys)
+        for key in keys { pending[key] = id }
         let memory = self.memory, servers = self.servers, session = self.session, previous = running
         let token = list, links = wanted, asking = keys
         let lookup: @Sendable () async -> UsenetNodeClient.OutcomeLookupResult = {
-            await UsenetReleaseOutcomes.ask(nzbURLs: links, base: base, servers: servers(), memory: memory,
-                                            session: session, generation: generation)
+            // Waiting behind the previous request can outlive the provider list.
+            // Check before reading credentials as well as when taking the reply.
+            guard generation == memory.engineGeneration,
+                  asking.contains(where: { memory.isPending(key: $0, id: id) }) else { return .failed }
+            return await UsenetReleaseOutcomes.ask(nzbURLs: links, base: base, servers: servers(), memory: memory,
+                                                   session: session, generation: generation, lookupID: id)
         }
         running = Task { [weak self] in
             await previous?.value
             let result = await Task.detached(priority: .utility, operation: lookup).value
-            self?.finished(keys: asking, result: result, list: token, generation: generation)
+            self?.finished(keys: asking, id: id, result: result, list: token, generation: generation)
         }
         #endif
     }
@@ -202,15 +219,17 @@ final class UsenetReleaseLookups {
         await running?.value
     }
 
-    private func finished(keys: [String], result: UsenetNodeClient.OutcomeLookupResult, list: AnyHashable,
-                          generation: Int) {
-        pending.subtract(keys)
+    private func finished(keys: [String], id: UUID, result: UsenetNodeClient.OutcomeLookupResult,
+                          list: AnyHashable, generation: Int) {
         guard list == self.list, generation == self.generation else { return }
+        let current = keys.filter { pending[$0] == id }
+        guard !current.isEmpty else { return }
+        for key in current { pending[key] = nil }
         switch result {
         case .answered: break
         case .notAdvertised: notAdvertised = true
         // Nothing was learned: the next rebuild of this list asks again.
-        case .failed: asked.subtract(keys)
+        case .failed: asked.subtract(current)
         }
     }
 }
