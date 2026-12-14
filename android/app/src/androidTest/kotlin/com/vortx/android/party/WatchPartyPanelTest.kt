@@ -1,5 +1,7 @@
 package com.vortx.android.party
 
+import android.os.Build
+import android.view.KeyEvent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -16,6 +18,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performKeyInput
@@ -44,6 +47,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.sync.WatchPartyAuthSnapshot
 import kotlinx.coroutines.awaitCancellation
@@ -89,9 +93,35 @@ class WatchPartyPanelTest {
         },
     )
 
-    @After fun close() { compose.runOnIdle { session.close() } }
+    private val input = InstrumentationRegistry.getInstrumentation()
+    private var remote = false
+
+    // Standard Android buttons reject keyboard focus in touch mode. Select TV surfaces with
+    // the same D-pad events a remote sends, without a pointer tap switching the mode back.
+    private fun remoteMode() {
+        remote = true
+        input.setInTouchMode(false)
+        input.waitForIdleSync()
+    }
+
+    private fun SemanticsNodeInteraction.remoteSelect() {
+        assertIsFocused()
+        input.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        compose.waitForIdle()
+    }
+
+    @After fun close() {
+        try {
+            compose.runOnIdle { session.close() }
+        } finally {
+            if (remote) {
+                if (Build.VERSION.SDK_INT >= 33) input.resetInTouchMode() else input.setInTouchMode(true)
+            }
+        }
+    }
 
     @Test fun tvConnectedRoomKeepsTitleAndControlsVisibleWithSafeFocus() {
+        remoteMode()
         var exited = false
         var left = false
         compose.setContent {
@@ -123,12 +153,13 @@ class WatchPartyPanelTest {
         compose.onNodeWithText("Back to video", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertEquals(Color.Black, layouts.single().layoutInput.style.color)
-        back.performClick()
+        back.remoteSelect()
         compose.runOnIdle { assertTrue(exited && !left); assertTrue(requests.isEmpty()) }
     }
 
     @OptIn(ExperimentalTestApi::class)
     @Test fun tvRemoteCanReadEveryChatMessageBeforeTheFooter() {
+        remoteMode()
         val lines = List(8) { WatchPartyChat.Line("Message ${it + 1}", it == 7, it.toLong()) }
         var exited = false
         compose.setContent {
@@ -220,6 +251,7 @@ class WatchPartyPanelTest {
 
     @OptIn(ExperimentalTestApi::class)
     @Test fun tvRailKeepsSettingsReachableAndOpensTheRoomWithoutChangingTabs() {
+        remoteMode()
         var height by mutableStateOf(540.dp)
         var eligible by mutableStateOf(true)
         var selected: TvDestination? = null
@@ -243,14 +275,14 @@ class WatchPartyPanelTest {
         }
         settings.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.DirectionDown) }
         action.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.DirectionUp) }
-        settings.assertIsFocused().performClick()
+        settings.assertIsFocused().remoteSelect()
         compose.runOnIdle {
             assertEquals(TvDestination.SETTINGS, selected)
             assertTrue(!party.showing)
             height = 720.dp
         }
         settings.performSemanticsAction(SemanticsActions.RequestFocus).performKeyInput { pressKey(Key.DirectionDown) }
-        action.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.Enter) }
+        action.assertIsFocused().assertIsDisplayed().remoteSelect()
         compose.runOnIdle {
             assertTrue(party.showing)
             assertEquals(TvDestination.SETTINGS, selected)
@@ -263,6 +295,7 @@ class WatchPartyPanelTest {
     }
 
     @Test fun tvQuickActionsKeepPartyBesideSurpriseWithReadableFocus() {
+        remoteMode()
         lateinit var party: WatchPartyRoom
         lateinit var surprise: String
         var picks = 0
@@ -279,15 +312,16 @@ class WatchPartyPanelTest {
         val left = shuffle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         val right = action.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
         assertTrue(right.left >= left.right && right.center.y in left.top..left.bottom)
-        shuffle.performClick()
+        shuffle.performSemanticsAction(SemanticsActions.RequestFocus).remoteSelect()
         val afterError = action.fetchSemanticsNode().boundsInRoot
         assertTrue(afterError.center.y in left.top..left.bottom)
-        action.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        input.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
+        action.assertIsFocused()
         val layouts = mutableListOf<TextLayoutResult>()
         compose.onNodeWithText("Watch Party", useUnmergedTree = true)
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
         assertEquals(Color.Black, layouts.single().layoutInput.style.color)
-        action.performClick()
+        action.remoteSelect()
         compose.runOnIdle {
             assertTrue(party.showing)
             assertEquals(1, picks)
@@ -297,6 +331,7 @@ class WatchPartyPanelTest {
     }
 
     @Test fun focusedPartyTextOverridesTheThemeForContrast() {
+        remoteMode()
         compose.setContent { VortXTheme(useProfileTheme = false) { WatchPartyButton(session) {} } }
         val button = compose.onNodeWithText("Watch Party")
         button.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
@@ -321,7 +356,9 @@ class WatchPartyPanelTest {
         field.performTextReplacement("x".repeat(1025))
         compose.onNodeWithText("Review invite").assertIsNotEnabled()
         field.performTextReplacement(link)
-        compose.onNodeWithText("Review invite").performScrollTo().performClick()
+        remoteMode()
+        compose.onNodeWithText("Review invite").performScrollTo()
+            .performSemanticsAction(SemanticsActions.RequestFocus).remoteSelect()
         compose.onNodeWithText("Playing on this device").assertExists()
         compose.onNodeWithText("Example show · S2 E3").assertExists()
         compose.onNodeWithText(room, substring = true).assertDoesNotExist()
@@ -344,13 +381,15 @@ class WatchPartyPanelTest {
     }
 
     @Test fun tvMustExplicitlyChoosePairingAndCanCancelBeforeACodeReturns() {
+        remoteMode()
         television = true
         compose.setContent { WatchPartyPanel(session, "Example") {} }
-        compose.onNodeWithText("Join a party").performScrollTo().performClick()
+        compose.onNodeWithText("Join a party").performScrollTo()
+            .performSemanticsAction(SemanticsActions.RequestFocus).remoteSelect()
         compose.onNodeWithText("Pair by phone").assertIsFocused()
         compose.runOnIdle { assertTrue(requests.isEmpty()) }
-        compose.onNodeWithText("Pair by phone").performScrollTo().performClick()
-        compose.onNodeWithText("Cancel pairing").performClick()
+        compose.onNodeWithText("Pair by phone").performScrollTo().remoteSelect()
+        compose.onNodeWithText("Cancel pairing").remoteSelect()
         compose.onNodeWithText("Pair by phone").assertExists()
         compose.runOnIdle { assertEquals(listOf("/handoff"), requests) }
     }
