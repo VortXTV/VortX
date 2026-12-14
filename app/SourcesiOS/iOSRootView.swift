@@ -559,16 +559,24 @@ struct iOSRootView: View {
         #endif
     }
 
+    private var showsHomeModes: Bool {
+        tab == .home && mergeHomeDiscover && !hideDiscoverTab && !homeHasDestination
+    }
+
     @ViewBuilder private var browseActions: some View {
         if !usesPhoneToolbar || (tab != .home && tab != .discover) {
             HStack(spacing: Theme.Space.xs) {
-                if tab == .home, mergeHomeDiscover, !hideDiscoverTab, !homeHasDestination {
+                if showsHomeModes {
                     HStack(spacing: Theme.Space.xs) {
                         homeModeButton("Featured", discover: false)
                         homeModeButton("Discover", discover: true)
                     }
                     .padding(6)
+                    #if os(macOS)
+                    .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
+                    #else
                     .vortxGlass(in: Capsule())
+                    #endif
                     .padding(.vertical, Theme.Space.xs)
                 } else {
                     Spacer(minLength: 0)
@@ -723,12 +731,17 @@ struct iOSRootView: View {
 
     private var measuredTabContent: some View {
         GeometryReader { geometry in
+            #if os(macOS)
+            selectedTabContent
+                .environment(\.cinemaCardViewportWidth, geometry.size.width)
+            #else
             VStack(spacing: 0) {
                 browseActions
                 selectedTabContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .environment(\.cinemaCardViewportWidth, geometry.size.width)
             }
+            #endif
         }
     }
 
@@ -739,6 +752,23 @@ struct iOSRootView: View {
     }
 
     private var cinematicTopBar: some View {
+        VStack(spacing: 0) {
+            cinematicNavigationRow
+            #if os(macOS)
+            if showsHomeModes { browseActions }
+            #endif
+        }
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: CinemaNavigationHeightKey.self, value: geometry.size.height)
+            }
+        }
+        .onPreferenceChange(CinemaNavigationHeightKey.self) { height in
+            if height > 0, height != navigationHeight { navigationHeight = height }
+        }
+    }
+
+    private var cinematicNavigationRow: some View {
         HStack(spacing: Theme.Space.sm) {
             VortXWordmark(fontSize: 22).fixedSize()
             horizontalTabBar
@@ -749,7 +779,7 @@ struct iOSRootView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 17, weight: .semibold))
                     .frame(width: 44, height: 44)
-                    .vortxGlassDisc()
+                    .vortxGlassControl(in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Search movies or series")
@@ -765,14 +795,6 @@ struct iOSRootView: View {
         .padding(.horizontal, Theme.Space.md)
         .padding(.vertical, Theme.Space.sm)
         .frame(maxWidth: .infinity)
-        .background {
-            GeometryReader { geometry in
-                Color.clear.preference(key: CinemaNavigationHeightKey.self, value: geometry.size.height)
-            }
-        }
-        .onPreferenceChange(CinemaNavigationHeightKey.self) { height in
-            if height > 0, height != navigationHeight { navigationHeight = height }
-        }
     }
 
     private var horizontalTabBar: some View {
@@ -781,7 +803,11 @@ struct iOSRootView: View {
             horizontalTabItems.fixedSize(horizontal: true, vertical: true)
             scrollingHorizontalTabBar
         }
+        #if os(macOS)
+        .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
+        #else
         .vortxGlass(in: Capsule())
+        #endif
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
@@ -953,7 +979,11 @@ struct iOSRootView: View {
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .frame(width: 44, height: 44)
+                #if os(macOS)
+                .vortxGlassControl(in: Circle())
+                #else
                 .vortxGlassDisc()
+                #endif
         }
         .buttonStyle(.plain)
         .disabled(!profiles.canRequestPicker)

@@ -687,7 +687,11 @@ struct FeaturedHeroView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .padding(.horizontal, Theme.Space.md)
                     .padding(.vertical, Theme.Space.sm)
+                    #if os(macOS)
+                    .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill, tone: .scrim, role: .chrome)
+                    #else
                     .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill)
+                    #endif
             }
             .buttonStyle(.plain)
         }

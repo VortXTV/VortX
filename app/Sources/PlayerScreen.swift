@@ -4088,7 +4088,7 @@ struct PlayerScreen: View {
                     .padding()
                 }
                 #if os(macOS)
-                .frame(minWidth: 520, minHeight: 560)
+                .modifier(MacWatchPartySheet())
                 #else
                 .presentationDragIndicator(.visible)
                 #endif

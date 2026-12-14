@@ -935,29 +935,31 @@ struct iOSDetailView: View {
                             // builds the player launch with the meta `type` preserved so the player's live path
                             // engages (see PlayerScreen + MPVMetalViewController.configureLiveMode).
                             if LiveTypes.contains(type) {
-                                livePage
+                                AnyView(livePage)
                             } else {
                                 // The Sources action in the hero row scrolls to this anchor.
                                 hero(width: geo.size.width, height: geo.size.height) { withAnimation { proxy.scrollTo(Self.sourcesAnchor, anchor: .top) } }
                                 // #9: on a wide iPad/Mac window keep the hero full-bleed but cap the
                                 // source-heavy content to a readable column and center it (long lines hurt
                                 // readability). iPhone (and any narrow width) stays full-width as before.
+                                // The phone resolves both branches' metadata even when only one is visible.
+                                // Bound each before they join, leaving episode construction inside the freeze.
                                 if isEpisodic {
                                     PlaybackCoveredFreeze(isSuspended: episodeSectionSuspended) {
-                                        episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                                        AnyView(episodeList(viewportWidth: geo.size.width, pageProxy: proxy))
                                     }
                                     .equatable()
                                 } else {
-                                    sourceSection.id(Self.sourcesAnchor)
+                                    AnyView(sourceSection.id(Self.sourcesAnchor)
                                         .frame(maxWidth: geo.size.width > Theme.Space.wideLayoutMinWidth ? Theme.Space.contentColumn : .infinity)
-                                        .frame(maxWidth: .infinity)
+                                        .frame(maxWidth: .infinity))
                                 }
-                                whereToWatchSection
-                                collectionSection
-                                relationsSection
-                                collectionChronologySection
-                                extrasSection
-                                moreLikeThisSection
+                                AnyView(whereToWatchSection)
+                                AnyView(collectionSection)
+                                AnyView(relationsSection)
+                                AnyView(collectionChronologySection)
+                                AnyView(extrasSection)
+                                AnyView(moreLikeThisSection)
                             }
                         }
                         .padding(.bottom, Theme.Space.xl)
@@ -4627,7 +4629,7 @@ struct iOSDetailView: View {
 
                 // Mac / iPad: the whole season as a grid of the same cards, read top to bottom with the page.
                 if wideDetailLayout {
-                    episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts)
+                    AnyView(episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts))
                         // The grid's counterpart of the rail's opening scroll: the page opens on the episode the
                         // viewer is on (Naruto opened on episode 1 on Mac). Same one-shot claim per season, so a
                         // late history update never moves the page again; episode 1 keeps the hero in view.
@@ -4654,7 +4656,7 @@ struct iOSDetailView: View {
                     // Phone: keep the episode rail horizontal so one large cinematic card owns the reader's attention.
                     // LazyHStack still bounds thumbnail construction for long seasons; the parent detail scroll
                     // remains vertical, so this rail does not create a competing cross-axis focus path.
-                    ScrollViewReader { railProxy in
+                    AnyView(ScrollViewReader { railProxy in
                         VStack(spacing: Theme.Space.sm) {
                             ScrollView(.horizontal, showsIndicators: true) {
                                 LazyHStack(alignment: .top, spacing: Theme.Space.md) {
@@ -4719,7 +4721,7 @@ struct iOSDetailView: View {
                             episodeRailFirstVisible = index
                             railProxy.scrollTo(focusRequest.ids[index], anchor: .leading)
                         }
-                    }
+                    })
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel("Episodes")
                 }

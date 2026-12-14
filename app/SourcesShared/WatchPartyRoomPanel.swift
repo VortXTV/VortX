@@ -1199,8 +1199,10 @@ struct WatchPartyRoomPanel: View {
         .frame(maxWidth: 520, alignment: .leading)
         #endif
         .padding(24)
+        #if !os(macOS)
         .vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
                     fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill)
+        #endif
         .task {
             model.reviewPending()
             if !model.isAvailable { await model.checkAvailability() }
@@ -1559,3 +1561,26 @@ extension WatchPartyPendingInvite {
         return receive(url, for: allowed() ? VortXSyncManager.shared.captureWatchPartyAuth() : nil)
     }
 }
+
+#if os(macOS)
+/// Both presenters use the sheet itself as the only backdrop, including below short room content.
+struct MacWatchPartySheet: ViewModifier {
+    @GlassDeviceTier private var tier
+
+    func body(content: Content) -> some View {
+        content
+            .frame(minWidth: 520, minHeight: 560)
+            .presentationBackground {
+                switch tier {
+                case .solid:
+                    Theme.Palette.canvas
+                case .tint:
+                    VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim)
+                case .frost, .liquid:
+                    Rectangle().fill(.ultraThinMaterial)
+                        .overlay(VortXGlass.fill(0.18, tone: .scrim))
+                }
+            }
+    }
+}
+#endif

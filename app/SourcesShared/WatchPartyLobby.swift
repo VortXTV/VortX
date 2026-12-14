@@ -534,7 +534,11 @@ struct WatchPartyEntry: View {
             Label(choose ? "Choose for party" : "Watch Party", systemImage: "person.2.fill")
                 .font(.headline)
         }
+        #if os(macOS)
+        .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
+        #else
         .buttonStyle(ChipButtonStyle(selected: lobby.connected))
+        #endif
         .accessibilityHint("Start or join a party, or return to your room")
     }
 
@@ -583,7 +587,7 @@ struct WatchPartyEntry: View {
                 WatchPartyRoomPanel(model: item.room, onClose: close).padding()
             }
             #if os(macOS)
-            .frame(minWidth: 520, minHeight: 560)
+            .modifier(MacWatchPartySheet())
             #else
             .presentationDragIndicator(.visible)
             #endif
