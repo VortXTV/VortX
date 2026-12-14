@@ -71,7 +71,7 @@ def stage(args):
         for abi in sorted(gate.ABIS):
             data = gate.inspect_file(candidate / abi / LIBRARY, 384 * gate.MIB)
             gate.elf(data, abi, allowed)
-            gate.scan_bytes(data, forbidden, allowed)
+            gate.scan_bytes(data, forbidden, allowed, binary=True)
         gate.check(before == gate.inventory(source, files) and after == gate.inventory(candidate, files))
         gate.check(not os.path.lexists(final))
         candidate.rename(final)
