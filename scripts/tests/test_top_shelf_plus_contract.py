@@ -4089,6 +4089,7 @@ def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
     ordered(writer, "func previousLocalTarget(", "profile.id == profiles.activeID", "intent.source == .local",
             "intent.context.nativeTarget", "intent.context.preferences.source == .local",
             "intent.context.preferences == ContinueWatchingPreferences.value(",
+            "source: profile.discovery?.continueWatchingSource,", "window: profile.discovery?.continueWatchingWindow)",
             "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
             "parts.profileID == profile.id", "parts.continueWatchingIsLocal",
             "!parts.gate.isClosed", "parts.gate == currentGate()", "return target")
@@ -4143,6 +4144,7 @@ def _() -> None:
 def _() -> None:
     writer, bridge, facade = read(WRITER), read(SYNC_BRIDGE), read(SYNC_FACADE)
     for guard in ("reason == .staleIntent && ", "target != nil && !core.hasUnappliedTopShelfProfile",
+                  "profile.discovery?.continueWatchingSource", "profile.discovery?.continueWatchingWindow",
                   "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
                   "guard lastAttemptResult != nil", "lastAttemptResult = result"):
         rejects(sync_refresh_contract, changed(writer, guard, "true"), bridge, facade)

@@ -1718,7 +1718,8 @@ enum TopShelfSnapshotWriter {
               let target = intent.context.nativeTarget,
               intent.context.preferences.source == .local,
               intent.context.preferences == ContinueWatchingPreferences.value(
-                source: profile.continueWatchingSource, window: profile.continueWatchingWindow),
+                source: profile.discovery?.continueWatchingSource,
+                window: profile.discovery?.continueWatchingWindow),
               HomeContinueWatchingSelection.awaitsRecapture(intent),
               let settings = verifiedLocalSettings, settings == currentSettings(),
               let parts = lastComposition, parts.profileID == profile.id, parts.continueWatchingIsLocal,
