@@ -361,6 +361,78 @@ private typealias VortXSyncManager = Manager
                "the in-flight refusal writes one reason line for a receive")
     }
 
+    /// Both Connect and Refresh write an add-on revision, including an unchanged collection.
+    /// A history read must never start on the upload of an earlier revision.
+    static func ownerAddonChecks() async {
+        let host = WorkerHost()
+        let capture = host.credentialAuthority.capture()
+        for attempt in 1...2 {
+            host.nativeMutationDidCommit(credentialCapture: capture)
+            let worker = host.pendingSync!
+            await settle { FixtureSleep.sleepers == 1 }
+            host.holdUploads = 1
+            let importStep = Task { await host.confirmOwnerAddonUpload(credentialCapture: capture) }
+            await settle { host.heldUploads == 1 }
+            expect(host.heldUploads == 1 && host.uploads == attempt - 1 && host.nativeDurablePushPending,
+                   "connect and refresh must wait for the new acknowledged revision")
+            host.answerHeldUpload()
+            let result = await importStep.value
+            expect(result == .completed && host.uploads == attempt && !host.nativeDurablePushPending,
+                   "history can proceed only after this upload is accepted")
+            FixtureSleep.wakeAll()
+            await worker.value
+            expect(host.uploadsStarted == attempt, "the delayed background worker must not start a second merge")
+        }
+        let refused = WorkerHost()
+        refused.refuseUploads = 1
+        let failed = await refused.confirmOwnerAddonUpload(credentialCapture: refused.credentialAuthority.capture())
+        expect(failed == .failed && refused.uploads == 0, "a refused backup never authorises a history read")
+
+        let stale = WorkerHost()
+        let retired = stale.credentialAuthority.capture()
+        stale.credentialAuthority.generation += 2
+        let staleResult = await stale.confirmOwnerAddonUpload(credentialCapture: retired)
+        expect(staleResult == .failed && stale.uploadsStarted == 0, "a stale import cannot upload a replacement account")
+        let changed = WorkerHost()
+        let original = changed.credentialAuthority.capture()
+        changed.holdUploads = 1
+        let replaced = Task { await changed.confirmOwnerAddonUpload(credentialCapture: original) }
+        await settle { changed.heldUploads == 1 }
+        changed.credentialAuthority.generation += 2
+        changed.answerHeldUpload()
+        let superseded = await replaced.value
+        expect(superseded == .failed, "a credential change during the upload holds history")
+
+        let busy = WorkerHost()
+        let originalOwner = busy.credentialAuthority.capture()
+        busy.holdUploads = 1
+        let raced = Task { await busy.confirmOwnerAddonUpload(credentialCapture: originalOwner) }
+        await settle { busy.heldUploads == 1 }
+        busy.nativeMutationDidCommit(credentialCapture: originalOwner)
+        let later = busy.pendingSync!
+        await settle { FixtureSleep.sleepers == 1 }
+        busy.answerHeldUpload()
+        let pending = await raced.value
+        expect(pending == .pending && busy.nativeDurablePushPending,
+               "an accepted earlier generation cannot authorise a read through a newer edit")
+        FixtureSleep.wakeAll()
+        await later.value
+        expect(busy.uploads == 2 && !busy.nativeDurablePushPending, "the later edit still syncs")
+
+        let slow = WorkerHost()
+        slow.holdUploads = 1
+        let deadline = await slow.confirmOwnerAddonUpload(credentialCapture: slow.credentialAuthority.capture(),
+                                                          waitLimit: .milliseconds(40))
+        expect(deadline == .pending && slow.heldUploads == 1 && slow.nativeDurablePushPending,
+               "the backup deadline stops the import, leaving a slow upload intact")
+        let delayed = slow.pendingSync!
+        slow.answerHeldUpload()
+        await settle { FixtureSleep.sleepers == 1 && !slow.nativeDurablePushPending }
+        FixtureSleep.wakeAll()
+        await delayed.value
+        expect(slow.uploads == 1, "a late upload is acknowledged only once")
+    }
+
     /// The upload worker after a manual Sync now, and a replay of the owner's Mac log.
     static func workerChecks() async {
         let acknowledged = WorkerHost()
@@ -635,6 +707,7 @@ private typealias VortXSyncManager = Manager
         expect(tvRestore.newCodes == 1 && television.reads == completedReads && television.writes == 1,
                "TV cannot retry a stale decision against the same account's replacement sign-in")
         await manualSyncChecks()
+        await ownerAddonChecks()
         await workerChecks()
         await slowOwnUploadChecks()
         await diagnosticsChecks()

@@ -13,11 +13,10 @@ struct MoveSeedingNagTV: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: Theme.Space.lg) {
+                VStack(spacing: Theme.Space.md) {
                     Image(systemName: sync.hasCompletedFirstSync ? "checkmark.icloud.fill" : "shippingbox.fill")
-                        .font(.system(size: 64, weight: .semibold))
+                        .font(.system(size: 48, weight: .semibold))
                         .foregroundStyle(Theme.Palette.accent)
-                        .padding(.top, Theme.Space.xl)
 
                     if sync.hasCompletedFirstSync {
                         confirmation
@@ -27,17 +26,19 @@ struct MoveSeedingNagTV: View {
                 }
                 .frame(maxWidth: 860)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, Theme.Space.xl)
+                .padding(.horizontal, Theme.Space.xl)
+                .padding(.vertical, Theme.Space.md)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
         }
+        .presentationSizing(.page)
     }
 
     // MARK: Not seeded yet
 
     @ViewBuilder private var nag: some View {
         Text(MoveSeeding.headline)
-            .font(Theme.Typography.screenTitle)
+            .font(Theme.Typography.sectionTitle)
             .foregroundStyle(Theme.Palette.textPrimary)
             .multilineTextAlignment(.center)
         Text(MoveSeeding.message)
@@ -49,7 +50,7 @@ struct MoveSeedingNagTV: View {
             .foregroundStyle(Theme.Palette.textTertiary)
             .multilineTextAlignment(.center)
 
-        VStack(spacing: Theme.Space.md) {
+        VStack(spacing: Theme.Space.sm) {
             // Keyboard-free primary: the QR joiner signs this Apple TV into an EXISTING VortX account and
             // pulls its data down (the right flow for a TV joining an account the phone already seeded).
             NavigationLink {
@@ -64,7 +65,9 @@ struct MoveSeedingNagTV: View {
                     .frame(maxWidth: .infinity)
                 }
             } label: {
-                Label("Sign in with QR code", systemImage: "qrcode").frame(width: 560)
+                Label("Sign in with QR code", systemImage: "qrcode")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 560)
             }
             .buttonStyle(PrimaryActionStyle())
 
@@ -73,7 +76,9 @@ struct MoveSeedingNagTV: View {
             NavigationLink {
                 BackupExportView()
             } label: {
-                Label("Back up this Apple TV", systemImage: "arrow.up.circle").frame(width: 560)
+                Label("Back up this Apple TV", systemImage: "arrow.up.circle")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 560)
             }
             .buttonStyle(ChipButtonStyle(selected: false))
 
@@ -82,7 +87,9 @@ struct MoveSeedingNagTV: View {
             NavigationLink {
                 SyncSettingsView()
             } label: {
-                Label("Create an account with email", systemImage: "person.crop.circle.badge.plus").frame(width: 560)
+                Label("Create an account with email", systemImage: "person.crop.circle.badge.plus")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 560)
             }
             .buttonStyle(ChipButtonStyle(selected: false))
 
@@ -90,7 +97,9 @@ struct MoveSeedingNagTV: View {
                 MoveSeeding.recordLaunchNagDismissal()
                 dismiss()
             } label: {
-                Text("Not now").frame(width: 560)
+                Text("Not now")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 560)
             }
             .buttonStyle(ChipButtonStyle(selected: false))
         }
@@ -108,7 +117,7 @@ struct MoveSeedingNagTV: View {
             synchronizationIsComplete: sync.synchronizationIsComplete,
             pendingSettingsMessage: sync.pendingSettingsMessage
         ))
-            .font(Theme.Typography.screenTitle)
+            .font(Theme.Typography.sectionTitle)
             .foregroundStyle(Theme.Palette.textPrimary)
             .multilineTextAlignment(.center)
         Text(MoveSeeding.lastSyncLine(sync.lastSyncAt))
@@ -117,7 +126,9 @@ struct MoveSeedingNagTV: View {
         Button {
             dismiss()
         } label: {
-            Text("Done").frame(width: 560)
+            Text("Done")
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 560)
         }
         .buttonStyle(PrimaryActionStyle())
     }

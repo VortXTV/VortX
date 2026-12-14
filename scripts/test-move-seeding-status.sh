@@ -80,3 +80,25 @@ xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -wa
     -o "$fixture_dir/move-seeding-status-tests"
 
 "$fixture_dir/move-seeding-status-tests"
+
+# Run the reminder policy separately from the status fixture. SettingsBackup uses
+# just these two Keychain constants. Keep their production values without linking
+# account sessions or accessing a user's real credential store.
+{
+    grep '^enum Keychain {' app/SourcesShared/Keychain.swift
+    grep -E '^    static let (fallbackKeyPrefix|invalidationKeyPrefix) = ' app/SourcesShared/Keychain.swift
+    echo '}'
+} > "$fixture_dir/BackupKeys.swift"
+# The policy fixture writes a complete preferences domain. Give this process its own.
+plutil -create xml1 "$fixture_dir/Info.plist"
+plutil -insert CFBundleIdentifier -string "local.vortx.tests.reminder.$(uuidgen)" "$fixture_dir/Info.plist"
+xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+    app/SourcesShared/MoveSeeding.swift \
+    app/SourcesShared/SettingsBackup.swift \
+    app/SourcesShared/LegacySyncRetention.swift \
+    app/Tests/MoveSeedingPolicyTests.swift \
+    "$fixture_dir/BackupKeys.swift" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$fixture_dir/Info.plist" \
+    -o "$fixture_dir/move-seeding-policy-tests"
+
+"$fixture_dir/move-seeding-policy-tests"

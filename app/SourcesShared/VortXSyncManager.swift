@@ -7009,6 +7009,20 @@ final class VortXSyncManager: ObservableObject {
     /// deliberate "Keep this device" button calls keepThisDeviceOverridingAccount().
     @discardableResult func pushThisDevice() async -> Bool { await syncUp() }
 
+    /// Use the same bounded, restore-gated upload as Sync now. The add-on callback
+    /// can still be en route to this actor, so a clear dirty flag alone proves nothing.
+    /// A later edit keeps its own queue entry and must not race the new history read.
+    func confirmOwnerAddonUpload(credentialCapture capture: CredentialScopeRegistry.Capture,
+                                 waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
+        guard isSignedIn, isCurrent(capture), !Task.isCancelled else { return .failed }
+        let result = await pushThisDeviceForSyncNow(waitLimit: waitLimit)
+        guard isSignedIn, isCurrent(capture), !Task.isCancelled else { return .failed }
+        guard result == .completed else { return result }
+        guard !nativePushQueue.hasPendingPush, !nativeDurablePushPending,
+              activeSyncOperation(for: capture) == nil else { return .pending }
+        return .completed
+    }
+
     /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
     /// account already runs is not a failure: wait for that exact operation, then upload this device and
     /// acknowledge the generation it captured, as flushBackgroundSync does, so the worker does not repeat

@@ -355,6 +355,10 @@ jobs:
             test -s "$VORTX_JNI_LIBRARY" && test ! -L "$VORTX_JNI_LIBRARY"
             test "$(sha256sum "$VORTX_JNI_LIBRARY" | cut -d' ' -f1)" = "$VORTX_JNI_EXPECTED_SHA256"
             export VORTX_JNI_SYNC=1
+            if [[ "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ]]; then
+              export VORTX_EXPECT_ARCHIVE_REPLAY=1
+              export VORTX_EXPECT_EDITION_RESUME=1
+            fi
             suites+=(
               player.PlayerRecoveryParityTest
               engine.NativeDurableWatchReceiptJniTest

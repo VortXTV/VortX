@@ -1,11 +1,4 @@
-// RUN:
-//   xcrun swiftc -strict-concurrency=complete -warnings-as-errors \
-//     app/SourcesShared/MoveSeeding.swift \
-//     app/SourcesShared/SettingsBackup.swift \
-//     app/SourcesShared/CredentialScope.swift \
-//     app/SourcesShared/Keychain.swift \
-//     app/Tests/MoveSeedingPolicyTests.swift \
-//     -o /tmp/vortx-move-seeding-policy-tests && /tmp/vortx-move-seeding-policy-tests
+// RUN: bash scripts/test-move-seeding-status.sh
 
 import Foundation
 
@@ -166,7 +159,11 @@ struct MoveSeedingPolicyTests {
         let dismissalKey = MoveSeeding.launchNagDismissedBuildKey
         let controlKey = "vortx.tests.moveSeedingTransferControl"
         let standard = UserDefaults.standard
-        let bundleID = Bundle.main.bundleIdentifier ?? "unknown"
+        guard let bundleID = Bundle.main.bundleIdentifier,
+              bundleID.hasPrefix("local.vortx.tests.reminder.") else {
+            print("FAIL: the reminder policy needs its isolated test preferences domain")
+            exit(1)
+        }
         let previousDomain = standard.persistentDomain(forName: bundleID)
         let previousDismissal = standard.object(forKey: dismissalKey)
         let previousControl = standard.object(forKey: controlKey)

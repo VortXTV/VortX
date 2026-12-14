@@ -5,7 +5,7 @@ import Foundation
 /// pairing, late source recapture, native action translation, receipt or persistence.
 struct OwnerHistoryLoginPreparation: Sendable {
     struct Incomplete: Error {
-        enum Reason: Sendable { case pendingMetadata, importUnavailable }
+        enum Reason: Sendable { case pendingMetadata, backupUnconfirmed, importUnavailable }
         let reason: Reason
     }
     let acknowledged: VortxNativeSession.OwnerHistoryAcknowledgedRead
@@ -37,6 +37,21 @@ struct OwnerHistoryLoginPreparation: Sendable {
         switch error {
         case let failure as VortxNativeOwnerHistorySource.Failure: return "source.\(failure)"
         case let failure as VortxNativeOwnerHistoryPreparation.Failure: return "preparation.\(failure)"
+        case let failure as OwnerHistoryRawAccountPreparation.Failure:
+            switch failure {
+            case .invalidEnvelope: return "account.invalidEnvelope"
+            case .incompatiblePeerBase: return "account.incompatiblePeerBase"
+            case .providerPending: return "account.providerPending"
+            case .providerReconciliationRequired: return "account.providerReconciliationRequired"
+            }
+        case let failure as OwnerHistoryExactJSON.Failure:
+            switch failure {
+            case .malformed: return "json.malformed"
+            case .excessive: return "json.excessive"
+            case .missing: return "json.missing"
+            case .contradictory: return "json.contradictory"
+            }
+        case OwnerHistoryRawAccountPreparationWorker.Failure.mainThreadExecution: return "worker.mainThreadExecution"
         case let failure as XperiencePersistenceFailure: return "export.\(failure)"
         case let failure as VortxNativeError: return "native.\(VortxNativeError.diagnosticCode(failure))"
         case let failure as LegacyWatchedBitfieldMigrationEvidence.Failure:

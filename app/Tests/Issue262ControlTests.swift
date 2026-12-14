@@ -26,7 +26,7 @@ private enum VortxNativeOwnerAddonImport { struct Incomplete: Error {} }
 // Inert error carrier matching the actual typed outcome; production catch/reload code is extracted unchanged.
 private enum OwnerHistoryLoginPreparation {
     struct Incomplete: Error {
-        enum Reason: Sendable { case pendingMetadata, importUnavailable }
+        enum Reason: Sendable { case pendingMetadata, backupUnconfirmed, importUnavailable }
         let reason: Reason
     }
 }
@@ -187,6 +187,9 @@ private struct Log { func info(_ message: String) {} }
     /* PRODUCTION_TV */
 }
 @MainActor private final class IOSHandoffFixture: HandoffFixture {
+    struct Authentication { var blocksDismissal = false }
+    var showVortXEmail = false
+    var vortxAuthentication = Authentication()
     override func run(_ signedIn: Bool) { handleStremioSignIn(signedIn: signedIn) }
     /* PRODUCTION_IOS */
 }
@@ -225,6 +228,15 @@ private struct Log { func info(_ message: String) {} }
         check(!qrSuccess.busy && !qrSuccess.signingIn, "successful completion retires busy state")
 
         #if VORTX_NATIVE_DATA_ENGINE
+        let ios = IOSHandoffFixture(success)
+        ios.showVortXEmail = true
+        ios.run(true)
+        check(!ios.didHandleSignIn, "Stremio cannot dismiss an open VortX email flow")
+        ios.showVortXEmail = false
+        ios.vortxAuthentication.blocksDismissal = true
+        ios.run(true)
+        check(!ios.didHandleSignIn, "Stremio cannot dismiss an active VortX authentication")
+
         // #267 recovery: real extracted account/card methods, inert storage/native collaborators.
         // This fixture proves user-intent and ownership controls, not native import durability.
         reset()
@@ -250,7 +262,7 @@ private struct Log { func info(_ message: String) {} }
               "saved-connection retries read confirmed storage once per user action")
         recoveryCard.cancelImport()
 
-        for reason in [OwnerHistoryLoginPreparation.Incomplete.Reason.pendingMetadata, .importUnavailable] {
+        for reason in [OwnerHistoryLoginPreparation.Incomplete.Reason.pendingMetadata, .backupUnconfirmed, .importUnavailable] {
             reset(); Keychain.token = "persisted-fixture-only"
             let account = StremioAccount(); account.reloadForActiveProfile()
             let card = CardHandoffFixture(account)
@@ -328,6 +340,7 @@ private struct Log { func info(_ message: String) {} }
         for error in [VortxNativeError.closed as any Error, VortxNativeOwnerAddonImport.Incomplete(),
                       VortxNativeAccountCredentials.OwnerPublicationUncertain(),
                       OwnerHistoryLoginPreparation.Incomplete(reason: .pendingMetadata),
+                      OwnerHistoryLoginPreparation.Incomplete(reason: .backupUnconfirmed),
                       OwnerHistoryLoginPreparation.Incomplete(reason: .importUnavailable)] {
             reset(); CoreBridge.shared.error = error
             let account = StremioAccount(), qr = QRFixture(account)
@@ -345,6 +358,8 @@ private struct Log { func info(_ message: String) {} }
                     switch incomplete.reason {
                     case .pendingMetadata:
                         expected = "The connection and add-ons were saved. Library and history import is waiting for episode metadata. Refresh and retry the import."
+                    case .backupUnconfirmed:
+                        expected = "The connection and add-ons were saved. Once your VortX backup has synced, choose Refresh Stremio import to bring in your library and history."
                     case .importUnavailable:
                         expected = "The connection and add-ons were saved, but the library and history import could not be confirmed. Refresh and retry the import."
                     }
@@ -374,7 +389,7 @@ private struct Log { func info(_ message: String) {} }
                 }
             }
         }
-        for reason in [OwnerHistoryLoginPreparation.Incomplete.Reason.pendingMetadata, .importUnavailable] {
+        for reason in [OwnerHistoryLoginPreparation.Incomplete.Reason.pendingMetadata, .backupUnconfirmed, .importUnavailable] {
             for retired in ["profileABA", "credentialABA"] {
                 reset(); let gate = Gate(), account = StremioAccount()
                 CoreBridge.shared.gate = gate
