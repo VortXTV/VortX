@@ -996,6 +996,31 @@ final class CoreBridge: ObservableObject {
                                 && (try? Self.readNativeCredential(selectorKey)) == selection
                                 && (try? Self.readNativeCredential(selectedSlot)) == token
                         })
+                        if !facade.hasOwnerHistorySession {
+                            // Even a refresh of identical add-ons advances their revision. The first
+                            // history import needs that revision in the backup. Its upload also runs
+                            // a native merge, so it must finish BEFORE taking the single FIFO read.
+                            stage = "backup"
+                            try postOwnACK.withActive {}
+                            guard ProfileStore.shared.activeKeychainAccount == selectedSlot else {
+                                throw VortxNativeError.superseded
+                            }
+                            // Record our own secure selection before the merge refreshes profiles.
+                            // A credential reload relay here would retire the login that just selected it.
+                            try refreshNativeProfiles(reloadCredentials: false)
+                            try postOwnACK.withActive {}
+                            let backup = await VortXSyncManager.shared.confirmOwnerAddonUpload(credentialCapture: capture)
+                            try postOwnACK.withActive {}
+                            guard nativePlaybackBinding(.native(target.binding))?.0 === facade else {
+                                throw VortxNativeError.superseded
+                            }
+                            guard backup == .completed else {
+                                let reason = backup == .pending ? "pending" : "failed"
+                                DiagnosticsLog.log("stremio-import", "history=held stage=backup reason=\(reason)")
+                                throw OwnerHistoryLoginPreparation.Incomplete(reason: .backupUnconfirmed)
+                            }
+                            stage = "capture"
+                        }
                         let acknowledged = try await facade.captureOwnerHistoryLoginRead(receipt: ownAddonACK,
                             verifiedUID: uid, sourceAuthority: postOwnACK)
                         stage = "export"

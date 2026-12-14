@@ -35,6 +35,57 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         defer { cold.close() }; try verify(cold)
         print("Live native short episode: 1000/1375000ms is unwatched Continue Watching, retains exact episode, stays unsaved and survives cold hydration")
     }
+    /// #302. Use the same native install, merge, encrypted checkpoint and raw account
+    /// projection as the app, without a real credential, account or network request.
+    static func ownerAddonBackup(addon: VortxResourceAddon) async throws {
+        let owner = UUID(uuidString: "00000000-0000-0000-0000-000000000302")!
+        let actor = "00000000-0000-0000-0000-000000000303"
+        let scope = VortxAccountScope(account: "synthetic.owner-backup", ownerProfileID: owner.uuidString)
+        let directory = URL(fileURLWithPath: CommandLine.arguments[3]).appendingPathComponent("owner-addon-backup")
+        let store = try VortxEncryptedCheckpointStore(directory: directory, key: SymmetricKey(size: .bits256))
+        let session = try VortxNativeSession(scope: scope, ownerName: "Fixture", abi: VortxCABI(), store: store,
+            transport: VortxCResourceTransport(), allowNewAccount: true, hostActor: actor)
+        let facade = try await VortxNativeCoreFacade.create(session: session, registry: [], changed: { _ in })
+        let provider = try VortxNativeProviderCredentials(scope: scope.account, actor: actor)
+        let descriptor: VortxJSON = .object(["transportUrl": .string(addon.transportUrl), "manifest": addon.manifest!])
+        let original = try OwnerHistoryAccountExport(completeAccountPlaintext: Data(#"{"unrelated":9007199254740993}"#.utf8))
+        var rawHost = try OwnerHistoryAccountExport.hostProjection(
+            VortxNativeHostPreferences(scope: scope, actor: actor).encoded(), scope: scope).document
+        for _ in 0..<2 { // connect, then refresh the very same collection
+            let previous = try JSONDecoder().decode(VortxJSON.self, from: Data(await session.stateJSON().utf8))
+            let remote = previous["nativeSync"]!
+            _ = try await facade.importOwnerAddons([descriptor], expectedProfileID: scope.ownerProfileID,
+                expectedAccountGeneration: facade.accountGeneration, sourceAuthority: XperienceImportLifetime())
+            let installed = facade.profileSnapshot()!.state
+            let registry = facade.registryBinding
+            let binding = facade.watchlistBinding
+            let host = try JSONDecoder().decode(VortxJSON.self, from: rawHost)
+            let sent = try await facade.mergeAccountDocumentReceipt(remote, hostRemote: host, legacyMaterial: nil, hostRemoteRaw: rawHost)
+            rawHost = sent.rawHost
+            check(facade.profileSnapshot()?.state == installed && facade.registryBinding == registry && facade.watchlistBinding == binding)
+            guard let stored = try store.readOwnerHistory(scope: scope), let hostPreferences = stored.hostPreferences else {
+                throw VortxNativeError.invalidSnapshot
+            }
+            check(!facade.hasOwnerHistorySession && stored.ownerHistoryAccountBase == nil)
+            let source = try VortxNativeOwnerHistorySource.Capture(scope: scope, profileID: owner, verifiedUID: "fixture", snapshotData: stored.snapshot)
+            func reconcile(_ native: VortxJSON) throws -> OwnerHistoryAccountExport {
+                let cloud = try original.projectingGenericHost(native: native, host: sent.rawHost,
+                    profileEditResults: sent.presentation["profileEditResults"]!)
+                return try OwnerHistoryRawAccountPreparation.reconcile(plaintext: cloud.encoded(), source: source,
+                    snapshotData: stored.snapshot, hostPreferencesData: hostPreferences,
+                    ownerHistoryLocalData: stored.ownerHistoryLocal, readOwnerUID: "fixture", provider: provider)
+            }
+            do {
+                _ = try reconcile(remote)
+                fatalError("a stale pre-import backup authorised a newer add-on revision")
+            } catch OwnerHistoryRawAccountPreparation.Failure.incompatiblePeerBase {}
+            let updated = try reconcile(sent.presentation["nativeSync"]!)
+            check(updated.raw("unrelated") == original.raw("unrelated"))
+        }
+        await facade.shutdown()
+        print("PASS owner connect and refresh reject stale backups and reconcile the matching revision")
+    }
+
     static func changedFieldNotifications(addon: VortxResourceAddon) async throws {
         let scope = VortxAccountScope(account: "notification-fixture", ownerProfileID: "notification-owner")
         let checkpoint = try VortxEncryptedCheckpointStore(directory: URL(fileURLWithPath: CommandLine.arguments[3]).appendingPathComponent("notifications"), key: SymmetricKey(size: .bits256))
@@ -166,6 +217,7 @@ private final class NativeFieldNotifications: @unchecked Sendable {
         let fixture = try JSONDecoder().decode([String: VortxJSON].self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
         let port = CommandLine.arguments[2]
         let addon = VortxResourceAddon(id: "source-identity", transportUrl: "http://127.0.0.1:\(port)/manifest.json", manifest: fixture["manifest"])
+        try await ownerAddonBackup(addon: addon)
         try await changedFieldNotifications(addon: addon)
         try await nativeHostFieldCAS()
         let bridge = VortxResourceBridge(transport: try VortxCResourceTransport())

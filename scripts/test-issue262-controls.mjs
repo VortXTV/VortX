@@ -87,7 +87,16 @@ for (const [key, start, end] of [
   assert(lower >= 0 && upper > lower);
   const active = nativeActive(source.slice(lower, upper));
   assert(!active.includes('keepThisDeviceOverridingAccount()'), `${key} native conflict exposes unsupported override`);
-  assert(active.includes('mergeBoth()') && active.includes('useAccountData()'), `${key} loses supported choices`);
+  if (key === 'backup') {
+    const resolve = member(source, 'private func resolve(_ decision: BackupDecision)');
+    assert(active.includes('resolve(.merge)') && active.includes('resolve(.useAccount)'), 'backup loses supported choices');
+    assert(resolve.includes('case .merge: outcome = await manager.mergeBoth(credentialCapture: owner.credential)')
+      && resolve.includes('case .useAccount: outcome = await manager.useAccountData(credentialCapture: owner.credential)')
+      && resolve.includes('isCurrent(owner)') && !resolve.includes('keepThisDeviceOverridingAccount'),
+      'backup must resolve both choices with the original credential and no override');
+  } else {
+    assert(active.includes('mergeBoth()') && active.includes('useAccountData()'), `${key} loses supported choices`);
+  }
 }
 const extracted = {
   qr: ['private func start()', 'private func stop()'].map(s => member(inputs.qr, s)).join('\n'),

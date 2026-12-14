@@ -46,6 +46,7 @@ const worker = method(manager, 'func requestSyncSoon(progressOnly: Bool = false)
 assert.equal(worker.split('FixtureSleep.sleep(nanoseconds:').length, 2, 'the worker has one clock dependency');
 const workerMethods = [
   ...slotMarkers, ...manualMarkers,
+  'func confirmOwnerAddonUpload(',
   'func nativeMutationDidCommit(credentialCapture capture: CredentialScopeRegistry.Capture, progressOnly: Bool = false) {',
 ].map(marker => method(manager, marker)).concat(manualDeclarations, worker);
 const pushQueue = method(policy, 'struct PushQueue: Equatable {');
@@ -80,6 +81,28 @@ writeFileSync(source, fixture);
 execFileSync('/usr/bin/nice', ['-n', '15', 'xcrun', 'swiftc', '-j', '1', '-num-threads', '1', '-parse-as-library',
   '-swift-version', '6', '-strict-concurrency=complete', '-warnings-as-errors', source, '-o', binary], { stdio: 'inherit' });
 execFileSync(binary, [], { stdio: 'inherit' });
+
+// Both login entry points share this bridge. Never take a history lease before the
+// add-on upload, nor refresh a failed lease from whatever state happens to be current.
+const bridge = readFileSync('app/SourcesShared/CoreBridge.swift', 'utf8');
+const owner = method(bridge, '@MainActor private func authenticateNativeOwnerAccount(');
+let pos = -1;
+for (const step of ['let ownAddonACK = try await facade.importOwnerAddons(',
+  'let postOwnACK = VortxNativeOwnAccountProducer.Authority(generations: [importGeneration]',
+  'if !facade.hasOwnerHistorySession {', 'try postOwnACK.withActive {}',
+  'ProfileStore.shared.activeKeychainAccount == selectedSlot', 'try refreshNativeProfiles(reloadCredentials: false)',
+  'try postOwnACK.withActive {}', 'await VortXSyncManager.shared.confirmOwnerAddonUpload(credentialCapture: capture)',
+  'try postOwnACK.withActive {}', 'nativePlaybackBinding(.native(target.binding))?.0 === facade',
+  'guard backup == .completed else', 'throw OwnerHistoryLoginPreparation.Incomplete(reason: .backupUnconfirmed)',
+  'facade.captureOwnerHistoryLoginRead(receipt: ownAddonACK,', 'verifiedUID: uid, sourceAuthority: postOwnACK)',
+  'prepareOwnerHistoryAccountExport(', 'facade.importOwnerHistory(prepared)']) {
+  const next = owner.indexOf(step, pos + 1);
+  assert(next > pos, 'owner import order: ' + step);
+  pos = next;
+}
+assert.equal(owner.split('captureOwnerHistoryLoginRead(').length, 2, 'only the original post-ACK lease');
+assert(!owner.includes('afterUserChoseThisDevice') && !owner.includes('Task.sleep('));
+console.log('PASS owner import confirms the add-on revision before its single history read');
 
 // Source contracts for callers and log lines the executable checks cannot reach.
 assert(manager.includes('    @discardableResult func pushThisDevice() async -> Bool { await syncUp() }'),
