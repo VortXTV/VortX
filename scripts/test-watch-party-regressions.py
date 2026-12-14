@@ -99,6 +99,13 @@ def verify_player_entries(sources):
     lobby = sources[str(SOURCE / "WatchPartyLobby.swift")]
     unique(lobby, b"#if os(tvOS)\n        let writable = false")
     unique(lobby, b"WatchPartyPanelModel(chatWritable: writable")
+    opening = lobby[unique(lobby, b"func open() -> WatchPartyPanelModel? {"):].split(b"\n    }", 1)[0]
+    admission = unique(opening, b"\n        guard foreground, eligible, let auth = authentication() else { return nil }")
+    reuse = unique(opening, b"\n        if let model { return model }")
+    create = unique(opening, b"\n        let room = WatchPartyPanelModel(chatWritable: writable,")
+    store = unique(opening, b"\n        model = room")
+    if not admission < reuse < create < store < unique(opening, b"\n        return room"):
+        raise RuntimeError("opening Watch Party must reuse the current viewer's room before creating another")
     for shell in ("app/SourcesiOS/iOSRootView.swift", "app/SourcesTV/RootTabView.swift"):
         unique(sources[shell], b".modifier(WatchPartyLifetime())")
         unique(sources[shell], b"WatchPartyShellBar()")
