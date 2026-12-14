@@ -42,6 +42,7 @@ final class WatchPartyClientSession {
         let leaderId: String?
         let capability: String
         let inviteCode: String
+        let hostHandle: String
         let snapshot: Snapshot
     }
 
@@ -65,7 +66,7 @@ final class WatchPartyClientSession {
         let leaseRemainingMs: Int64?
     }
 
-    enum Failure: Error { case signedOut, staleAuth, invalidRoom, rejected, malformed, expired, ownerChanged, reservationRetired }
+    enum Failure: Error { case signedOut, staleAuth, invalidRoom, rejected, malformed, expired, ownerChanged, reservationRetired, budgetExhausted, hostActive, roomEnded }
 
     struct Dependencies {
         let http: @MainActor (URLRequest, Set<String>, Int) async throws -> AuthenticatedHTTPResponse
@@ -83,7 +84,7 @@ final class WatchPartyClientSession {
         }
     }
 
-    private let base = URL(string: "https://api.vortx.tv/v1/watch-parties")!
+    private let base = URL(string: "https://api.vortx.tv/v1/watch-parties-beta2")!
     private let allowedHosts: Set<String> = ["api.vortx.tv"]
     private let dependencies: Dependencies
     private var socket: (any WatchPartySessionSocket)?
@@ -91,6 +92,7 @@ final class WatchPartyClientSession {
     private var operationGeneration: UUID { operationFence.current }
     private var reservationGeneration: UUID?
     private var reserveWasSent = false
+    private var reservationStarts: [Double] = []
     private var latestReservationRetirementSequence: Int64?
     private struct PendingPublication {
         let reservationID: UUID
@@ -105,8 +107,17 @@ final class WatchPartyClientSession {
     private var publicationTimeoutTask: Task<Void, Never>?
     private var member: Membership?
     private var roomKey: Data?
+    private(set) var chat: WatchPartyChat?
+    private(set) var phone: WatchPartyPhone?
+    private var activeChatTicket: UUID?
+    var onPhoneView: (@MainActor (WatchPartyPhone.View?) -> Void)?
+    var performPhoneControl: (@MainActor (WatchPartyPhone.Command) -> Bool)?
+    private var chatTail: Task<Void, Never>?
+    var currentChatAccess: (@MainActor () -> WatchPartyChat.Access?)?
+    var onChatView: (@MainActor (WatchPartyChat.View?) -> Void)?
     private var playbackState: WatchPartyClientState?
     private var renewalTask: Task<Void, Never>?
+    private var leaderRenewalInFlight: UUID?
     private var reservationContinuation: CheckedContinuation<Reservation, Error>?
     private var reservationTimeoutTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
@@ -160,22 +171,134 @@ final class WatchPartyClientSession {
     }
 #endif
 
+    private static let betaBuild = 305
+
+    static func supportsBeta(version: String?, build: String?, enabled: Bool) -> Bool {
+        enabled && version == "0.5.8" && build == String(betaBuild)
+    }
+
+    /// The same ephemeral, no-redirect transport as room requests, without account headers.
+    /// A positive applies to one action. No result is shared between players or profiles.
+    func isServiceReady() async -> Bool {
+        struct Availability: Decodable {
+            let enabled: Bool
+            let build: Int
+            let protocolVersion: Int
+            enum CodingKeys: String, CodingKey { case enabled, build, protocolVersion = "protocol" }
+        }
+        let limit = 1_024
+        var request = URLRequest(url: base.appendingPathComponent("availability"),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+        request.httpMethod = "GET"
+        request.setValue(String(Self.betaBuild), forHTTPHeaderField: "X-VortX-Party-Build")
+        request.httpShouldHandleCookies = false
+        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard !Task.isCancelled, let response = try? await dependencies.http(request, allowedHosts, limit),
+              !Task.isCancelled, response.statusCode == 200, response.data.count <= limit,
+              let receipt = try? JSONDecoder().decode(Availability.self, from: response.data) else { return false }
+        return receipt.enabled && receipt.build == Self.betaBuild && receipt.protocolVersion == 1
+    }
+
+    struct HandoffBox: Decodable {
+        let box: String
+        fileprivate let read: String
+        let expiresIn: Int
+    }
+
+    struct HandoffEnvelope: Decodable { let nonce: String; let data: String }
+
+    func openHandoff(auth: Auth, currentAuth: @MainActor () -> Auth?) async throws -> HandoffBox {
+        let response = try await postResponse("/handoff", body: EmptyRequest(), auth: auth,
+                                              currentAuth: currentAuth, timeout: 4)
+        guard response.statusCode == 200 else { throw Failure.rejected }
+        let receipt = try AuthenticatedHTTPTransport.decodeJSON(HandoffBox.self, from: response.data)
+        guard receipt.expiresIn == 120, receipt.box != receipt.read,
+              [receipt.box, receipt.read].allSatisfy({ $0.utf8.count == 32 && Self.validOpaque($0) }) else {
+            throw Failure.malformed
+        }
+        return receipt
+    }
+
+    func readHandoff(_ mailbox: HandoffBox, auth: Auth, currentAuth: @MainActor () -> Auth?) async throws -> HandoffEnvelope? {
+        struct ReadRequest: Encodable { let box: String; let read: String }
+        let response = try await postResponse("/handoff/read", body: ReadRequest(box: mailbox.box, read: mailbox.read),
+                                              auth: auth, currentAuth: currentAuth, timeout: 4)
+        if response.statusCode == 204 && response.data.isEmpty { return nil }
+        guard response.statusCode == 200 else { throw Failure.rejected }
+        return try AuthenticatedHTTPTransport.decodeJSON(HandoffEnvelope.self, from: response.data)
+    }
+
+    func waitForHandoffPoll() async throws { try await dependencies.sleep(4_000_000_000) }
+    func waitForHostSnapshot() async throws { try await dependencies.sleep(5_000_000_000) }
+
+    var canReplaySnapshot: Bool {
+        guard member?.role == "leader", let state = playbackState else { return false }
+        return !state.cancelled && state.pendingChallenge == nil && !isRechallenging &&
+            leaderRenewalInFlight != operationGeneration
+    }
+
     /// Caller generates/stores the returned roomKey in memory and exposes it only in the
     /// local fragment/QR. The invite code never derives or transports that key.
-    func create(auth: Auth, currentAuth: @MainActor () -> Auth?) async throws -> (RoomReceipt, Data) {
+    func create(resuming hostHandle: String? = nil, auth: Auth,
+                currentAuth: @MainActor () -> Auth?) async throws -> (RoomReceipt, Data) {
+        struct ResumeRequest: Encodable { let hostHandle: String }
         invalidateLocalSession()
         let operation = operationGeneration
+        // Reopening a room always starts a new cryptographic session. Nothing about the
+        // previous key, source, title or playhead is sent to the service or restored.
         let key = try Self.newRoomKey()
-        let receipt: RoomReceipt = try await post("", body: EmptyRequest(), auth: auth, currentAuth: currentAuth)
+        let response: AuthenticatedHTTPResponse
+        if let hostHandle {
+            guard Self.validPartyToken(hostHandle) else { throw Failure.invalidRoom }
+            response = try await postResponse("/resume", body: ResumeRequest(hostHandle: hostHandle),
+                                              auth: auth, currentAuth: currentAuth)
+            guard isCurrent(operation) else { throw Failure.ownerChanged }
+            if response.statusCode == 409 { throw Failure.hostActive }
+            if response.statusCode == 410 { throw Failure.roomEnded }
+        } else {
+            response = try await postResponse("", body: EmptyRequest(), auth: auth, currentAuth: currentAuth)
+        }
+        guard response.statusCode == 201 else { throw Failure.rejected }
+        let receipt = try AuthenticatedHTTPTransport.decodeJSON(RoomReceipt.self, from: response.data)
         guard isCurrent(operation), !Task.isCancelled, currentAuth() == auth,
               Self.validOpaque(receipt.roomId), let leaderId = receipt.leaderId,
               Self.validOpaque(leaderId), Self.validOpaque(receipt.capability),
-              Self.validOpaque(receipt.inviteCode), Self.valid(receipt.snapshot) else { throw Failure.malformed }
+              Self.validPartyToken(receipt.inviteCode), Self.validPartyToken(receipt.hostHandle),
+              receipt.hostHandle != receipt.inviteCode, hostHandle == nil || receipt.hostHandle == hostHandle,
+              Self.valid(receipt.snapshot), let end = receipt.snapshot.expiresAtMs,
+              Self.hostLifetime(expiresAtMs: end) != nil else { throw Failure.malformed }
         guard isCurrent(operation), !Task.isCancelled else { throw Failure.ownerChanged }
         member = Membership(roomId: receipt.roomId, id: leaderId, capability: receipt.capability,
                             role: "leader", incarnation: 1)
         roomKey = key
         return (receipt, key)
+    }
+
+    /// Refreshing an expired invitation does not replace the socket or rotate the active
+    /// key. Only the current, proven leader can request or receive a replacement.
+    func newInvitation(auth: Auth, currentAuth: @MainActor () -> Auth?) async throws
+        -> (roomId: String, inviteCode: String, key: Data, expiresIn: Int) {
+        struct Receipt: Decodable { let inviteCode: String; let expiresIn: Int }
+        let operation = operationGeneration
+        guard let member, member.role == "leader", let socket, let key = roomKey,
+              let state = playbackState, !state.cancelled, monotonicNow() < state.leaseDeadline else {
+            throw Failure.expired
+        }
+        let response = try await postResponse("/\(member.roomId)/invite", body: MemberRequest(member),
+                                              auth: auth, currentAuth: currentAuth, timeout: 8)
+        guard isCurrent(operation), self.member == member, self.socket === socket, roomKey == key,
+              let current = playbackState, !current.cancelled, current.leaderTerm == state.leaderTerm,
+              current.roomGeneration == state.roomGeneration, monotonicNow() < current.leaseDeadline else {
+            throw Failure.ownerChanged
+        }
+        if response.statusCode == 410 { throw Failure.expired }
+        guard response.statusCode == 200 else { throw Failure.rejected }
+        let receipt = try AuthenticatedHTTPTransport.decodeJSON(Receipt.self, from: response.data)
+        guard Self.validPartyToken(receipt.inviteCode), (1...1_800).contains(receipt.expiresIn) else {
+            throw Failure.malformed
+        }
+        return (member.roomId, receipt.inviteCode, key, receipt.expiresIn)
     }
 
     func join(roomId: String, inviteCode: String, roomKey: Data, auth: Auth,
@@ -185,7 +308,7 @@ final class WatchPartyClientSession {
         let operation = operationGeneration
         let receipt: JoinReceipt = try await post("/\(roomId)/join", body: InviteRequest(inviteCode: inviteCode), auth: auth, currentAuth: currentAuth)
         guard isCurrent(operation), !Task.isCancelled, currentAuth() == auth, receipt.roomId == roomId, Self.validOpaque(receipt.id),
-              Self.validOpaque(receipt.capability), Self.valid(receipt.snapshot) else { throw Failure.malformed }
+              receipt.role == "member", Self.validOpaque(receipt.capability), Self.valid(receipt.snapshot) else { throw Failure.malformed }
         guard isCurrent(operation), !Task.isCancelled else { throw Failure.ownerChanged }
         member = Membership(roomId: roomId, id: receipt.id, capability: receipt.capability,
                             role: receipt.role, incarnation: receipt.incarnation)
@@ -233,6 +356,46 @@ final class WatchPartyClientSession {
                                                currentAuth: currentAuth, auth: auth, localOwnerGeneration: localOwnerGeneration)
             guard isCurrent(operation), !Task.isCancelled, self.socket === task, currentAuth() == auth else { throw Failure.staleAuth }
             try accept(proof, requestStarted: challengeStarted, localOwnerGeneration: localOwnerGeneration)
+            if let sender = proof.chatID, let profile = auth.profileID {
+                chat = WatchPartyChat(sender: sender, roomGeneration: proof.roomGeneration, roomKey: key,
+                    accountID: auth.accountID, profileID: profile, now: monotonicNow,
+                    access: { [weak self] in
+                        guard let self, self.isCurrent(operation), self.socket === task,
+                              let state = self.playbackState, !state.cancelled,
+                              state.localOwnerGeneration == localOwnerGeneration, currentAuth() == auth,
+                              self.monotonicNow() < state.leaseDeadline else { return nil }
+                        return self.currentChatAccess?()
+                    }, send: { [weak self] frame in
+                        self?.queueChat(frame, generation: operation, socket: task)
+                    }, show: { [weak self] view in
+                        guard let self, self.isCurrent(operation), self.socket === task else { return }
+                        self.activeChatTicket = view?.mode == .on ? view?.ticket : nil
+                        if self.activeChatTicket == nil { self.phone?.cancel() }
+                        self.onChatView?(view)
+                    })
+                if proof.phoneEnabled, chat != nil {
+                    phone = WatchPartyPhone(roomID: member.roomId, roomGeneration: proof.roomGeneration,
+                        roomKey: key, now: monotonicNow, access: { [weak self] in
+                            guard let self, self.isCurrent(operation), self.socket === task, self.member == member,
+                                  let state = self.playbackState, !state.cancelled,
+                                  state.localOwnerGeneration == localOwnerGeneration,
+                                  state.roomGeneration == proof.roomGeneration, state.leaderTerm == proof.leaderTerm,
+                                  currentAuth() == auth, let ticket = self.activeChatTicket,
+                                  self.currentChatAccess?()?.profileGeneration == auth.profileGeneration else { return nil }
+                            let time = self.monotonicNow()
+                            guard time.isFinite, time >= (state.clock.last ?? 0), time < state.leaseDeadline else { return nil }
+                            return .init(ticket: ticket, host: member.role == "leader")
+                        }, perform: { [weak self] command in
+                            self?.performPhoneControl?(command) == true
+                        }, send: { [weak self] frame in
+                            self?.queuePhone(frame, generation: operation, socket: task)
+                        }, show: { [weak self] view in
+                            guard let self, self.isCurrent(operation), self.socket === task else { return }
+                            self.onPhoneView?(view)
+                        })
+                }
+            }
+            if let count = proof.memberCount { onMemberCount?(count) }
         } catch {
             invalidateIfCurrent(operation, socket: task)
             throw error
@@ -241,10 +404,79 @@ final class WatchPartyClientSession {
         beginLivenessLoop(auth: auth, currentAuth: currentAuth, localOwnerGeneration: localOwnerGeneration)
     }
 
+    /// Consent and messages are ordered with each other only. A slow or failed chat write
+    /// never owns a playback reservation, delays the proof queue or retires a working room.
+    private func queueChat(_ frame: WatchPartyChat.Outbound, generation: UUID, socket expected: any WatchPartySessionSocket) {
+        guard let chat, isCurrent(generation), socket === expected else { return }
+        let previous = chatTail
+        chatTail = Task { @MainActor [weak self, weak chat] in
+            await previous?.value
+            guard let self, let chat, self.isCurrent(generation), self.socket === expected,
+                  self.chat === chat, !Task.isCancelled else { return }
+            guard chat.maySend(frame) else { chat.sendFailed(frame); return }
+            do { try await expected.send(.data(frame.data)) }
+            catch {
+                guard self.isCurrent(generation), self.socket === expected, self.chat === chat else { return }
+                chat.sendFailed(frame)
+            }
+        }
+    }
+
+    private func queuePhone(_ frame: WatchPartyPhone.Outbound, generation: UUID, socket expected: any WatchPartySessionSocket) {
+        guard let phone, isCurrent(generation), socket === expected else { return }
+        let previous = chatTail
+        chatTail = Task { @MainActor [weak self, weak phone] in
+            await previous?.value
+            guard let self, let phone, self.isCurrent(generation), self.socket === expected,
+                  self.phone === phone, !Task.isCancelled else { return }
+            guard phone.maySend(frame) else { phone.sendFailed(frame); return }
+            do {
+                try await expected.send(.data(frame.data))
+                guard self.isCurrent(generation), self.socket === expected, self.phone === phone else { return }
+                phone.sent(frame)
+            } catch {
+                guard self.isCurrent(generation), self.socket === expected, self.phone === phone else { return }
+                phone.sendFailed(frame)
+            }
+        }
+    }
+
+    private func retireChat() {
+        chatTail?.cancel()
+        chatTail = nil
+        activeChatTicket = nil
+        phone?.retire()
+        phone = nil
+        onPhoneView?(nil)
+        guard let chat else { return }
+        self.chat = nil
+        chat.retire()
+        onChatView?(nil)
+    }
+
+    func waitForChatUpdate() async throws { try await dependencies.sleep(1_000_000_000) }
+
+    /// A reserve/publish pair costs two of the relay’s 20 frames per 10 seconds.
+    /// Six regular attempts and one deliberate play/pause leave space for renewal,
+    /// challenges and a delayed publication. Retired reservations still cost a slot.
+    func reservationDelay(transportButton: Bool) -> UInt64? {
+        let now = monotonicNow()
+        guard now.isFinite, now >= (reservationStarts.last ?? 0) else { return nil }
+        reservationStarts.removeAll { now - $0 >= 10_200 }
+        let limit = transportButton ? 7 : 6
+        guard reservationStarts.count >= limit else { return nil }
+        let until = reservationStarts[reservationStarts.count - limit] + 10_200
+        return UInt64(max(1, (until - now).rounded(.up))) * 1_000_000
+    }
+
+    func waitForReservationBudget(_ nanoseconds: UInt64) async throws {
+        try await dependencies.sleep(nanoseconds)
+    }
+
     /// Leader-only outbound control. The relay allocates the sequence; ciphertext is
     /// authenticated to that exact reservation before it is published.
     func sendControl(_ control: WatchPartyWire.Control, currentOwner: @MainActor () -> ApplyContext?,
-                     auth: Auth, currentAuth: @MainActor () -> Auth?) async throws {
+                     auth: Auth, currentAuth: @MainActor () -> Auth?, transportButton: Bool = false) async throws {
         guard pendingPublication == nil, let capturedOwner = currentOwner(),
               capturedOwner.target.stillOwnsCurrentContext(core: CoreBridge.shared),
               WatchPartyClientAdmissionPolicy.admitsTitle(controlToken: control.mediaId,
@@ -255,6 +487,11 @@ final class WatchPartyClientSession {
               ["play", "pause", "seek"].contains(control.action), control.positionMs >= 0,
               control.positionMs <= 86_400_000 else { throw Failure.ownerChanged }
         playbackState = state
+        guard let attempt = state.clock.last,
+              reservationDelay(transportButton: transportButton && control.action != "seek") == nil else {
+            throw Failure.budgetExhausted
+        }
+        reservationStarts.append(attempt)
         let operation = operationGeneration
         let reservationID = UUID()
         let reservation = try await withTaskCancellationHandler(operation: {
@@ -363,18 +600,21 @@ final class WatchPartyClientSession {
     /// Take the membership and retire its socket in the caller's actor turn. Otherwise a queued
     /// receive can observe the revoked guest approval and discard the member before we copy it.
     func leave(auth: Auth, currentAuth: @escaping @MainActor () -> Auth?,
-               completion: @escaping @MainActor () -> Void) {
+               completion: @escaping @MainActor (Bool) -> Void) {
         let oldMember = member
         invalidateLocalSession()
         let operation = operationGeneration
-        guard let oldMember, currentAuth() == auth else { completion(); return }
+        guard let oldMember, currentAuth() == auth else { completion(false); return }
         Task { @MainActor [self] in
-            defer { completion() }
+            var closed = false
+            defer { completion(closed) }
             guard isCurrent(operation), !Task.isCancelled, currentAuth() == auth else { return }
-            do {
-                let _: EmptyReceipt? = try await post("/\(oldMember.roomId)/leave", body: MemberRequest(oldMember),
-                                                      auth: auth, currentAuth: currentAuth)
-            } catch { /* local leave is already complete; network cleanup is best effort */ }
+            let response = try? await postResponse("/\(oldMember.roomId)/leave", body: MemberRequest(oldMember),
+                                                   auth: auth, currentAuth: currentAuth, timeout: 8)
+            guard let response, response.statusCode == 200,
+                  let receipt = try? AuthenticatedHTTPTransport.decodeJSON(EndReceipt.self, from: response.data)
+            else { return }
+            closed = receipt.ok && receipt.closed
         }
     }
 
@@ -465,6 +705,8 @@ final class WatchPartyClientSession {
         let hadOwnership = member != nil || socket != nil || playbackState != nil ||
             reservationContinuation != nil || pendingPublication != nil
         operationFence.advance() // fence all suspended continuations before cancellation/close
+        retireChat()
+        reservationStarts.removeAll()
         abandonPublication()
         renewalTask?.cancel(); renewalTask = nil
         receiveTask?.cancel(); receiveTask = nil
@@ -497,6 +739,8 @@ final class WatchPartyClientSession {
 
     private func advanceOperationPreservingMembership() {
         operationFence.advance() // revoke old callbacks first
+        retireChat()
+        reservationStarts.removeAll()
         abandonPublication()
         renewalTask?.cancel(); renewalTask = nil
         receiveTask?.cancel(); receiveTask = nil
@@ -618,19 +862,53 @@ final class WatchPartyClientSession {
 
     private func post<Body: Encodable, Response: Decodable>(_ suffix: String, body: Body, auth: Auth,
             currentAuth: @MainActor () -> Auth?) async throws -> Response {
-        guard currentAuth() == auth, !auth.bearer.isEmpty else { throw Failure.staleAuth }
+        let response = try await postResponse(suffix, body: body, auth: auth, currentAuth: currentAuth)
+        guard (200..<300).contains(response.statusCode) else { throw Failure.rejected }
+        return try AuthenticatedHTTPTransport.decodeJSON(Response.self, from: response.data)
+    }
+
+    private func postResponse<Body: Encodable>(_ suffix: String, body: Body, auth: Auth,
+            currentAuth: @MainActor () -> Auth?, timeout: TimeInterval = 60) async throws -> AuthenticatedHTTPResponse {
+        guard !Task.isCancelled, currentAuth() == auth, !auth.bearer.isEmpty else { throw Failure.staleAuth }
         guard let endpoint = URL(string: base.absoluteString + suffix) else { throw Failure.invalidRoom }
-        var request = URLRequest(url: endpoint)
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.httpMethod = "POST"
+        request.setValue(String(Self.betaBuild), forHTTPHeaderField: "X-VortX-Party-Build")
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.setValue("Bearer \(auth.bearer)", forHTTPHeaderField: "authorization")
         request.httpBody = try JSONEncoder().encode(body)
         let response = try await dependencies.http(request, allowedHosts,
             AuthenticatedHTTPTransport.controlResponseLimit)
-        guard currentAuth() == auth else { throw Failure.staleAuth }
+        guard !Task.isCancelled, currentAuth() == auth else { throw Failure.staleAuth }
         guard response.data.count <= AuthenticatedHTTPTransport.controlResponseLimit else { throw Failure.malformed }
-        guard (200..<300).contains(response.statusCode) else { throw Failure.rejected }
-        return try AuthenticatedHTTPTransport.decodeJSON(Response.self, from: response.data)
+        return response
+    }
+
+    /// Only membership renewal is idempotent here. Retry once for an upstream outage,
+    /// under the original unexpired proof. Authentication, decoding and transport failures
+    /// are terminal, and only the subsequent socket proof may advance the deadline.
+    private func renewMembership(_ member: Membership, auth: Auth, currentAuth: @MainActor () -> Auth?,
+                                 generation: UUID, socket expected: any WatchPartySessionSocket) async throws {
+        guard let original = playbackState else { throw Failure.expired }
+        for attempt in 0...1 {
+            guard isCurrent(generation), socket === expected, self.member == member,
+                  !Task.isCancelled, currentAuth() == auth, var state = playbackState, !state.cancelled,
+                  state.localOwnerGeneration == original.localOwnerGeneration,
+                  state.leaseDeadline == original.leaseDeadline, observe(monotonicNow(), state: &state),
+                  let now = state.clock.last, now < state.leaseDeadline else { throw Failure.expired }
+            playbackState = state
+            let response = try await postResponse("/\(member.roomId)/renew", body: MemberRequest(member),
+                auth: auth, currentAuth: currentAuth, timeout: min(4, (state.leaseDeadline - now) / 1_000))
+            if response.statusCode == 200 {
+                let _: RenewReceipt = try AuthenticatedHTTPTransport.decodeJSON(RenewReceipt.self, from: response.data)
+                return
+            }
+            guard attempt == 0, [502, 503, 504].contains(response.statusCode),
+                  isCurrent(generation), socket === expected, !Task.isCancelled,
+                  currentAuth() == auth, monotonicNow() + 350 < original.leaseDeadline else { throw Failure.rejected }
+            try await dependencies.sleep(350_000_000)
+        }
     }
 
     private func send<T: Encodable>(_ value: T, to expectedSocket: any WatchPartySessionSocket,
@@ -664,6 +942,10 @@ final class WatchPartyClientSession {
                               currentAuth: @MainActor () -> Auth?, auth: Auth,
                               localOwnerGeneration: UUID) async throws -> Proof {
         do {
+        var receivedConnected = false
+        var chatID: String?
+        var phoneEnabled = false
+        var joinedCount: Int?
         while monotonicNow() < deadline {
             guard isCurrent(generation), socket === expectedSocket, !Task.isCancelled,
                   currentAuth() == auth else { throw Failure.staleAuth }
@@ -684,19 +966,41 @@ final class WatchPartyClientSession {
             let data: Data
             switch message { case .data(let d): data = d; case .string(let s): data = Data(s.utf8); @unknown default: throw Failure.malformed }
             guard data.count <= 12_000 else { throw Failure.malformed }
-            let frame = try JSONDecoder().decode(ServerFrame.self, from: data)
+            guard let frame = try ServerFrame.decode(data) else { continue } // no optional traffic before proof
             guard frame.kind != "error" else { throw Failure.rejected }
             if frame.kind == "connected" {
-                guard let generation = frame.roomGeneration, generation == playbackState?.roomGeneration,
-                      let term = frame.leaderTerm, term >= (playbackState?.leaderTerm ?? Int64.max),
-                      let sequence = frame.serverSequence, sequence >= (playbackState?.lastServerSequence ?? Int64.max),
-                      var state = playbackState else { throw Failure.malformed }
-                state.leaderTerm = term
+                guard !receivedConnected, frame.role == member?.role, var state = playbackState,
+                      frame.roomGeneration == state.roomGeneration, frame.leaderTerm == state.leaderTerm,
+                      let sequence = frame.serverSequence, sequence >= state.lastServerSequence else { throw Failure.malformed }
                 state.lastServerSequence = sequence
                 playbackState = state
+                receivedConnected = true
+                chatID = frame.chatID
+                phoneEnabled = frame.phoneEnabled == true
                 continue
             }
-            guard frame.kind == "lease.proof" else { continue }
+            guard receivedConnected else { throw Failure.malformed }
+            // Ordered events may precede the challenge reply. Account for each one in the
+            // sequence the proof must attest, without applying a control before lease proof.
+            if frame.kind == nil {
+                guard var state = playbackState, frame.roomGeneration == state.roomGeneration,
+                      frame.leaderTerm == state.leaderTerm, state.lastServerSequence < Int64.max,
+                      frame.serverSequence == state.lastServerSequence + 1,
+                      let type = frame.type,
+                      ["member-joined", "member-ready", "member-left", "lease-renewed", "sealed"].contains(type)
+                else { throw Failure.malformed }
+                if type == "sealed" {
+                    guard let key = roomKey, let ciphertext = frame.ciphertext,
+                          WatchPartyWire.open(ciphertext, roomKey: key, roomGeneration: state.roomGeneration,
+                              leaderTerm: state.leaderTerm, serverSequence: state.lastServerSequence + 1) != nil
+                    else { throw Failure.malformed }
+                }
+                state.lastServerSequence += 1
+                playbackState = state
+                if let count = frame.memberCount, count > 0 { joinedCount = count }
+                continue
+            }
+            guard frame.kind == "lease.proof" else { throw Failure.malformed }
             guard let roomGeneration = frame.roomGeneration, let leaderTerm = frame.leaderTerm,
                   let serverSequence = frame.serverSequence,
                   frame.nonce == expectedNonce, roomGeneration == playbackState?.roomGeneration,
@@ -704,7 +1008,8 @@ final class WatchPartyClientSession {
                   let remaining = frame.leaseRemainingMs, (1_000...30_000).contains(remaining),
                   playbackState?.localOwnerGeneration == localOwnerGeneration else { throw Failure.malformed }
             return Proof(nonce: expectedNonce, roomGeneration: roomGeneration, leaderTerm: leaderTerm,
-                         serverSequence: serverSequence, leaseRemainingMs: remaining)
+                         serverSequence: serverSequence, leaseRemainingMs: remaining, memberCount: joinedCount, chatID: chatID,
+                         phoneEnabled: phoneEnabled)
         }
         throw Failure.expired
         } catch {
@@ -762,16 +1067,24 @@ final class WatchPartyClientSession {
                     }
                     receiveTimeout.cancel()
                     self.clearReceiveTimeout(timeoutID, generation: generation, socket: socket)
-                    guard self.operationGeneration == generation, currentAuth() == auth,
+                    guard self.operationGeneration == generation, self.socket === socket, currentAuth() == auth,
                           var state = self.playbackState, !state.cancelled,
-                          self.observe(self.monotonicNow(), state: &state),
-                          state.clock.last.map({ $0 < state.leaseDeadline }) == true,
                           state.localOwnerGeneration == localOwnerGeneration else { return }
-                    self.playbackState = state
                     let data: Data
                     switch message { case .data(let d): data = d; case .string(let text): data = Data(text.utf8); @unknown default: return }
                     guard data.count <= 12_000 else { return }
-                    let frame = try JSONDecoder().decode(ServerFrame.self, from: data)
+                    guard let frame = try ServerFrame.decode(data) else {
+                        if let packet = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let kind = packet["kind"] as? String, kind.hasPrefix("chat.phone.") {
+                            self.phone?.receive(data)
+                        } else {
+                            self.chat?.receive(data)
+                        }
+                        continue
+                    }
+                    guard self.observe(self.monotonicNow(), state: &state),
+                          state.clock.last.map({ $0 < state.leaseDeadline }) == true else { return }
+                    self.playbackState = state
                     if frame.kind == "lease.proof" {
                         if WatchPartyClientAdmissionPolicy.isRetiredChallengeProof(
                             nonce: frame.nonce, pendingNonce: state.pendingChallenge?.nonce,
@@ -790,6 +1103,7 @@ final class WatchPartyClientSession {
                         state.leaseDeadline = deadline
                         state.pendingChallenge = nil
                         self.playbackState = state
+                        self.onLeaseProof?()
                         continue
                     }
                     if frame.kind == "reservation" {
@@ -831,7 +1145,7 @@ final class WatchPartyClientSession {
                         return
                     }
                     let type = frame.type
-                    guard frame.roomGeneration == state.roomGeneration,
+                    guard frame.kind == nil, frame.roomGeneration == state.roomGeneration,
                           let term = frame.leaderTerm, let sequence = frame.serverSequence,
                           state.lastServerSequence < Int64.max,
                           sequence == state.lastServerSequence + 1 else { return }
@@ -844,6 +1158,7 @@ final class WatchPartyClientSession {
                                 serverSequence: sequence),
                               self.onControl?(control, sequence) == true,
                               self.playbackState?.lastServerSequence == sequence else { return }
+                        if let count = frame.memberCount, count > 0 { self.onMemberCount?(count) }
                         if let publication = self.pendingPublication, publication.sent,
                            !publication.retired, publication.sequence == sequence,
                            publication.ciphertext == ciphertext {
@@ -883,10 +1198,19 @@ final class WatchPartyClientSession {
                     }
                     if type == "room-closed" { state.cancelled = true }
                     self.playbackState = state
-                    if state.cancelled { self.invalidateIfCurrent(generation, socket: socket); return }
+                    if state.cancelled {
+                        if type == "room-closed" { self.onRoomEnded?() }
+                        self.invalidateIfCurrent(generation, socket: socket)
+                        return
+                    }
                     self.retireReservationAfterEvent(sequence: sequence)
                     if type == "member-joined" {
                         self.onMemberJoined?()
+                        guard self.isCurrent(generation), self.socket === socket,
+                              currentAuth() == auth else { return }
+                    }
+                    if let count = frame.memberCount, count > 0 {
+                        self.onMemberCount?(count)
                         guard self.isCurrent(generation), self.socket === socket,
                               currentAuth() == auth else { return }
                     }
@@ -981,8 +1305,8 @@ final class WatchPartyClientSession {
                     var refreshedAfterLatestLease = false
                     for _ in 0..<3 {
                         let leaseSequenceAtRequest = self.latestLeaseRenewalSequence
-                        let _: RenewReceipt = try await self.post("/\(member.roomId)/renew",
-                            body: MemberRequest(member), auth: auth, currentAuth: currentAuth)
+                        try await self.renewMembership(member, auth: auth, currentAuth: currentAuth,
+                                                       generation: generation, socket: expectedSocket)
                         guard self.isCurrent(generation), self.socket === expectedSocket,
                               !Task.isCancelled, currentAuth() == auth else { return }
                         if WatchPartyClientAdmissionPolicy.memberRefreshMustRetry(
@@ -1056,7 +1380,14 @@ final class WatchPartyClientSession {
                     guard let member = self.member, let capturedSocket = self.socket else { return }
                     var leaderRenewalBaseline: Int64?
                     var leaderRenewalSequence: Int64?
+                    defer {
+                        if self.leaderRenewalInFlight == generation {
+                            self.leaderRenewalInFlight = nil
+                            if self.canReplaySnapshot { self.onLeaseProof?() }
+                        }
+                    }
                     if member.role == "leader" {
+                        self.leaderRenewalInFlight = generation
                         let beforeLeaderRenewal = state.lastServerSequence
                         leaderRenewalBaseline = beforeLeaderRenewal
                         try await self.send(SocketRequest(kind: "renew", nonce: nil), to: capturedSocket,
@@ -1075,8 +1406,8 @@ final class WatchPartyClientSession {
                     // Member expiry is capped by the current room lease. Renewing the
                     // member after a leader renewal is required to move that cap forward.
                     let leaseSequenceAtRequest = self.latestLeaseRenewalSequence
-                    let _: RenewReceipt = try await self.post("/\(member.roomId)/renew", body: MemberRequest(member),
-                        auth: auth, currentAuth: currentAuth)
+                    try await self.renewMembership(member, auth: auth, currentAuth: currentAuth,
+                                                   generation: generation, socket: capturedSocket)
                     let afterRenewNow = self.monotonicNow()
                     guard self.operationGeneration == generation, !Task.isCancelled,
                           self.socket === capturedSocket, currentAuth() == auth,
@@ -1121,9 +1452,12 @@ final class WatchPartyClientSession {
 
     var onControl: (@MainActor (WatchPartyWire.Control, Int64) -> Bool)?
     var onDisconnected: (@MainActor () -> Void)?
+    var onRoomEnded: (@MainActor () -> Void)?
+    var onLeaseProof: (@MainActor () -> Void)?
     /// A leader may replay its bounded current state through ordinary sealed
     /// controls after this authenticated, ordered membership event is installed.
     var onMemberJoined: (@MainActor () -> Void)?
+    var onMemberCount: (@MainActor (Int) -> Void)?
     /// First-proof readiness metadata uses the normal ordered event path.
     /// A leader replays state here through ordinary sealed control publication.
     var onMemberReady: (@MainActor () -> Void)?
@@ -1150,6 +1484,17 @@ final class WatchPartyClientSession {
         guard status == errSecSuccess else { throw Failure.malformed }
         return bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+    /// Keep the server's absolute cutoff unchanged on resume. A modestly slow device
+    /// clock must not reject a new room or give a local timer more than one day.
+    static func hostLifetime(expiresAtMs: Int64, now: Date = Date()) -> TimeInterval? {
+        let remaining = Date(timeIntervalSince1970: Double(expiresAtMs) / 1_000).timeIntervalSince(now)
+        guard remaining > 0, remaining <= 86_400 + 300 else { return nil }
+        return min(remaining, 86_400)
+    }
+
+    static func validPartyToken(_ value: String) -> Bool {
+        value.utf8.count == 32 && validOpaque(value)
     }
     private static func validOpaque(_ s: String) -> Bool {
         !s.isEmpty && s.count >= 22 && s.count <= 128 && s.unicodeScalars.allSatisfy {
@@ -1264,9 +1609,69 @@ final class WatchPartyClientSession {
     }
     private struct TicketReceipt: Decodable { let ticket: String }
     private struct RenewReceipt: Decodable { let expiresAtMs: Int64; let snapshot: Snapshot }
-    private struct EmptyReceipt: Decodable {}
-    private struct Proof: Sendable { let nonce: String; let roomGeneration: String; let leaderTerm: Int64; let serverSequence: Int64; let leaseRemainingMs: Int64 }
-    private struct ServerFrame: Decodable { let kind: String?; let type: String?; let nonce: String?; let roomGeneration: String?; let leaderTerm: Int64?; let serverSequence: Int64?; let leaseRemainingMs: Int64?; let ciphertext: String?; let reservationId: String?; let code: String? }
+    private struct EndReceipt: Decodable { let ok: Bool; let closed: Bool }
+    private struct Proof: Sendable { let nonce: String; let roomGeneration: String; let leaderTerm: Int64; let serverSequence: Int64; let leaseRemainingMs: Int64; let memberCount: Int?; let chatID: String?; let phoneEnabled: Bool }
+    private struct ServerFrame: Decodable {
+        var chatID: String?
+        var phoneEnabled: Bool?
+        let kind: String?
+        let type: String?
+        let memberCount: Int?
+        let role: String?
+        let ok: Bool?
+        let nonce: String?
+        let roomGeneration: String?
+        let leaderTerm: Int64?
+        let serverSequence: Int64?
+        let leaseRemainingMs: Int64?
+        let ciphertext: String?
+        let reservationId: String?
+        let code: String?
+
+        // The relay emits type-only ordered broadcasts. Socket handshake, challenge,
+        // reservation and error replies have a separate, non-sequenced "kind" shape.
+        private static let counters: Set<String> = ["roomGeneration", "leaderTerm", "serverSequence"]
+        /// A nil result is strictly an optional chat frame. Decode this discriminator before
+        /// playback fields so malformed chat data cannot acquire playback or lease authority.
+        @MainActor static func decode(_ data: Data) throws -> Self? {
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { throw Failure.malformed }
+            if let kind = object["kind"] as? String, kind.hasPrefix("chat.") { return nil }
+            guard var frame = try? JSONDecoder().decode(Self.self, from: data) else { throw Failure.malformed }
+            let fields: Set<String>
+            switch frame.kind {
+            case "connected":
+                guard frame.role == "member" || frame.role == "leader" else { throw Failure.malformed }
+                var allowed = counters.union(["kind", "role"])
+                if object["chatId"] != nil { allowed.insert("chatId") }
+                if object["chatPhone"] != nil { allowed.insert("chatPhone") }
+                fields = allowed
+                if let sender = object["chatId"] as? String, WatchPartyChatWire.senderID(sender) {
+                    frame.chatID = sender
+                    if let flag = object["chatPhone"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(),
+                       flag.boolValue, data.count(where: { $0 == 58 }) == object.count {
+                        frame.phoneEnabled = true
+                    }
+                }
+            case "lease.proof":
+                fields = counters.union(["kind", "nonce", "leaseRemainingMs"])
+            case "reservation":
+                guard frame.ok == true, let reservation = frame.reservationId,
+                      WatchPartyClientSession.validOpaque(reservation) else { throw Failure.malformed }
+                fields = counters.union(["kind", "ok", "reservationId"])
+            case "error":
+                fields = ["kind", "code"]
+            case nil:
+                guard let type = frame.type, let count = frame.memberCount,
+                      (1...64).contains(count) || (type == "room-closed" && count == 0) else { throw Failure.malformed }
+                fields = counters.union(type == "sealed" ? ["type", "memberCount", "ciphertext"] : ["type", "memberCount"])
+            default:
+                throw Failure.malformed
+            }
+            guard Set(object.keys) == fields else { throw Failure.malformed }
+            return frame
+        }
+    }
     private struct Reservation { let reservationId: String; let roomGeneration: String; let leaderTerm: Int64; let serverSequence: Int64 }
     private struct ReserveRequest: Encodable { let kind: String }
     private struct PublishRequest: Encodable { let kind: String; let reservationId: String; let roomGeneration: String; let leaderTerm: Int64; let serverSequence: Int64; let ciphertext: String }

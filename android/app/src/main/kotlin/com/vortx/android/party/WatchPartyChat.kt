@@ -22,7 +22,7 @@ internal object WatchPartyChatWire {
     }
 
     // HKDF-SHA256 (RFC 5869), one 32-byte expansion block. The room generation is a public salt.
-    private fun derive(key: ByteArray, room: String): ByteArray {
+    fun derive(key: ByteArray, room: String): ByteArray {
         require(key.size == 32 && WatchPartyWire.opaque(room))
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(room.toByteArray(), "HmacSHA256"))

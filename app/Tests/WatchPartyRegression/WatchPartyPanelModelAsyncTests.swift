@@ -6,6 +6,7 @@
 // The injected player position and transport scheduling are synthetic. No live
 // player/account/network or wall-clock sleep is used; sensitive payloads are not printed.
 import Foundation
+import CryptoKit
 
 @MainActor
 private final class PanelModelFixture {
@@ -14,11 +15,16 @@ private final class PanelModelFixture {
     let auth: VortXWatchPartyAuthSnapshot
     var currentAuth: VortXWatchPartyAuthSnapshot?
     let client: WatchPartyClientSession
+    let reservations: WatchPartyHostReservations
     private(set) var model: WatchPartyPanelModel!
     var ownerGeneration = UUID()
     let target = PlaybackMutationTarget(syntheticID: UUID())
     var loadToken = PlayerLoadToken(syntheticID: UUID())
     var mayReview = true
+    var chatId: String?
+    var chatPhone: Bool?
+    var malformedPhoneFlag = false
+    private(set) var phoneActions: [WatchPartyPhone.Command] = []
     var now: TimeInterval = 100
     var titleToken = SyntheticParty.title
     var sessionID = "synthetic-model-playback-session"
@@ -30,7 +36,10 @@ private final class PanelModelFixture {
     private(set) var roomKey: Data?
     private var cancellations: [@MainActor () -> Void] = []
 
-    init(accountID: String = "01234567-89ab-cdef-0123-456789abcdef") throws {
+    init(accountID: String = "01234567-89ab-cdef-0123-456789abcdef",
+         profileID: UUID? = UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+         reservations: WatchPartyHostReservations = WatchPartyHostReservations(), chatWritable: Bool = true) throws {
+        self.reservations = reservations
         let transport = ControlledTransport()
         let authority = CredentialScopeRegistry()
         self.transport = transport
@@ -40,7 +49,7 @@ private final class PanelModelFixture {
               authority.establishAuthenticatedOwner(capture) != nil,
               let auth = VortXWatchPartyAuthCapturePolicy.capture(
                 isSignedIn: true, bearer: "synthetic-model-session-\(accountID)", accountID: accountID,
-                profileID: UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                profileID: profileID,
                 generation: 7, credential: capture, authority: authority, profileGeneration: UUID()) else {
             throw AsyncHarnessError.assertion("real isolated model auth capture")
         }
@@ -48,7 +57,12 @@ private final class PanelModelFixture {
         currentAuth = auth
         client = WatchPartyClientSession(testing: transport.dependencies,
                                          monotonicNow: { transport.scheduler.now })
-        model = WatchPartyPanelModel(client: client,
+        model = WatchPartyPanelModel(client: client, reservations: reservations, chatWritable: chatWritable,
+            performPhoneControl: { [weak self] command in
+                guard let self else { return false }
+                self.phoneActions.append(command)
+                return true
+            },
             performControl: { [weak self] control in
                 guard let self else { return false }
                 self.performedControls.append(control)
@@ -102,16 +116,35 @@ private final class PanelModelFixture {
         return preview.id
     }
 
-    func createHost() async throws -> ControlledSocket {
-        transport.http.enqueue(.created(40))
+    func createHost(resuming: Bool = false, expiry: Int64 = SyntheticParty.roomEnd) async throws -> ControlledSocket {
+        let socketCount = transport.sockets.count
+        let rotations = ownerRotations
+        transport.http.enqueue(resuming ? .resumed(40, expiry: expiry) : .created(40, expiry: expiry))
         transport.http.enqueue(.ticket)
-        let create = job { await self.model.create() }
-        try await asyncEventually("actual model creates socket") { self.transport.sockets.count == 1 }
-        guard let socket = transport.sockets.first else { throw AsyncHarnessError.missingHandle }
+        let create = job {
+            if resuming { await self.model.resumeParty() } else { await self.model.create() }
+        }
+        try await asyncEventually("actual model creates socket") { self.transport.sockets.count == socketCount + 1 }
+        guard let socket = transport.sockets.last else { throw AsyncHarnessError.missingHandle }
         try await asyncEventually("actual model waits for initial proof") {
             socket.challenges.count == 1 && socket.pending.count == 1
         }
         guard let nonce = socket.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+        var connected = SyntheticServerFrame.connected("leader", sequence: 40)
+        connected.chatId = chatId
+        connected.chatPhone = chatPhone
+        if malformedPhoneFlag {
+            var data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(connected)) as? [String: Any]
+            data?["chatPhone"] = 1
+            guard let data else { throw AsyncHarnessError.missingHandle }
+            try socket.deliverRawJSON(String(decoding: JSONSerialization.data(withJSONObject: data), as: UTF8.self))
+        } else {
+            try socket.deliver(connected)
+        }
+        if chatId != nil {
+            try socket.deliverRawJSON(#"{"kind":"chat.state","enabled":true}"#)
+            try asyncRequire(model.visibleChat == nil, "an unsolicited pre-proof grant cannot expose chat")
+        }
         try socket.deliver(.proof(nonce, sequence: 40))
         try await create.value("public model create finishes")
         try await asyncEventually("actual model host connected") {
@@ -122,7 +155,7 @@ private final class PanelModelFixture {
         }
         roomKey = invite.roomKey
         try asyncRequire(invite.roomID == SyntheticParty.room && invite.roomKey.count == 32 &&
-                         ownerRotations == 1 && transport.http.boundaryValid && transport.socketBoundaryValid,
+                         ownerRotations == rotations + 1 && transport.http.boundaryValid && transport.socketBoundaryValid,
                          "actual model create preserves owner and hardened Session boundaries")
         try asyncRequire(snapshotPositions.isEmpty && socket.publishes.isEmpty,
                          "host startup alone creates no readiness replay")
@@ -140,6 +173,15 @@ private final class PanelModelFixture {
         let calls = socket.receiveCalls
         try socket.deliver(frame)
         try await asyncEventually("model frame processed") { socket.receiveCalls > calls || socket.closeCount > 0 }
+    }
+
+    func emitChat(_ json: String, on socket: ControlledSocket) async throws {
+        try await asyncEventually("chat receive ready") { !socket.pending.isEmpty }
+        let calls = socket.receiveCalls
+        try socket.deliverRawJSON(json)
+        try await asyncEventually("chat skipped or delivered independently") {
+            socket.receiveCalls > calls && socket.closeCount == 0
+        }
     }
 
     func grant(_ sequence: Int64, reserveCount: Int, on socket: ControlledSocket) async throws {
@@ -319,8 +361,13 @@ struct WatchPartyPanelModelAsyncTestRunner {
         let raw = try fixture.link().absoluteString
         try asyncRequire(WatchPartyInviteLink.parse(raw.replacingOccurrences(of: "vortx.tv", with: "VORTX.TV")) != nil,
                          "the canonical route still accepts case-insensitive DNS names")
+        let legacy = raw.replacingOccurrences(of: "party.vortx.tv/invite", with: "vortx.tv/watch-party")
+        try asyncRequire(raw != legacy && WatchPartyInviteLink.parse(legacy) != nil, "both exact invite origins work")
         for bad in [raw + "&v=1", raw + " ", raw + "#", raw + String(repeating: "x", count: 1_025),
-                    raw.replacingOccurrences(of: "/watch-party", with: "/%77atch-party"),
+                    raw.replacingOccurrences(of: "/invite", with: "/%69nvite"),
+                    raw.replacingOccurrences(of: "/invite", with: "/join"),
+                    raw.replacingOccurrences(of: "/invite", with: "/watch-party"),
+                    legacy.replacingOccurrences(of: "/watch-party", with: "/invite"),
                     raw.replacingOccurrences(of: "#v=1", with: "?other=1#v=1"),
                     raw.replacingOccurrences(of: "#v=1", with: "#v=2")] {
             let previous = try fixture.review()
@@ -385,7 +432,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
         let fixture = try PanelModelFixture()
         defer { fixture.cleanup() }
         let id = try fixture.review()
-        fixture.transport.http.enqueue(.joined(40, role: "guest"))
+        fixture.transport.http.enqueue(.joined(40, role: "member"))
         fixture.transport.http.enqueue(.ticket)
         let join = fixture.job { await fixture.model.confirm(id) }
         try await asyncEventually("confirmed guest alone opens a socket") { fixture.transport.sockets.count == 1 }
@@ -393,6 +440,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
         guard let socket = fixture.transport.sockets.first else { throw AsyncHarnessError.missingHandle }
         try await asyncEventually("guest proof") { socket.challenges.count == 1 && socket.pending.count == 1 }
         guard let nonce = socket.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+        try socket.deliver(.connected("member", sequence: 40))
         try socket.deliver(.proof(nonce, sequence: 40))
         try await join.value("guest connected following consent")
         await fixture.model.confirm(id)
@@ -400,13 +448,22 @@ struct WatchPartyPanelModelAsyncTestRunner {
                          fixture.transport.http.boundaryValid && fixture.transport.socketBoundaryValid &&
                          fixture.model.status == "Connected · guest" && fixture.model.preview == nil,
                          "exactly one join and ticket follow the one-use choice")
+        fixture.model.send("pause", positionMs: 10)
+        await asyncDrain()
+        try asyncRequire(fixture.model.connected && !fixture.model.isHost && fixture.model.errorText == nil &&
+                         socket.sent.allSatisfy { $0.kind != "reserve" }, "guest actions cannot publish to the party")
+        try asyncRequire(fixture.model.isFollowing, "a connected guest follows the shared timeline")
+        fixture.model.cancelAndDisconnect()
+        await asyncDrain()
+        try asyncRequire(!fixture.model.isFollowing && socket.closeCount == 1 &&
+                         fixture.transport.http.leaveAttempts == 0, "local guest expiry detaches without ending the room")
     }
 
     @MainActor
     private static func replaceHostWithGuest(_ fixture: PanelModelFixture) async throws -> ControlledSocket {
         let host = try await fixture.createHost()
         let id = try fixture.review()
-        fixture.transport.http.enqueue(.joined(40, role: "guest"))
+        fixture.transport.http.enqueue(.joined(40, role: "member"))
         fixture.transport.http.enqueue(.ticket)
         let join = fixture.job { await fixture.model.confirm(id) }
         try await asyncEventually("replacement guest socket") { fixture.transport.sockets.count == 2 }
@@ -415,6 +472,10 @@ struct WatchPartyPanelModelAsyncTestRunner {
             guest.challenges.count == 1 && guest.pending.count == 1
         }
         guard let nonce = guest.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+        var connected = SyntheticServerFrame.connected("member", sequence: 40)
+        connected.chatId = fixture.chatId
+        connected.chatPhone = fixture.chatPhone
+        try guest.deliver(connected)
         try guest.deliver(.proof(nonce, sequence: 40))
         try await join.value("host replaced by confirmed guest")
         try asyncRequire(host.closeCount > 0 && fixture.model.status == "Connected · guest" &&
@@ -431,7 +492,7 @@ struct WatchPartyPanelModelAsyncTestRunner {
             defer { fixture.cleanup() }
             let guest = try await replaceHostWithGuest(fixture)
             if switchAccount { fixture.currentAuth = other.auth }
-            fixture.model.cancelAndDisconnect()
+            fixture.model.endPartyForEveryone()
             try await asyncEventually("guest disconnect settles") { !fixture.model.isBusy && guest.closeCount > 0 }
             try asyncRequire(fixture.transport.http.leaveAttempts == (switchAccount ? 0 : 1),
                              "only the account which accepted the guest receipt may send a leave")
@@ -449,12 +510,12 @@ struct WatchPartyPanelModelAsyncTestRunner {
             // Resume a real suspended read, then leave without yielding. Its deferred teardown
             // cannot run until the actor turns over, regardless of executor scheduling order.
             try guest.deliver(.event("member-ready", sequence: 41))
-            fixture.model.cancelAndDisconnect()
+            fixture.model.endPartyForEveryone()
             let revoked = fixture.client.testingState
             try asyncRequire(revoked.generation != before && revoked.socketID == nil &&
                              guest.closeCount == 1 && fixture.model.isBusy && fixture.transport.http.leaveAttempts == 0,
                              "guest membership is detached and socket closed before the first suspension")
-            fixture.model.cancelAndDisconnect()
+            fixture.model.endPartyForEveryone()
             try asyncRequire(fixture.client.testingState.generation == revoked.generation && fixture.model.isBusy,
                              "a repeated leave cannot replace or replay its pending cleanup")
             if rotateProfile {
@@ -483,15 +544,788 @@ struct WatchPartyPanelModelAsyncTestRunner {
         try await asyncEventually("join held") { !fixture.transport.http.pending(.join).isEmpty }
         guard let request = fixture.transport.http.pending(.join).first else { throw AsyncHarnessError.missingHandle }
         fixture.loadToken = PlayerLoadToken(syntheticID: UUID())
-        try fixture.transport.http.complete(request.id, .joined(40, role: "guest"))
+        try fixture.transport.http.complete(request.id, .joined(40, role: "member"))
         try await join.value("retired guest request settles")
         try asyncRequire(fixture.transport.http.requests.map(\.kind) == [.join] && fixture.transport.sockets.isEmpty &&
                          fixture.model.status == "Disconnected", "replacement load blocks ticket and client publication")
     }
 
     @MainActor
+    static func betaAvailabilityIsExact() async throws {
+        let fixture = try PanelModelFixture()
+        defer { fixture.cleanup() }
+        let http = fixture.transport.http
+        for (version, build, enabled, expected) in [
+            ("0.5.8", "305", true, true), ("0.5.8", "305", false, false),
+            ("0.5.8", "304", true, false), ("0.5.8", "306", true, false),
+            ("0.5.9", "305", true, false), ("0.5.8", "0305", true, false)
+        ] {
+            try asyncRequire(WatchPartyClientSession.supportsBeta(version: version, build: build, enabled: enabled) == expected,
+                             "only the verified beta may consult readiness")
+        }
+        try asyncRequire(!fixture.model.isAvailable && http.availabilityRequests == 0,
+                         "constructing the model does not read the network")
+        await fixture.model.checkAvailability()
+        try asyncRequire(fixture.model.isAvailable && http.availabilityRequests == 1 &&
+                         http.boundaryValid && http.requests.isEmpty,
+                         "the panel asks for fresh anonymous readiness before showing actions")
+        for (status, response) in [
+            (302, http.availabilityResponse), (503, http.availabilityResponse), (200, "{}"),
+            (200, #"{"enabled":false,"build":305,"protocol":1}"#),
+            (200, #"{"enabled":true,"build":304,"protocol":1}"#),
+            (200, #"{"enabled":true,"build":305,"protocol":2}"#),
+            (200, #"{"enabled":1,"build":305,"protocol":1}"#),
+            (200, #"{"enabled":true,"build":"305","protocol":1}"#),
+            (200, http.availabilityResponse + String(repeating: " ", count: 1_024))
+        ] {
+            http.availabilityStatus = status
+            http.availabilityResponse = response
+            await fixture.model.checkAvailability()
+            try asyncRequire(!fixture.model.isAvailable && !fixture.model.isBusy && !fixture.model.isChecking,
+                             "negative, mismatched, malformed and oversized probes clear earlier approval")
+        }
+    }
+
+    @MainActor
+    static func readinessMustSurviveConsent() async throws {
+        for mode in ["panel", "create", "confirm", "signOut", "PIN", "load", "expired", "cancel"] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let http = fixture.transport.http
+            await fixture.model.checkAvailability()
+            let review = ["create", "panel"].contains(mode) ? nil : try fixture.review()
+            http.onAvailability = {
+                switch mode {
+                case "panel": fixture.ownerGeneration = UUID()
+                case "signOut": fixture.currentAuth = nil
+                case "PIN": fixture.mayReview = false
+                case "load": fixture.loadToken = PlayerLoadToken(syntheticID: UUID())
+                case "expired": fixture.now += 121
+                case "cancel": fixture.model.closePanel()
+                default: http.availabilityStatus = 503
+                }
+            }
+            if let review { await fixture.model.confirm(review) }
+            else if mode == "panel" { await fixture.model.checkAvailability() }
+            else { await fixture.model.create() }
+            http.onAvailability = nil
+            try asyncRequire(http.availabilityRequests == 2 && http.requests.isEmpty &&
+                             fixture.transport.sockets.isEmpty && !fixture.model.connected &&
+                             fixture.model.preview == nil && !fixture.model.isBusy,
+                             "a changed owner, cancelled panel, expired consent or withdrawn service cannot proceed")
+            if mode == "panel" {
+                try asyncRequire(!fixture.model.isAvailable, "a readiness reply cannot follow another owner")
+            }
+        }
+    }
+
+    @MainActor
+    static func panelDismissalAndPrivateInviteExpiry() async throws {
+        let fixture = try PanelModelFixture()
+        defer { fixture.cleanup() }
+        let host = try await fixture.createHost()
+        fixture.model.closePanel()
+        try asyncRequire(fixture.model.connected && fixture.model.isHost && host.closeCount == 0 &&
+                         fixture.model.memberCount == 2 && fixture.model.inviteSecondsRemaining == 1_800,
+                         "closing the panel keeps the room alive and the invite starts at thirty minutes")
+        var joined = SyntheticServerFrame.event("member-joined", sequence: 41)
+        joined.memberCount = 4
+        try await fixture.emit(joined, on: host)
+        try asyncRequire(fixture.model.memberCount == 4, "the relay reports joined slots, not open sockets")
+        var left = SyntheticServerFrame.event("member-left", sequence: 42)
+        left.memberCount = 2
+        try await fixture.emit(left, on: host)
+        try asyncRequire(fixture.model.memberCount == 2, "an ordered departure updates the count")
+        fixture.now += 1_799.5
+        try asyncRequire(fixture.model.inviteSecondsRemaining == 1, "the last partial second stays visible")
+        fixture.now += 0.5
+        try asyncRequire(fixture.model.inviteURL == nil && fixture.model.inviteSecondsRemaining == 0 &&
+                         fixture.model.connected, "invite expiry does not end the room")
+        let reopened = await fixture.model.checkAvailability()
+        try asyncRequire(reopened, "the same host can reopen the panel")
+        for bad in [ControlledHTTP.Reply.invitation(seconds: 1_801), .invitation(seconds: 0),
+                    .invitation(seconds: 20, code: "invalid")] {
+            fixture.transport.http.enqueue(bad)
+            await fixture.model.newInvitation()
+            try asyncRequire(fixture.model.inviteURL == nil && fixture.model.connected &&
+                             host.closeCount == 0, "a bad response never exposes a link or ends the room")
+        }
+        fixture.transport.http.enqueue(.invitation(seconds: 75))
+        await fixture.model.newInvitation()
+        guard let renewed = fixture.model.inviteURL.flatMap({ WatchPartyInviteLink.parse($0) }) else {
+            throw AsyncHarnessError.assertion("an expired link can be replaced without starting over")
+        }
+        try asyncRequire(renewed.roomID == SyntheticParty.room && renewed.roomKey == fixture.roomKey &&
+                         renewed.inviteCode == SyntheticParty.replacement && fixture.model.inviteSecondsRemaining == 75 &&
+                         fixture.transport.http.boundaryValid && fixture.transport.sockets.count == 1,
+                         "active invitation renewal reuses the protected key, socket and remaining time")
+        await fixture.model.newInvitation()
+        try asyncRequire(fixture.transport.http.requests.filter { $0.kind == .invite }.count == 4,
+                         "a live link cannot be rotated by an accidental repeat tap")
+        fixture.now += 75
+        try asyncRequire(fixture.model.inviteURL == nil && fixture.model.connected, "server invitation cap takes priority")
+        fixture.model.endPartyForEveryone()
+        try await asyncEventually("explicit leave settles") { !fixture.model.isBusy }
+        try asyncRequire(host.closeCount == 1 && fixture.model.memberCount == nil &&
+                         fixture.transport.http.leaveAttempts == 1 && fixture.model.endedForEveryone,
+                         "a confirmed End closes the socket and dismisses the panel once")
+    }
+
+    @MainActor
+    static func hostSnapshotsArePeriodicAndScoped() async throws {
+        let fixture = try PanelModelFixture()
+        defer { fixture.cleanup() }
+        let socket = try await fixture.createHost()
+        let scheduler = fixture.transport.scheduler
+        try await asyncEventually("host schedules a five-second correction") {
+            scheduler.pending.contains { $0.nanoseconds == 5_000_000_000 }
+        }
+        guard let first = scheduler.pending.first(where: { $0.nanoseconds == 5_000_000_000 }) else {
+            throw AsyncHarnessError.missingHandle
+        }
+        fixture.localPosition = 18_500
+        scheduler.now += 5_000
+        try scheduler.complete(first.id)
+        try await fixture.grant(41, reserveCount: 1, on: socket)
+        let published = try await fixture.publication(0, on: socket)
+        try asyncRequire(published.action == "pause" && published.positionMs == 18_500,
+                         "periodic correction samples the current local player")
+        try await fixture.echo(0, on: socket)
+        await asyncDrain()
+        try asyncRequire(fixture.performedControls.isEmpty, "periodic echo cannot rewind the host")
+        guard let retired = scheduler.pending.first(where: { !$0.cancelled && $0.nanoseconds == 5_000_000_000 }) else {
+            throw AsyncHarnessError.missingHandle
+        }
+        retired.retainAfterCancellation = true
+        fixture.model.cancelAndDisconnect()
+        try scheduler.complete(retired.id)
+        await asyncDrain()
+        try asyncRequire(socket.publishes.count == 1 && socket.closeCount == 1,
+                         "an expired timer cannot publish after leave")
+    }
+
+    @MainActor
+    static func phonePairingIsPrivateAndOneUse() async throws {
+        func encode(_ bytes: Data) -> String {
+            bytes.base64EncodedString().replacingOccurrences(of: "=", with: "")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "+", with: "-")
+        }
+        for mode in ["valid", "tamper", "bad-aad", "expired", "profile", "cancel"] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let transport = fixture.transport
+            let http = transport.http
+            fixture.model.startPhonePairing()
+            try await asyncEventually("pairing request and first local delay") {
+                fixture.model.phoneCodeURL != nil && !transport.scheduler.pending.isEmpty
+            }
+            guard let url = fixture.model.phoneCodeURL, let fragment = url.fragment,
+                  let keyText = fragment.components(separatedBy: "&key=").last,
+                  let key = Data(base64Encoded: keyText.replacingOccurrences(of: "-", with: "+")
+                    .replacingOccurrences(of: "_", with: "/") + "="),
+                  let wait = transport.scheduler.pending.first else { throw AsyncHarnessError.missingHandle }
+            try asyncRequire(url.scheme == "https" && url.host == "party.vortx.tv" && url.path == "/join" &&
+                             url.query == nil && key.count == 32 && fragment == "v=1&box=\(http.box)&key=\(keyText)" &&
+                             !fragment.contains(http.reader) && wait.nanoseconds == 4_000_000_000,
+                             "the QR contains only the mailbox and a fresh local key in the fragment")
+            let aad = Data(("vortx/watch-party/handoff/v1\n" + (mode == "bad-aad" ? "other" : http.box)).utf8)
+            let invite = try fixture.link().absoluteString
+            let sealed = try AES.GCM.seal(Data(invite.utf8), using: SymmetricKey(data: key), authenticating: aad)
+            let nonce = encode(sealed.nonce.withUnsafeBytes { Data($0) })
+            var payload = sealed.ciphertext + sealed.tag
+            if mode == "tamper" { payload[payload.startIndex] ^= 1 }
+            http.handoffResponse = try JSONEncoder().encode(["nonce": nonce, "data": encode(payload)])
+            if mode == "cancel" { wait.retainAfterCancellation = true; fixture.model.closePanel() }
+            if mode == "expired" { fixture.now += 120 }
+            if mode == "profile" { fixture.mayReview = false }
+            try transport.scheduler.complete(wait.id)
+            try await asyncEventually("phone QR is retired") { fixture.model.phoneCodeURL == nil }
+            try asyncRequire((fixture.model.preview != nil) == (mode == "valid") &&
+                             http.boundaryValid && http.requests.isEmpty && transport.sockets.isEmpty &&
+                             http.handoffReads == (["expired", "profile", "cancel"].contains(mode) ? 0 : 1),
+                             "only an authenticated invite can reach local review and no handoff can auto-join")
+        }
+    }
+
+    @MainActor
+    static func burstSeeksWaitForTheLatestControl() async throws {
+        for mode in ["deliver", "cancel", "owner"] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let socket = try await fixture.createHost()
+            let scheduler = fixture.transport.scheduler
+            for i in 0..<6 {
+                fixture.localSeek(Int64(1_000 + i), share: true)
+                try await fixture.grant(Int64(41 + i), reserveCount: i + 1, on: socket)
+                try await fixture.echo(i, on: socket)
+                await asyncDrain()
+            }
+            for i in 0..<50 { fixture.localSeek(Int64(2_000 + i), share: true) }
+            await asyncDrain()
+            try asyncRequire(socket.sent.filter { $0.kind == "reserve" }.count == 6,
+                             "rapid acknowledgements cannot exhaust the relay allowance")
+            fixture.model.send("pause", positionMs: fixture.localPosition)
+            try await fixture.grant(47, reserveCount: 7, on: socket)
+            let pause = try await fixture.publication(6, on: socket)
+            try asyncRequire(pause.action == "pause" && pause.positionMs == 2_049,
+                             "a deliberate pause has an immediate reserved slot after a seek burst")
+            try await fixture.echo(6, on: socket)
+            for i in 0..<50 { fixture.localSeek(Int64(3_000 + i), share: true) }
+            try await fixture.emit(.event("member-ready", sequence: 48), on: socket)
+            await asyncDrain()
+            let waits = scheduler.pending.filter { !$0.cancelled && $0.nanoseconds == 10_200_000_000 }
+            try asyncRequire(waits.count == 1 && socket.publishes.count == 7 &&
+                             fixture.snapshotPositions.isEmpty && socket.closeCount == 0,
+                             "one rolling-window wake covers all queued seeks and snapshots")
+            guard let deferred = waits.first else { throw AsyncHarnessError.missingHandle }
+            deferred.retainAfterCancellation = true
+            if mode == "cancel" { fixture.model.cancelAndDisconnect() }
+            if mode == "owner" { fixture.ownerGeneration = UUID() }
+            scheduler.now += 10_200
+            try scheduler.complete(deferred.id)
+            if mode != "deliver" {
+                await asyncDrain(128)
+                try asyncRequire(socket.sent.filter { $0.kind == "reserve" }.count == 7 &&
+                                 fixture.snapshotPositions.isEmpty && fixture.transport.http.leaveAttempts == 0,
+                                 "a retired owner cannot publish delayed controls or end the room")
+                continue
+            }
+            try await fixture.grant(49, reserveCount: 8, on: socket)
+            let latest = try await fixture.publication(7, on: socket)
+            try asyncRequire(latest.action == "seek" && latest.positionMs == 3_049,
+                             "only the newest seek survives the admission window")
+            fixture.localSeek(5_001, share: false)
+            try await fixture.echo(7, on: socket)
+            try await fixture.grant(50, reserveCount: 9, on: socket)
+            let snapshot = try await fixture.publication(8, on: socket)
+            try asyncRequire(snapshot.action == "pause" && snapshot.positionMs == 5_001 &&
+                             fixture.snapshotPositions == [5_001], "the deferred snapshot samples after the latest seek")
+            try await fixture.echo(8, on: socket)
+            await asyncDrain()
+            try asyncRequire(socket.publishes.count == 9 && fixture.model.errorText == nil &&
+                             fixture.performedControls.isEmpty, "budget recovery produces neither an error nor a rewind")
+        }
+    }
+
+    @MainActor
+    static func cancelledBootstrapNeverEndsTheRoom() async throws {
+        for host in [true, false] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let id = host ? nil : try fixture.review()
+            fixture.transport.http.enqueue(host ? .created(40) : .joined(40, role: "member"))
+            fixture.transport.http.enqueue(.ticket)
+            let join = fixture.job {
+                if let id { await fixture.model.confirm(id) }
+                else { await fixture.model.create() }
+            }
+            try await asyncEventually("bootstrap awaiting proof") {
+                fixture.transport.sockets.first?.challenges.count == 1
+            }
+            guard let socket = fixture.transport.sockets.first, let nonce = socket.challenges.first?.nonce else {
+                throw AsyncHarnessError.missingHandle
+            }
+            // The final proof can already be queued when Close is tapped. No actor turn may
+            // elapse between the tap and revoking this pending socket.
+            try socket.deliver(.connected(host ? "leader" : "member", sequence: 40))
+            try socket.deliver(.proof(nonce, sequence: 40))
+            fixture.model.closePanel()
+            try asyncRequire(!fixture.model.isBusy && !fixture.model.connected && socket.closeCount == 1 &&
+                             fixture.client.testingState.socketID == nil && fixture.model.inviteURL == nil,
+                             "Close revokes a pending join synchronously")
+            try await join.value("cancelled bootstrap retires")
+            await asyncDrain()
+            try asyncRequire(fixture.transport.http.leaveAttempts == 0 && !fixture.model.connected &&
+                             fixture.transport.sockets.first?.closeCount == 1 && fixture.model.inviteURL == nil,
+                             "closing a pending host or guest bootstrap only detaches this device")
+        }
+    }
+
+    @MainActor
+    static func remotePlaybackStaysInsideLocalTitle() async throws {
+        func adjustment(_ action: String, _ ms: Int64, _ current: Double, _ duration: Double = 100)
+            -> WatchPartyPlaybackAdjustment? {
+            WatchPartyPlaybackAdjustment(.init(action: action, mediaId: SyntheticParty.title, positionMs: ms),
+                                         currentTime: current, duration: duration)
+        }
+        for invalid in [0.0, -1, .infinity, .nan] {
+            try asyncRequire(adjustment("seek", 0, 1, invalid) == nil, "duration must be known and positive")
+        }
+        for action in ["play", "pause", "seek"] {
+            try asyncRequire(adjustment(action, -1, 0) == nil && adjustment(action, 100_000, 0) == nil &&
+                             adjustment(action, 101_000, 0) == nil && adjustment(action, 86_400_001, 0, 90_000) == nil,
+                             "reject positions outside the wire range or local title")
+        }
+        try asyncRequire(adjustment("unknown", 1, 0) == nil && adjustment("play", 1, .nan) == nil,
+                         "invalid controls or clocks cannot drive the player")
+        try asyncRequire(adjustment("seek", 99_000, 99) == .seek(95) &&
+                         adjustment("seek", 29_987, 0, 30) == .seek(29.987),
+                         "explicit seeks preserve the local end margin except on short clips")
+        try asyncRequire(adjustment("play", 99_000, 99) == .aligned && adjustment("pause", 99_000, 95) == .aligned &&
+                         adjustment("play", 99_000, 60) == .seek(95),
+                         "late snapshots never rewind an aligned player or exceed the end margin")
+        try asyncRequire(adjustment("pause", 10_000, 10.25) == .aligned && adjustment("pause", 10_000, 10.251) == .seek(10) &&
+                         adjustment("play", 10_000, 11.5) == .aligned && adjustment("play", 10_000, 11.501) == .seek(10),
+                         "pause and play use their own drift thresholds")
+    }
+
+    @MainActor
+    static func guestEndAndExpiredResumeGiveFeedback() async throws {
+        let guest = try PanelModelFixture()
+        defer { guest.cleanup() }
+        _ = try await replaceHostWithGuest(guest)
+        guest.transport.http.leaveConfirmed = false
+        guest.model.endPartyForEveryone()
+        try await asyncEventually("unconfirmed guest End settles") { !guest.model.isBusy }
+        try asyncRequire(!guest.model.connected && !guest.model.endedForEveryone &&
+                         guest.model.errorText?.contains("couldn’t confirm") == true,
+                         "an unconfirmed End stays visible even to a guest without a host reservation")
+        var local = Date()
+        let store = WatchPartyHostReservations(now: { local })
+        let host = try PanelModelFixture(reservations: store)
+        defer { host.cleanup() }
+        _ = try await host.createHost()
+        host.model.cancelAndDisconnect()
+        try asyncRequire(host.model.canResumeParty, "resume was offered before the deadline")
+        local = local.addingTimeInterval(86_400)
+        await host.model.resumeParty()
+        try asyncRequire(!host.model.canResumeParty && host.model.errorText?.contains("expired") == true &&
+                         !host.transport.http.requests.contains { $0.kind == .resume },
+                         "a stale resume tap explains expiry without using an expired handle")
+    }
+
+    @MainActor
+    static func leaseFailurePreservesHostReservation() async throws {
+        for action in ["invite", "leave"] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            let socket = try await fixture.createHost()
+            if action == "invite" {
+                fixture.now += 1_801
+                fixture.transport.http.enqueue(.inviteFailure(410))
+                await fixture.model.newInvitation()
+            } else {
+                fixture.transport.http.leaveConfirmed = false
+                fixture.model.endPartyForEveryone()
+                try await asyncEventually("unconfirmed End resolves locally") { !fixture.model.isBusy }
+            }
+            try asyncRequire(!fixture.model.connected && socket.closeCount == 1 && fixture.model.canResumeParty &&
+                             fixture.model.inviteURL == nil,
+                             "an expired lease or unconfirmed End cannot erase the host’s return option")
+        }
+    }
+
+    @MainActor
+    static func hostInviteCannotOutliveItsOwner() async throws {
+        let fixture = try PanelModelFixture()
+        defer { fixture.cleanup() }
+        let nearEnd = Int64(Date().timeIntervalSince1970 * 1_000) + 60_000
+        let socket = try await fixture.createHost(expiry: nearEnd)
+        try asyncRequire((1...60).contains(fixture.model.inviteSecondsRemaining),
+                         "the original room deadline caps a fresh invite")
+        fixture.now += 61
+        let renewal = fixture.job { await fixture.model.newInvitation() }
+        try await asyncEventually("the host requests a new link") { !fixture.transport.http.pending(.invite).isEmpty }
+        guard let request = fixture.transport.http.pending(.invite).first else { throw AsyncHarnessError.missingHandle }
+        fixture.model.cancelAndDisconnect()
+        try fixture.transport.http.complete(request.id, .invitation(seconds: 1_800))
+        try await renewal.value("retired invite response ignored")
+        try asyncRequire(fixture.model.inviteURL == nil && !fixture.model.connected && !fixture.model.requestingInvitation &&
+                         socket.closeCount == 1 && fixture.transport.http.leaveAttempts == 0 && fixture.model.canResumeParty,
+                         "a late invite cannot restore a link after a break, and the host may still return")
+    }
+
+    @MainActor
+    static func lateGuestFollowsFreshHostState() async throws {
+        for playing in [true, false] {
+            let host = try PanelModelFixture()
+            let guest = try PanelModelFixture(accountID: "11234567-89ab-cdef-0123-456789abcdef")
+            defer { host.cleanup(); guest.cleanup() }
+            let leader = try await host.createHost()
+            host.localPosition = 3_451_000
+            host.isPlaying = playing
+            guest.isPlaying = !playing
+            guard let link = host.model.inviteURL else { throw AsyncHarnessError.missingHandle }
+            guest.model.review(link.absoluteString)
+            guard let preview = guest.model.preview else { throw AsyncHarnessError.missingHandle }
+            try asyncRequire(guest.transport.http.requests.isEmpty && guest.performedControls.isEmpty,
+                             "pasting a mid-playback invite still requires local confirmation")
+            guest.transport.http.enqueue(.joined(41, role: "member"))
+            guest.transport.http.enqueue(.ticket)
+            let joining = guest.job { await guest.model.confirm(preview.id) }
+            try await asyncEventually("guest waits for proof") { guest.transport.sockets.first?.challenges.count == 1 }
+            guard let follower = guest.transport.sockets.first, let nonce = follower.challenges.first?.nonce else {
+                throw AsyncHarnessError.missingHandle
+            }
+            try await host.emit(.event("member-joined", sequence: 41), on: leader)
+            try follower.deliver(.connected("member", sequence: 41))
+            try follower.deliver(.proof(nonce, sequence: 41))
+            try await joining.value("late guest proves the connection")
+            try asyncRequire(guest.performedControls.isEmpty && leader.publishes.isEmpty, "no unproven replay")
+            host.localPosition += 4_000
+            try await guest.emit(.event("member-ready", sequence: 42), on: follower)
+            try await host.emit(.event("member-ready", sequence: 42), on: leader)
+            try await host.grant(43, reserveCount: 1, on: leader)
+            let snapshot = try await host.publication(0, on: leader)
+            var event = SyntheticServerFrame.event("sealed", sequence: 43)
+            event.ciphertext = leader.publishes[0].ciphertext
+            try await guest.emit(event, on: follower)
+            try await host.echo(0, on: leader)
+            try asyncRequire(guest.performedControls == [snapshot] && guest.localPosition == host.localPosition &&
+                             guest.isPlaying == playing && guest.model.isFollowing && host.performedControls.isEmpty &&
+                             follower.publishes.isEmpty, "the same fresh host state reaches a late guest even when paused")
+        }
+    }
+
+    @MainActor
+    static func modestClockSkewKeepsTheFixedDeadline() async throws {
+        let host = try PanelModelFixture()
+        defer { host.cleanup() }
+        let server = Date(timeIntervalSince1970: 2_000_000_000)
+        let fixed = Int64(server.timeIntervalSince1970 + 86_400) * 1_000
+        for lag in [5.0, 300.0] {
+            let local = server.addingTimeInterval(-lag)
+            var bytes: Data?
+            let store = WatchPartyHostReservations(write: { bytes = $0 }, now: { local })
+            let saved = store.save(hostHandle: SyntheticParty.hostHandle, expiresAtMs: fixed, for: host.context)
+            let reloaded = WatchPartyHostReservations(read: { bytes }, now: { local })
+            try asyncRequire(saved?.expiresAtMs == fixed && reloaded.matching(host.context) == saved &&
+                             WatchPartyClientSession.hostLifetime(expiresAtMs: fixed, now: local) == 86_400,
+                             "a slow clock keeps the server timestamp but cannot schedule more than one day")
+        }
+        let early = server.addingTimeInterval(-301)
+        try asyncRequire(WatchPartyClientSession.hostLifetime(expiresAtMs: fixed, now: early) == nil &&
+                         WatchPartyClientSession.hostLifetime(expiresAtMs: fixed, now: server.addingTimeInterval(86_400)) == nil,
+                         "excessive skew and expired rooms are rejected")
+    }
+
+    @MainActor
+    static func hostReturnIsPrivateAndScoped() async throws {
+        var saved: Data?
+        let store = WatchPartyHostReservations(write: { saved = $0 })
+        let host = try PanelModelFixture(reservations: store)
+        defer { host.cleanup() }
+        let first = try await host.createHost()
+        let oldKey = host.roomKey
+        let original = store.matching(host.context)
+        host.model.cancelAndDisconnect()
+        guard let data = saved, let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let scope = fields["scope"] as? String, let digest = Data(base64Encoded: scope) else {
+            throw AsyncHarnessError.assertion("a scoped host reservation was saved")
+        }
+        try asyncRequire(Set(fields.keys) == ["hostHandle", "expiresAtMs", "scope"] && digest.count == 64 &&
+                         fields["hostHandle"] as? String == SyntheticParty.hostHandle &&
+                         first.closeCount == 1 && host.transport.http.leaveAttempts == 0,
+                         "only an opaque handle, expiry and digests persist after a local break")
+        let restored = WatchPartyHostReservations(read: { data }, write: { saved = $0 })
+        let different = try PanelModelFixture(profileID: UUID(), reservations: restored)
+        defer { different.cleanup() }
+        await different.model.resumeParty()
+        try asyncRequire(!different.model.canResumeParty && different.transport.http.requests.isEmpty && saved != nil,
+                         "a different adult profile cannot see, spend or clear the host reservation")
+        let second = try PanelModelFixture(reservations: restored)
+        defer { second.cleanup() }
+        second.titleToken = "different_title"
+        await second.model.resumeParty()
+        try asyncRequire(!second.model.canResumeParty && second.transport.http.requests.isEmpty,
+                         "a different title cannot redeem the saved reservation")
+        second.titleToken = SyntheticParty.title
+        second.mayReview = false
+        await second.model.resumeParty()
+        try asyncRequire(!second.model.canResumeParty && second.transport.http.requests.isEmpty,
+                         "a child or locked profile cannot redeem the reservation")
+        second.mayReview = true
+        second.currentAuth = nil
+        await second.model.resumeParty()
+        try asyncRequire(!second.model.canResumeParty && second.transport.http.requests.isEmpty,
+                         "the handle cannot substitute for a signed-in account")
+        second.currentAuth = second.auth
+        second.transport.http.enqueue(.resumeFailure(409))
+        await second.model.resumeParty()
+        try asyncRequire(second.model.canResumeParty && second.model.errorText?.contains("30 seconds") == true &&
+                         second.transport.sockets.isEmpty, "an active host stays in charge until its old proof expires")
+        for invalid in [ControlledHTTP.Reply.resumed(40, handle: String(repeating: "a", count: 32)),
+                        .resumed(40, expiry: SyntheticParty.roomEnd + 1)] {
+            second.transport.http.enqueue(invalid)
+            await second.model.resumeParty()
+            try asyncRequire(restored.matching(second.context) == original && second.transport.sockets.isEmpty,
+                             "a changed host handle or extended deadline cannot open a new socket")
+        }
+        let replacement = try await second.createHost(resuming: true)
+        try asyncRequire(second.roomKey != oldKey && restored.matching(second.context) == original &&
+                         second.transport.http.requests.map(\.kind) == [.resume, .resume, .resume, .resume, .ticket] &&
+                         second.transport.http.boundaryValid && second.model.connected && second.model.isHost,
+                         "resuming keeps the fixed room deadline and generates a new local key")
+        var closure = SyntheticServerFrame.event("room-closed", sequence: 41)
+        closure.memberCount = 0
+        try await second.emit(closure, on: replacement)
+        try asyncRequire(saved == nil && !second.model.canResumeParty && !second.model.connected,
+                         "an ordered room closure permanently retires the local return handle")
+        for mode in ["expiry", "account", "ended", "explicit"] {
+            var retained: Data? = data
+            let isolated = WatchPartyHostReservations(read: { data }, write: { retained = $0 })
+            let fresh = try PanelModelFixture(reservations: isolated)
+            defer { fresh.cleanup() }
+            if mode == "expiry" {
+                let stale = WatchPartyHostReservations(read: { data }, write: { retained = $0 },
+                    now: { Date(timeIntervalSince1970: Double(SyntheticParty.roomEnd) / 1_000) })
+                try asyncRequire(stale.matching(fresh.context) == nil, "the hard deadline applies across relaunch")
+            } else if mode == "account" {
+                let other = try PanelModelFixture(accountID: "11234567-89ab-cdef-0123-456789abcdef", reservations: isolated)
+                defer { other.cleanup() }
+                await other.model.resumeParty()
+                try asyncRequire(!other.model.canResumeParty && other.transport.http.requests.isEmpty,
+                                 "a different account cannot access or send the handle")
+            } else if mode == "ended" {
+                fresh.transport.http.enqueue(.resumeFailure(410))
+                await fresh.model.resumeParty()
+                try asyncRequire(!fresh.model.canResumeParty && fresh.transport.sockets.isEmpty, "a gone room stays gone")
+            } else {
+                _ = try await fresh.createHost(resuming: true)
+                fresh.model.endPartyForEveryone()
+                try await asyncEventually("end request completes") { !fresh.model.isBusy }
+                try asyncRequire(fresh.transport.http.leaveAttempts == 1, "explicit end closes the room")
+            }
+            try asyncRequire(retained == nil, "retired reservations must be deleted")
+        }
+    }
+
+    @MainActor
+    static func chatNeedsConsentAndNeverOwnsPlayback() async throws {
+        for id in [nil, "short", String(repeating: "!", count: 24), String(repeating: "a", count: 25)] as [String?] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            fixture.chatId = id
+            fixture.model.setChatForeground(true)
+            let socket = try await fixture.createHost()
+            try await fixture.emitChat(#"{"kind":"chat.state","enabled":true}"#, on: socket)
+            try asyncRequire(fixture.model.visibleChat == nil && socket.sent.allSatisfy { !$0.kind.hasPrefix("chat.") },
+                             "missing or malformed optional advertisement leaves a playback-only socket")
+        }
+        for writable in [false, true] {
+            let fixture = try PanelModelFixture(chatWritable: writable)
+            defer { fixture.cleanup() }
+            let sender = String(repeating: "z", count: 24)
+            fixture.chatId = sender
+            let socket = try await fixture.createHost()
+            let prior = fixture.client.testingState
+            try asyncRequire(fixture.model.visibleChat == nil, "background viewers cannot see or opt into chat")
+            fixture.model.setChatForeground(true)
+            guard let off = fixture.model.visibleChat, off.mode == .off, off.canWrite == writable else {
+                throw AsyncHarnessError.assertion("valid optional chat always starts off")
+            }
+            fixture.model.setChat(ticket: off.ticket, enabled: true)
+            try await asyncEventually("chat opt-in reaches the current socket") {
+                socket.sent.contains { $0.kind == "chat.set" && $0.enabled == true }
+            }
+            try asyncRequire(!fixture.model.sendChat(ticket: off.ticket, text: "Wait for consent"),
+                             "no message is sent before acknowledgement")
+            try await fixture.emitChat(#"{"kind":"chat.state","enabled":true}"#, on: socket)
+            guard let enabled = fixture.model.visibleChat, enabled.mode == .on, let key = fixture.roomKey,
+                  let wire = WatchPartyChatWire(roomKey: key, roomGeneration: SyntheticParty.generation) else {
+                throw AsyncHarnessError.missingHandle
+            }
+            fixture.model.closePanel()
+            let peer = String(repeating: "p", count: 24)
+            guard let message = wire.seal("Hello", sender: peer, sequence: 1) else { throw AsyncHarnessError.missingHandle }
+            let chat = #"{"kind":"chat.message","sender":"\#(peer)","seq":1,"ciphertext":"\#(message)"}"#
+            try await fixture.emitChat(chat, on: socket)
+            try await fixture.emitChat(chat, on: socket)
+            try await fixture.emitChat(#"{"kind":"chat.unknown","serverSequence":99999}"#, on: socket)
+            try await fixture.emitChat(#"{"kind":"chat.message","seq":-1,"ciphertext":[]}"#, on: socket)
+            guard let line = fixture.model.visibleChat?.lines.first else { throw AsyncHarnessError.missingHandle }
+            try asyncRequire(line.text == "Hello" && fixture.model.visibleChat?.lines.count == 1 &&
+                             fixture.client.testingState.serverSequence == prior.serverSequence &&
+                             fixture.client.testingState.leaseDeadline == prior.leaseDeadline &&
+                             fixture.performedControls.isEmpty && fixture.model.connected,
+                             "foreground playback keeps opted-in chat while arbitrary chat frames never advance playback")
+            try asyncRequire(fixture.model.sendChat(ticket: enabled.ticket, text: "Nice") == writable,
+                             "TV can read but only phone, tablet and Mac may compose")
+            await asyncDrain()
+            let messages = socket.sent.filter { $0.kind == "chat.send" }
+            try asyncRequire(messages.count == (writable ? 1 : 0), "write capability is checked before the socket")
+            if let frame = messages.first, let box = frame.ciphertext, let sequence = frame.seq {
+                try asyncRequire(wire.open(box, sender: sender, sequence: sequence) == "Nice",
+                                 "chat uses a separate encrypted envelope")
+            }
+            fixture.model.setChatForeground(false)
+            try asyncRequire(fixture.model.visibleChat == nil && line.text.isEmpty &&
+                             !fixture.model.sendChat(ticket: enabled.ticket, text: "No"),
+                             "backgrounding immediately clears even previously displayed text")
+            try await asyncEventually("opt-out reaches the socket") {
+                socket.sent.contains { $0.kind == "chat.set" && $0.enabled == false }
+            }
+            try await fixture.emitChat(#"{"kind":"chat.state","enabled":false}"#, on: socket)
+            fixture.model.setChatForeground(true)
+            try asyncRequire(fixture.model.visibleChat?.mode == .off && fixture.model.connected,
+                             "returning never grants consent automatically")
+            try await fixture.emit(.event("member-joined", sequence: 41), on: socket)
+            try asyncRequire(fixture.client.testingState.serverSequence == 41 && socket.closeCount == 0,
+                             "ordinary playback sequence remains usable after chat traffic")
+        }
+    }
+
+    @MainActor
+    static func chatFailuresAndOwnerLossStayLocal() async throws {
+        for mode in ["failure", "account", "profile", "picture", "ended"] {
+            let fixture = try PanelModelFixture()
+            defer { fixture.cleanup() }
+            fixture.chatId = String(repeating: "c", count: 24)
+            fixture.model.setChatForeground(true)
+            let socket = try await fixture.createHost()
+            guard let off = fixture.model.visibleChat else { throw AsyncHarnessError.missingHandle }
+            socket.failChatWrites = mode == "failure"
+            fixture.model.setChat(ticket: off.ticket, enabled: true)
+            if mode == "account" { fixture.currentAuth = nil }
+            if mode == "profile" { fixture.mayReview = false }
+            if mode == "picture" { fixture.model.setChatPictureInPicture(true) }
+            if mode == "ended" { fixture.model.cancelAndDisconnect() }
+            await asyncDrain()
+            try asyncRequire(fixture.model.visibleChat == nil && !socket.sent.contains { $0.enabled == true },
+                             "a queued enable cannot survive revoked authority, PiP, failure or teardown")
+            if mode == "failure" || mode == "picture" {
+                try await fixture.emit(.event("member-joined", sequence: 41), on: socket)
+                try asyncRequire(fixture.model.connected && socket.closeCount == 0 && fixture.client.testingState.serverSequence == 41,
+                                 "chat failures and PiP do not stop playback")
+            }
+        }
+    }
+
+    @MainActor
+    static func phoneRequiresRoleAndConsent() async throws {
+        for mode in ["absent", "disabled", "number", "missingID", "host", "guest", "muted", "owner", "writeFailure"] {
+            let fixture = try PanelModelFixture(chatWritable: false)
+            defer { fixture.cleanup() }
+            fixture.chatId = mode == "missingID" ? nil : String(repeating: "z", count: 24)
+            fixture.chatPhone = mode == "absent" ? nil : mode != "disabled"
+            fixture.malformedPhoneFlag = mode == "number"
+            fixture.model.setChatForeground(true)
+            let host = mode != "guest"
+            let socket = try await host ? fixture.createHost() : replaceHostWithGuest(fixture)
+            let prior = fixture.client.testingState
+            if mode == "missingID" {
+                try asyncRequire(fixture.client.phone == nil && fixture.model.connected,
+                                 "a phone flag without a chat identity has no authority")
+                continue
+            }
+            guard let off = fixture.model.visibleChat else { throw AsyncHarnessError.missingHandle }
+            fixture.model.startChatPhone(ticket: off.ticket)
+            try asyncRequire(fixture.model.chatPhone == nil, "a phone never opts into chat")
+            fixture.model.setChat(ticket: off.ticket, enabled: true)
+            try await asyncEventually("chat opt-in before phone") {
+                socket.sent.contains { $0.kind == "chat.set" && $0.enabled == true }
+            }
+            try await fixture.emitChat(#"{"kind":"chat.state","enabled":true}"#, on: socket)
+            guard let chat = fixture.model.visibleChat, chat.mode == .on else { throw AsyncHarnessError.missingHandle }
+            if ["absent", "disabled", "number"].contains(mode) {
+                fixture.model.startChatPhone(ticket: chat.ticket)
+                try asyncRequire(!fixture.model.canPairChatPhone && fixture.client.phone == nil &&
+                                 fixture.model.chatPhone == nil && fixture.model.connected,
+                                 "only an exact true phone advertisement enables pairing")
+                continue
+            }
+            try asyncRequire(!chat.canWrite && fixture.model.canPairChatPhone, "TV readers can pair explicitly")
+            socket.failChatWrites = mode == "writeFailure"
+            fixture.model.startChatPhone(ticket: chat.ticket)
+            if mode == "writeFailure" {
+                try await asyncEventually("a failed open withdraws the local grant") { fixture.model.chatPhone == nil }
+                try asyncRequire(fixture.model.connected && fixture.model.visibleChat?.mode == .on && socket.closeCount == 0,
+                                 "phone failure leaves chat and playback available")
+                continue
+            }
+            try await asyncEventually("phone request on proved socket") { socket.sent.last?.kind == "chat.phone.open" }
+            guard let pair = socket.sent.last?.pair else { throw AsyncHarnessError.missingHandle }
+            let ticket = String(repeating: "t", count: 32)
+            let browser = String(repeating: "b", count: 24)
+            let issued = #"{"kind":"chat.phone.ticket","pair":"\#(pair)","ticket":"\#(ticket)","expiresIn":120}"#
+            try await fixture.emitChat(issued, on: socket)
+            guard let code = fixture.model.chatPhone, let link = code.url, let key = link.fragment?.split(separator: "=").last
+            else { throw AsyncHarnessError.assertion("phone code requires the correct receipt") }
+            if mode == "owner" {
+                fixture.titleToken = "another-title"
+                fixture.client.phone?.update()
+                try asyncRequire(fixture.model.chatPhone == nil && code.url == nil, "title replacement erases a pending code")
+                continue
+            }
+            let pending = #"{"kind":"chat.phone.pending","pair":"\#(pair)","phone":"\#(browser)","code":"001234","expiresIn":100}"#
+            try await fixture.emitChat(pending, on: socket)
+            guard let approval = fixture.model.chatPhone, approval.code == "001234", approval.host == host else {
+                throw AsyncHarnessError.assertion("approval bound to proved role")
+            }
+            try asyncRequire(code.url == nil && fixture.model.isPairingChatPhone, "the scanned QR is discarded")
+            if mode == "muted" {
+                fixture.model.closePanel()
+                fixture.model.approveChatPhone(ticket: approval.ticket, remote: true)
+                try await asyncEventually("back revokes pending pairing") { socket.sent.last?.kind == "chat.phone.cancel" }
+                try asyncRequire(approval.code == nil && fixture.model.chatPhone == nil && fixture.model.connected,
+                                 "closing a pending code cannot later share chat or end playback")
+                continue
+            }
+            if !host {
+                fixture.model.approveChatPhone(ticket: approval.ticket, remote: true)
+                try asyncRequire(fixture.model.chatPhone?.state == .confirming, "guest cannot offer remote controls")
+            }
+            fixture.model.approveChatPhone(ticket: approval.ticket, remote: host)
+            try await asyncEventually("scoped approval") {
+                socket.sent.last?.kind == "chat.phone.approve" && socket.sent.last?.phone == browser && socket.sent.last?.remote == host
+            }
+            let receipt = #"{"kind":"chat.phone.on","pair":"\#(pair)","phone":"\#(browser)","remote":\#(host)}"#
+            try await fixture.emitChat(receipt, on: socket)
+            fixture.model.closePanel()
+            try asyncRequire(fixture.model.chatPhone?.state == .linked && !fixture.model.isPairingChatPhone,
+                             "watching with the panel closed retains approved access")
+            let raw = String(key).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+            guard let bytes = Data(base64Encoded: raw + "="), bytes.count == 32 else { throw AsyncHarnessError.missingHandle }
+            let aad = Data("vortx/watch-party/phone/control/v1\n\(SyntheticParty.generation)\n\(browser)\n1".utf8)
+            guard let cipher = try AES.GCM.seal(Data("pause".utf8), using: SymmetricKey(data: bytes), authenticating: aad).combined
+            else { throw AsyncHarnessError.missingHandle }
+            let box = cipher.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            let instruction = #"{"kind":"chat.phone.control","pair":"\#(pair)","phone":"\#(browser)","seq":1,"box":"\#(box)"}"#
+            try await fixture.emitChat(instruction, on: socket)
+            if host {
+                try await asyncEventually("the approved host accepted an encrypted button") {
+                    socket.sent.last?.kind == "chat.phone.result" && socket.sent.last?.seq == 1 && socket.sent.last?.ok == true
+                }
+                try asyncRequire(fixture.phoneActions == [.pause], "only a host applies the encrypted input once")
+                fixture.model.setChatPictureInPicture(true)
+                try await asyncEventually("PiP revokes the phone") { socket.sent.contains { $0.kind == "chat.phone.cancel" } }
+                try await fixture.emitChat(instruction, on: socket)
+                try asyncRequire(fixture.model.chatPhone == nil && fixture.phoneActions == [.pause],
+                                 "PiP retires the phone before another input")
+            } else {
+                try asyncRequire(fixture.model.chatPhone == nil && fixture.phoneActions.isEmpty,
+                                 "even a valid encrypted command cannot control a guest")
+            }
+            try asyncRequire(fixture.model.connected && fixture.client.testingState.serverSequence == prior.serverSequence &&
+                             fixture.client.testingState.leaseDeadline == prior.leaseDeadline && socket.closeCount == 0 &&
+                             fixture.performedControls.isEmpty && fixture.transport.http.leaveAttempts == 0,
+                             "phone traffic never impersonates an ordered host frame or extends a proof")
+            try await fixture.emit(.event("member-joined", sequence: 41), on: socket)
+            try asyncRequire(fixture.client.testingState.serverSequence == 41, "playback ordering still works")
+        }
+    }
+
+    @MainActor
     static func main() async {
         let groups: [(String, @MainActor () async throws -> Void)] = [
+            ("phone consent, QR, host controls and guest isolation", phoneRequiresRoleAndConsent),
+            ("explicit optional chat and independent playback ordering", chatNeedsConsentAndNeverOwnsPlayback),
+            ("chat failure, PiP and owner fencing", chatFailuresAndOwnerLossStayLocal),
+            ("guest End and stale host return show explicit feedback", guestEndAndExpiredResumeGiveFeedback),
+            ("lease lapse and unconfirmed End keep the host return option", leaseFailurePreservesHostReservation),
+            ("an invitation cannot outlive its room or local owner", hostInviteCannotOutliveItsOwner),
+            ("late guests follow the live or paused host", lateGuestFollowsFreshHostState),
+            ("bounded clock skew keeps the exact server deadline", modestClockSkewKeepsTheFixedDeadline),
+            ("private host return preserves day cutoff and rotates keys", hostReturnIsPrivateAndScoped),
+            ("remote playback respects the local title and drift margins", remotePlaybackStaysInsideLocalTitle),
+            ("rapid host actions coalesce behind a bounded rolling admission window", burstSeeksWaitForTheLatestControl),
+            ("cancelled bootstrap never ends another device’s party", cancelledBootstrapNeverEndsTheRoom),
+            ("periodic host sync and timer retirement", hostSnapshotsArePeriodicAndScoped),
+            ("private one-use TV pairing and consent", phonePairingIsPrivateAndOneUse),
+            ("exact beta gate and private readiness", betaAvailabilityIsExact),
+            ("readiness rechecks viewer and consent", readinessMustSurviveConsent),
+            ("panel dismissal, member status and invite expiry", panelDismissalAndPrivateInviteExpiry),
             ("invite review and decline are local", reviewRequiresConsent),
             ("stale viewer or media cannot confirm", changedPreviewIsInert),
             ("pending invite is viewer scoped and one use", pendingRequiresSameViewer),

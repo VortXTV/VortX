@@ -1,6 +1,10 @@
 package com.vortx.android.party
 
+import com.vortx.android.party.WatchPartyClientSession.EndNotice
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -22,12 +26,19 @@ class WatchPartyClientSessionTest {
         val applied = mutableListOf<WatchPartyWire.Control>()
         var duplicatePermitAccepted = false
         var leaderPosition = 12_345L
+        var leaderAction = "play"
+        var localTitle = "T".repeat(43)
         var revision = 1L
+        var phoneOffer: Any? = null
+        val phoneCommands = mutableListOf<String>()
         var chatDevice: WatchPartyChat.Device? = WatchPartyChat.Device.PHONE
         var profileAccess = Any()
         var clockShift = 0L
+        val hosts = WatchPartyHostStore(test.backgroundScope,
+            wallTime = { SessionValues.epoch + test.testScheduler.currentTime + clockShift })
         val session = WatchPartyClientSession(
-            authAuthority = auth, currentOwner = { auth.owner().copy(sourceRevision = revision) },
+            authAuthority = auth, currentOwner = { auth.owner().copy(sourceRevision = revision, titleToken = localTitle) },
+            hosts = hosts, wallTime = { SessionValues.epoch + test.testScheduler.currentTime + clockShift },
             apply = { control, permit, policy ->
                 val first = policy.consume(permit, auth.owner(), test.testScheduler.currentTime + 100)
                 duplicatePermitAccepted = policy.consume(permit, auth.owner(), test.testScheduler.currentTime + 100)
@@ -35,31 +46,71 @@ class WatchPartyClientSessionTest {
                 first
             }, now = { test.testScheduler.currentTime + 100 + clockShift }, transport = transport,
             chatAccess = { chatDevice?.let { WatchPartyChat.Access(it, profileAccess) } },
+            phoneControl = { owner, action ->
+                check(owner == auth.owner().copy(sourceRevision = revision, titleToken = localTitle))
+                phoneCommands += action
+                true
+            },
             assertMainThread = {}, currentLeaderControl = {
-                WatchPartyWire.Control("play", auth.owner().titleToken, leaderPosition)
+                WatchPartyWire.Control(leaderAction, localTitle, leaderPosition)
             },
         )
         fun pump() = test.runCurrent()
         fun link() = WatchPartyInvite.make(SessionValues.roomId, SessionValues.invite, SessionValues.key)
             .let { try { it.link() } finally { it.erase() } }
-        fun connect(leader: Boolean, chatId: String? = null, invitation: String? = null): SessionSocket {
+        fun connect(leader: Boolean, chatId: String? = null, invitation: String? = null, setupMs: Long = 0): SessionSocket {
             if (leader) session.create() else {
                 val draft = session.InviteDraft()
                 check(draft.confirm(requireNotNull(draft.preview(invitation ?: link()))))
             }
             pump()
-            transport.requests.last().result.complete(if (leader) SessionValues.created() else SessionValues.joined())
+            clockShift += setupMs
+            return finish(leader, if (leader) SessionValues.created() else SessionValues.joined(), chatId)
+        }
+        fun finish(leader: Boolean, receipt: JSONObject, chatId: String? = null): SessionSocket {
+            transport.requests.last().result.complete(receipt)
             pump()
             transport.requests.last().result.complete(SessionValues.ticket())
             pump()
             val socket = transport.sockets.last(); socket.open(); pump()
-            socket.frame(SessionValues.connected(leader).also { if (chatId != null) it.put("chatId", chatId) }); pump()
+            socket.frame(SessionValues.connected(leader).also {
+                if (chatId != null) it.put("chatId", chatId)
+                if (phoneOffer != null) it.put("chatPhone", phoneOffer)
+            }); pump()
             val challenge = socket.sent.last { it.optString("kind") == "lease.challenge" }
             socket.frame(SessionValues.proof(challenge.getString("nonce"), 0)); pump()
             assertEquals(WatchPartyClientSession.UiState.Phase.CONNECTED, session.state.value.phase)
             // Backend broadcasts member-ready after the guest's first valid proof.
             if (!leader) { socket.frame(SessionValues.event("member-ready", 1)); pump() }
             return socket
+        }
+        fun grant(socket: SessionSocket, sequence: Long) {
+            assertEquals("reserve", socket.sent.last().getString("kind"))
+            socket.frame(JSONObject().put("kind", "reservation").put("reservationId", sequence.toString().padStart(24, 'R'))
+                .put("roomGeneration", SessionValues.generation).put("leaderTerm", 1).put("serverSequence", sequence))
+            pump()
+        }
+        fun acknowledge(socket: SessionSocket, sequence: Long): WatchPartyWire.Control {
+            grant(socket, sequence)
+            val frame = socket.sent.last()
+            assertEquals("publish", frame.getString("kind"))
+            val sealed = frame.getString("ciphertext")
+            val invite = checkNotNull(WatchPartyInvite.parse(session.shareLink()))
+            val key = invite.copyKey()
+            val control = try { WatchPartyWire.open(sealed, key, SessionValues.generation, 1, sequence) }
+                finally { key.fill(0); invite.erase() }
+            socket.frame(SessionValues.event("sealed", sequence, sealed)); pump()
+            return control
+        }
+        fun renew(socket: SessionSocket, sequence: Long) {
+            assertEquals("renew", socket.sent.last().getString("kind"))
+            socket.frame(SessionValues.event("lease-renewed", sequence)); pump()
+            val request = transport.requests.last()
+            assertTrue(request.path.endsWith("/renew"))
+            request.result.complete(JSONObject()); pump()
+            val challenge = socket.sent.last()
+            assertEquals("lease.challenge", challenge.getString("kind"))
+            socket.frame(SessionValues.proof(challenge.getString("nonce"), sequence)); pump()
         }
         fun close() { session.close(); pump() }
         fun chat() = checkNotNull(session.chat.value)
@@ -72,10 +123,645 @@ class WatchPartyClientSessionTest {
         }
     }
 
-    private fun runCase(body: TestScope.(Harness) -> Unit) = runTest {
+    private fun runCase(body: suspend TestScope.(Harness) -> Unit) = runTest {
         Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
         val h = Harness(this)
         try { body(h) } finally { h.close(); Dispatchers.resetMain() }
+    }
+
+    @Test fun failedOrRevokedReadinessNeverSendsAccountOrRoomData() = runCase { h ->
+        val draft = h.session.InviteDraft()
+        assertTrue(draft.available())
+        val review = requireNotNull(draft.preview(h.link()))
+        assertEquals(1, h.transport.checks)
+        h.transport.readiness = { false }
+        assertTrue(draft.confirm(review))
+        h.pump()
+        assertEquals(2, h.transport.checks)
+        assertEquals(WatchPartyClientSession.UiState.Phase.FAILED, h.session.state.value.phase)
+        h.transport.readiness = { throw java.io.IOException() }
+        assertFalse(h.session.InviteDraft().available())
+        h.session.create()
+        h.pump()
+        assertEquals(4, h.transport.checks)
+        assertTrue(h.transport.requests.isEmpty())
+        assertTrue(h.transport.sockets.isEmpty())
+    }
+
+    @Test fun aLateAvailabilityResponseCannotBeSharedWithTheNextViewerOrPlayer() = runCase { h ->
+        val gate = CompletableDeferred<Boolean>()
+        h.transport.readiness = { gate.await() }
+        val draft = h.session.InviteDraft()
+        val check = async(start = CoroutineStart.UNDISPATCHED) { draft.available() }
+        h.auth.rotate("profile-b")
+        h.auth.rotate("profile-a")
+        gate.complete(true)
+        assertFalse(check.await())
+        val opening = CompletableDeferred<Boolean>()
+        h.transport.readiness = { opening.await() }
+        h.session.create()
+        h.revision++
+        opening.complete(true)
+        h.pump()
+        assertTrue(h.transport.requests.isEmpty())
+        assertTrue(h.transport.sockets.isEmpty())
+    }
+
+    @Test fun closingAnEditorOrLeavingDuringAvailabilityCannotCreateARoom() = runCase { h ->
+        val gate = CompletableDeferred<Boolean>()
+        h.transport.readiness = { gate.await() }
+        val draft = h.session.InviteDraft()
+        val check = async(start = CoroutineStart.UNDISPATCHED) { draft.available() }
+        draft.close()
+        h.session.create()
+        h.session.leave()
+        gate.complete(true)
+        assertFalse(check.await())
+        h.pump()
+        assertTrue(h.transport.requests.isEmpty())
+    }
+
+    @Test fun hostOnlyInviteExpiresThirtyMinutesFromCreationEvenAfterSlowSetup() = runCase { h ->
+        h.connect(leader = true, setupMs = 1_799_000)
+        assertEquals(1, h.session.inviteSecondsRemaining())
+        assertNotNull(h.session.shareLink())
+        advanceTimeBy(1_000)
+        h.pump()
+        assertEquals(0, h.session.inviteSecondsRemaining())
+        assertNull(h.session.shareLink())
+        assertFalse(h.session.state.value.canShare)
+        assertEquals(WatchPartyClientSession.UiState.Phase.CONNECTED, h.session.state.value.phase)
+        h.session.ownerChanged()
+        h.connect(leader = false)
+        assertNull(h.session.shareLink())
+        assertEquals(0, h.session.inviteSecondsRemaining())
+    }
+
+    @Test fun renewExpiredLinkOnlyAsTheLiveHostWithTheSameRoomKeyAndNoRestart() = runCase { h ->
+        val live = h.connect(true, setupMs = 1_799_000)
+        val original = checkNotNull(WatchPartyInvite.parse(h.session.shareLink()))
+        assertFalse(h.session.newInvitation())
+        advanceTimeBy(1_000); h.pump()
+        assertTrue(h.session.newInvitation())
+        assertFalse(h.session.newInvitation())
+        val refresh = h.transport.requests.last()
+        assertEquals("/" + SessionValues.roomId + "/invite", refresh.path)
+        assertEquals(setOf("memberId", "capability"), refresh.body.keys().asSequence().toSet())
+        assertEquals(SessionValues.member, refresh.body.getString("memberId"))
+        assertEquals(SessionValues.capability, refresh.body.getString("capability"))
+        refresh.result.complete(JSONObject().put("inviteCode", "N".repeat(32)).put("expiresIn", 1800))
+        h.pump()
+        val fresh = checkNotNull(WatchPartyInvite.parse(h.session.shareLink()))
+        assertEquals(original.roomId, fresh.roomId)
+        assertNotEquals(original.inviteCode, fresh.inviteCode)
+        assertArrayEquals(original.copyKey(), fresh.copyKey())
+        original.erase(); fresh.erase()
+        assertEquals(1800, h.session.inviteSecondsRemaining())
+        assertSame(live, h.transport.sockets.single())
+        h.session.ownerChanged()
+        h.connect(false)
+        assertFalse(h.session.newInvitation())
+        assertNull(h.session.shareLink())
+    }
+
+    @Test fun refreshedLinksRejectBadTtlAndLateOwnerChangesWithoutLeakingOrRestarting() = runCase { h ->
+        val live = h.connect(true, setupMs = 1_800_001)
+        for (ttl in listOf(0, 1801, "1800")) {
+            assertTrue(h.session.newInvitation())
+            h.transport.requests.last().result.complete(JSONObject().put("inviteCode", "N".repeat(32)).put("expiresIn", ttl))
+            h.pump()
+            assertNull(h.session.shareLink())
+            assertTrue(h.session.state.value.inviteFailed)
+            assertFalse(live.closed)
+        }
+        assertTrue(h.session.newInvitation())
+        h.auth.rotate("another")
+        h.transport.requests.last().result.complete(JSONObject().put("inviteCode", "N".repeat(32)).put("expiresIn", 1800))
+        h.pump()
+        assertNull(h.session.shareLink())
+    }
+
+    @Test fun hostAndRefreshedInvitationStopAtTheOriginalRoomCutoff() = runCase { h ->
+        h.session.create()
+        val receipt = SessionValues.created()
+        receipt.getJSONObject("snapshot").put("expiresAtMs", SessionValues.epoch + 1_801_000)
+        h.clockShift = 1_800_100
+        val live = h.finish(true, receipt)
+        assertTrue(h.session.newInvitation())
+        h.transport.requests.last().result.complete(JSONObject().put("inviteCode", "N".repeat(32)).put("expiresIn", 1800)); h.pump()
+        assertEquals(1, h.session.inviteSecondsRemaining())
+        advanceTimeBy(1_001); h.pump()
+        assertTrue(live.closed)
+        assertNull(h.session.shareLink())
+        assertFalse(h.session.InviteDraft().canResume())
+    }
+
+    @Test fun aHostCanTakeABreakAndResumeWithFreshAuthKeyAndLinkOnlyForTheSameTitle() = runCase { h ->
+        val old = h.connect(true)
+        val former = checkNotNull(WatchPartyInvite.parse(h.session.shareLink()))
+        assertTrue(h.session.takeBreak())
+        assertTrue(old.closed)
+        assertFalse(old.sent.any { it.optString("kind") == "leave" })
+        assertFalse(h.transport.requests.any { it.path.endsWith("/leave") })
+        h.localTitle = "U".repeat(43)
+        assertFalse(h.session.InviteDraft().canResume())
+        h.localTitle = h.auth.owner().titleToken
+        val draft = h.session.InviteDraft()
+        assertTrue(draft.canResume())
+        assertTrue(draft.resume())
+        assertFalse(draft.resume())
+        val request = h.transport.requests.last()
+        assertEquals("/resume", request.path)
+        assertEquals(setOf("hostHandle"), request.body.keys().asSequence().toSet())
+        assertEquals(SessionValues.handle, request.body.getString("hostHandle"))
+        val fresh = h.finish(true, SessionValues.created().put("inviteCode", "N".repeat(32)))
+        assertNotSame(old, fresh)
+        val current = checkNotNull(WatchPartyInvite.parse(h.session.shareLink()))
+        assertFalse(former.copyKey().contentEquals(current.copyKey()))
+        assertNotEquals(former.inviteCode, current.inviteCode)
+        former.erase(); current.erase()
+        assertEquals(1800, h.session.inviteSecondsRemaining())
+        h.session.leave()
+        assertEquals(EndNotice.PENDING, h.session.state.value.endNotice)
+        assertFalse(h.session.InviteDraft().canResume())
+        h.transport.requests.last().result.complete(JSONObject().put("ok", true).put("closed", true)); h.pump()
+        assertEquals(EndNotice.CONFIRMED, h.session.state.value.endNotice)
+        assertFalse(h.session.InviteDraft().canResume())
+    }
+
+    @Test fun droppedHostKeepsResumeOnBusyButNotGoneOrIdentityChange() = runCase { h ->
+        val socket = h.connect(true)
+        socket.close(); h.pump()
+        val draft = h.session.InviteDraft()
+        assertTrue(draft.canResume())
+        assertTrue(draft.resume())
+        h.transport.requests.last().result.completeExceptionally(WatchPartyResumeRejected(409)); h.pump()
+        assertEquals(WatchPartyClientSession.ResumeNotice.BUSY, h.session.state.value.resumeNotice)
+        val retry = h.session.InviteDraft()
+        assertTrue(retry.canResume())
+        assertTrue(retry.resume())
+        h.transport.requests.last().result.completeExceptionally(WatchPartyResumeRejected(410)); h.pump()
+        assertEquals(WatchPartyClientSession.ResumeNotice.ENDED, h.session.state.value.resumeNotice)
+        assertFalse(h.session.InviteDraft().canResume())
+        h.connect(true)
+        h.session.takeBreak()
+        val old = h.session.InviteDraft()
+        assertTrue(old.canResume())
+        h.auth.rotate("profile-b")
+        h.auth.rotate("profile-a")
+        assertFalse(old.resume())
+        assertFalse(h.session.InviteDraft().canResume())
+    }
+
+    @Test fun cannotRenewAnotherHandleOrMoveTheOriginalDayDeadline() = runCase { h ->
+        h.connect(true)
+        h.session.takeBreak()
+        for (mode in listOf("handle", "time")) {
+            val draft = h.session.InviteDraft()
+            assertTrue(draft.canResume() && draft.resume())
+            val response = SessionValues.created()
+            if (mode == "handle") response.put("hostHandle", "X".repeat(32))
+            else response.getJSONObject("snapshot").put("expiresAtMs", SessionValues.expiresAt + 1)
+            h.transport.requests.last().result.complete(response); h.pump()
+            assertEquals(WatchPartyClientSession.UiState.Phase.FAILED, h.session.state.value.phase)
+            assertNull(h.session.shareLink())
+            assertEquals(1, h.transport.sockets.size)
+        }
+        val draft = h.session.InviteDraft()
+        assertTrue(draft.canResume())
+        h.clockShift = 86_400_000
+        assertFalse(draft.resume())
+        assertFalse(h.session.InviteDraft().canResume())
+    }
+
+    @Test fun terminalImmediatelyFollowedBySocketCloseIsConfirmedForHostAndGuest() = runCase { h ->
+        for (leader in listOf(true, false)) {
+            val socket = h.connect(leader)
+            socket.closeOnConsume = true
+            socket.frame(SessionValues.event("room-closed", if (leader) 1 else 2).put("memberCount", 0))
+            h.pump()
+            assertTrue(socket.closed)
+            assertEquals(WatchPartyClientSession.UiState.Phase.CLOSED, h.session.state.value.phase)
+            assertEquals(EndNotice.CONFIRMED, h.session.state.value.endNotice)
+            assertFalse(h.session.InviteDraft().canResume())
+        }
+    }
+
+    @Test fun disconnectDoesNotDrainOldControlsOrPretendToConfirmAnUnprovenEnd() = runCase { h ->
+        val guest = h.connect(false)
+        val encrypted = WatchPartyWire.seal(WatchPartyWire.Control("play", h.auth.owner().titleToken, 456),
+            SessionValues.key, SessionValues.generation, 1, 2)
+        guest.closeOnConsume = true
+        guest.frame(SessionValues.event("sealed", 2, encrypted)); h.pump()
+        assertTrue(h.applied.isEmpty())
+        assertEquals(WatchPartyClientSession.UiState.Phase.CLOSED, h.session.state.value.phase)
+        assertNull(h.session.state.value.endNotice)
+        for (type in listOf("gap", "wrong-generation", "expired", "other-owner")) {
+            val host = h.connect(true)
+            val frame = SessionValues.event("room-closed", if (type == "gap") 2 else 1)
+            if (type == "wrong-generation") frame.put("roomGeneration", "Z".repeat(24))
+            if (type == "expired") h.clockShift += 20_000
+            if (type == "other-owner") h.revision++
+            host.closeOnConsume = true
+            host.frame(frame); h.pump()
+            assertNull(h.session.state.value.endNotice)
+            assertNotNull(h.hosts.find(h.auth.owner()))
+        }
+    }
+
+    @Test fun liveInviteFailureKeepsTheHostCardUntilAProvenRoomClosure() = runCase { h ->
+        val socket = h.connect(true, setupMs = 1_800_001)
+        assertTrue(h.session.newInvitation())
+        h.transport.requests.last().result.completeExceptionally(WatchPartyResumeRejected(410))
+        h.pump()
+        assertTrue(h.session.state.value.inviteFailed)
+        assertNotNull(h.hosts.find(h.auth.owner()))
+        socket.frame(SessionValues.event("room-closed", 1)); h.pump()
+        assertTrue(socket.closed)
+        assertFalse(h.session.InviteDraft().canResume())
+    }
+
+    @Test fun reviewingOrJoiningAsAGuestNeverRedeemsOrDeletesAnEarlierHostReservation() = runCase { h ->
+        h.connect(true)
+        assertTrue(h.session.takeBreak())
+        val draft = h.session.InviteDraft()
+        assertTrue(draft.canResume())
+        val review = requireNotNull(draft.preview(h.link()))
+        assertFalse(draft.canResume())
+        assertFalse(draft.resume())
+        assertTrue(draft.confirm(review))
+        assertTrue(h.transport.requests.last().path.endsWith("/join"))
+        assertFalse(h.transport.requests.any { it.path == "/resume" || it.body.has("hostHandle") })
+        val guest = h.finish(false, SessionValues.joined())
+        assertFalse(h.session.InviteDraft().resume())
+        guest.frame(SessionValues.event("room-closed", 2)); h.pump()
+        assertTrue(h.session.InviteDraft().canResume())
+    }
+
+    @Test fun lateGuestReceivesTheHostsCurrentPausedPositionWithoutEchoing() = runCase { host ->
+        val guest = Harness(this)
+        try {
+            host.leaderAction = "pause"
+            host.leaderPosition = 3_432_100
+            val leader = host.connect(true)
+            val viewer = guest.connect(false, invitation = requireNotNull(host.session.shareLink()))
+            leader.frame(SessionValues.event("member-ready", 1)); host.pump()
+            host.grant(leader, 2)
+            val sealed = leader.sent.last().getString("ciphertext")
+            viewer.frame(SessionValues.event("sealed", 2, sealed)); guest.pump()
+            assertEquals("pause", guest.applied.single().action)
+            assertEquals(host.leaderPosition, guest.applied.single().positionMs)
+            assertFalse(viewer.sent.any { it.optString("kind") == "publish" })
+            assertFalse(guest.session.takeBreak())
+        } finally { guest.close() }
+    }
+
+    @Test fun pinReentryForTheSameIdentityRetiresBothGuestAndHostAuthority() = runCase { h ->
+        val draft = h.session.InviteDraft()
+        assertTrue(draft.available())
+        val review = requireNotNull(draft.preview(h.link()))
+        assertFalse(draft.create())
+        h.auth.profileLifetime = Any()
+        assertFalse(draft.confirm(review))
+        assertFalse(draft.create())
+        assertTrue(h.transport.requests.isEmpty())
+        val host = h.connect(true)
+        assertNotNull(h.session.shareLink())
+        h.auth.profileLifetime = Any()
+        assertNull(h.session.shareLink())
+        advanceTimeBy(251)
+        h.pump()
+        assertTrue(host.closed)
+    }
+
+    @Test fun startUsesTheViewerWhoActuallyOpenedTheLobby() = runCase { h ->
+        val draft = h.session.InviteDraft()
+        assertTrue(draft.available())
+        assertTrue(draft.create())
+        assertFalse(draft.create())
+        assertEquals(2, h.transport.checks)
+        assertEquals("", h.transport.requests.single().path)
+    }
+
+    @Test fun aSuccessfulRetryStillNeedsAFreshProofOnTheOriginalSocket() = runCase { h ->
+        val socket = h.connect(false)
+        advanceTimeBy(5_000); h.pump()
+        val first = h.transport.requests.last()
+        first.result.completeExceptionally(WatchPartyTransientFailure())
+        advanceTimeBy(251); h.pump()
+        val second = h.transport.requests.last()
+        assertNotSame(first, second)
+        assertEquals(first.path, second.path)
+        second.result.complete(JSONObject())
+        h.pump()
+        val proof = socket.sent.last()
+        assertEquals("lease.challenge", proof.getString("kind"))
+        socket.frame(SessionValues.proof(proof.getString("nonce"), 1)); h.pump()
+        assertEquals(WatchPartyClientSession.UiState.Phase.CONNECTED, h.session.state.value.phase)
+        assertFalse(socket.closed)
+    }
+
+    @Test fun phoneCannotRequestPairingAndTvInvalidationStopsBeforeRead() = runCase { h ->
+        val phone = h.session.InviteDraft()
+        assertFalse(phone.canPairByPhone())
+        assertNull(phone.pairByPhone { error("No phone QR") })
+        assertEquals(0, h.transport.checks)
+        assertTrue(h.transport.requests.isEmpty())
+        h.chatDevice = WatchPartyChat.Device.TV
+        val tv = h.session.InviteDraft()
+        val job = async(start = CoroutineStart.UNDISPATCHED) { tv.pairByPhone { } }
+        val opening = h.transport.requests.single()
+        assertEquals("/handoff", opening.path)
+        assertEquals(0, opening.body.length())
+        opening.result.complete(PhoneFixture.box()); h.pump()
+        h.auth.rotate("profile-b")
+        h.auth.rotate("profile-a")
+        advanceTimeBy(4_001)
+        h.pump()
+        assertNull(job.await())
+        assertEquals(1, h.transport.requests.size)
+    }
+
+    @Test fun tvReceivesOnlyAnEncryptedInviteAndStillRequiresApproval() = runCase { h ->
+        h.chatDevice = WatchPartyChat.Device.TV
+        val draft = h.session.InviteDraft()
+        var qr = ""
+        val job = async(start = CoroutineStart.UNDISPATCHED) { draft.pairByPhone { qr = it } }
+        h.transport.requests.single().result.complete(PhoneFixture.box()); h.pump()
+        assertTrue(qr.startsWith("https://party.vortx.tv/join#v=1&box=" + PhoneFixture.boxId + "&key="))
+        assertFalse(qr.contains(PhoneFixture.readToken))
+        assertFalse(qr.contains(SessionValues.invite))
+        advanceTimeBy(3_999); h.pump()
+        assertEquals(1, h.transport.requests.size)
+        advanceTimeBy(1); h.pump()
+        val first = h.transport.requests.last()
+        assertEquals("/handoff/read", first.path)
+        assertEquals(setOf("box", "read"), first.body.keys().asSequence().toSet())
+        assertEquals(PhoneFixture.readToken, first.body.getString("read"))
+        first.result.complete(null); h.pump()
+        advanceTimeBy(4_000); h.pump()
+        val second = h.transport.requests.last()
+        assertNotSame(first, second)
+        second.result.complete(PhoneFixture.frame(qr, h.link())); h.pump()
+        val review = checkNotNull(job.await())
+        assertTrue(h.transport.requests.all { it.path.startsWith("/handoff") })
+        assertTrue(draft.confirm(review))
+        assertFalse(draft.confirm(review))
+        h.pump()
+        assertEquals("/" + SessionValues.roomId + "/join", h.transport.requests.last().path)
+    }
+
+    @Test fun pairingCannotOutliveTheDialogTheProfileOrTwoMinutes() = runCase { h ->
+        h.chatDevice = WatchPartyChat.Device.TV
+        for (reason in listOf("close", "role", "time")) {
+            val draft = h.session.InviteDraft()
+            var qr = ""
+            val job = async(start = CoroutineStart.UNDISPATCHED) { draft.pairByPhone { qr = it } }
+            h.transport.requests.last().result.complete(PhoneFixture.box()); h.pump()
+            advanceTimeBy(4_000); h.pump()
+            val read = h.transport.requests.last()
+            when (reason) {
+                "close" -> draft.close()
+                "role" -> h.chatDevice = null
+                "time" -> advanceTimeBy(116_001)
+            }
+            read.result.complete(PhoneFixture.frame(qr, h.link())); h.pump()
+            assertNull(job.await())
+            h.chatDevice = WatchPartyChat.Device.TV
+        }
+        assertTrue(h.transport.requests.all { it.path.startsWith("/handoff") })
+    }
+
+    @Test fun transientRenewalCanRetryOnceButNeverBeyondTheOriginalLeaseOrOwner() = runCase { h ->
+        for (reason in listOf("twice", "terminal", "owner", "lease")) {
+            val socket = h.connect(false)
+            advanceTimeBy(5_000); h.pump()
+            val request = h.transport.requests.last()
+            assertTrue(request.path.endsWith("/renew"))
+            val count = h.transport.requests.size
+            request.result.completeExceptionally(if (reason == "terminal") java.io.IOException("rejected")
+                else WatchPartyTransientFailure()); h.pump()
+            if (reason == "owner") h.revision++
+            if (reason == "lease") h.clockShift += 15_001
+            advanceTimeBy(501); h.pump()
+            if (reason == "twice") {
+                val retry = h.transport.requests.last()
+                assertNotSame(request, retry)
+                assertEquals(request.path, retry.path)
+                retry.result.completeExceptionally(WatchPartyTransientFailure())
+                advanceTimeBy(501); h.pump()
+                assertEquals(count + 1, h.transport.requests.size)
+            } else assertEquals(count, h.transport.requests.size)
+            assertTrue(socket.closed)
+        }
+    }
+
+    @Test fun fastAcknowledgementsStayWithinARollingBudgetAndKeepOnlyTheLatestState() = runCase { h ->
+        val socket = h.connect(true)
+        fun attempts() = socket.sent.count { it.optString("kind") == "reserve" }
+        for (step in 1L..6L) {
+            val action = when (step) { 1L -> "pause"; 2L -> "play"; else -> "seek" }
+            h.session.publish(action, step * 1000); h.pump()
+            assertEquals(action, h.acknowledge(socket, step).action)
+            advanceTimeBy(50)
+        }
+        for (step in 7..70) { h.session.publish("seek", step * 1000L); h.pump() }
+        assertEquals(6, attempts())
+        // A sleeping publisher must never hold up the two lease renewals in this window.
+        advanceTimeBy(4_700); h.pump(); h.renew(socket, 7)
+        advanceTimeBy(5_000); h.pump(); h.renew(socket, 8)
+        h.session.publish("pause", 71_000)
+        advanceTimeBy(199); h.pump()
+        assertEquals(6, attempts())
+        assertTrue(socket.sent.size <= 20)
+        advanceTimeBy(1); h.pump()
+        val delivered = h.acknowledge(socket, 9)
+        assertEquals("pause", delivered.action)
+        assertEquals(71_000L, delivered.positionMs)
+        h.session.publish("seek", 72_000)
+        advanceTimeBy(49); h.pump()
+        assertEquals(7, attempts())
+        advanceTimeBy(1); h.pump()
+        assertEquals(72_000L, h.acknowledge(socket, 10).positionMs)
+        assertEquals(8, attempts())
+    }
+
+    @Test fun staleGrantsConsumeSlotsAndDeferredControlsCannotCrossOwnersOrSockets() = runCase { h ->
+        val old = h.connect(true)
+        h.session.publish("seek", 900)
+        for (step in 1L..6L) {
+            old.frame(SessionValues.event("member-joined", step)); h.pump()
+            h.grant(old, step)
+        }
+        assertEquals(6, old.sent.count { it.optString("kind") == "reserve" })
+        h.auth.profileLifetime = Any()
+        advanceTimeBy(251); h.pump()
+        assertTrue(old.closed)
+        assertFalse(old.sent.any { it.optString("kind") == "publish" })
+        val fresh = h.connect(true)
+        h.session.publish("pause", 300)
+        assertEquals(300L, h.acknowledge(fresh, 1).positionMs)
+        advanceTimeBy(5_000); h.pump(); h.renew(fresh, 2)
+        advanceTimeBy(5_000); h.pump(); h.renew(fresh, 3)
+        assertEquals(1, fresh.sent.count { it.optString("kind") == "reserve" })
+        assertEquals(6, old.sent.count { it.optString("kind") == "reserve" })
+    }
+
+    @Test fun cancellingAnAssignedGuestBeforeProofNeverEndsTheRoomForOthers() = runCase { h ->
+        for (action in listOf("cancel", "sleep", "leave-during-setup")) {
+            val draft = h.session.InviteDraft()
+            assertTrue(draft.confirm(requireNotNull(draft.preview(h.link()))))
+            h.transport.requests.last().result.complete(SessionValues.joined()); h.pump()
+            h.transport.requests.last().result.complete(SessionValues.ticket()); h.pump()
+            val socket = h.transport.sockets.last()
+            socket.open(); h.pump()
+            socket.frame(SessionValues.connected(false)); h.pump()
+            val nonce = socket.sent.last().getString("nonce")
+            assertEquals(WatchPartyClientSession.UiState.Phase.CONNECTING, h.session.state.value.phase)
+            when (action) {
+                "cancel" -> h.session.cancelConnecting()
+                "sleep" -> assertTrue(h.session.retireFollowerForSleep())
+                else -> h.session.leave()
+            }
+            assertTrue(socket.closed)
+            assertFalse(socket.tryFrame(SessionValues.proof(nonce, 0)))
+            assertFalse(socket.sent.any { it.optString("kind") == "leave" })
+            assertFalse(h.transport.requests.any { it.path.endsWith("/leave") })
+        }
+    }
+
+    @Test fun sleepingFollowerRetiresLocallyBeforeAHeartbeatCanRestartPlayback() = runCase { h ->
+        val socket = h.connect(false)
+        assertTrue(h.session.state.value.followingHost)
+        val control = WatchPartyWire.Control("play", h.auth.owner().titleToken, 123)
+        val sealed = WatchPartyWire.seal(control, SessionValues.key, SessionValues.generation, 1, 2)
+        assertTrue(h.session.retireFollowerForSleep())
+        assertFalse(h.session.state.value.followingHost)
+        assertFalse(h.session.retireFollowerForSleep())
+        assertFalse(socket.tryFrame(SessionValues.event("sealed", 2, sealed)))
+        assertFalse(socket.sent.any { it.optString("kind") == "leave" })
+        assertFalse(h.transport.requests.any { it.path.endsWith("/leave") })
+        assertTrue(h.applied.isEmpty())
+        val host = h.connect(true)
+        assertFalse(h.session.state.value.followingHost)
+        assertFalse(h.session.retireFollowerForSleep())
+        h.session.cancelConnecting()
+        assertFalse(host.closed)
+        h.session.leave()
+        assertTrue(host.closed)
+        assertFalse(host.sent.any { it.optString("kind") == "leave" })
+        assertEquals(1, h.transport.requests.count { it.path.endsWith("/leave") })
+    }
+
+    @Test fun endingLocallyRequiresAnExplicitReceiptBeforeForgettingHostAccess() = runCase { h ->
+        val replies = listOf(JSONObject(), JSONObject().put("ok", true).put("closed", false),
+            JSONObject().put("ok", "true").put("closed", true), null)
+        for (reply in replies) {
+            val socket = h.connect(true)
+            h.session.leave()
+            assertTrue(socket.closed)
+            assertNull(h.session.shareLink())
+            assertEquals(EndNotice.PENDING, h.session.state.value.endNotice)
+            assertFalse(h.session.InviteDraft().create())
+            val request = h.transport.requests.last()
+            assertTrue(request.path.endsWith("/leave"))
+            if (reply == null) request.result.completeExceptionally(java.io.IOException())
+            else request.result.complete(reply)
+            h.pump()
+            assertEquals(EndNotice.UNCONFIRMED, h.session.state.value.endNotice)
+            assertTrue(h.session.InviteDraft().canResume())
+        }
+    }
+
+    @Test fun guestEndTimeoutStopsFollowingAndDoesNotClaimTheWholeRoomClosed() = runCase { h ->
+        val live = h.connect(false)
+        h.session.leave()
+        assertFalse(h.session.state.value.followingHost)
+        assertTrue(live.closed)
+        val request = h.transport.requests.last()
+        advanceTimeBy(8_001); h.pump()
+        assertEquals(EndNotice.UNCONFIRMED, h.session.state.value.endNotice)
+        assertFalse(h.session.InviteDraft().canResume())
+        h.connect(false)
+        request.result.complete(JSONObject().put("ok", true).put("closed", true)); h.pump()
+        assertTrue(h.session.state.value.followingHost)
+        assertNull(h.session.state.value.endNotice)
+    }
+
+    @Test fun oldOwnerCannotConfirmEndForTheNextViewer() = runCase { h ->
+        h.connect(true)
+        h.session.leave()
+        val request = h.transport.requests.last()
+        h.auth.rotate("profile-b")
+        h.session.ownerChanged()
+        request.result.complete(JSONObject().put("ok", true).put("closed", true)); h.pump()
+        assertNull(h.session.state.value.endNotice)
+        assertFalse(h.session.InviteDraft().canResume())
+    }
+
+    @Test fun playerRetiresASleepingFollowerAndFencesAutomaticSkipsAcrossRoleChanges() {
+        fun source(relative: String): String {
+            val path = "src/main/kotlin/com/vortx/android/$relative.kt"
+            return listOf(path, "app/$path", "android/app/$path").map { java.io.File(it) }.first { it.isFile }.readText()
+        }
+        val screen = source("player/PlayerScreen")
+        // The idle prompt has its own pause blocker. Remote progress must not advance an unattended title.
+        val remote = screen.substringAfter("val applyPartyControl by").substringBefore("val captureCurrentPartyLeaderControl by")
+        assertTrue(remote.contains("if (!stillWatchingPrompt && control.needsSeek(current.positionMs, target)) seekLocalTo(target)"))
+        val intent = com.vortx.android.player.PlaybackIntentController()
+        intent.setBlocked(com.vortx.android.player.PlaybackBlocker.STILL_WATCHING, true)
+        intent.userPause(); intent.userPlay()
+        assertFalse(intent.snapshot().shouldPlay)
+        intent.setBlocked(com.vortx.android.player.PlaybackBlocker.STILL_WATCHING, false)
+        assertTrue(intent.snapshot().shouldPlay)
+        val timer = screen.substringAfter("LaunchedEffect(sleepMinutes, playbackSessionKey)").substringBefore("sleepMinutes = null")
+        assertTrue(timer.indexOf("retireFollowerForSleep()") in 0 until timer.indexOf("playbackIntent.userPause()"))
+        val skip = screen.substringAfter("val followingPartyHost =").substringBefore("expectedEngine.seekTo(decision.targetPositionMs)")
+        assertTrue(skip.contains("followingPartyHost,"))
+        assertTrue(skip.contains("invalidateAutoSkipPending(positionMs)"))
+        assertTrue(skip.contains("if (suppressAutomaticSkip) 0.0"))
+        assertTrue(skip.substringAfter("val stillCurrent = autoSkipCountdown.mediaId").contains("partySession?.state?.value?.followingHost != true"))
+        val panel = source("party/WatchPartyPanel")
+        assertTrue(panel.contains("if (connecting) session.cancelConnecting()"))
+        assertEquals(1, panel.split("session.leave()").size - 1)
+        assertTrue(panel.contains("if (leaving) session.leave()"))
+    }
+
+    @Test fun proofArrivingOnTheOldDeadlineCannotReviveBeforeTheWatchdogRuns() = runCase { h ->
+        val socket = h.connect(false)
+        advanceTimeBy(5_000); h.pump()
+        h.transport.requests.last().result.complete(JSONObject()); h.pump()
+        val challenge = socket.sent.last()
+        h.clockShift += 15_000
+        socket.frame(SessionValues.proof(challenge.getString("nonce"), 1)); h.pump()
+        assertTrue(socket.closed)
+        assertTrue(h.applied.isEmpty())
+    }
+
+    @Test fun slowMemberRenewalGetsOnlyTheTimeRemainingOnTheOriginalSocketProof() = runCase { h ->
+        val socket = h.connect(false)
+        advanceTimeBy(5_000); h.pump()
+        h.clockShift += 14_100
+        h.transport.requests.last().result.complete(JSONObject()); h.pump()
+        assertEquals("lease.challenge", socket.sent.last().getString("kind"))
+        advanceTimeBy(899); h.pump()
+        assertFalse(socket.closed)
+        advanceTimeBy(1); h.pump()
+        assertTrue(socket.closed)
+    }
+
+    @Test fun rapidScrubsBeforeTheGrantUseOnlyTheMostRecentTarget() = runCase { h ->
+        val socket = h.connect(true)
+        for (step in 1..50) h.session.publish("seek", 1_000L * step)
+        socket.frame(JSONObject().put("kind", "reservation").put("reservationId", "Q".repeat(24))
+            .put("roomGeneration", SessionValues.generation).put("leaderTerm", 1).put("serverSequence", 1)); h.pump()
+        val sealed = socket.sent.single { it.optString("kind") == "publish" }.getString("ciphertext")
+        val invite = requireNotNull(WatchPartyInvite.parse(h.session.shareLink()))
+        val key = invite.copyKey()
+        try { assertEquals(50_000L, WatchPartyWire.open(sealed, key, SessionValues.generation, 1, 1).positionMs) }
+        finally { key.fill(0); invite.erase() }
+        socket.frame(SessionValues.event("sealed", 1, sealed)); h.pump()
+        assertEquals(1, socket.sent.count { it.optString("kind") == "reserve" })
     }
 
     private val self = "s".repeat(24)
@@ -83,6 +769,103 @@ class WatchPartyClientSessionTest {
     private fun message(seq: Long, body: String = "Hello") = JSONObject().put("kind", "chat.message")
         .put("sender", peer).put("seq", seq).put("ciphertext", WatchPartyChatWire.seal(
             body, SessionValues.key, SessionValues.generation, peer, seq))
+
+    @Test fun phoneChatRequiresABooleanOfferAndAnOptedInProvedMember() = runCase { h ->
+        for (offer in listOf(null, false, 1, "true", true)) {
+            h.phoneOffer = offer
+            h.chatDevice = WatchPartyChat.Device.TV
+            val socket = h.connect(true, self)
+            assertNull(h.session.phone.value)
+            h.enable(socket)
+            if (offer == true) {
+                val view = requireNotNull(h.session.phone.value)
+                assertTrue(h.session.openPhone(view.ticket))
+                assertFalse(h.session.openPhone(view.ticket))
+                assertEquals("chat.phone.open", socket.sent.last().getString("kind"))
+                h.session.dismissPhoneSetup()
+                assertEquals("chat.phone.cancel", socket.sent.last().getString("kind"))
+                assertEquals(WatchPartyPhone.Phase.AVAILABLE, h.session.phone.value?.phase)
+            } else assertNull(h.session.phone.value)
+            h.session.ownerChanged()
+            assertNull(h.session.phone.value)
+        }
+        val old = h.connect(false, "malformed")
+        assertNull(h.session.chat.value)
+        assertNull(h.session.phone.value)
+        assertFalse(old.closed)
+    }
+
+    @Test fun linkedTvPhoneRequiresFreshOptInOwnershipAndProofToMoveThePlayer() = runCase { h ->
+        h.phoneOffer = true
+        h.chatDevice = WatchPartyChat.Device.TV
+        for (loss in listOf("mute", "pause", "owner", "lifetime", "timeout", "off", "none")) {
+            val socket = h.connect(true, self)
+            h.enable(socket)
+            assertTrue(h.session.openPhone(requireNotNull(h.session.phone.value).ticket))
+            val pair = socket.sent.last().getString("pair")
+            fun frame(name: String) = JSONObject().put("kind", "chat.phone.$name").put("pair", pair)
+            socket.frame(frame("ticket").put("ticket", "z".repeat(32)).put("expiresIn", 120)); h.pump()
+            val secret = requireNotNull(WatchPartyWire.decodeUrl(checkNotNull(h.session.phone.value?.qr).substringAfter("&key=")))
+            socket.frame(frame("pending").put("phone", peer).put("code", "456789").put("expiresIn", 85)); h.pump()
+            assertTrue(h.session.approvePhone(requireNotNull(h.session.phone.value).ticket, true))
+            if (loss == "none") {
+                socket.rawFrame("""{"kind":"chat.phone.on","pair":"$pair","phone":"$peer","remote":false,"remote":true}""")
+                h.pump()
+                assertEquals(WatchPartyPhone.Phase.APPROVING, h.session.phone.value?.phase)
+            }
+            socket.frame(frame("on").put("remote", true).put("phone", peer)); h.pump()
+            h.session.dismissPhoneSetup()
+            assertEquals(WatchPartyPhone.Phase.LINKED, h.session.phone.value?.phase)
+            when (loss) {
+                "pause" -> h.session.pauseChat()
+                "mute" -> h.session.setChat(h.chat().ticket, false)
+                "owner" -> h.revision++
+                "lifetime" -> h.profileAccess = Any()
+                "timeout" -> h.clockShift += 20_001
+                "off" -> socket.frame(frame("off"))
+            }
+            val aad = "vortx/watch-party/phone/control/v1\n${SessionValues.generation}\n$peer\n1".toByteArray()
+            val encrypted = checkNotNull(com.vortx.android.sync.VortXCrypto.aesGcmSealCombined(secret, "back10".toByteArray(), aad))
+            secret.fill(0)
+            val box = WatchPartyWire.encodeUrl(encrypted)
+            if (loss == "none") {
+                socket.rawFrame("""{"kind":"chat.phone.control","pair":"$pair","phone":"$peer","seq":2,"seq":1,"box":"$box"}""")
+                h.pump()
+                assertTrue(h.phoneCommands.isEmpty())
+                assertEquals(WatchPartyPhone.Phase.LINKED, h.session.phone.value?.phase)
+            }
+            socket.tryFrame(frame("control").put("phone", peer).put("seq", 1).put("box", box)); h.pump()
+            if (loss == "none") {
+                assertEquals(listOf("back10"), h.phoneCommands)
+                assertEquals("chat.phone.result", socket.sent.last().getString("kind"))
+                assertEquals(1, h.session.state.value.members)
+            } else {
+                assertTrue(h.phoneCommands.isEmpty())
+                assertNotEquals(WatchPartyPhone.Phase.LINKED, h.session.phone.value?.phase)
+            }
+            if (loss == "mute" || loss == "pause") assertTrue(socket.sent.any { it.optString("kind") == "chat.phone.cancel" })
+            h.session.ownerChanged()
+            assertNull(h.session.phone.value)
+        }
+    }
+
+    @Test fun phoneQueueIsOptionalAndOnlyTerminalCanOutliveNetworkClosure() {
+        val socket = WatchPartyTransport.Socket()
+        val optional = """{"kind":"chat.phone.control","pair":"garbage"}"""
+        repeat(100) { socket.receive(optional) }
+        repeat(24) { socket.receive("""{"kind":"lease.proof"}""") }
+        assertTrue(socket.isActive())
+        assertNull(socket.terminalFrame())
+        socket.close()
+        assertTrue(socket.frames.tryReceive().isFailure)
+        val closed = WatchPartyTransport.Socket()
+        val terminal = SessionValues.event("room-closed", 2).toString()
+        closed.receive(SessionValues.event("sealed", 1, "old").toString())
+        closed.receive(terminal)
+        closed.close()
+        assertEquals(terminal, closed.terminalFrame())
+        assertTrue(closed.frames.tryReceive().isFailure)
+    }
 
     @Test fun phoneUsingTvLeadersRealInviteCanSendWhileTvRetainsPlaybackControl() = runCase { tv ->
         tv.chatDevice = WatchPartyChat.Device.TV

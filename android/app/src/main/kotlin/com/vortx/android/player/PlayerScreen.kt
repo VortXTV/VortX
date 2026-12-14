@@ -90,11 +90,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
+import com.vortx.android.BuildConfig
+import com.vortx.android.party.WatchPartyBeta
 import com.vortx.android.party.WatchPartyButton
 import com.vortx.android.party.WatchPartyChat
 import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.party.WatchPartyOwnerStamp
 import com.vortx.android.party.WatchPartyPanel
+import com.vortx.android.party.phoneSeekTarget
 import com.vortx.android.party.WatchPartyWire
 import com.vortx.android.party.partyPlaybackLabel
 import com.vortx.android.R
@@ -1401,16 +1404,6 @@ fun PlayerScreen(
         engine.applyLoudnessNormalization()
     }
 
-    // SLEEP TIMER (timed leg). When armed for a number of minutes, pause playback once after that time (only
-    // if it is still rolling) then disarm. The End-of-episode leg is handled at the end-of-stream gate
-    // below, not here. Keyed on the session so a new stream clears any running countdown.
-    LaunchedEffect(sleepMinutes, playbackSessionKey) {
-        val minutes = sleepMinutes ?: return@LaunchedEffect
-        delay(minutes * 60_000L)
-        if (!latestState.isPaused) playbackIntent.userPause()
-        sleepMinutes = null
-    }
-
     val stallError = rememberPlaybackStall(engine, playbackSessionKey, playerState, afrHolder)
     // RUNTIME-MISMATCH = BAD SOURCE (the trust fix). "The file ended" must not mean "the episode was
     // watched": a removed/not-in-debrid episode often resolves to a ~10s junk/sample file that plays
@@ -1579,15 +1572,17 @@ fun PlayerScreen(
     val partyVideoId = currentPlayable.playbackContext?.videoId ?: currentPlayable.watchPartyVideoId
     val partyTitleToken = remember(partyVideoId) { partyVideoId?.let(WatchPartyWire::titleToken) }
     val currentPartyOwner by rememberUpdatedState(newValue = {
-        val auth = subtitleSyncManager?.captureWatchPartyAuth()
-        if (!RemoteConfig.isFeatureOn("watchParty", false) || auth == null || partyTitleToken == null ||
+        val auth = if (WatchPartyBeta.allowed(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, RemoteConfig::isFeatureOn))
+            subtitleSyncManager?.captureWatchPartyAuth() else null
+        val lifetime = auth?.let { partyProfileLifetime(it.accountId, it.profileId) }
+        if (auth == null || lifetime == null || partyTitleToken == null ||
             currentPlayable.isTrailer || currentPlayable.isLive ||
             playerExitRequested || castOwned || sourceSwitchState.isSwitching || effectiveError ||
             speed != 1.0f || engine.state.value.durationMs <= 0L || engine.state.value.hasEnded || engine.state.value.hasError ||
             !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
             builtEngine !== engine || engineHolder.get() !== engine || !withCurrentSubtitleOwnerState { true }
         ) null else WatchPartyOwnerStamp(partyGeneration, playbackSessionKey.outerSessionId, sourceSwitchState.revision,
-            partyTitleToken, auth.accountId, auth.profileId, auth.ownerEpoch)
+            partyTitleToken, auth.accountId, auth.profileId, auth.ownerEpoch, lifetime)
     })
     val applyPartyControl by rememberUpdatedState<(WatchPartyWire.Control,
         com.vortx.android.party.WatchPartyApplyPermit, com.vortx.android.party.WatchPartyClientPolicy) -> Boolean>(
@@ -1603,7 +1598,8 @@ fun PlayerScreen(
                 if (current.hasEnded || current.hasError || control.mediaId != partyTitleToken) false else {
                     val target = control.positionMs.coerceIn(0L,
                         current.durationMs.takeIf { it > 0L } ?: 86_400_000L)
-                    if (control.action == "seek" || kotlin.math.abs(current.positionMs - target) > 1500L) seekLocalTo(target)
+                    // Still Watching blocks play separately. Leave progress alone until the next attended heartbeat.
+                    if (!stillWatchingPrompt && control.needsSeek(current.positionMs, target)) seekLocalTo(target)
                     when (control.action) {
                         "play" -> playbackIntent.userPlay()
                         "pause" -> playbackIntent.userPause()
@@ -1621,42 +1617,90 @@ fun PlayerScreen(
             if (state.isPaused || state.isBuffering || !playbackIntent.snapshot().shouldPlay) "pause" else "play",
             current.titleToken, state.positionMs.coerceIn(0L, 86_400_000L))
     })
-    // Chat has a narrower foreground and viewer grant than playback or joining the party.
+    // A TV entering through a secondary player route still has a read-only chat role.
+    val television = remember(context, isTvPlayer) {
+        isTvPlayer || (context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
+            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+    }
+    // Chat and pairing require an unlocked foreground player outside picture-in-picture.
     val currentChatAccess by rememberUpdatedState<(WatchPartyOwnerStamp) -> WatchPartyChat.Access?>(
         newValue = { owner ->
-            val store = com.vortx.android.profile.ProfileStore.sharedOrNull()
-            val roster = store?.pickerRoster?.value
-            val active = store?.active
+            val lifetime = partyProfileLifetime(owner.accountId, owner.profileId)
             if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
-                hostActivity?.isInPictureInPictureMode != false || store == null || roster == null ||
-                active == null || active.isKids || active.id != owner.profileId || roster.activeID != active.id ||
-                roster.account.id != owner.accountId || roster.profiles !== store.profiles ||
-                roster.needsSelection || store.needsPicker) null
-            else store.preparedPlaybackAccess?.let { lifetime ->
-                WatchPartyChat.Access(if (isTvPlayer) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
-            }
+                hostActivity?.isInPictureInPictureMode != false || lifetime == null || lifetime !== owner.profileLifetime) null
+            else WatchPartyChat.Access(if (television) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
+        },
+    )
+    var partyPanelOwner by remember(engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
+        mutableStateOf<WatchPartyOwnerStamp?>(null)
+    }
+    val partyPanelOpen = partyPanelOwner != null
+    // Dispatch only after the session consumed an authenticated command on the original host socket.
+    // This reuses the player's local intent and seek paths, including publication to the other viewers.
+    val applyPhoneCommand by rememberUpdatedState<(WatchPartyOwnerStamp, String) -> Boolean>(
+        newValue = { original, command ->
+            !partyPanelOpen && !controlsLocked && !stillWatchingPrompt && !showSkipEditor && !castChooserOpen &&
+                controlSheet.value == ControlSheet.NONE && subtitleTimingUi.ear == null &&
+                currentPartyOwner() == original && currentChatAccess(original) != null &&
+                !currentPlayable.serverAccessEnded() && partyPublisher.get() != null && withCurrentSubtitleOwner {
+                    val current = engine.state.value
+                    val intent = playbackIntent.snapshot()
+                    if (current.hasEnded || current.hasError || current.durationMs <= 0 ||
+                        current.positionMs !in 0 until current.durationMs || intent.sourceTerminal || intent.blockers.isNotEmpty() ||
+                        engineHolder.get() !== engine || original.titleToken != partyTitleToken) false
+                    else {
+                        when (command) {
+                            "play", "pause" -> userSetPlaying(command == "play")
+                            else -> {
+                                val target = phoneSeekTarget(command, current.positionMs, current.durationMs)
+                                    ?: return@withCurrentSubtitleOwner false
+                                userSeekLocalTo(target)
+                            }
+                        }
+                        showControls()
+                        true
+                    }
+                }
         },
     )
     val partySession = remember(engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
         subtitleSyncManager?.let { manager -> WatchPartyClientSession(manager,
+            hosts = subtitleApplication.watchPartyHosts,
             currentOwner = { currentPartyOwner() },
             apply = { control, permit, policy -> applyPartyControl(control, permit, policy) },
             currentLeaderControl = { captureCurrentPartyLeaderControl() },
-            chatAccess = { currentChatAccess(it) }) }
+            chatAccess = { currentChatAccess(it) },
+            phoneControl = { original, command -> applyPhoneCommand(original, command) }) }
     }
+    // Preserve the timer across engine changes. Revoke a follower even when it is already paused,
+    // before a host heartbeat can resume it. End-of-episode sleep remains at the end-of-stream gate.
+    val currentSleepParty by rememberUpdatedState(partySession)
+    LaunchedEffect(sleepMinutes, playbackSessionKey) {
+        val minutes = sleepMinutes ?: return@LaunchedEffect
+        delay(minutes * 60_000L)
+        val retiredFollower = currentSleepParty?.retireFollowerForSleep() == true
+        if (retiredFollower || !latestState.isPaused) playbackIntent.userPause()
+        sleepMinutes = null
+    }
+
     DisposableEffect(lifecycleOwner, partySession) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) partySession?.pauseChat()
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                partyPanelOwner = null
+                partySession?.cancelConnecting()
+                partySession?.pauseChat()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    var partyPanelOpen by remember(partySession) { mutableStateOf(false) }
     val partyButtonFocus = remember { FocusRequester() }
     var restorePartyFocus by remember(partySession) { mutableStateOf(false) }
     LaunchedEffect(partyPanelOpen, restorePartyFocus) {
         if (!partyPanelOpen && restorePartyFocus) {
             restorePartyFocus = false
+            androidx.compose.runtime.withFrameNanos { }
             runCatching { partyButtonFocus.requestFocus() }
         }
     }
@@ -1700,6 +1744,12 @@ fun PlayerScreen(
         playerState.startupEvidence, allowed = !effectiveError && !playerExitRequested && !playerState.hasEnded && !pip.isInPip)
     val startupArtwork = rememberPlayerStartupArtwork(currentPlayable, startupWindow, subtitleProfileRevision,
         enabled = showStartupCover)
+    // A local eligibility check only. Focusing or showing player controls must never probe the service.
+    val partyEntryOwner = if ((controlsVisible || partyPanelOpen) && !controlsLocked && !pip.isInPip &&
+        partySession != null) currentPartyOwner() else null
+    LaunchedEffect(partyPanelOwner, partyEntryOwner) {
+        if (partyPanelOwner != partyEntryOwner) partyPanelOwner = null
+    }
     // Crossing the PiP boundary: entering drops the chrome + any live gesture HUD (dead pixels in
     // the small window); expanding back restores the controls so the viewer lands oriented.
     var gestureHud by remember(playbackSessionKey) { mutableStateOf<PlayerGestureHud?>(null) }
@@ -2668,12 +2718,15 @@ fun PlayerScreen(
         activeSkipSegment(skipSegments, playerState.positionMs)
     } else null
 
+    val followingPartyHost = partySession?.state?.collectAsStateWithLifecycle()?.value?.followingHost == true
+    var skipWasFollowing by remember(autoSkipIdentity) { mutableStateOf(false) }
     // Advance only from real engine telemetry. A paused, buffering, terminal, replacing, cast, PiP,
     // locked, errored, or exiting player cannot spend countdown time. The decision is retained as Compose
     // state so its actual five-second (or user-selected) remaining value drives the visible prompt.
     LaunchedEffect(
         autoSkipIdentity,
         autoSkipDelaySeconds,
+        followingPartyHost,
         skipSegments,
         playerState.positionMs,
         playerState.isPaused,
@@ -2688,9 +2741,14 @@ fun PlayerScreen(
         engine,
     ) {
         val positionMs = latestState.positionMs.coerceAtLeast(0L)
+        val suppressAutomaticSkip = partySession?.state?.value?.followingHost == true
+        if (skipWasFollowing != suppressAutomaticSkip) {
+            invalidateAutoSkipPending(positionMs)
+            skipWasFollowing = suppressAutomaticSkip
+        }
         val activeSegment = activeSkipSegment(skipSegments, positionMs)
         val engineMounted = builtEngine === engine && engineHolder.get() === engine
-        val playbackActive = engineMounted &&
+        val playbackActive = engineMounted && !suppressAutomaticSkip &&
             playbackIntent.snapshot().shouldPlay &&
             !latestState.isPaused &&
             !latestState.isBuffering &&
@@ -2714,7 +2772,7 @@ fun PlayerScreen(
             positionMs = positionMs,
             durationMs = latestState.durationMs.takeIf { it > 0L },
             playbackActive = playbackActive,
-            delaySeconds = activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds) ?: 0.0,
+            delaySeconds = if (suppressAutomaticSkip) 0.0 else activeSegment?.automaticDelaySeconds(autoSkipDelaySeconds) ?: 0.0,
         )
         autoSkipCountdown = nextCountdown
         autoSkipDecision = decision
@@ -2725,6 +2783,7 @@ fun PlayerScreen(
             val currentEngineState = expectedEngine.state.value
             val currentPositionSec = currentEngineState.positionMs.coerceAtLeast(0L) / 1000.0
             val stillCurrent = autoSkipCountdown.mediaId == expectedMedia &&
+                partySession?.state?.value?.followingHost != true &&
                 AutoSkipCountdownPolicy.isCurrent(
                     state = autoSkipCountdown,
                     mediaId = expectedMedia,
@@ -3832,17 +3891,16 @@ fun PlayerScreen(
             // itself further self-hides when no receivers are on the network. Opening it shows the device
             // chooser. Withheld while locked or in PiP (the cluster is unreachable then anyway).
             castButton = {
-                Row {
-                    // Ships dark: the account service's party routes are not live yet. RemoteConfig turns it on.
-                    if (com.vortx.android.config.RemoteConfig.isFeatureOn("watchParty", false)) {
-                        WatchPartyButton(partySession, Modifier.focusRequester(partyButtonFocus)) {
-                            showControls()
-                            partyPanelOpen = true
-                        }
-                    }
-                    if (castManager.isEnabled) {
-                        CastButton(state = castState, emberAccent = emberAccent,
-                            onClick = { showControls(); castChooserOpen = true })
+                if (castManager.isEnabled) {
+                    CastButton(state = castState, emberAccent = emberAccent,
+                        onClick = { showControls(); castChooserOpen = true })
+                }
+            },
+            partyButton = if (partyEntryOwner == null || partySession == null) null else { modifier ->
+                WatchPartyButton(partySession, modifier.focusRequester(partyButtonFocus)) {
+                    if (currentPartyOwner() == partyEntryOwner) {
+                        showControls()
+                        partyPanelOwner = partyEntryOwner
                     }
                 }
             },
@@ -4050,11 +4108,11 @@ fun PlayerScreen(
         // The chooser is a dialog the cast button opens. The overlay takes over the surface while a receiver
         // is connected (the local video is paused underneath), naming the device and hosting the cast
         // transport (play/pause, +/-10s, seek, stop). Withheld in PiP, where the tiny window is video-only.
-        if (partyPanelOpen && partySession != null && !pip.isInPip) {
+        if (partyPanelOpen && partyPanelOwner == partyEntryOwner && partySession != null && !pip.isInPip) {
             val localVideo = currentPlayable.playbackContext?.let { partyPlaybackLabel(it.title, it.season, it.episode) }
                 ?: currentPlayable.mediaRef.let { partyPlaybackLabel(it?.title, it?.season, it?.episode) }
             WatchPartyPanel(partySession, localVideo) {
-                partyPanelOpen = false
+                partyPanelOwner = null
                 showControls()
                 restorePartyFocus = isTvPlayer
             }
@@ -4120,6 +4178,17 @@ fun PlayerScreen(
             }
         }
     }
+}
+
+/** PIN re-selection, profile switches and Kids profiles must all revoke a pending or connected party. */
+private fun partyProfileLifetime(account: String, profile: String): Any? {
+    val store = com.vortx.android.profile.ProfileStore.sharedOrNull() ?: return null
+    val roster = store.pickerRoster.value ?: return null
+    val active = store.active ?: return null
+    if (active.isKids || active.id != profile || roster.activeID != active.id ||
+        roster.account.id != account || roster.profiles !== store.profiles ||
+        roster.needsSelection || store.needsPicker) return null
+    return store.preparedPlaybackAccess
 }
 
 // Neither adjustment is a saved preference. A retired engine or menu must never edit its successor.

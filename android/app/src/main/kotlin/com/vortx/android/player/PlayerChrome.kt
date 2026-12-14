@@ -250,6 +250,8 @@ internal fun PlayerChrome(
     /// the composable it passes self-hides further when no receivers are on the network. This is the
     /// Android analogue of the Apple in-player AirPlay route-picker button.
     castButton: (@Composable () -> Unit)? = null,
+    // Dedicated labelled control below the top row. It needs no Cast receiver or overflow sheet.
+    partyButton: (@Composable (Modifier) -> Unit)? = null,
     /// External subtitles offered by the installed subtitle add-ons for THIS title (the Apple
     /// `SubtitleAddons` union, fetched by the host once per load). Listed in the subtitle sheet
     /// under the file's embedded tracks; picking one mounts + selects it on the live engine via
@@ -380,6 +382,7 @@ internal fun PlayerChrome(
     val tvAudioFocus = remember { FocusRequester() }
     val tvSubtitleFocus = remember { FocusRequester() }
     val tvMoreFocus = remember { FocusRequester() }
+    val tvPartyFocus = remember { FocusRequester() }.takeIf { partyButton != null }
     val tvTransportFocus = remember { FocusRequester() }
     // A sheet returns to the control that opened it. This must be per-open rather than a sticky boolean:
     // after a More drill-in closes, a later Sources sheet must return to Sources, not stale More.
@@ -585,19 +588,31 @@ internal fun PlayerChrome(
                         isTvPlayer = isTvPlayer,
                         requester = tvMoreFocus,
                         left = tvSubtitleFocus,
-                        down = tvTransportFocus,
+                        right = tvPartyFocus,
+                        down = tvPartyFocus ?: tvTransportFocus,
                     ),
                 ) {
                     onInteraction()
                     openSheetFromControl(ControlSheet.MORE, tvMoreFocus)
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(start = 8.dp, top = 2.dp)) {
-                if (playable.viaStreamingServer) ChromeBadge("SOURCE", emberAccent)
-                // Keep this exact badge anchor; active formats, not launch hints/panel capability, supply facts.
-                remember(state.metadata) { state.metadata.pills() }
-                    .forEach { pill -> PlaybackMetadataPillView(pill, emberAccent) }
-                if (speed != 1.0f) ChromeBadge("${trimSpeed(speed)}x", emberAccent)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f).padding(start = 8.dp, top = 2.dp)) {
+                    if (playable.viaStreamingServer) ChromeBadge("SOURCE", emberAccent)
+                    // Keep this exact badge anchor; active formats, not launch hints/panel capability, supply facts.
+                    remember(state.metadata) { state.metadata.pills() }
+                        .forEach { pill -> PlaybackMetadataPillView(pill, emberAccent) }
+                    if (speed != 1.0f) ChromeBadge("${trimSpeed(speed)}x", emberAccent)
+                }
+                if (partyButton != null && tvPartyFocus != null) {
+                    partyButton(if (isTvPlayer) {
+                        Modifier.focusRequester(tvPartyFocus).focusProperties {
+                            up = tvMoreFocus
+                            left = tvMoreFocus
+                            down = tvTransportFocus
+                        }
+                    } else Modifier)
+                }
             }
         }
 

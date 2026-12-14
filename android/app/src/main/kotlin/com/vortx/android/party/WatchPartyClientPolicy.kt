@@ -9,6 +9,7 @@ internal data class WatchPartyOwnerStamp(
     val accountId: String,
     val profileId: String,
     val ownerEpoch: Long,
+    val profileLifetime: Any? = null,
 ) { override fun toString() = "WatchPartyOwner(redacted)" }
 internal data class WatchPartyProof(val nonce: String, val room: String, val term: Long, val sequence: Long, val remainingMs: Long)
 internal data class WatchPartyApplyPermit(val owner: WatchPartyOwnerStamp, val clockEpoch: String, val room: String, val term: Long, val sequence: Long)
@@ -32,7 +33,7 @@ internal class WatchPartyClientPolicy(
     fun acceptProof(proof: WatchPartyProof, expectedNonce: String, startedAt: Long, now: Long, bootstrap: Boolean): Boolean {
         if (!observe(now) || proof.nonce != expectedNonce || proof.room != room || proof.term != term ||
             startedAt < 0 || startedAt > now || proof.remainingMs !in 1000..30_000 ||
-            proof.sequence !in 0..MAX_SAFE_INTEGER || (if (bootstrap) proof.sequence < sequence else proof.sequence != sequence) ||
+            proof.sequence != sequence || (if (bootstrap) anchored else !anchored || now >= deadline) ||
             startedAt > Long.MAX_VALUE - proof.remainingMs || now >= startedAt + proof.remainingMs) return false
         sequence = proof.sequence; deadline = startedAt + proof.remainingMs; anchored = true
         return true
@@ -45,7 +46,8 @@ internal class WatchPartyClientPolicy(
     }
     /** Bootstrap deliberately discards controls; only the subsequent nonce proof grants a baseline. */
     fun bootstrapEvent(room: String, term: Long, sequence: Long, now: Long): Boolean {
-        if (!observe(now) || anchored || room != this.room || term != this.term || sequence <= this.sequence || sequence > MAX_SAFE_INTEGER) return false
+        if (!observe(now) || anchored || room != this.room || term != this.term ||
+            this.sequence >= MAX_SAFE_INTEGER || sequence != this.sequence + 1) return false
         this.sequence = sequence; return true
     }
     fun admitEvent(room: String, term: Long, sequence: Long, now: Long): Boolean {

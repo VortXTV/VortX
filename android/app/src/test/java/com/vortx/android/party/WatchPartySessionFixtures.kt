@@ -13,6 +13,7 @@ internal class SessionAuth : WatchPartyAuthAuthority {
     private var token = PlaybackOwnerToken()
     var profile = "profile-a"
     var generation = 1L
+    var profileLifetime = Any()
     private val account = "12345678-1234-1234-1234-123456789abc"
     override fun capture(): WatchPartyAuthSnapshot? = WatchPartyAuthSnapshot.capture(
         "synthetic-bearer", account, profile, generation, generation, generation, token,
@@ -21,7 +22,7 @@ internal class SessionAuth : WatchPartyAuthAuthority {
         capture()?.let(snapshot::sameAuthorityAs) == true
     fun rotate(newProfile: String) { token.retire(); token = PlaybackOwnerToken(); profile = newProfile; generation++ }
     fun owner(): WatchPartyOwnerStamp = WatchPartyOwnerStamp(
-        "local-owner-$generation", 1, 1, "T".repeat(43), account, profile, generation,
+        "local-owner-$generation", 1, 1, "T".repeat(43), account, profile, generation, profileLifetime,
     )
 }
 
@@ -32,8 +33,11 @@ internal class SessionSocket : WatchPartySocket {
     override val frames: ReceiveChannel<String> = incoming
     val sent = mutableListOf<JSONObject>()
     var closed = false
+    var closeOnConsume = false
+    override fun consumed(text: String) { if (closeOnConsume) close() }
     fun open() { readyValue.complete(Unit) }
-    fun frame(value: JSONObject) { check(incoming.trySend(value.toString()).isSuccess) }
+    fun frame(value: JSONObject) { rawFrame(value.toString()) }
+    fun rawFrame(text: String) { check(incoming.trySend(text).isSuccess) }
     fun tryFrame(value: JSONObject) = incoming.trySend(value.toString()).isSuccess
     override fun send(value: JSONObject) { check(!closed); sent += JSONObject(value.toString()) }
     override fun close() { closed = true; incoming.cancel() }
@@ -42,12 +46,15 @@ internal class SessionSocket : WatchPartySocket {
 }
 
 internal class SessionTransport : WatchPartyServiceTransport {
-    data class Request(val path: String, val body: JSONObject, val result: CompletableDeferred<JSONObject>)
+    data class Request(val path: String, val body: JSONObject, val result: CompletableDeferred<JSONObject?>)
+    var checks = 0
+    var readiness: suspend () -> Boolean = { true }
+    override suspend fun available(): Boolean { checks++; return readiness() }
     val requests = mutableListOf<Request>()
     val sockets = mutableListOf<SessionSocket>()
-    override suspend fun post(path: String, bearer: String, body: JSONObject): JSONObject {
+    override suspend fun post(path: String, bearer: String, body: JSONObject): JSONObject? {
         check(bearer == "synthetic-bearer")
-        val result = CompletableDeferred<JSONObject>()
+        val result = CompletableDeferred<JSONObject?>()
         requests += Request(path, JSONObject(body.toString()), result)
         return result.await()
     }
@@ -55,17 +62,21 @@ internal class SessionTransport : WatchPartyServiceTransport {
 }
 
 internal object SessionValues {
+    const val epoch = 1_800_000_000_000L
+    const val expiresAt = epoch + 86_400_000L
+    val handle = "H".repeat(32)
     val roomId = "R".repeat(24)
     val generation = "G".repeat(24)
     val member = "M".repeat(24)
     val capability = "C".repeat(24)
     val ticket = "T".repeat(24)
-    val invite = "I".repeat(24)
+    val invite = "I".repeat(32)
     val key = ByteArray(32) { (it + 1).toByte() }
     fun snapshot(sequence: Long = 0) = JSONObject().put("roomGeneration", generation).put("leaderTerm", 1)
         .put("serverSequence", sequence).put("leaseRemainingMs", 30_000).put("memberCount", 1)
+        .put("expiresAtMs", expiresAt)
     fun created() = JSONObject().put("roomId", roomId).put("leaderId", member).put("capability", capability)
-        .put("inviteCode", invite).put("snapshot", snapshot())
+        .put("inviteCode", invite).put("hostHandle", handle).put("snapshot", snapshot())
     fun joined() = JSONObject().put("roomId", roomId).put("id", member).put("role", "member")
         .put("incarnation", 1).put("capability", capability).put("snapshot", snapshot())
     fun ticket() = JSONObject().put("ticket", ticket)

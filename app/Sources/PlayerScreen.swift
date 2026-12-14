@@ -784,6 +784,7 @@ private struct PlayerTransportToolbar: View {
         #if os(iOS)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                if let watchParty { watchParty }
                 subtitles
                 if let audio { audio }
                 speed
@@ -791,13 +792,13 @@ private struct PlayerTransportToolbar: View {
                 if let episodes { episodes }
                 if let quality { quality }
                 if let chapters { chapters }
-                if let watchParty { watchParty }
             }
         }
         .accessibilityLabel("Playback controls")
         .accessibilityHint("Scroll for more playback controls")
         #else
         HStack(spacing: 0) {
+            if let watchParty { watchParty; Spacer() }
             speed
             Spacer()
             subtitles
@@ -808,7 +809,6 @@ private struct PlayerTransportToolbar: View {
             if let sources { Spacer(); sources }
             if let episodes { Spacer(); episodes }
             if let chapters { Spacer(); chapters }
-            if let watchParty { Spacer(); watchParty }
             Spacer()
             grab
             Spacer()
@@ -2665,6 +2665,8 @@ struct PlayerScreen: View {
     @State private var nextEpisodeAttemptPolicy = PreparedEpisodeAttemptPolicy()
     @State private var showShare = false             // system share sheet
     @State private var showWatchParty = false
+    @Environment(\.scenePhase) private var watchPartyScenePhase
+    @State private var watchPartyEnabled = WatchPartyPanelModel.betaEnabled
     @State private var watchPartyOwnerGeneration = UUID()
     @State private var watchPartyPanelModel: WatchPartyPanelModel?
     /// Not observed: its sign-in publishers are subscribed explicitly (.onReceive), and observing the whole
@@ -3142,21 +3144,53 @@ struct PlayerScreen: View {
         .onAppear { FullscreenPlaybackGate.shared.playerDidAppear(playbackGateToken); LoopbackPlaybackAssertion.begin(for: url) }
     }
 
-    private var playerSceneWithWatchPartyOwnership: some View {
+    private var playerSceneWithPartyIdentityObservers: some View {
         playerSceneBase
+        .onValueChange(of: watchPartyScenePhase) { phase in
+            watchPartyPanelModel?.setChatForeground(phase == .active)
+        }
         .onValueChange(of: curMeta?.videoId) { _ in invalidateWatchPartyOwner() }
         .onValueChange(of: playbackSessionID) { _ in invalidateWatchPartyOwner() }
         .onValueChange(of: coordinator.player?.activeLoadToken) { _ in invalidateWatchPartyOwner() }
         .onValueChange(of: playbackMutationTarget) { _ in invalidateWatchPartyOwner() }
         .onValueChange(of: playbackExited) { _ in invalidateWatchPartyOwner() }
+    }
+
+    private var playerSceneWithPartyPlaybackObservers: some View {
+        playerSceneWithPartyIdentityObservers
         .onValueChange(of: switchingEpisode) { value in if value { invalidateWatchPartyOwner() } }
         .onValueChange(of: pendingAdvance != nil) { value in if value { invalidateWatchPartyOwner() } }
         .onValueChange(of: reconnecting) { value in if value { invalidateWatchPartyOwner() } }
         .onValueChange(of: episodeSwitchGeneration) { _ in invalidateWatchPartyOwner() }
         .onValueChange(of: sourceSwitchGeneration) { _ in invalidateWatchPartyOwner() }
+    }
+
+    private var playerSceneWithWatchPartyOwnership: some View {
+        playerSceneWithPartyPlaybackObservers
         .onReceive(ProfileStore.shared.$activeID) { _ in invalidateWatchPartyOwner() }
-        .onReceive(watchPartyAuthOwner.$account) { _ in invalidateWatchPartyOwner() }
-        .onReceive(watchPartyAuthOwner.$isSignedIn) { _ in invalidateWatchPartyOwner() }
+        .onReceive(watchPartyAuthOwner.$account) { account in
+            // Published delivers before assignment. A refreshed name is still the same account.
+            if account?.id != watchPartyAuthOwner.account?.id { invalidateWatchPartyOwner() }
+        }
+        .onReceive(watchPartyAuthOwner.$isSignedIn) { signedIn in
+            if !signedIn { invalidateWatchPartyOwner() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RemoteConfig.didInstall)) { _ in
+            watchPartyEnabled = WatchPartyPanelModel.betaEnabled
+            if !watchPartyEnabled { invalidateWatchPartyOwner() }
+        }
+        .onReceive(ProfileStore.shared.$profiles.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if watchPartyPanelModel?.profileIsCurrent == false { invalidateWatchPartyOwner() }
+        }
+        .onReceive(ProfileStore.shared.$pickedThisLaunch.dropFirst().receive(on: DispatchQueue.main)) { _ in
+            if watchPartyPanelModel?.profileIsCurrent == false { invalidateWatchPartyOwner() }
+        }
+        .onValueChange(of: speed) { value in
+            if value != 1, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
+        }
+        .onValueChange(of: castOwnsPlayback) { casting in
+            if casting, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
+        }
     }
 
     var body: some View {
@@ -4039,12 +4073,21 @@ struct PlayerScreen: View {
             Text(subtitleAlignmentNotice ?? String(localized: "That subtitle source did not respond in time. Try another one."))
         }
         .sheet(isPresented: $showShare) { ShareSheet(items: [curURL ?? url]) }
-        .sheet(isPresented: $showWatchParty, onDismiss: { invalidateWatchPartyOwner() }) {
+        .sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel) {
             if let watchPartyPanelModel {
-                ScrollView { WatchPartyRoomPanel(model: watchPartyPanelModel) }
-                    #if os(macOS)
-                    .frame(minWidth: 460, minHeight: 460)
-                    #endif
+                ScrollView {
+                    WatchPartyRoomPanel(model: watchPartyPanelModel, onClose: {
+                        // A proof can arrive during the sheet animation. Cancel before dismissal starts.
+                        watchPartyPanelModel.closePanel()
+                        showWatchParty = false
+                    })
+                    .padding()
+                }
+                #if os(macOS)
+                .frame(minWidth: 520, minHeight: 560)
+                #else
+                .presentationDragIndicator(.visible)
+                #endif
             }
         }
         .sheet(item: $grabbedFrame) { ShareSheet(items: [$0.url]) }
@@ -6799,10 +6842,11 @@ struct PlayerScreen: View {
     }
 
     private var currentWatchPartyContext: WatchPartyClientSession.ApplyContext? {
-        guard !effectivelyLive, !playbackExited, !loadFailed, !switchingEpisode,
-              hasStartedPlaying, pendingAdvance == nil, !reconnecting,
+        guard watchPartyEnabled, !effectivelyLive, !playbackExited, !loadFailed, !switchingEpisode, !stillWatchingPrompt,
+              hasStartedPlaying, pendingAdvance == nil, !reconnecting, !isTrailer, !castOwnsPlayback,
+              speed == 1, !playbackSessionID.isEmpty, WatchPartyPanelModel.eligibleViewer,
               let meta = curMeta, let loadToken = coordinator.player?.activeLoadToken,
-              let auth = watchPartyAuthOwner.captureWatchPartyAuth(),
+              let auth = watchPartyAuthOwner.captureWatchPartyAuth(), auth.profileID == ProfileStore.shared.activeID,
               let titleToken = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: meta.videoId),
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
         return WatchPartyClientSession.ApplyContext(target: playbackMutationTarget, auth: auth,
@@ -6811,7 +6855,9 @@ struct PlayerScreen: View {
     }
 
     private func makeWatchPartyPanelModel() -> WatchPartyPanelModel {
-        WatchPartyPanelModel(performControl: { [self] control in applyWatchPartyControl(control) },
+        let model = WatchPartyPanelModel(chatWritable: true,
+            performPhoneControl: { [self] in applyWatchPartyPhoneCommand($0) },
+            performControl: { [self] control in applyWatchPartyControl(control) },
             currentAuth: { watchPartyAuthOwner.captureWatchPartyAuth() },
             currentContext: { [self] in currentWatchPartyContext },
             inviteAllowed: WatchPartyPanelModel.inviteAdmission(),
@@ -6822,6 +6868,13 @@ struct PlayerScreen: View {
             currentPlaybackSnapshot: { [self] in currentWatchPartyPlaybackSnapshot },
             ownerGeneration: { [self] in watchPartyOwnerGeneration },
             ownerWillReconnect: { [self] in watchPartyOwnerGeneration = UUID() })
+        if let controller = coordinator.player as? AVPlayerEngineController {
+            model.observeChatPictureInPicture(
+                controller.$isPictureInPictureActive.combineLatest(controller.$pictureInPictureTransition)
+                    .map { active, transition in active || transition != nil }
+            )
+        }
+        return model
     }
 
     private var currentWatchPartyPlaybackSnapshot: WatchPartyWire.Control? {
@@ -6833,8 +6886,15 @@ struct PlayerScreen: View {
 
     private func beginWatchParty() {
         guard currentWatchPartyContext != nil else { return }
-        watchPartyPanelModel = makeWatchPartyPanelModel()
+        if watchPartyPanelModel == nil { watchPartyPanelModel = makeWatchPartyPanelModel() }
+        watchPartyPanelModel?.setChatForeground(watchPartyScenePhase == .active)
         showWatchParty = true
+    }
+
+    private func closeWatchPartyPanel() {
+        watchPartyPanelModel?.closePanel()
+        if watchPartyPanelModel?.connected != true { watchPartyPanelModel = nil }
+        scheduleHide()
     }
 
     private func invalidateWatchPartyOwner() {
@@ -6844,23 +6904,48 @@ struct PlayerScreen: View {
         showWatchParty = false
     }
 
+    /// The paired phone is another local input to the host. Only this panel can
+    /// remain open while it acts. Other prompts keep their normal input priority.
+    private func applyWatchPartyPhoneCommand(_ command: WatchPartyPhone.Command) -> Bool {
+        guard watchPartyPanelModel?.isHost == true, let context = currentWatchPartyContext,
+              !stillWatchingPrompt, !isLocked, !scrubbing, !editingVolume, !skipEditActive,
+              !showExternalChooser, !showShare, grabbedFrame == nil, !externalLinkDead,
+              !subtitleLoadFailed, panel == nil, !touchOptionsVisible, supersededAdvance == nil,
+              !hasUncommittedIssuedMedia, engineSurfaceTransfer == nil,
+              let target = command.position(current: currentTime, duration: duration, seekable: isSeekable)
+        else { return false }
+        noteInteraction()
+        switch command {
+        case .play:
+            viewerPlay()
+            publishWatchPartyControl("play", position: target)
+        case .pause:
+            viewerPause()
+            publishWatchPartyControl("pause", position: target)
+        case .back10, .forward10:
+            watchedDwell.reset()
+            issueSeek(to: target, reason: "watch-party")
+            guard currentWatchPartyContext?.localOwnerGeneration == context.localOwnerGeneration else { return false }
+            currentTime = target
+            reportSeek(target)
+            publishWatchPartyControl("seek", position: target)
+        }
+        return true
+    }
+
     /// Called synchronously by V5 after admission. Do not await, enqueue, or publish this action again.
     private func applyWatchPartyControl(_ control: WatchPartyWire.Control) -> Bool {
         guard let context = currentWatchPartyContext, control.mediaId == context.titleToken,
-              (0...86_400_000).contains(control.positionMs) else { return false }
-        switch control.action {
-        case "play", "pause":
-            let target = Double(control.positionMs) / 1_000
-            if abs(currentTime - target) > 1.5 {
-                guard !effectivelyLive else { return false }
-                issueSeek(to: target, reason: "watch-party-sync")
-            }
-            if control.action == "play" { viewerPlay() } else { viewerPause() }
-        case "seek":
-            guard !effectivelyLive else { return false }
-            issueSeek(to: Double(control.positionMs) / 1_000, reason: "watch-party")
-        default: return false
+              let adjustment = WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)
+        else { return false }
+        if case .seek(let target) = adjustment {
+            watchedDwell.reset()
+            issueSeek(to: target, reason: control.action == "seek" ? "watch-party" : "watch-party-sync")
+            guard currentWatchPartyContext?.localOwnerGeneration == context.localOwnerGeneration else { return false }
+            currentTime = target
         }
+        if control.action == "play", playbackDeadlineClock.isPaused { viewerPlay() }
+        if control.action == "pause", !playbackDeadlineClock.isPaused { viewerPause() }
         return true
     }
 
@@ -11164,7 +11249,7 @@ struct PlayerScreen: View {
 
     /// When a press and hold may start: a playing, local, non-live picture with nothing else in charge of input.
     private var holdSpeedConditions: PlayerHoldSpeed.Conditions {
-        var playsHere = hasStartedPlaying && !isPaused && !loadFailed && !switchingEpisode
+        var playsHere = hasStartedPlaying && !isPaused && !loadFailed && !switchingEpisode && watchPartyPanelModel?.connected != true
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { playsHere = false }   // the receiver plays; its speed is not ours to hold
         #endif
@@ -11178,7 +11263,7 @@ struct PlayerScreen: View {
     }
 
     /// The hold began: play at the hold speed with a light tap of haptics (iPhone only), and show the pill. The
-    /// speed stays on this device; a Watch Party keeps its own pace. Returns false when no hold started.
+    /// hold is unavailable while following the shared party clock. Returns false when no hold started.
     private func beginHoldSpeed() -> Bool {
         guard holdSpeedPress == nil,
               let hold = PlayerHoldSpeed.begin(holdSpeedConditions, currentRate: speed, storedSpeed: storedHoldSpeed)
@@ -11437,6 +11522,13 @@ struct PlayerScreen: View {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { googleCast.seek(to: target); return }
         #endif
+        // Scrubs and relative hops already publish at their input handlers. Only local
+        // chapter, restart and skip actions should be forwarded here, never incoming sync.
+        defer {
+            if reason == "chapter" || reason == "restart" || reason == "automatic-skip" || reason.hasPrefix("skip-") {
+                publishWatchPartyControl("seek", position: target)
+            }
+        }
         // A manual transport seek (and an automatic seek after its decision) retires any position-driven
         // countdown that was built from the old playhead. Cancelled/completed segment memory lives in the
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
@@ -11583,9 +11675,8 @@ struct PlayerScreen: View {
             sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { playableURL(for: $0) != nil }) ? controlButton("rectangle.stack", "Sources") { openPanel(.sources) } : nil,
             episodes: isEpisodePlaybackContext ? controlButton("list.bullet", "Episodes") { openPanel(.episodes) } : nil,
             chapters: hasChapters ? controlButton("list.bullet.below.rectangle", "Chapters") { openPanel(.chapters) } : nil,
-            // Ships dark: the account service's party routes are not live yet. RemoteConfig turns it on.
-            watchParty: currentWatchPartyContext == nil || !RemoteConfig.snapshot.isFeatureOn("watchParty", default: false)
-                ? nil : controlButton("person.2.wave.2", "Watch Party") { beginWatchParty() },
+            watchParty: currentWatchPartyContext == nil
+                ? nil : controlButton("person.2.fill", "Watch Party") { beginWatchParty() },
             grab: controlButton("camera.viewfinder", "Grab") { grabFrame() },
             sleep: controlButton(sleepArmed ? "moon.zzz.fill" : "moon.zzz", sleepLabel, active: sleepArmed) { openPanel(.sleep) }
         )
@@ -12071,7 +12162,7 @@ struct PlayerScreen: View {
     }
 
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
-        guard autoSkipDelaySeconds > 0,
+        guard watchPartyPanelModel?.isFollowing != true, autoSkipDelaySeconds > 0,
               !autoSkipCountdownShown.isSuppressed(for: segment),
               autoSkipCountdownShown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
         return max(0, autoSkipDelaySeconds - autoSkipCountdownShown.accruedPlaybackSeconds)
@@ -12190,7 +12281,7 @@ struct PlayerScreen: View {
         let decision = AutoSkipCountdownPolicy.advance(
             state: &autoSkipCountdown,
             mediaID: autoSkipMediaIdentity,
-            segment: skip,
+            segment: watchPartyPanelModel?.isFollowing == true ? nil : skip,
             position: time,
             duration: duration,
             playbackActive: hasStartedPlaying && !isPaused && !buffering && promptAvailable
@@ -13972,6 +14063,8 @@ struct PlayerScreen: View {
         sleepTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
+            // Retire the socket before pausing. A host heartbeat must never undo this timer.
+            if watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
             if !isPaused { viewerPause() }
             sleepMinutes = nil; sleepDeadline = nil
         }
@@ -15496,6 +15589,8 @@ struct PlayerScreen: View {
     /// modal. `pendingNext` is the episode to roll to if the viewer taps Continue at a binge boundary.
     private func presentStillWatching(pendingNext: String? = nil) {
         guard !stillWatchingPrompt else { return }
+        // This device must stay paused even if the host keeps playing.
+        if watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
         pendingStillWatchingEpisodeId = pendingNext
         // Always pause whatever is on screen so the prompt never plays over a running video (a boundary whose
         // file already ended pauses a no-op; a next episode that already began is stopped). Continue resumes.

@@ -19,9 +19,15 @@ class WatchPartyWireTest {
     @Test fun explicitFragmentInviteRoundTripsWithoutQueryCredential() {
         val invite = WatchPartyInvite.make(room, "i".repeat(32), ByteArray(32) { it.toByte() })
         val url = invite.link()
-        assertTrue(url.startsWith("https://vortx.tv/watch-party#"))
+        assertTrue(url.startsWith("https://party.vortx.tv/invite#"))
+        val old = url.replace("party.vortx.tv/invite", "vortx.tv/watch-party")
+        assertEquals(url, WatchPartyInvite.parse(old)?.link())
+        assertNull(WatchPartyInvite.parse(url.replace("/invite", "/watch-party")))
+        assertNull(WatchPartyInvite.parse(old.replace("/watch-party", "/invite")))
+        assertNull(WatchPartyInvite.parse(url.replace("party.vortx.tv", "party.vortx.tv:443")))
+        assertNull(WatchPartyInvite.parse(url.replace("party.vortx.tv", "name@party.vortx.tv")))
         assertFalse(url.substringBefore('#').contains('?'))
-        assertNull(WatchPartyInvite.parse(url.replace("https://vortx.tv/watch-party", "vortx://watch-party")))
+        assertNull(WatchPartyInvite.parse(url.replace("https://party.vortx.tv/invite", "vortx://watch-party")))
         assertNull(WatchPartyInvite.parse(url.replace("https://", "http://")))
         assertNull(WatchPartyInvite.parse(url.replace("vortx.tv", "untrusted.example")))
         val parsed = requireNotNull(WatchPartyInvite.parse(url))
@@ -34,8 +40,8 @@ class WatchPartyWireTest {
         for (bad in listOf(link.replace("https:", "vortx:"), link.replace("#", "?"),
             "$link&key=other", link.replace("v=1&room=", "room="),
             link.replace("room=$room", "room=%72${room.drop(1)}"),
-            link.replace("/watch-party#", "/watch-party/path#"),
-            link.replace("/watch-party#", "/watch-party?x=1#"))) assertNull(bad, WatchPartyInvite.parse(bad))
+            link.replace("/invite#", "/invite/path#"),
+            link.replace("/invite#", "/invite?x=1#"))) assertNull(bad, WatchPartyInvite.parse(bad))
     }
     @Test fun previewRejectsAnEmptyPortOversizePasteOrNoncanonicalKey() {
         val link = WatchPartyInvite.make(room, "i".repeat(32), ByteArray(32)).link()
@@ -51,6 +57,15 @@ class WatchPartyWireTest {
             assertEquals("Current video", partyPlaybackLabel(unsafe, -1, 2))
         }
     }
+    @Test fun pausedGuestsUseTighterPositionAlignmentAndASeekAlwaysApplies() {
+        val paused = WatchPartyWire.Control("pause", "title", 1234)
+        assertFalse(paused.needsSeek(1_233, 1_234))
+        assertTrue(paused.needsSeek(800, 1_234))
+        assertFalse(paused.copy(action = "play").needsSeek(800, 1_234))
+        assertTrue(paused.copy(action = "play").needsSeek(8_000, 1_234))
+        assertTrue(paused.copy(action = "seek").needsSeek(1_234, 1_234))
+    }
+
     @Test fun exactVideoIdAndEpisodeAreNeverCollapsedOrTruncated() {
         assertNotEquals(WatchPartyWire.titleToken("tt123:3:22"), WatchPartyWire.titleToken("tt123:3:23"))
         assertNotEquals(WatchPartyWire.titleToken("tt123"), WatchPartyWire.titleToken("TT123"))
