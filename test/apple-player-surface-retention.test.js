@@ -41,10 +41,10 @@ assert(idle.includes("TVPlaybackIdleTimer.update(playbackIdleTimerOwner"));
 assert(idle.includes("!leftPlayback && !loadFailed && !playbackDeadlineClock.isPaused"));
 assert(!tv.includes("isIdleTimerDisabled = !b"), "raw engine pause is not viewer intent");
 for (const name of ["viewerPause", "viewerPlay", "retryPlaybackByUser"]) {
-    assert(section(tv, `private func ${name}()`, "\n    private func ").includes("refreshPlaybackIdleTimer()"));
+    assert(section(tv, `private func ${name}(`, "\n    private func ").includes("refreshPlaybackIdleTimer()"));
 }
-assert(tv.includes(".onChange(of: playbackDeadlineClock.isPaused) { _ in refreshPlaybackIdleTimer() }"));
-assert(tv.includes(".onChange(of: loadFailed) { _ in refreshPlaybackIdleTimer() }"));
+assert(tv.includes(".onChange(of: playbackDeadlineClock.isPaused) { refreshPlaybackIdleTimer() }"));
+assert(tv.includes(".onChange(of: loadFailed) { if loadFailed { invalidateWatchParty() }; refreshPlaybackIdleTimer() }"));
 assert(tv.includes("TVPlaybackIdleTimer.release(playbackIdleTimerOwner)"));
 assert(tv.includes("isIdleTimerDisabled = false"));
 for (const name of ["demoteAVPlayerToMPV", "performPlayerEngineSwitch"]) {

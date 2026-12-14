@@ -8,6 +8,7 @@ const read = path => readFileSync(join(__dirname, "../app", path), "utf8").repla
 const root = read("SourcesiOS/iOSRootView.swift");
 const hero = read("SourcesiOS/FeaturedHeroView.swift");
 const room = read("SourcesShared/WatchPartyRoomPanel.swift");
+const glass = read("SourcesShared/GlassStyle.swift");
 const lobby = read("SourcesShared/WatchPartyLobby.swift");
 const player = read("Sources/PlayerScreen.swift");
 
@@ -39,7 +40,9 @@ test("Mac navigation and actions use the app glass gate", () => {
     for (const area of [actions, nav, hero]) {
         assert.match(area, /#if os\(macOS\)\s*\.vortxGlass\(in: Capsule\(\),[^)]*role: \.chrome\)/);
     }
-    assert.match(lobby, /#if os\(macOS\) \|\| os\(tvOS\)\s*\.buttonStyle\(ChipButtonStyle\(selected: lobby.connected, profileTinted: true\)\)/);
+    const entry = between(lobby, "private var entryButton:", "var body:");
+    assert.match(entry, /\.buttonStyle\(ChipButtonStyle\(selected: lobby.connected, profileTinted: true\)\)/);
+    assert.doesNotMatch(entry, /#if|\.background\(|\.bordered/);
     assert.equal((root.match(/\.vortxGlassControl\(in: Circle\(\)\)/g) || []).length, 2);
 });
 
@@ -48,8 +51,16 @@ test("both Mac room presenters use one translucent sheet with accessible fallbac
         const section = source.slice(source.indexOf("WatchPartyRoomPanel(model:"));
         assert.match(section.slice(0, 820), /#if os\(macOS\)\s*\.modifier\(MacWatchPartySheet\(\)\)/);
     }
-    assert(room.includes("@GlassDeviceTier private var tier"));
-    assert.match(room, /\.presentationBackground \{\s*switch tier \{\s*case \.solid:\s*Theme\.Palette\.canvas/);
-    assert.match(room, /case \.frost, \.liquid:\s*Rectangle\(\).fill\(\.ultraThinMaterial\)/);
-    assert.match(room, /\.padding\(24\)\s*#if !os\(macOS\)\s*\.vortxGlass\(/, "no second grey panel over the Mac sheet");
+    const sheet = room.slice(room.indexOf("struct MacWatchPartySheet:"));
+    assert.match(sheet, /\.vortxDialogSurface\(\)/);
+    const surface = between(glass, "struct VortXDialogSurface:", "func vortxDialogSurface()");
+    assert(surface.includes("@GlassDeviceTier private var tier"));
+    assert.match(surface, /switch tier \{\s*case \.solid:\s*Theme\.Palette\.canvas/);
+    assert.match(surface, /case \.frost, \.liquid:\s*Rectangle\(\).fill\(\.ultraThinMaterial\)/);
+    assert.match(surface, /#else\s*content.presentationBackground \{ surface \}/);
+    assert.match(surface, /\.presentationBackground\(\.ultraThinMaterial\)/, "iOS samples artwork through the native sheet");
+    const roomBody = between(room, "struct WatchPartyRoomPanel: View", "model.reviewPending()");
+    const content = roomBody.split(".vortxGlassPanel(in: RoundedRectangle(cornerRadius: 32")[1].split("#else")[1];
+    assert(content.includes(".buttonStyle(ChipButtonStyle("));
+    assert.doesNotMatch(content, /\.background|\.vortxGlass|\.bordered/, "one sheet surface behind room content");
 });

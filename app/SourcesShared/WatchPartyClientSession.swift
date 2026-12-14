@@ -180,7 +180,7 @@ final class WatchPartyClientSession {
 
     /// The same ephemeral, no-redirect transport as room requests, without account headers.
     /// A positive applies to one action. No result is shared between players or profiles.
-    func isServiceReady() async -> Bool {
+    func isServiceReady(retryTransient: Bool = false) async -> Bool {
         struct Availability: Decodable {
             let enabled: Bool
             let build: Int
@@ -195,10 +195,21 @@ final class WatchPartyClientSession {
         request.httpShouldHandleCookies = false
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        guard !Task.isCancelled, let response = try? await dependencies.http(request, allowedHosts, limit),
-              !Task.isCancelled, response.statusCode == 200, response.data.count <= limit,
-              let receipt = try? JSONDecoder().decode(Availability.self, from: response.data) else { return false }
-        return receipt.enabled && receipt.build == Self.betaBuild && receipt.protocolVersion == 1
+        // Only a read-only panel probe may retry. Never repeat an invitation, join or other action.
+        for attempt in 0...(retryTransient ? 1 : 0) {
+            guard !Task.isCancelled else { return false }
+            let response = try? await dependencies.http(request, allowedHosts, limit)
+            guard !Task.isCancelled else { return false }
+            if let response, response.statusCode == 200 {
+                guard response.data.count <= limit,
+                      let receipt = try? JSONDecoder().decode(Availability.self, from: response.data) else { return false }
+                return receipt.enabled && receipt.build == Self.betaBuild && receipt.protocolVersion == 1
+            }
+            guard retryTransient, attempt == 0, response == nil || [502, 503, 504].contains(response?.statusCode ?? 0)
+            else { return false }
+            do { try await dependencies.sleep(350_000_000) } catch { return false }
+        }
+        return false
     }
 
     struct HandoffBox: Decodable {

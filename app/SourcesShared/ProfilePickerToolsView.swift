@@ -24,7 +24,7 @@ struct ProfilePickerToolsView: View {
          onClose: @escaping () -> Void) {
         self.route = route; self.services = services; self.onClose = onClose
         _lifetime = StateObject(wrappedValue: ProfilePickerToolsLease(
-            routeID: route.id, controller: ProfilePickerToolsController.shared))
+            routeID: route.id, controller: ProfilePickerToolsController.shared, admission: route.admission))
     }
 
     var body: some View {
@@ -42,9 +42,6 @@ struct ProfilePickerToolsView: View {
                         accountFileActions
                     #if !os(tvOS)
                         diagnosticsSection
-                    #endif
-                    #if os(iOS)
-                        backButton
                     #endif
                     }
                     .padding(Theme.Space.xl)
@@ -79,7 +76,7 @@ struct ProfilePickerToolsView: View {
                 .focusSection()
                 .background(Theme.Palette.canvas)
             }
-            #elseif os(macOS)
+            #else
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 backButton
                     .frame(maxWidth: .infinity, alignment: .leading)

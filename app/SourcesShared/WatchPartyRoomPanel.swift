@@ -152,6 +152,12 @@ final class WatchPartyPanelModel: ObservableObject {
     @Published private(set) var roomState: RoomState?
     @Published private var followingTitle: String?
     var onRoomState: (@MainActor (RoomState?) -> Void)?
+    enum Event: String {
+        case panelReady, serviceUnavailable, contextChanged, panelCancelled, connectionLost
+        case pairingHost, pairingGuest, phoneChat, phoneControls, phoneRemoved, phonePlayerChanged
+    }
+    var onEvent: ((Event) -> Void)?
+    var onChatTicket: (@MainActor (UUID?) -> Void)?
     private var attachment: UUID?
     private var phonePlayer: Playback?
     private var selectedNotice: WatchPartyWire.Control = .browse
@@ -261,10 +267,22 @@ final class WatchPartyPanelModel: ObservableObject {
             #endif
         }
         client.onChatView = { [weak self] view in self?.displayChat(view) }
-        client.onPhoneView = { [weak self] view in self?.chatPhone = view }
+        client.onPhoneView = { [weak self] view in
+            guard let self else { return }
+            if let view, view.state == .confirming { self.onEvent?(view.host ? .pairingHost : .pairingGuest) }
+            if let view, view.state == .linked { self.onEvent?(view.remote ? .phoneControls : .phoneChat) }
+            if view == nil, self.chatPhone != nil { self.onEvent?(.phoneRemoved) }
+            self.chatPhone = view
+        }
         client.phoneAuthorityCurrent = { [weak self] in
             guard let self else { return false }
-            if let phone = self.chatPhone, phone.state == .linked && !phone.remote { return true }
+            if let phone = self.chatPhone, phone.state == .linked {
+                if !phone.remote { return true }
+                // A temporary gap in the player does not revoke the party. Commands still
+                // require an exact, live attachment in performPhoneControl below.
+                guard let live = self.playback() else { return true }
+                return live == self.phonePlayer
+            }
             return self.phonePlayer == self.playback()
         }
         client.performPhoneControl = { [weak self] command in
@@ -293,6 +311,7 @@ final class WatchPartyPanelModel: ObservableObject {
             self.invitation = nil
             self.memberCount = nil
             if !self.isBusy {
+                self.onEvent?(.connectionLost)
                 self.errorText = self.canResumeParty
                     ? "Your party disconnected. Resume to share a new invitation."
                     : "The party ended or the connection dropped. Ask the host for a fresh invitation."
@@ -366,7 +385,15 @@ final class WatchPartyPanelModel: ObservableObject {
 
     func playbackChanged() {
         followingTitle = nil
-        if let phone = chatPhone, phone.remote || phone.state != .linked { cancelChatPhone() }
+        // Only an explicitly approved phone follows accepted player changes. Discard an
+        // unconfirmed QR or approval rather than granting it against another load.
+        if let phone = chatPhone {
+            if phone.state != .linked { cancelChatPhone() }
+            else if phone.remote {
+                phonePlayer = playback()
+                onEvent?(.phonePlayerChanged)
+            }
+        }
         queuedLocalControl = nil
         budgetTask?.cancel(); budgetTask = nil
         guard connected, isHost else { return }
@@ -456,11 +483,20 @@ final class WatchPartyPanelModel: ObservableObject {
     }
 
     func approveChatPhone(ticket: UUID, remote: Bool) {
-        guard canPairChatPhone, !remote || canControlFromPhone else { return }
+        guard canPairChatPhone, let phone = chatPhone, phone.ticket == ticket, phone.state == .confirming,
+              !remote || (phone.host && canControlFromPhone) else { return }
+        guard phonePlayer == playback() else {
+            cancelChatPhone()
+            show("The player changed. Scan a new code to approve your phone.")
+            return
+        }
         client.phone?.approve(ticket: ticket, remote: remote)
     }
 
-    var canControlFromPhone: Bool { isHost && phonePlayer != nil && phonePlayer == playback() }
+    // Approval is for the host's current party. A command still requires the current player.
+    var canControlFromPhone: Bool {
+        isHost && canUseRoom && (activeHost?.deadline ?? .distantPast) > Date()
+    }
 
     func cancelChatPhone() { phonePlayer = nil; client.phone?.cancel() }
 
@@ -468,12 +504,18 @@ final class WatchPartyPanelModel: ObservableObject {
         client.chat?.set(ticket: ticket, enabled: enabled)
     }
 
-    func sendChat(ticket: UUID, text: String) -> Bool {
-        client.chat?.write(ticket: ticket, text: text) == true
+    func sendChat(ticket: UUID, text: String, nickname: String? = nil) -> Bool {
+        client.chat?.write(ticket: ticket, text: text, nickname: nickname) == true
+    }
+
+    func nicknameKey(ticket: UUID) -> String? { client.chat?.nicknameKey(ticket: ticket) }
+    func acceptedNickname(_ value: String, ticket: UUID) -> String? {
+        client.chat?.acceptedNickname(value, ticket: ticket)
     }
 
     private func displayChat(_ view: WatchPartyChat.View?) {
         chatSnapshot = view
+        onChatTicket?(view?.mode == .on ? view?.ticket : nil)
         guard let view, view.mode != .off else {
             chatExpiryTask?.cancel()
             chatExpiryTask = nil
@@ -501,10 +543,18 @@ final class WatchPartyPanelModel: ObservableObject {
         return client.hasCurrentProof && auth == currentAuth()
     }
 
+    // SwiftUI can render an escaped player callback with an earlier State snapshot.
+    // Display only depends on the checked viewer. Actions revalidate the live load.
+    var panelReady: Bool {
+        guard let checked = availableFor, inviteAllowed(), checked.auth == currentAuth() else { return false }
+        return checked.localOwnerGeneration == ownerGeneration()
+    }
+
     var isAvailable: Bool {
-        guard let checked = availableFor, let current = inviteContext() else { return false }
-        return checked.localOwnerGeneration == current.localOwnerGeneration && checked.auth == current.auth &&
-            (connected || samePlayback(checked, current))
+        guard panelReady, let checked = availableFor else { return false }
+        if connected { return checked.auth == sessionAuth }
+        guard let current = inviteContext() else { return false }
+        return samePlayback(checked, current)
     }
 
     /// Use the earlier of elapsed time and wall time so a suspended phone cannot extend an invite.
@@ -520,7 +570,7 @@ final class WatchPartyPanelModel: ObservableObject {
     var inviteURL: URL? { inviteSecondsRemaining > 0 ? invitation?.url : nil }
 
     @discardableResult
-    func checkAvailability() async -> Bool {
+    func checkAvailability(forPanel: Bool = false) async -> Bool {
         guard !isBusy, !isChecking else { return false }
         availableFor = nil
         guard let before = inviteContext() else {
@@ -531,15 +581,24 @@ final class WatchPartyPanelModel: ObservableObject {
         availabilityID = id
         isChecking = true
         errorText = nil
-        let ready = await client.isServiceReady()
+        let ready = await client.isServiceReady(retryTransient: forPanel)
         guard id == availabilityID else { return false }
         isChecking = false
-        guard !Task.isCancelled, let after = inviteContext(), samePlayback(before, after),
-              before.localOwnerGeneration == after.localOwnerGeneration else { return false }
-        guard ready else {
-            show("Watch Party is unavailable right now. Try again in a moment.")
+        guard !Task.isCancelled else { onEvent?(.panelCancelled); return false }
+        guard let after = inviteContext(), before.auth == after.auth,
+              before.localOwnerGeneration == after.localOwnerGeneration,
+              forPanel || samePlayback(before, after) else {
+            onEvent?(.contextChanged)
+            show("Your profile or playback changed. Check Watch Party again.")
             return false
         }
+        guard ready else {
+            onEvent?(.serviceUnavailable)
+            show(canUseRoom ? "Your party is still connected. Check again to use invitations and phone pairing."
+                            : "Couldn’t reach Watch Party. Check your connection and try again.")
+            return false
+        }
+        if forPanel { onEvent?(.panelReady) }
         availableFor = after
         return true
     }
@@ -1135,11 +1194,11 @@ struct WatchPartyRoomPanel: View {
     @State private var enteringInvite = false
     @State private var panelVisible = false
     @State private var confirmEnd = false
-    private enum Focus: Hashable { case start, resume, entry, decline, phone, invite, back }
+    private enum Focus: Hashable { case start, resume, entry, decline, phone, invite, back, retry }
     @FocusState private var focus: Focus?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: PartyPanelStyle.spacing) {
             #if os(tvOS)
             HStack(spacing: 14) {
                 Image(systemName: "person.2.fill").foregroundStyle(Theme.Palette.accent)
@@ -1161,8 +1220,12 @@ struct WatchPartyRoomPanel: View {
             .font(Theme.Typography.sectionTitle)
             Divider()
             #else
-            Label("Watch Party", systemImage: "person.2.fill")
-                .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 10) {
+                Image(systemName: "person.2.fill").foregroundStyle(Theme.Palette.accent)
+                    .accessibilityHidden(true)
+                Text("Watch Party").accessibilityAddTraits(.isHeader)
+            }
+            .font(.title2.weight(.bold))
             #endif
             if let error = model.errorText {
                 Label(error, systemImage: "exclamationmark.circle")
@@ -1175,8 +1238,14 @@ struct WatchPartyRoomPanel: View {
                 ProgressView(model.status)
             } else if model.isChecking {
                 ProgressView("Checking Watch Party…")
-            } else if !model.isAvailable {
-                Button("Try again") { Task { await model.checkAvailability() } }
+            } else if !model.panelReady {
+                if model.canUseRoom { party }
+                if model.errorText == nil {
+                    Text("Watch Party needs to check your connection again.")
+                        .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                }
+                Button("Try again") { Task { await preparePanel() } }
+                    .focused($focus, equals: .retry)
             } else if let preview = model.preview {
                 review(preview)
             } else if model.connected {
@@ -1218,28 +1287,15 @@ struct WatchPartyRoomPanel: View {
         .padding(36)
         .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 32, style: .continuous))
         #else
-        .buttonStyle(.bordered)
-        .controlSize(.large)
+        .buttonStyle(ChipButtonStyle(profileTinted: true, font: .subheadline.weight(.semibold)))
+        .foregroundStyle(Theme.Palette.textPrimary)
         .interactiveDismissDisabled(model.isBusy || model.isChecking || model.isPairingChatPhone)
         .frame(maxWidth: 520, alignment: .leading)
-        .padding(24)
-        #if !os(macOS)
-        .vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous),
-                    fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill)
-        #endif
+        .padding(20)
         #endif
         .task {
             model.reviewPending()
-            if !model.isAvailable { await model.checkAvailability() }
-            if model.preview != nil { focus = .decline }
-            else if model.connected {
-                #if os(tvOS)
-                if model.isHost, model.isAvailable { focus = .invite }
-                #else
-                focus = .back
-                #endif
-            }
-            else if !enteringInvite { focus = model.canResumeParty ? .resume : .start }
+            await preparePanel()
         }
         .onValueChange(of: model.endedForEveryone) { ended in if ended { onClose() } }
         .onAppear { panelVisible = true }
@@ -1269,6 +1325,20 @@ struct WatchPartyRoomPanel: View {
             else { onClose() }
         }
         #endif
+    }
+
+    @MainActor private func preparePanel() async {
+        if !model.panelReady { await model.checkAvailability(forPanel: true) }
+        guard !Task.isCancelled else { return }
+        if !model.panelReady { focus = .retry }
+        else if model.preview != nil { focus = .decline }
+        else if model.connected {
+            #if os(tvOS)
+            focus = model.isHost ? .invite : .back
+            #else
+            focus = .back
+            #endif
+        } else if !enteringInvite { focus = model.canResumeParty ? .resume : .start }
     }
 
     private var footer: some View {
@@ -1313,7 +1383,7 @@ struct WatchPartyRoomPanel: View {
             }
             .focused($focus, equals: .start)
             #if !os(tvOS)
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(PrimaryActionStyle(font: .subheadline.weight(.bold)))
             #endif
             Button {
                 enteringInvite = true
@@ -1355,7 +1425,9 @@ struct WatchPartyRoomPanel: View {
                 .textInputAutocapitalization(.never)
                 #endif
                 #if !os(tvOS)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 14).padding(.vertical, 12)
+                .vortxGlassControl(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 #endif
             Button("Review invite") {
                 let text = inviteText
@@ -1390,7 +1462,7 @@ struct WatchPartyRoomPanel: View {
                 #endif
             Button("Join") { Task { await model.confirm(preview.id) } }
                 #if !os(tvOS)
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(PrimaryActionStyle(font: .subheadline.weight(.bold)))
                 #endif
         }
     }
@@ -1404,7 +1476,7 @@ struct WatchPartyRoomPanel: View {
             if model.isHost {
                 VStack(alignment: .leading, spacing: 14) {
                     Text("Invite friends").font(Theme.Typography.body.weight(.semibold))
-                    invitation
+                    if model.panelReady { invitation }
                 }
                 .frame(width: 432, alignment: .leading)
                 .focusSection()
@@ -1412,22 +1484,26 @@ struct WatchPartyRoomPanel: View {
         }
         #else
         Group {
-            Label(model.isHost ? "You’re hosting" : (model.isFollowing ? "Following the host" : "You’re in the party"), systemImage: "checkmark.circle.fill")
-                .font(PartyPanelStyle.heading).foregroundStyle(.green)
-            selection
-            if let count = model.memberCount {
-                Text(count == 1 ? "You’re the first to join." : "\(count) people have joined, including you.")
+            HStack(spacing: 8) {
+                Text(model.isHost ? "Hosting" : (model.isFollowing ? "Following the host" : "Guest"))
+                    .font(PartyPanelStyle.heading)
+                if let count = model.memberCount {
+                    Text(count == 1 ? "·  1 person" : "·  \(count) people")
+                        .foregroundStyle(PartyPanelStyle.secondary)
+                }
             }
+            .accessibilityElement(children: .combine)
+            selection
             if model.isHost {
-                Text("Play, pause or seek to bring everyone with you.")
-                invitation
+                Divider()
+                if model.panelReady { invitation }
                 takeABreak
                 Text("Resume on this device within 24 hours of starting. Guests will need a new invitation.")
                     .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
             } else if model.isFollowing {
                 Text("Your player follows the host. Any changes you make here are temporary.")
             }
-            Text("Closing this panel keeps you in the party. You can change titles and sources without rejoining.")
+            Text("You’ll stay in the party when you close this panel or switch titles.")
                 .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
         }
         #endif
@@ -1451,7 +1527,7 @@ struct WatchPartyRoomPanel: View {
                     ShareLink(item: invite.absoluteString, preview: SharePreview("Private Watch Party invite")) {
                         Label("Share private invite", systemImage: "square.and.arrow.up")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(PrimaryActionStyle(font: .subheadline.weight(.bold)))
                     .privacySensitive()
                     #endif
                     Text("Invite expires in \(seconds / 60):\(String(format: "%02d", seconds % 60)).")
@@ -1484,17 +1560,15 @@ struct WatchPartyRoomPanel: View {
 @MainActor
 enum PartyPanelStyle {
     #if os(tvOS)
+    static let spacing: CGFloat = 20
     static var heading: Font { Theme.Typography.body.weight(.semibold) }
     static var detail: Font { Theme.Typography.label }
     static var secondary: Color { Theme.Palette.textPrimary.opacity(0.80) }
     #else
+    static let spacing: CGFloat = 14
     static var heading: Font { .headline }
-    static var detail: Font { .callout }
-    #if os(macOS)
-    static var secondary: Color { .primary.opacity(0.88) }
-    #else
-    static var secondary: Color { .secondary }
-    #endif
+    static var detail: Font { .subheadline }
+    static var secondary: Color { Theme.Palette.textPrimary.opacity(0.88) }
     #endif
 }
 
@@ -1565,7 +1639,7 @@ private struct WatchPartyPhoneSetup: View {
                         .accessibilityLabel(Text(verbatim: code.map(String.init).joined(separator: " ")))
                 }
                 if phone.host && model.canControlFromPhone {
-                    Text("Controls work for this player only. Changing titles or sources disconnects a phone with controls.")
+                    Text("Allow this phone to play, pause and skip during this party, including future episodes. Controls wait while you browse.")
                         .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
                 }
                 Button(phone.host ? "Chat only" : "Allow chat") {
@@ -1593,55 +1667,222 @@ private struct WatchPartyPhoneSetup: View {
     }
 }
 
+/// This view alone observes message updates. The parent player only tracks the chat grant.
+struct WatchPartyPlayerChat: View {
+    @ObservedObject var model: WatchPartyPanelModel
+    let ticket: UUID
+    var interaction: () -> Void = {}
+    let hide: () -> Void
+
+    var body: some View {
+        if model.canUseRoom, model.preview == nil, !model.isPairingChatPhone,
+           let chat = model.visibleChat, chat.mode == .on, chat.ticket == ticket {
+            WatchPartyChatSection(model: model, chat: chat, hideChat: hide, interaction: interaction)
+                .id(ticket)
+                .privacySensitive()
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .tint(Theme.Palette.accent)
+                #if os(tvOS)
+                .padding(24)
+                .allowsHitTesting(false)
+                #else
+                .buttonStyle(ChipButtonStyle(profileTinted: true, font: .subheadline.weight(.semibold)))
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                #endif
+                .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .accessibilityIdentifier("watch-party.chat.sidebar")
+        }
+    }
+}
+
 private struct WatchPartyChatSection: View {
     let model: WatchPartyPanelModel
     let chat: WatchPartyChat.View
+    var hideChat: (() -> Void)? = nil
+    var interaction: () -> Void = {}
     #if os(tvOS)
     @State private var showMessages = false
     @FocusState private var focusedMessage: UUID?
     #else
     @State private var draft = ""
     @State private var rejected = false
+    @State private var nickname: String?
+    @State private var proposedName = ""
+    @State private var editingName = false
+    @State private var nameError: String?
+    @State private var followsLatest = true
+    @State private var transcriptSize: TranscriptSize?
+
+    private struct TranscriptSize: Equatable, Sendable {
+        let viewport: CGSize
+        let content: CGSize
+        let lastID: UUID?
+    }
+
+    private struct TranscriptPosition: Equatable, Sendable {
+        let size: TranscriptSize
+        let bottom: CGFloat
+    }
     #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             #if os(tvOS)
-            tvChat
-            #else
-            chatTitle
-            if chat.mode == .off {
-                Text("Only people in this party can read encrypted messages. Chat stays on while watching. Leaving the app or using Picture in Picture mutes and clears it.")
-                    .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
-            }
-            chatToggle
-            if chat.mode == .enabling {
-                ProgressView("Turning on chat…")
-            } else if chat.mode == .on {
-                phoneAction
-                Text("The last eight messages stay here for up to one minute.")
-                    .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
-                messages
-                if chat.canWrite {
-                    HStack {
-                        TextField("Message", text: $draft)
-                            .textFieldStyle(.roundedBorder)
-                            .autocorrectionDisabled()
-                            .onSubmit { send() }
-                        Button("Send") { send() }.disabled(draft.isEmpty)
-                    }
-                    if rejected {
-                        Text("Keep messages short, leave out links and personal details, and wait two seconds between messages.")
-                            .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
-                    }
+            if hideChat != nil {
+                chatTitle
+                if chat.lines.isEmpty {
+                    Text("Messages will appear here.").foregroundStyle(PartyPanelStyle.secondary)
+                } else {
+                    messages
                 }
+            } else {
+                tvChat
+            }
+            #else
+            if let hideChat {
+                HStack(spacing: 8) {
+                    ViewThatFits(in: .horizontal) {
+                        chatTitle.fixedSize()
+                        Text("Party chat").font(PartyPanelStyle.heading).fixedSize()
+                        Text("Chat").font(PartyPanelStyle.heading).lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    if chat.canWrite && !editingName {
+                        Button(action: editNickname) {
+                            Image(systemName: "pencil").frame(width: 44, height: 44)
+                                .contentShape(Circle()).vortxGlassControl(in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Edit chat nickname")
+                        .accessibilityValue(Text(verbatim: nickname ?? ""))
+                    }
+                    Button(action: hideChat) {
+                        Image(systemName: "xmark").frame(width: 44, height: 44)
+                            .contentShape(Circle()).vortxGlassControl(in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Hide party chat")
+                }
+                if editingName {
+                    ScrollView { nicknameEditor.frame(maxWidth: .infinity, alignment: .leading) }
+                } else {
+                    transcript
+                    composer.layoutPriority(1)
+                }
+            } else {
+                panelChat
             }
             #endif
         }
         #if !os(tvOS)
-        .onDisappear { draft = ""; rejected = false }
+        .onValueChange(of: draft) { _ in interaction() }
+        .onValueChange(of: proposedName) { _ in interaction() }
+        .task(id: chat.ticket) {
+            guard chat.mode == .on, chat.canWrite, let key = model.nicknameKey(ticket: chat.ticket),
+                  case .value(let saved) = Keychain.confirmedString(key) else { return }
+            nickname = model.acceptedNickname(saved, ticket: chat.ticket)
+        }
+        .onDisappear {
+            draft = ""; rejected = false
+            nickname = nil; proposedName = ""; editingName = false; nameError = nil
+        }
         #endif
     }
+
+    #if !os(tvOS)
+    // Resizing for the keyboard should keep the conversation at the latest
+    // message only if the viewer has not scrolled back to read earlier lines.
+    private var transcript: some View {
+        let space = chat.ticket
+        let lastID = chat.lines.last?.id
+        return GeometryReader { viewport in
+            let size = viewport.size
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if chat.lines.isEmpty {
+                            Text("Messages will appear here.")
+                                .foregroundStyle(PartyPanelStyle.secondary)
+                        }
+                        messages
+                        if rejected { messageHint }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .id(space)
+                    .onGeometryChange(for: TranscriptPosition.self) { proxy in
+                        let frame = proxy.frame(in: .named(space))
+                        return TranscriptPosition(
+                            size: TranscriptSize(viewport: size, content: frame.size, lastID: lastID),
+                            bottom: frame.maxY)
+                    } action: { position in
+                        guard position.size.viewport.height > 0 else { return }
+                        if transcriptSize != position.size {
+                            transcriptSize = position.size
+                            if followsLatest { reader.scrollTo(space, anchor: .bottom) }
+                        } else {
+                            let atBottom = position.bottom <= position.size.viewport.height + 24
+                            if atBottom != followsLatest { followsLatest = atBottom }
+                        }
+                    }
+                }
+                .coordinateSpace(name: space)
+                .onDisappear { transcriptSize = nil; followsLatest = true }
+            }
+        }
+    }
+
+    private var messageHint: some View {
+        Text("Keep messages short, leave out links and personal details, and wait two seconds between messages.")
+            .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+    }
+
+    @ViewBuilder private var panelChat: some View {
+        chatTitle
+        if chat.mode == .off {
+            Text("Only people in this party can read encrypted messages. Chat stays on while watching. Leaving the app or using Picture in Picture mutes and clears it.")
+                .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+        }
+        chatToggle
+        if chat.mode == .enabling {
+            ProgressView("Turning on chat…")
+        } else if chat.mode == .on {
+            phoneAction
+            Text("The last eight messages stay here for up to one minute.")
+                .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+            messages
+            composer
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if chat.canWrite {
+                if hideChat == nil { nicknameEditor }
+                HStack {
+                    TextField("Message", text: $draft)
+                        .textFieldStyle(.plain)
+                        .padding(.horizontal, 14).padding(.vertical, 12)
+                        .vortxGlassControl(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .autocorrectionDisabled()
+                        .onSubmit { send() }
+                    if hideChat != nil {
+                        Button(action: send) {
+                            Image(systemName: "arrow.up").font(.body.bold())
+                                .frame(width: 44, height: 44).contentShape(Circle())
+                                .vortxGlassControl(in: Circle())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Send").disabled(draft.isEmpty)
+                    } else {
+                        Button("Send") { send() }.disabled(draft.isEmpty)
+                    }
+                }
+                if rejected && hideChat == nil { messageHint }
+            }
+        }
+    }
+    #endif
 
     #if os(tvOS)
     private var tvChat: some View {
@@ -1661,8 +1902,13 @@ private struct WatchPartyChatSection: View {
                                 .font(Theme.Typography.label)
                         }
                         if !showMessages, let latest = chat.lines.last {
-                            Text(verbatim: latest.text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                                .font(Theme.Typography.label)
+                            let parts = WatchPartyChatWire.parts(latest.text)
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                sender(latest, nickname: parts.nickname)
+                                Text(verbatim: parts.body).lineLimit(2)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .font(Theme.Typography.label)
                         } else {
                             Text("Send from your phone. Up to eight messages stay here for one minute.")
                                 .font(Theme.Typography.label).foregroundStyle(PartyPanelStyle.secondary)
@@ -1697,10 +1943,17 @@ private struct WatchPartyChatSection: View {
             #if !os(tvOS)
             Text(phone.remote ? "Phone connected · chat and playback controls" : "Phone connected · chat only")
             #endif
+            if model.isHost && !phone.remote && model.canPairChatPhone {
+                Button("Pair again with controls") {
+                    model.cancelChatPhone()
+                    model.startChatPhone(ticket: chat.ticket)
+                }
+            }
             Button("Disconnect phone") { model.cancelChatPhone() }
         } else if model.canPairChatPhone {
             Button { model.startChatPhone(ticket: chat.ticket) } label: {
                 Label("Chat on phone", systemImage: "qrcode")
+                    .accessibilityHint(model.isHost ? "You can also approve playback controls." : "Connect for chat.")
             }
             #if !os(tvOS)
             Text("A paired phone stays connected while you watch. Mute chat to disconnect it.")
@@ -1709,25 +1962,42 @@ private struct WatchPartyChatSection: View {
         }
     }
 
-    private var messages: some View {
-        ForEach(chat.lines) { line in
-            VStack(alignment: .leading, spacing: 3) {
-                Text(line.mine ? "You" : "Party member")
-                    .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
-                Text(verbatim: line.text)
+    private func sender(_ line: WatchPartyChat.Line, nickname: String?) -> some View {
+        HStack(spacing: 6) {
+            Text(line.mine ? "You" : "Party member")
+                .foregroundStyle(PartyPanelStyle.secondary)
+            if let nickname {
+                Text("·")
+                Text(verbatim: nickname).fontWeight(.semibold)
             }
+        }
+        .lineLimit(hideChat == nil ? nil : 1)
+        .font(PartyPanelStyle.detail)
+    }
+
+    private var messages: some View {
+        ForEach(chat.lines.suffix(hideChat != nil && !chat.canWrite ? 3 : chat.lines.count)) { line in
+            let parts = WatchPartyChatWire.parts(line.text)
+            VStack(alignment: .leading, spacing: 3) {
+                sender(line, nickname: parts.nickname)
+                Text(verbatim: parts.body)
+                    .lineLimit(hideChat != nil && !chat.canWrite ? 2 : nil)
+            }
+            .id(line.id)
             .accessibilityElement(children: .combine)
             #if os(tvOS)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.Palette.textPrimary.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+            .font(PartyPanelStyle.detail)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(hideChat == nil ? 14 : 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.Palette.textPrimary.opacity(hideChat == nil ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 16))
             .overlay {
                 if focusedMessage == line.id {
                     RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.Palette.accent, lineWidth: 3)
                 }
             }
-            .focusable()
+            .focusable(hideChat == nil)
             .focused($focusedMessage, equals: line.id)
             .focusEffectDisabled()
             #endif
@@ -1750,10 +2020,72 @@ private struct WatchPartyChatSection: View {
     }
 
     #if !os(tvOS)
+    @ViewBuilder private var nicknameEditor: some View {
+        if editingName {
+            VStack(alignment: .leading, spacing: 8) {
+                TextField("Chat nickname", text: $proposedName)
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 14).padding(.vertical, 12)
+                    .vortxGlassControl(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .autocorrectionDisabled()
+                    .onSubmit { saveNickname(clear: false) }
+                Text("Your nickname appears on new messages. It’s saved for this profile on this device. Names aren’t verified.")
+                    .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+                if let nameError { Text(nameError).font(PartyPanelStyle.detail) }
+                ViewThatFits(in: .horizontal) {
+                    HStack { nicknameActions }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading) { nicknameActions }
+                }
+            }
+        } else {
+            Button(action: editNickname) {
+                HStack(spacing: 6) {
+                    Image(systemName: "pencil")
+                    if let nickname {
+                        Text("Nickname")
+                        Text(verbatim: nickname).lineLimit(1)
+                    } else {
+                        Text("Choose a nickname")
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var nicknameActions: some View {
+        Button("Save") { saveNickname(clear: false) }
+        if nickname != nil { Button("Clear") { saveNickname(clear: true) } }
+        Button("Cancel") { editingName = false; proposedName = ""; nameError = nil }
+    }
+
+    private func editNickname() {
+        proposedName = nickname ?? ""
+        nameError = nil
+        editingName = true
+    }
+
+    private func saveNickname(clear: Bool) {
+        guard let key = model.nicknameKey(ticket: chat.ticket) else { return }
+        let value = clear ? nil : model.acceptedNickname(proposedName, ticket: chat.ticket)
+        guard clear || value != nil else {
+            nameError = "Use a short, distinct name of up to 20 characters. Start with a letter or number. Spaces, hyphens and underscores are OK."
+            return
+        }
+        guard Keychain.set(value, for: key) == .success else {
+            nameError = "Couldn’t save the change on this device. Try again."
+            return
+        }
+        nickname = value
+        proposedName = ""; nameError = nil; editingName = false
+    }
+
     private func send() {
-        let text = draft
-        draft = ""
-        rejected = !model.sendChat(ticket: chat.ticket, text: text)
+        if hideChat != nil {
+            followsLatest = true
+            transcriptSize = nil
+        }
+        rejected = !model.sendChat(ticket: chat.ticket, text: draft, nickname: nickname)
+        if !rejected { draft = "" }
     }
     #endif
 }
@@ -1765,7 +2097,7 @@ extension WatchPartyPanelModel {
         enabled: true)
 
     static var betaEnabled: Bool {
-        isBetaBuild && RemoteConfig.snapshot.isFeatureOn("watchPartyBeta2", default: true)
+        isBetaBuild && WatchPartyPreference.enabled && RemoteConfig.snapshot.isFeatureOn("watchPartyBeta2", default: true)
     }
 
     static var eligibleViewer: Bool {
@@ -1797,22 +2129,8 @@ extension WatchPartyPendingInvite {
 #if os(macOS)
 /// Both presenters use the sheet itself as the only backdrop, including below short room content.
 struct MacWatchPartySheet: ViewModifier {
-    @GlassDeviceTier private var tier
-
     func body(content: Content) -> some View {
-        content
-            .frame(minWidth: 520, minHeight: 560)
-            .presentationBackground {
-                switch tier {
-                case .solid:
-                    Theme.Palette.canvas
-                case .tint:
-                    VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim)
-                case .frost, .liquid:
-                    Rectangle().fill(.ultraThinMaterial)
-                        .overlay(VortXGlass.fill(0.18, tone: .scrim))
-                }
-            }
+        content.frame(minWidth: 520, minHeight: 560).vortxDialogSurface()
     }
 }
 #endif

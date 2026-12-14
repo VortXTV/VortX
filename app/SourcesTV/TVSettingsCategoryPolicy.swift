@@ -124,7 +124,7 @@ enum SettingsSearchSection: CaseIterable, Hashable {
                               "external engine", "use a mac", "mac as engine", "engine host",
                               "seek anywhere", "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["accent", "background", "oled", "app language", "language",
+        case .appearance: return ["watch party", "party chat", "invitations", "accent", "background", "oled", "app language", "language",
                                   "cinematic catalog cards", "hide poster labels", "poster style",
                                   "collections on home", "collections on discover", "refresh collections",
                                   "streaming services", "discover & region", "budget & box office", "spoiler",

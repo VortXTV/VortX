@@ -40,6 +40,7 @@ enum SettingsBackup {
     /// streaming server is per-device (one device may point at a custom/local server). A device that pulls a
     /// peer's settings keeps its own cache/server choice; its own choice is never pushed up to overwrite others.
     static let deviceLocalKeys: Set<String> = [
+        "vortx.watchParty.enabled", // Opting out on one device must not change a different player.
         "vortx.addons.tmdbMetaInstalled", // descriptor-derived resolver cache, not a user preference;
                                          // each device rebuilds it from its published add-on registry.
         "stremiox.diskCacheBytes",   // Settings -> Streaming cache (sized to the device's own storage)

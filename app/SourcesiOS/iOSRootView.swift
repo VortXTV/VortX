@@ -1125,6 +1125,19 @@ struct iOSRootView: View {
     }
 }
 
+// NavigationStack can drop the tab bar's safe area in a pushed destination.
+// Measure the complete reservation, including an active party row and the home indicator.
+private enum CinemaCompactBottomInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var cinemaCompactBottomInset: CGFloat {
+        get { self[CinemaCompactBottomInsetKey.self] }
+        set { self[CinemaCompactBottomInsetKey.self] = newValue }
+    }
+}
+
 /// Shipping and offline render fixtures share the same inset owner, so the floating pill reserves
 /// scroll clearance while the screen's safe-area background can continue behind and around it.
 struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
@@ -1132,9 +1145,12 @@ struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
     @ViewBuilder let navigation: Navigation
 
     var body: some View {
-        screen
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
+        GeometryReader { viewport in
+            screen
+                .environment(\.cinemaCompactBottomInset, viewport.safeAreaInsets.bottom)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
     }
 }
 
@@ -3717,7 +3733,7 @@ struct DownloadsView: View {
                 #if os(macOS)
                 if !readyOnly {
                     MacDownloadFolderButton()
-                        .buttonStyle(.bordered)
+                        .buttonStyle(ChipButtonStyle(profileTinted: true))
                 }
                 #endif
                 if !readyOnly {
@@ -5109,7 +5125,7 @@ struct iOSDiscoverFilterPanel: View {
             .padding(.vertical, Theme.Space.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         #if os(iOS)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

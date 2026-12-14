@@ -23,11 +23,12 @@ private final class DecodeControl: @unchecked Sendable {
         control.begin()
         return FixtureImage()
     }
-    func recordDecodedFrame(_ frame: FixtureImage, data: Data, at time: Double) { records += 1 }
+    func recordDecodedFrame(_ frame: FixtureImage, data: Data, at time: Double, captureSource: TrickplayCaptureSource) { records += 1 }
 }
 private enum VXProbe { static func log(_ channel: String, _ message: String) {} }
 private struct FixtureBreaker { mutating func recordCapture(hadData: Bool) -> Bool { false } }
 @MainActor private final class FixtureCaptureEngine {
+    var activeLoadToken: Int? = 1
     let payload: Data?
     init(_ payload: Data?) { self.payload = payload }
     func captureFrameJPEGData(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) {
@@ -35,7 +36,21 @@ private struct FixtureBreaker { mutating func recordCapture(hadData: Bool) -> Bo
         DispatchQueue.main.async { completion(payload) }
     }
 }
+private struct TrickplayCaptureSource: Equatable, Sendable {
+    let loadToken: Int
+    let engine: ObjectIdentifier
+    @MainActor init?(player: FixtureCaptureEngine?, loadToken: Int?) {
+        guard let player, let loadToken, player.activeLoadToken == loadToken else { return nil }
+        self.loadToken = loadToken
+        engine = ObjectIdentifier(player)
+    }
+}
 @MainActor private final class FixtureCaptureView {
+    struct Coordinator { var player: FixtureCaptureEngine? }
+    struct AssetSanityAttempt { func isAccepted(owner: Int) -> Bool { owner == 1 } }
+    var coordinator = Coordinator()
+    let assetSanityAttempt = AssetSanityAttempt()
+    func automaticHistoryDuration(owner: Int) -> Double? { owner == 1 ? 60 : nil }
     var localTrickplayCaptureGeneration: UInt64 = 0
     var localTrickplayCaptureInFlight = false
     var localTrickplayCaptureBreaker = FixtureBreaker()
@@ -54,6 +69,8 @@ private struct FixtureBreaker { mutating func recordCapture(hadData: Bool) -> Bo
         let watchdog = Task<Void, Never> {}
         lastWatchdog = watchdog
         let player = FixtureCaptureEngine(payload)
+        coordinator.player = player
+        let captureSource = TrickplayCaptureSource(player: player, loadToken: player.activeLoadToken)!
         // __PRODUCTION_TV_CAPTURE_COMPLETION__
     }
     func captureIOS(_ payload: Data?) {
@@ -64,6 +81,8 @@ private struct FixtureBreaker { mutating func recordCapture(hadData: Bool) -> Bo
         let watchdog = Task<Void, Never> {}
         lastWatchdog = watchdog
         let player = FixtureCaptureEngine(payload)
+        coordinator.player = player
+        let captureSource = TrickplayCaptureSource(player: player, loadToken: player.activeLoadToken)!
         // __PRODUCTION_IOS_CAPTURE_COMPLETION__
     }
 }
@@ -97,10 +116,18 @@ private struct FixtureBreaker { mutating func recordCapture(hadData: Bool) -> Bo
         await awaitCondition("\(label) current frame publishes") { view.scrubThumbnails.records == 1 }
         check("\(label) owned decode publishes once and releases capture", !view.localTrickplayCaptureInFlight)
 
+        capture(view, fixture)
+        await awaitCondition("\(label) prior source starts") { ScrubThumbnailsStore.control.starts == starts + 3 }
+        view.coordinator.player?.activeLoadToken = 2
+        ScrubThumbnailsStore.control.proceed()
+        await awaitCondition("\(label) prior source finishes") { view.lastWatchdog?.isCancelled == true }
+        check("\(label) a changed load token suppresses late frames", view.scrubThumbnails.records == 1
+              && !view.localTrickplayCaptureInFlight)
+
         capture(view, nil)
         await awaitCondition("\(label) nil completion") { view.lastWatchdog?.isCancelled == true }
         check("\(label) nil result releases capture without JPEG work", !view.localTrickplayCaptureInFlight
-              && view.scrubThumbnails.records == 1 && ScrubThumbnailsStore.control.starts == starts + 2)
+              && view.scrubThumbnails.records == 1 && ScrubThumbnailsStore.control.starts == starts + 3)
     }
     static func main() async {
         await run("tvOS", capture: { $0.captureTV($1) })

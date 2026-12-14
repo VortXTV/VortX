@@ -975,17 +975,21 @@ private struct ConfigureAddonView: View {
                 #endif
             }
             Button("Done") { dismiss() }
-                .buttonStyle(.bordered)
+                .buttonStyle(ChipButtonStyle(profileTinted: true))
                 .tint(Theme.Palette.textPrimary)
                 .foregroundStyle(Theme.Palette.textPrimary)
         }
         .padding(Theme.Space.xl)
         #if os(macOS)
         .frame(width: 460)
-        .background(Theme.Palette.canvas)
+        .vortxDialogSurface()
         #else
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .vortxDialogSurface()
+        #else
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        #endif
         #endif
     }
 
@@ -1051,7 +1055,7 @@ private struct EditAddonURLView: View {
             }
             HStack(spacing: Theme.Space.md) {
                 Button("Cancel") { dismiss() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChipButtonStyle(profileTinted: true))
                     .tint(Theme.Palette.textPrimary)
                     .foregroundStyle(Theme.Palette.textPrimary)
                 Button(working ? "Updating…" : (url.trimmingCharacters(in: .whitespacesAndNewlines) == addon.transportUrl ? "Refresh manifest" : "Update URL")) { update() }
@@ -1062,10 +1066,14 @@ private struct EditAddonURLView: View {
         .padding(Theme.Space.xl)
         #if os(macOS)
         .frame(width: 520)
-        .background(Theme.Palette.canvas)
+        .vortxDialogSurface()
         #else
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .vortxDialogSurface()
+        #else
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        #endif
         #endif
     }
 

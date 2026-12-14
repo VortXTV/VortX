@@ -143,6 +143,16 @@ struct PlayerScreen {
     func scheduleHide() { effects.events.append("hide") }
     func openPanel(_ panel: ProbePanel) { effects.events.append(panel.rawValue) }
     func grabFrame() { effects.events.append("grab") }
+    final class TestPartyLobby {
+        var chatExpanded = false
+        func toggleChat(_ ticket: Int) {
+            precondition(ticket == 3)
+            chatExpanded.toggle()
+        }
+    }
+    let partyLobby = TestPartyLobby()
+    var playerChatTicket: Int?
+    func noteInteraction() { effects.events.append("interaction") }
     var currentWatchPartyContext: WatchPartyApplyContext? = nil
     func beginWatchParty() { effects.events.append("watchParty") }
     func publishWatchPartyControl(_ action: String, position: Double) {
@@ -394,6 +404,16 @@ enum PlayerBottomBarConstructionProbe {
     static func verifyCallbacks() {
         let screen = PlayerScreen()
         let toolbar = screen.bottomTransportToolbar
+        precondition(toolbar.watchParty == nil && toolbar.partyChat == nil)
+        var joined = PlayerScreen()
+        joined.currentWatchPartyContext = WatchPartyApplyContext()
+        precondition(joined.bottomTransportToolbar.watchParty != nil && joined.bottomTransportToolbar.partyChat == nil)
+        joined.playerChatTicket = 3
+        precondition(joined.bottomTransportToolbar.partyChat?.title == "Show chat")
+        joined.bottomTransportToolbar.partyChat?.action()
+        precondition(joined.bottomTransportToolbar.partyChat?.title == "Hide chat")
+        joined.bottomTransportToolbar.partyChat?.action()
+        precondition(!joined.partyLobby.chatExpanded && joined.effects.events == ["interaction", "interaction"])
         let buttons = [toolbar.speed, toolbar.subtitles, toolbar.audio!, toolbar.aspect, toolbar.quality!,
                        toolbar.sources!, toolbar.episodes!, toolbar.chapters!, toolbar.grab, toolbar.sleep]
         precondition(buttons.map(\.title) == ["Speed", "Subtitles", "Audio", "Aspect", "Quality", "Sources", "Episodes", "Chapters", "Grab", "Sleep"])

@@ -84,9 +84,13 @@ struct AddonPairingView: View {
         }
         #if os(macOS)
         .frame(minWidth: 560, minHeight: 620)
-        .background(Theme.Palette.canvas)
+        .vortxDialogSurface()
+        #else
+        #if os(iOS)
+        .vortxDialogSurface()
         #else
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        #endif
         #endif
     }
 
@@ -95,7 +99,7 @@ struct AddonPairingView: View {
     private var doneButton: some View {
         let state = AddonPairingReducer.doneState(batch)
         return Button(state.title) { dismiss() }
-            .buttonStyle(.bordered)
+            .buttonStyle(ChipButtonStyle(profileTinted: true))
             .tint(Theme.Palette.textPrimary)
             .foregroundStyle(Theme.Palette.textPrimary)
             .disabled(!state.enabled)

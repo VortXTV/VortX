@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// Native tvOS Home, driven by the **stremio-core** engine (via `CoreBridge`): a "Continue Watching"
@@ -294,6 +295,12 @@ struct HomeView: View {
         }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Discover too
         .onChange(of: core.boardRows.first?.id) { seed() }
+        // Built-in titles may arrive after an add-on has claimed the first
+        // row. Coalesce board work separately from hero selection.
+        .onReceive(core.$boardRows.dropFirst()) { _ in
+            guard isActive else { return }
+            TopShelfSnapshotWriter.publishAfterForYouSettles()
+        }
         .onChange(of: core.continueWatching.first?.id) { seed(); refreshTopPicks() }
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead: Home first appearing after a board event reads the

@@ -324,6 +324,7 @@ private struct SeasonStripHeightPreferenceKey: PreferenceKey {
 /// SwiftUI API is gated with `#if os(tvOS)`; this compiles on iOS 16 and
 /// macOS.
 struct iOSDetailView: View {
+    @Environment(\.cinemaCompactBottomInset) private var compactBottomInset
     @Environment(\.liveChannelPage) private var liveChannelPage
     let id: String
     let type: String
@@ -1024,6 +1025,7 @@ struct iOSDetailView: View {
                 .onPreferenceChange(EpisodeBottomOffsetPreferenceKey.self) { episodeBottomOffset = $0 }
                 .onPreferenceChange(SeasonStripHeightPreferenceKey.self) { seasonStripHeight = $0 }
                 .modifier(SourceReturnToTop())
+                .padding(.bottom, max(0, compactBottomInset - geo.safeAreaInsets.bottom))
                 .environment(\.cinemaSourceJump, { anchor in
                     withAnimation(reduceMotion ? nil : Theme.Motion.state) {
                         proxy.scrollTo(anchor, anchor: SourceReturnToTop.alignment(for: anchor, height: geo.size.height))
@@ -4546,6 +4548,30 @@ struct iOSDetailView: View {
         }
     }
 
+    private func episodeHeader(_ videos: [CoreVideo], count: Int) -> some View {
+        let heading = iOSRailHeader(eyebrow: "\(count) episode\(count == 1 ? "" : "s")", title: "Episodes")
+        let actions = Group {
+            Button(action: selectRandomEpisode) {
+                Label("Random episode", systemImage: "shuffle")
+            }
+            .buttonStyle(ChipButtonStyle())
+            #if !os(tvOS)
+            episodeDownloadMenu(videos)
+            #endif
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Space.sm) {
+                heading.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                actions.fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                heading
+                FlowLayout(spacing: Theme.Space.sm, constrainOversizedItems: true) { actions }
+            }
+        }
+    }
+
     @ViewBuilder private func episodeList(viewportWidth: CGFloat, pageProxy: ScrollViewProxy) -> some View {
         if let videos = meta?.videos, !videos.isEmpty {
             let seasons = Array(Set(videos.compactMap { $0.season })).sorted()
@@ -4562,18 +4588,7 @@ struct iOSDetailView: View {
             let pageSize = CinemaRailLayout.visibleEpisodes(viewport: viewportWidth, cardWidth: cardWidth,
                                                             inset: Theme.Space.md, spacing: Theme.Space.md)
             VStack(alignment: .leading, spacing: Theme.Space.md) {
-                HStack(alignment: .center, spacing: Theme.Space.sm) {
-                    iOSRailHeader(eyebrow: "\(episodes(videos).count) episode\(episodes(videos).count == 1 ? "" : "s")",
-                                  title: "Episodes")
-                    Button(action: selectRandomEpisode) {
-                        Label("Random episode", systemImage: "shuffle")
-                    }
-                    .buttonStyle(ChipButtonStyle())
-                    #if !os(tvOS)
-                    // Batch downloads (#119): whole current season, or a multi-select pass.
-                    episodeDownloadMenu(videos)
-                    #endif
-                }
+                episodeHeader(videos, count: visibleEpisodes.count)
 
                 // Always render the season chips (even single-season): they host the per-season /
                 // whole-series Mark-Watched menu (long-press), the same as tvOS.
@@ -5807,6 +5822,7 @@ struct CinemaEpisodeRailCard: View {
 /// presents the native player, exactly like the movie path. This replaces the old behaviour where
 /// tapping an episode silently auto-played the best source and showed no sources / no quality picker.
 struct iOSEpisodeStreams: View {
+    @Environment(\.cinemaCompactBottomInset) private var compactBottomInset
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let meta: CoreMetaItem
@@ -5976,6 +5992,7 @@ struct iOSEpisodeStreams: View {
         #endif
         }
         .modifier(SourceReturnToTop())
+        .padding(.bottom, max(0, compactBottomInset - geo.safeAreaInsets.bottom))
         .environment(\.cinemaSourceJump, { anchor in
             withAnimation(reduceMotion ? nil : Theme.Motion.state) {
                 proxy.scrollTo(anchor, anchor: SourceReturnToTop.alignment(for: anchor, height: geo.size.height))

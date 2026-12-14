@@ -375,6 +375,36 @@ final class CoreBridge: ObservableObject {
         guard nativePublishedAccountGeneration == epoch else { return nil }
         return .init(profileID: profile, credential: capture, sessionGeneration: nativeInstallGeneration, accountGeneration: epoch)
     }
+    #if os(tvOS)
+    var hasUnappliedTopShelfProfile: Bool { nativeFacade?.topShelfProjection != nil }
+
+    /// If the merge committed but publication failed, clear immediately. The
+    /// next successful projection can still satisfy the queued refresh.
+    @MainActor private func protectTopShelfAfterMerge(_ facade: VortxNativeCoreFacade) {
+        guard nativeFacade === facade, facade.topShelfProjection != nil else { return }
+        TopShelfSnapshotWriter.publishCurrent()
+    }
+
+    /// Only schedules a fresh, gated publication. Never grants reads or mutations
+    /// while the normal native playback binding is unavailable during a merge.
+    func deferTopShelfRefresh(profileID: UUID, matching target: PlaybackMutationTarget?,
+                              refresh: @escaping @MainActor @Sendable () -> Void) -> Bool {
+        nativeFacadeLock.withLock {
+            guard let selection = ProfileSelectionRead.snapshot(),
+                  selection.activeID == profileID, selection.activeProfile?.id == profileID,
+                  let capture = nativeCredentialCapture, CredentialScopeRegistry.shared.isCurrent(capture),
+                  let facade = nativeFacadeStorage, let account = nativePublishedAccountGeneration else { return false }
+            if let target {
+                let binding = PlaybackMutationOwnershipPolicy.NativeBinding(
+                    profileID: profileID, credential: capture,
+                    sessionGeneration: nativeInstallGeneration, accountGeneration: account)
+                guard PlaybackMutationOwnershipPolicy.allowsNative(target, binding: binding) else { return false }
+            }
+            return facade.whenTopShelfSyncSettles(profileID: profileID, account: account, refresh: refresh)
+        }
+    }
+    #endif
+
     private func nativePlaybackBinding(_ target: PlaybackMutationTarget) -> (VortxNativeCoreFacade, UUID)? {
         return nativeFacadeLock.withLock {
             guard let binding = currentNativePlaybackBinding(),
@@ -494,9 +524,15 @@ final class CoreBridge: ObservableObject {
     func mergeNativeSyncDocument(_ remote: VortxJSON?, capture: CredentialScopeRegistry.Capture, legacyMaterial: Data) async throws -> VortxJSON {
         guard CredentialScopeRegistry.shared.isCurrent(capture), !enginePublicationBlocked,
               let facade = nativeFacadeLock.withLock({ nativeCredentialCapture == capture ? nativeFacadeStorage : nil }) else { throw VortxNativeError.closed }
+        #if os(tvOS)
+        defer { protectTopShelfAfterMerge(facade) }
+        #endif
         let document = try await facade.mergeSyncDocument(remote, legacyMaterial: legacyMaterial)
         guard CredentialScopeRegistry.shared.isCurrent(capture), !enginePublicationBlocked,
               nativeFacadeLock.withLock({ nativeFacadeStorage === facade && nativeCredentialCapture == capture }) else { throw VortxNativeError.superseded }
+        #if os(tvOS)
+        if remote != nil { try refreshNativeProfiles() }
+        #endif
         return document
     }
     @MainActor
@@ -524,6 +560,9 @@ final class CoreBridge: ObservableObject {
             DiagnosticsLog.log("sync", "operation=native_account_merge result=failed stage=profile_baseline reason=\(VortxNativeError.diagnosticCode(error))")
             throw error
         }
+        #if os(tvOS)
+        defer { protectTopShelfAfterMerge(facade) }
+        #endif
         let cloudCommit = publicationSource.map { VortxNativeHostFieldCommitLatch(source: sourceAuthority ?? $0) }
         let commitSource: (any VortxMutationAuthority)? = cloudCommit.map { $0 as any VortxMutationAuthority } ?? sourceAuthority
         let document = try await withTaskCancellationHandler {
@@ -543,7 +582,13 @@ final class CoreBridge: ObservableObject {
     }
     @MainActor
     private func refreshNativeProfiles(reloadCredentials: Bool = true) throws {
-        guard let facade = nativeFacade, let snapshot = facade.profileSnapshot() else { throw VortxNativeError.closed }
+        guard let facade = nativeFacade else { throw VortxNativeError.closed }
+        #if os(tvOS)
+        // Read this before the snapshot. A newer commit between the two
+        // reads keeps its own fence until its projection runs.
+        let shelfProjection = facade.topShelfProjection
+        #endif
+        guard let snapshot = facade.profileSnapshot() else { throw VortxNativeError.closed }
         if let capture = nativeFacadeLock.withLock({ nativeCredentialCapture }), let binding = facade.watchlistBinding {
             let sourceFence = facade.captureSourceFence()
             try VortXSyncManager.shared.publishNativeWatchedPending(facade.authenticatedSourceArchive,
@@ -591,6 +636,9 @@ final class CoreBridge: ObservableObject {
                     && ProfileStore.shared.activeKeychainAccount == slot
             }
         }
+        #if os(tvOS)
+        facade.didApplyShelfProjection(shelfProjection)
+        #endif
     }
     @MainActor
     func saveNativeProfile(_ profile: UserProfile, creating: Bool, target: PlaybackMutationTarget,
@@ -6801,6 +6849,9 @@ extension CoreBridge {
               prepared.acknowledged.originalRead === original.acknowledged.originalRead,
               nativeWatchlistTargetIsCurrent(original.owner),
               original.owner.facade.registryBinding == original.registry else { throw VortxNativeError.superseded }
+        #if os(tvOS)
+        defer { protectTopShelfAfterMerge(original.owner.facade) }
+        #endif
         let accepted = try await original.owner.facade.mergeOwnerHistoryPeer(prepared, hostEdits: hostEdits)
         // Continuation publication precedes the member's defer/finish. Wait for that
         // actual task to settle before taking an export read; never race its running slot.

@@ -4072,6 +4072,85 @@ def _() -> None:
     rejects(workflow_contract, always)
 
 
+def sync_refresh_contract(writer: str, bridge: str, facade: str) -> None:
+    """An in-flight merge grants no new read and cannot publish before the matching profile projection."""
+    writer, bridge, facade = [scan(source, keep_literals=True) for source in (writer, bridge, facade)]
+
+    def ordered(source: str, function: str, *terms: str) -> None:
+        remaining = squeeze(block(source, function))
+        for term in terms:
+            if term not in remaining:
+                raise ValueError(f"{function} no longer enforces {term}")
+            remaining = remaining.split(term, 1)[1]
+
+    ordered(writer, PUBLISH_EMPTY, "syncRefresh = nil",
+            "if reason == .staleIntent && retainDuringLocalSync() { return }",
+            "selectedIntent = nil", "verifiedLocalSettings = nil", "lastComposition = nil", "publish(")
+    ordered(writer, "func previousLocalTarget(", "profile.id == profiles.activeID", "intent.source == .local",
+            "intent.context.nativeTarget", "intent.context.preferences.source == .local",
+            "intent.context.preferences == ContinueWatchingPreferences.value(",
+            "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
+            "parts.profileID == profile.id", "parts.continueWatchingIsLocal",
+            "!parts.gate.isClosed", "parts.gate == currentGate()", "return target")
+    ordered(writer, "func retainDuringLocalSync(", "core.hasUnappliedTopShelfProfile ? nil : previousLocalTarget()",
+            "deferTopShelfRefresh(profileID: profile.id, matching: target", "guard syncRefresh == token",
+            "publishCurrent()", "guard !core.hasUnappliedTopShelfProfile",
+            "publicationSnapshot(core: core, profiles: .shared).intent.isCurrent()", "queueFreshPublication()",
+            "let retain = target != nil && !core.hasUnappliedTopShelfProfile", "return retain")
+    ordered(bridge, "func deferTopShelfRefresh(", "selection.activeID == profileID",
+            "CredentialScopeRegistry.shared.isCurrent(capture)", "nativePublishedAccountGeneration",
+            "if let target", "sessionGeneration: nativeInstallGeneration", "accountGeneration: account",
+            "PlaybackMutationOwnershipPolicy.allowsNative(target, binding: binding)", "facade.whenTopShelfSyncSettles(")
+    ordered(facade, "func whenTopShelfSyncSettles(", "!closed", "!checkpointReopenRequired",
+            "pendingOwnerTransitions == 0", "pendingSyncMerges > 0 || pendingShelfProjection != nil",
+            "accountEpoch == account", 'values["native_state"]?["activeProfileId"] == .string(profileID.uuidString)',
+            "topShelfAfterSync = refresh")
+    ordered(facade, "func releaseSyncMerge(", "pendingSyncMerges -= 1", "deliverShelfRefreshIfReady()")
+    ordered(facade, "func deliverShelfRefreshIfReady(", "pendingSyncMerges == 0, pendingShelfProjection == nil",
+            "topShelfAfterSync = nil", "DispatchQueue.main.async(execute: refresh)")
+    ordered(facade, "func didApplyShelfProjection(", "let revision, revision == pendingShelfProjection",
+            "pendingShelfProjection = nil", "deliverShelfRefreshIfReady()")
+    ordered(facade, "func enqueueMutation(", "fields.forEach { self.values[$0.key] = $0.value }",
+            "if syncMerge { self.pendingShelfProjection = UUID() }", "self.releaseSyncMerge(syncMerge)")
+    ordered(bridge, "func refreshNativeProfiles(", "let shelfProjection = facade.topShelfProjection",
+            "facade.profileSnapshot()", "ProfileStore.shared.applyNativeProfiles(",
+            "nativePublishedAccountGeneration = snapshot.generation", "facade.didApplyShelfProjection(shelfProjection)")
+    for entry in ("mergeNativeOwnerHistoryPeer", "mergeNativeAccountDocumentReceipt", "mergeNativeSyncDocument"):
+        ordered(bridge, "func " + entry + "(", "defer { protectTopShelfAfterMerge(", "try refreshNativeProfiles()")
+    ordered(writer, PUBLISH_CURRENT, "guard snapshot.intent.isCurrent()", "guard !CoreBridge.shared.hasUnappliedTopShelfProfile",
+            "selectedIntent = snapshot.intent")
+    ordered(writer, OWNS_COMPOSITION, "selectedIntent?.isCurrent() == true", "!CoreBridge.shared.hasUnappliedTopShelfProfile")
+    ordered(writer, COMPOSE_PARTS, "guard !CoreBridge.shared.hasUnappliedTopShelfProfile", "queueFreshPublication()",
+            "return", "publish(composed.content")
+    ordered(writer, "func queueFreshPublication(", "syncRefresh = token", "DispatchQueue.main.async",
+            "guard syncRefresh == token", "syncRefresh = nil", "publishCurrent()")
+    ordered(writer, "func refreshFromSettings(", "lastAttemptResult = nil", "publishCurrent()",
+            "result != .written", "result != .unchanged", "if syncRefresh != nil", "guard lastAttemptResult != nil",
+            "TopShelfSnapshot.readResult()")
+    ordered(writer, PUBLISH_FUNCTION, "TopShelfSnapshot.writeOutcome(", "lastAttemptResult = result")
+
+
+SYNC_BRIDGE = ROOT / "app/SourcesShared/CoreBridge.swift"
+SYNC_FACADE = ROOT / "app/SourcesShared/VortxNativeCoreFacade.swift"
+
+
+@check("only same-owner local sync may keep a verified shelf, and only a projected revision may refresh it")
+def _() -> None:
+    sync_refresh_contract(read(WRITER), read(SYNC_BRIDGE), read(SYNC_FACADE))
+
+
+@check("a bypass of profile, intent, write result or projection checks is refused")
+def _() -> None:
+    writer, bridge, facade = read(WRITER), read(SYNC_BRIDGE), read(SYNC_FACADE)
+    for guard in ("reason == .staleIntent && ", "target != nil && !core.hasUnappliedTopShelfProfile",
+                  "HomeContinueWatchingSelection.awaitsRecapture(intent)", "settings == currentSettings()",
+                  "guard lastAttemptResult != nil", "lastAttemptResult = result"):
+        rejects(sync_refresh_contract, changed(writer, guard, "true"), bridge, facade)
+    rejects(sync_refresh_contract, writer, changed(bridge, "facade.didApplyShelfProjection(shelfProjection)", ""), facade)
+    rejects(sync_refresh_contract, writer, bridge, changed(facade, "revision == pendingShelfProjection", "true"))
+    rejects(sync_refresh_contract, writer, bridge, changed(facade, "pendingSyncMerges == 0, pendingShelfProjection == nil", "true"))
+
+
 def main() -> int:
     passed = 0
     for name, function in CHECKS:

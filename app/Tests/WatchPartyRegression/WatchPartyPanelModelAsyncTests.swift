@@ -570,6 +570,16 @@ struct WatchPartyPanelModelAsyncTestRunner {
         try asyncRequire(fixture.model.isAvailable && http.availabilityRequests == 1 &&
                          http.boundaryValid && http.requests.isEmpty,
                          "the panel asks for fresh anonymous readiness before showing actions")
+        fixture.hasPlayer = false
+        try asyncRequire(fixture.model.panelReady && !fixture.model.isAvailable,
+                         "a render without the live player keeps the checked panel, but cannot authorise a stale action")
+        fixture.hasPlayer = true
+        http.onAvailability = { fixture.hasPlayer = false }
+        let acceptedPanel = await fixture.model.checkAvailability(forPanel: true)
+        http.onAvailability = nil
+        try asyncRequire(acceptedPanel && fixture.model.panelReady && http.requests.isEmpty,
+                         "a read-only panel check can follow a load change for the same viewer")
+        fixture.hasPlayer = true
         for (status, response) in [
             (302, http.availabilityResponse), (503, http.availabilityResponse), (200, "{}"),
             (200, #"{"enabled":false,"build":305,"protocol":1}"#),
@@ -1193,13 +1203,14 @@ struct WatchPartyPanelModelAsyncTestRunner {
 
     @MainActor
     static func phoneRequiresRoleAndConsent() async throws {
-        for mode in ["absent", "disabled", "number", "missingID", "host", "guest", "muted", "owner", "writeFailure"] {
+        for mode in ["absent", "disabled", "number", "missingID", "host", "guest", "muted", "owner", "writeFailure", "browse", "changed", "noPlayer"] {
             let fixture = try PanelModelFixture(chatWritable: false)
             defer { fixture.cleanup() }
             fixture.chatId = mode == "missingID" ? nil : String(repeating: "z", count: 24)
             fixture.chatPhone = mode == "absent" ? nil : mode != "disabled"
             fixture.malformedPhoneFlag = mode == "number"
             fixture.model.setChatForeground(true)
+            fixture.hasPlayer = mode != "browse" && mode != "noPlayer"
             let host = mode != "guest"
             let socket = try await host ? fixture.createHost() : replaceHostWithGuest(fixture)
             let prior = fixture.client.testingState
@@ -1261,6 +1272,11 @@ struct WatchPartyPanelModelAsyncTestRunner {
                                  "closing a pending code cannot later share chat or end playback")
                 continue
             }
+            let attached = fixture.hasPlayer
+            fixture.hasPlayer = false
+            try asyncRequire(fixture.model.canControlFromPhone == host,
+                             "the host controls option survives a missing player during rendering")
+            fixture.hasPlayer = attached
             if !host {
                 fixture.model.approveChatPhone(ticket: approval.ticket, remote: true)
                 try asyncRequire(fixture.model.chatPhone?.state == .confirming, "guest cannot offer remote controls")
@@ -1274,6 +1290,17 @@ struct WatchPartyPanelModelAsyncTestRunner {
             fixture.model.closePanel()
             try asyncRequire(fixture.model.chatPhone?.state == .linked && !fixture.model.isPairingChatPhone,
                              "watching with the panel closed retains approved access")
+            if mode == "browse" || mode == "changed" {
+                fixture.hasPlayer = false
+                fixture.model.playbackChanged()
+                fixture.client.phone?.update()
+                try asyncRequire(fixture.model.chatPhone?.remote == true, "browsing keeps the approved phone")
+                fixture.hasPlayer = true
+                fixture.loadToken = PlayerLoadToken(syntheticID: UUID())
+                fixture.model.playbackChanged()
+                fixture.client.phone?.update()
+                try asyncRequire(fixture.model.chatPhone?.remote == true, "an accepted load binds the approved phone")
+            }
             let raw = String(key).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
             guard let bytes = Data(base64Encoded: raw + "="), bytes.count == 32 else { throw AsyncHarnessError.missingHandle }
             let aad = Data("vortx/watch-party/phone/control/v1\n\(SyntheticParty.generation)\n\(browser)\n1".utf8)
@@ -1283,9 +1310,15 @@ struct WatchPartyPanelModelAsyncTestRunner {
                 .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
             let instruction = #"{"kind":"chat.phone.control","pair":"\#(pair)","phone":"\#(browser)","seq":1,"box":"\#(box)"}"#
             try await fixture.emitChat(instruction, on: socket)
-            if host {
-                try await asyncEventually("the approved host accepted an encrypted button") {
-                    socket.sent.last?.kind == "chat.phone.result" && socket.sent.last?.seq == 1 && socket.sent.last?.ok == true
+            if mode == "noPlayer" {
+                try await asyncEventually("no player rejects rather than queues a phone command") {
+                    socket.sent.last?.kind == "chat.phone.result" && socket.sent.last?.ok == false
+                }
+                try asyncRequire(fixture.phoneActions.isEmpty && fixture.model.chatPhone?.remote == true,
+                                 "a denied command does not remove a phone while browsing")
+            } else if host {
+                try await asyncEventually("the approved host accepted an encrypted button (\(mode))") {
+                    socket.sent.contains { $0.kind == "chat.phone.result" && $0.seq == 1 && $0.ok == true }
                 }
                 try asyncRequire(fixture.phoneActions == [.pause], "only a host applies the encrypted input once")
                 fixture.model.setChatPictureInPicture(true)

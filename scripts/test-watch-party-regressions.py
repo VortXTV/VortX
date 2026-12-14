@@ -216,7 +216,14 @@ def verify_player_entries(sources):
             raise RuntimeError("matching needs local current viewers, visible controls and public direct media")
     unique(panel, b'Button("Turn on chat")')
     unique(panel, b'Button("Mute and clear chat")')
-    unique(panel, b'Text(verbatim: line.text)')
+    messages = panel[unique(panel, b"private var messages: some View {"):].split(b"\n    }", 1)[0]
+    if not (unique(messages, b"let parts = WatchPartyChatWire.parts(line.text)") <
+            unique(messages, b"sender(line, nickname: parts.nickname)") <
+            unique(messages, b"Text(verbatim: parts.body)")):
+        raise RuntimeError("chat must render verified sender attribution and a verbatim message body")
+    for marker in (b'Text(verbatim: nickname).fontWeight(.semibold)', b'Text(line.mine ? "You" : "Party member")',
+                   b'let parts = WatchPartyChatWire.parts(latest.text)'):
+        unique(panel, marker)
     end_button = panel[unique(panel, b'model.endPartyForEveryone()'):].split(b'}', 1)[0]
     if b'onClose()' in end_button:
         raise RuntimeError("the panel must stay visible until End is acknowledged")
@@ -266,12 +273,25 @@ def verify_player_entries(sources):
                    b'.sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel)',
                    b'guard room.owns(watchPartyOwnerGeneration) else { return }'):
         unique(player, marker)
-    for marker in (b'if canOpenWatchParty { watchPartyShortcut }', b'case .watchParty: openWatchPartyPanel()',
-                   b'case .watchParty: return "Watch Party"', b'controls.append(.watchParty)',
-                   b'Label("Watch Party", systemImage: "person.2.fill")', b'let phone = model.phoneCodeURL'):
+    for marker in (b'if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }',
+                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return "Watch Party"',
+                   b'if canOpenWatchParty { c.append(.watchParty) }', b'case .watchParty: return "watch-party"',
+                   b'controls.append(contentsOf: buttonRow)', b'let phone = model.phoneCodeURL'):
         unique(tv, marker)
-    if tv.count(b'[Control.close, .watchParty, .timeLabel]') != 2:
-        raise RuntimeError("TV accessibility focus and activation must both reach Watch Party")
+    for order in ((b'var c: [Control] = [.settings]', b'if canOpenWatchParty { c.append(.watchParty) }',
+                   b'c.append(contentsOf: [.aspect, .playback])'),
+                  (b'ctrlButton(.settings, "gearshape.fill")', b'ctrlButton(.watchParty, "person.2.fill")',
+                   b'ctrlButton(.aspect, "aspectratio")')):
+        start, middle, finish = (unique(tv, marker) for marker in order)
+        if not start < middle < finish:
+            raise RuntimeError("TV party shortcut and D-pad order must agree between Settings and Aspect")
+    if (tv.count(b'[Control.close, .timeLabel] + buttonRow + [.scrub]') != 2
+            or b'controls.append(.watchParty)' in tv or b'watchPartyShortcut' in tv
+            or b'case .close, .watchParty:' in tv):
+        raise RuntimeError("TV accessibility focus and activation must reach a single transport shortcut")
+    panel_open = tv[unique(tv, b'private func openWatchPartyPanel()'):unique(tv, b'private func closeWatchPartyPanel()')]
+    if b'hideTask?.cancel()' in panel_open or b'if returnToShortcut && canOpenWatchParty {' not in tv:
+        raise RuntimeError("TV Watch Party must preserve auto-hide and restore eligible transport focus")
     print("player entries: Apple controls and beta-only admission verified", flush=True)
 
 

@@ -187,6 +187,17 @@ private final class BaselineProjection {
         .object(["sort": .string(sort), "type": type.map(VortxJSON.string) ?? .null, "page": .integer(1)])
     }
     static func main() throws {
+        let counters: [VortxJSON?] = [
+            nil, .null, .bool(true), .integer(.min), .integer(-1), .integer(0), .integer(.max),
+            .unsigned(0), .unsigned(UInt64(Int64.max) + 1), .unsigned(.max),
+            .number(42), .number(0.1), .number(-1), .number(-0.0), .number(.nan),
+            .string("7"), .array([]), .object([:])
+        ]
+        for counter in counters {
+            let reference = try? counter?.decode(UInt64.self)
+            check(counter?.projectedUInt64 == reference, "playback counters preserve Codable conversion")
+        }
+
         if let path = ProcessInfo.processInfo.environment["VORTX_GENRE_PUBLIC_FIXTURE"] {
             let receipt = try JSONDecoder().decode(VortxJSON.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
             check(receipt["receipt"] == .string("genre-v2-real-native-roundtrip"), "explicit synthetic native producer receipt")

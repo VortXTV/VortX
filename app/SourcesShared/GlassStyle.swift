@@ -25,7 +25,7 @@ enum VortXPlayerChromePolicy {
         switch platform {
         case .touch: return requiresContrast ? 0.75 : 0.38
         case .desktop: return requiresContrast ? 0.38 : 0.24
-        case .television: return requiresContrast ? 0.90 : 0.58
+        case .television: return requiresContrast ? 0.90 : 0
         }
     }
 
@@ -44,10 +44,6 @@ enum VortXPlayerChromePolicy {
     }
 
     static func controlVeilAlpha(crimson: Bool) -> Double { crimson ? 0.48 : 0.58 }
-
-    /// Local timing-label ink only, independent of the thinner full-player scrim. Full-white time
-    /// labels keep a conservative SDR-white contrast bound without adding a long timing-row strip.
-    static func timeLabelFillAlpha(requiresContrast: Bool) -> Double { requiresContrast ? 1 : 0.62 }
 }
 
 /// The actual large video backplate, shared by touch, desktop and TV control routes. This adds no
@@ -61,7 +57,7 @@ struct VortXPlayerBackdrop: View {
     private var requiresContrast: Bool {
         VortXPlayerChromePolicy.requiresContrast(
             reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
-            glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto))
+            glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: platform != .television && VisualEffects.reducedForAuto))
     }
 
     private var colors: [Color] {
@@ -72,9 +68,12 @@ struct VortXPlayerBackdrop: View {
     }
 
     var body: some View {
-        LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        // Auto Reduced avoids material work. It does not require a dark video overlay.
+        if platform != .television || requiresContrast {
+            LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -105,8 +104,7 @@ extension View {
     func vortxPlayerTimeLabelProtection() -> some View { modifier(VortXPlayerTimeLabelProtectionModifier()) }
 }
 
-/// Local ink capsules hug only the bare timing labels. Background expansion never participates
-/// in layout, so the timeline's dimensions, transport targets and trickplay positions do not move.
+/// Keep normal video clear between the digits. Only the contrast fallback has a backplate.
 private struct VortXPlayerTimeLabelProtectionModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -115,13 +113,19 @@ private struct VortXPlayerTimeLabelProtectionModifier: ViewModifier {
     func body(content: Content) -> some View {
         let requiresContrast = VortXPlayerChromePolicy.requiresContrast(
             reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
-            glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto))
-        content.background {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.black.opacity(VortXPlayerChromePolicy.timeLabelFillAlpha(requiresContrast: requiresContrast)))
-                .padding(.horizontal, -6).padding(.vertical, -2)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false))
+        if requiresContrast {
+            content.background {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.black)
+                    .padding(.horizontal, -6).padding(.vertical, -2)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        } else {
+            content
+                .shadow(color: .black.opacity(0.95), radius: 1)
+                .shadow(color: .black.opacity(0.80), radius: 2, y: 1)
         }
     }
 }
@@ -1192,13 +1196,58 @@ private struct VortXGlassStripModifier: ViewModifier {
     }
 }
 
-/// Opt-in chrome for profile-themed controls, separate from the neutral card/TV scrolling presets.
+#if os(iOS) || os(macOS)
+/// The sheet owns the entire surface. Do not stack a second material card on the native sheet.
+private struct VortXDialogSurface: ViewModifier {
+    @GlassDeviceTier private var tier
+
+    @ViewBuilder private var surface: some View {
+        switch tier {
+        case .solid:
+            Theme.Palette.canvas
+        case .tint:
+            VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim)
+        case .frost, .liquid:
+            Rectangle().fill(.ultraThinMaterial)
+                .overlay(VortXGlass.fill(0.36, tone: .scrim))
+        }
+    }
+
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, macOS 13.3, *) {
+            #if os(iOS)
+            switch tier {
+            case .frost, .liquid:
+                // UIKit samples the presenting scene only for a native sheet material.
+                content
+                    .background { VortXGlass.fill(0.36, tone: .scrim).ignoresSafeArea() }
+                    .presentationBackground(.ultraThinMaterial)
+            case .solid, .tint:
+                content.presentationBackground { surface }
+            }
+            #else
+            content.presentationBackground { surface }
+            #endif
+        } else {
+            content.background { surface.ignoresSafeArea() }
+        }
+    }
+}
+
+extension View {
+    func vortxDialogSurface() -> some View { modifier(VortXDialogSurface()) }
+}
+#endif
+
+/// Shared chrome for navigation, buttons and chips. Dense TV chips cap at tint to avoid per-chip blur.
 /// Liquid: scrim-tinted system glass with the accent as the selection wash (interactive on iPhone and
 /// iPad). Frost: the profile wash over frosted material. Tint: the same neutral scrim and selection wash as
 /// Liquid, without blur. Solid (Reduce Transparency, Increase Contrast, Effects Off, disabled): an opaque
 /// face with the wash and the accent edge.
 private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
     let shape: S
+    var tint: Color? = nil
+    var cap: VortXGlassTier = .liquid
     let active: Bool
     let shadow: VortXGlass.Shadow
     @ObservedObject private var theme = ThemeManager.shared
@@ -1209,7 +1258,7 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder func body(content: Content) -> some View {
         let opaque = reduceTransparency || contrast == .increased || !enabled
-        switch min(_deviceTier.tier(reduceTransparency: opaque), VortXGlassGate.roleCap(.chrome)) {
+        switch min(_deviceTier.tier(reduceTransparency: opaque), VortXGlassGate.roleCap(.chrome), cap) {
         case .liquid: liquidLayer(content)
         case .frost: framed(content.background { frostLayer }, withShadow: true)
         case .tint: framed(content.background { tintLayer }, withShadow: false)
@@ -1217,7 +1266,7 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
         }
     }
 
-    private var accent: Color { Theme.Palette.accent }
+    private var accent: Color { tint ?? Theme.Palette.accent }
 
     /// Neutral scrim at the secondary-ink floor (the tab bar's inactive labels), with the accent only as the
     /// selection wash inside the glass, under the label. Navigation stays neutral at rest (r2 OWNER-04).
@@ -1366,28 +1415,15 @@ extension View {
         background { if active { shape.fill(VortXGlass.activeTint(tint)) } }
     }
 
-    /// The ONE chip path: the neutral glass base plus a parameterized active tint. Idle = glass pill;
-    /// `selected` = glass pill + the `tint` ember composited ABOVE the glass warm fill but BELOW the label
-    /// (accent by default; a warn / amber or destructive tint is supported). Building the modifier directly
-    /// keeps the ember tint inside the ONE background subtree, so it is NOT buried under the frost + warm
-    /// fill the way a second, outer `.background` would be. No drop shadow: chips sit inline, and their
-    /// focus ring / scale ride on top from ChipButtonStyle.
+    /// Reuse the same face as the source menus. Keep custom selection colors and draw one rim.
     func vortxGlassChip(selected: Bool, tint: Color = Theme.Palette.accent) -> some View {
-        modifier(VortXGlassModifier(
-            shape: Capsule(style: .continuous),
-            fillAlpha: VortXGlass.pillFillAlpha,
-            highlightTop: 0.14,
-            shadow: .flat,
-            activeFill: selected ? tint.opacity(VortXGlass.chipSelectedAlpha) : nil,
-            // Small capsules need one edge, not Liquid Glass's ambient outer rim plus our hairline.
-            // Shape-clipped material retains the frost/selection and Reduce Transparency fallback.
-            hugsTightly: true,
-            // tvOS: ~80 filter chips scroll under the focus engine, so they take the cheap OPAQUE warm
-            // capsule (idle = surface2) instead of a live glass blur per chip; the ember selection tint
-            // (activeFill above) and ChipButtonStyle's ring / scale still ride on top. Inert on iOS / macOS.
-            opaqueTVFill: Theme.Palette.surface2,
-            ink: .primary
-        ))
+        #if os(tvOS)
+        let cap = VortXGlassTier.tint
+        #else
+        let cap = VortXGlassTier.liquid
+        #endif
+        return modifier(VortXGlassControlModifier(shape: Capsule(style: .continuous), tint: tint,
+                                                  cap: cap, active: selected, shadow: .flat))
     }
 
     /// A list-row / stream-row glass fill that renders BELOW the caller's ember focus / selection ring and

@@ -272,30 +272,11 @@ struct iOSSettingsView: View {
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 }
-                // Each section's row cards use the brand surface, not the system grouped grey (#49
-                // follow-up): `.listRowBackground` on a Section repaints all its rows. Combined with
-                // `.scrollContentBackground(.hidden)` + the canvas background below, the cards now read
-                // as warm dark surfaces with canvas showing between them, matching the rest of the app
-                // (and identical on iPadOS, which shares this view). Each section is gated by
-                // `sectionMatches`, so an empty query shows the whole tree and a query keeps only the hits.
-                if sectionMatches(.profiles) { styledSettingsSection(profilesSection) }
-                if sectionMatches(.language) { styledSettingsSection(languageSection) }
-                if sectionMatches(.account) { styledSettingsSection(accountSection) }
-                if sectionMatches(.stremioMirror) { styledSettingsSection(stremioMirrorSection) }
-                if sectionMatches(.playback) { styledSettingsSection(playbackSection) }
-                if sectionMatches(.downloads) { styledSettingsSection(downloadsSection) }
-                if sectionMatches(.notifications) { styledSettingsSection(notificationsSection) }
-                if sectionMatches(.streams) { styledSettingsSection(streamsSection) }
-                if sectionMatches(.community) { styledSettingsSection(communitySection) }
-                if sectionMatches(.server) { styledSettingsSection(serverSection) }
-                if sectionMatches(.tabBar) { styledSettingsSection(tabBarSection) }
-                if sectionMatches(.appearance) { styledSettingsSection(appearanceSection) }
-                if sectionMatches(.audioSubtitle) { styledSettingsSection(audioSubtitleSection) }
-                if sectionMatches(.subtitle) { styledSettingsSection(subtitleSection) }
-                if sectionMatches(.advanced) { styledSettingsSection(advancedSection) }
-                if sectionMatches(.backup) { styledSettingsSection(backupSection) }
-                if sectionMatches(.about) { styledSettingsSection(aboutSection) }
-                if sectionMatches(.engine) { styledSettingsSection(engineSection) }
+                // Build one section at a time. A single Form tuple of every branch can
+                // exhaust the main thread stack as SwiftUI resolves its type on iPhone.
+                ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \.self) { section in
+                    settingsSection(section)
+                }
             }
             // Grouped form style renders proper inset section cards + headers and a centered column
             // on macOS (the default macOS form style is the ugly full-width label-left layout). On the
@@ -581,7 +562,7 @@ struct iOSSettingsView: View {
                     styledSettingsSection(noSettingsMatchRow)
                 } else {
                     ForEach(macVisibleSettingsSections, id: \.title) { section in
-                        macSettingsSection(section)
+                        settingsSection(section)
                     }
                 }
             }
@@ -700,31 +681,31 @@ struct iOSSettingsView: View {
         return macSettingsCategory.sections
     }
 
-    /// Typed section routing keeps the Form's compiler work bounded and prevents the Mac presentation
-    /// from growing a second copy of any settings control or binding.
-    @ViewBuilder private func macSettingsSection(_ section: SettingsSearchSection) -> some View {
+    #endif
+
+    // Erase each individual section before joining the branches, keeping both Forms shallow.
+    private func settingsSection(_ section: SettingsSearchSection) -> AnyView {
         switch section {
-        case .profiles: styledSettingsSection(profilesSection)
-        case .language: styledSettingsSection(languageSection)
-        case .account: styledSettingsSection(accountSection)
-        case .stremioMirror: styledSettingsSection(stremioMirrorSection)
-        case .playback: styledSettingsSection(playbackSection)
-        case .downloads: styledSettingsSection(downloadsSection)
-        case .notifications: styledSettingsSection(notificationsSection)
-        case .streams: styledSettingsSection(streamsSection)
-        case .community: styledSettingsSection(communitySection)
-        case .server: styledSettingsSection(serverSection)
-        case .tabBar: styledSettingsSection(tabBarSection)
-        case .appearance: styledSettingsSection(appearanceSection)
-        case .audioSubtitle: styledSettingsSection(audioSubtitleSection)
-        case .subtitle: styledSettingsSection(subtitleSection)
-        case .advanced: styledSettingsSection(advancedSection)
-        case .backup: styledSettingsSection(backupSection)
-        case .about: styledSettingsSection(aboutSection)
-        case .engine: styledSettingsSection(engineSection)
+        case .profiles: return AnyView(styledSettingsSection(profilesSection))
+        case .language: return AnyView(styledSettingsSection(languageSection))
+        case .account: return AnyView(styledSettingsSection(accountSection))
+        case .stremioMirror: return AnyView(styledSettingsSection(stremioMirrorSection))
+        case .playback: return AnyView(styledSettingsSection(playbackSection))
+        case .downloads: return AnyView(styledSettingsSection(downloadsSection))
+        case .notifications: return AnyView(styledSettingsSection(notificationsSection))
+        case .streams: return AnyView(styledSettingsSection(streamsSection))
+        case .community: return AnyView(styledSettingsSection(communitySection))
+        case .server: return AnyView(styledSettingsSection(serverSection))
+        case .tabBar: return AnyView(styledSettingsSection(tabBarSection))
+        case .appearance: return AnyView(styledSettingsSection(appearanceSection))
+        case .audioSubtitle: return AnyView(styledSettingsSection(audioSubtitleSection))
+        case .subtitle: return AnyView(styledSettingsSection(subtitleSection))
+        case .advanced: return AnyView(styledSettingsSection(advancedSection))
+        case .backup: return AnyView(styledSettingsSection(backupSection))
+        case .about: return AnyView(styledSettingsSection(aboutSection))
+        case .engine: return AnyView(styledSettingsSection(engineSection))
         }
     }
-    #endif
 
     // MARK: Profiles
 
@@ -910,6 +891,7 @@ struct iOSSettingsView: View {
     }
 
     @ViewBuilder private var playbackSection: some View {
+        let installedExternalPlayers = discoveredPlayers ?? []
         Section {
             if PlaybackSettings.directLinksOnlyForced {
                 // This build does not bundle the torrent engine: read-only, no toggle.
@@ -1082,6 +1064,9 @@ struct iOSSettingsView: View {
             }
         } header: {
             Text("Playback")
+                .onAppear {
+                    if discoveredPlayers == nil { discoveredPlayers = ExternalPlayer.installed }
+                }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(PlaybackSettings.directLinksOnlyForced
@@ -1237,9 +1222,9 @@ struct iOSSettingsView: View {
         .background(Theme.Palette.canvas.ignoresSafeArea())
     }
 
-    /// External players present on this device, the choices the "Play in" picker offers. Evaluated once
-    /// per view build; installing a new player after launch needs a Settings re-open to appear.
-    private var installedExternalPlayers: [ExternalPlayer.Target] { ExternalPlayer.installed }
+    // Defer synchronous application lookups until Playback becomes visible.
+    // Each Settings visit shares a single result between the picker and footer.
+    @State private var discoveredPlayers: [ExternalPlayer.Target]?
 
     private var effectiveDirectLinksOnly: Bool { PlaybackSettings.directLinksOnly }
 
@@ -2034,6 +2019,7 @@ struct iOSSettingsView: View {
     @ViewBuilder private var appearanceSection: some View {
         Section {
             ContinueWatchingSettingsView()
+            WatchPartySettingsToggle()
             BrowseAmbientSettings()
             Toggle("Quick view", isOn: $quickViewEnabled)
             Text("Open compact details before entering a full title page. Applies to catalog cards across Home and Discover.")
@@ -2465,7 +2451,7 @@ struct iOSSettingsView: View {
 /// case-insensitive substring of any title or row label. Keywords are stored lowercased so matching
 /// is a plain `contains` with no per-keystroke re-casing. Kept in sync with the sections `iOSSettingsView`
 /// actually renders (the tvOS `SettingsView` keeps its own equivalent list).
-private enum SettingsSearchSection: CaseIterable {
+private enum SettingsSearchSection: CaseIterable, Hashable {
     case profiles, language, account, stremioMirror, playback, downloads, notifications, streams,
          community, server, tabBar, appearance, audioSubtitle, subtitle, advanced, backup, about, engine
 
@@ -2527,7 +2513,7 @@ private enum SettingsSearchSection: CaseIterable {
                               "paired devices", "revoke", "seek anywhere", "use a mac", "mac as engine",
                               "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["editorial home rows", "collections on home", "collections on discover",
+        case .appearance: return ["watch party", "party chat", "invitations", "editorial home rows", "collections on home", "collections on discover",
                                   "refresh collections", "streaming services", "discover & region",
                                   "combine discover", "budget & box office", "spoiler", "blur", "poster style",
                                   "theme file", "import theme",
@@ -2651,7 +2637,7 @@ private struct MacDownloadLocationSettings: View {
                     .disabled(locations.selectedFolderName == nil)
                 MacDownloadFolderButton()
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(ChipButtonStyle(profileTinted: true))
         }
         .alert("Couldn’t choose download folder", isPresented: Binding(
             get: { chooseError != nil }, set: { if !$0 { chooseError = nil } }

@@ -59,6 +59,7 @@ struct SettingsView: View {
     // Bumped when a PIN profile's shelf choice is stored. That choice lives under a per-profile key no @AppStorage
     // observes, so the row reads this to redraw with the value just stored.
     @State private var topShelfPinRevision = 0
+    @State private var topShelfRefreshStatus: String?
     @AppStorage("vortx.collections.refreshCadence") private var hubCadence = "daily"
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true
@@ -1031,6 +1032,7 @@ struct SettingsView: View {
     private var appearanceSection: some View {
         section("Appearance") {
             ContinueWatchingSettingsView()
+            WatchPartySettingsToggle()
             ThemeAccentPicker(selection: $theme.accentID).focusSection()
             ThemeBackgroundPicker(oled: $theme.oled).focusSection()
             Text("Accent recolors focus, selection, and progress across the app. OLED Black uses true black, best on AMOLED panels.")
@@ -1243,14 +1245,34 @@ struct SettingsView: View {
                 Text("This profile has a PIN, and the TV Home screen is visible without it. VortX keeps this profile off that screen unless you choose Show. Changing or removing the PIN turns this off again.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
+            Button {
+                topShelfRefreshStatus = TopShelfSnapshotWriter.refreshFromSettings()
+            } label: {
+                Label("Refresh TV Home screen", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            if let topShelfRefreshStatus {
+                Text(topShelfRefreshStatus)
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
         } else {
-            Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if Self.isLite {
+                Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            } else {
+                missingShelfExtension
+            }
         }
     }
 
     /// Whether this app ships the Top Shelf extension. VortX Lite does not, by design.
     private static let shipsTopShelf = TopShelfSnapshot.topShelfBundle(for: .main) != nil
+    private static let isLite = TopShelfSnapshot.urlScheme == "vortx-lite"
+
+    private var missingShelfExtension: some View {
+        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing and installing VortX.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+    }
 
     // MARK: Stream source preferences
 

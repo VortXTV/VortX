@@ -102,3 +102,27 @@ enum AppleManualEpisodeNavigationPolicy {
         }
     }
 }
+
+/// Per-player, non-publishing projection of the selected inventory. Swift Array
+/// equality short-circuits for unchanged storage. A replacement with the same
+/// count or IDs still invalidates on any change to order, metadata or labels.
+/// No profile, source, session or playback decision is cached here.
+final class AppleEpisodeNavigationOrder<Row: Equatable> {
+    struct Snapshot {
+        let ordered: [Row]
+        let navigation: [AppleManualEpisodeNavigationCandidate]
+        let ids: [String]
+    }
+
+    private var previous: (source: [Row], snapshot: Snapshot)?
+
+    func snapshot(_ source: [Row], sorted: ([Row]) -> [Row],
+                  candidate: (Row) -> AppleManualEpisodeNavigationCandidate) -> Snapshot {
+        if let previous, previous.source == source { return previous.snapshot }
+        let ordered = sorted(source)
+        let navigation = ordered.map(candidate)
+        let value = Snapshot(ordered: ordered, navigation: navigation, ids: navigation.map(\.id))
+        previous = (source, value)
+        return value
+    }
+}

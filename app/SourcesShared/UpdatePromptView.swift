@@ -94,7 +94,7 @@ struct UpdatePromptView: View {
                 // the invisible-text note above). Tint with `textPrimary` so the secondary action stays
                 // legible; the accent-filled "Get the update" above keeps it clearly the primary choice.
                 Button("Later") { finish() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChipButtonStyle(profileTinted: true))
                     .tint(Theme.Palette.textPrimary)
                     .foregroundStyle(Theme.Palette.textPrimary)
             }
@@ -106,11 +106,15 @@ struct UpdatePromptView: View {
         // width and let the content background bleed to the sheet edges.
         #if os(macOS)
         .frame(width: 460)
-        .background(Theme.Palette.canvas)
+        .vortxDialogSurface()
         #else
         .frame(maxWidth: maxCardWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .vortxDialogSurface()
+        #else
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        #endif
         #endif
         .tint(Theme.Palette.accent)
         .onDisappear { openRequest = nil }

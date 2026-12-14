@@ -252,7 +252,7 @@ private struct SourceBadgeChooser: View {
             .buttonStyle(ChipButtonStyle())
             .focused($focused, equals: style)
             #else
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(PrimaryActionStyle())
             #endif
         }
     }
@@ -284,7 +284,7 @@ struct SourceBadgeSettings: View {
                     }
                 }
                 #if !os(tvOS)
-                .buttonStyle(.bordered)
+                .buttonStyle(ChipButtonStyle(profileTinted: true))
                 #endif
                 let palette = selected.style == "classic" ? nil :
                     SourceBadgeColours(theme: theme, style: selected.style, tints: selected.tints)

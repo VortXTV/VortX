@@ -1,7 +1,7 @@
 import Foundation
 
 /// An audio or subtitle track exposed by libmpv's track-list. Shared by the iOS and tvOS players.
-struct MPVTrack: Identifiable {
+struct MPVTrack: Identifiable, Equatable {
     let id: Int
     let type: String
     let title: String

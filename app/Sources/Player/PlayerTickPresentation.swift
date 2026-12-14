@@ -22,3 +22,34 @@ extension AutoSkipCountdownState {
         return rendered
     }
 }
+
+/// A player-local, non-observed limiter for optional engine queries. Does not
+/// schedule work or retain media. A replacement load gets its first probe immediately.
+final class PlayerMetadataRetry<Owner: Equatable> {
+    private var audio: (owner: Owner, last: TimeInterval, delay: TimeInterval)?
+    private var deniedPreview: (owner: Owner, hdr: Bool, last: TimeInterval)?
+
+    func shouldRetryAudio(owner: Owner, now: TimeInterval) -> Bool {
+        guard now.isFinite else { return false }
+        var delay = 1.0
+        if let audio, audio.owner == owner, now >= audio.last {
+            guard now - audio.last >= audio.delay else { return false }
+            delay = min(8, audio.delay * 2)
+        }
+        audio = (owner, now, delay)
+        return true
+    }
+
+    // A newly selected track or a late language tag bypasses the fallback timer.
+    func audioTracksChanged() { audio = nil }
+
+    func shouldCheckPreview(owner: Owner, hdr: Bool, now: TimeInterval) -> Bool {
+        guard let deniedPreview, deniedPreview.owner == owner, deniedPreview.hdr == hdr,
+              now >= deniedPreview.last else { return true }
+        return now - deniedPreview.last >= 3
+    }
+
+    func previewDenied(owner: Owner, hdr: Bool, now: TimeInterval) {
+        deniedPreview = (owner, hdr, now)
+    }
+}

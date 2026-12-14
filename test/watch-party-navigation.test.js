@@ -37,7 +37,7 @@ test("TV uses a genuine gated destination after Settings and no party footer", (
 
 test("Apple TV detail and Home party actions inherit the compact glass control", () => {
     const entry = lobby.split("private var entryButton:")[1].split("var body:")[0];
-    assert.ok(/#if !os\(tvOS\)\s*\.font\(\.headline\)\s*#endif/.test(entry));
+    assert.doesNotMatch(entry, /\.font\(|\.background\(|\.bordered/, "all platforms inherit the shared chip sizing and material");
     for (const component of [entry, read("SourcesTV/HomeView").split("private struct TVHomeActions:")[1]]) {
         assert.ok(component.includes("ChipButtonStyle(selected: lobby.connected, profileTinted: true)"));
     }
@@ -80,7 +80,9 @@ test("TV descriptions use their reserved height and messages are reachable with 
     assert.ok(/\.lineLimit\(2\)\s*\.fixedSize\(horizontal: false, vertical: true\)/.test(party));
     const chat = panel.split("private struct WatchPartyChatSection:")[1].split("extension WatchPartyPanelModel")[0];
     assert.ok(chat.includes("chat.lines.last") && chat.includes("showMessages.toggle()"));
-    assert.ok(chat.includes("ForEach(chat.lines)") && chat.includes(".focusable()") && chat.includes(".focused($focusedMessage, equals: line.id)"));
+    assert.ok(chat.includes("ForEach(chat.lines.suffix(hideChat != nil && !chat.canWrite ? 3 : chat.lines.count))"));
+    assert.ok(chat.includes(".focusable(hideChat == nil)") && chat.includes(".focused($focusedMessage, equals: line.id)"));
+    assert.ok(panel.includes(".allowsHitTesting(false)"), "the three-line overlay leaves remote input with the player");
     assert.ok(chat.includes("focusedMessage == line.id"), "the focused message must be visible");
 });
 
@@ -94,4 +96,36 @@ test("wide iPad uses a single shell logo and leaves the native Search bar clear 
     assert.match(shell, /measuredTabContent\.environment\(\\\.cinemaNavigationArtworkInset, navigationHeight\)\s*\.padding\(\.top, Theme\.Space\.xs\)/);
     assert.match(phone, /struct CompactBrowseWordmark: ViewModifier \{\s*@Environment\(\\\.cinemaNavigationArtworkInset\) private var shellBarHeight\s*func body\(content: Content\) -> some View \{\s*if shellBarHeight == 0 \{ content \}/);
     assert.match(phone.split("func stremioWordmarkTitle(")[1].split(".toolbarBackground(")[0], /\.modifier\(CompactBrowseWordmark\(\)\)/);
+});
+
+test("a new room grant is required before chat controls or a sidebar can appear", () => {
+    const gate = lobby.split("private var activeChatTicket:")[1].split("func retire()")[0];
+    for (const check of ["foreground, eligible, connected, WatchPartyPreference.enabled", "model.canUseRoom",
+        "chat.mode == .on", "chat.ticket == chatTicket", "model === self.model", "model.owns(owner)",
+        "guard ticket == activeChatTicket"]) assert(gate.includes(check), check);
+    assert.match(lobby, /guard ticket != chatTicket else \{ return \}\s*chatTicket = ticket\s*chatExpanded = true/);
+    const player = read("Sources/PlayerScreen");
+    const body = player.split("private func partyChatPane(")[1].split("private var playerContent:")[0];
+    assert(body.includes("partyLobby.chatExpanded ? playerChatTicket : nil"));
+    assert(body.includes("AnyLayout(VStackLayout(") && body.includes("AnyLayout(HStackLayout("));
+    assert.equal(body.split("partyChatPane(ticket)").length - 1, 1, "keyboard changes keep the same draft editor");
+    assert.equal(body.split("PlayerLayer { playerContent }").length - 1, 1, "one video surface across rotations");
+    const remote = read("SourcesTV/TVPlayerView");
+    assert(remote.includes('if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }'));
+    assert.match(remote, /if playerChatTicket != nil \{\s*ctrlButton\(\.partyChat,/);
+    assert(remote.includes("if playerChatTicket != nil { c.append(.partyChat) }"));
+    assert(remote.includes("if selected == .partyChat { selected = fallback }"));
+    assert(remote.includes("if lastButton == .partyChat { lastButton = fallback }"));
+});
+
+test("the device switch suppresses party admission and retires pending and live sessions", () => {
+    const choice = lobby.split("enum WatchPartyPreference {")[1].split("struct WatchPartySettingsToggle:")[0];
+    assert(choice.includes('static let key = "vortx.watchParty.enabled"'));
+    assert.match(choice, /if !enabled \{\s*_ = WatchPartyPendingInvite.shared.take\(for: nil\)\s*WatchPartyLobby.shared.retire\(\)/);
+    assert(panel.includes("isBetaBuild && WatchPartyPreference.enabled && RemoteConfig.snapshot.isFeatureOn("));
+    for (const route of ["SourcesTV/SettingsView", "SourcesiOS/iOSSettingsView"])
+        assert(read(route).includes("WatchPartySettingsToggle()"), route);
+    for (const route of ["SourcesTV/TVPlayerView", "Sources/PlayerScreen"])
+        assert(read(route).includes("publisher(for: WatchPartyPreference.changed)"), route);
+    assert(read("SourcesShared/SettingsBackup").includes('"vortx.watchParty.enabled"'));
 });

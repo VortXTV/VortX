@@ -105,6 +105,8 @@ final class WatchPartyLobby: ObservableObject {
     @Published private(set) var eligible = false
     @Published private(set) var connected = false
     @Published private(set) var model: WatchPartyPanelModel?
+    @Published private(set) var chatTicket: UUID?
+    @Published private(set) var chatExpanded = true
     private var viewer: VortXWatchPartyAuthSnapshot?
     private var connection: AnyCancellable?
     private var phase: ScenePhase = .inactive
@@ -168,7 +170,33 @@ final class WatchPartyLobby: ObservableObject {
         if eligible != visible { eligible = visible }
     }
 
+    // Visibility belongs to this chat grant, independent of mute and of the player.
+    // Only a grant change (never an incoming line) can reopen a hidden sidebar.
+    private func setChatTicket(_ ticket: UUID?) {
+        guard ticket != chatTicket else { return }
+        chatTicket = ticket
+        chatExpanded = true
+    }
+
+    private var activeChatTicket: UUID? {
+        guard let chatTicket, foreground, eligible, connected, WatchPartyPreference.enabled,
+              let model, model.canUseRoom, model.preview == nil, !model.isPairingChatPhone,
+              let chat = model.visibleChat, chat.mode == .on, chat.ticket == chatTicket else { return nil }
+        return chatTicket
+    }
+
+    func playerChatTicket(for owner: UUID, model: WatchPartyPanelModel?) -> UUID? {
+        guard let model, model === self.model, model.owns(owner) else { return nil }
+        return activeChatTicket
+    }
+
+    func toggleChat(_ ticket: UUID) {
+        guard ticket == activeChatTicket else { return }
+        chatExpanded.toggle()
+    }
+
     func retire() {
+        setChatTicket(nil)
         let previous = model
         guard previous != nil else { return }
         connection = nil
@@ -200,11 +228,17 @@ final class WatchPartyLobby: ObservableObject {
             inviteAllowed: allowed, ownerGeneration: { fence.current }, ownerWillReconnect: { fence.advance() })
         viewer = auth
         model = room
+        room.onEvent = { DiagnosticsLog.log("watchparty", $0.rawValue) }
+        room.onChatTicket = { [weak self, weak room] ticket in
+            guard let self, let room, self.model === room else { return }
+            self.setChatTicket(ticket)
+        }
         room.setChatForeground(phase == .active)
         connection = room.$connected.removeDuplicates().sink { [weak self, weak room] value in
             guard let self, let room, self.model === room else { return }
             self.connected = value
             if !value {
+                self.setChatTicket(nil)
                 self.sources.reset()
                 self.revokePage?()
                 self.revokePage = nil
@@ -215,6 +249,37 @@ final class WatchPartyLobby: ObservableObject {
             self.sources.update(room)
         }
         return room
+    }
+}
+
+/// This choice belongs to this installation. It never bypasses build, server or profile policy.
+enum WatchPartyPreference {
+    static let key = "vortx.watchParty.enabled"
+    static let changed = Notification.Name("vortx.watchParty.preferenceChanged")
+    static var enabled: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+
+    @MainActor static func set(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: key)
+        if !enabled {
+            _ = WatchPartyPendingInvite.shared.take(for: nil)
+            WatchPartyLobby.shared.retire()
+        }
+        WatchPartyLobby.shared.refresh()
+        NotificationCenter.default.post(name: changed, object: nil)
+    }
+}
+
+struct WatchPartySettingsToggle: View {
+    @AppStorage(WatchPartyPreference.key) private var enabled = true
+
+    var body: some View {
+        Toggle("Watch Party", isOn: Binding(get: { enabled }, set: { WatchPartyPreference.set($0) }))
+        Text("Turning this off leaves the party on this device, hides its controls and stops invitations from opening.")
+            #if os(tvOS)
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            #else
+            .font(.caption).foregroundStyle(.secondary)
+            #endif
     }
 }
 
@@ -532,15 +597,8 @@ struct WatchPartyEntry: View {
         Button { open(announce: true) } label: {
             let choose = meta != nil && lobby.connected && lobby.model?.isHost == true
             Label(choose ? "Choose for party" : "Watch Party", systemImage: "person.2.fill")
-                #if !os(tvOS)
-                .font(.headline)
-                #endif
         }
-        #if os(macOS) || os(tvOS)
         .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
-        #else
-        .buttonStyle(ChipButtonStyle(selected: lobby.connected))
-        #endif
         .accessibilityHint("Start or join a party, or return to your room")
     }
 
@@ -586,12 +644,13 @@ struct WatchPartyEntry: View {
         #else
         .sheet(item: panelBinding) { item in
             ScrollView {
-                WatchPartyRoomPanel(model: item.room, onClose: close).padding()
+                WatchPartyRoomPanel(model: item.room, onClose: close)
             }
             #if os(macOS)
             .modifier(MacWatchPartySheet())
             #else
             .presentationDragIndicator(.visible)
+            .vortxDialogSurface()
             #endif
         }
         #endif
@@ -662,7 +721,7 @@ struct WatchPartyBrowseButton: View {
             if iconOnly {
                 button
             } else {
-                button.buttonStyle(ChipButtonStyle(selected: lobby.connected))
+                button.buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
             }
         }
     }
@@ -772,7 +831,7 @@ struct WatchPartySelectionCard: View {
             #else
             .frame(width: 78, height: 117)
             #endif
-            .background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 10))
+            .background(Theme.Palette.textPrimary.opacity(0.07)).clipShape(RoundedRectangle(cornerRadius: 10))
             .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 Text(verbatim: card.title)
@@ -798,7 +857,7 @@ struct WatchPartySelectionCard: View {
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                         #else
-                        .lineLimit(5)
+                        .lineLimit(3)
                         #endif
                 }
             }

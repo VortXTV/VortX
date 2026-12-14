@@ -390,7 +390,14 @@ enum FakeScene { case active, background }
                          "PIN success admits limited recovery diagnostics only")
             h.disappear(); h.restoreChanged(.ready)
             precondition(route.accountFiles.permits(route.accountFiles.owner!), "child cover retains original unlock")
-            h.closeToolsForTest(); h.backForTest()
+            h.openToolsForTest()
+            let replacement = h.toolsRoute!
+            precondition(route.id != replacement.id && !route.diagnostics.permitsExport)
+            precondition(!route.accountFiles.permits(route.accountFiles.owner!))
+            precondition(replacement.diagnostics.permitsExport && replacement.accountFiles.permits(replacement.accountFiles.owner!))
+            h.closeToolsForTest()
+            precondition(!replacement.diagnostics.permitsExport && !replacement.accountFiles.permits(replacement.accountFiles.owner!))
+            h.backForTest()
             precondition(!h.store.needsPicker && !h.pickerPresentation.permitsTools())
             h.stop(); passed += 1
         }
