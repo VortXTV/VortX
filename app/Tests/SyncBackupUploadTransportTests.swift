@@ -69,7 +69,7 @@ private enum CredentialScopeRegistry {
         if accountReconnectFailureCapture == capture { accountReconnectFailureCapture = nil }
     }
     func pullDocument() async -> [String: Any]? {
-        guard case .doc(let doc, _, _, _) = await pullDocVersionedResult() else { return nil }
+        guard case .doc(let doc, _, _, _, _) = await pullDocVersionedResult() else { return nil }
         return doc
     }
     func supplyBackup(_ bytes: Data, version: Int = 9, writeV2: Bool = true) {

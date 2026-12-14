@@ -70,7 +70,7 @@ if (process.argv[2] === '--extract') {
     '    private func reserveReceivedProviders(', '    private func finishReceivedProviderApply(',
     '    static func receivedProviderSettingsExclusions(', '    private func receivedProviderSettingsAreCovered(',
     '    private func settleReceivedProviders(', '    private func fileRestoreStatusOwnerIsCurrent(',
-    '    private func openSyncDocument(', '    private static func decodeDecryptedSyncDocument(', '    private static func documentVersion(',
+    '    private func openSyncDocument(', '    nonisolated private static func decodeDecryptedSyncDocument(', '    private static func documentVersion(',
     '    private func pullDocVersionedResult(', '    private func pullDocVersionedRetrying(',
     '    private func pushSyncDocAt(', '    private func commitNativePulledDocument(', '    private func applyNativeGlobals(',
     '    static func ownedAddons(', '    func syncDown(', '    private func handle(', '    private func startPoll()'];
@@ -166,7 +166,7 @@ if (process.argv[2] === '--extract') {
         let base: Int?
         switch await pullDocVersionedResult(credentialCapture: capture) {
         case .empty: base = nil
-        case .doc(_, let revision, _, _): base = revision
+        case .doc(_, let revision, _, _, _): base = revision
         case .ownerHistory, .failed, .unchanged: return false
         }
         guard isCurrent(capture), dataKey == capturedKey,

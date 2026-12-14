@@ -11,7 +11,7 @@ struct SyncMainActorBudget {
     static let targetBytes = 1_880_000
     static let runs = 5
 
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         let document = makeDocument()
         let plaintext = try JSONSerialization.data(withJSONObject: document)
         precondition((1_850_000...1_950_000).contains(plaintext.count), "the fixture is a 1.9 MB account file")
@@ -76,9 +76,73 @@ struct SyncMainActorBudget {
             print("  " + name.padding(toLength: 40, withPad: " ", startingAt: 0) + String(format: "%8.1f ms", milliseconds))
         }
         for step in steps { line(step.name, step.milliseconds) }
-        line("receive before the engine hop", receive)
+        line("serial receive reference", receive)
         line("upload before the network", upload)
         precondition(steps.allSatisfy { $0.milliseconds > 0 }, "every step was measured")
+        try await checkResponsiveness(plaintext, reference: parsed)
+    }
+
+    @MainActor private static func checkResponsiveness(_ bytes: Data, reference: [String: Any]) async throws {
+        let native = try VortxSyncSignpost.carrier(reference["nativeSync"], as: VortxJSON.self)
+        let host = try VortxSyncSignpost.carrier(reference["nativeHostPreferences"], as: VortxJSON.self)
+        let originalHost = try OwnerHistoryExactJSON.Object(bytes)["nativeHostPreferences"]
+        let reader = VortxNativeOwnerHistoryIngress.shared
+        let heartbeat = Heartbeat()
+        let ticker = Task { @MainActor in
+            while !Task.isCancelled {
+                heartbeat.sample()
+                try await Task.sleep(for: .milliseconds(8))
+            }
+        }
+        defer { ticker.cancel() }
+        var elapsed: [Double] = []
+        for _ in 0..<runs {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let read = try await reader.read(bytes) {
+                precondition(!Thread.isMainThread, "the strict parser must run off-main")
+                return try VortxProfileOverlayWitness.decodeAccountObject(json: $0)
+            }
+            elapsed.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            heartbeat.sample()
+            guard case .legacy(let document, let prepared) = read else { preconditionFailure("ordinary pull") }
+            let converted = try prepared.carriers.get()
+            precondition(document.count == reference.count && converted.native == native && converted.host == host)
+            precondition(prepared.slices.host == originalHost, "keep the authenticated spelling")
+            // Exclude the reference comparisons from the UI probe.
+            heartbeat.reset()
+        }
+        precondition(heartbeat.samples > runs, "the main actor must be available throughout a large pull")
+        print(String(format: "  background read median %.1f ms, main actor samples %d, longest interval %.1f ms",
+                     elapsed.sorted()[runs / 2], heartbeat.samples, heartbeat.maxGap))
+        for json in [#"{"nativeOwnerHistorySources":{}}"#, #"{"nativeSync":{"schemaVersion":6}}"#,
+                     #"{"nativeSync":{"ownerHistory":{"revision":9007199254740993}}}"#] {
+            let read = try await reader.read(Data(json.utf8)) { _ in preconditionFailure("no host projection") }
+            guard case .ownerHistory = read else { preconditionFailure("typed carrier") }
+        }
+        let badHost = Data(#"{"nativeHostPreferences":null}"#.utf8)
+        let invalidCarrier = try await reader.read(badHost) { try VortxProfileOverlayWitness.decodeAccountObject(json: $0) }
+        guard case .legacy(_, let prepared) = invalidCarrier, case .failure = prepared.carriers,
+              prepared.slices.host == Data("null".utf8) else { preconditionFailure("invalid carrier projected") }
+        let duplicate = Data(#"{"nativeSync":{"a":1,"a":2}}"#.utf8)
+        do {
+            _ = try await reader.read(duplicate) { _ in preconditionFailure("no projection of duplicate fields") }
+            preconditionFailure("duplicate keys")
+        } catch OwnerHistoryExactJSON.Failure.malformed {}
+        let invalid = try await reader.read(Data("{}".utf8)) { _ in throw OwnerHistoryExactJSON.Failure.missing }
+        guard case .rejected = invalid else { preconditionFailure("strict rejection") }
+    }
+
+    @MainActor private final class Heartbeat {
+        var samples = 0
+        var maxGap = 0.0
+        private var last = DispatchTime.now().uptimeNanoseconds
+        func reset() { last = DispatchTime.now().uptimeNanoseconds }
+        func sample() {
+            let now = DispatchTime.now().uptimeNanoseconds
+            maxGap = max(maxGap, Double(now - last) / 1e6)
+            samples += 1
+            last = now
+        }
     }
 
     /// A deterministic account file shaped like a long-lived one: a large engine carrier of library and

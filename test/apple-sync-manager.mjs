@@ -36,9 +36,10 @@ if (process.argv[2] === '--extract') {
     const end = singleLine ? closing : closing + 6;
     return text.slice(start, end);
   };
-  const hasCompletePull = source.includes('case doc(doc: [String: Any], version: Int, plaintext: Data, observation: UUID?)');
+  const hasCompletePull = source.includes('case doc(doc: [String: Any], version: Int, plaintext: Data, observation: UUID?');
+  const hasPreparedRead = source.includes('prepared: VortxNativeOwnerHistoryIngress.Legacy?');
   const reconnectMembers = ['accountReconnectRequired', 'clearAccountReconnectFailure', 'backupUploadReconnectRequired',
-    'finishSyncWaiters', 'recoverInitialBackupWinner']
+    'finishSyncWaiters', 'recoverInitialBackupWinner', 'activeSyncOperation']
     .filter(name => source.includes(`${name}(`));
   const activeMembers = [...members, ...(hasCompleteReceiptFeature ? [...receiptMembers, ...receiptDependencies] : []), ...reconnectMembers];
   const selected = activeMembers.flatMap(name => {
@@ -53,6 +54,9 @@ if (process.argv[2] === '--extract') {
     assert(start >= 0, `missing production method ${name}`);
     return [block(source, signatures[0][0])];
   });
+  if (source.includes('    private func awaitSyncCompletion(_ operationID: UUID) async {')) {
+    selected.push(block(source, '    private func awaitSyncCompletion(_ operationID: UUID) async {'));
+  }
   selected.push(block(source, '    private enum VersionedPull '),
     block(source, '    private enum PushOutcome '));
   const observation = xperienceInputs.observationProperty(source);
@@ -91,7 +95,11 @@ if (process.argv[2] === '--extract') {
   }
   const backup = await readFile('app/SourcesShared/SettingsBackup.swift', 'utf8');
   const backupDecoder = [exactDeclaration(backup, /^    static let formatTag = .*$/gm, 'backup format'),
-    ...['    struct Envelope:', '    enum RestoreError:', '    static func decodeDomain('].map(marker => block(backup, marker))].join('\n');
+    ...['    struct Envelope:', '    enum RestoreError:', '    static func decodeDomain('].map(marker => block(backup, marker)),
+    ...(backup.includes('static func fileDomain(') ? [
+      exactDeclaration(backup, /^    private static let profileBadgeKeys: Set<String> = \[[^\]]+\]/gm, 'badge keys'),
+      block(backup, '    static func fileDomain(')
+    ] : [])].join('\n');
   let peerSource = await readFile('app/Tests/AppleSyncManagerPeer.swift', 'utf8');
   if (!legacyPreparation.includes('let archiveCapture: VortxNativeBootstrapArchive.LegacyCapture')) {
     const currentFixture = '        let archiveCapture = try VortxNativeBootstrapArchive.captureLegacyDocument(doc)\n'
@@ -100,10 +108,11 @@ if (process.argv[2] === '--extract') {
     peerSource = peerSource.replace(currentFixture,
       '        return NativeLegacyPreparation(material: Data(), authority: nil, sourceArchive: nil)');
   }
-  if (!hasCompletePull) {
-    const currentPattern = 'if case .doc(let doc, let version, _, _) = await pullDocVersionedResult(credentialCapture: capture) {';
+  if (!hasPreparedRead) {
+    const currentPattern = 'if case .doc(let doc, let version, _, _, _) = await pullDocVersionedResult(credentialCapture: capture) {';
     assert.equal(peerSource.split(currentPattern).length, 2, 'unique fixture-only pull pattern');
-    peerSource = peerSource.replace(currentPattern, 'if case .doc(let doc, let version) = await pullDocVersionedResult(credentialCapture: capture) {');
+    peerSource = peerSource.replace(currentPattern,
+      currentPattern.replace(', _, _, _)', hasCompletePull ? ', _, _)' : ')'));
   }
   const credentialValues = await readFile('app/SourcesShared/CredentialScope.swift', 'utf8');
   const durableRead = xperienceInputs.extractDeclaration(credentialValues, 'enum CredentialDurableReadResult: Equatable, Sendable {');

@@ -1,6 +1,7 @@
 import Foundation
 import CoreFoundation
 import CryptoKit
+import os
 
 // Production KeychainFailureClosedStore and exact credential result declarations are inserted here.
 // There is no Security adapter, app, credential file, network, native engine or preferences instance.
@@ -117,7 +118,9 @@ private struct VortxAccountScope {
     var reply: (Int, [String: Any]?) = (404, nil)
     var responseETag: String?
     var whileReading: (() -> Void)?
-    static var decodedHostDocuments = 0
+    nonisolated private static let replaceDuringRead = OSAllocatedUnfairLock(initialState: false)
+    nonisolated private static let decodeCounter = OSAllocatedUnfairLock(initialState: 0)
+    static var decodedHostDocuments: Int { decodeCounter.withLock { $0 } }
     func isCurrent(_ capture: CredentialScopeRegistry.Capture) -> Bool { capture == credentialAuthority.capture() }
     static func resolveRoster(from document: [String: Any], fullOnly: Bool) -> ProfileRosterSnapshot? {
         precondition(fullOnly, "admission must never accept a lossy summary")
@@ -143,8 +146,9 @@ private struct VortxAccountScope {
     }
     // Crypto is an explicit inert aperture; pull classification and admission are unchanged source.
     func openSyncDocument(_ document: String, version: Int) -> Data? { Data(base64Encoded: document) }
-    static func decodeDecryptedSyncDocument(_ bytes: Data) throws -> [String: Any] {
-        decodedHostDocuments += 1
+    nonisolated static func decodeDecryptedSyncDocument(_ bytes: Data) throws -> [String: Any] {
+        decodeCounter.withLock { $0 += 1 }
+        if replaceDuringRead.withLock({ $0 }) { xperienceExportObservation.observe() }
         guard let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw VortxNativeError.invalidSnapshot }
         return object
     }
@@ -431,22 +435,29 @@ private struct VortxAccountScope {
         let conditional = fresh(); conditional.reply = (304, nil); conditional.responseETag = "\"7\""
         if case .unchanged(version: 7) = await conditional.pullDocVersionedResult(ifNoneMatch: 7) {} else { preconditionFailure("valid304 preserved") }
         check(Keychain.backend.writes.isEmpty, "unchanged response does not manufacture history")
+        let overlapped = fresh(); overlapped.reply = (200, ["document": encoded, "version": 1])
+        replaceDuringRead.withLock { $0 = true }
+        let superseded = await overlapped.pullDocVersionedResult()
+        replaceDuringRead.withLock { $0 = false }
+        guard case .failed(retryable: false) = superseded else { preconditionFailure("retired read accepted") }
+        check(Keychain.backend.writes.isEmpty && DiagnosticsLog.messages.last?.hasSuffix("reason=superseded") == true,
+              "a newer same-account response during decode retires the legacy read before publication")
         let good = fresh(); good.reply = (200, ["document": encoded, "version": 1])
-        if case .doc(_, 1, let plaintext, _) = await good.pullDocVersionedResult() {
+        if case .doc(_, 1, let plaintext, _, _) = await good.pullDocVersionedResult() {
             check(plaintext == Data("{}".utf8), "versioned pull carries the decrypted original bytes")
         } else { preconditionFailure("valid pull") }
         check(Keychain.confirmedString(good.slot) == .value("1"), "accepted pull requires certified receipt")
         let exact = fresh()
         let raw = Data(#"{ "unknown":9007199254740991, "negativeZero":-0.0, "nested":{"later":1e-99} }"#.utf8)
         exact.reply = (200, ["document": raw.base64EncodedString(), "version": 1])
-        if case .doc(_, 1, let plaintext, _) = await exact.pullDocVersionedResult() {
+        if case .doc(_, 1, let plaintext, _, _) = await exact.pullDocVersionedResult() {
             check(plaintext == raw, "raw numeric lexemes and whitespace survive the actual pull boundary")
         } else { preconditionFailure("valid exact pull") }
         let typed = fresh()
         let nativeRaw = Data(#"{ "nativeSync":{"schemaVersion":6,"ownerHistory":{"future":9007199254740993}}, "nativeOwnerHistorySources":{"future":-0.0} }"#.utf8)
         typed.reply = (200, ["document": nativeRaw.base64EncodedString(), "version": 1])
         let decodedBefore = decodedHostDocuments
-        if case .ownerHistory(let plaintext, 1, let observation) = await typed.pullDocVersionedResult() {
+        if case .ownerHistory(let plaintext, 1, let observation, _) = await typed.pullDocVersionedResult() {
             check(plaintext == nativeRaw && decodedHostDocuments == decodedBefore,
                 "typed source classification bypasses the host decoder and retains exact original numbers")
             try! Self.xperienceExportObservation.withCurrent(observation) {}

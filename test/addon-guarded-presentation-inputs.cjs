@@ -22,6 +22,8 @@ function exact(source, marker, receipts = [], owner = 'app/SourcesShared/CoreBri
         // In particular an unrelated one-line @MainActor method may end immediately above us.
         // Attached unsupported attributes still fail below; never strip them from the slice.
         if (line.endsWith('}')) break;
+        // A complete tvOS-only declaration before an unconditional member is also closed.
+        if (line === '#endif' && /\}\s*#endif\s*$/.test(source.slice(0, start))) break;
         if (line.includes('@')) throw Error('Unsupported comment/attribute prefix: ' + marker);
         if (line.endsWith('{') || /^import\s/.test(line)
             || /^(?:(?:private|fileprivate|static|internal|public|nonisolated)\s+)*(?:let|var)\s/.test(line)) break;

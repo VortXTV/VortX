@@ -96,7 +96,7 @@ check(occursBefore("guard cloudAuthority.isCurrent, isCurrent(capture), dataKey 
             + "version: pulled.version, observation: observation, capture: capture, cloudAuthority: cloudAuthority)")
         && nativeAcknowledgement.contains("nativeCommittedTarget = accepted.target } else { "
             + "nativeCommittedTarget = try await self.commitNativePulledDocument(pulled.doc, originalPlaintext: pulled.plaintext, "
-            + "revision: pulled.version, capture: capture, cloudAuthority: cloudAuthority)")
+            + "revision: pulled.version, read: received.preparedLegacy, capture: capture, cloudAuthority: cloudAuthority)")
         && nativeAcknowledgement.contains(") else { return false } guard cloudAuthority.isCurrent, isCurrent(capture), dataKey == capturedDataKey, "
             + "backupUploadFailure != .upgradeRequired, let committedTarget = nativeCommittedTarget else { return false }")
         && syncDown.components(separatedBy: stamp).count == 2

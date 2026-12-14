@@ -273,7 +273,8 @@ function extractRestoreAdmission() {
         !checkpointRead.includes('await promoteUnpublishedWebsiteRoster(original, capture: capture, authority: authority)')) {
         throw new Error('Fresh website roster must be confirmed before creating a native checkpoint');
     }
-    return template.replace('/* PRODUCTION_SECURE_BOUNDARY */', secure)
+    const json = extractDeclaration(captured.get('app/SourcesShared/VortxResourceBridge.swift').toString('utf8'), 'indirect enum VortxJSON:');
+    return template.replace('/* PRODUCTION_SECURE_BOUNDARY */', json + '\n' + secure)
         .replace('/* PRODUCTION_DECLARATIONS */', observation + '\n' + properties + '\n' + methods.map(item => item.bytes).join('\n\n'));
 }
 
@@ -388,7 +389,9 @@ async function main() {
     } else if (stage === 'restore') {
         capture('test/xperience-harness-inputs.cjs');
         sources = xperienceInputs.observationInputs(capture(xperienceInputs.observationInputList).toString('utf8'));
-        sources.push('app/SourcesShared/OwnerHistoryExactJSON.swift', 'app/SourcesShared/VortxNativeOwnerHistoryIngress.swift');
+        sources.push('app/SourcesShared/OwnerHistoryExactJSON.swift', 'app/SourcesShared/VortxNativeOwnerHistoryIngress.swift',
+            'app/SourcesShared/VortXSyncCrypto.swift');
+        capture('app/SourcesShared/VortxResourceBridge.swift');
         sources.push('app/SourcesShared/SyncDocumentRevisionPolicy.swift',
             'app/SourcesShared/NativeWebsiteRosterPublicationReceipt.swift', 'app/Tests/NativeWebsiteRosterPublicationReceiptTests.swift');
         ['app/SourcesShared/VortXSyncManager.swift', 'app/SourcesShared/Keychain.swift',

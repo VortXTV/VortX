@@ -1412,6 +1412,7 @@ struct TVPlayerView: View {
             // the meta_details payload while the player is up (the detail page is not on screen). Cleared in
             // onDisappear. Depth-counted so a nested mount cannot clear it early.
             core.setPlayerActive(true)
+            FullscreenPlaybackGate.shared.playerDidAppear(progressUploadHoldToken)
             // Progress-only sync uploads wait while this player plays; pause and close flush them.
             VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken)
             if let downloadedPlayback {
@@ -2353,6 +2354,7 @@ struct TVPlayerView: View {
         cancelEmptySourceRecovery()
         let integrityOwner = exitAcceptedLoadToken ?? coordinator.player?.activeLoadToken
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: integrityOwner)
+        FullscreenPlaybackGate.shared.playerDidDisappear(progressUploadHoldToken)
         core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
         VortXSyncManager.shared.releasePlaybackProgressUploads(
             owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)

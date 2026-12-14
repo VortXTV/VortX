@@ -1,4 +1,9 @@
 import Foundation
+// This fixture exercises the read fence without invoking the account codec.
+private enum VortxNativeOwnerHistoryIngress {
+    struct Slices {}
+    struct Legacy { let slices = Slices() }
+}
 private enum CredentialScopeRegistry { struct Capture: Equatable { let generation: Int } }
 @MainActor private final class Authority {
     var generation = 1

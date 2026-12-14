@@ -16,7 +16,7 @@ function extract(root,directory,f1Baseline=false){
   assert.equal(s.slice(a,a+t.length),t);declarations.push({source:p,anchor,end,sha256:hash(t),declarationTransformations:[]});return t+'\n';}
  function output(name,t){fs.writeFileSync(path.join(directory,name),t,{flag:'wx'});compilerInputs.push(path.join(directory,name));generated.push({name,sha256:hash(t)});}
  const S='app/SourcesShared/',M=S+'VortXSyncManager.swift',R=S+'VortxAccountFileRestore.swift';
- const wholeFiles=['VortXSyncCrypto.swift','OwnerHistoryExactJSON.swift','SyncDocumentRevisionPolicy.swift','VortxAccountFileRestoreJournal.swift','XperienceExportObservation.swift'].map(x=>S+x);
+ const wholeFiles=['VortXSyncCrypto.swift','OwnerHistoryExactJSON.swift','VortxNativeOwnerHistoryIngress.swift','SyncDocumentRevisionPolicy.swift','VortxAccountFileRestoreJournal.swift','XperienceExportObservation.swift'].map(x=>S+x);
  const frozenExternalInputs={};
  // Sole baseline override: exact immutable V1 journal, never an arbitrary file/ref or body rewrite.
  const baselineJournal='/Users/daksh/VortXTV/_recovery/backup-repair-20261103/restore-local-adoption-proposal/afterimages/app/SourcesShared/VortxAccountFileRestoreJournal.swift';
