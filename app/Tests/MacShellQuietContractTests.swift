@@ -160,8 +160,10 @@ private func glassContracts(player: String, glass: String, theme: String) throws
                 "macOS player controls keep the tinted clear glass without the interactive variant")
     let system = try region(glass, from: "static func liquidGlass<", to: "\n    }\n")
     let macSystem = try region(system, from: "#if os(macOS)", to: "#else")
-    try require(macSystem.contains(".glassEffect(.regular.tint(glassTint), in: shape)") && !macSystem.contains(".interactive()"),
-                "macOS tinted chrome glass is non-interactive")
+    try require(macSystem.contains(".glassEffect(.clear.tint(glassTint), in: shape)")
+                    && macSystem.contains(".shadow(color: .black.opacity(0.20), radius: 8, y: 4)")
+                    && !macSystem.contains(".interactive()"),
+                "macOS controls use clear tinted glass with a light shadow and no pointer tracking")
     try require(!glass.contains("static func blurLayer"), "the tier gate is the only route to the system glass")
     let chrome = try region(theme, from: "struct GlassChromeModifier<", to: "\n}\n")
     // Glass chrome takes the shared helper (non-interactive on macOS like tvOS, checked above) with a scrim

@@ -152,6 +152,7 @@ struct PlayerScreen {
     }
     let partyLobby = TestPartyLobby()
     var playerChatTicket: Int?
+    func playerChatTicket(eligible: @autoclosure () -> Bool) -> Int? { eligible() ? playerChatTicket : nil }
     func noteInteraction() { effects.events.append("interaction") }
     var currentWatchPartyContext: WatchPartyApplyContext? = nil
     func beginWatchParty() { effects.events.append("watchParty") }
@@ -395,9 +396,26 @@ enum PlayerBottomBarConstructionProbe {
         precondition(!screen.touchOptionsActions.contains { ["restart", "editor"].contains($0.id) })
         screen.isLive = false
         screen.showSkipDBEdit = false
-        for width: CGFloat in [320, 390, 844, 1_024] {
+        screen.currentWatchPartyContext = WatchPartyApplyContext()
+        screen.playerChatTicket = 3
+        for width: CGFloat in [300, 320, 375, 390, 440, 568, 844, 1_024] {
             host(ProbeTouchChrome(screen: screen), width: width, height: width > 500 ? 390 : 700)
         }
+        #if os(iOS)
+        for width: CGFloat in [.nan, .infinity, -.infinity, -1, 0] {
+            precondition(PlayerTransportToolbar.inlineCount(width: width, count: 9) == 0)
+        }
+        precondition(PlayerTransportToolbar.inlineCount(width: .greatestFiniteMagnitude, count: 9) == 9)
+        for width: CGFloat in [236, 268, 288, 343, 358, 393, 408, 443, 444, 812] {
+            for count in 1...9 {
+                let shown = PlayerTransportToolbar.inlineCount(width: width, count: count)
+                let slots = shown + (shown < count ? 1 : 0)
+                precondition(shown >= min(2, count) && shown <= count)
+                precondition(CGFloat(slots * 44 + (slots - 1) * 6) <= width)
+                precondition(shown == count || CGFloat((slots + 1) * 44 + slots * 6) > width)
+            }
+        }
+        #endif
         host(ProbeTouchChrome.options(screen: screen), width: 300, height: 380)
     }
 
@@ -414,6 +432,9 @@ enum PlayerBottomBarConstructionProbe {
         precondition(joined.bottomTransportToolbar.partyChat?.title == "Hide chat")
         joined.bottomTransportToolbar.partyChat?.action()
         precondition(!joined.partyLobby.chatExpanded && joined.effects.events == ["interaction", "interaction"])
+        joined.currentWatchPartyContext = nil
+        let expired = joined.bottomTransportToolbar
+        precondition(expired.watchParty == nil && expired.partyChat == nil)
         let buttons = [toolbar.speed, toolbar.subtitles, toolbar.audio!, toolbar.aspect, toolbar.quality!,
                        toolbar.sources!, toolbar.episodes!, toolbar.chapters!, toolbar.grab, toolbar.sleep]
         precondition(buttons.map(\.title) == ["Speed", "Subtitles", "Audio", "Aspect", "Quality", "Sources", "Episodes", "Chapters", "Grab", "Sleep"])
@@ -470,7 +491,10 @@ struct ProbeTouchChrome: View {
                         PlaybackMetadataPill(id: "range", text: "HDR", systemImage: "sun.max", accessibilityLabel: "HDR"),
                         PlaybackMetadataPill(id: "audio", text: "EAC3 6ch", systemImage: "speaker.wave.3", accessibilityLabel: "EAC3 six channels")],
                     close: PlayerTouchIconButton(icon: "chevron.down", label: "Close player", action: {}),
-                    pictureInPicture: { AnyView(PlayerTouchIconButton(icon: "pip.enter", label: "Picture in Picture", action: {})) },
+                    pictureInPicture: { AnyView(HStack(spacing: 4) {
+                        PlayerTouchIconButton(icon: "tv", label: "Cast", action: {})
+                        PlayerTouchIconButton(icon: "pip.enter", label: "Picture in Picture", action: {})
+                    }) },
                     aspect: PlayerTouchAspectButton(mode: "original", toggle: {}, select: { _ in }),
                     fullscreen: PlayerTouchIconButton(icon: "arrow.up.left.and.arrow.down.right", label: "Fullscreen", action: {}),
                     options: PlayerTouchOptionsButton(presented: .constant(false),
@@ -505,7 +529,9 @@ final class PlayerBottomBarProbeDelegate: NSObject, UIApplicationDelegate {
             if !visualOnly { PlayerBottomBarConstructionProbe.run() }
             if ProcessInfo.processInfo.environment["PLAYER_PROBE_SCREENSHOT"] == "1" {
                 UserDefaults.standard.set("wave", forKey: SeekBarStyle.storageKey)
-                let screen = PlayerScreen()
+                var screen = PlayerScreen()
+                screen.currentWatchPartyContext = WatchPartyApplyContext()
+                screen.playerChatTicket = 3
                 screen.timePosClock.position = 900
                 PlayerBottomBarConstructionProbe.host(ProbeTouchChrome(screen: screen),
                     width: UIScreen.main.bounds.width, height: UIScreen.main.bounds.height)

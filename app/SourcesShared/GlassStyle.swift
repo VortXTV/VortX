@@ -410,19 +410,17 @@ enum VortXGlass {
 
     // MARK: The system glass (Liquid tier only)
 
-    /// The Liquid tier: Apple's system glass applied to the CONTENT itself, so the system owns the blur,
-    /// the lensing, the rim and the shadow, and the content keeps its own vibrancy. VortX adds nothing on
-    /// top: no fill, sheen, stroke, compositing group or shadow, which would double what the glass draws.
-    /// The appearance is forced dark on every host so the glass never turns light under a light system
-    /// appearance. macOS and tvOS keep the non-interactive variant: pointer tracking ran a per-frame
-    /// main-thread interaction update per control on macOS, and tvOS is driven by the remote.
+    /// Native glass owns the lens and rim. Mac controls use the clear material with one soft
+    /// shadow here, so bars, pills and individual buttons get the same lift. Avoid pointer
+    /// tracking on Mac and TV during playback.
     @MainActor @ViewBuilder
     static func liquidGlass<Content: View, S: Shape>(_ content: Content, in shape: S, glassTint: Color,
                                                      interactive: Bool = false) -> some View {
         if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) {
             #if os(macOS)
-            content.glassEffect(.regular.tint(glassTint), in: shape)
+            content.glassEffect(.clear.tint(glassTint), in: shape)
                 .environment(\.colorScheme, .dark)
+                .shadow(color: .black.opacity(0.20), radius: 8, y: 4)
             #else
             if interactive {
                 #if os(tvOS)

@@ -711,39 +711,31 @@ private struct PlayerControlButton: View {
 
     var body: some View {
         Button(action: action) {
+            #if os(iOS)
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .playerControlSurface(in: Circle(), active: active)
+                .contentShape(Rectangle())
+            #else
             HStack(spacing: 7) {
                 #if os(macOS)
                 Image(systemName: icon).font(.system(size: 17, weight: .semibold))
+                Text(title).font(.system(size: 16, weight: .medium))
                 #else
                 Image(systemName: icon).font(.system(size: 15, weight: .semibold))
-                #endif
-                // #135: force a single line + allow the font to shrink instead of wrapping mid-word
-                // ("Spee d", "Subti tles") on the narrower iOS control-row width; macOS/tvOS already
-                // fit at full size so minimumScaleFactor is a no-op there.
-                #if os(macOS)
-                Text(title)
-                    .font(.system(size: 16, weight: .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                #else
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    #if !os(iOS)
-                    .minimumScaleFactor(0.75)
-                    #endif
+                Text(title).font(.subheadline.weight(.medium))
                 #endif
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
             .padding(.horizontal, 12).padding(.vertical, 7)
             .frame(minHeight: 44)
-            #if os(iOS)
-            .fixedSize(horizontal: true, vertical: false)
-            #endif
             .playerControlSurface(in: RoundedRectangle(cornerRadius: 11, style: .continuous), active: active)
+            #endif
         }
-        // A player toolbar button must not inherit AppKit's rounded-rectangle Button chrome around the
-        // label. Its own Capsule/RoundedRectangle is the complete visual and hit surface.
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 }
 
@@ -781,23 +773,49 @@ private struct PlayerTransportToolbar: View {
     let grab: PlayerControlButton
     let sleep: PlayerControlButton
 
+    #if os(iOS)
+    // Size the row against the actual video pane, which can shrink when chat opens.
+    // Reserve a whole slot for More only if an action would otherwise be clipped.
+    static func inlineCount(width: CGFloat, count: Int) -> Int {
+        guard width.isFinite, width > 0, count > 0 else { return 0 }
+        if width >= CGFloat(count) * 50 - 6 { return count }
+        let slots = max(1, Int((width + 6) / 50))
+        return slots - 1
+    }
+
+    private var touchButtons: [PlayerControlButton] {
+        [watchParty, partyChat, subtitles, audio, speed, sources, episodes, quality, chapters].compactMap { $0 }
+    }
+    #endif
+
     var body: some View {
         #if os(iOS)
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if let watchParty { watchParty }
-                if let partyChat { partyChat }
-                subtitles
-                if let audio { audio }
-                speed
-                if let sources { sources }
-                if let episodes { episodes }
-                if let quality { quality }
-                if let chapters { chapters }
+        GeometryReader { bounds in
+            let controls = touchButtons
+            let inline = Self.inlineCount(width: bounds.size.width, count: controls.count)
+            HStack(spacing: 6) {
+                ForEach(controls.prefix(inline), id: \.icon) { button in
+                    button
+                }
+                if inline < controls.count {
+                    Menu {
+                        ForEach(controls.dropFirst(inline), id: \.icon) { button in
+                            Button(action: button.action) { Label(button.title, systemImage: button.icon) }
+                        }
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 44, height: 44)
+                            .playerControlSurface(in: Circle())
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("More playback controls")
+                }
             }
+            .frame(maxWidth: .infinity)
         }
-        .accessibilityLabel("Playback controls")
-        .accessibilityHint("Scroll for more playback controls")
+        .frame(height: 44)
         #else
         ViewThatFits(in: .horizontal) {
             desktopButtons
@@ -1867,12 +1885,10 @@ private struct PlayerTouchAspectButton: View {
 
     var body: some View {
         Button(action: toggle) {
-            HStack(spacing: 5) {
-                Image(systemName: "aspectratio")
-                Text(title).font(.caption.weight(.semibold))
-            }
-            .padding(.horizontal, 10).frame(height: 44)
-            .playerControlSurface(in: Capsule(), active: mode != "original")
+            Image(systemName: "aspectratio")
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .playerControlSurface(in: Circle(), active: mode != "original")
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Video size: \(title)")
@@ -1965,14 +1981,18 @@ private struct PlayerTouchHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                close
-                Spacer(minLength: 0)
-                pictureInPicture()
-                aspect
-                fullscreen
-                options
+            GeometryReader { bounds in
+                HStack(spacing: bounds.size.width < 300 ? 4 : 6) {
+                    close
+                    Spacer(minLength: 0)
+                    pictureInPicture()
+                    // The options menu also offers all aspect modes in a narrow chat split.
+                    if bounds.size.width >= 288 { aspect }
+                    fullscreen
+                    options
+                }
             }
+            .frame(height: 44)
             if !title.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.headline.weight(.semibold)).lineLimit(1)
@@ -3225,10 +3245,10 @@ struct PlayerScreen: View {
         }
     }
 
-    private var playerChatTicket: UUID? {
+    private func playerChatTicket(eligible: @autoclosure () -> Bool) -> UUID? {
         guard partyLobby.chatTicket != nil, !showWatchParty, !isLocked, !stillWatchingPrompt,
               !playbackExited, !loadFailed, !castOwnsPlayback, watchPartyScenePhase == .active,
-              currentWatchPartyContext != nil else { return nil }
+              eligible() else { return nil }
         return partyLobby.playerChatTicket(for: watchPartyOwnerGeneration, model: watchPartyPanelModel)
     }
 
@@ -3246,9 +3266,10 @@ struct PlayerScreen: View {
         // The keyboard can change the aspect ratio on iPad. Switch the layout
         // in place so the player, focused editor and draft keep their identity.
         GeometryReader { viewport in
-            let ticket = partyLobby.chatExpanded ? playerChatTicket : nil
+            let ticket = partyLobby.chatExpanded ? playerChatTicket(eligible: currentWatchPartyContext != nil) : nil
             let size = viewport.size
-            let stacked = size.width < 520 || size.width < size.height || (size.width < 620 && size.height >= 360)
+            // Leave at least 300 points beside the 268-point chat for all five transport buttons.
+            let stacked = size.width < 568 || size.width < size.height || (size.width < 620 && size.height >= 360)
             let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
             layout {
                 PlayerLayer { playerContent }
@@ -11134,7 +11155,7 @@ struct PlayerScreen: View {
             title: curTitle, metadataPills: metadataPills,
             close: PlayerTouchIconButton(icon: "chevron.down", label: "Close player") { leavePlayback() },
             pictureInPicture: {
-                AnyView(HStack(spacing: 8) {
+                AnyView(HStack(spacing: 4) {
                     #if !CINEMA_UI_SMOKE_RENDERER
                     GoogleCastActionButton(enabled: true, action: beginGoogleCast).frame(width: 44, height: 44)
                     #endif
@@ -11774,6 +11795,9 @@ struct PlayerScreen: View {
 
     private var bottomTransportToolbar: PlayerTransportToolbar {
         let sourceGroups = currentSourceGroups
+        // Capture current playback and account ownership only once per toolbar update.
+        let partyAvailable = currentWatchPartyContext != nil
+        let chatTicket = playerChatTicket(eligible: partyAvailable)
         return PlayerTransportToolbar(
             speed: controlButton("speedometer", speed == 1.0 ? "Speed" : speedLabel(speed), active: speed != 1.0) { openPanel(.speed) },
             subtitles: controlButton("captions.bubble", "Subtitles") { openPanel(.subtitles) },
@@ -11783,9 +11807,9 @@ struct PlayerScreen: View {
             sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { playableURL(for: $0) != nil }) ? controlButton("rectangle.stack", "Sources") { openPanel(.sources) } : nil,
             episodes: isEpisodePlaybackContext ? controlButton("list.bullet", "Episodes") { openPanel(.episodes) } : nil,
             chapters: hasChapters ? controlButton("list.bullet.below.rectangle", "Chapters") { openPanel(.chapters) } : nil,
-            watchParty: currentWatchPartyContext == nil
+            watchParty: !partyAvailable
                 ? nil : controlButton("person.2.fill", "Watch Party") { beginWatchParty() },
-            partyChat: playerChatTicket.map { ticket in
+            partyChat: chatTicket.map { ticket in
                 controlButton("bubble.left.and.bubble.right", partyLobby.chatExpanded ? "Hide chat" : "Show chat",
                               active: partyLobby.chatExpanded) {
                     partyLobby.toggleChat(ticket)

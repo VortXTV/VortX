@@ -106,7 +106,10 @@ test("a new room grant is required before chat controls or a sidebar can appear"
     assert.match(lobby, /guard ticket != chatTicket else \{ return \}\s*chatTicket = ticket\s*chatExpanded = true/);
     const player = read("Sources/PlayerScreen");
     const body = player.split("private func partyChatPane(")[1].split("private var playerContent:")[0];
-    assert(body.includes("partyLobby.chatExpanded ? playerChatTicket : nil"));
+    assert(body.includes("partyLobby.chatExpanded ? playerChatTicket(eligible: currentWatchPartyContext != nil) : nil"));
+    assert.match(player, /private func playerChatTicket\(eligible: @autoclosure \(\) -> Bool\)[^{]+\{\s*guard partyLobby\.chatTicket != nil,[^{}]*eligible\(\) else/);
+    assert.match(player, /let partyAvailable = currentWatchPartyContext != nil\s*let chatTicket = playerChatTicket\(eligible: partyAvailable\)/);
+    assert(body.includes("size.width < 568"), "reserve 300 points for transport beside a 268 point chat");
     assert(body.includes("AnyLayout(VStackLayout(") && body.includes("AnyLayout(HStackLayout("));
     assert.equal(body.split("partyChatPane(ticket)").length - 1, 1, "keyboard changes keep the same draft editor");
     assert.equal(body.split("PlayerLayer { playerContent }").length - 1, 1, "one video surface across rotations");

@@ -1086,34 +1086,33 @@ struct RootTabView: View {
         UITabBar.appearance().scrollEdgeAppearance = appearance
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             for window in scene.windows {
-                retintTabBars(under: window.rootViewController, with: appearance, customShadow: tier == .frost || tier == .tint)
+                retintTabBars(under: window.rootViewController, with: appearance, tier: tier)
             }
         }
     }
 
     private func retintTabBars(under controller: UIViewController?, with appearance: UITabBarAppearance,
-                               customShadow: Bool) {
+                               tier: VortXGlassTier) {
         guard let controller else { return }
         if let tabs = controller as? UITabBarController {
             tabs.tabBar.standardAppearance = appearance
             tabs.tabBar.scrollEdgeAppearance = appearance
-            applyTabBarShadow(to: tabs.tabBar, customShadow: customShadow)
+            applyTabBarShadow(to: tabs.tabBar, tier: tier)
             tabs.tabBar.setNeedsLayout()
         }
-        controller.children.forEach { retintTabBars(under: $0, with: appearance, customShadow: customShadow) }
-        retintTabBars(under: controller.presentedViewController, with: appearance, customShadow: customShadow)
+        controller.children.forEach { retintTabBars(under: $0, with: appearance, tier: tier) }
+        retintTabBars(under: controller.presentedViewController, with: appearance, tier: tier)
     }
 
-    /// Only the fallback treatments need an additional shadow.
-    private func applyTabBarShadow(to tabBar: UITabBar, customShadow: Bool) {
-        guard customShadow else {
+    /// Keep the system glass clear and give the floating menu a light shadow underneath.
+    private func applyTabBarShadow(to tabBar: UITabBar, tier: VortXGlassTier) {
+        guard tier != .solid else {
             tabBar.layer.shadowOpacity = 0
             return
         }
-        let shadow = VortXGlass.Shadow.bar
+        let shadow = tier == .liquid ? VortXGlass.Shadow.pill : VortXGlass.Shadow.bar
         tabBar.layer.shadowColor = UIColor(shadow.color).cgColor
-        // The alpha is already carried by the token's colour, so the layer's own opacity stays at full.
-        tabBar.layer.shadowOpacity = 1
+        tabBar.layer.shadowOpacity = tier == .liquid ? 0.45 : 1
         tabBar.layer.shadowRadius = shadow.radius
         tabBar.layer.shadowOffset = CGSize(width: shadow.x, height: shadow.y)
         tabBar.clipsToBounds = false
