@@ -697,7 +697,7 @@ struct RootTabView: View {
     let launchReady: Bool
 
     @Environment(\.scenePhase) private var scenePhase
-    @GlassEligibility private var glassEnabled
+    @GlassDeviceTier private var tabBarTier
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var updates = UpdateChecker.shared
@@ -926,6 +926,7 @@ struct RootTabView: View {
         .onChange(of: launchReady) { _, _ in presentUpdateIfReady() }
         .onChange(of: showsPartyTab) { _, visible in
             if !visible, selection == 7 { selection = 0 }
+            applyTabBarAccent()
         }
         .onChange(of: updates.available?.key) { _, _ in presentUpdateIfReady() }
         // A tvOS shell commonly stays mounted across background/foreground, so onAppear cannot be the only
@@ -963,7 +964,7 @@ struct RootTabView: View {
         // The mounted native bar does not rebuild with SwiftUI material changes. Refresh only its
         // appearance when glass, Performance Auto or system transparency changes effective eligibility.
         // This does not change selection/reset tokens or capture account/profile/theme preferences.
-        .onChange(of: glassEnabled) { _, _ in applyTabBarAccent() }
+        .onChange(of: tabBarTier) { _, _ in applyTabBarAccent() }
         // The active profile owns the theme: mirror Settings changes into it so they survive a switch.
         .onChange(of: theme.accentID) { applyTabBarAccent(); ProfileStore.shared.captureTheme() }
         .onChange(of: theme.oled) { applyTabBarAccent(); ProfileStore.shared.captureTheme() }
@@ -1050,38 +1051,32 @@ struct RootTabView: View {
     }
 
     private func applyTabBarAccent() {
-        // One observation drives both the background and every live bar's shadow in this pass.
-        let useGlass = glassEnabled
+        let tier = tabBarTier
         let item = UITabBarItemAppearance()
-        item.normal.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.textSecondary)]
-        item.normal.iconColor = UIColor(Theme.Palette.textSecondary)
+        let normalInk = tier == .liquid ? UIColor.white : UIColor(Theme.Palette.textSecondary)
+        item.normal.titleTextAttributes = [.foregroundColor: normalInk]
+        item.normal.iconColor = normalInk
         item.selected.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
         item.selected.iconColor = UIColor(Theme.Palette.onAccent)
         item.focused.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
         item.focused.iconColor = UIColor(Theme.Palette.onAccent)
         let appearance = UITabBarAppearance()
-        // Warm liquid-glass top nav (redesign Phase A): keep the system's blurred bar and give it the REAL
-        // VortX glass treatment, so the tvOS top nav reads as VortX glass and matches the Mac / iOS chrome.
-        // When glass is ineligible, stand down to an opaque warm surface for legibility. RE-SKIN ONLY: this
-        // changes the bar's BACKGROUND appearance; the native TabView, its focus engine, tab tags/order, and
-        // the ember selection indicator below are all untouched.
-        //
-        // This used to be `backgroundColor = fillUIColor(barFillAlpha)`, which was a colour WASH and nothing
-        // else: no top highlight, no shadow, and no visible surface either. The wash painted the bar with the
-        // fixed near-black SCRIM tone, but this bar floats over the app's OWN dark chrome, so the scrim
-        // dragged it toward the canvas it was already sitting on instead of raising it. Measured on Apple TV
-        // 4K: the bar rendered at a 1.002:1 contrast ratio against the canvas, i.e. the app's highest chrome
-        // was invisible, while an inline settings card behind it read at 1.102:1. The bar now takes the `.lift`
-        // tone AND its 1px lit top edge via `tabBarBackgroundImage()` (drawn, because a native bar cannot host
-        // a SwiftUI material), over the system blur that `configureWithDefaultBackground` supplies, so content
-        // scrolling behind the bar is still sampled. The drop shadow is applied per-bar in `retintTabBars`,
-        // where the real `UITabBar` layer is in hand.
-        if !useGlass {
+        // tvOS 26 draws glass underneath UITabBarAppearance. Even the default UIKit
+        // background adds a second dark material over the floating tab bar.
+        switch tier {
+        case .liquid:
+            appearance.backgroundColor = nil
+            appearance.backgroundEffect = nil
+            appearance.backgroundImage = nil
+        case .frost:
+            appearance.configureWithDefaultBackground()
+            appearance.backgroundEffect = UIBlurEffect(style: .dark)
+        case .tint:
+            appearance.configureWithTransparentBackground()
+            appearance.backgroundColor = UIColor(VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim))
+        case .solid:
             appearance.configureWithOpaqueBackground()
             appearance.backgroundColor = UIColor(Theme.Palette.surface1)
-        } else {
-            appearance.configureWithDefaultBackground()
-            appearance.backgroundImage = VortXGlass.tabBarBackgroundImage()
         }
         appearance.selectionIndicatorTintColor = UIColor(Theme.Palette.accent)
         appearance.inlineLayoutAppearance = item
@@ -1091,39 +1086,27 @@ struct RootTabView: View {
         UITabBar.appearance().scrollEdgeAppearance = appearance
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             for window in scene.windows {
-                retintTabBars(under: window.rootViewController, with: appearance, glassEnabled: useGlass)
+                retintTabBars(under: window.rootViewController, with: appearance, customShadow: tier == .frost || tier == .tint)
             }
         }
     }
 
     private func retintTabBars(under controller: UIViewController?, with appearance: UITabBarAppearance,
-                               glassEnabled: Bool) {
+                               customShadow: Bool) {
         guard let controller else { return }
         if let tabs = controller as? UITabBarController {
             tabs.tabBar.standardAppearance = appearance
             tabs.tabBar.scrollEdgeAppearance = appearance
-            applyTabBarShadow(to: tabs.tabBar, glassEnabled: glassEnabled)
+            applyTabBarShadow(to: tabs.tabBar, customShadow: customShadow)
             tabs.tabBar.setNeedsLayout()
         }
-        controller.children.forEach { retintTabBars(under: $0, with: appearance, glassEnabled: glassEnabled) }
-        retintTabBars(under: controller.presentedViewController, with: appearance, glassEnabled: glassEnabled)
+        controller.children.forEach { retintTabBars(under: $0, with: appearance, customShadow: customShadow) }
+        retintTabBars(under: controller.presentedViewController, with: appearance, customShadow: customShadow)
     }
 
-    /// Float the tvOS tab bar on the SAME drop shadow every other VortX glass surface casts.
-    ///
-    /// `UITabBarAppearance` has no drop-shadow knob at all (`shadowColor` / `shadowImage` are the 1px
-    /// separator line, not an elevation shadow), which is why the bar had none: a `UIBarAppearance` simply
-    /// cannot express one. The real `UITabBar` view is reachable here though, so the shadow goes on its
-    /// layer, reading its geometry straight from `VortXGlass.Shadow.bar` (the token the SwiftUI floating bar
-    /// / nav pill already uses) so the two stay in lockstep from ONE definition rather than drifting apart.
-    ///
-    /// `shadowPath` is deliberately left nil: Core Animation then derives the shadow from the layer's
-    /// composited alpha, which means it follows the bar's actual ROUNDED floating platter instead of the
-    /// square bounds a hand-built path would give. One bar, once per appearance pass, so the cost of the
-    /// alpha-derived shadow is irrelevant here. Skipped whenever glass is ineligible, where the bar stands down
-    /// to a flat opaque surface and a float shadow would be off-message.
-    private func applyTabBarShadow(to tabBar: UITabBar, glassEnabled: Bool) {
-        guard glassEnabled else {
+    /// Only the fallback treatments need an additional shadow.
+    private func applyTabBarShadow(to tabBar: UITabBar, customShadow: Bool) {
+        guard customShadow else {
             tabBar.layer.shadowOpacity = 0
             return
         }

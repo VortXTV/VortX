@@ -460,44 +460,6 @@ enum VortXGlass {
     #endif
 
     #if os(tvOS)
-    // MARK: The tvOS floating tab bar's glass
-
-    /// The tvOS tab bar's VortX glass background, as a resizable `UIImage` for `UITabBarAppearance`.
-    ///
-    /// This is the answer to the old "the tvOS tab bar cannot host a SwiftUI material" note: true, it
-    /// cannot, but `UIBarAppearance` composites `backgroundEffect` (the system blur) -> `backgroundImage`,
-    /// so DRAWING the VortX treatment and handing it over as the background image puts the real design
-    /// language on the native bar. The blur underneath is kept, so content scrolling behind the bar is
-    /// still sampled; this image supplies the two parts the system blur has no concept of: the VortX glass
-    /// veil and its 1px lit top edge (`highlight()`'s white-at-.14 top stop, the same value the SwiftUI
-    /// `strokeBorder` uses). The image is a 1pt-wide column stretched across the bar, so the fill stays flat
-    /// and only the top cap is preserved, which keeps the highlight exactly 1pt at the top edge no matter
-    /// how wide or tall the bar is laid out.
-    ///
-    /// The bar is `.lift`, not `.scrim`, and that is the whole reason it was invisible. It floats over the
-    /// app's OWN dark chrome, so its job is to read as a RAISED plane, not to hold media back. It used to be
-    /// painted with the fixed near-black scrim (via `backgroundColor = fillUIColor(barFillAlpha)`), which
-    /// dragged the bar TOWARD the canvas it was already sitting on. Measured on Apple TV 4K (tvOS 26.5)
-    /// before the fix: bar rgb(21,18,17) against canvas rgb(22,18,14), a contrast ratio of 1.002:1 and a
-    /// luminance delta of -0.21, i.e. the app's highest chrome rendered a hair DARKER than its background,
-    /// while an inline settings card behind it read at 1.102:1. The only reason the bar had any outline was
-    /// the system's own 1px edge (rgb(28,24,20), luminance +6.0): an edge ~30x more visible than the surface
-    /// it encloses is exactly the reported "barely there", and it was a direction error, not a weak number.
-    @MainActor static func tabBarBackgroundImage() -> UIImage {
-        let highlightTop = 0.14
-        let size = CGSize(width: 1, height: 4)
-        let image = UIGraphicsImageRenderer(size: size).image { ctx in
-            UIColor(fill(barFillAlpha, tone: .lift)).setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            UIColor(white: 1, alpha: highlightTop).setFill()
-            ctx.fill(CGRect(x: 0, y: 0, width: size.width, height: 1))
-        }
-        // Preserve the top 2pt (the highlight plus a pixel of fill under it) and stretch the single middle
-        // row; the fill is flat, so stretching it is lossless.
-        return image.resizableImage(withCapInsets: UIEdgeInsets(top: 2, left: 0, bottom: 1, right: 0),
-                                    resizingMode: .stretch)
-    }
-
     /// Stand the tvOS system text-field chrome DOWN so VortX's own field surface is the one that renders.
     ///
     /// On tvOS a SwiftUI `TextField` is backed by a `UITextField` that paints an OPAQUE near-white

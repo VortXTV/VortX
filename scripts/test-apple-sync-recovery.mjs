@@ -118,9 +118,14 @@ assert(nag.includes('let outcome = await sync.pushThisDeviceForSyncNow()') && na
 // The inline seeding Sync now buttons have no status text, but they still take the manual path.
 for (const file of ['app/SourcesiOS/iOSSettingsView.swift', 'app/SourcesTV/SettingsView.swift']) {
   const view = readFileSync(file, 'utf8');
-  const kick = '// Signed in but the first round-trip has not landed yet: offer the manual kick.';
-  assert.equal(view.split(kick).length, 2, `${file} has one inline seeding Sync now button`);
-  const button = view.slice(view.indexOf(kick), view.indexOf('Label("Sync now"', view.indexOf(kick)));
+  const section = method(view, 'private var backupSection: some View {');
+  const status = method(view, '@ViewBuilder private var backupStatus: some View {');
+  assert.equal(section.split('backupStatus').length, 2, file + ' embeds one backup status');
+  const signedIn = status.indexOf('else if vortxSync.isSignedIn {');
+  const label = status.indexOf('Label("Sync now"');
+  assert(signedIn >= 0 && label > signedIn && label === status.lastIndexOf('Label("Sync now"'),
+    file + ' has one signed-in Sync now button');
+  const button = status.slice(signedIn, label);
   assert(button.includes('Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }')
     && !button.includes('pushThisDevice()'), `${file} inline seeding Sync now uses the manual push`);
 }

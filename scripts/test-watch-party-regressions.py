@@ -110,6 +110,11 @@ def verify_player_entries(sources):
         unique(sources[shell], b".modifier(WatchPartyLifetime())")
     unique(sources["app/SourcesiOS/iOSRootView.swift"], b"WatchPartyShellBar()")
     tv_root = sources["app/SourcesTV/RootTabView.swift"]
+    bar = tv_root[unique(tv_root, b'private func applyTabBarAccent()'):unique(tv_root, b'private func retintTabBars(')]
+    native = bar[unique(bar, b'case .liquid:'):unique(bar, b'case .frost:')]
+    for key in (b'backgroundColor', b'backgroundEffect', b'backgroundImage'):
+        if native.count(key) != 1 or key + b' = nil' not in native or b'configureWith' in native:
+            raise RuntimeError("the native tvOS glass bar must remain free of a second UIKit backdrop")
     home = sources["app/SourcesTV/HomeView.swift"]
     unique(tv_root, b".environment(\\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)")
     unique(tv_root, b"if selection != 7 {\n                        WatchPartyEntry(activation: homePartyActivation)")
@@ -292,6 +297,22 @@ def verify_player_entries(sources):
     panel_open = tv[unique(tv, b'private func openWatchPartyPanel()'):unique(tv, b'private func closeWatchPartyPanel()')]
     if b'hideTask?.cancel()' in panel_open or b'if returnToShortcut && canOpenWatchParty {' not in tv:
         raise RuntimeError("TV Watch Party must preserve auto-hide and restore eligible transport focus")
+    # First Select starts without a room. SwiftUI can defer a State read until the next render.
+    attach = tv[unique(tv, b'private func attachWatchPartyPlayer('):unique(tv, b'private func openWatchPartyPanel()')]
+    path = [unique(attach, key) for key in (b'let id = watchPartyOwner.bind(load: load, auth: auth)',
+            b'model.attach(id, current:', b'guard model.owns(id)', b'watchPartyModel = model')]
+    if path != sorted(path) or b'invalidateWatchParty()' in attach or b'watchPartyAuthWitness' in tv:
+        raise RuntimeError("first Select must bind a complete owner before publishing the room without resetting focus")
+    if unique(panel_open, b'attachWatchPartyPlayer(room)') >= unique(panel_open, b'showWatchParty = true'):
+        raise RuntimeError("direct activation must present the bound room")
+    context = tv[unique(tv, b'private func currentWatchPartyContext()'):unique(tv, b'private func restoreWatchPartyPlayer()')]
+    for marker in (b'watchPartyCommittedLoad == binding.load', b'binding.load.target.stillOwnsCurrentContext(core: core)',
+                   b'isCurrentWatchPartyAuth(binding.auth)', b'binding.auth.profileID == ProfileStore.shared.activeID',
+                   b'localOwnerGeneration: binding.generation'):
+        unique(context, marker)
+    detach = tv[unique(tv, b'private func detachWatchPartyPlayer()'):unique(tv, b'private func invalidateWatchParty()')]
+    if unique(detach, b'showWatchParty = false') >= unique(detach, b'watchPartyModel = nil'):
+        raise RuntimeError("a rejected rebind must leave the remote available when the panel has no model")
     print("player entries: Apple controls and beta-only admission verified", flush=True)
 
 
