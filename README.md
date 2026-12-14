@@ -26,18 +26,27 @@ VortX is a media app for **Apple TV, iPhone, iPad, Mac, Android phones, tablets 
 
 **[Download VortX](https://github.com/VortXTV/VortX/releases/latest)** · **[Installation guide](docs/INSTALLING.md)** · **[Web app](https://web.vortx.tv)** · **[Website](https://vortx.tv)** · **[Report a problem](docs/SUPPORT.md)** · **[Community](https://www.reddit.com/r/Vortx)**
 
-## Current release
+## VortX 0.5.8 Beta 2
 
-The current release is **[VortX 0.5.7, Build 302](https://github.com/VortXTV/VortX/releases/tag/v0.5.7)**, published on 17 November 2026 for Apple TV, iPhone, iPad, Mac and Android. It brings:
+**[Download Build 306](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.2)** for Apple TV, iPhone, iPad, Mac and Android. See the [full Beta 2 notes](docs/releases/0.5.8-beta.2.md) for device support, fixes and performance measurements. The previous stable release is [0.5.7, Build 302](https://github.com/VortXTV/VortX/releases/tag/v0.5.7).
 
-- **Tools in the profile picker** to back up, repair, restore and verify your account, or export diagnostics, without opening a profile.
-- **AetherEngine on iPhone, iPad and Mac**, alongside Apple TV, as a player you can choose.
-- **Saved playlists and playback queues**, with **Play next** and a queue you can manage in the player.
-- **Offline playback of downloads** from the title page, with Continue Watching and autoplay using the files you already have.
-- **Google Cast** from iPhone and iPad, and for compatible sources on Android.
-- **Keyboard shortcuts** in the player, add-on subtitles in the built-in players, **Surprise me** picks, richer Collections and a bigger Quick View.
+- **Watch Party** lets you browse together, chat and follow the host’s playback. Each viewer chooses their own stream.
+- **Next** looks for the add-on, release, quality and audio you last chose, including changes you made during an episode.
+- **Sources** lets you search release names, customise badges and expand results from one add-on.
+- **Playback controls** fit smaller screens. Apple devices process large account updates in the background, and Android reuses sorted results when the list stays the same.
 
-See the [changelog](CHANGELOG.md) for everything in this release and the [roadmap](ROADMAP.md) for what comes next.
+Building the app? [Request a contributor engine kit](docs/CONTRIBUTOR-ENGINE.md) for Apple or Android. An invitation includes the compiled libraries, compatibility details and verification steps.
+
+## Watch Party
+
+Sign in with an adult profile and open **Watch Party** to start a room or join with a private invitation. On TV, look beside **Surprise me** on Home or after **Settings** in the menu. On a phone, tap the two-person icon in the top bar. You can also open Watch Party in the player.
+
+1. **Invite friends.** Share the link privately. It contains the room key and lasts up to 30 minutes. On TV, **Pair by phone** lets you enter a friend’s invitation on your phone.
+2. **Pick a title.** Guests see the host’s choice and use their own sources. Choose the same cut at 1× speed. The host controls playback.
+3. **Turn on chat** to show or hide the chat panel during playback. Choose a nickname and change it whenever you like. Closing the panel keeps you in the room.
+4. **Use your phone.** Choose **Chat on phone**, scan the code and compare the six digits before approving. Hosts can choose **Chat & controls**. Guests can chat. After locking the phone, return to the same tab to reconnect.
+
+To leave and hide the controls on this device, turn off **Watch Party** in Appearance settings (**Show Watch Party** on Android). See the [room and pairing guide](docs/releases/0.5.8-beta.2.md#watch-party) for expiry, privacy and how to resume a party.
 
 ## Choose your download
 
@@ -62,7 +71,9 @@ The Apple IPAs need a sideloading tool that can sign them. Apple has not checked
 
 VortX also offers **Direct Links Only** in Settings. A direct link does not guarantee privacy, availability or permission to view the content. VortX and VortX Lite are separate apps: installing one does not replace the other or move its device settings.
 
-### Android: mpv or Media3?
+### Android editions
+
+Download [Beta 2 Full with mpv](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-full-mpv-universal.apk) or [Beta 2 Play with Media3](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-play-media3-universal.apk).
 
 Both Android packages run on phones, tablets and Android TV. The mpv package uses the mpv player and can also use Media3. The Media3 package uses only Android's Media3 player. Keep the same package and signer when you update.
 
@@ -131,7 +142,7 @@ Please do not delete the app, your account data or saved passwords to make an er
 
 ## A look at VortX on Apple TV
 
-These screenshots are from an earlier version of the Apple TV app. Controls and layouts in 0.5.7 and on other devices look different in places.
+These screenshots are from an earlier version of the Apple TV app. Controls and layouts in Beta 2 and on other devices look different in places.
 
 ### Home and details
 
@@ -171,7 +182,7 @@ xattr -dr com.apple.quarantine /Applications/VortX.app
 
 This only removes the download flag. It does not notarize the app or prove that it is safe.
 
-`dl.vortx.tv`, the website and in-app update notices can point to a different release from the one you want. To get a specific version, including a beta, download it from that release's own page.
+For the current version, use the [Android direct download](https://dl.vortx.tv/apk) or add the [VortX source](https://vortx.tv/altstore.json) to AltStore. To get a specific version or keep your existing Android edition, use the links on its [GitHub release page](https://github.com/VortXTV/VortX/releases).
 
 ## Security and privacy
 
