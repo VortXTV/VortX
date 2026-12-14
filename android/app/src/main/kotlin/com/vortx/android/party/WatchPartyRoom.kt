@@ -43,6 +43,7 @@ internal fun partyProfileLifetime(account: String, profile: String): Any? {
 class WatchPartyRoom internal constructor(
     internal val session: WatchPartyClientSession,
     internal val search: WatchPartySearch,
+    internal val television: Boolean = false,
     internal val eligible: () -> Boolean,
 ) {
     internal var showing by mutableStateOf(false)
@@ -120,7 +121,7 @@ internal fun rememberWatchPartyRoom(
                 else WatchPartyChat.Access(if (tv) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
             },
         )
-        WatchPartyRoom(session, search, ::eligible)
+        WatchPartyRoom(session, search, tv, ::eligible)
     }
     val session = room.session
     DisposableEffect(room, owner) {

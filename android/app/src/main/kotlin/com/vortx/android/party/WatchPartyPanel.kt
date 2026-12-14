@@ -8,10 +8,14 @@ import android.graphics.Bitmap
 import android.os.PersistableBundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.background
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
@@ -47,11 +51,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -61,17 +67,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -87,36 +92,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
+private val WatchPartyClientSession.UiState.partyStatus: String
+    get() = when (phase) {
+        Phase.IDLE -> "Start or join"
+        Phase.CONNECTING -> "Connecting"
+        Phase.CONNECTED -> if (leader) "Hosting" else "Following the host"
+        Phase.CLOSED -> if (endNotice == EndNotice.CONFIRMED) "Party ended" else "Disconnected"
+        Phase.FAILED -> "Connection lost"
+    }
+
+internal val WatchPartyClientSession.UiState.partyActionDescription: String
+    get() = if (phase == Phase.CONNECTED) "$partyStatus · $members joined" else partyStatus
+
 /** Visible on the normal player surface. Neither focus nor composition performs a service call. */
 @Composable
 internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifier = Modifier,
-    compact: Boolean = false, availableWidthPx: Int? = null, open: () -> Unit) {
+    compact: Boolean = false, open: () -> Unit) {
     val state by session.state.collectAsStateWithLifecycle()
     var focused by remember { mutableStateOf(false) }
-    val status = when (state.phase) {
-        Phase.IDLE -> "Start or join"
-        Phase.CONNECTING -> "Connecting"
-        Phase.CONNECTED -> if (state.leader) "Hosting" else "Following the host"
-        Phase.CLOSED -> if (state.endNotice == EndNotice.CONFIRMED) "Party ended" else "Disconnected"
-        Phase.FAILED -> "Connection lost"
-    }
-    val title = "Watch Party"
     val joined = if (state.phase != Phase.CONNECTED) ""
         else if (compact) " · ${state.members}" else " · ${state.members} joined"
-    val style = MaterialTheme.typography.labelLarge
-    val horizontalPadding = if (availableWidthPx == null) 14.dp else 8.dp
-    val label = if (availableWidthPx == null) title + joined else {
-        val measurer = rememberTextMeasurer()
-        val fixed = with(LocalDensity.current) {
-            horizontalPadding.roundToPx() * 2 + 20.dp.roundToPx() + 6.dp.roundToPx()
-        }
-        fun fits(text: String) = measurer.measure(text, style, maxLines = 1).size.width <= availableWidthPx - fixed
-        when {
-            joined.isNotEmpty() && fits(title + joined) -> title + joined
-            fits(title) -> title
-            else -> null
-        }
-    }
     Button(
         onClick = open,
         colors = ButtonDefaults.buttonColors(
@@ -124,18 +119,13 @@ internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifi
             contentColor = if (focused) Color.Black else Color.White,
         ),
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.72f)),
-        contentPadding = if (label == null) PaddingValues(0.dp) else PaddingValues(horizontal = horizontalPadding, vertical = 8.dp),
-        modifier = modifier.then(if (label == null) Modifier.size(48.dp) else Modifier)
-            .onFocusChanged { focused = it.isFocused }.semantics {
-                stateDescription = if (joined.isNotEmpty() && label != title + joined)
-                    "$status · ${state.members} joined" else status
-            },
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+        modifier = modifier.onFocusChanged { focused = it.isFocused }.semantics { stateDescription = state.partyStatus },
     ) {
-        Icon(Icons.Filled.Groups, contentDescription = if (label == null) title else null, modifier = Modifier.size(20.dp))
-        if (label != null) {
-            Spacer(Modifier.width(6.dp))
-            Text(label, style = style.copy(color = LocalContentColor.current), maxLines = 1)
-        }
+        Icon(Icons.Filled.Groups, contentDescription = null, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(6.dp))
+        Text("Watch Party$joined", style = MaterialTheme.typography.labelLarge.copy(color = LocalContentColor.current),
+            maxLines = 1)
     }
 }
 
@@ -169,6 +159,37 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
             onDismiss()
         }
     }
+    val role = (if (state.leader) "You’re the host" else "Following the host") + " · ${state.members} joined"
+    val controls: @Composable () -> Unit = {
+        if (state.leader) {
+            if (state.resumeNotice == ResumeNotice.RESUMED) {
+                Text("Party resumed. Send everyone the new invite. Old links no longer work.")
+            }
+            if (state.canShare) PartyHostInvite(session) else {
+                Text(if (state.inviteFailed) "Couldn’t get a new invite. Try again."
+                    else "Your link expired. Everyone already watching stays connected.")
+                RoomAction(if (state.refreshingInvite) "Getting invite…" else "New invitation",
+                    enabled = !state.refreshingInvite) { session.newInvitation() }
+            }
+            if (state.canTakeBreak) {
+                if (!LocalTvRoom.current) TextButton(onClick = { takingBreak = true }) { Text("Take a break") }
+            }
+        } else Text("The host controls play, pause and seeking. Keep VortX open at 1×.")
+        PartyChatPanel(session)
+    }
+    if (room?.television == true && !connecting && !leaving && !takingBreak) {
+        Dialog(onDismissRequest = ::dismiss,
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn, usePlatformDefaultWidth = false)) {
+            TvPartyRoomContent(
+                role = role, back = if (localVideo.isEmpty()) "Back to browsing" else "Back to video",
+                onBack = ::dismiss, onLeave = { leaving = true },
+                onBreak = if (state.leader && state.canTakeBreak) ({ takingBreak = true }) else null,
+                titleContent = { PartyNow(room, state.leader, chooseLocalSource, exitForTitle, onDismiss) },
+                controls = controls,
+            )
+        }
+        return
+    }
     AlertDialog(
         onDismissRequest = ::dismiss,
         properties = secureDialog,
@@ -180,24 +201,10 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
                     takingBreak -> Text("Guests will disconnect. Open Watch Party on this device and profile before the 24 hours are up, then choose Resume party and send a new invite.")
                     connecting -> Text("Connecting to the party…")
                     else -> {
-                        val role = if (state.leader) "You’re the host" else "Following the host"
-                        Text("$role · ${state.members} joined", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                        Text(role, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                         if (room != null) PartyNow(room, state.leader, chooseLocalSource, exitForTitle, onDismiss)
                         else Text(localVideo)
-                        if (state.leader) {
-                            if (state.resumeNotice == ResumeNotice.RESUMED) {
-                                Text("Party resumed. Send everyone the new invite. Old links no longer work.")
-                            }
-                            if (state.canShare) PartyHostInvite(session) else {
-                                Text(if (state.inviteFailed) "Couldn’t get a new invite. Try again."
-                                    else "Your link expired. Everyone already watching stays connected.")
-                                Button(onClick = { session.newInvitation() }, enabled = !state.refreshingInvite) {
-                                    Text(if (state.refreshingInvite) "Getting invite…" else "New invitation")
-                                }
-                            }
-                            if (state.canTakeBreak) TextButton(onClick = { takingBreak = true }) { Text("Take a break") }
-                        } else Text("The host controls play, pause and seeking. Keep VortX open at 1×.")
-                        PartyChatPanel(session)
+                        controls()
                     }
                 }
             }
@@ -219,6 +226,70 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
             LaunchedEffect(leaving, takingBreak, connecting) { safeFocus.requestFocus() }
         },
     )
+}
+
+private val LocalTvRoom = staticCompositionLocalOf { false }
+private enum class RoomStyle { PRIMARY, OUTLINED, TEXT }
+
+@Composable
+private fun RoomAction(label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+    style: RoomStyle = RoomStyle.PRIMARY, onClick: () -> Unit) {
+    if (!LocalTvRoom.current) {
+        when (style) {
+            RoomStyle.PRIMARY -> Button(onClick, modifier, enabled) { Text(label) }
+            RoomStyle.OUTLINED -> OutlinedButton(onClick, modifier, enabled) { Text(label) }
+            RoomStyle.TEXT -> TextButton(onClick, modifier, enabled) { Text(label) }
+        }
+        return
+    }
+    var focused by remember { mutableStateOf(false) }
+    Button(onClick, modifier.heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }, enabled,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (focused) Color.White else Color.Black.copy(alpha = 0.72f),
+            contentColor = if (focused) Color.Black else Color.White,
+        ),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
+    ) {
+        Text(label, style = MaterialTheme.typography.labelLarge.copy(color = LocalContentColor.current,
+            fontSize = 17.sp, lineHeight = 22.sp))
+    }
+}
+
+/** Keep room actions next to the title. Scrolling a long synopsis or chat never moves the exit. */
+@Composable
+internal fun TvPartyRoomContent(role: String, back: String, onBack: () -> Unit, onLeave: () -> Unit,
+    onBreak: (() -> Unit)?, titleContent: @Composable () -> Unit, controls: @Composable () -> Unit) {
+    val safeFocus = remember { FocusRequester() }
+    CompositionLocalProvider(LocalTvRoom provides true) {
+        Surface(
+            modifier = Modifier.widthIn(max = 1_120.dp).heightIn(max = 640.dp)
+                .fillMaxWidth(0.9f).fillMaxHeight(0.9f),
+            shape = MaterialTheme.shapes.extraLarge,
+        ) {
+            Column(Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("Watch Party", style = MaterialTheme.typography.titleLarge)
+                    Text(role, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
+                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) { titleContent() }
+                    Column(Modifier.weight(1f).focusGroup().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) { controls() }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (onBreak != null) RoomAction("Take a break", onClick = onBreak)
+                    RoomAction("Leave party", onClick = onLeave)
+                    Spacer(Modifier.weight(1f))
+                    RoomAction(back, Modifier.focusRequester(safeFocus), onClick = onBack)
+                }
+            }
+        }
+        LaunchedEffect(safeFocus) { safeFocus.requestFocus() }
+    }
 }
 
 @Composable
@@ -270,11 +341,10 @@ private fun PartyNow(room: WatchPartyRoom, host: Boolean, chooseLocal: () -> Boo
     }
     if (!request.manual) {
         Text("Matching direct sources can start after a five-second countdown. Choose another source to cancel.")
-        Button(onClick = { open(false) }, modifier = Modifier.fillMaxWidth()) {
-            Text(if (request.match == null) "Open title" else "Use matching source")
-        }
+        RoomAction(if (request.match == null) "Open title" else "Use matching source",
+            Modifier.fillMaxWidth()) { open(false) }
     }
-    OutlinedButton(onClick = { open(true) }, modifier = Modifier.fillMaxWidth()) { Text("Choose another source") }
+    RoomAction("Choose another source", Modifier.fillMaxWidth(), style = RoomStyle.OUTLINED) { open(true) }
 }
 
 @Composable
@@ -508,17 +578,21 @@ private fun PartyHostInvite(session: WatchPartyClientSession) {
     }
     val seconds = (remaining % 60).toString().padStart(2, '0')
     Text("Private invite · ${remaining / 60}:$seconds left")
-    Text("Keep VortX open. Share only with people you trust. This link includes the room key. After it expires, choose New invitation.")
+    val tv = LocalTvRoom.current
+    if (tv) {
+        RoomAction("Show invite QR", Modifier.fillMaxWidth()) { qr = session.shareLink() }
+        Text("Keep VortX open. The link includes your room key. Share it only with people you trust.")
+    } else Text("Keep VortX open. Share only with people you trust. This link includes the room key. After it expires, choose New invitation.")
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = {
+        RoomAction("Share invite", Modifier.weight(1f)) {
             val link = session.shareLink()
             val shared = link != null && runCatching {
                 val intent = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, link)
                 context.startActivity(Intent.createChooser(intent, "Share Watch Party invite"))
             }.isSuccess
             notice = if (shared) null else "Can’t share here. Try the QR code."
-        }, modifier = Modifier.weight(1f)) { Text("Share invite") }
-        OutlinedButton(onClick = {
+        }
+        RoomAction("Copy invite", Modifier.weight(1f), style = RoomStyle.OUTLINED) {
             val link = session.shareLink()
             val copied = link != null && runCatching {
                 val clip = ClipData.newPlainText("Private Watch Party invite", link)
@@ -528,10 +602,10 @@ private fun PartyHostInvite(session: WatchPartyClientSession) {
                 checkNotNull(context.getSystemService(ClipboardManager::class.java)).setPrimaryClip(clip)
             }.isSuccess
             notice = if (copied) "Private invite copied." else "Can’t copy here. Try the QR code."
-        }, modifier = Modifier.weight(1f)) { Text("Copy invite") }
+        }
     }
     notice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    TextButton(onClick = { qr = session.shareLink() }) { Text("Show invite QR") }
+    if (!tv) TextButton(onClick = { qr = session.shareLink() }) { Text("Show invite QR") }
     qr?.let {
         PartyQrDialog(it, "Private invite", "Scan with your phone to share the invite. ${remaining / 60}:$seconds left.",
             "Hide invite QR") { qr = null }
@@ -548,15 +622,17 @@ private fun PartyChatPanel(session: WatchPartyClientSession) {
     DisposableEffect(session) { onDispose { session.dismissPhoneSetup() } }
     when (view.mode) {
         WatchPartyChat.Mode.OFF -> {
-            Text("Chat is optional and end-to-end encrypted. Only members who turn it on and phones they approve can read new messages. Messages disappear after a minute or eight newer messages.")
-            Button(onClick = { session.setChat(view.ticket, true) }) { Text("Turn on party chat") }
+            if (LocalTvRoom.current) {
+                Text("End-to-end encrypted for members who opt in and phones they approve. Messages disappear after a minute or eight newer messages.")
+            } else Text("Chat is optional and end-to-end encrypted. Only members who turn it on and phones they approve can read new messages. Messages disappear after a minute or eight newer messages.")
+            RoomAction("Turn on party chat") { session.setChat(view.ticket, true) }
         }
         WatchPartyChat.Mode.ENABLING ->
-            TextButton(onClick = { session.setChat(view.ticket, false) }) { Text("Cancel chat request") }
+            RoomAction("Cancel chat request", style = RoomStyle.TEXT) { session.setChat(view.ticket, false) }
         WatchPartyChat.Mode.MUTING -> Text("Turning off chat…")
         WatchPartyChat.Mode.ON -> {
             companion?.let { PartyChatPhone(session, it) }
-            TextButton(onClick = { session.setChat(view.ticket, false) }) { Text("Mute and clear chat") }
+            RoomAction("Mute and clear chat", style = RoomStyle.TEXT) { session.setChat(view.ticket, false) }
             if (phone) {
                 CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
                     var draft by remember(view.ticket) { mutableStateOf("") }
@@ -589,11 +665,26 @@ private fun PartyChatPanel(session: WatchPartyClientSession) {
             } else if (companion == null) {
                 Text("You can read chat on TV. To send a message, join on your phone or tablet.")
             }
-            if (view.lines.isEmpty()) Text("New messages will appear here.")
-            for (line in view.lines.asReversed()) {
-                Text(if (line.mine) "You · ${line.text}" else "Member · ${line.text}")
-            }
+            PartyChatLines(view.lines)
         }
+    }
+}
+
+@Composable
+internal fun PartyChatLines(lines: List<WatchPartyChat.Line>) {
+    if (lines.isEmpty()) Text("New messages will appear here.")
+    for (line in lines.asReversed()) {
+        val label = if (line.mine) "You · ${line.text}" else "Member · ${line.text}"
+        if (LocalTvRoom.current) key(line) {
+            // Focus brings each message into the TV viewport. A message is never a button.
+            var focused by remember { mutableStateOf(false) }
+            Text(
+                label, color = if (focused) Color.Black else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.focusable()
+                    .background(if (focused) Color.White else Color.Transparent, MaterialTheme.shapes.small)
+                    .padding(12.dp),
+            )
+        } else Text(label)
     }
 }
 
@@ -602,7 +693,7 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
     fun disconnect() { session.disconnectPhone(view.ticket) }
     when (view.phase) {
         WatchPartyPhone.Phase.AVAILABLE -> {
-            Button(onClick = { session.openPhone(view.ticket) }) { Text("Chat on phone") }
+            RoomAction("Chat on phone") { session.openPhone(view.ticket) }
             Text("Scan a private QR code and check the six digits here. No app needed on the phone.")
         }
         WatchPartyPhone.Phase.OPENING, WatchPartyPhone.Phase.SCAN ->
@@ -644,7 +735,7 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
             Text(if (view.remote) "Phone connected for chat and controls. Go back to the video to use the controls."
                 else "Phone connected for chat only.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             Text("Keep the phone page open. Muting chat or leaving the app disconnects the phone.")
-            OutlinedButton(onClick = ::disconnect) { Text("Disconnect phone") }
+            RoomAction("Disconnect phone", style = RoomStyle.OUTLINED, onClick = ::disconnect)
         }
     }
 }

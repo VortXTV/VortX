@@ -61,7 +61,7 @@ import com.vortx.android.data.AddonAccountReadiness
 import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.InstalledAddon
-import com.vortx.android.party.WatchPartyEntry
+import com.vortx.android.party.WatchPartyToolbarIcon
 import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
@@ -165,13 +165,17 @@ fun AddonsScreen(
 
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text(if (reorderMode) "Reorder Add-ons" else "Add-ons", style = VortXTheme.type.screenTitle) },
+            title = {
+                Text(if (reorderMode) "Reorder Add-ons" else "Add-ons", style = VortXTheme.type.screenTitle,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
             navigationIcon = {
                 IconButton(onClick = { if (reorderMode) reorderMode = false else onBack() }) {
                     Icon(VortXIcons.back, contentDescription = "Back")
                 }
             },
             actions = {
+                WatchPartyToolbarIcon(watchPartyRoom)
                 // Reorder needs at least two add-ons to mean anything (same practical gate as
                 // Apple's Reorder entry point). Each drop applies immediately, so "Done" just exits.
                 if (canManageAddons && installed.size > 1) {
@@ -181,8 +185,6 @@ fun AddonsScreen(
                 }
             },
         )
-        WatchPartyEntry(watchPartyRoom, Modifier.padding(horizontal = VortXTheme.spacing.edge),
-            compact = true, connectedOnly = true)
         if (canManageAddons && current && reorderMode) {
             AddonReorderList(
                 addons = installed,

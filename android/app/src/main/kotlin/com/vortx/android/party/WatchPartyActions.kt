@@ -2,15 +2,17 @@ package com.vortx.android.party
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,6 +28,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -37,42 +41,24 @@ import com.vortx.android.ui.viewmodel.Playback
 import kotlinx.coroutines.delay
 
 @Composable
-internal fun WatchPartyEntry(room: WatchPartyRoom?, modifier: Modifier = Modifier, compact: Boolean = false,
-    connectedOnly: Boolean = false) {
+internal fun WatchPartyToolbarIcon(room: WatchPartyRoom?) {
     if (room == null) return
     val state by room.session.state.collectAsStateWithLifecycle()
-    if (connectedOnly && state.phase != WatchPartyClientSession.UiState.Phase.CONNECTED) return
-    WatchPartyButton(room.session, modifier, compact = compact, open = room::open)
-}
-
-/** Keep the room action stationary even if the mode chips need to scroll at large font scales. */
-@Composable
-internal fun WatchPartyPhoneHomeRow(
-    room: WatchPartyRoom?,
-    modifier: Modifier,
-    modes: @Composable RowScope.() -> Unit,
-) {
-    BoxWithConstraints(modifier) {
-        val gap = VortXTheme.spacing.sm
-        val modeLimit = if (room == null) maxWidth else (maxWidth - gap - 48.dp).coerceAtLeast(0.dp)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap),
-            verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.widthIn(max = modeLimit).horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(gap), content = modes)
-            if (room != null) {
-                BoxWithConstraints {
-                    WatchPartyButton(room.session, compact = true, availableWidthPx = constraints.maxWidth,
-                        open = room::open)
-                }
-            }
-        }
+    IconButton(
+        onClick = room::open,
+        modifier = Modifier.size(48.dp).semantics { stateDescription = state.partyActionDescription },
+    ) {
+        Icon(Icons.Filled.Group, contentDescription = "Watch Party",
+            tint = if (state.phase == WatchPartyClientSession.UiState.Phase.CONNECTED)
+                VortXTheme.colors.accentBright else VortXTheme.colors.textPrimary)
     }
 }
 
 /** This is the only title announcement before playback. Scrolling, focus and previews stay private. */
 @Composable
 internal fun WatchPartyDetailActions(room: WatchPartyRoom?, vm: DetailViewModel, detail: MetaDetail,
-    selectedEpisode: String?, begin: (() -> Unit) -> Unit, choose: () -> Unit, modifier: Modifier = Modifier) {
+    selectedEpisode: String?, begin: (() -> Unit) -> Unit, choose: () -> Unit, modifier: Modifier = Modifier,
+    showEntry: Boolean = true) {
     if (room == null) return
     val session = room.session
     val state by session.state.collectAsStateWithLifecycle()
@@ -83,7 +69,7 @@ internal fun WatchPartyDetailActions(room: WatchPartyRoom?, vm: DetailViewModel,
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            WatchPartyEntry(room, compact = true)
+            if (showEntry) WatchPartyButton(session, compact = true, open = room::open)
             if (state.phase == WatchPartyClientSession.UiState.Phase.CONNECTED && state.leader && target != null) {
                 val selected = presence.mediaId == target.mediaId && presence.stage == PartyStage.SELECTING
                 Button(onClick = {

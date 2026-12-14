@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,6 +14,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,7 +41,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -64,7 +67,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -135,8 +141,7 @@ import com.vortx.android.profile.ProfileStore
 import com.vortx.android.BuildConfig
 import com.vortx.android.VortXApplication
 import com.vortx.android.party.WatchPartyRoom
-import com.vortx.android.party.WatchPartyEntry
-import com.vortx.android.party.WatchPartyPhoneHomeRow
+import com.vortx.android.party.WatchPartyToolbarIcon
 import com.vortx.android.party.rememberWatchPartyRoom
 import com.vortx.android.profile.ProfileSelectionHandoff
 import com.vortx.android.profile.ProfilePickerEntry
@@ -163,6 +168,7 @@ import com.vortx.android.ui.randompick.QuickWatchRequest
 import com.vortx.android.ui.randompick.RandomTitlePlayRequest
 import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.update.UpdatePromptHost
+import com.vortx.android.ui.components.VortXMark
 import com.vortx.android.ui.components.Wordmark
 import com.vortx.android.ui.gallery.GalleryScreen
 import com.vortx.android.ui.prefs.AppearancePrefs
@@ -2371,7 +2377,6 @@ fun VortXApp(
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val navigation = cinemaWindowNavigation(maxWidth.value, visibleSlots)
         val modesOnHome = mergeHomeDiscover && !hiddenTabs.hideDiscover
-        val headerParty = partyRoom.takeUnless { tab == Tab.HOME && modesOnHome }
         Scaffold(
             topBar = {
                 if (navigation.topNavigation) {
@@ -2380,26 +2385,10 @@ fun VortXApp(
                         selected = tab,
                         onSelect = selectTab,
                         onSwitchProfile = switchProfile,
-                        partyRoom = headerParty,
+                        partyRoom = partyRoom,
                     )
                 } else if (navigation.usesCompactTitleBar(tab.slot)) {
-                    TopAppBar(
-                        title = {
-                            if (tab == Tab.HOME) Wordmark()
-                            else Text(tab.label, style = VortXTheme.type.screenTitle)
-                        },
-                        actions = {
-                            WatchPartyEntry(headerParty, compact = true)
-                            IconButton(onClick = switchProfile, modifier = Modifier.size(48.dp)) {
-                                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Transparent,
-                            scrolledContainerColor = Color.Transparent,
-                        ),
-                        modifier = Modifier.vortxGlassStrip(),
-                    )
+                    CinemaCompactTopBar(tab.label, partyRoom, switchProfile)
                 }
             },
             bottomBar = {
@@ -2445,9 +2434,10 @@ fun VortXApp(
             when (tab) {
                 Tab.HOME -> Column(content.fillMaxSize()) {
                     if (modesOnHome) {
-                        WatchPartyPhoneHomeRow(
-                            partyRoom,
-                            Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                                .padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
+                            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                         ) {
                             Chip("Featured", homeMode == CinemaHomeMode.FEATURED,
                                 onClick = { savedHomeModeName = CinemaHomeMode.FEATURED.name }, modifier = Modifier.heightIn(min = 48.dp))
@@ -2587,6 +2577,38 @@ fun VortXApp(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CinemaCompactTopBar(title: String, partyRoom: WatchPartyRoom?, onSwitchProfile: () -> Unit) {
+    CenterAlignedTopAppBar(
+        // Reserve the same width on both sides so the logo stays centred on small screens.
+        navigationIcon = { Spacer(Modifier.width(if (partyRoom == null) 48.dp else 96.dp)) },
+        title = {
+            BoxWithConstraints {
+                val logo = Modifier.clearAndSetSemantics {
+                    contentDescription = "VortX"
+                    paneTitle = title
+                    heading()
+                }
+                val scale = LocalDensity.current.fontScale
+                if (maxWidth >= 22.dp + 80.dp * scale && scale <= 1.65f) Wordmark(logo)
+                else VortXMark(logo, fixedBrand = false)
+            }
+        },
+        actions = {
+            WatchPartyToolbarIcon(partyRoom)
+            IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
+                Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
+            }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = Color.Transparent,
+            scrolledContainerColor = Color.Transparent,
+        ),
+        modifier = Modifier.vortxGlassStrip(),
+    )
+}
+
 @Composable
 private fun CinemaWideNavigation(
     tabs: List<Tab>,
@@ -2627,7 +2649,7 @@ private fun CinemaWideNavigation(
                     )
                 }
             }
-            WatchPartyEntry(partyRoom, compact = true)
+            WatchPartyToolbarIcon(partyRoom)
             IconButton(onClick = onSwitchProfile, modifier = Modifier.size(48.dp)) {
                 Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
             }

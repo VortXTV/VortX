@@ -49,6 +49,7 @@ import com.vortx.android.home.HomeCatalogPresentation
 import com.vortx.android.home.HomeRail
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
+import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.home.CollectionsHubSnapshot
 import com.vortx.android.home.CollectionsHubTarget
 import com.vortx.android.home.TOP_PICKS_CATALOG_ID
@@ -92,6 +93,7 @@ fun TvHomeScreen(
     onImportedCollections: (() -> Unit)? = null,
     importedReturnSignal: Int = 0,
     onLocalResume: (MetaItem) -> Unit = onItem,
+    partyRoom: WatchPartyRoom? = null,
 ) {
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { viewModel.refreshContinueWatchingOnFocus() }
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -169,9 +171,20 @@ fun TvHomeScreen(
                     forYouShowInvite = forYouUi.showInvite,
                     onTuneForYou = { openInterests(false) },
                     onSurprise = { viewModel.pickHomeSurprise()?.let { onItem(it); true } ?: false },
+                    partyRoom = partyRoom,
                 )
             }
     }
+}
+
+@Composable
+internal fun TvHomeQuickActions(partyRoom: WatchPartyRoom?, onSurprise: () -> Boolean) {
+    com.vortx.android.ui.randompick.HomeSurpriseControl(
+        onPick = onSurprise,
+        tv = true,
+        modifier = Modifier.padding(horizontal = TvDimens.edge),
+        tvAction = { if (partyRoom != null) TvWatchPartyAction(partyRoom) },
+    )
 }
 
 @Composable
@@ -197,6 +210,7 @@ private fun TvHomeContent(
     forYouShowInvite: Boolean = false,
     onTuneForYou: () -> Unit = {},
     onSurprise: () -> Boolean = { false },
+    partyRoom: WatchPartyRoom?,
 ) {
     val colors = VortXTheme.colors
     val visibleCatalogs = remember(catalogs) { tvHomeCatalogs(catalogs) }
@@ -281,11 +295,7 @@ private fun TvHomeContent(
         // metadata overlay) lives in TvAmbientHero.kt. It follows the enriched focus-driven hero item.
         TvAmbientHero(enrichedHeroItem, modifier = Modifier.fillMaxWidth().height(heroHeight))
         // Outside the lazy rail list: existing row indices and D-pad focus recovery stay unchanged.
-        com.vortx.android.ui.randompick.HomeSurpriseControl(
-            onPick = onSurprise,
-            tv = true,
-            modifier = Modifier.padding(horizontal = TvDimens.edge),
-        )
+        TvHomeQuickActions(partyRoom, onSurprise)
         if (catalogLayout == HomeCatalogLayout.WALL) {
             TvCatalogWall(
                 catalogs = visibleCatalogs,

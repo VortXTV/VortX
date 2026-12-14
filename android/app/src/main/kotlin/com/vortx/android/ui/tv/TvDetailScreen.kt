@@ -641,6 +641,7 @@ private fun TvDetailContent(
                 com.vortx.android.party.WatchPartyDetailActions(
                     partyRoom, viewModel, detail, selectedEpisodeId, beginUnqueuedPlayback,
                     choose = { if (onManualAction()) runCatching { sourcesFocus.requestFocus() } },
+                    showEntry = false,
                 )
                 viewModel.bestSource()?.let(torrentLabel)?.let { route ->
                     Text(route, style = VortXTheme.type.label)
@@ -654,6 +655,7 @@ private fun TvDetailContent(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
+                    if (partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }
                     item {
                         TraktManualCheckInAction(
                             detail = detail,

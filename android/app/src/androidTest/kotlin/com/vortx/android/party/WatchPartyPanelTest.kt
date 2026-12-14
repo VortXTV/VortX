@@ -1,6 +1,7 @@
 package com.vortx.android.party
 
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -8,16 +9,29 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import com.vortx.android.ui.components.Chip
+import com.vortx.android.R
+import com.vortx.android.ui.CinemaCompactTopBar
+import com.vortx.android.ui.tv.TvDestination
+import com.vortx.android.ui.tv.TvHomeQuickActions
+import com.vortx.android.ui.tv.TvNavRail
 import com.vortx.android.ui.theme.VortXTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -77,43 +91,209 @@ class WatchPartyPanelTest {
 
     @After fun close() { compose.runOnIdle { session.close() } }
 
-    @Test fun homeRowReservesANamedTargetAndKeepsTheRoomWhenTheWidthChanges() {
-        var width by mutableStateOf(274.dp)
+    @Test fun tvConnectedRoomKeepsTitleAndControlsVisibleWithSafeFocus() {
+        var exited = false
+        var left = false
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                VortXTheme(useProfileTheme = false) {
+                    Box(Modifier.width(960.dp).height(540.dp)) {
+                        TvPartyRoomContent(
+                            role = "You’re the host · 2 joined", back = "Back to video",
+                            onBack = { exited = true }, onLeave = { left = true }, onBreak = {},
+                            titleContent = { androidx.compose.material3.Text("Current episode") },
+                            controls = {
+                                androidx.compose.material3.Text("Private invite")
+                                androidx.compose.material3.Text("Show invite QR")
+                                repeat(30) { androidx.compose.material3.Text("Message") }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        val title = compose.onNodeWithText("Current episode").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val qr = compose.onNodeWithText("Show invite QR").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(title.right < qr.left)
+        compose.onNodeWithText("Take a break").assertIsDisplayed().assertHasClickAction()
+        compose.onNodeWithText("Leave party").assertIsDisplayed().assertHasClickAction()
+        val back = compose.onNodeWithText("Back to video").assertIsDisplayed().assertIsFocused()
+        assertTrue(back.fetchSemanticsNode().boundsInRoot.height >= 48)
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("Back to video", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        back.performClick()
+        compose.runOnIdle { assertTrue(exited && !left); assertTrue(requests.isEmpty()) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun tvRemoteCanReadEveryChatMessageBeforeTheFooter() {
+        val lines = List(8) { WatchPartyChat.Line("Message ${it + 1}", it == 7, it.toLong()) }
+        var exited = false
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                VortXTheme(useProfileTheme = false) {
+                    Box(Modifier.width(960.dp).height(540.dp)) {
+                        TvPartyRoomContent(
+                            role = "Following the host · 2 joined", back = "Back to video",
+                            onBack = { exited = true }, onLeave = { error("Unexpected leave") }, onBreak = null,
+                            titleContent = { androidx.compose.material3.Text("Current episode") },
+                            controls = {
+                                androidx.compose.material3.Button(onClick = {}) {
+                                    androidx.compose.material3.Text("Mute and clear chat")
+                                }
+                                PartyChatLines(lines)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithText("Member · Message 1").assertIsNotDisplayed()
+        var current = compose.onNodeWithText("Mute and clear chat").performSemanticsAction(SemanticsActions.RequestFocus)
+        for (index in 8 downTo 1) {
+            current.assertIsFocused().performKeyInput { pressKey(Key.DirectionDown) }
+            val text = if (index == 8) "You · Message 8" else "Member · Message $index"
+            current = compose.onNodeWithText(text).assertIsFocused().assertIsDisplayed()
+        }
+        val layouts = mutableListOf<TextLayoutResult>()
+        current.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        current.performKeyInput { pressKey(Key.DirectionDown) }
+        compose.onNodeWithText("Back to video").assertIsFocused().assertIsDisplayed()
+        compose.runOnIdle { assertTrue(!exited && requests.isEmpty()) }
+    }
+
+    @Test fun toolbarKeepsOneNamedActionAndCentersTheLogoAcrossWidths() {
+        var page by mutableStateOf("Home")
+        var width by mutableStateOf(320.dp)
         var scale by mutableStateOf(1f)
-        lateinit var room: WatchPartyRoom
+        var eligible by mutableStateOf(true)
+        lateinit var party: WatchPartyRoom
         compose.setContent {
             val scope = rememberCoroutineScope()
-            room = remember { WatchPartyRoom(session, WatchPartySearch(scope) { _, _ -> emptyMap() }) { true } }
+            party = remember { WatchPartyRoom(session, WatchPartySearch(scope) { _, _ -> emptyMap() }) { eligible } }
             CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
                 VortXTheme(useProfileTheme = false) {
-                    WatchPartyPhoneHomeRow(room, Modifier.width(width)) {
-                        Chip("Featured", true, {}, Modifier.heightIn(min = 48.dp))
-                        Chip("Discover", false, {}, Modifier.heightIn(min = 48.dp))
+                    Box(Modifier.width(width).testTag("phone-bar")) {
+                        CinemaCompactTopBar(page, party.takeIf { eligible }) {}
                     }
                 }
             }
         }
         val icon = compose.onNodeWithContentDescription("Watch Party")
-        val action = icon.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
-        val discover = compose.onNodeWithText("Discover").fetchSemanticsNode().boundsInRoot
-        assertTrue(action.width >= 48 && action.height >= 48)
-        assertTrue(action.left >= discover.right && action.center.y in discover.top..discover.bottom)
-        compose.onNodeWithText("Watch Party").assertDoesNotExist()
+        fun checkBar() {
+            val action = icon.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
+            val profile = compose.onNodeWithContentDescription("Switch Profile").fetchSemanticsNode().boundsInRoot
+            val mark = compose.onNodeWithContentDescription("VortX").assertIsDisplayed().fetchSemanticsNode()
+            assertEquals(page, mark.config[SemanticsProperties.PaneTitle])
+            val logo = mark.boundsInRoot
+            val bar = compose.onNodeWithTag("phone-bar").fetchSemanticsNode().boundsInRoot
+            assertTrue(action.width >= 48 && action.height >= 48)
+            assertTrue(logo.right <= action.left && action.right <= profile.left)
+            assertTrue(kotlin.math.abs(logo.center.x - bar.center.x) <= 2)
+            compose.onNodeWithText("Watch Party").assertDoesNotExist()
+        }
+        for (name in listOf("Home", "Discover", "Live TV", "Library", "Search", "Settings")) {
+            compose.runOnIdle { page = name }
+            checkBar()
+        }
         icon.performClick()
         val original = compose.runOnIdle {
-            assertTrue(room.showing)
+            assertTrue(party.showing)
             width = 384.dp
-            room
+            party
         }
-        compose.onNodeWithText("Watch Party").assertIsDisplayed().assertHasClickAction()
-        icon.assertDoesNotExist()
+        checkBar()
         compose.runOnIdle {
-            assertTrue(original === room && room.showing)
+            assertTrue(original === party && party.showing)
             scale = 2f
             width = 240.dp
         }
-        icon.assertIsDisplayed().assertHasClickAction()
+        checkBar()
+        compose.runOnIdle { eligible = false }
+        icon.assertDoesNotExist()
+        compose.onNodeWithContentDescription("Switch Profile").assertIsDisplayed()
         compose.runOnIdle { assertEquals(0, checks); assertTrue(requests.isEmpty()) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun tvRailKeepsSettingsReachableAndOpensTheRoomWithoutChangingTabs() {
+        var height by mutableStateOf(540.dp)
+        var eligible by mutableStateOf(true)
+        var selected: TvDestination? = null
+        lateinit var party: WatchPartyRoom
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            party = remember { WatchPartyRoom(session, WatchPartySearch(scope) { _, _ -> emptyMap() }) { eligible } }
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                VortXTheme(useProfileTheme = false) {
+                    Box(Modifier.height(height)) {
+                        TvNavRail(TvDestination.entries, TvDestination.HOME, party.takeIf { eligible }) { selected = it }
+                    }
+                }
+            }
+        }
+        val settings = compose.onNodeWithText("Settings")
+        val action = compose.onNodeWithText("Watch Party")
+        compose.onNodeWithText("Home").performSemanticsAction(SemanticsActions.RequestFocus)
+        for (tab in TvDestination.entries.dropLast(1)) {
+            compose.onNodeWithText(tab.label).assertIsFocused().performKeyInput { pressKey(Key.DirectionDown) }
+        }
+        settings.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.DirectionDown) }
+        action.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.DirectionUp) }
+        settings.assertIsFocused().performClick()
+        compose.runOnIdle {
+            assertEquals(TvDestination.SETTINGS, selected)
+            assertTrue(!party.showing)
+            height = 720.dp
+        }
+        settings.performSemanticsAction(SemanticsActions.RequestFocus).performKeyInput { pressKey(Key.DirectionDown) }
+        action.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.Enter) }
+        compose.runOnIdle {
+            assertTrue(party.showing)
+            assertEquals(TvDestination.SETTINGS, selected)
+            assertEquals(0, checks)
+            assertTrue(requests.isEmpty())
+            eligible = false
+        }
+        action.assertDoesNotExist()
+        settings.assertIsDisplayed()
+    }
+
+    @Test fun tvQuickActionsKeepPartyBesideSurpriseWithReadableFocus() {
+        lateinit var party: WatchPartyRoom
+        lateinit var surprise: String
+        var picks = 0
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            party = remember { WatchPartyRoom(session, WatchPartySearch(scope) { _, _ -> emptyMap() }) { true } }
+            surprise = stringResource(R.string.home_surprise_pick)
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                VortXTheme(useProfileTheme = false) { TvHomeQuickActions(party) { picks++; false } }
+            }
+        }
+        val shuffle = compose.onNodeWithText(surprise)
+        val action = compose.onNodeWithText("Watch Party")
+        val left = shuffle.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val right = action.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
+        assertTrue(right.left >= left.right && right.center.y in left.top..left.bottom)
+        shuffle.performClick()
+        val afterError = action.fetchSemanticsNode().boundsInRoot
+        assertTrue(afterError.center.y in left.top..left.bottom)
+        action.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("Watch Party", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        action.performClick()
+        compose.runOnIdle {
+            assertTrue(party.showing)
+            assertEquals(1, picks)
+            assertEquals(0, checks)
+            assertTrue(requests.isEmpty())
+        }
     }
 
     @Test fun focusedPartyTextOverridesTheThemeForContrast() {
