@@ -32,7 +32,7 @@ import {
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
 import type { SourceSort } from "../lib/settings";
-import { fileAlternatives, firstPerAddon, paginateSourceRows, sourceRows, type SourceRow } from "../lib/sourcePaging";
+import { fileAlternatives, firstPerAddon, paginateSourceRows, SourcePage, sourceRows, type AddonWindow, type SourceRow } from "../lib/sourcePaging";
 import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
 import { focusedControl, restoreControlFocus, tvFocusOn, type ControlData } from "./detailFocus";
 import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
@@ -80,6 +80,7 @@ import type { HopFacts } from "../lib/sourceStall";
 const TRAILER_HOST = "https://www.youtube-nocookie.com";
 
 interface SourceListSnapshot {
+  moves: (() => SourceRow)[];
   listed: RankedGroup[];
   visible: RankedGroup[];
   rules: string;
@@ -101,7 +102,7 @@ interface DetailState {
   // A list opened for a held episode stays free of the chooser through the redraw that starts playback.
   sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
-  sourcePage: number;
+  sourcePage: SourcePage;
   separate: { links: SourceSort; others: SourceSort } | null;
   limitPerAddon: boolean;
   sourceSearch: SourceSearchQuery;
@@ -190,7 +191,7 @@ export async function openDetail(
     presentations: new WeakMap(),
     sourceListMode: null,
     sourceFilter: null,
-    sourcePage: 0,
+    sourcePage: new SourcePage(),
     separate: null,
     limitPerAddon: false,
     sourceSearch: EMPTY_SOURCE_SEARCH,
@@ -525,7 +526,7 @@ async function loadStreams(type: string, id: string, current: () => boolean = ()
   const owner = state;
   const token = ++streamReqToken;
   state.streamsLoading = true;
-  state.sourcePage = 0;
+  state.sourcePage = new SourcePage();
   state.groups = [];
   state.backups = undefined;
   render();
@@ -681,10 +682,43 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       return showBackups(hit.node);
     case "refresh-sources":
       return refreshStreams();
+    case "source-top": {
+      if (!hostEl?.contains(hit.node) || !state.renderedSources) return true;
+      const control = hostEl.querySelector<HTMLElement>('.selected[data-action="filter"]') ??
+        hostEl.querySelector<HTMLElement>('[data-action="source-sort"][aria-pressed="true"]');
+      control?.focus({ preventScroll: true });
+      hostEl.querySelector<HTMLElement>(".source-search")?.scrollIntoView({ block: "start" });
+      return true;
+    }
+    case "source-more":
+    case "source-earlier":
+    case "source-fewer": {
+      const snapshot = state.renderedSources;
+      if (!hostEl?.contains(hit.node) || !snapshot) return true;
+      if (!alternativesCurrent(state, snapshot)) {
+        render();
+        return true;
+      }
+      const move = snapshot.moves[Number(hit.node.dataset.index)];
+      if (!move) return true;
+      const row = move();
+      const group = snapshot.visible.indexOf(row.group);
+      render();
+      // A new route for an existing file can be inside a closed alternatives group.
+      // Leave that choice closed and focus its disclosure instead of a hidden play button.
+      const target = hostEl.querySelector<HTMLButtonElement>(
+        `.stream[data-group="${group}"][data-index="${row.index}"]`);
+      const panel = target?.disabled ? target.closest('[role="group"]') : null;
+      const focus = panel ? hostEl.querySelector<HTMLElement>(`[aria-controls="${panel.id}"]`) : target;
+      focus?.focus({ preventScroll: true });
+      focus?.scrollIntoView({ block: "nearest" });
+      return true;
+    }
+
     case "source-page": {
       const page = Number(hit.node.dataset.page);
       if (Number.isInteger(page) && page >= 0) {
-        state.sourcePage = page;
+        state.sourcePage = new SourcePage(page);
         render();
       }
       return true;
@@ -719,17 +753,17 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
     }
     case "filter":
       state.sourceFilter = hit.node.dataset.base || null;
-      state.sourcePage = 0;
+      state.sourcePage = new SourcePage();
       render();
       return true;
     case "source-separate":
       state.separate = state.separate ? null : { links: sourceSortOf(getSettings().defaultSourceSort) ?? "best", others: "seeders" };
-      state.sourcePage = 0;
+      state.sourcePage = new SourcePage();
       render();
       return true;
     case "source-limit":
       state.limitPerAddon = !state.limitPerAddon;
-      state.sourcePage = 0;
+      state.sourcePage = new SourcePage();
       render();
       return true;
     case "source-other-sort":
@@ -739,7 +773,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       if (sort) {
         if (state.separate) state.separate[hit.action === "source-sort" ? "links" : "others"] = sort;
         else if (hit.action === "source-sort") updateSettings({ defaultSourceSort: sort });
-        state.sourcePage = 0;
+        state.sourcePage = new SourcePage();
         render();
       }
       return true;
@@ -760,14 +794,14 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       if (next && menu) {
         state.quickFilters = next;
         state.quickMenu = null;
-        state.sourcePage = 0;
+        state.sourcePage = new SourcePage();
         renderFocusing({ action: "quick-menu", menu }); // the choices close, so back to their chip
       }
       return true;
     }
     case "clear-source-search":
       state.sourceSearch = EMPTY_SOURCE_SEARCH;
-      state.sourcePage = 0;
+      state.sourcePage = new SourcePage();
       render();
       hostEl?.querySelector<HTMLInputElement>(".source-query")?.focus({ preventScroll: true });
       return true;
@@ -775,7 +809,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       state.sourceSearch = EMPTY_SOURCE_SEARCH;
       state.quickFilters = NO_QUICK_FILTERS;
       state.quickMenu = null;
-      state.sourcePage = 0;
+      state.sourcePage = new SourcePage();
       renderFocusing({ action: "quick-menu", menu: "range" }); // Reset goes away with the filters
       return true;
     case "show-filtered":
@@ -784,7 +818,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       // list, so no empty list stays open beside the note's own Show anyway.
       if (state.showFiltered) state.sourceListMode = state.bingeHeld ? "held" : "viewer";
       else if (streamCount(rankedFiltered(shownReleases())) === 0) state.sourceListMode = null;
-      state.sourcePage = 0;
+      state.sourcePage = new SourcePage();
       render();
       return true;
     case "select-season":
@@ -843,8 +877,6 @@ function render(): void {
     bindSourceSearch(hostEl, state, wishes.length ? null : caret);
     badgeSizes = fitBadges(hostEl);
     if (state.sourceListMode === "viewer") offerBadges(hostEl);
-    // Focus moves from Next to the first held row. Selecting it needs a fresh press.
-    else hostEl.querySelector<HTMLElement>(".streams")?.addEventListener("keydown", blockHeldActivation);
   }
 }
 
@@ -1183,6 +1215,7 @@ function sourceList(filtered: RankedGroup[]): string {
   const total = state.showFiltered ? streamCount(listed) : countPlayableStreams(state.groups);
   const settings = getSettings();
   const snapshot: SourceListSnapshot = {
+    moves: [],
     rules: sourceRules(settings),
     listed,
     visible: [],
@@ -1214,6 +1247,8 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
   const clear = host.querySelector<HTMLButtonElement>('[data-action="clear-source-search"]');
   const snapshot = owner.renderedSources;
   if (!field || !results || !count || !clear || !snapshot) return;
+  // Paging, Back to top and Next can move focus under a held key. Search replaces only this container's children.
+  results.addEventListener("keydown", blockHeldActivation);
   field.value = owner.sourceSearch.text;
   if (caret && !isPlayerOpen() && !dismissBadges) {
     field.focus({ preventScroll: true });
@@ -1222,7 +1257,7 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
   const update = () => {
     if (owner.renderedSources !== snapshot || !host.contains(field) || !sourcesCurrent(owner)) return;
     owner.sourceSearch = sourceSearchQuery(field.value);
-    owner.sourcePage = 0;
+    owner.sourcePage = new SourcePage();
     if (sourceRules(getSettings()) !== snapshot.rules) return render();
     const next = sourceResults(snapshot);
     results.innerHTML = next.html;
@@ -1232,7 +1267,6 @@ function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number 
     clear.hidden = !field.value;
     badgeSizes?.disconnect();
     badgeSizes = fitBadges(host);
-    if (owner.sourceListMode === "held") results.querySelector<HTMLElement>(".streams")?.addEventListener("keydown", blockHeldActivation);
   };
   field.addEventListener("input", update);
   field.addEventListener("keydown", (event) => {
@@ -1294,11 +1328,15 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   const limited = canLimit && state.limitPerAddon;
   const top = canLimit ? firstPerAddon(first, 3) : first;
   const rest = canLimit ? firstPerAddon(second, 3) : second;
-  const extra = all.length - top.length - rest.length;
+  const summary = limited ? top.concat(rest) : first.concat(second);
+  const page = paginateSourceRows(summary, state.sourcePage.index);
+  const expanded = state.sourcePage.expand(visible, state.groups, [first, second], page.rows);
+  // Top three can straddle a page boundary. Count each extra match only once.
+  const preview = limited && expanded.added ? new Set(summary) : null;
+  const revealed = preview ? expanded.rows.filter(row => !preview.has(row)).length : 0;
+  const extra = all.length - top.length - rest.length - revealed;
   const tools = sourceTools({ sort: split?.links ?? sort, otherSort: split?.others, extra, limited,
     filters: state.quickFilters, menu: state.quickMenu, index: scoped });
-  const boundary = limited ? top.length : first.length;
-  const page = paginateSourceRows(limited ? top.concat(rest) : first.concat(second), state.sourcePage);
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = snapshot.kept;
   const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
@@ -1317,36 +1355,69 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   const oneVideo = owner.meta && !isSchedule(owner.meta) && (torrentMovie(owner) ||
     (owner.type === "series" && episode && !owner.liveEpisodes.has(episode)));
   let currentListing: boolean | undefined;
-  const bundles = fileAlternatives(page.rows, stream => !!oneVideo && (!kept || kept.has(stream)) &&
+  const bundles = fileAlternatives(expanded.rows, stream => !!oneVideo && (!kept || kept.has(stream)) &&
     !!linkAvailability(stream) && isWebReady(stream) && shownReleases().verdict(stream) !== "dead" &&
     (currentListing ??= !!owner.listingCurrent?.()));
+  // Alternatives may be displayed with a different add-on's primary row. Put each control
+  // after the last visible bundle containing one of that installation's rows, never inside it.
+  const lastBundle = new Map<AddonWindow, number>();
+  for (const bundle of bundles) {
+    for (const row of [bundle.first, ...bundle.alternatives]) {
+      const window = expanded.controls.get(row);
+      if (window) lastBundle.set(window, bundle.position);
+    }
+  }
+  const footers = new Map<number, string>();
+  snapshot.moves = [];
+  for (const [window, position] of lastBundle) {
+    const label = window.group.addon.trim();
+    const safe = label && !/[:/?#@=\\]|\w\.[a-z]{2,}\b|[a-z0-9_-]{32,}/i.test(label);
+    const matches = visible.filter(group => group.addon.trim() === label);
+    const ordinal = matches.length > 1 ? " (" + (matches.indexOf(window.group) + 1) + ")" : "";
+    const name = (safe ? escapeHtml(label) : "this add-on") + ordinal;
+    const button = (move: (() => SourceRow) | undefined, action: string, text: string) => move
+      ? `<button class="chip" data-action="source-${action}" data-index="${snapshot.moves.push(move) - 1}">${text} from ${name}</button>` : "";
+    const footer = `<div class="source-addon-page">
+      ${button(window.earlier, "earlier", "Show earlier")}${button(window.more, "more", "Show more")}${button(window.fewer, "fewer", "Show fewer")}
+      <span class="muted small">${window.shown} of ${window.total} shown</span></div>`;
+    footers.set(position, (footers.get(position) ?? "") + footer);
+  }
+
   const rows = bundles.map(({ first, alternatives, position: i }) => {
     const position = page.first - 1 + i;
-    const heading = split && (i === 0 || position === boundary)
-      ? `<h3 class="quality-eyebrow">${position < boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
+    const heading = split && (i === 0 || i === expanded.boundary)
+      ? `<h3 class="quality-eyebrow">${i < expanded.boundary ? "Links matching the Instant filter" : "Torrents and other sources"}</h3>` : "";
     const primary = heading + draw(first);
-    if (!alternatives.length) return primary;
+    const footer = footers.get(i) ?? "";
+    if (!alternatives.length) return primary + footer;
     const id = `file-options-${position}`;
     return primary + `<div class="source-filter"><button class="chip" data-action="source-alternatives"
       aria-expanded="false" aria-controls="${id}">${alternativesLabel(alternatives.length, false)}</button></div>
       <div class="streams" id="${id}" role="group" aria-label="Alternatives for this file" hidden>
         ${alternatives.map((row, n) => draw(row, n + 1)).join("")}
-      </div>`;
+      </div>` + footer;
   }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
   const empty = page.rows.length ? "" : state.sourceSearch.terms.length
     ? `<p class="muted small source-empty">No sources match. Clear search or change the list filters.</p>`
     : narrowed ? `<p class="muted small source-empty">No sources match these list filters. Choose All or Reset list filters.</p>` : "";
-  const pageNav = page.pageCount > 1
+  const back = expanded.rows.length > 6 || expanded.controls.size
+    ? `<div class="source-return">
+        <span class="muted small">${expanded.rows.length} of ${all.length} shown</span>
+        <button class="chip source-back-top" data-action="source-top">Back to top</button>
+      </div>` : "";
+  const range = expanded.added ? `Page ${page.page + 1} of ${page.pageCount} · ${expanded.rows.length} shown`
+    : `Sources ${page.first}–${page.last} of ${page.total}`;
+  const pageNav = page.pageCount > 1 && expanded.rows.length < all.length
     ? `<nav class="source-filter source-pagination" aria-label="Source pages">
         <button class="chip" data-action="source-page" data-page="${page.page - 1}" ${page.page === 0 ? "disabled" : ""}>Previous</button>
-        <span class="muted small" role="status">Sources ${page.first}–${page.last} of ${page.total}</span>
+        <span class="muted small" role="status">${range}</span>
         <button class="chip" data-action="source-page" data-page="${page.page + 1}" ${page.page === page.pageCount - 1 ? "disabled" : ""}>Next</button>
       </nav>` : "";
   const total = streamCount(snapshot.listed);
   return {
-    count: `${page.total} of ${total} ${total === 1 ? "source" : "sources"}`,
-    html: `${filterBar}${tools}${hidden}<div class="streams">${rows}</div>${empty}${pageNav}`,
+    count: `${page.total + revealed} of ${total} ${total === 1 ? "source" : "sources"}`,
+    html: `${filterBar}${tools}${hidden}${back}<div class="streams">${rows}</div>${empty}${pageNav}`,
   };
 }
 
@@ -2039,7 +2110,7 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
   owner.listingCurrent = ready.request.current;
   owner.backups = ready.request.more;
   owner.streamsLoading = false;
-  owner.sourcePage = 0;
+  owner.sourcePage = new SourcePage();
   render();
   return true;
 }
@@ -2053,7 +2124,7 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string, current
   if (!lookup && owner.prepared?.episodeId !== episodeId) return refresh();
   const token = ++streamReqToken;
   owner.streamsLoading = true;
-  owner.sourcePage = 0;
+  owner.sourcePage = new SourcePage();
   owner.groups = [];
   render();
   function active(): boolean {
@@ -2118,7 +2189,7 @@ function holdSources(owner: DetailState, unresolved = false): void {
   owner.quickFilters = NO_QUICK_FILTERS;
   owner.quickMenu = null;
   owner.pickerOpen = false;
-  owner.sourcePage = 0;
+  owner.sourcePage = new SourcePage();
   owner.bingeHeld = true;
   owner.sourceListMode = "held";
   if (keepPlaying) {
@@ -2325,7 +2396,7 @@ async function closeEpisode(): Promise<boolean> {
   state.groups = [];
   state.streamsLoading = false;
   liftBingeHold(state);
-  state.sourcePage = 0;
+  state.sourcePage = new SourcePage();
   state.sourceListMode = null;
   state.sourceFilter = null;
   state.pickerOpen = false;

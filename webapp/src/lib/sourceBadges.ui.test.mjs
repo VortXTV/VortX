@@ -141,6 +141,7 @@ test("a held episode keeps focus on its sources and saves the first badge offer 
     assert.match(host.innerHTML,/did not start on its own/);
     const focused = document.activeElement.dataset;
     assert.equal(focused.action ?? focused.choice,"play-stream","the first source keeps TV focus");
+    assert.equal(document.activeElement.dispatchEvent(keydown("Enter", { repeat: true })), false);
     assert.equal(chooser(),null);
     assert.equal(getSettings()[SEEN],false);
 
@@ -190,7 +191,7 @@ test("settings repaint preserves the style choice, row previews and per-category
   assert.equal(host.querySelector(".sb-options"),null);
 });
 
-test("a held remote OK cannot choose Plain or play a source on the next key repeat", async () => {
+async function useRemote() {
   const {initTvPlatform} = await import("./tvnav.ts");
   window.webOS = {};
   globalThis.MutationObserver = class { observe() {} };
@@ -198,6 +199,83 @@ test("a held remote OK cannot choose Plain or play a source on the next key repe
   host.id = "detail-host";
   host.classList.add("active");
   initTvPlatform();
+}
+
+for (const tv of [false, true]) {
+  test("a held " + (tv ? "remote OK" : "desktop Enter") + " stops after a source page or focus change", async () => {
+    if (tv) await useRemote();
+    const previous = groups, settings = getSettings(), started = plays;
+    const streams = Array.from({ length: 201 }, (_, i) => ({
+      url: "https://media.invalid/" + i + ".mp4", name: "[RD+] 1080p",
+      // The second expansion lands inside a closed alternatives group.
+      ...(i === 79 || i === 80 ? { infoHash: "1".repeat(40), fileIdx: 0 } : {}),
+    }));
+    globalThis.groups = [{ ...previous[0], streams }];
+    updateSettings({ [SEEN]: true, useAddonOrder: true });
+    const clicked = [];
+    const select = event => { clicked.push(event.target.dataset.action); void handleDetailClick(event.target); };
+    host.addEventListener("click", select);
+    const enter = repeat => {
+      const target = document.activeElement;
+      // The browser activates an uncancelled Enter. TV navigation clicks during document capture.
+      if (target.dispatchEvent(keydown("Enter", { repeat })) && !tv) target.click();
+    };
+    const release = () => document.activeElement.dispatchEvent(new FakeEvent("keyup", { key: "Enter", bubbles: true }));
+    const repeat = () => {
+      const target = document.activeElement, count = clicked.length;
+      enter(true);
+      assert.equal(clicked.length, count, "repeat cannot press " + target.dataset.action);
+      assert.equal(document.activeElement, target);
+    };
+    const hold = action => {
+      host.querySelector('[data-action="' + action + '"]').focus();
+      enter(false);
+      assert.equal(clicked.at(-1), action);
+      repeat();
+      release();
+    };
+    try {
+      await open(); await toggle();
+      const field = host.querySelector(".source-query");
+      field.value = "1080p";
+      field.dispatchEvent(new FakeEvent("input"));
+      hold("source-more");
+      assert.equal(document.activeElement.dataset.index, "40");
+      hold("source-more");
+      assert.equal(document.activeElement.dataset.action, "source-alternatives");
+      assert.equal(document.activeElement.getAttribute("aria-expanded"), "false");
+      hold("source-alternatives");
+      assert.equal(document.activeElement.getAttribute("aria-expanded"), "true");
+      hold("source-more");
+      hold("source-more");
+      for (const action of ["source-more", "source-earlier", "source-fewer", "source-page", "source-top"]) {
+        host.querySelector('[data-action="' + action + '"]:not([disabled])').focus();
+        repeat();
+      }
+      hold("source-earlier");
+      assert.equal(document.activeElement.dataset.index, "40");
+      hold("source-top");
+      assert.equal(document.activeElement.dataset.action, "source-sort");
+      assert.equal(sourceIds().length, 160);
+      hold("source-fewer");
+      assert.equal(document.activeElement.dataset.index, "39");
+      assert.equal(plays, started);
+      enter(false);
+      release();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(plays, started + 1);
+      assert.equal(lastPlay.url, streams[39].url);
+    } finally {
+      host.removeEventListener("click", select);
+      closeDetail();
+      globalThis.groups = previous;
+      updateSettings({ [SEEN]: settings[SEEN], useAddonOrder: settings.useAddonOrder });
+    }
+  });
+}
+
+test("a held remote OK cannot choose Plain or play a source on the next key repeat", async () => {
+  await useRemote();
   updateSettings(BADGE_DEFAULTS);
   await open();
   let playClicks = 0;

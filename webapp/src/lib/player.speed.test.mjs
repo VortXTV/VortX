@@ -169,7 +169,14 @@ test("another profile and an A to B to A switch never retarget an old editor", a
   ui.choose("remember");
   const stale = ui.button("reset"), saved = rateKeys();
   assert.doesNotMatch(JSON.stringify(saved), /account-first|second/);
+  assert.equal(stale.disabled, false);
+  stale.focus();
   ui.profiles.setActiveProfile("second");
+  assert.equal(ui.find("#pl-menu-settings").hidden, false);
+  assert.ok(ui.button("reset").disabled);
+  const active = document.activeElement;
+  assert.ok(active.isConnected && !active.disabled, "focus moves off the retired speed button");
+  assert.equal(active, ui.open().querySelector('[data-action="player-aspect"][aria-checked="true"]'));
   ui.profiles.setActiveProfile("first");
   stale.click();
   ui.button("1.75")?.click();

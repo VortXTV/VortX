@@ -673,15 +673,21 @@ for (const event of ["vortx:profile-changed","vortx:addons-changed"]) {
       notify();
       assert.equal(reads,0,"the closed sheet does not parse optional details");
       ui.host.querySelector("#pl-settings-btn").click();
-      const button = menu.querySelector('[data-action="player-speed"]');
+      // The closed-sheet profile change already retired the speed controls.
+      const profile = event === "vortx:profile-changed";
+      const selector = profile ? '[data-action="player-aspect"][aria-checked="true"]' : '[data-action="player-speed"]';
+      const button = menu.querySelector(selector);
+      assert.equal(button.disabled, false);
       button.focus();
       notify();
       assert.match(menu.textContent,/Reported source/,"still admitted");
       allowed = false;
       notify();
       assert.doesNotMatch(menu.innerHTML,/Reported source|720p|HEVC/);
-      assert.equal(document.activeElement,button);
-      assert.ok(button.isConnected);
+      const active = menu.querySelector(selector);
+      assert.equal(document.activeElement, active);
+      assert.ok(active.isConnected && !active.disabled);
+      if (!profile) assert.equal(active, button, "removing only the source section keeps the original control");
       assert.equal(menu.hidden,false);
       assert.equal(ui.video.paused,false);
       assert.equal(ui.video.currentTime,600);

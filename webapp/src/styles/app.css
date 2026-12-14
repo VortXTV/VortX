@@ -862,9 +862,48 @@ input:focus-visible {
   color: var(--muted-2);
   font-variant-numeric: tabular-nums;
 }
+.source-addon-page {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  margin-block: .3rem .65rem;
+  font-variant-numeric: tabular-nums;
+}
+.source-addon-page .chip {
+  min-height: 44px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.source-return {
+  position: sticky;
+  top: var(--brandbar-h);
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding-block: .5rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--surface-3);
+  font-variant-numeric: tabular-nums;
+}
+.chip.source-back-top {
+  flex-shrink: 0;
+  min-height: 44px;
+}
+.source-results .stream,
+.source-results [data-action="source-alternatives"],
+.source-results .source-addon-page .chip {
+  scroll-margin-top: calc(var(--brandbar-h) + 4rem);
+}
+
+
 /* The source list's order and list filters (sourceListControls.ts): Best / Size / Seeders beside the Range and
    Codec chips, wrapping under each other on a narrow screen. The open choices reuse .source-filter. */
 .source-search {
+  scroll-margin-top: calc(var(--brandbar-h) + var(--space-md));
   display: flex;
   flex-wrap: wrap;
   align-items: center;
