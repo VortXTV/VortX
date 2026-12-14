@@ -788,7 +788,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
     tag = "v0.5.8-beta.1"
     dispatch_step = "Verify protected Beta 1 artifact-only dispatch"
     candidate = "v0.5.8-beta.1-candidate.3"
-    spare = None
+    alternate = None
     aether_graph = MODULE.BETA058_AETHER_PACKAGES
     prior = {
         "v0.5.8-beta.1-candidate.1": "7b7d2a1211afb30351f049ed2e6190a47c284b1c",
@@ -907,7 +907,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
             start = text.index(f"      - name: {name}\n")
             end = text.find("\n      - ", start + 1)
             return text[start:end]
-        for candidate in (self.candidate, self.spare) if self.spare else (self.candidate,):
+        for candidate in (self.candidate, self.alternate) if self.alternate else (self.candidate,):
             with self.subTest(candidate=candidate):
                 self.assert_protected_gates(step, root, candidate)
 
@@ -937,8 +937,10 @@ class NativeBeta058Contract(NativeBeta12Contract):
         binding = step("android-release.yml", "Bind the build to the requested release tag (fail closed)")
         self.assertEqual(binding.count(f"{ref}:{candidate}"), 1)
         self.assertEqual(step("android-release.yml", MODULE.BETA13_ANDROID_BACKUP_CAS).count(ref), 1)
-        # The if-list plus the extended, JNI sync and TV exit suite conditions.
-        self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref), 4)
+        # The if-list, extended, JNI and TV suite conditions, plus the new host capabilities on Beta 2.
+        capabilities = self.tag == MODULE.NATIVE_058_BETA2_TAG and candidate == self.candidate
+        self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref),
+                         5 if capabilities else 4)
         self.assertEqual(MODULE.BETA058_ANDROID_SUITES,
                          MODULE.BETA15_ANDROID_SUITES + ("com.vortx.android.player.PlayerTvExitContractTest",))
         draft = step("android-release.yml", MODULE.ANDROID_DRAFT_STEP)
@@ -977,13 +979,13 @@ class NativeBeta058Contract(NativeBeta12Contract):
         current = "refs/tags/" + self.candidate
         self.assertTrue(admitted(apple, current, ""))
         self.assertTrue(admitted(android, current, self.candidate))
-        if self.spare:
-            spare_ref = "refs/tags/" + self.spare
-            self.assertTrue(admitted(apple, spare_ref, ""))
-            self.assertTrue(admitted(android, spare_ref, self.spare))
-            self.assertFalse(admitted(apple, spare_ref, self.spare))
-            self.assertFalse(admitted(android, spare_ref, self.candidate))
-            self.assertFalse(admitted(android, current, self.spare))
+        if self.alternate:
+            alternate_ref = "refs/tags/" + self.alternate
+            self.assertTrue(admitted(apple, alternate_ref, ""))
+            self.assertTrue(admitted(android, alternate_ref, self.alternate))
+            self.assertFalse(admitted(apple, alternate_ref, self.alternate))
+            self.assertFalse(admitted(android, alternate_ref, self.candidate))
+            self.assertFalse(admitted(android, current, self.alternate))
         for tail in ("-candidate.4", "-candidate.10", self.candidate.removeprefix(self.tag) + "x", ""):
             ref = "refs/tags/" + self.tag + tail
             with self.subTest(ref=ref):
@@ -1336,25 +1338,25 @@ class NativeBeta058Contract(NativeBeta12Contract):
 class NativeBeta058Beta2Contract(NativeBeta058Contract):
     """Replay every protected 0.5.8 gate for Build 304 and reject cross-beta receipts.
 
-    Candidate 1 was cut from the code before the binge fixes and keeps Build 304. Only candidate 2 backs the tag.
+    Candidates 1 and 2 also used Build 304. Only candidate 3 can supply the original packages.
     """
 
     tag = "v0.5.8-beta.2"
     dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
-    candidate = "v0.5.8-beta.2-candidate.2"
-    spare = "v0.5.8-beta.2-candidate.3"
+    candidate = "v0.5.8-beta.2-candidate.3"
+    alternate = "v0.5.8-beta.2-candidate.2"
 
     @property
     def aether_graph(self):
         return MODULE.BETA058_2_AETHER_PACKAGES
 
-    def test_beta_2_rejects_beta_1_pins_and_the_spare_as_final_evidence(self):
+    def test_beta_2_rejects_beta_1_pins_and_candidate_2_as_final_evidence(self):
         absent = {"libtruehd": "absent"}
         with self.assertRaisesRegex(ValueError, "resolution source or pins"):
             self.check_aether(MODULE.BETA058_AETHER_PACKAGES, absent)
         with self.assertRaisesRegex(ValueError, "resolution source or pins"):
             self.check_aether(self.aether_graph, absent, NativeBeta058Contract.tag)
-        self.assert_previous_build_rejected(self.spare, "5" * 40)
+        self.assert_previous_build_rejected(self.alternate, "808fb9722360c5cbb9afd08b5a0a89b4e3be53c8")
 
     prior = {**NativeBeta058Contract.prior,
              NativeBeta058Contract.candidate: NativeBeta058Contract.frozen_source,
@@ -1364,7 +1366,33 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
     engine = "e398eb352b9396ae02e86557a9edd191d51065e9"
     jni_totals = (119, 64)
     preflight_mode = "beta058-2-candidate-preflight"
-    rejected_candidates = ("1", "3", "4", "9")
+    rejected_candidates = ("1", "2", "4", "9")
+
+    def test_protected_regressions_require_both_engine_capabilities_only_on_the_new_candidate(self):
+        workflow = (ROOT / ".github/workflows/android-release.yml").read_text()
+        step = workflow.split("      - name: " + MODULE.BETA14_ANDROID_REGRESSIONS + "\n", 1)[1].split("\n      - name:", 1)[0]
+        setup = step[step.index("          suites=("):step.index("          ./gradlew ")]
+        # Exercise the actual release shell through selection of the Gradle filters. The
+        # fixture only supplies bytes for the pre-test digest check, never a JNI result.
+        probe = textwrap.dedent(setup) + r"""
+[[ " ${filters[*]} " == *" --tests com.vortx.android.engine.NativeDurableWatchReceiptJniTest "* ]]
+python3 -c 'import os; print(*(os.environ.get(k, "absent") for k in ("VORTX_JNI_SYNC", "VORTX_EXPECT_ARCHIVE_REPLAY", "VORTX_EXPECT_EDITION_RESUME")))'
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            library = Path(temp) / "fixture"
+            library.write_bytes(b"host digest fixture")
+            env = {"PATH": os.environ["PATH"], "VORTX_JNI_LIBRARY": str(library),
+                   "VORTX_JNI_EXPECTED_SHA256": hashlib.sha256(library.read_bytes()).hexdigest()}
+            for ref, expected in ((self.candidate, "1 1 1"), (self.alternate, "1 absent absent"),
+                                  (NativeBeta058Contract.candidate, "1 absent absent")):
+                env["GITHUB_REF"] = "refs/tags/" + ref
+                with self.subTest(ref=ref):
+                    result = subprocess.run(["bash", "-euc", probe], cwd=temp, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+            env.update(GITHUB_REF="refs/tags/" + self.candidate, VORTX_JNI_EXPECTED_SHA256="0" * 64)
+            self.assertNotEqual(subprocess.run(["bash", "-euc", probe], cwd=temp, env=env,
+                                               capture_output=True).returncode, 0)
 
     def test_beta_1_and_2_reject_exchanged_jni_rosters_even_with_the_correct_engine(self):
         for current, other in ((self, NativeBeta058Contract), (NativeBeta058Contract, self)):

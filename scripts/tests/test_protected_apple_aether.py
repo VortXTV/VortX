@@ -1,7 +1,7 @@
 """Protected Apple Aether pins: per-ref package maps, exact graph pins, fail-closed release refs.
 
 0.5.8 Beta 1 and Beta 2 candidate.1 retain the AetherEngine 7.53.0 graph.
-Beta 2 candidate.2 and its spare candidate.3 use the 7.82.0 graph in app/project.yml.
+Beta 2 candidates .2 and .3 use the 7.82.0 graph in app/project.yml.
 
 Synthetic SwiftPM locks and checkouts only; no xcodebuild, network or GitHub context.
 """
@@ -35,8 +35,8 @@ CHECKER = load("ci_direct_beta", "scripts/verify-ci-direct-beta.py")
 SOURCE = "a" * 40
 # Frozen: 0.5.8 Beta 1 is built from this ref on the AetherEngine 7.53.0 graph; its map entry never changes.
 CANDIDATE = "refs/tags/v0.5.8-beta.1-candidate.3"
-BETA2 = "refs/tags/v0.5.8-beta.2-candidate.2"
-BETA2_SPARE = "refs/tags/v0.5.8-beta.2-candidate.3"
+BETA2_PREVIOUS = "refs/tags/v0.5.8-beta.2-candidate.2"
+BETA2 = "refs/tags/v0.5.8-beta.2-candidate.3"
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
 BETA1_PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
 BETA2_PRIOR = "refs/tags/v0.5.8-beta.2-candidate.1"
@@ -195,9 +195,9 @@ class ProtectedResolution(ResolutionCase):
         (admitted, trait_gated), = CHECKER.aether_resolutions("v0.5.8-beta.1")
         self.assertEqual((receipt["packages"], receipt["traitGatedPackages"]), (admitted, trait_gated))
 
-    def test_beta_2_and_its_spare_bind_the_reviewed_graph_with_their_own_identities(self):
+    def test_beta_2_and_previous_candidate_bind_the_reviewed_graph_with_their_own_identities(self):
         self.assertEqual("refs/tags/" + CHECKER.build_tag("v0.5.8-beta.2"), BETA2)
-        for ref in (BETA2, BETA2_SPARE):
+        for ref in (BETA2_PREVIOUS, BETA2):
             with self.subTest(ref=ref):
                 receipt = self.resolve(ref, list(MANDATORY_PINS.values()))
                 self.assertEqual(receipt["ref"], ref)
@@ -413,7 +413,7 @@ class TraitGatedPackages(ResolutionCase):
             for key, (name, location, version, revision) in packages.items():
                 with self.subTest(ref=ref, package=name):
                     if key in VERIFIER.TRAIT_GATED:
-                        if ref in (BETA2, BETA2_SPARE):
+                        if ref in (BETA2_PREVIOUS, BETA2):
                             self.assertEqual((name, location, version, revision), CURRENT_PINS[key])
                         else:
                             self.assertEqual((version, revision), (None, None))
@@ -500,7 +500,7 @@ class FailClosedReleaseRefs(unittest.TestCase):
             return VERIFIER.release_build_mode()
 
     def test_every_listed_ref_is_protected(self):
-        for ref in (*HISTORICAL, *PRIOR, CANDIDATE, BETA2, BETA2_SPARE):
+        for ref in (*HISTORICAL, *PRIOR, CANDIDATE, BETA2_PREVIOUS, BETA2):
             with self.subTest(ref=ref):
                 self.assertEqual(self.mode(ref, "v0.5.7" if ref == "refs/tags/v0.5.7" else ""), "protected")
 
@@ -657,7 +657,7 @@ class MacSigningFailsClosed(unittest.TestCase):
                 self.assertIn(f"\n          {line}\n", self.environment_block)
 
     def test_a_protected_ref_without_the_protected_resolve_mode_never_signs(self):
-        for ref in (*HISTORICAL, *PRIOR, CANDIDATE, BETA2, BETA2_SPARE):
+        for ref in (*HISTORICAL, *PRIOR, CANDIDATE, BETA2_PREVIOUS, BETA2):
             for mode in ("", "unprotected"):
                 with self.subTest(ref=ref, mode=mode):
                     result, signed = self.sign(ref, mode)
@@ -817,8 +817,8 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_82)
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
             with self.subTest(ref=ref):
-                self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in (BETA2, BETA2_SPARE))
-                self.assertEqual(packages == VERIFIER.AETHER_7_82, ref in (BETA2, BETA2_SPARE))
+                self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in (BETA2_PREVIOUS, BETA2))
+                self.assertEqual(packages == VERIFIER.AETHER_7_82, ref in (BETA2_PREVIOUS, BETA2))
 
     def test_bundled_licence_notes_follow_the_current_map(self):
         notes = (ROOT / "app/Resources/licenses/aether-engine/README.txt").read_text()
@@ -835,7 +835,7 @@ class SourceTreeContracts(unittest.TestCase):
                          FFMPEGBUILD_LICENCE_README[CURRENT_PINS["ffmpegbuild"][2]])
 
     def test_every_protected_ref_keeps_its_reviewed_map(self):
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE, BETA2, BETA2_SPARE})
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE, BETA2_PREVIOUS, BETA2})
         for ref in HISTORICAL:
             with self.subTest(ref=ref):
                 self.assertIs(VERIFIER.PACKAGES_BY_REF[ref], VERIFIER.AETHER_7_53)
@@ -900,7 +900,7 @@ class SourceTreeContracts(unittest.TestCase):
         # Same refs as the lists these steps used to carry: recovery dispatches run only from main, so every
         # PACKAGES_BY_REF tag reaches the resolve step, and the map holds exactly those eleven refs.
         self.assertIn('[ "$GITHUB_REF" = refs/heads/main ]', step_block(workflow, "Validate immutable Beta 1 source recovery"))
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE, BETA2, BETA2_SPARE})
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE, BETA2_PREVIOUS, BETA2})
 
     def test_every_ref_a_protected_step_lists_is_a_reviewed_package_map_ref(self):
         # The non-Aether protected steps keep their own ref lists. A ref added to one of them and forgotten in
@@ -942,7 +942,7 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertEqual(re.findall(r'test "\$GITHUB_REF" = (refs/[^\s&|;}]+)',
                                     identities["Verify protected Beta 1 artifact-only dispatch"]), [*BETA1_PRIOR, CANDIDATE])
         self.assertEqual(re.findall(r'test "\$GITHUB_REF" = (refs/[^\s&|;}]+)',
-                                    identities["Verify protected Beta 2 artifact-only dispatch"]), [BETA2_PRIOR, BETA2, BETA2_SPARE])
+                                    identities["Verify protected Beta 2 artifact-only dispatch"]), [BETA2_PRIOR, BETA2_PREVIOUS, BETA2])
 
     def test_checker_receipts_match_the_verifier_maps(self):
         self.assertEqual(CHECKER.BETA12_AETHER_PACKAGES, {
@@ -958,7 +958,7 @@ class SourceTreeContracts(unittest.TestCase):
             with self.subTest(ref=ref):
                 self.assertEqual(digest(CHECKER.BETA12_AETHER_PACKAGES),
                                  digest(receipt_packages(VERIFIER.PACKAGES_BY_REF[ref])))
-        for ref in (BETA2, BETA2_SPARE):
+        for ref in (BETA2_PREVIOUS, BETA2):
             with self.subTest(ref=ref):
                 self.assertEqual(digest(CHECKER.BETA058_2_AETHER_PACKAGES),
                                  digest(receipt_packages(MANDATORY_PINS)))

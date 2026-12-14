@@ -59,8 +59,8 @@ PROTECTED_RELEASES = {
     NATIVE_BETA15_TAG: ("v0.5.6-beta.15-candidate.6", "301", "beta15-candidate-preflight"),
     # Candidate 1 was cancelled and candidate 2 failed its tvOS build. Only candidate 3 can back Build 303.
     NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.3", "303", "beta058-1-candidate-preflight"),
-    # Candidate 1 was cut from the code before the binge fixes. Only candidate 2 can back Build 304.
-    NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.2", "304", "beta058-2-candidate-preflight"),
+    # Candidate 1 predates the binge fixes and candidate 2 failed Android regressions. Only candidate 3 can back Build 304.
+    NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.3", "304", "beta058-2-candidate-preflight"),
 }
 NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
 NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
@@ -231,7 +231,7 @@ BETA058_AETHER_PACKAGES = {
     "smbclient": {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
                   "location": "https://github.com/kishikawakatsumi/SMBClient"},
 }
-# Beta 2 candidate.2 uses the four packages resolved by the reviewed Xcode 27.2 packaging run.
+# Beta 2 candidates .2 and .3 use the four packages resolved by the reviewed Xcode 27.2 packaging run.
 # LibTrueHD was absent. A different trait resolution needs review before hosted evidence can be accepted.
 BETA058_2_AETHER_PACKAGES = {
     "aetherengine": {"version": "7.82.0", "revision": "422784f7f1309129537f307decddb29acb093062",
