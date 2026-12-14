@@ -34,6 +34,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,6 +57,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -90,6 +93,7 @@ import com.vortx.android.party.WatchPartyClientSession.ResumeNotice
 import com.vortx.android.party.WatchPartyClientSession.UiState.Phase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private val WatchPartyClientSession.UiState.partyStatus: String
@@ -175,7 +179,7 @@ internal fun WatchPartyPanel(session: WatchPartyClientSession, localVideo: Strin
                 if (!LocalTvRoom.current) TextButton(onClick = { takingBreak = true }) { Text("Take a break") }
             }
         } else Text("The host controls play, pause and seeking. Keep VortX open at 1×.")
-        PartyChatPanel(session)
+        PartyChatPanel(session, room?.takeIf { it.session === session }?.nicknames)
     }
     if (room?.television == true && !connecting && !leaving && !takingBreak) {
         Dialog(onDismissRequest = ::dismiss,
@@ -613,7 +617,7 @@ private fun PartyHostInvite(session: WatchPartyClientSession) {
 }
 
 @Composable
-private fun PartyChatPanel(session: WatchPartyClientSession) {
+private fun PartyChatPanel(session: WatchPartyClientSession, names: WatchPartyNicknameStore?) {
     // Keep observing the erase on pause. Neither lines nor keyboard input belong in saved state.
     val offered by session.chat.collectAsState()
     val view = offered?.takeIf(session::chatVisible) ?: return
@@ -635,47 +639,122 @@ private fun PartyChatPanel(session: WatchPartyClientSession) {
             RoomAction("Mute and clear chat", style = RoomStyle.TEXT) { session.setChat(view.ticket, false) }
             if (phone) {
                 CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-                    var draft by remember(view.ticket) { mutableStateOf("") }
-                    var rejected by remember(view.ticket) { mutableStateOf(false) }
-                    fun send(text: String) {
-                        rejected = !session.sendChat(view.ticket, text)
-                        if (!rejected && text == draft) draft = ""
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = { send("Ready!") }) { Text("Ready!") }
-                        TextButton(onClick = { send("Pause please") }) { Text("Pause please") }
-                    }
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { text ->
-                            rejected = text.length > 240 || text.toByteArray().size > 240
-                            draft = if (rejected) "" else text
-                        },
-                        label = { Text("Short message") },
-                        singleLine = true,
-                        isError = rejected,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
-                            autoCorrectEnabled = false, imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { if (draft.isNotBlank()) send(draft) }),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(onClick = { send(draft) }, enabled = draft.isNotBlank()) { Text("Send message") }
-                    if (rejected) Text("Use up to 240 bytes of plain text. Leave out links, invites and account details. Wait two seconds between messages.")
+                    key(view.ticket, names) { PartyChatComposer(session, view, names) }
                 }
             } else if (companion == null) {
                 Text("You can read chat on TV. To send a message, join on your phone or tablet.")
             }
+            if (!phone && companion != null) Text("Set or change your nickname on the paired phone.")
             PartyChatLines(view.lines)
         }
     }
 }
 
 @Composable
-internal fun PartyChatLines(lines: List<WatchPartyChat.Line>) {
+internal fun PartyChatComposer(
+    session: WatchPartyClientSession, view: WatchPartyChat.View, names: WatchPartyNicknameStore?,
+    compact: Boolean = false,
+) {
+    val scope = rememberCoroutineScope()
+    var nickname by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(names != null) }
+    var editing by remember { mutableStateOf(false) }
+    var candidate by remember { mutableStateOf("") }
+    var nameError by remember { mutableStateOf<String?>(null) }
+    var draft by remember { mutableStateOf("") }
+    var rejected by remember { mutableStateOf(false) }
+    var overflow by remember { mutableStateOf(false) }
+    if (names != null) {
+        LaunchedEffect(names) {
+            val saved = withContext(Dispatchers.IO) { runCatching { names.read() } }
+            if (session.chatVisible(view)) {
+                nickname = saved.getOrNull()
+                if (saved.isFailure) nameError = "Couldn’t load your nickname. Messages will show Member."
+                busy = false
+            }
+        }
+        fun save(name: String?) {
+            if (busy || !session.chatVisible(view)) return
+            busy = true
+            scope.launch {
+                if (!session.chatVisible(view)) return@launch
+                val saved = withContext(Dispatchers.IO) { runCatching { names.write(name) }.isSuccess }
+                if (!session.chatVisible(view)) return@launch
+                busy = false
+                if (saved) {
+                    nickname = name
+                    nameError = null
+                    editing = false
+                    candidate = ""
+                } else nameError = "Couldn’t update your nickname on this device. Try again."
+            }
+        }
+        if (editing) {
+            val valid = names.allowed(candidate)
+            OutlinedTextField(
+                value = candidate,
+                onValueChange = { candidate = if (it.length <= 240) it else "" },
+                label = { Text("Nickname") }, singleLine = true, enabled = !busy,
+                isError = candidate.isNotEmpty() && valid == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text("Saved only for this profile on this device. Everyone in chat sees it on your new messages.")
+            if (valid == null) Text("Use 1–20 characters, up to 48 bytes. Start with a letter or number. Avoid roles, account details and long numbers.")
+            Row {
+                TextButton(enabled = !busy && valid != null, onClick = { valid?.let(::save) }) { Text("Save") }
+                TextButton(enabled = !busy, onClick = { save(null) }) { Text("Clear") }
+                TextButton(enabled = !busy, onClick = { editing = false; candidate = "" }) { Text("Cancel") }
+            }
+        } else if (!compact) {
+            TextButton(enabled = !busy, onClick = { candidate = nickname.orEmpty(); editing = true }) {
+                Text(nickname?.let { "Edit nickname · $it" } ?: "Add a nickname")
+            }
+        }
+        nameError?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    }
+    if (editing) return
+    val tooLong = overflow || WatchPartyNickname.tooLong(nickname, draft)
+    fun send(text: String) {
+        if (busy || text.isBlank() || WatchPartyNickname.tooLong(nickname, text)) return
+        rejected = !session.sendChat(view.ticket, text, nickname)
+        if (!rejected && text == draft) draft = ""
+    }
+    if (!compact) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TextButton(enabled = !busy, onClick = { send("Ready!") }) { Text("Ready!") }
+        TextButton(enabled = !busy, onClick = { send("Pause please") }) { Text("Pause please") }
+    }
+    val canSend = !busy && !tooLong && draft.isNotBlank()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            value = draft,
+            onValueChange = {
+                overflow = it.length > 240
+                if (!overflow) draft = it
+                rejected = false
+            },
+            label = { Text(if (compact) "Message" else "Short message") },
+            singleLine = true, isError = tooLong || rejected,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password,
+                autoCorrectEnabled = false, imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { if (!tooLong) send(draft) }),
+            modifier = Modifier.weight(1f),
+        )
+        if (compact) IconButton(onClick = { send(draft) }, enabled = canSend) {
+            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message")
+        }
+    }
+    if (!compact) Button(onClick = { send(draft) }, enabled = canSend) { Text("Send message") }
+    if (tooLong) Text("Message too long. Use up to ${WatchPartyNickname.bodyLimit(nickname)} bytes with your current chat name.")
+    else if (rejected) Text("Leave out links, invites and account details. Wait two seconds between messages.")
+}
+
+@Composable
+internal fun PartyChatLines(lines: List<WatchPartyChat.Line>, tv: Boolean = LocalTvRoom.current) {
     if (lines.isEmpty()) Text("New messages will appear here.")
     for (line in lines.asReversed()) {
-        val label = if (line.mine) "You · ${line.text}" else "Member · ${line.text}"
-        if (LocalTvRoom.current) key(line) {
+        val label = WatchPartyNickname.label(line.text, line.mine)
+        if (tv) key(line) {
             // Focus brings each message into the TV viewport. A message is never a button.
             var focused by remember { mutableStateOf(false) }
             Text(
@@ -712,7 +791,7 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
                         if (deciding) {
                             Text(checkNotNull(view.code), style = MaterialTheme.typography.headlineMedium)
                             Text("Only approve if you see these digits on your phone. The phone can read and send new chat messages.")
-                            if (view.host && session.canControlPhone()) Text("Controls also let it play, pause or skip 10 seconds for everyone.")
+                            if (view.host && session.canControlPhone()) Text("Controls let this phone play, pause or skip during this party, including future episodes. Controls wait while you browse.")
                             Text("${view.secondsLeft} seconds left.")
                             Button(onClick = { session.approvePhone(view.ticket, controls = false) },
                                 modifier = Modifier.fillMaxWidth()) { Text(if (view.host) "Chat only" else "Allow chat") }
@@ -734,7 +813,15 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
         WatchPartyPhone.Phase.LINKED -> {
             Text(if (view.remote) "Phone connected for chat and controls. Go back to the video to use the controls."
                 else "Phone connected for chat only.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            Text("Keep the phone page open. Muting chat or leaving the app disconnects the phone.")
+            Text("Keep the phone tab open. Muting chat or leaving the party disconnects the phone.")
+            if (view.host && !view.remote && session.canControlPhone()) {
+                RoomAction("Pair again with controls", style = RoomStyle.OUTLINED) {
+                    if (session.disconnectPhone(view.ticket)) {
+                        session.phone.value?.takeIf { it.phase == WatchPartyPhone.Phase.AVAILABLE }
+                            ?.let { session.openPhone(it.ticket) }
+                    }
+                }
+            }
             RoomAction("Disconnect phone", style = RoomStyle.OUTLINED, onClick = ::disconnect)
         }
     }

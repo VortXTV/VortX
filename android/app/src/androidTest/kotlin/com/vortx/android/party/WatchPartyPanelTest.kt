@@ -10,6 +10,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
+import com.vortx.android.player.findActivity
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.testTag
@@ -194,6 +198,100 @@ class WatchPartyPanelTest {
         current.performKeyInput { pressKey(Key.DirectionDown) }
         compose.onNodeWithText("Back to video").assertIsFocused().assertIsDisplayed()
         compose.runOnIdle { assertTrue(!exited && requests.isEmpty()) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun sidebarRemoteReadsEveryLineHidesAndReturnsWithoutMuting() {
+        remoteMode()
+        val view = WatchPartyChat.View(Any(), WatchPartyChat.Device.TV, WatchPartyChat.Mode.ON,
+            List(8) { WatchPartyChat.Line("Message ${it + 1}", false, it.toLong()) })
+        var hidden by mutableStateOf<Any?>(null)
+        var muted = false
+        val back = FocusRequester()
+        compose.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                VortXTheme(useProfileTheme = false) {
+                    val sidebar = WatchPartySidebar(view, true, view.sidebarExpanded(hidden),
+                        onExpanded = { hidden = if (it) null else view.ticket },
+                        onMute = { muted = true }, composer = { error("No TV keyboard") })
+                    PartyPlayerFrame(Modifier.width(960.dp).height(360.dp), Modifier, sidebar,
+                        remember { FocusRequester() }, back, {}) {
+                        androidx.compose.material3.Button(modifier = Modifier.focusRequester(back), onClick = {}) {
+                            androidx.compose.material3.Text("Video controls")
+                        }
+                    }
+                }
+            }
+        }
+        val hide = compose.onNodeWithContentDescription("Hide party chat")
+        val show = compose.onNodeWithContentDescription("Show party chat")
+        val mute = compose.onNodeWithContentDescription("Mute and clear chat")
+        compose.onNodeWithText("Send from your paired phone.").assertIsDisplayed()
+        hide.assertIsDisplayed().performSemanticsAction(SemanticsActions.RequestFocus)
+        hide.assertIsFocused().performKeyInput { pressKey(Key.DirectionDown) }
+        for (index in 8 downTo 1) {
+            val row = compose.onNodeWithText("Member · Message $index").assertIsFocused().assertIsDisplayed()
+            if (index > 1) row.performKeyInput { pressKey(Key.DirectionDown) }
+        }
+        input.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        compose.waitForIdle()
+        show.assertIsDisplayed().assertIsFocused()
+        mute.assertDoesNotExist()
+        compose.onNodeWithText("Member · Message 1").assertDoesNotExist()
+        compose.runOnIdle { assertTrue(!muted && hidden === view.ticket) }
+        show.remoteSelect()
+        hide.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.DirectionLeft) }
+        compose.onNodeWithText("Video controls").assertIsFocused()
+        mute.performSemanticsAction(SemanticsActions.RequestFocus).remoteSelect()
+        compose.runOnIdle { assertTrue(muted && requests.isEmpty()) }
+    }
+
+    @Test fun narrowPlayerKeepsSecureChatBelowVideoAndNoControlsWithoutAParty() {
+        val view = WatchPartyChat.View(Any(), WatchPartyChat.Device.PHONE, WatchPartyChat.Mode.ON,
+            listOf(WatchPartyChat.Line("【Ria】 Here", false, 0L)))
+        var present by mutableStateOf(false)
+        var expanded by mutableStateOf(true)
+        var mounts = 0
+        lateinit var window: android.view.Window
+        val secure = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        compose.setContent {
+            window = checkNotNull(LocalContext.current.findActivity()).window
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                VortXTheme(useProfileTheme = false) {
+                    val sidebar = if (!present) null else WatchPartySidebar(view, false, expanded,
+                        onExpanded = { expanded = it }, onMute = { error("Closing must not mute") },
+                        composer = { androidx.compose.material3.Text("Composer") })
+                    PartyPlayerFrame(Modifier.width(320.dp).height(620.dp), Modifier, sidebar,
+                        remember { FocusRequester() }, null, {}) {
+                        androidx.compose.runtime.DisposableEffect(Unit) { mounts++; onDispose {} }
+                        Box(Modifier.matchParentSize().testTag("video"))
+                    }
+                }
+            }
+        }
+        val hide = compose.onNodeWithContentDescription("Hide party chat")
+        val show = compose.onNodeWithContentDescription("Show party chat")
+        hide.assertDoesNotExist()
+        show.assertDoesNotExist()
+        var before = false
+        compose.runOnIdle { before = window.attributes.flags and secure != 0; present = true }
+        val video = compose.onNodeWithTag("video").fetchSemanticsNode().boundsInRoot
+        assertTrue(hide.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top >= video.bottom)
+        compose.onNodeWithText("Composer").assertIsDisplayed()
+        compose.runOnIdle { assertTrue(window.attributes.flags and secure != 0) }
+        hide.performClick()
+        show.assertIsDisplayed()
+        compose.onNodeWithText("Composer").assertDoesNotExist()
+        show.performClick()
+        hide.assertIsDisplayed()
+        compose.runOnIdle { present = false }
+        hide.assertDoesNotExist()
+        show.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(1, mounts)
+            assertEquals(before, window.attributes.flags and secure != 0)
+            assertTrue(requests.isEmpty())
+        }
     }
 
     @Test fun toolbarKeepsOneNamedActionAndCentersTheLogoAcrossWidths() {

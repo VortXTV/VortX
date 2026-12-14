@@ -126,11 +126,6 @@ internal class WatchPartyPhone(
             .put("remote", controls).put("box", box))
     }
 
-    /** A phone approved for one source cannot control the next. Keep established chat-only links. */
-    fun retirePlayback() {
-        if (attempt != null && (phase != Phase.LINKED || attempt?.remote == true)) drop()
-    }
-
     fun dismissSetup() {
         if (phase != Phase.LINKED && attempt != null) drop()
     }

@@ -81,6 +81,11 @@ fun AppearanceScreen(
         ) {
             val localTheme = LocalProfileTheme.current
             ThemeImportControls(localTheme, isTv)
+            if (!isTv) com.vortx.android.party.WatchPartySetting { label, detail, checked, change ->
+                SettingsSection(title = "Navigation", footer = detail) {
+                    ToggleRow(label, null, checked, change)
+                }
+            }
             val showProfileColors = localTheme == null || (localTheme.loaded && localTheme.palette == null)
             if (showProfileColors) SettingsSection(
                 title = "Accent",

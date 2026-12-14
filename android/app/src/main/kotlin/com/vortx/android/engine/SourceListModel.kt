@@ -30,6 +30,36 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+// Warm only later publications of a request that already has an in-player source picker.
+// Capture preferences on Main. The assembler owns the expensive full sort on Dispatchers.Default.
+internal class PlayerSourceOrder {
+    data class Input(
+        val generation: Long, val limit: Int, val prefs: SourcePrefsSnapshot,
+        val pin: ResolvedPin?, val sticky: SeriesSourceSticky.Preference?, val unhealthy: Set<String>,
+    )
+    private class Result(val input: Input, val groups: List<StreamGroup>, val rows: List<StreamSource>)
+
+    @Volatile private var requested: Input? = null
+    @Volatile private var prepared: Result? = null
+
+    fun lookup(input: Input, groups: List<StreamGroup>): List<StreamSource>? {
+        requested = input
+        // Reference identity also rejects a revoked/filtered pool or an equal-looking earlier publication.
+        return prepared?.takeIf { it.groups === groups && it.input == input }?.rows
+    }
+
+    fun prepare(generation: Long, groups: List<StreamGroup>) {
+        prepared = null
+        val input = requested?.takeIf { it.generation == generation } ?: return
+        // Release verdicts and swarm limits may expire between assembly and display. Use live ranking there.
+        if (input.prefs.limits.active || groups.sumOf { it.streams.size } <= input.limit ||
+            groups.any { group -> group.streams.any { it.isUsenet } }) return
+        val rows = StreamRanking.rankedCandidates(groups, continuity = null, pin = input.pin, sticky = input.sticky,
+            providerPenalty = { it.trim().lowercase() in input.unhealthy }, prefs = input.prefs)
+        prepared = Result(input, groups, rows.take(input.limit))
+    }
+}
+
 data class SourceContributorSettlement(
     val requestGeneration: Long = -1L,
     val settled: Boolean = true,
@@ -70,6 +100,7 @@ class SourceListModel(
     private val sourceSticky: SeriesSourceSticky? = null,
     private val comparisonType: MediaType? = null,
 ) {
+    internal val playerOrder = PlayerSourceOrder()
     private val _state = MutableStateFlow(SourceListState())
 
     /// The assembled, filtered, ranked source list, ready to render. Replaced atomically per rebuild.
@@ -284,6 +315,7 @@ class SourceListModel(
         comparison = if (compareOwner == null || mode == null) null else eligible?.takeIf(VortxRankingShadow::bounded)?.let {
             VortxRankingShadow.capture(it, assembled.groups, compareOwner, mode, comparisonType, ctx.streamId)
         }
+        playerOrder.prepare(assembled.requestGeneration, assembled.groups)
         _state.value = assembled
     }
 

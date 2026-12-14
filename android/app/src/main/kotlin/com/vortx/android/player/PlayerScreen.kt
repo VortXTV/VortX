@@ -64,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
@@ -91,6 +92,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.vortx.android.BuildConfig
+import com.vortx.android.party.PartyPlayerFrame
+import com.vortx.android.party.WatchPartySidebar
+import com.vortx.android.party.watchPartySidebar
 import com.vortx.android.party.WatchPartyBeta
 import com.vortx.android.party.WatchPartyButton
 import com.vortx.android.party.WatchPartyChat
@@ -1581,11 +1585,12 @@ fun PlayerScreen(
 
     // The shell retains the room. Only this exact engine and source revision may control playback.
     // Android has no activeLoadToken: this uses the real engine identity + source session/revision.
-    val partyGeneration = remember(engine, playbackSessionKey, sourceSwitchState.revision) {
+    val partyGeneration = remember(watchPartyRoom, engine, playbackSessionKey, sourceSwitchState.revision) {
         java.util.UUID.randomUUID().toString()
     }
     val currentPartyOwner by rememberUpdatedState(newValue = {
-        val auth = if (WatchPartyBeta.allowed(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, RemoteConfig::isFeatureOn))
+        val auth = if (watchPartyRoom != null && watchPartyRoom.eligible() &&
+            WatchPartyBeta.allowed(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, RemoteConfig::isFeatureOn))
             subtitleSyncManager?.captureWatchPartyAuth() else null
         val lifetime = auth?.let { partyProfileLifetime(it.accountId, it.profileId) }
         if (auth == null || lifetime == null || partyTitleToken == null ||
@@ -1647,7 +1652,7 @@ fun PlayerScreen(
             else WatchPartyChat.Access(if (television) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
         },
     )
-    var partyPanelOwner by remember(engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
+    var partyPanelOwner by remember(watchPartyRoom, engine, playbackSessionKey, sourceSwitchState.revision, subtitleSyncManager) {
         mutableStateOf<WatchPartyOwnerStamp?>(null)
     }
     val partyPanelOpen = partyPanelOwner != null
@@ -1750,6 +1755,14 @@ fun PlayerScreen(
     // A local eligibility check only. Focusing or showing player controls must never probe the service.
     val partyEntryOwner = if ((controlsVisible || partyPanelOpen) && !controlsLocked && !pip.isInPip &&
         partySession != null) currentPartyOwner() else null
+    // The chat toggle outlives chrome auto-hide but never outlives the consenting member.
+    val sidebar = watchPartySidebar(watchPartyRoom, television) {
+        !pip.isInPip && !partyPanelOpen && !controlsLocked && !showStartupCover && !stillWatchingPrompt &&
+            !showSkipEditor && !castChooserOpen && controlSheet.value == ControlSheet.NONE &&
+            subtitleTimingUi.ear == null && currentPartyOwner()?.let { currentChatAccess(it) } != null
+    }
+    val sidebarToggleFocus = remember { FocusRequester() }
+    var sidebarFocused by remember(sidebar?.view?.ticket) { mutableStateOf(false) }
     LaunchedEffect(partyPanelOwner, partyEntryOwner) {
         if (partyPanelOwner != partyEntryOwner) partyPanelOwner = null
     }
@@ -1897,9 +1910,9 @@ fun PlayerScreen(
     val controlsAutoHideMs = if (isTvPlayer) TV_CONTROLS_AUTO_HIDE_MS else CONTROLS_AUTO_HIDE_MS
     LaunchedEffect(
         controlsVisible, controlsInteractionTick, playerState.isPaused, playerState.isBuffering,
-        effectiveError, tvControlSheetOpen, controlsAutoHideMs, partyPanelOpen,
+        effectiveError, tvControlSheetOpen, controlsAutoHideMs, partyPanelOpen, sidebarFocused,
     ) {
-        if (partyPanelOpen) return@LaunchedEffect
+        if (partyPanelOpen || (isTvPlayer && sidebarFocused)) return@LaunchedEffect
         if (!controlsVisible || playerState.isPaused || playerState.isBuffering || effectiveError || tvControlSheetOpen) {
             return@LaunchedEffect
         }
@@ -3058,7 +3071,7 @@ fun PlayerScreen(
     LaunchedEffect(controlsVisible, overlayOpen) {
         // Phone/tablet has no TV chrome focus parking, so the video receives keys immediately on entry
         // and again after a sheet closes. While an overlay is open, leave its focus where it belongs.
-        if (!overlayOpen && (!isTvPlayer || !controlsVisible)) runCatching { rootFocus.requestFocus() }
+        if (!sidebarFocused && !overlayOpen && (!isTvPlayer || !controlsVisible)) runCatching { rootFocus.requestFocus() }
     }
     val consumedKeyboardKeys = remember { mutableSetOf<Pair<Int, Int>>() }
 
@@ -3388,7 +3401,7 @@ fun PlayerScreen(
             backMs = backStepMs, forwardMs = seekStepMs)
     }
     gamepad.bindPlayback(engine, allowed = {
-        !keyboardOverlayOpen() && !controlsLocked && !effectiveError && !pip.isInPip && !playerExitRequested &&
+        !sidebarFocused && !keyboardOverlayOpen() && !controlsLocked && !effectiveError && !pip.isInPip && !playerExitRequested &&
             !sourceSwitchState.isSwitching && !engine.state.value.hasEnded && !engine.state.value.hasError &&
             originalPlaybackOwner?.isActive == true && engineHolder.get() === engine
     }) { event ->
@@ -3423,7 +3436,11 @@ fun PlayerScreen(
 
     val touchGuard = remember(engine) { PlayerTouchGuard() }
     PlayerSurfaceBox(
-        modifier = modifier
+        modifier = modifier,
+        chat = sidebar, toggleFocus = sidebarToggleFocus,
+        returnFocus = partyButtonFocus.takeIf { isTvPlayer && partyEntryOwner != null } ?: rootFocus,
+        onChatFocus = { sidebarFocused = it },
+        videoModifier = Modifier
             .fillMaxSize()
             .pointerInput(touchGuard) { guardPictureContacts(touchGuard) { gestureHud = null } }
             .focusRequester(rootFocus)
@@ -3901,7 +3918,10 @@ fun PlayerScreen(
                 }
             },
             partyButton = if (partyEntryOwner == null || partySession == null) null else { modifier ->
-                WatchPartyButton(partySession, modifier.focusRequester(partyButtonFocus)) {
+                val entry = if (isTvPlayer && sidebar != null) {
+                    modifier.focusProperties { right = sidebarToggleFocus }
+                } else modifier
+                WatchPartyButton(partySession, entry.focusRequester(partyButtonFocus), compact = sidebar?.expanded == true) {
                     if (currentPartyOwner() == partyEntryOwner) {
                         showControls()
                         partyPanelOwner = partyEntryOwner
@@ -4274,9 +4294,14 @@ private fun rememberPlayerAdjustment(
 @Composable
 private fun PlayerSurfaceBox(
     modifier: Modifier,
+    videoModifier: Modifier,
+    chat: WatchPartySidebar?,
+    toggleFocus: FocusRequester,
+    returnFocus: FocusRequester,
+    onChatFocus: (Boolean) -> Unit,
     content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
 ) {
-    Box(modifier = modifier, content = content)
+    PartyPlayerFrame(modifier, videoModifier, chat, toggleFocus, returnFocus, onChatFocus, content)
 }
 
 private data class AutoSkipActionOwner(

@@ -102,6 +102,12 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     /// Process-owned recovery work. A failed cleanup cannot cancel another startup child, and IO keeps
     /// encrypted preference reads, engine add-on inspection, and Worker revocation off the main thread.
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val watchPartyVisibility by lazy {
+        val prefs = getSharedPreferences("vortx_watch_party_device", Context.MODE_PRIVATE)
+        val key = "vortx.watchParty.enabled"
+        val shown = prefs.all[key]?.let { it == true } ?: true
+        com.vortx.android.party.WatchPartyVisibility(shown) { prefs.edit().putBoolean(key, it).apply() }
+    }
     internal val watchPartyHosts by lazy {
         val disk = runCatching { com.vortx.android.party.WatchPartyHostFile(noBackupFilesDir) }.getOrNull()
         com.vortx.android.party.WatchPartyHostStore(applicationScope, disk)

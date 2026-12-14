@@ -46,6 +46,7 @@ import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.automaticSuccessor
 import com.vortx.android.engine.SourceListModel
 import com.vortx.android.engine.VortxRankingShadow
+import com.vortx.android.engine.PlayerSourceOrder
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.engine.withBingeTransport
@@ -4077,7 +4078,7 @@ class DetailViewModel(
     /// Deliberately NOT filtered by the failed set -- the viewer may knowingly re-try one -- and capped
     /// so the overlay stays scannable. Empty before sources load (the shell then exits to Detail).
     fun playerSourceOptions(limit: Int = PLAYER_SOURCE_LIMIT): List<StreamSource> =
-        rankedSourceOptions(limit)
+        rankedSourceOptions(limit, prepareNext = limit == PLAYER_SOURCE_LIMIT)
 
     /** Episodes offered inside the player: only the playing target's current season, in episode order. */
     fun playerEpisodeOptions(): List<Episode> {
@@ -4111,16 +4112,22 @@ class DetailViewModel(
     fun manualSourceOptions(limit: Int = MANUAL_PICK_LIMIT): List<StreamSource> =
         rankedSourceOptions(limit)
 
-    private fun rankedSourceOptions(limit: Int): List<StreamSource> {
-        val groups = sourcePublicationBridge.visibleGroups(sourceRequestFence.currentToken(),
+    private fun rankedSourceOptions(limit: Int, prepareNext: Boolean = false): List<StreamSource> {
+        val request = sourceRequestFence.currentToken()
+        val groups = sourcePublicationBridge.visibleGroups(request,
             (_streams.value as? UiState.Success)?.data ?: return emptyList())
         val prefs = lastCtx?.prefs
         val sticky = if (type == MediaType.SERIES) sourceSticky.preference(id) else null
+        val pin = currentPin()
+        if (prepareNext && request != null && prefs != null) {
+            val input = PlayerSourceOrder.Input(request.generation, limit, prefs, pin, sticky, ProviderHealth.activeAddons())
+            sourceModel.playerOrder.lookup(input, groups)?.let { return it }
+        }
         val ranked = if (prefs != null) {
             StreamRanking.rankedCandidates(
                 groups,
                 continuity = null,
-                pin = currentPin(),
+                pin = pin,
                 sticky = sticky,
                 providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
                 prefs = prefs,
@@ -4129,7 +4136,7 @@ class DetailViewModel(
             StreamRanking.rankedCandidates(
                 groups,
                 continuity = null,
-                pin = currentPin(),
+                pin = pin,
                 sticky = sticky,
                 providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
             )

@@ -77,22 +77,28 @@ class WatchPartyPhoneTest {
                 "vortx/watch-party/phone/control/v1\n${SessionValues.generation}\n$phone\n$seq".toByteArray()))))
     }
 
-    @Test fun aNewAttachmentDropsPendingAndRemotePermissionsButKeepsLinkedChatOnly() {
+    @Test fun aNewAttachmentDropsPendingConsentAndPreservesOnlyApprovedPermissions() {
         val pending = Fixture()
         pending.awaiting(remote = true)
-        pending.subject.retirePlayback()
+        pending.subject.dismissSetup()
         pending.subject.receive(pending.frame("on").put("phone", pending.phone).put("remote", true))
         assertEquals(WatchPartyPhone.Phase.AVAILABLE, pending.view?.phase)
         val remote = Fixture()
         remote.linked()
         val command = remote.command(1, "play")
-        remote.subject.retirePlayback()
+        remote.subject.dismissSetup()
         remote.subject.receive(command)
-        assertTrue(remote.commands.isEmpty())
-        assertEquals(WatchPartyPhone.Phase.AVAILABLE, remote.view?.phase)
+        assertEquals(listOf("play"), remote.commands)
+        assertEquals(WatchPartyPhone.Phase.LINKED, remote.view?.phase)
+        assertTrue(remote.view!!.remote)
+        remote.subject.receive(command)
+        assertEquals(listOf("play"), remote.commands)
+        remote.grant = null
+        remote.subject.update()
+        assertNull(remote.view)
         val chat = Fixture()
         chat.linked(remote = false)
-        chat.subject.retirePlayback()
+        chat.subject.dismissSetup()
         assertEquals(WatchPartyPhone.Phase.LINKED, chat.view?.phase)
         assertFalse(chat.view!!.remote)
     }

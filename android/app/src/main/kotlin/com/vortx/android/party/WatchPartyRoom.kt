@@ -44,9 +44,12 @@ class WatchPartyRoom internal constructor(
     internal val session: WatchPartyClientSession,
     internal val search: WatchPartySearch,
     internal val television: Boolean = false,
+    internal val nicknames: WatchPartyNicknameStore? = null,
     internal val eligible: () -> Boolean,
 ) {
     internal var showing by mutableStateOf(false)
+    // A local dismissal belongs to this consent ticket, even when the next episode replaces the player.
+    internal var hiddenChatTicket by mutableStateOf<Any?>(null)
     internal var playerMetadata: MetaDetail? = null
     internal var pending by mutableStateOf<PartyRecommendation?>(null)
     internal var opened by mutableStateOf<Any?>(null)
@@ -77,6 +80,16 @@ class WatchPartyRoom internal constructor(
         }
     }
 
+    internal fun disconnect() {
+        showing = false
+        pending = null
+        opened = null
+        attempted = null
+        manualEntry = null
+        playerMetadata = null
+        session.close()
+    }
+
     internal fun playbackSelection(context: com.vortx.android.model.PlaybackContext?, source: StreamSource?) =
         partyPlaybackCard(playerMetadata, context, source)
 }
@@ -94,14 +107,16 @@ internal fun rememberWatchPartyRoom(
     val scope = rememberCoroutineScope()
     if (manager == null || repo !is NativeCatalogRepository ||
         !WatchPartyBeta.allowed(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, RemoteConfig::isFeatureOn)) return null
+    val visibility = app.watchPartyVisibility
+    val access = visibility.access ?: return null
     val auth = manager.captureWatchPartyAuth() ?: return null
     val lifetime = partyProfileLifetime(auth.accountId, auth.profileId) ?: return null
-    val room = remember(manager, repo, owner, activity, lifetime, auth.ownerEpoch, auth.accountId, auth.profileId, television) {
+    val room = remember(access, manager, repo, owner, activity, lifetime, auth.ownerEpoch, auth.accountId, auth.profileId, television) {
         val viewer = WatchPartyOwnerStamp(UUID.randomUUID().toString(), 0L, 0L, WatchPartyWire.LOBBY,
             auth.accountId, auth.profileId, auth.ownerEpoch, lifetime)
         val tv = television || (context.resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
             Configuration.UI_MODE_TYPE_TELEVISION || context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-        fun eligible() = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+        fun eligible() = visibility.access === access && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
             WatchPartyBeta.allowed(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, RemoteConfig::isFeatureOn) &&
             partyProfileLifetime(viewer.accountId, viewer.profileId) === lifetime &&
             manager.captureWatchPartyAuth()?.let {
@@ -121,7 +136,8 @@ internal fun rememberWatchPartyRoom(
                 else WatchPartyChat.Access(if (tv) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, lifetime)
             },
         )
-        WatchPartyRoom(session, search, tv, ::eligible)
+        val nicknames = if (tv) null else WatchPartyNicknameStore(viewer, { app.noBackupFilesDir })
+        WatchPartyRoom(session, search, tv, nicknames, ::eligible)
     }
     val session = room.session
     DisposableEffect(room, owner) {
@@ -140,10 +156,11 @@ internal fun rememberWatchPartyRoom(
                 else -> Unit
             }
         }
+        val disconnect = visibility.bind(access, room::disconnect)
         owner.lifecycle.addObserver(observer)
         onDispose {
             owner.lifecycle.removeObserver(observer)
-            session.close()
+            disconnect()
         }
     }
     androidx.compose.runtime.SideEffect { room.playerMetadata = metadata.takeIf { playing } }

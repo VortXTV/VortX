@@ -160,6 +160,9 @@ internal class WatchPartyClientSession(
     /** The UI holds only an opaque, single-use reference. The parsed key never enters saved state. */
     class InviteReview
 
+    // A panel may still be composed when the device hides parties. Erase drafts in the same turn.
+    private val drafts = mutableSetOf<InviteDraft>()
+
     /** One editor lifetime, captured before the first paste. No room request until explicit confirmation. */
     inner class InviteDraft {
         private val originalOperation = operation
@@ -171,6 +174,10 @@ internal class WatchPartyClientSession(
         private var review: InviteReview? = null
         private var reviewedAt = 0L
         private var closed = false
+
+        init {
+            if (scope.isActive) drafts.add(this) else closed = true
+        }
 
         fun current(): Boolean {
             main()
@@ -289,6 +296,7 @@ internal class WatchPartyClientSession(
         fun close() {
             main()
             closed = true
+            drafts.remove(this)
             restore = null
             cancelPairing()
             pending?.erase()
@@ -304,6 +312,7 @@ internal class WatchPartyClientSession(
     private fun start(invite: WatchPartyInvite?, auth: WatchPartyAuthSnapshot?, owner: WatchPartyOwnerStamp?,
         restore: WatchPartyHostStore.Ticket? = null) {
         main()
+        if (!scope.isActive) { invite?.erase(); return }
         invalidate(UiState.Phase.IDLE)
         // Never recapture a replacement viewer on behalf of the person who accepted an invite.
         if (auth == null || owner == null || owner.accountId != auth.accountId || owner.profileId != auth.profileId ||
@@ -600,13 +609,17 @@ internal class WatchPartyClientSession(
         if (controls && !canControlPhone()) return false
         return phoneBridge?.approve(ticket, controls) == true
     }
-    fun canControlPhone(): Boolean = !lobby || (boundPlayer != null && boundPlayer == playerOwner())
+    // A host can approve playback while browsing. Only a currently bound player can act on a command.
+    fun canControlPhone(): Boolean = member?.leader == true && activeRoom() && (!lobby || boundPlayer == playerOwner())
     fun disconnectPhone(ticket: Any): Boolean { main(); return phoneBridge?.disconnect(ticket) == true }
     fun dismissPhoneSetup() { main(); phoneBridge?.dismissSetup() }
 
     fun chatVisible(view: WatchPartyChat.View): Boolean { main(); return conversation?.visible(view) == true }
     fun setChat(ticket: Any, enabled: Boolean) { main(); conversation?.set(ticket, enabled) }
-    fun sendChat(ticket: Any, text: String): Boolean { main(); return conversation?.write(ticket, text) == true }
+    fun sendChat(ticket: Any, text: String, nickname: String? = null): Boolean {
+        main()
+        return conversation?.write(ticket, text, nickname) == true
+    }
     fun pauseChat() { main(); conversation?.pause() }
 
     private fun acceptEvent(value: JSONObject, op: UUID, connected: WatchPartySocket) {
@@ -722,12 +735,12 @@ internal class WatchPartyClientSession(
         refreshPlayer(replaced = true)
     }
 
-    /** Invalidate control authority synchronously. A chat-only pairing is independent of this mount. */
+    /** Replace the player synchronously. Only a completed pairing follows the party across loads. */
     fun refreshPlayer(replaced: Boolean = false) {
         if (!lobby || state.value.phase != UiState.Phase.CONNECTED) return
         val next = playerOwner()
         if (!replaced && boundPlayer == next) return
-        if (boundPlayer != null) phoneBridge?.retirePlayback()
+        phoneBridge?.dismissSetup()
         publicationEpoch = Any()
         boundPlayer = next
         policy?.bindPlayer(next)
@@ -1033,6 +1046,7 @@ internal class WatchPartyClientSession(
     }
     private fun invalidate(phase: UiState.Phase) {
         main(); operation = UUID.randomUUID()
+        drafts.toList().forEach { it.close() }
         boundPlayer = null
         player?.waiting?.invoke(false)
         publicationEpoch = Any()

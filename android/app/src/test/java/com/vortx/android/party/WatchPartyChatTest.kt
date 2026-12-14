@@ -10,6 +10,77 @@ class WatchPartyChatTest {
     private val room = SessionValues.generation
     private val sender = "s".repeat(24)
 
+    @Test fun nicknamesUseNormalizedUnicodeScalarsAndRejectRolesAndPrivateLabels() {
+        assertEquals("Éve 7", WatchPartyNickname.canonical("  Ｅ\u0301ve ７\u00a0"))
+        assertEquals("मित्र_١-2", WatchPartyNickname.canonical("मित्र_١-2"))
+        assertEquals("𐐀".repeat(12), WatchPartyNickname.canonical("𐐀".repeat(12)))
+        assertEquals("a".repeat(20), WatchPartyNickname.canonical("a".repeat(20)))
+        for (invalid in listOf("", " ", "\uD800", "𐐀".repeat(13), "a".repeat(21), "Alex!", "_Alex",
+            "\u0300Alex", "A\tB", "A·B", "S\u200Bam", "Hi\u202eSue", "Josh】 Hey", "❤", "【Sam】",
+            "1234567", "abc١٢٣٤٥٦٧", "1２٣٤۵۶7", "you", "ＨＯＳＴ", "Guest", "MEMBER", "Party member",
+            "System", "Admin", "Moderator", "VortX")) assertNull(WatchPartyNickname.canonical(invalid))
+    }
+
+    @Test fun onlyCanonicalNamedTextGetsALabelAndLegacyMessagesRemainLiteral() {
+        val body = "  Hello  "
+        assertEquals(body, WatchPartyNickname.message(null, body))
+        assertEquals("【Sam】   Hello  ", WatchPartyNickname.message("Sam", body))
+        assertEquals("You · \u2068Sam\u2069 — \u2068  Hello  \u2069",
+            WatchPartyNickname.label("【Sam】   Hello  ", true))
+        assertEquals("Member · \u2068ريم\u2069 — \u2068Hi\u2069", WatchPartyNickname.label("【ريم】 Hi", false))
+        for (legacy in listOf(body, "Hi", "【Admin】 Hi", "【Sam】Hi", "【Sam】 ", "【Sａm】 Hi", "【 Sam】 Hi",
+            "【Sam】\u00a0Hi", "【】 Hi", "【Sam】  ")) {
+            assertEquals("Member · $legacy", WatchPartyNickname.label(legacy, false))
+        }
+        assertNull(WatchPartyNickname.message("Sam", "  "))
+        assertNull(WatchPartyNickname.message("Sam", ""))
+        assertNull(WatchPartyNickname.message("Host", "Hi"))
+        val fits = "🍿".repeat(57) + "ok"
+        val text = checkNotNull(WatchPartyNickname.message("Sam", fits))
+        assertEquals(240, text.toByteArray().size)
+        val sealed = WatchPartyChatWire.seal(text, key, room, sender, 1)
+        assertEquals("【Sam】 $fits", WatchPartyChatWire.open(sealed, key, room, sender, 1))
+        assertNull(WatchPartyNickname.message("Sam", fits + "x"))
+        assertTrue(WatchPartyNickname.tooLong("Sam", fits + "x"))
+        assertFalse(WatchPartyNickname.tooLong(null, fits + "x"))
+    }
+
+    @Test fun rememberedNicknameIsLocalSealedBoundToViewerAndActuallyDeleted() {
+        val directory = java.nio.file.Files.createTempDirectory("party-name-test").toFile()
+        try {
+            val viewer = SessionAuth().owner()
+            fun store(owner: WatchPartyOwnerStamp) = WatchPartyNicknameStore(owner, { directory }) {
+                javax.crypto.spec.SecretKeySpec(key, "AES")
+            }
+            val first = store(viewer)
+            val other = store(viewer.copy(profileId = "profile-b"))
+            val different = store(viewer.copy(accountId = "other-account"))
+            assertNull(first.read())
+            assertNull(first.allowed("PROFILE-A"))
+            assertNull(store(viewer.copy(accountId = "short-id")).allowed("short-ID"))
+            assertThrows(IllegalArgumentException::class.java) { first.write("PROFILE-A") }
+            first.write("Avery")
+            val one = directory.listFiles()!!.single()
+            assertFalse(one.name.contains(viewer.profileId) || one.name.contains(viewer.accountId))
+            assertFalse(one.readBytes().toString(Charsets.ISO_8859_1).contains("Avery"))
+            assertNull(other.read())
+            assertNull(different.read())
+            assertEquals("Avery", store(viewer.copy(ownerEpoch = 12L, titleToken = "other")).read())
+            first.write("New name")
+            assertEquals("New name", first.read())
+            other.write("Kim")
+            val two = directory.listFiles()!!.single { it != one }
+            two.writeBytes(one.readBytes())
+            assertThrows(Exception::class.java) { other.read() }
+            first.write(null)
+            assertFalse(one.exists())
+            assertNull(first.read())
+            assertTrue(two.exists())
+            other.write(null)
+            assertTrue(directory.listFiles()!!.isEmpty())
+        } finally { directory.deleteRecursively() }
+    }
+
     @Test fun freshNoncesCanonicalTextAndSeparateAuthenticatedContext() {
         val message = "🍿".repeat(60)
         val first = WatchPartyChatWire.seal(message, key, room, sender, 1)
