@@ -46,6 +46,7 @@ import com.vortx.android.iptv.LiveViewModel
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.party.WatchPartyEntry
 import com.vortx.android.profile.ProfileSelectionRequest
 import com.vortx.android.sync.VortXSyncManager
 import com.vortx.android.ui.prefs.TabBarPrefs
@@ -245,22 +246,27 @@ fun TvShell(
             },
             )
             Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            com.vortx.android.party.WatchPartyEntry(partyRoom,
-                modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs),
-                connectedOnly = destination != TvDestination.HOME)
+            val modesOnHome = mergeHomeDiscover && !hiddenTabs.hideDiscover
+            if (destination != TvDestination.HOME || !modesOnHome) {
+                WatchPartyEntry(partyRoom,
+                    modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs),
+                    connectedOnly = destination != TvDestination.HOME)
+            }
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             // Only the selected destination's ViewModel is instantiated (lazily inside the branch); each is
             // retained in the Activity's ViewModelStore by its default class key, so switching tabs keeps a
             // surface's state (Home's live stream, a Search query) exactly as the phone shell does.
             when (destination) {
                 TvDestination.HOME -> Column(modifier = Modifier.fillMaxSize()) {
-                    if (mergeHomeDiscover && !hiddenTabs.hideDiscover) {
+                    if (modesOnHome) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                         ) {
                             TvFilterChip("Featured", selected = !homeBrowseSelected, onClick = { homeBrowseSelected = false })
                             TvFilterChip("Browse", selected = homeBrowseSelected, onClick = { homeBrowseSelected = true })
+                            WatchPartyEntry(partyRoom, compact = true)
                         }
                     }
                     if (mergeHomeDiscover && homeBrowseSelected && !hiddenTabs.hideDiscover) {

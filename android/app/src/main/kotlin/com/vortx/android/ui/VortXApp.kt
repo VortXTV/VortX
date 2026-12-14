@@ -6,7 +6,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -137,6 +136,7 @@ import com.vortx.android.BuildConfig
 import com.vortx.android.VortXApplication
 import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.party.WatchPartyEntry
+import com.vortx.android.party.WatchPartyPhoneHomeRow
 import com.vortx.android.party.rememberWatchPartyRoom
 import com.vortx.android.profile.ProfileSelectionHandoff
 import com.vortx.android.profile.ProfilePickerEntry
@@ -1695,6 +1695,7 @@ fun VortXApp(
             AddonsScreen(
                 viewModel = addonsVm,
                 onBack = { showAddons = false },
+                watchPartyRoom = partyRoom,
                 onDiscover = { showAddonStore = true },
                 onInstallByQr = { addonPairingViewer = it },
                 onOpenAccount = if (syncManager != null) ({ showVortxAccount = true }) else null,
@@ -2369,6 +2370,8 @@ fun VortXApp(
         // preserving screen state, ViewModel keys and effect subscriptions in either window layout.
         BoxWithConstraints(Modifier.fillMaxSize()) {
         val navigation = cinemaWindowNavigation(maxWidth.value, visibleSlots)
+        val modesOnHome = mergeHomeDiscover && !hiddenTabs.hideDiscover
+        val headerParty = partyRoom.takeUnless { tab == Tab.HOME && modesOnHome }
         Scaffold(
             topBar = {
                 if (navigation.topNavigation) {
@@ -2377,7 +2380,7 @@ fun VortXApp(
                         selected = tab,
                         onSelect = selectTab,
                         onSwitchProfile = switchProfile,
-                        partyRoom = partyRoom,
+                        partyRoom = headerParty,
                     )
                 } else if (navigation.usesCompactTitleBar(tab.slot)) {
                     TopAppBar(
@@ -2386,7 +2389,7 @@ fun VortXApp(
                             else Text(tab.label, style = VortXTheme.type.screenTitle)
                         },
                         actions = {
-                            WatchPartyEntry(partyRoom, compact = true)
+                            WatchPartyEntry(headerParty, compact = true)
                             IconButton(onClick = switchProfile, modifier = Modifier.size(48.dp)) {
                                 Icon(VortXIcons.profiles, contentDescription = "Switch Profile", tint = VortXTheme.colors.textPrimary)
                             }
@@ -2441,11 +2444,10 @@ fun VortXApp(
             }
             when (tab) {
                 Tab.HOME -> Column(content.fillMaxSize()) {
-                    if (mergeHomeDiscover && !hiddenTabs.hideDiscover) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                                .padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
-                            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                    if (modesOnHome) {
+                        WatchPartyPhoneHomeRow(
+                            partyRoom,
+                            Modifier.fillMaxWidth().padding(horizontal = VortXTheme.spacing.edge, vertical = VortXTheme.spacing.sm),
                         ) {
                             Chip("Featured", homeMode == CinemaHomeMode.FEATURED,
                                 onClick = { savedHomeModeName = CinemaHomeMode.FEATURED.name }, modifier = Modifier.heightIn(min = 48.dp))
@@ -2517,6 +2519,7 @@ fun VortXApp(
                     // This screen owns its compact toolbar. Consume shell padding so that toolbar
                     // never reapplies the status inset, including under persistent wide navigation.
                     modifier = content.consumeWindowInsets(padding),
+                    watchPartyRoom = partyRoom.takeUnless { navigation.topNavigation },
                     onDiscover = { showAddonStore = true },
                     onInstallByQr = { addonPairingViewer = it },
                     onOpenAccount = if (syncManager != null) ({ showVortxAccount = true }) else null,

@@ -2,6 +2,9 @@ package com.vortx.android.party
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Row
@@ -28,6 +31,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaDetail
+import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.Playback
 import kotlinx.coroutines.delay
@@ -39,6 +43,30 @@ internal fun WatchPartyEntry(room: WatchPartyRoom?, modifier: Modifier = Modifie
     val state by room.session.state.collectAsStateWithLifecycle()
     if (connectedOnly && state.phase != WatchPartyClientSession.UiState.Phase.CONNECTED) return
     WatchPartyButton(room.session, modifier, compact = compact, open = room::open)
+}
+
+/** Keep the room action stationary even if the mode chips need to scroll at large font scales. */
+@Composable
+internal fun WatchPartyPhoneHomeRow(
+    room: WatchPartyRoom?,
+    modifier: Modifier,
+    modes: @Composable RowScope.() -> Unit,
+) {
+    BoxWithConstraints(modifier) {
+        val gap = VortXTheme.spacing.sm
+        val modeLimit = if (room == null) maxWidth else (maxWidth - gap - 48.dp).coerceAtLeast(0.dp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap),
+            verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.widthIn(max = modeLimit).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(gap), content = modes)
+            if (room != null) {
+                BoxWithConstraints {
+                    WatchPartyButton(room.session, compact = true, availableWidthPx = constraints.maxWidth,
+                        open = room::open)
+                }
+            }
+        }
+    }
 }
 
 /** This is the only title announcement before playback. Scrolling, focus and previews stay private. */

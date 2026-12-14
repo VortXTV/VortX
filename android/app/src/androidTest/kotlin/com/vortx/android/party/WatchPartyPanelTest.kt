@@ -1,6 +1,24 @@
 package com.vortx.android.party
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.theme.VortXTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsFocused
@@ -58,6 +76,56 @@ class WatchPartyPanelTest {
     )
 
     @After fun close() { compose.runOnIdle { session.close() } }
+
+    @Test fun homeRowReservesANamedTargetAndKeepsTheRoomWhenTheWidthChanges() {
+        var width by mutableStateOf(274.dp)
+        var scale by mutableStateOf(1f)
+        lateinit var room: WatchPartyRoom
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            room = remember { WatchPartyRoom(session, WatchPartySearch(scope) { _, _ -> emptyMap() }) { true } }
+            CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
+                VortXTheme(useProfileTheme = false) {
+                    WatchPartyPhoneHomeRow(room, Modifier.width(width)) {
+                        Chip("Featured", true, {}, Modifier.heightIn(min = 48.dp))
+                        Chip("Discover", false, {}, Modifier.heightIn(min = 48.dp))
+                    }
+                }
+            }
+        }
+        val icon = compose.onNodeWithContentDescription("Watch Party")
+        val action = icon.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
+        val discover = compose.onNodeWithText("Discover").fetchSemanticsNode().boundsInRoot
+        assertTrue(action.width >= 48 && action.height >= 48)
+        assertTrue(action.left >= discover.right && action.center.y in discover.top..discover.bottom)
+        compose.onNodeWithText("Watch Party").assertDoesNotExist()
+        icon.performClick()
+        val original = compose.runOnIdle {
+            assertTrue(room.showing)
+            width = 384.dp
+            room
+        }
+        compose.onNodeWithText("Watch Party").assertIsDisplayed().assertHasClickAction()
+        icon.assertDoesNotExist()
+        compose.runOnIdle {
+            assertTrue(original === room && room.showing)
+            scale = 2f
+            width = 240.dp
+        }
+        icon.assertIsDisplayed().assertHasClickAction()
+        compose.runOnIdle { assertEquals(0, checks); assertTrue(requests.isEmpty()) }
+    }
+
+    @Test fun focusedPartyTextOverridesTheThemeForContrast() {
+        compose.setContent { VortXTheme(useProfileTheme = false) { WatchPartyButton(session) {} } }
+        val button = compose.onNodeWithText("Watch Party")
+        button.performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("Watch Party", useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(Color.Black, layouts.single().layoutInput.style.color)
+        compose.runOnIdle { assertEquals(0, checks); assertTrue(requests.isEmpty()) }
+    }
 
     private fun review() {
         var visible by mutableStateOf(true)

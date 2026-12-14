@@ -61,6 +61,8 @@ import com.vortx.android.data.AddonAccountReadiness
 import com.vortx.android.engine.AddonHealth
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.InstalledAddon
+import com.vortx.android.party.WatchPartyEntry
+import com.vortx.android.party.WatchPartyRoom
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
@@ -88,6 +90,7 @@ fun AddonsScreen(
     onDiscover: () -> Unit = {},
     onInstallByQr: (Any) -> Unit = {},
     onOpenAccount: (() -> Unit)? = null,
+    watchPartyRoom: WatchPartyRoom? = null,
 ) {
     val observed by viewModel.state.collectAsStateWithLifecycle()
     val viewer = viewModel.viewer.collectAsStateWithLifecycle().value
@@ -178,6 +181,8 @@ fun AddonsScreen(
                 }
             },
         )
+        WatchPartyEntry(watchPartyRoom, Modifier.padding(horizontal = VortXTheme.spacing.edge),
+            compact = true, connectedOnly = true)
         if (canManageAddons && current && reorderMode) {
             AddonReorderList(
                 addons = installed,

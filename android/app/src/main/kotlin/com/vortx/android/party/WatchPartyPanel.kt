@@ -34,6 +34,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -60,10 +61,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -87,7 +90,7 @@ import kotlinx.coroutines.withContext
 /** Visible on the normal player surface. Neither focus nor composition performs a service call. */
 @Composable
 internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifier = Modifier,
-    compact: Boolean = false, open: () -> Unit) {
+    compact: Boolean = false, availableWidthPx: Int? = null, open: () -> Unit) {
     val state by session.state.collectAsStateWithLifecycle()
     var focused by remember { mutableStateOf(false) }
     val status = when (state.phase) {
@@ -97,6 +100,23 @@ internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifi
         Phase.CLOSED -> if (state.endNotice == EndNotice.CONFIRMED) "Party ended" else "Disconnected"
         Phase.FAILED -> "Connection lost"
     }
+    val title = "Watch Party"
+    val joined = if (state.phase != Phase.CONNECTED) ""
+        else if (compact) " · ${state.members}" else " · ${state.members} joined"
+    val style = MaterialTheme.typography.labelLarge
+    val horizontalPadding = if (availableWidthPx == null) 14.dp else 8.dp
+    val label = if (availableWidthPx == null) title + joined else {
+        val measurer = rememberTextMeasurer()
+        val fixed = with(LocalDensity.current) {
+            horizontalPadding.roundToPx() * 2 + 20.dp.roundToPx() + 6.dp.roundToPx()
+        }
+        fun fits(text: String) = measurer.measure(text, style, maxLines = 1).size.width <= availableWidthPx - fixed
+        when {
+            joined.isNotEmpty() && fits(title + joined) -> title + joined
+            fits(title) -> title
+            else -> null
+        }
+    }
     Button(
         onClick = open,
         colors = ButtonDefaults.buttonColors(
@@ -104,14 +124,18 @@ internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifi
             contentColor = if (focused) Color.Black else Color.White,
         ),
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.72f)),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-        modifier = modifier.onFocusChanged { focused = it.isFocused }.semantics { stateDescription = status },
+        contentPadding = if (label == null) PaddingValues(0.dp) else PaddingValues(horizontal = horizontalPadding, vertical = 8.dp),
+        modifier = modifier.then(if (label == null) Modifier.size(48.dp) else Modifier)
+            .onFocusChanged { focused = it.isFocused }.semantics {
+                stateDescription = if (joined.isNotEmpty() && label != title + joined)
+                    "$status · ${state.members} joined" else status
+            },
     ) {
-        Icon(Icons.Filled.Groups, contentDescription = null, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(6.dp))
-        Text("Watch Party", maxLines = 1)
-        if (state.phase == Phase.CONNECTED) Text(
-            if (compact) " · ${state.members}" else " · ${state.members} joined", maxLines = 1)
+        Icon(Icons.Filled.Groups, contentDescription = if (label == null) title else null, modifier = Modifier.size(20.dp))
+        if (label != null) {
+            Spacer(Modifier.width(6.dp))
+            Text(label, style = style.copy(color = LocalContentColor.current), maxLines = 1)
+        }
     }
 }
 
