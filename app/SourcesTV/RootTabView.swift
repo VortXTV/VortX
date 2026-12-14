@@ -786,7 +786,7 @@ struct RootTabView: View {
     /// Only the selected tab, and none while the player covers the shell, follows engine events live.
     private func engineVisible(_ tag: Int) -> Bool { selection == tag && presenter.request == nil }
 
-    var body: some View {
+    private var browsingTabs: some View {
         TabView(selection: selectionBinding) {
             HomeView(isActive: selection == 0).id(resetTokens[0])
                 .environment(\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)
@@ -826,27 +826,29 @@ struct RootTabView: View {
                 .tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(5)
         }
         .tint(theme.accent)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+    }
+
+    var body: some View {
+        // A TabView inset can cover the focused poster's caption on tvOS. Measure the
+        // entire tab above the notices so Home retains its full scrolling viewport.
+        VStack(spacing: 0) {
+            browsingTabs
+            offlineBanner
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
                     NativeWatchedMigrationNotice()
                     // Keep invite review above Home's navigation stack, even when a detail is pushed.
                     if selection == 0 {
                         WatchPartyEntry(activation: homePartyActivation)
-                        WatchPartyBrowseStatus()
+                        if !connectivity.isOffline { WatchPartyBrowseStatus() }
                     } else {
                         WatchPartyShellBar()
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Theme.Palette.canvas)
             }
         }
-        // Offline chip (#120): a quiet bottom capsule while the device has no network path. Pure
-        // signal (never focusable, never navigates); it clears on its own when connectivity returns,
-        // and online tabs stay reachable for cached browsing.
-        // STRUCTURE-DEPENDENT: the chip hides with the shell only because it lives INSIDE
-        // RootTabView, which RootView wraps in the shell-opacity gate (shellVisible); hoisting it to
-        // RootView's ZStack would strand a visible chip over the profile picker / player.
-        .overlay(alignment: .bottom) { offlineBanner }
         .animation(.easeOut(duration: 0.25), value: connectivity.isOffline)
         // Offline-at-LAUNCH routing (#120): the monitor's FIRST verdict (and only that one) may move
         // the initial selection off Home to the Library tab, where the Downloads section

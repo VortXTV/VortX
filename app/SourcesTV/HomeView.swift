@@ -120,14 +120,16 @@ struct HomeView: View {
             core: core, profiles: profiles, renderedHome: renderedContinueWatching
         )
         let renderedNextEpisodes = renderedContinueWatching.nextEpisodes.filter(TraktNextEpisodeHomeRow.permitsOpening)
+        // The focused Large poster and its caption need room to scale inside the rail mask.
+        let stripHeight: CGFloat = catalogPrefs.posterWidth == .large && !catalogPrefs.hidePosterLabels ? 520 : 470
         return NavigationStack {
             ZStack {
                 // The living backdrop: whichever poster is focused fills the screen with its
                 // artwork and details. Pure presentation, never focusable, so pressing up from
                 // the rails lands straight on the tab bar.
-                // detailsBottom = strip height (470) + a breathing gap, so the synopsis can never
+                // detailsBottom = strip height + a breathing gap, so the synopsis can never
                 // run into the rail header regardless of tab-bar safe-area shifts.
-                BrowseHeroBackdrop(model: focusModel, detailsBottom: 520) {
+                BrowseHeroBackdrop(model: focusModel, detailsBottom: stripHeight + 50) {
                     // #44: once focus SETTLES on a catalog item for ~3s, its muted FULL trailer fades in
                     // over the still backdrop but UNDER the logo / meta / synopsis (and under the rails), so
                     // the hero details stay visible OVER the clip exactly as they read over the still art.
@@ -216,7 +218,7 @@ struct HomeView: View {
                     .padding(.top, Theme.Space.sm)
                     .padding(.bottom, Theme.Space.xl)
                 }
-                .heroBottomStrip()
+                .heroBottomStrip(height: stripHeight)
                 // Re-selecting the active Home tab scrolls the rail strip back to the top.
                 .scrollToTopOnBump(TabScrollKeys.home)
                 .task(id: isActive && scenePhase == .active && continueWatchingSource == "trakt") {

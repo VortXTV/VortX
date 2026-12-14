@@ -105,7 +105,12 @@ def verify_player_entries(sources):
     tv_root = sources["app/SourcesTV/RootTabView.swift"]
     home = sources["app/SourcesTV/HomeView.swift"]
     unique(tv_root, b".environment(\\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)")
-    unique(tv_root, b"if selection == 0 {\n                        WatchPartyEntry(activation: homePartyActivation)\n                        WatchPartyBrowseStatus()\n                    } else {\n                        WatchPartyShellBar()")
+    unique(tv_root, b"if selection == 0 {\n                        WatchPartyEntry(activation: homePartyActivation)\n                        if !connectivity.isOffline { WatchPartyBrowseStatus() }\n                    } else {\n                        WatchPartyShellBar()")
+    shell = tv_root[unique(tv_root, b"private var browsingTabs:"):unique(tv_root, b"// Back/Menu floor, depth-aware.")]
+    if b".safeAreaInset(edge: .bottom" in shell or b".overlay(alignment: .bottom)" in shell:
+        raise RuntimeError("the room status must reserve space below focused posters")
+    if unique(shell, b"VStack(spacing: 0) {\n            browsingTabs\n") > unique(shell, b"WatchPartyBrowseStatus()"):
+        raise RuntimeError("the room controls must be siblings below the Apple TV tabs")
     unique(lobby, b"if value != nil, lobby.eligible { open(announce: true) }")
     entry = lobby[unique(lobby, b"struct WatchPartyEntry:"):unique(lobby, b"struct WatchPartyShellBar:")]
     for marker in (b"private struct Panel: Identifiable", b"panel = Panel(room: model, choice: choice)",
@@ -116,7 +121,10 @@ def verify_player_entries(sources):
         unique(entry, marker)
     if b"$presented" in entry or b"if let room {" in entry:
         raise RuntimeError("the first open on a new screen must render an existing lobby without a second publication")
-    rail = home[unique(home, b"let renderedNextEpisodes = renderedContinueWatching.nextEpisodes"):].split(b".heroBottomStrip()", 1)[0]
+    unique(home, b"let stripHeight: CGFloat = catalogPrefs.posterWidth == .large && !catalogPrefs.hidePosterLabels ? 520 : 470")
+    unique(home, b"BrowseHeroBackdrop(model: focusModel, detailsBottom: stripHeight + 50)")
+    rail = home[unique(home, b"let renderedNextEpisodes = renderedContinueWatching.nextEpisodes"):
+                unique(home, b".heroBottomStrip(height: stripHeight)")]
     if unique(rail, b"TVHomeActions(isActive: isActive, candidates: homeSurpriseCandidates)") < unique(rail, b"LazyVStack("):
         raise RuntimeError("the actions must scroll with the full-height Apple TV rails")
     actions = home[unique(home, b"private struct TVHomeActions: View {"):].split(b"\n}\n", 1)[0]
