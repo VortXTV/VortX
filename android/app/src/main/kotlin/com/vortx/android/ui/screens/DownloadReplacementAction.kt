@@ -47,11 +47,13 @@ internal fun DownloadReplacementAction(record: DownloadRecord, tv: Boolean = fal
     val app = LocalContext.current.applicationContext as? VortXApplication ?: return
     val epoch = PlaybackOwnerEpoch.capture() ?: return
     val access = ProfileStore.sharedOrNull()?.preparedPlaybackAccess ?: return
-    key(record, epoch, access) {
+    // Keep the closed-state return outside the inline key lambda for DEX packaging.
+    @Composable
+    fun ReplacementPicker() {
         var open by remember { mutableStateOf(false) }
         fun current() = PlaybackOwnerEpoch.isCurrent(epoch) && ProfileStore.sharedOrNull()?.preparedPlaybackAccess === access
         ActionChip("Pick another version", tv) { if (current()) open = true }
-        if (!open) return@key
+        if (!open) return
 
         val confirmation = remember { CompletableDeferred<Option?>() }
         var options by remember { mutableStateOf<List<Option>>(emptyList()) }
@@ -123,6 +125,7 @@ internal fun DownloadReplacementAction(record: DownloadRecord, tv: Boolean = fal
             }
         }
     }
+    key(record, epoch, access) { ReplacementPicker() }
 }
 
 @Composable

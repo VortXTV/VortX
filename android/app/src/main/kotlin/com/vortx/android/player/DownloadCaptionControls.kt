@@ -63,7 +63,9 @@ internal fun rememberDownloadCaptions(
     if (!alone(phase)) return null
     val rows by DownloadStore.records.collectAsStateWithLifecycle()
     val row = rows.singleOrNull { it.id == admission.recordId }?.takeIf { it.serverOriginal != null } ?: return null
-    return key(load, row) {
+    // Keep early exits in a named function. Inline key returns can leave invalid DEX calls.
+    @Composable
+    fun rememberActions(): DownloadCaptionActions? {
         val scope = rememberCoroutineScope()
         val admits by rememberUpdatedState(admit)
         val beforeOpen by rememberUpdatedState(onOpen)
@@ -82,11 +84,11 @@ internal fun rememberDownloadCaptions(
                 if (retained()) DownloadCaptions.forPlayback(app.noBackupFilesDir, playable, row) else null
             }
         }
-        val slot = storage ?: return@key null
+        val slot = storage ?: return null
         val expected = slot.revision.collectAsStateWithLifecycle().value
         var saved by remember(expected) { mutableStateOf<Boolean?>(null) }
         LaunchedEffect(expected) { saved = withContext(Dispatchers.IO) { retained() && slot.exists() } }
-        val exists = saved ?: return@key null
+        val exists = saved ?: return null
         val mounted = remember(expected) { arrayOfNulls<PlayerSubtitleSelection>(1) }
         DisposableEffect(expected) {
             onDispose {
@@ -116,7 +118,7 @@ internal fun rememberDownloadCaptions(
         }
 
         val selected = selectedFile?.takeIf { it.format == ViewerSubtitleFile.Format.SRT }
-        DownloadCaptionActions(exists, busy,
+        return DownloadCaptionActions(exists, busy,
             keep = selected?.let { file -> {
                 if (engine.hasUnlistedPrimarySubtitle && host.ui.value.isActive(file.subtitleKey)) act { choice ->
                     withContext(Dispatchers.IO) {
@@ -150,4 +152,5 @@ internal fun rememberDownloadCaptions(
             } },
         )
     }
+    return key(load, row) { rememberActions() }
 }
