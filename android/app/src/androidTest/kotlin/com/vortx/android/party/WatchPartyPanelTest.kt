@@ -27,6 +27,9 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class WatchPartyPanelTest {
     @get:Rule val compose = createComposeRule()
+    private var available = true
+    private var checks = 0
+    private var television = false
     private val requests = mutableListOf<String>()
     private val room = "R".repeat(24)
     private val link = WatchPartyInvite.make(room, "I".repeat(24), ByteArray(32)).let {
@@ -42,8 +45,10 @@ class WatchPartyPanelTest {
             override fun isCurrent(snapshot: WatchPartyAuthSnapshot) = capture()?.let(snapshot::sameAuthorityAs) == true
         },
         currentOwner = { owner },
+        chatAccess = { WatchPartyChat.Access(if (television) WatchPartyChat.Device.TV else WatchPartyChat.Device.PHONE, token) },
         apply = { _, _, _ -> error("No controls before connection") },
         transport = object : WatchPartyServiceTransport {
+            override suspend fun available(): Boolean { checks++; return available }
             override suspend fun post(path: String, bearer: String, body: JSONObject): JSONObject {
                 requests += path
                 awaitCancellation()
@@ -59,6 +64,10 @@ class WatchPartyPanelTest {
         compose.setContent {
             if (visible) WatchPartyPanel(session, "Example show · S2 E3") { visible = false }
         }
+        compose.onNodeWithText("Watch Party").assertExists()
+        compose.onNodeWithText("Start a party").assertExists()
+        compose.onNodeWithText("Join a party").performScrollTo().performClick()
+        compose.onNodeWithText("Paste invite").assertExists()
         val field = compose.onNode(hasSetTextAction())
         field.performTextReplacement(link)
         field.performTextReplacement("x".repeat(1025))
@@ -68,20 +77,58 @@ class WatchPartyPanelTest {
         compose.onNodeWithText("Playing on this device").assertExists()
         compose.onNodeWithText("Example show · S2 E3").assertExists()
         compose.onNodeWithText(room, substring = true).assertDoesNotExist()
-        compose.onNodeWithText("Cancel").assertIsFocused()
+        compose.onNodeWithText("Decline").assertIsFocused()
         compose.runOnIdle { assertTrue(requests.isEmpty()) }
+    }
+
+    @Test fun showingTheLabelledPlayerButtonDoesNotContactTheService() {
+        var visible by mutableStateOf(false)
+        compose.setContent {
+            WatchPartyButton(session) { visible = true }
+            if (visible) WatchPartyPanel(session, "Example") { visible = false }
+        }
+        compose.onNodeWithText("Watch Party").assertExists()
+        compose.runOnIdle { assertEquals(0, checks); assertTrue(requests.isEmpty()) }
+        compose.onNodeWithText("Watch Party").performClick()
+        compose.onNodeWithText("Join a party").performScrollTo().performClick()
+        compose.onNodeWithText("Pair by phone").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(1, checks); assertTrue(requests.isEmpty()) }
+    }
+
+    @Test fun tvMustExplicitlyChoosePairingAndCanCancelBeforeACodeReturns() {
+        television = true
+        compose.setContent { WatchPartyPanel(session, "Example") {} }
+        compose.onNodeWithText("Join a party").performScrollTo().performClick()
+        compose.onNodeWithText("Pair by phone").assertIsFocused()
+        compose.runOnIdle { assertTrue(requests.isEmpty()) }
+        compose.onNodeWithText("Pair by phone").performScrollTo().performClick()
+        compose.onNodeWithText("Cancel pairing").performClick()
+        compose.onNodeWithText("Pair by phone").assertExists()
+        compose.runOnIdle { assertEquals(listOf("/handoff"), requests) }
+    }
+
+    @Test fun serviceOffWithholdsRoomActionsAndOffersRetry() {
+        available = false
+        compose.setContent { WatchPartyPanel(session, "Example show · S2 E3") {} }
+        compose.onNodeWithText("Start a party").assertDoesNotExist()
+        compose.onNodeWithText("Join a party").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(1, checks); available = true }
+        compose.onNodeWithText("Try again").performClick()
+        compose.onNodeWithText("Start a party").assertExists()
+        compose.onNodeWithText("Join a party").assertExists()
+        compose.runOnIdle { assertEquals(2, checks); assertTrue(requests.isEmpty()) }
     }
 
     @Test fun cancelDismissesWithoutJoining() {
         review()
-        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Decline").performClick()
         compose.onNodeWithText("Join party").assertDoesNotExist()
         compose.runOnIdle { assertTrue(requests.isEmpty()) }
     }
 
-    @Test fun confirmIsTheFirstRequest() {
+    @Test fun confirmIsTheFirstAuthenticatedRequest() {
         review()
         compose.onNodeWithText("Join party").performClick()
-        compose.runOnIdle { assertEquals(listOf("/$room/join"), requests) }
+        compose.runOnIdle { assertEquals(2, checks); assertEquals(listOf("/$room/join"), requests) }
     }
 }

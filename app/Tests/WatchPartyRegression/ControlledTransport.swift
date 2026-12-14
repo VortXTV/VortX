@@ -59,37 +59,47 @@ final class AsyncHarnessJob<Value> {
 }
 
 enum SyntheticParty {
-    static let room = "room_aaaaaaaaaaaaaaaaaaaaaaa"
+    static let room = String(repeating: "o", count: 32)
     static let member = "member_bbbbbbbbbbbbbbbbbbbbb"
     static let capability = "capability_cccccccccccccccccc"
-    static let invite = "invite_ddddddddddddddddddddd"
+    static let invite = String(repeating: "d", count: 32)
+    static let hostHandle = String(repeating: "h", count: 32)
+    static let replacement = String(repeating: "n", count: 32)
+    static let roomEnd = Int64(Date().timeIntervalSince1970 * 1_000) + 86_390_000
     static let ticket = "ticket_eeeeeeeeeeeeeeeeeeeee"
     static let generation = "generation_fffffffffffffffff"
     static let reservation = "reservation_gggggggggggggggg"
     static let title = "synthetic_title_token"
 
-    static func snapshot(_ sequence: Int64) -> WatchPartyClientSession.Snapshot {
+    static func snapshot(_ sequence: Int64, expiry: Int64 = roomEnd) -> WatchPartyClientSession.Snapshot {
         .init(roomGeneration: generation, leaderTerm: 1, serverSequence: sequence,
-              memberCount: 2, leaseRemainingMs: 30_000, expiresAtMs: nil, nonce: nil)
+              memberCount: 2, leaseRemainingMs: 30_000, expiresAtMs: expiry, nonce: nil)
     }
 }
 
 @MainActor
 final class ControlledHTTP {
-    enum Kind: Equatable { case create, join, ticket, renew }
+    enum Kind: Equatable { case create, resume, invite, join, ticket, renew }
 
     enum Reply {
-        case created(Int64)
+        case created(Int64, expiry: Int64 = SyntheticParty.roomEnd)
+        case resumed(Int64, handle: String = SyntheticParty.hostHandle, expiry: Int64 = SyntheticParty.roomEnd)
+        case resumeFailure(Int)
+        case inviteFailure(Int)
+        case invitation(seconds: Int, code: String = SyntheticParty.replacement)
         case joined(Int64, role: String)
         case ticket
         case renewed(Int64)
+        case renewalFailure(Int)
 
         var kind: Kind {
             switch self {
             case .created: return .create
+            case .resumed, .resumeFailure: return .resume
+            case .invitation, .inviteFailure: return .invite
             case .joined: return .join
             case .ticket: return .ticket
-            case .renewed: return .renew
+            case .renewed, .renewalFailure: return .renew
             }
         }
 
@@ -98,7 +108,8 @@ final class ControlledHTTP {
                 let roomId = SyntheticParty.room
                 let leaderId = SyntheticParty.member
                 let capability = SyntheticParty.capability
-                let inviteCode = SyntheticParty.invite
+                let inviteCode: String
+                let hostHandle: String
                 let snapshot: WatchPartyClientSession.Snapshot
             }
             struct Joined: Encodable {
@@ -116,16 +127,25 @@ final class ControlledHTTP {
             }
             let data: Data
             switch self {
-            case .created(let sequence):
-                data = try JSONEncoder().encode(Created(snapshot: SyntheticParty.snapshot(sequence)))
+            case .created(let sequence, let expiry):
+                data = try JSONEncoder().encode(Created(inviteCode: SyntheticParty.invite, hostHandle: SyntheticParty.hostHandle,
+                                                        snapshot: SyntheticParty.snapshot(sequence, expiry: expiry)))
+            case .resumed(let sequence, let handle, let expiry):
+                data = try JSONEncoder().encode(Created(inviteCode: SyntheticParty.replacement, hostHandle: handle,
+                                                        snapshot: SyntheticParty.snapshot(sequence, expiry: expiry)))
+            case .resumeFailure(let status), .inviteFailure(let status):
+                return .init(data: Data(), statusCode: status)
+            case .invitation(let seconds, let code):
+                data = try JSONSerialization.data(withJSONObject: ["inviteCode": code, "expiresIn": seconds])
             case .joined(let sequence, let role):
                 data = try JSONEncoder().encode(Joined(role: role, snapshot: SyntheticParty.snapshot(sequence)))
             case .ticket:
                 data = try JSONEncoder().encode(Ticket())
+            case .renewalFailure(let status): return .init(data: Data(), statusCode: status)
             case .renewed(let sequence):
                 data = try JSONEncoder().encode(Renewed(snapshot: SyntheticParty.snapshot(sequence)))
             }
-            return AuthenticatedHTTPResponse(data: data, statusCode: 200)
+            return AuthenticatedHTTPResponse(data: data, statusCode: [.create, .resume, .join].contains(kind) ? 201 : 200)
         }
     }
 
@@ -144,6 +164,15 @@ final class ControlledHTTP {
 
     private(set) var requests: [Request] = []
     private(set) var leaveAttempts = 0
+    var leaveConfirmed = true
+    private(set) var availabilityRequests = 0
+    let box = String(repeating: "b", count: 32)
+    let reader = String(repeating: "r", count: 32)
+    var handoffResponse: Data?
+    private(set) var handoffReads = 0
+    var availabilityStatus = 200
+    var availabilityResponse = #"{"enabled":true,"build":305,"protocol":1}"#
+    var onAvailability: (@MainActor () -> Void)?
     private var queued: [Reply] = []
     var retainNextRequestAfterCancellation = false
     private(set) var boundaryValid = true
@@ -156,20 +185,62 @@ final class ControlledHTTP {
 
     func send(_ request: URLRequest, hosts: Set<String>, limit: Int) async throws -> AuthenticatedHTTPResponse {
         // Inspect only; do not retain/log a bearer-bearing request or URL.
+        boundaryValid = boundaryValid && request.value(forHTTPHeaderField: "X-VortX-Party-Build") == "305"
+        if request.url?.path == "/v1/watch-parties-beta2/availability" {
+            availabilityRequests += 1
+            boundaryValid = boundaryValid && request.url?.scheme == "https" &&
+                request.url?.host.map { hosts == Set([$0]) } == true &&
+                request.url?.query == nil && request.url?.fragment == nil &&
+                request.httpMethod == "GET" && request.httpBody == nil &&
+                request.value(forHTTPHeaderField: "Authorization") == nil &&
+                request.value(forHTTPHeaderField: "Cookie") == nil && !request.httpShouldHandleCookies &&
+                request.cachePolicy == .reloadIgnoringLocalCacheData &&
+                request.value(forHTTPHeaderField: "Cache-Control")?.contains("no-store") == true &&
+                (0.1...5.0).contains(request.timeoutInterval) && (1...1024).contains(limit)
+            await Task.yield()
+            onAvailability?()
+            return AuthenticatedHTTPResponse(data: Data(availabilityResponse.utf8), statusCode: availabilityStatus)
+        }
         boundaryValid = boundaryValid && request.url?.scheme == "https" &&
             request.url?.host == "api.vortx.tv" && request.url?.query == nil &&
             request.url?.fragment == nil && request.httpMethod == "POST" &&
             hosts == Set(["api.vortx.tv"]) && limit == AuthenticatedHTTPTransport.controlResponseLimit
         let path = request.url?.path ?? ""
-        if path == "/v1/watch-parties/\(SyntheticParty.room)/leave" {
+        if path == "/v1/watch-parties-beta2/handoff" || path == "/v1/watch-parties-beta2/handoff/read" {
+            let payload = try JSONDecoder().decode([String: String].self, from: request.httpBody ?? Data())
+            boundaryValid = boundaryValid && request.value(forHTTPHeaderField: "Authorization") != nil
+            if path.hasSuffix("/read") {
+                handoffReads += 1
+                boundaryValid = boundaryValid && payload == ["box": box, "read": reader]
+                return .init(data: handoffResponse ?? Data(), statusCode: handoffResponse == nil ? 204 : 200)
+            }
+            boundaryValid = boundaryValid && payload.isEmpty
+            return .init(data: try JSONSerialization.data(withJSONObject: ["box": box, "read": reader, "expiresIn": 120]),
+                         statusCode: 200)
+        }
+        if path == "/v1/watch-parties-beta2/\(SyntheticParty.room)/leave" {
             leaveAttempts += 1
-            return AuthenticatedHTTPResponse(data: Data("{}".utf8), statusCode: 200)
+            let body = try JSONSerialization.data(withJSONObject: ["ok": true, "closed": leaveConfirmed])
+            return AuthenticatedHTTPResponse(data: body, statusCode: 200)
         }
         let kind: Kind
-        if path == "/v1/watch-parties" { kind = .create }
-        else if path == "/v1/watch-parties/\(SyntheticParty.room)/join" { kind = .join }
-        else if path == "/v1/watch-parties/\(SyntheticParty.room)/ticket" { kind = .ticket }
-        else if path == "/v1/watch-parties/\(SyntheticParty.room)/renew" { kind = .renew }
+        let payload = try JSONDecoder().decode([String: String].self, from: request.httpBody ?? Data())
+        boundaryValid = boundaryValid && request.value(forHTTPHeaderField: "Authorization") != nil
+        if path == "/v1/watch-parties-beta2" {
+            kind = .create
+            boundaryValid = boundaryValid && payload.isEmpty
+        } else if path == "/v1/watch-parties-beta2/resume" {
+            kind = .resume
+            boundaryValid = boundaryValid && payload == ["hostHandle": SyntheticParty.hostHandle]
+        } else if path == "/v1/watch-parties-beta2/\(SyntheticParty.room)/invite" {
+            kind = .invite
+            boundaryValid = boundaryValid && payload == ["memberId": SyntheticParty.member, "capability": SyntheticParty.capability]
+        } else if path == "/v1/watch-parties-beta2/\(SyntheticParty.room)/join" {
+            kind = .join
+            boundaryValid = boundaryValid && payload.keys.count == 1 && payload["inviteCode"] != nil
+        }
+        else if path == "/v1/watch-parties-beta2/\(SyntheticParty.room)/ticket" { kind = .ticket }
+        else if path == "/v1/watch-parties-beta2/\(SyntheticParty.room)/renew" { kind = .renew }
         else { throw AsyncHarnessError.unexpectedHTTPRoute }
         let entry = Request(id: requests.count + 1, kind: kind,
                             retain: retainNextRequestAfterCancellation)
@@ -278,8 +349,13 @@ final class ControlledScheduler {
 }
 
 struct SyntheticServerFrame: Encodable {
-    let kind: String
+    var kind: String? = nil
+    var role: String? = nil
+    var chatId: String? = nil
+    var chatPhone: Bool? = nil
+    var ok: Bool? = nil
     var type: String? = nil
+    var memberCount: Int? = nil
     var nonce: String? = nil
     var roomGeneration: String? = SyntheticParty.generation
     var leaderTerm: Int64? = 1
@@ -288,16 +364,20 @@ struct SyntheticServerFrame: Encodable {
     var reservationId: String? = nil
     var ciphertext: String? = nil
 
+    static func connected(_ role: String, sequence: Int64) -> Self {
+        Self(kind: "connected", role: role, serverSequence: sequence)
+    }
+
     static func proof(_ nonce: String, sequence: Int64, lease: Int64 = 30_000) -> Self {
         Self(kind: "lease.proof", nonce: nonce, serverSequence: sequence, leaseRemainingMs: lease)
     }
 
     static func event(_ type: String, sequence: Int64) -> Self {
-        Self(kind: "event", type: type, serverSequence: sequence)
+        Self(type: type, memberCount: 2, serverSequence: sequence)
     }
 
     static func reservation(sequence: Int64) -> Self {
-        Self(kind: "reservation", serverSequence: sequence, reservationId: SyntheticParty.reservation)
+        Self(kind: "reservation", ok: true, serverSequence: sequence, reservationId: SyntheticParty.reservation)
     }
 }
 
@@ -305,6 +385,12 @@ struct SyntheticServerFrame: Encodable {
 final class ControlledSocket: WatchPartySessionSocket {
     struct SentFrame: Decodable {
         let kind: String
+        let enabled: Bool?
+        let pair: String?
+        let phone: String?
+        let remote: Bool?
+        let ok: Bool?
+        let seq: Int64?
         let nonce: String?
         let reservationId: String?
         let serverSequence: Int64?
@@ -319,6 +405,7 @@ final class ControlledSocket: WatchPartySessionSocket {
         init(id: Int) { self.id = id }
     }
 
+    var failChatWrites = false
     private(set) var resumed = false
     private(set) var closeCount = 0
     private(set) var receiveCalls = 0
@@ -342,7 +429,9 @@ final class ControlledSocket: WatchPartySessionSocket {
         case .string(let value): data = Data(value.utf8)
         @unknown default: throw AsyncHarnessError.socketClosed
         }
-        sent.append(try JSONDecoder().decode(SentFrame.self, from: data))
+        let frame = try JSONDecoder().decode(SentFrame.self, from: data)
+        if frame.kind.hasPrefix("chat."), failChatWrites { throw AsyncHarnessError.socketClosed }
+        sent.append(frame)
     }
 
     func receive() async throws -> URLSessionWebSocketTask.Message {
@@ -430,7 +519,7 @@ final class ControlledTransport {
               makeSocket: { [self] url, protocols in
                   socketBoundaryValid = socketBoundaryValid && url.scheme == "wss" &&
                       url.host == "api.vortx.tv" && url.query == nil && url.fragment == nil &&
-                      url.path == "/v1/watch-parties/\(SyntheticParty.room)/connect" &&
+                      url.path == "/v1/watch-parties-beta2/\(SyntheticParty.room)/connect" &&
                       protocols.count == 2 && protocols.first == "vortx-party-v1" &&
                       protocols.last == "vortx-ticket.\(SyntheticParty.ticket)"
                   let socket = ControlledSocket()

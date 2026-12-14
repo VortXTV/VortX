@@ -151,7 +151,7 @@ android {
         minSdk = 26          // Android 8.0; covers phones and Android TV (Fire TV / Google TV)
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 304
+        versionCode = 305
         versionName = "0.5.8"
 
         // External sync credentials -> BuildConfig (read by com.vortx.android.integrations.TraktAuth /

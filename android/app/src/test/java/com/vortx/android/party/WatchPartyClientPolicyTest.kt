@@ -36,6 +36,26 @@ class WatchPartyClientPolicyTest {
         assertFalse(p.acceptProof(proof(4), nonce, 1050, 1100, true))
         assertTrue(p.acceptProof(proof(5), nonce, 1050, 1100, true))
     }
+    @Test fun bootstrapRequiresEveryEventAndProofAfterTheConnectedBaseline() {
+        val p = policy()
+        assertTrue(p.connectedBaseline(room, 1, 7, 1050))
+        assertFalse(p.bootstrapEvent(room, 1, 9, 1060))
+        assertFalse(p.acceptProof(proof(8), nonce, 1050, 1070, true))
+        assertTrue(p.bootstrapEvent(room, 1, 8, 1080))
+        assertTrue(p.acceptProof(proof(8), nonce, 1050, 1090, true))
+        assertFalse(p.acceptProof(proof(8), nonce, 1090, 1100, true))
+    }
+    @Test fun onlyALivePreviouslyAnchoredLeaseCanBeRenewed() {
+        assertFalse(policy().acceptProof(proof(), nonce, 1000, 1100, false))
+        val p = anchored()
+        val end = p.deadline
+        assertFalse(p.acceptProof(proof(), nonce, end - 250, end, false))
+        assertEquals(end, p.deadline)
+        assertFalse(p.live(end + 1))
+        val live = anchored()
+        assertTrue(live.acceptProof(proof(), nonce, end - 250, end - 1, false))
+        assertEquals(end - 250 + 30_000, live.deadline)
+    }
     @Test fun deadlineAnchoredToRequestStartNotResponseArrival() {
         val p = policy()
         assertTrue(p.acceptProof(proof(remaining = 1000), nonce, 1000, 1999, true))

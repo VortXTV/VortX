@@ -17,10 +17,13 @@ TESTS = Path("app/Tests/WatchPartyRegression")
 BUILD = ROOT / "app/_build/watch-party-regressions"
 COMMON = [SOURCE / name for name in (
     "CredentialScope.swift", "LegacyWatchOwnership.swift", "AuthenticatedHTTPTransport.swift",
-    "WatchPartyWire.swift", "WatchPartyClientAdmissionPolicy.swift", "WatchPartyClientSession.swift")]
+    "WatchPartyWire.swift", "WatchPartyClientAdmissionPolicy.swift", "WatchPartyChat.swift", "WatchPartyPhone.swift", "WatchPartyClientSession.swift")]
 HELPERS = [TESTS / "PlaybackFacades.swift", TESTS / "ControlledTransport.swift"]
-WATCHED = COMMON + HELPERS + [
+CHAT_TESTS = Path("app/Tests/WatchPartyChatTests.swift")
+PHONE_TESTS = Path("app/Tests/WatchPartyPhoneTests.swift")
+WATCHED = COMMON + HELPERS + [CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swift",
     SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift",
+    SOURCE / "RemoteConfig.swift", Path("app/Sources/PlayerScreen.swift"), Path("app/SourcesTV/TVPlayerView.swift"),
     SOURCE / "WatchPartyReplayObligation.swift", SOURCE / "WatchPartyInviteLink.swift",
     TESTS / "WatchPartyClientSessionAsyncTests.swift", TESTS / "WatchPartyPanelModelAsyncTests.swift",
     TESTS / "README.md", Path("scripts/test-watch-party-regressions.py"),
@@ -64,6 +67,92 @@ def prefix(data, start, end, declarations):
                          "afterFenceSHA256": digest(data[stop:stop + 128])}
 
 
+def verify_player_entries(sources):
+    player = sources["app/Sources/PlayerScreen.swift"]
+    tv = sources["app/SourcesTV/TVPlayerView.swift"]
+    panel = sources[str(SOURCE / "WatchPartyRoomPanel.swift")]
+    config = sources[str(SOURCE / "RemoteConfig.swift")]
+    for source in (player, tv, panel):
+        if b'isFeatureOn("watchParty",' in source:
+            raise RuntimeError("legacy Watch Party flag cannot enable the beta")
+    for source in (player, tv):
+        unique(source, b'@Environment(\\.scenePhase) private var watchPartyScenePhase')
+        unique(source, b'.setChatForeground(phase == .active)')
+        unique(source, b'performPhoneControl:')
+        remote = source[unique(source, b'private func applyWatchPartyPhoneCommand('):].split(b'\n    }', 1)[0]
+        for marker in (b'isHost == true', b'currentWatchPartyContext', b'!stillWatching',
+                       b'command.position(current: currentTime, duration: duration, seekable: isSeekable)',
+                       b'watchedDwell.reset()', b'issueSeek(to: target', b'viewerPlay(', b'viewerPause(',
+                       b'WatchPartyControl("seek"', b'noteInteraction()'):
+            if marker not in remote:
+                raise RuntimeError("phone commands must pass current local host controls and playback safeguards")
+    for marker in (b'Label("Chat on phone"', b'"Chat only" : "Allow chat"', b'Button("Chat & controls")',
+                   b'Button("Disconnect phone")', b'QRCodeImage.make(', b'client.phone?.dismiss()'):
+        if marker not in panel:
+            raise RuntimeError("phone access needs QR, explicit role-based approval and revocation")
+    unique(player, b'controller.$isPictureInPictureActive.combineLatest(controller.$pictureInPictureTransition)')
+    unique(tv, b'chatWritable: false')
+    unique(panel, b'Button("Turn on chat")')
+    unique(panel, b'Button("Mute and clear chat")')
+    unique(panel, b'Text(verbatim: line.text)')
+    end_button = panel[unique(panel, b'model.endPartyForEveryone()'):].split(b'}', 1)[0]
+    if b'onClose()' in end_button:
+        raise RuntimeError("the panel must stay visible until End is acknowledged")
+    unique(panel, b'.onValueChange(of: model.endedForEveryone) { ended in if ended { onClose() } }')
+    for marker in (b'Label("Resume party"', b'Label("New invitation"', b'Button("Take a break")',
+                   b'kSecAttrAccessibleWhenUnlockedThisDeviceOnly', b'kSecAttrSynchronizable as String: false',
+                   b'24 hours', b'30 minutes'):
+        if marker not in panel:
+            raise RuntimeError("missing party lifetime, host return or device-only storage protection")
+    for source in (player, tv):
+        seek = source[unique(source, b'private func issueSeek(to target: Double, reason: String)'):].split(b'\n    }', 1)[0]
+        if not all(marker in seek for marker in (b'"chapter"', b'"restart"', b'"skip', b'"automatic-skip"', b'WatchPartyControl("seek"')):
+            raise RuntimeError("host chapter, restart and skip need an immediate encrypted update")
+    for source, model, dismiss in ((player, b'watchPartyPanelModel', b'invalidateWatchPartyOwner'),
+                                   (tv, b'watchPartyModel', b'invalidateWatchParty')):
+        unique(source, b'segment: ' + model + b'?.isFollowing == true ? nil : skip')
+        unique(source, b'guard ' + model + b'?.isFollowing != true, autoSkipDelaySeconds > 0')
+        apply = source[unique(source, b'private func applyWatchPartyControl('):].split(b'\n    }', 1)[0]
+        if not (unique(apply, b'WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)') <
+                unique(apply, b'watchedDwell.reset()') < unique(apply, b'issueSeek(to: target,')):
+            raise RuntimeError("both Apple players must validate local duration and reset dwell before a party seek")
+        timer = source[unique(source, b'private func armSleep(minutes: Int?, atEpisodeEnd: Bool)'):].split(b'\n    }', 1)[0]
+        detach = b'if ' + model + b' != nil { ' + dismiss + b'() }'
+        if unique(timer, detach) >= timer.index(b'if !isPaused { viewerPause() }'):
+            raise RuntimeError("a host heartbeat must not override a guest sleep timer")
+        if b'.endPartyForEveryone()' in source:
+            raise RuntimeError("implicit player lifecycle changes must not close a remote room")
+    prompt = player[unique(player, b'private func presentStillWatching('):].split(b'\n    }', 1)[0]
+    context = player[unique(player, b'private var currentWatchPartyContext:'):].split(b'\n    }', 1)[0]
+    if (b'!stillWatchingPrompt' not in context or
+            unique(prompt, b'if watchPartyPanelModel != nil { invalidateWatchPartyOwner() }') >=
+            unique(prompt, b'if !isPaused { viewerPause() }')):
+        raise RuntimeError("the idle prompt must detach locally before pausing and block new control admission")
+    close = player[unique(player, b'WatchPartyRoomPanel(model: watchPartyPanelModel, onClose: {'):].split(b'})', 1)[0]
+    if unique(close, b'watchPartyPanelModel.closePanel()') >= unique(close, b'showWatchParty = false'):
+        raise RuntimeError("pending connections must be cancelled before dismissing the sheet")
+    unique(panel, b'.interactiveDismissDisabled(model.isBusy || model.isChecking || model.isPairingChatPhone)')
+    for marker in (b'put("watchPartyBeta2", f.watchPartyBeta2)',):
+        unique(config, marker)
+    for marker in (b'isFeatureOn("watchPartyBeta2", default: true)', b'Label("Start a party"',
+                   b'Label("Join a party"', b'Button("Join")', b'PasteButton(payloadType: String.self)',
+                   b'Label("Pair by phone"', b'await model.confirm(preview.id)'):
+        unique(panel, marker)
+    if b'Pasteboard.general' in panel or b'Text(invite.absoluteString)' in panel:
+        raise RuntimeError("only explicit system paste and private sharing are allowed")
+    for marker in (b'controlButton("person.2.fill", "Watch Party") { beginWatchParty() }',
+                   b'.sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel)',
+                   b'if watchPartyPanelModel == nil { watchPartyPanelModel = makeWatchPartyPanelModel() }'):
+        unique(player, marker)
+    for marker in (b'if canOpenWatchParty { watchPartyShortcut }', b'case .watchParty: openWatchPartyPanel()',
+                   b'case .watchParty: return "Watch Party"', b'controls.append(.watchParty)',
+                   b'Label("Watch Party", systemImage: "person.2.fill")', b'let phone = model.phoneCodeURL'):
+        unique(tv, marker)
+    if tv.count(b'[Control.close, .watchParty, .timeLabel]') != 2:
+        raise RuntimeError("TV accessibility focus and activation must both reach Watch Party")
+    print("player entries: Apple controls and beta-only admission verified", flush=True)
+
+
 def write_json(path, value):
     with path.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
@@ -100,9 +189,10 @@ def main():
         environment.update(TMPDIR=str(temporary), CLANG_MODULE_CACHE_PATH=str(cache),
                            SWIFT_MODULE_CACHE_PATH=str(cache))
         before = read_sources()
-        result = {"scope": "12 actual Session and4 actual panel-model schedules; synthetic external boundaries",
+        result = {"scope": "Apple player routing and actual Session and panel-model schedules with synthetic transport",
                   "steps": [], "exit": 1}
         try:
+            verify_player_entries(before)
             auth, auth_record = prefix(before[str(SOURCE / "VortXSyncManager.swift")],
                 b"import Foundation\nimport CoreFoundation\n#if !CREDENTIAL_RETRY_COORDINATOR_STANDALONE\n",
                 b"#if !CREDENTIAL_RETRY_COORDINATOR_STANDALONE\n\n/// Bridges the thread-agnostic",
@@ -132,6 +222,8 @@ def main():
             result["toolchain"] = {"compiler": compiler, "sdk": sdk, "flags": flags}
             common = COMMON[:3] + [auth_path.relative_to(ROOT)] + COMMON[3:]
             suites = [
+                ("chat", [SOURCE / "WatchPartyChat.swift", CHAT_TESTS]),
+                ("phone", [SOURCE / "WatchPartyPhone.swift", PHONE_TESTS]),
                 ("session", common + HELPERS + [TESTS / "WatchPartyClientSessionAsyncTests.swift"]),
                 ("model", common + [SOURCE / "WatchPartyReplayObligation.swift", SOURCE / "WatchPartyInviteLink.swift",
                                     model_path.relative_to(ROOT)] + HELPERS + [TESTS / "WatchPartyPanelModelAsyncTests.swift"])]

@@ -475,7 +475,8 @@ jobs:
               test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$GITHUB_REPOSITORY" = VortXTV/VortX &&
                 { test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.1 ||
                   test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.2 ||
-                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.3; } &&
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.3 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.4; } &&
                 test -z "$RELEASE_TAG" && test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA" || exit 1
               jq -e '.inputs == {
                 native_only:true, publish_release:false, publish_existing_055:false,
@@ -510,7 +511,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4'
         timeout-minutes: 10
         run: bash scripts/test-native-migration-phase-a.sh bootstrap
 
@@ -614,7 +616,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -632,7 +635,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -649,7 +653,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4'
         timeout-minutes: 5
         run: |
           set -euo pipefail

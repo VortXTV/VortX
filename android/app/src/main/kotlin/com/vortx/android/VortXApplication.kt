@@ -102,6 +102,10 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     /// Process-owned recovery work. A failed cleanup cannot cancel another startup child, and IO keeps
     /// encrypted preference reads, engine add-on inspection, and Worker revocation off the main thread.
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val watchPartyHosts by lazy {
+        val disk = runCatching { com.vortx.android.party.WatchPartyHostFile(noBackupFilesDir) }.getOrNull()
+        com.vortx.android.party.WatchPartyHostStore(applicationScope, disk)
+    }
     private val playbackQueueDelegate = lazy {
         com.vortx.android.player.queue.PlaybackQueueStore(this, applicationScope) {
             catalogRepository.continueWatchingOwner()
@@ -533,6 +537,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
                 if (syncManager !== manager) return@collect
                 val current = runCatching { manager.sessionOwnerSnapshot() }.getOrNull()
                 MediaServerRepository.activateAccount(current)
+                watchPartyHosts.follow(current)
                 if (current is SessionOwnerSnapshot.SignedOutLocal) retireWatchNextAfterSignOut(manager, current)
                 val watchNextAccount = current as? SessionOwnerSnapshot.Account
                 if (watchNextAccount == null) {

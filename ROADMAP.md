@@ -84,7 +84,7 @@ The checked items have app controls or visible results on the devices listed. Av
 **Devices together**
 - Use any of your devices as a remote for another: start a title on the TV from your phone, change tracks, and move playback between devices.
 - Expand episode links and external-player handoff to include subtitles and skip markers on more devices. Apple users can already choose to share a public WebVTT subtitle with Infuse.
-- Watch together with chat, reactions and who is ready, switch titles together, and chat from your phone while watching on the TV.
+- Watch Party is in beta testing on Apple and Android. You can pair a phone for chat, and hosts can also use it as a remote. Reactions, a ready check and switching titles together are still planned.
 - Extend controller navigation to more screens and add an opt-in way to show what you are watching in a chat app.
 
 **Tracking, home and look**

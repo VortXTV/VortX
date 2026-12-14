@@ -13,6 +13,8 @@ internal object WatchPartyWire {
     private val random = SecureRandom()
     private const val MAX_POSITION = 86_400_000L
     data class Control(val action: String, val mediaId: String, val positionMs: Long) {
+        fun needsSeek(current: Long, target: Long) =
+            action == "seek" || kotlin.math.abs(current - target) > (if (action == "pause") 250L else 1500L)
         override fun toString() = "WatchPartyControl(action=$action, positionMs=$positionMs)"
     }
     fun opaque(value: String, minimum: Int = 22, maximum: Int = 128) =

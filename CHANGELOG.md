@@ -4,12 +4,30 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
-## 0.5.8 beta 2 - Next episode and Sync Now - 2026-12-13
+## 0.5.8 beta 2 - Watch Party, smarter Next and custom source badges - Unreleased
 
-Build 304 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. This beta keeps the next episode on the kind of source you were watching, checks the picture of the next episode in the player and makes Sync Now clearer while an upload is running.
+Build 305 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs.
+
+### Watch Party
+
+- **Watch with friends.** Sign in with an adult profile and open the same film or episode at normal speed. Each person chooses their own stream. In the player, open **Watch Party** to host a room or review a friend’s invitation. Join partway through and you’ll catch up to the host, even if the video is paused.
+- **Invite someone from the sofa.** A private link works for up to 30 minutes and contains the room key. On TV, choose **Pair by phone**, scan the code, paste the link on your phone and confirm on the TV. The pairing code expires after two minutes.
+- **Take a break.** The host can return to the room for 24 hours from when it was created. Use the same device, account, profile and title, then share a fresh link. **End for everyone** closes the room early.
+- **Chat across Apple and Android.** Turn on chat to see new messages. To type on a phone while watching TV or using a Mac, choose **Chat on phone**. Scan the private code, tap **Connect to chat** and compare all six digits before approving on the player.
+- **Use your phone as the host remote.** Choose **Chat & controls** to play, pause or jump ten seconds in either direction. Return to the video and keep the phone page open. Guests can pair a phone for chat only. Muting chat disconnects the phone.
+
+Watch Party, chat and phone pairing are being tested separately. Their controls appear when the corresponding beta service is available.
+
+### More changes
+
+- **Find a source faster.** Search by release name, change the colours and details shown on source badges and compare audio languages, quality and file size.
+- **Check the time.** Choose Total, Time left or Ends at. The finish estimate on Apple devices now accounts for playback speed.
+- **Share a title.** Scan a QR code on Apple TV to open the public title page on your phone. On iPhone, iPad or Mac you can also choose an alternate trailer when one is available.
+- **Change live channels** from the player, check the guide and set a reminder without going back to the channel list.
 
 ### Fixed
 
+- **Stremio import on Apple devices.** VortX now waits for your add-ons to finish syncing before importing your library and watch history. If the backup is still pending, let it finish and choose Refresh Stremio import. Your connection stays saved. [#302](https://github.com/VortXTV/VortX/issues/302)
 - **Next episode stays with your source.** Autoplay and Next look first for the add-on and release you were watching. If that release has no next episode or its add-on does not answer, VortX takes the best other source of the same kind at your resolution or higher. After a cached, usenet or direct stream, autoplay won’t start a peer-to-peer torrent. The source list opens only when no source qualifies. The add-on you were watching gets extra time to answer: up to 40 seconds while the next episode is prepared in the background, or 25 seconds when it was not prepared ahead. Other add-ons keep their usual time. VortX now remembers the source that is actually playing, so an earlier pick of another release no longer steers the next episode. You can still pick any source yourself.
 - **The player checks picture quality.** When the player moves on to the next episode, at the end of an episode or when you press Next, it checks the picture size against the resolution you were watching. If a file labelled 1080p actually plays at 480p, the player tries one other qualifying source. If none is left, it says why and you can choose another source. Episodes you start with Watch Now, Up Next on Home or Random Episode are not checked, and a 2560x1080 widescreen episode counts as 1080p.
 - **Sync Now handles uploads already in progress.** If an upload is still running when you tap Sync Now, Settings says your changes are still waiting to sync, and the running upload sends them when it finishes.

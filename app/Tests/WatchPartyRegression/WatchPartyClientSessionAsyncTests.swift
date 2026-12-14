@@ -62,7 +62,7 @@ private final class SessionFixture {
     }
 
     @discardableResult
-    func establish(sequence: Int64 = 40, leader: Bool = false,
+    func establish(sequence: Int64 = 40, leader: Bool = false, proofSequence: Int64? = nil,
                    beforeInitialProof: (@MainActor (ControlledSocket) throws -> Void)? = nil) async throws -> ControlledSocket {
         let snapshot: WatchPartyClientSession.Snapshot
         if leader {
@@ -71,7 +71,7 @@ private final class SessionFixture {
             snapshot = result.0.snapshot
             roomKey = result.1
         } else {
-            transport.http.enqueue(.joined(sequence, role: "guest"))
+            transport.http.enqueue(.joined(sequence, role: "member"))
             let receipt = try await session.join(roomId: SyntheticParty.room,
                 inviteCode: SyntheticParty.invite, roomKey: roomKey, auth: auth,
                 currentAuth: { self.currentAuth })
@@ -90,8 +90,9 @@ private final class SessionFixture {
             socket.challenges.count == 1 && socket.pending.count == 1
         }
         guard let nonce = socket.challenges.first?.nonce else { throw AsyncHarnessError.missingHandle }
+        try socket.deliver(.connected(leader ? "leader" : "member", sequence: sequence))
         try beforeInitialProof?(socket)
-        try socket.deliver(.proof(nonce, sequence: sequence))
+        try socket.deliver(.proof(nonce, sequence: proofSequence ?? sequence))
         try await connect.value("public connect completed")
         try await asyncEventually("real receive and liveness loops entered") {
             socket.receiveCalls >= 2 && !socket.pending.isEmpty &&
@@ -102,7 +103,7 @@ private final class SessionFixture {
                          "real Session supplies hardened endpoint and protocol boundaries")
         try asyncRequire(session.testingState.socketID == ObjectIdentifier(socket),
                          "Session retains the exact controlled socket identity")
-        try asyncRequire(session.testingState.serverSequence == sequence &&
+        try asyncRequire(session.testingState.serverSequence == (proofSequence ?? sequence) &&
                          session.testingState.leaseDeadline == transport.scheduler.now + 30_000,
                          "actual initial proof installs sequence and anchored lease")
         return socket
@@ -536,7 +537,7 @@ struct WatchPartyClientSessionAsyncTestRunner {
     static func disconnectCallbackMayCancel() async throws {
         let fixture = try SessionFixture()
         defer { fixture.cleanup() }
-        fixture.transport.http.enqueue(.joined(40, role: "guest"))
+        fixture.transport.http.enqueue(.joined(40, role: "member"))
         _ = try await fixture.session.join(roomId: SyntheticParty.room, inviteCode: SyntheticParty.invite,
             roomKey: fixture.roomKey, auth: fixture.auth, currentAuth: { fixture.currentAuth })
         var callbacks = 0
@@ -556,7 +557,7 @@ struct WatchPartyClientSessionAsyncTestRunner {
     @MainActor
     static func memberJoinedCallbackIsSequenced() async throws {
         for eventType in ["member-joined", "member-ready"] {
-        for violation in ["duplicate", "sequence-gap", "wrong-generation"] {
+        for violation in ["duplicate", "sequence-gap", "wrong-generation", "kind", "missing-count", "out-of-range"] {
             let fixture = try SessionFixture()
             defer { fixture.cleanup() }
             var observedSequences: [Int64] = []
@@ -576,6 +577,9 @@ struct WatchPartyClientSessionAsyncTestRunner {
             if violation == "wrong-generation" {
                 invalid.roomGeneration = "other_generation_iiiiiiiiii"
             }
+            if violation == "kind" { invalid.kind = "event" }
+            if violation == "missing-count" { invalid.memberCount = nil }
+            if violation == "out-of-range" { invalid.memberCount = 65 }
             try await fixture.emit(invalid, on: socket)
             try await asyncEventually("invalid member event closes") {
                 socket.closeCount > 0 && fixture.session.testingState.socketID == nil
@@ -664,13 +668,13 @@ struct WatchPartyClientSessionAsyncTestRunner {
         defer { readyFixture.cleanup() }
         var readyCallbacks = 0
         readyFixture.session.onMemberReady = { readyCallbacks += 1 }
-        let readySocket = try await readyFixture.establish(beforeInitialProof: { socket in
+        let readySocket = try await readyFixture.establish(proofSequence: 41, beforeInitialProof: { socket in
             try socket.deliver(.event("member-ready", sequence: 41))
         })
-        try asyncRequire(readyCallbacks == 0 && readyFixture.session.testingState.serverSequence == 40,
-                         "ready frame before initial proof cannot notify or advance playback state")
-        try await readyFixture.emit(.event("member-ready", sequence: 41), on: readySocket)
-        try asyncRequire(readyCallbacks == 1 && readyFixture.session.testingState.serverSequence == 41,
+        try asyncRequire(readyCallbacks == 0 && readyFixture.session.testingState.serverSequence == 41,
+                         "initial proof accounts for an intervening event without notifying early")
+        try await readyFixture.emit(.event("member-ready", sequence: 42), on: readySocket)
+        try asyncRequire(readyCallbacks == 1 && readyFixture.session.testingState.serverSequence == 42,
                          "authenticated ready event after connect notifies once")
 
         let sealedFixture = try SessionFixture()
@@ -689,15 +693,36 @@ struct WatchPartyClientSessionAsyncTestRunner {
         }
         var frame = SyntheticServerFrame.event("sealed", sequence: 41)
         frame.ciphertext = ciphertext
-        let sealedSocket = try await sealedFixture.establish(beforeInitialProof: { socket in
+        let sealedSocket = try await sealedFixture.establish(proofSequence: 41, beforeInitialProof: { socket in
             try socket.deliver(frame)
         })
-        try asyncRequire(applied == 0 && sealedFixture.session.testingState.serverSequence == 40,
+        try asyncRequire(applied == 0 && sealedFixture.session.testingState.serverSequence == 41,
                          "sealed control before initial proof cannot enter real admission or apply")
-        try await sealedFixture.emit(frame, on: sealedSocket)
-        try asyncRequire(applied == 1 && sealedFixture.session.testingState.serverSequence == 41 &&
+        var next = SyntheticServerFrame.event("sealed", sequence: 42)
+        next.ciphertext = WatchPartyWire.seal(control, roomKey: sealedFixture.roomKey,
+            roomGeneration: SyntheticParty.generation, leaderTerm: 1, serverSequence: 42)
+        try await sealedFixture.emit(next, on: sealedSocket)
+        try asyncRequire(applied == 1 && sealedFixture.session.testingState.serverSequence == 42 &&
                          sealedSocket.closeCount == 0,
-                         "same real encrypted control after proof passes actual admit and apply once")
+                         "a fresh encrypted control after proof passes actual admit and apply once")
+        for kind in ["gap", "bad-term", "room-closed", "wrong-room", "replay", "proof-gap", "kind", "missing-count"] {
+            let fixture = try SessionFixture()
+            defer { fixture.cleanup() }
+            var event = SyntheticServerFrame.event(kind == "room-closed" ? kind : "member-joined", sequence: 41)
+            if kind == "gap" { event.serverSequence = 42 }
+            if kind == "kind" { event.kind = "event" }
+            if kind == "missing-count" { event.memberCount = nil }
+            if kind == "bad-term" { event.leaderTerm = 2 }
+            if kind == "replay" { event.serverSequence = 40 }
+            if kind == "wrong-room" { event.roomGeneration = "other" }
+            do {
+                try await fixture.establish(proofSequence: kind == "proof-gap" ? 42 : event.serverSequence,
+                    beforeInitialProof: { [event] in try $0.deliver(event) })
+                throw AsyncHarnessError.assertion("bootstrap must fail on a gap, replay, term or room mismatch")
+            } catch is WatchPartyClientSession.Failure {
+                try asyncRequire(fixture.session.testingState.socketID == nil, "invalid bootstrap closes the socket")
+            }
+        }
     }
 
     @MainActor
@@ -783,8 +808,48 @@ struct WatchPartyClientSessionAsyncTestRunner {
     }
 
     @MainActor
+    static func transientRenewalHasOneBoundedRetry() async throws {
+        for mode in ["retry", "exhausted", "signOut", "deadline", "unauthorized", "malformed"] {
+            let fixture = try SessionFixture()
+            defer { fixture.cleanup() }
+            let socket = try await fixture.establish()
+            let http = fixture.transport.http
+            let scheduler = fixture.transport.scheduler
+            let status = mode == "unauthorized" ? 401 : mode == "malformed" ? 200 : 503
+            http.enqueue(.renewalFailure(status))
+            http.enqueue(mode == "exhausted" ? .renewalFailure(502) : .renewed(40))
+            try await fixture.wakeLiveness()
+            if status == 503 {
+                try await asyncEventually("one short delay for a transient renewal failure") {
+                    scheduler.pending.contains { $0.nanoseconds == 350_000_000 }
+                }
+                guard let retry = scheduler.pending.first(where: { $0.nanoseconds == 350_000_000 })
+                else { throw AsyncHarnessError.missingHandle }
+                if mode == "signOut" { fixture.currentAuth = nil }
+                if mode == "deadline" { scheduler.now += 30_000 }
+                try scheduler.complete(retry.id)
+            }
+            if mode == "retry" {
+                try await asyncEventually("recovered renewal is followed by a new proof challenge") {
+                    socket.challenges.count == 2
+                }
+                try asyncRequire(fixture.session.testingState.leaseDeadline == 31_000,
+                                 "an HTTP retry alone cannot extend a proved lease")
+            } else {
+                try await asyncEventually("permanent failure, expiry or sign-out retires the socket") {
+                    socket.closeCount == 1
+                }
+            }
+            let expected = ["retry", "exhausted"].contains(mode) ? 2 : 1
+            try asyncRequire(http.requests.filter { $0.kind == .renew }.count == expected,
+                             "only transient failures under a live unchanged owner may retry once")
+        }
+    }
+
+    @MainActor
     static func main() async {
         let cases: [(String, @MainActor () async throws -> Void)] = [
+            ("transient renewal retries once with the same proof and owner", transientRenewalHasOneBoundedRetry),
             ("replacement HTTP ownership across two lease events", { try await replacementRace(secondEvent: "lease-renewed") }),
             ("sticky member refresh across member-joined replacement", { try await replacementRace(secondEvent: "member-joined") }),
             ("lease events during ordinary liveness HTTP", ordinaryRefreshRace),
@@ -795,7 +860,7 @@ struct WatchPartyClientSessionAsyncTestRunner {
             ("disconnect callback can defensively cancel", disconnectCallbackMayCancel),
             ("member callback follows sequence admission and teardown fence", memberJoinedCallbackIsSequenced),
             ("member-ready metadata retires old reservation and permits fresh publish", memberReadyRetiresReservation),
-            ("early startup frames ignored and valid frames redelivered after proof", startupMessagesWaitForInitialProof),
+            ("bootstrap proves intervening events without applying them", startupMessagesWaitForInitialProof),
             ("retired publication waits for its correlated server outcome", retiredPublicationWaitsForCorrelatedOutcome),
         ]
         var failed = 0
