@@ -35,6 +35,23 @@ private enum UsenetProviderCopyTests {
                 "the Lite screen still says where logins are kept")
         require(UsenetProviderCopy.intro(playsOnDevice: true).contains("never included in backups or synced"),
                 "the full screen still says where logins are kept")
+        for active in [false, true] {
+            let negotiable = UsenetProviderCopy.restrictionNote(canRequestLimits: true, active: active)
+            if UsenetProviderCopy.playsOnDevice {
+                require(negotiable?.contains("If your player cannot") == true,
+                        "a request to use limits still needs the player to support each role")
+            } else {
+                require(negotiable == nil, "Lite cannot negotiate saved roles")
+            }
+            let note = UsenetProviderCopy.restrictionNote(canRequestLimits: false, active: active)
+            if UsenetProviderCopy.playsOnDevice {
+                require(note?.contains(active ? "playback is paused" : "enabling") == true,
+                        "the warning distinguishes an active restriction from a saved, disabled one")
+                require(note?.contains("primaries") == true, "the warning names the effect on primaries")
+            } else {
+                require(note == nil, "Lite never suggests switching off a backup to enable saved playback")
+            }
+        }
 
         let root = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? FileManager.default.currentDirectoryPath)
         func read(_ path: String) -> String {
@@ -47,6 +64,16 @@ private enum UsenetProviderCopyTests {
         let screen = read("app/SourcesShared/UsenetProvider.swift")
         let settings = read("app/SourcesTV/SettingsView.swift")
         require(screen.contains("Text(UsenetProviderCopy.intro)"), "the provider screen shows the build's description")
+        let list = screen.components(separatedBy: "private var serverList: some View").last?
+            .components(separatedBy: "private func serverCard(").first ?? ""
+        let editor = screen.components(separatedBy: "Picker(\"Server use\"").last ?? ""
+        require(list.contains("UsenetProviderCopy.restrictionNote(")
+                && list.contains("$0.enabled && $0.usage != .unmetered"),
+                "the list warns about every enabled restriction even with a working primary")
+        require(editor.contains("usage != .unmetered") && editor.contains("UsenetProviderCopy.restrictionNote("),
+                "the editor warns before saving a restricted role")
+        require(screen.contains("UsenetLocalResolver.usesProtectedControl && RemoteConfig.protectedUsenetGate != nil"),
+                "a remote flag alone never suppresses the saved-server warning")
         require(settings.contains("if let note = UsenetProviderCopy.settingsNote"),
                 "Apple TV Settings shows the build's note under the usenet provider link")
 

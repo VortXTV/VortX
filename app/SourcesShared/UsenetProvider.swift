@@ -735,23 +735,37 @@ struct UsenetProviderView: View {
 
     // MARK: Saved server list
 
+    private var canRequestLimits: Bool {
+        #if VORTX_NO_EMBEDDED_SERVER
+        return false
+        #else
+        return UsenetLocalResolver.usesProtectedControl && RemoteConfig.protectedUsenetGate != nil
+        #endif
+    }
+
     private var serverList: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
+            if servers.contains(where: { $0.usage != .unmetered }),
+               let note = UsenetProviderCopy.restrictionNote(
+                   canRequestLimits: canRequestLimits, active: servers.contains { $0.enabled && $0.usage != .unmetered }) {
+                Text(note)
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.danger)
+            }
             ForEach(Array(servers.enumerated()), id: \.element.id) { index, server in
                 serverCard(server, index: index)
             }
-            Text("Primaries are tried first. List order sets priority within each group.")
-                .font(Theme.Typography.label)
-                .foregroundStyle(Theme.Palette.textTertiary)
-            if servers.contains(where: { $0.enabled && $0.usage == .backup }) {
+            if UsenetProviderCopy.playsOnDevice {
+                Text("List order sets the priority of your unmetered primaries.")
+                    .font(Theme.Typography.label)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+            }
+            if canRequestLimits && servers.contains(where: { $0.enabled && $0.usage == .backup }) {
                 if !servers.contains(where: { $0.enabled && $0.useSSL && $0.usage == .unmetered && storedPasswordIDs.contains($0.id) }) {
                     Text("Backups are paused. Enable an unmetered primary with a secure login.")
                         .font(Theme.Typography.label)
                         .foregroundStyle(Theme.Palette.danger)
                 }
-                Text("Playback engines without backup support pause all saved servers while a backup is enabled. Add-on servers work separately.")
-                    .font(Theme.Typography.label)
-                    .foregroundStyle(Theme.Palette.textTertiary)
             }
         }
     }
@@ -862,14 +876,21 @@ struct UsenetProviderView: View {
                     Text("Metered").tag(UsenetProviderServer.AutomaticUse.metered)
                     Text("Blocked").tag(UsenetProviderServer.AutomaticUse.blocked)
                 }
-                if usage == .backup {
-                    Text("Choose an unmetered account. A backup is used only after every primary confirms the same article is missing. Timeouts and login errors never trigger it.")
+                if usage != .unmetered,
+                   let note = UsenetProviderCopy.restrictionNote(canRequestLimits: canRequestLimits, active: false) {
+                    Text(note)
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.danger)
+                }
+                if canRequestLimits && usage == .backup {
+                    Text("Choose an unmetered account. A supported backup is used only after every primary confirms the same article is missing. Timeouts and login errors never trigger it.")
                         .font(Theme.Typography.label)
                         .foregroundStyle(Theme.Palette.textSecondary)
+                } else if canRequestLimits && usage != .unmetered {
+                    Text("Metered and blocked servers stay out of automatic playback.")
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textTertiary)
                 }
-                Text("This device skips metered and blocked servers. Playback engines that cannot enforce an enabled restriction pause all saved servers.")
-                    .font(Theme.Typography.label)
-                    .foregroundStyle(Theme.Palette.textTertiary)
 
                 fieldLabel("Port")
                 TextField("563", text: $portText)

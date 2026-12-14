@@ -2,8 +2,11 @@ package com.vortx.android.ui.screens
 
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.vortx.android.R
 import com.vortx.android.debrid.DebridKeyStatus
 import com.vortx.android.debrid.DebridService
+import com.vortx.android.usenet.UsenetAutomaticUse
+import com.vortx.android.usenet.UsenetProviderServer
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,6 +15,37 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DebridKeysScreenContractTest {
+    @Test
+    fun savedServerWarningTracksAllRestrictedRolesWithoutChangingTheirPriorityOrState() {
+        val primary = UsenetProviderServer("first", "News", "news.example", 563, "login", "hidden", 4, true)
+        assertEquals(null, savedServerRestrictionNote(emptyList(), false))
+        assertEquals(null, savedServerRestrictionNote(listOf(primary), false))
+        assertEquals(null, savedServerRestrictionNote(listOf(primary), true))
+        for (role in UsenetAutomaticUse.entries.filterNot { it == UsenetAutomaticUse.UNMETERED }) {
+            val second = primary.copy(id = "second", automaticUse = role)
+            val off = second.copy(enabled = false)
+            for (rows in listOf(listOf(second), listOf(primary, second), listOf(off, second, primary))) {
+                assertEquals(R.string.usenet_usage_restricted_active, savedServerRestrictionNote(rows, false))
+                assertEquals(R.string.usenet_usage_limits_check, savedServerRestrictionNote(rows, true))
+            }
+            assertEquals(R.string.usenet_usage_restricted_hint, savedServerRestrictionNote(listOf(primary, off), false))
+            assertEquals(R.string.usenet_usage_limits_check, savedServerRestrictionNote(listOf(off), true))
+        }
+    }
+
+    @Test
+    fun savedServerLimitsAreExplainedBeforeSavingAndAboveTheListOnPhoneAndTv() {
+        val source = readSource("UsenetServersSettingsScreen.kt")
+        val list = source.substringBefore("renderedServers.forEachIndexed")
+        val editor = source.substringAfter("UsenetAutomaticUse.entries.forEach").substringBefore("Button(onClick = ::saveEditor")
+        assertTrue("An enabled restriction must warn even when a primary is present",
+            list.contains("savedServerRestrictionNote(renderedServers, canRequestLimits)"))
+        assertTrue(list.contains("VortxServer.protectedTrial") && list.contains("VortxServer.protectedRuntime != null") &&
+            list.contains("RemoteConfig.isFeatureOn(\"protectedUsenetControl\", false)"))
+        assertTrue(editor.contains("automaticUse != UsenetAutomaticUse.UNMETERED") &&
+            editor.contains("R.string.usenet_usage_restricted_hint"))
+    }
+
     @Test
     fun onlyTheSourceMenuWithADocumentPickerEnablesTheSessionRepairSetting() {
         val phone = readSource("../VortXApp.kt")
