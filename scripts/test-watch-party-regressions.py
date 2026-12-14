@@ -108,16 +108,22 @@ def verify_player_entries(sources):
         raise RuntimeError("opening Watch Party must reuse the current viewer's room before creating another")
     for shell in ("app/SourcesiOS/iOSRootView.swift", "app/SourcesTV/RootTabView.swift"):
         unique(sources[shell], b".modifier(WatchPartyLifetime())")
-        unique(sources[shell], b"WatchPartyShellBar()")
+    unique(sources["app/SourcesiOS/iOSRootView.swift"], b"WatchPartyShellBar()")
     tv_root = sources["app/SourcesTV/RootTabView.swift"]
     home = sources["app/SourcesTV/HomeView.swift"]
     unique(tv_root, b".environment(\\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)")
-    unique(tv_root, b"if selection == 0 {\n                        WatchPartyEntry(activation: homePartyActivation)\n                        if !connectivity.isOffline { WatchPartyBrowseStatus() }\n                    } else {\n                        WatchPartyShellBar()")
+    unique(tv_root, b"if selection != 7 {\n                        WatchPartyEntry(activation: homePartyActivation)")
     shell = tv_root[unique(tv_root, b"private var browsingTabs:"):unique(tv_root, b"// Back/Menu floor, depth-aware.")]
-    if b".safeAreaInset(edge: .bottom" in shell or b".overlay(alignment: .bottom)" in shell:
-        raise RuntimeError("the room status must reserve space below focused posters")
-    if unique(shell, b"VStack(spacing: 0) {\n            browsingTabs\n") > unique(shell, b"WatchPartyBrowseStatus()"):
-        raise RuntimeError("the room controls must be siblings below the Apple TV tabs")
+    if any(x in shell for x in (b".safeAreaInset(edge: .bottom", b".overlay(alignment: .bottom",
+                                b"WatchPartyShellBar(", b"WatchPartyBrowseStatus(")):
+        raise RuntimeError("Apple TV must not put room controls below or over the focused content")
+    order = [unique(shell, marker) for marker in (b'.tag(5)', b'if showsPartyTab {', b'if engineVisible(7)',
+             b'TVWatchPartyTab {', b'Label("Watch Party", systemImage: "person.2.fill")', b'.tag(7)')]
+    if order != sorted(order):
+        raise RuntimeError("the gated party destination must follow Settings on Apple TV")
+    unique(tv_root, b"launchReady && partyLobby.eligible")
+    unique(tv_root, b"if !visible, selection == 7 { selection = 0 }")
+    unique(lobby, b"Color.clear.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)")
     unique(lobby, b"if value != nil, lobby.eligible { open(announce: true) }")
     entry = lobby[unique(lobby, b"struct WatchPartyEntry:"):unique(lobby, b"struct WatchPartyShellBar:")]
     for marker in (b"private struct Panel: Identifiable", b"panel = Panel(room: model, choice: choice)",
@@ -145,7 +151,10 @@ def verify_player_entries(sources):
     root = sources["app/SourcesiOS/iOSRootView.swift"]
     unique(root, b"if launchReady, shellVisible, !playbackGate.playerActive {\n            WatchPartyShellBar()\n        }")
     unique(root, b"WatchPartyEntry(activation: partyActivation)")
-    unique(root, b"if !usesPhoneToolbar || (tab != .home && tab != .discover) {")
+    unique(root, b"if !usesPhoneToolbar {")
+    unique(root, b"if isActive, showsPhoneParty, UIDevice.current.userInterfaceIdiom == .phone {")
+    if b"if !usesPhoneToolbar ||" in root or root.count(b"WatchPartyBrowseButton(iconOnly: true)") != 2:
+        raise RuntimeError("the phone needs exactly one toolbar action on Home and the other primary tabs")
     bottom = root[unique(root, b"private var bottomTabBarRow:"):unique(root, b"private var visibleTabs:")]
     if unique(bottom, b"WatchPartyBrowseStatus()") > unique(bottom, b"customTabBar"):
         raise RuntimeError("the connected status belongs above the iPhone tabs, outside pushed pages")

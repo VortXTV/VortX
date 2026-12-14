@@ -239,8 +239,6 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
-                // Keep the move state visible above both categories and global search results.
-                seedingBanner
                 searchSection
                 if isSearching {
                     if !hasAnySettingsMatch { noSettingsMatchSection }
@@ -430,60 +428,46 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Move seeding (Phase 0 of the com.vortx move)
-
-    /// The persistent Settings twin of the launch nag (MoveSeedingNagTV): while this Apple TV owes its
-    /// first VortX-account sync it prompts (the keyboard-free QR sign-in via LoginView, plus the QR
-    /// backup-direction flow); once seeded it confirms with the live last-sync time.
-    // Layout is the ORIGINAL inline builder (do not extract or wrap in an added VStack/Group: that
-    // changed the banner's proposed width, button width, and spatial-focus grouping). Type erasure is
-    // NOT applied here: the `section()` helper below returns AnyView, so this whole banner enters
-    // SettingsView.body as a single AnyView already, which is what bounds body's metadata. The nested
-    // conditional here forms only as `section`'s Content parameter, off body's own type. See
-    // DIS-260720-02 / FAIL-260720-114.
-    @ViewBuilder private var seedingBanner: some View {
-        section(String(localized: "Moving day")) {
-            if vortxSync.hasCompletedFirstSync {
-                HStack(spacing: Theme.Space.md) {
-                    Image(systemName: "checkmark.icloud.fill")
-                        .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(MoveSeeding.backedUpLine(
-                            synchronizationIsComplete: vortxSync.synchronizationIsComplete,
-                            pendingSettingsMessage: vortxSync.pendingSettingsMessage
-                        ))
-                            .font(Theme.Typography.body.weight(.semibold))
-                            .foregroundStyle(Theme.Palette.textPrimary)
-                        Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
-                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                    }
-                    Spacer(minLength: 0)
+    // Keep the live sync state with the backup actions, including changes still pending.
+    @ViewBuilder private var backupStatus: some View {
+        if vortxSync.hasCompletedFirstSync {
+            HStack(spacing: Theme.Space.md) {
+                Image(systemName: "checkmark.icloud.fill")
+                    .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(MoveSeeding.backedUpLine(
+                        synchronizationIsComplete: vortxSync.synchronizationIsComplete,
+                        pendingSettingsMessage: vortxSync.pendingSettingsMessage
+                    ))
+                        .font(Theme.Typography.body.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.textPrimary)
+                    Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 }
-            } else {
-                Label(MoveSeeding.headline, systemImage: "shippingbox.fill")
-                    .font(Theme.Typography.body.weight(.semibold))
-                    .foregroundStyle(Theme.Palette.textPrimary)
-                Text(MoveSeeding.message)
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                if vortxSync.isSignedIn {
-                    // Signed in but the first round-trip has not landed yet: offer the manual kick.
-                    Button {
-                        Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
-                    } label: {
-                        Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .buttonStyle(PrimaryActionStyle())
-                } else {
-                    NavigationLink { LoginView(account: account) } label: {
-                        Label("Sign in / Create account", systemImage: "person.crop.circle")
-                    }
-                    .buttonStyle(PrimaryActionStyle())
-                    NavigationLink { BackupExportView() } label: {
-                        Label("Back up this Apple TV", systemImage: "arrow.up.circle")
-                    }
-                    .buttonStyle(ChipButtonStyle(selected: false))
-                }
+                Spacer(minLength: 0)
             }
+        } else if vortxSync.isSignedIn {
+            Text(MoveSeeding.backedUpLine(
+                synchronizationIsComplete: false,
+                pendingSettingsMessage: vortxSync.pendingSettingsMessage
+            ))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            Button {
+                Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
+            } label: {
+                Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(PrimaryActionStyle())
+        } else {
+            Label(MoveSeeding.headline, systemImage: "icloud")
+                .font(Theme.Typography.body.weight(.semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+            Text(MoveSeeding.message)
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            NavigationLink { LoginView(account: account) } label: {
+                Label("Sign in / Create account", systemImage: "person.crop.circle")
+            }
+            .buttonStyle(PrimaryActionStyle())
         }
     }
 
@@ -1697,6 +1681,7 @@ struct SettingsView: View {
 
     private var backupSection: some View {
         section("Backup & Restore") {
+            backupStatus
             Text("A backup saves your profiles, theme, and player preferences so they travel with you and survive a future major update. On iPhone, iPad, and Mac you can save that to a file today.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)

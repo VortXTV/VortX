@@ -358,6 +358,9 @@ struct AddonsView: View {
                 .padding(.vertical, usesCompactAddonLayout ? Theme.Space.md : Theme.Space.xl)
             }
             .background(Theme.Palette.canvas.ignoresSafeArea())
+            #if os(iOS)
+            .phonePartyTitle(String(localized: "Add-ons"))
+            #endif
             .task(id: core.addonsForManagement.count) { health.probe(core.addonsForManagement.map(\.transportUrl)) }
             .onValueChange(of: profiles.activeID) { _ in
                 addonSheet = nil

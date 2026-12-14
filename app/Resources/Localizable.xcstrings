@@ -1,6 +1,8 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Back up your VortX data": {"comment": "Backup and sync status.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Back up your VortX data"}}}},
+    "Sign in to sync your profiles, watch history, library and settings across devices.": {"comment": "Backup and sync status.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Sign in to sync your profiles, watch history, library and settings across devices."}}}},
     "Ambient clock on Home": {"comment": "Ambient clock on Home.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Ambient clock on Home"}}}},
     "Brightness": {"comment": "Playback controls.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Brightness"}}}},
     "Choose Dialogue or Night": {"comment": "Sound preset for this viewer on this device.", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Choose Dialogue or Night"}}}},

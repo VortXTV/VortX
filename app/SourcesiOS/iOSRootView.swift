@@ -564,7 +564,7 @@ struct iOSRootView: View {
     }
 
     @ViewBuilder private var browseActions: some View {
-        if !usesPhoneToolbar || (tab != .home && tab != .discover) {
+        if !usesPhoneToolbar {
             HStack(spacing: Theme.Space.xs) {
                 if showsHomeModes {
                     HStack(spacing: Theme.Space.xs) {
@@ -714,7 +714,9 @@ struct iOSRootView: View {
                     CinemaNavigationShell {
                         cinematicTopBar
                     } content: {
+                        // Keep the native bar below the floating tabs even when the actions row is empty.
                         measuredTabContent.environment(\.cinemaNavigationArtworkInset, navigationHeight)
+                            .padding(.top, Theme.Space.xs)
                     }
                 } else {
                     CinemaCompactNavigationShell {
@@ -1798,7 +1800,7 @@ struct iOSHomeView: View {
             .onValueChange(of: macRailSeedKey) { _ in seedMacFocusIfNeeded() }
             #endif
             .background(homeAmbientCanvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive, showsPhoneParty: false)
             // iOS-only: a runtime insert/remove of this trailing toolbar item when sign-in flips also
             // trips the shared-window NSToolbar on macOS (same crash class as the principal item). On
             // macOS sign-in lives in Settings -> Account ("VortX account & sync").
@@ -3166,7 +3168,7 @@ struct iOSLibraryView: View {
             // Re-tapping the active Library tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.library)
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -4279,7 +4281,7 @@ struct iOSSearchView: View {
             .safeAreaInset(edge: .top, spacing: 0) { macInlineSearchField }
             #endif
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -4745,16 +4747,7 @@ struct iOSDiscoverView: View {
             .backToTopButton(key: TabScrollKeys.discover,
                              active: isActive && !(mergeDiscoverSearch && hasSearchQuery))
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive)
-            #if os(iOS)
-            .toolbar {
-                if UIDevice.current.userInterfaceIdiom == .phone, path.isEmpty {
-                    ToolbarItem(placement: .primaryAction) {
-                        WatchPartyBrowseButton(iconOnly: true)
-                    }
-                }
-            }
-            #endif
+            .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -7369,20 +7362,29 @@ private struct PosterContextMenu: ViewModifier {
 
 // MARK: - Browse-screen chrome helpers (#46 wordmark, #53 scroll quiets the ambient hero)
 
+#if os(iOS)
+private struct CompactBrowseWordmark: ViewModifier {
+    @Environment(\.cinemaNavigationArtworkInset) private var shellBarHeight
+
+    func body(content: Content) -> some View {
+        if shellBarHeight == 0 { content }
+    }
+}
+#endif
+
 extension View {
     /// The accent-tinted brand wordmark in the navigation bar's principal slot, warm-white "Stremio"
     /// with an ember "X", in the serif wordmark face, replacing the plain stock `.navigationTitle`
     /// that fell back to flat white in dark mode (#46). Mirrors the tvOS `HomeView.header` wordmark.
-    /// The `pageTitle` is kept only as the bar's inline accessibility identity (and back-button
-    /// context); the visible principal item is always the wordmark, applied across Home / Discover /
-    /// Library / Search so the brand reads consistently.
+    /// The wide iPad shell already shows the wordmark, so its native bar keeps the page name.
+    /// Compact layouts use the wordmark here and retain the page title for Back and accessibility.
     /// `isActive` is the macOS guard: a `.principal` item is hoisted into the shared window titlebar,
     /// and all seven tab screens stay mounted at once (opacity-switched to preserve state), so without
     /// this gate every browse screen stamps its own wordmark and they tile ("StremioX"×4). The
     /// conditional lives *inside* `@ToolbarContentBuilder`, branching the whole view instead would
     /// change the NavigationStack's structural identity and reset its scroll/path on every tab switch.
     @ViewBuilder
-    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true) -> some View {
+    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true, showsPhoneParty: Bool = true) -> some View {
         // navigationTitle itself bridges into the single shared window toolbar on macOS, and with all
         // seven tab screens mounted at once (opacity-switched to preserve state) every browse screen
         // stamps its own title, so NSToolbar crashes inserting duplicate items (EXC_BREAKPOINT in
@@ -7402,6 +7404,12 @@ extension View {
                         VortXWordmark(fontSize: 26)
                             .padding(.horizontal, Theme.Space.xs)
                             .accessibilityAddTraits(.isHeader)
+                            .modifier(CompactBrowseWordmark())
+                    }
+                }
+                if isActive, showsPhoneParty, UIDevice.current.userInterfaceIdiom == .phone {
+                    ToolbarItem(placement: .primaryAction) {
+                        WatchPartyBrowseButton(iconOnly: true)
                     }
                 }
             }
@@ -7416,6 +7424,17 @@ extension View {
         self
         #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    func phonePartyTitle(_ title: String) -> some View {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            stremioWordmarkTitle(title)
+        } else {
+            self
+        }
+    }
+    #endif
 
     /// A scroll/drag on a browse screen quiets the ambient hero rotation; the model resumes it after a
     /// spell of inactivity (#53). Implemented as a non-blocking `simultaneousGesture` so it observes

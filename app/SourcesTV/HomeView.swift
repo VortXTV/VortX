@@ -734,7 +734,7 @@ private struct TVHomeActions: View {
                 Button { activation.wrappedValue = UUID() } label: {
                     Label("Watch Party", systemImage: "person.2.fill")
                 }
-                .buttonStyle(ChipButtonStyle(selected: lobby.connected, accentText: Theme.Palette.textPrimary))
+                .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
                 .fixedSize()
                 .accessibilityHint("Start or join a party, or return to your room")
             }

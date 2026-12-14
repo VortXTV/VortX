@@ -56,8 +56,9 @@ for removed in ["WatchPartyBrowseButton(iconOnly: true)", "slider.horizontal.3",
     expect(!hasPartyBeforeCustomize(primary.replacingOccurrences(of: removed, with: "")),
            "iPhone toolbar regression must detect removal of " + removed)
 }
-expect(sourceText.contains("if !usesPhoneToolbar || (tab != .home && tab != .discover) {"),
-       "iPhone Home and Discover have no separate action row")
+expect(sourceText.contains("if !usesPhoneToolbar {") && !sourceText.contains("if !usesPhoneToolbar ||")
+       && sourceText.contains("isActive, showsPhoneParty, UIDevice.current.userInterfaceIdiom == .phone"),
+       "all iPhone tabs use the toolbar instead of a separate action row")
 let action = lobby.components(separatedBy: "struct WatchPartyBrowseButton: View {").last?
     .components(separatedBy: "struct WatchPartyBrowseStatus: View {").first ?? ""
 expect(action.contains("if lobby.eligible, let activation") && action.contains("person.2.fill")

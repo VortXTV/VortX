@@ -100,7 +100,7 @@ extension View {
     func scrollToTopAnchor() -> some View { self }
     func scrollToTopOnBump(_ key: String) -> some View { self }
     func popToRootOnBump<Element>(_ key: String, path: Binding<[Element]>) -> some View { self }
-    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true) -> some View { self }
+    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true, showsPhoneParty: Bool = true) -> some View { self }
 }
 
 struct ContentUnavailableViewCompat: View {

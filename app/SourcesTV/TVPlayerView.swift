@@ -15277,7 +15277,8 @@ struct TVWatchPartyRoomPresentation: View {
 
     var body: some View {
         ZStack {
-            Theme.Palette.canvas.opacity(0.94).ignoresSafeArea()
+            Theme.Palette.canvas.opacity(model.phoneCodeURL != nil || showInviteQR ? 0.94 : 0.5)
+                .ignoresSafeArea()
             if scenePhase == .active, let phone = model.phoneCodeURL {
                 TVWatchPartyQR(code: phone, pairing: true,
                     seconds: max(0, model.phoneCodeDeadline.timeIntervalSinceNow), onClose: model.stopPhonePairing)
@@ -15286,15 +15287,18 @@ struct TVWatchPartyRoomPresentation: View {
                     showInviteQR = false
                 }
             } else {
-                ScrollView {
-                    WatchPartyRoomPanel(model: model, onClose: onClose, onRevealInvite: {
-                        guard model.isAvailable, model.inviteURL != nil else { return }
-                        showInviteQR = true
-                    }, onOpenTitle: onOpenTitle, onChooseSource: onChooseSource)
-                    .padding(Theme.Space.screenEdge)
-                    .frame(maxWidth: .infinity)
+                GeometryReader { viewport in
+                    ScrollView {
+                        WatchPartyRoomPanel(model: model, onClose: onClose, onRevealInvite: {
+                            guard model.isAvailable, model.inviteURL != nil else { return }
+                            showInviteQR = true
+                        }, onOpenTitle: onOpenTitle, onChooseSource: onChooseSource)
+                        .padding(.horizontal, Theme.Space.screenEdge)
+                        .padding(.vertical, Theme.Space.lg)
+                        .frame(maxWidth: .infinity, minHeight: viewport.size.height)
+                    }
+                    .focusSection()
                 }
-                .focusSection()
             }
         }
         .onChange(of: scenePhase) { _, phase in

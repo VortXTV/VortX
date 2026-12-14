@@ -39,7 +39,7 @@ test("Mac navigation and actions use the app glass gate", () => {
     for (const area of [actions, nav, hero]) {
         assert.match(area, /#if os\(macOS\)\s*\.vortxGlass\(in: Capsule\(\),[^)]*role: \.chrome\)/);
     }
-    assert.match(lobby, /#if os\(macOS\)\s*\.buttonStyle\(ChipButtonStyle\(selected: lobby.connected, profileTinted: true\)\)/);
+    assert.match(lobby, /#if os\(macOS\) \|\| os\(tvOS\)\s*\.buttonStyle\(ChipButtonStyle\(selected: lobby.connected, profileTinted: true\)\)/);
     assert.equal((root.match(/\.vortxGlassControl\(in: Circle\(\)\)/g) || []).length, 2);
 });
 

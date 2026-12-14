@@ -265,10 +265,6 @@ struct iOSSettingsView: View {
             macSettingsShell
             #else
             Form {
-                // Phase-0 seeding banner for the com.vortx move (see MoveSeeding): pinned above the search
-                // field, ungated by the settings filter so the move state is ALWAYS inspectable here. Not
-                // launch-gated (unlike the nag sheet): signed-out it prompts, signed-in it confirms.
-                styledSettingsSection(seedingSection)
                 // Search field pinned at the top: typing filters the sections below (additive, the whole
                 // tree stays intact and returns the moment the field is cleared).
                 styledSettingsSection(searchSection)
@@ -314,6 +310,7 @@ struct iOSSettingsView: View {
             .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
             .frame(maxWidth: usesWideSettingsLayout ? 1120 : .infinity, alignment: .center)
             .padding(.horizontal, usesWideSettingsLayout ? Theme.Space.sm : 0)
+            .phonePartyTitle(String(localized: "Settings"))
             #endif
         }
             // The whole Form follows the app accent (#49): toggles, segmented selections, picker
@@ -580,7 +577,6 @@ struct iOSSettingsView: View {
                 .frame(width: 1)
                 .accessibilityHidden(true)
             Form {
-                styledSettingsSection(seedingSection)
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 } else {
@@ -810,57 +806,41 @@ struct iOSSettingsView: View {
         }
     }
 
-    // MARK: Move seeding (Phase 0 of the com.vortx move)
-
-    /// The persistent Settings twin of the launch nag (MoveSeedingNagView): while this device owes its
-    /// first VortX-account sync it prompts (sign-in + the file-backup decline path, both reusing the
-    /// flows this screen already owns); once seeded it confirms with the live last-sync time.
-    @ViewBuilder private var seedingSection: some View {
-        Section {
-            if vortxSync.hasCompletedFirstSync {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(MoveSeeding.backedUpLine(
-                            synchronizationIsComplete: vortxSync.synchronizationIsComplete,
-                            pendingSettingsMessage: vortxSync.pendingSettingsMessage
-                        )).font(.subheadline.weight(.semibold))
-                        Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "checkmark.icloud.fill").foregroundStyle(Theme.Palette.accent)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(MoveSeeding.headline, systemImage: "shippingbox.fill")
-                        .font(.subheadline.weight(.semibold))
-                    Text(MoveSeeding.message)
+    // Keep the live sync state with the backup actions, including changes still pending.
+    @ViewBuilder private var backupStatus: some View {
+        if vortxSync.hasCompletedFirstSync {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(MoveSeeding.backedUpLine(
+                        synchronizationIsComplete: vortxSync.synchronizationIsComplete,
+                        pendingSettingsMessage: vortxSync.pendingSettingsMessage
+                    )).font(.subheadline.weight(.semibold))
+                    Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                if vortxSync.isSignedIn {
-                    // Signed in but the first round-trip has not landed yet: offer the manual kick.
-                    Button {
-                        Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
-                    } label: {
-                        Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                } else {
-                    PushLink("Sign in / Create account") { SyncSettingsView() }
-                        .font(.subheadline.weight(.semibold))
-                }
-                Button {
-                    do {
-                        backupDocument = try BackupDocument.settings()
-                        showBackupExporter = true
-                    } catch {
-                        backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
-                    }
-                } label: {
-                    Label("Export backup instead", systemImage: "arrow.up.doc")
-                }
+            } icon: {
+                Image(systemName: "checkmark.icloud.fill").foregroundStyle(Theme.Palette.accent)
             }
-        } header: {
-            Text("Moving day")
+        } else if vortxSync.isSignedIn {
+            Text(MoveSeeding.backedUpLine(
+                synchronizationIsComplete: false,
+                pendingSettingsMessage: vortxSync.pendingSettingsMessage
+            ))
+                .font(.subheadline).foregroundStyle(.secondary)
+            Button {
+                Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
+            } label: {
+                Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(MoveSeeding.headline, systemImage: "icloud")
+                    .font(.subheadline.weight(.semibold))
+                Text(MoveSeeding.message)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            PushLink("Sign in / Create account") { SyncSettingsView() }
+                .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -2340,6 +2320,7 @@ struct iOSSettingsView: View {
 
     private var backupSection: some View {
         Section {
+            backupStatus
             Button {
                 do {
                     backupDocument = try BackupDocument.settings()

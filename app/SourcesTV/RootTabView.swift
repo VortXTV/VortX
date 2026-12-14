@@ -708,6 +708,9 @@ struct RootTabView: View {
     @State private var showSeedingNag = false
     @State private var selection = 0
     @State private var homePartyActivation = UUID()
+    @ObservedObject private var partyLobby = WatchPartyLobby.shared
+    private var showsPartyTab: Bool { launchReady && partyLobby.eligible }
+
     // Per-tab identity token. Each tab owns its own NavigationStack whose pushed pages persist
     // while the tab stays alive (tvOS keeps tabs mounted). Bumping the token of the tab you LEAVE
     // changes that tab's view identity, so the next time you open it SwiftUI rebuilds it fresh at
@@ -762,6 +765,7 @@ struct RootTabView: View {
         case 4: return "Search"
         case 5: return "Settings"
         case 6: return "Live"
+        case 7: return "Watch Party"
         default: return "tab\(tag)"
         }
     }
@@ -824,6 +828,16 @@ struct RootTabView: View {
             SettingsView().id(resetTokens[5])
                 .environment(\.engineObservationActive, engineVisible(5))
                 .tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(5)
+            if showsPartyTab {
+                ZStack {
+                    if engineVisible(7) {
+                        TVWatchPartyTab { selection = 0 }
+                    } else {
+                        Color.clear
+                    }
+                }
+                .tabItem { Label("Watch Party", systemImage: "person.2.fill") }.tag(7)
+            }
         }
         .tint(theme.accent)
     }
@@ -837,12 +851,9 @@ struct RootTabView: View {
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
                     NativeWatchedMigrationNotice()
-                    // Keep invite review above Home's navigation stack, even when a detail is pushed.
-                    if selection == 0 {
+                    // The room tab reviews invites itself. Other tabs retain one invisible presenter.
+                    if selection != 7 {
                         WatchPartyEntry(activation: homePartyActivation)
-                        if !connectivity.isOffline { WatchPartyBrowseStatus() }
-                    } else {
-                        WatchPartyShellBar()
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -913,6 +924,9 @@ struct RootTabView: View {
             VXProbe.event("nav", "tab \(name)")
         }
         .onChange(of: launchReady) { _, _ in presentUpdateIfReady() }
+        .onChange(of: showsPartyTab) { _, visible in
+            if !visible, selection == 7 { selection = 0 }
+        }
         .onChange(of: updates.available?.key) { _, _ in presentUpdateIfReady() }
         // A tvOS shell commonly stays mounted across background/foreground, so onAppear cannot be the only
         // automatic check trigger. The checker applies the hourly and single-flight gates itself.
@@ -1172,5 +1186,42 @@ enum TabBarHealer {
             if let tabs = firstTabBarController(under: child) { return tabs }
         }
         return firstTabBarController(under: controller.presentedViewController)
+    }
+}
+
+/// A normal tab keeps remote navigation available while the lobby outlives the panel.
+private struct TVWatchPartyTab: View {
+    let onClose: () -> Void
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var lobby = WatchPartyLobby.shared
+    @State private var room: WatchPartyPanelModel?
+    @State private var mounted = false
+
+    var body: some View {
+        // tvOS can insert and remove a cached tab in one pass. Only a tab that
+        // survives that pass may claim the room and start an invitation review.
+        let ready = mounted && phase == .active
+        ZStack {
+            if let room, room === lobby.model {
+                TVWatchPartyRoomPresentation(model: room, onClose: onClose)
+            } else {
+                ProgressView("Checking Watch Party…")
+            }
+        }
+        .onAppear { mounted = true }
+        .task(id: ready) {
+            guard ready, !Task.isCancelled else { return }
+            guard let current = lobby.open() else { onClose(); return }
+            room = current
+        }
+        .onChange(of: lobby.model.map(ObjectIdentifier.init)) { _, _ in
+            if let room, room !== lobby.model { onClose() }
+        }
+        .onDisappear {
+            mounted = false
+            let previous = room
+            room = nil
+            previous?.closePanel()
+        }
     }
 }

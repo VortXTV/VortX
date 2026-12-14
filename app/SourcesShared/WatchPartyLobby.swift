@@ -532,9 +532,11 @@ struct WatchPartyEntry: View {
         Button { open(announce: true) } label: {
             let choose = meta != nil && lobby.connected && lobby.model?.isHost == true
             Label(choose ? "Choose for party" : "Watch Party", systemImage: "person.2.fill")
+                #if !os(tvOS)
                 .font(.headline)
+                #endif
         }
-        #if os(macOS)
+        #if os(macOS) || os(tvOS)
         .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
         #else
         .buttonStyle(ChipButtonStyle(selected: lobby.connected))
@@ -596,6 +598,7 @@ struct WatchPartyEntry: View {
     }
 }
 
+#if !os(tvOS)
 struct WatchPartyShellBar: View {
     @ObservedObject private var lobby = WatchPartyLobby.shared
 
@@ -610,20 +613,10 @@ struct WatchPartyShellBar: View {
         }
         #elseif os(iOS)
         WatchPartyBrowseButton()
-        #else
-        HStack(spacing: 12) {
-            if lobby.connected, let room = lobby.model {
-                WatchPartyShellStatus(model: room)
-            }
-            Spacer(minLength: 0)
-            WatchPartyEntry()
-        }
-        .padding(.horizontal)
-        .padding(.vertical, lobby.eligible ? 4 : 0)
-        .background(Theme.Palette.canvas)
         #endif
     }
 }
+#endif
 
 #if os(iOS)
 private enum WatchPartyActivationKey: EnvironmentKey {
@@ -676,7 +669,7 @@ struct WatchPartyBrowseButton: View {
 }
 #endif
 
-#if os(iOS) || os(tvOS)
+#if os(iOS)
 struct WatchPartyBrowseStatus: View {
     @ObservedObject private var lobby = WatchPartyLobby.shared
 
@@ -724,70 +717,119 @@ struct WatchPartySelectionCard: View {
     var body: some View {
         let state = model.roomState
         VStack(alignment: .leading, spacing: 12) {
-            if model.isHost {
-                if state?.action == "select" {
-                    Text("Everyone can see your pick. Choose a source to start watching.")
-                    Button("Choose a different title") { model.browse(); onClose() }
-                } else if !model.hasPlayer {
-                    Text("Browse together. Only the title you choose for the party or start playing is shared.")
-                    Button("Browse titles", action: onClose)
+            if !model.isHost {
+                if state == nil || state?.action == "browse" {
+                    Text("Host is choosing what to watch").font(PartyPanelStyle.heading)
+                    Text("You can keep chatting while you wait.").foregroundStyle(PartyPanelStyle.secondary)
+                } else {
+                    Text(state?.action == "select" ? "Host is choosing a source" : "Now watching").font(PartyPanelStyle.heading)
                 }
-            } else if state == nil || state?.action == "browse" {
-                Text("Host is choosing what to watch").font(.headline)
-                Text("You can keep chatting while you wait.").foregroundStyle(.secondary)
-            } else {
-                Text(state?.action == "select" ? "Host is choosing a source" : "Now watching").font(.headline)
             }
             if let state, let card = state.selection {
-                HStack(alignment: .top, spacing: 14) {
-                    AsyncImage(url: WatchPartyCatalog.artwork(card)) { result in
-                        if let image = result.image { image.resizable().scaledToFill() }
-                        else { Image(systemName: "film").frame(maxWidth: .infinity, maxHeight: .infinity) }
-                    }
-                    #if os(tvOS)
-                    .frame(width: 128, height: 192)
-                    #else
-                    .frame(width: 78, height: 117)
-                    #endif
-                    .background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(verbatim: card.title).font(.headline).lineLimit(3)
-                        if card.type == "series", card.episode > 0 {
-                            Text("Season \(card.season) · Episode \(card.episode)").font(.subheadline)
+                #if os(tvOS)
+                HStack(alignment: .top, spacing: 36) {
+                    media(card).frame(maxWidth: .infinity, alignment: .leading)
+                    if !model.isHost {
+                        VStack(alignment: .leading, spacing: 12) {
+                            guestActions(card, state: state)
                         }
-                        if !card.overview.isEmpty {
-                            Text(verbatim: card.overview).font(.callout).lineLimit(5).foregroundStyle(.secondary)
-                        }
-                    }
-                }.privacySensitive()
-                if !model.isHost && !model.isFollowing && WatchPartyCatalog.target(card, token: state.mediaID) != nil {
-                    switch sources.phase {
-                    case .searching: ProgressView("Finding sources on this device…")
-                    case .matched: Text("A matching source is available on this device.")
-                    case .ready where card.match != nil: Text("No unique match yet. Choose a local source.")
-                    default: EmptyView()
-                    }
-                    if sources.phase != .manual {
-                        Text("Opening this title can start a matching direct source after a five-second countdown.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    Button {
-                        guard WatchPartyLobby.shared.openTitle(state) else { return }
-                        onClose()
-                        onOpenTitle?()
-                    } label: { Label("Open title", systemImage: "play.rectangle") }
-                }
-                if !model.isHost && (model.isFollowing || sources.phase == .matched) {
-                    Button("Choose another source") {
-                        guard state == model.roomState, model.canUseRoom else { return }
-                        sources.chooseAnother()
-                        if model.isFollowing, let onChooseSource { onClose(); onChooseSource() }
-                        else if WatchPartyLobby.shared.openTitle(state) { onClose(); onOpenTitle?() }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 432, alignment: .leading)
                     }
                 }
+                #else
+                media(card)
+                guestActions(card, state: state)
+                #endif
             } else if !model.isHost, state?.action == "watching" {
                 Text("Open the same film or episode on this device to follow along.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if model.isHost {
+                if state?.action == "select" {
+                    Text("Your guests can see this title. Choose a source to start.")
+                        .font(PartyPanelStyle.detail)
+                    Button("Choose a different title") { model.browse(); onClose() }
+                } else if !model.hasPlayer {
+                    Text("Browse privately. Guests see a title only when you choose it for the party or play it.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Browse titles", action: onClose)
+                } else {
+                    Text("You control playback for everyone.")
+                }
+            }
+        }
+    }
+
+    private func media(_ card: WatchPartyWire.Selection) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            AsyncImage(url: WatchPartyCatalog.artwork(card)) { result in
+                if let image = result.image { image.resizable().scaledToFill() }
+                else { Image(systemName: "film").frame(maxWidth: .infinity, maxHeight: .infinity) }
+            }
+            #if os(tvOS)
+            .frame(width: 128, height: 192)
+            #else
+            .frame(width: 78, height: 117)
+            #endif
+            .background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(verbatim: card.title)
+                    #if os(tvOS)
+                    .font(Theme.Typography.sectionTitle).lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    #else
+                    .font(.headline).lineLimit(3)
+                    #endif
+                if card.type == "series", card.episode > 0 {
+                    Text("Season \(card.season) · Episode \(card.episode)")
+                        #if os(tvOS)
+                        .font(Theme.Typography.cardTitle)
+                        #else
+                        .font(.subheadline)
+                        #endif
+                }
+                if !card.overview.isEmpty {
+                    Text(verbatim: card.overview)
+                        .font(PartyPanelStyle.detail)
+                        .foregroundStyle(PartyPanelStyle.secondary)
+                        #if os(tvOS)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        #else
+                        .lineLimit(5)
+                        #endif
+                }
+            }
+        }.privacySensitive()
+    }
+
+    @ViewBuilder
+    private func guestActions(_ card: WatchPartyWire.Selection, state: WatchPartyPanelModel.RoomState) -> some View {
+        if !model.isHost && !model.isFollowing && WatchPartyCatalog.target(card, token: state.mediaID) != nil {
+            switch sources.phase {
+            case .searching: ProgressView("Finding sources on this device…")
+            case .matched: Text("A matching source is available on this device.")
+            case .ready where card.match != nil: Text("No unique match yet. Choose a local source.")
+            default: EmptyView()
+            }
+            if sources.phase != .manual {
+                Text("Opening this title can start a matching direct source after a five-second countdown.")
+                    .font(PartyPanelStyle.detail).foregroundStyle(PartyPanelStyle.secondary)
+            }
+            Button {
+                guard WatchPartyLobby.shared.openTitle(state) else { return }
+                onClose()
+                onOpenTitle?()
+            } label: { Label("Open title", systemImage: "play.rectangle") }
+        }
+        if !model.isHost && (model.isFollowing || sources.phase == .matched) {
+            Button("Choose another source") {
+                guard state == model.roomState, model.canUseRoom else { return }
+                sources.chooseAnother()
+                if model.isFollowing, let onChooseSource { onClose(); onChooseSource() }
+                else if WatchPartyLobby.shared.openTitle(state) { onClose(); onOpenTitle?() }
             }
         }
     }
