@@ -224,6 +224,7 @@ enum GlassTierTests {
 
     private static func sourceContracts(root: URL) {
         guard let glass = try? String(contentsOf: root.appendingPathComponent("app/SourcesShared/GlassStyle.swift"), encoding: .utf8),
+              let manager = try? String(contentsOf: root.appendingPathComponent("app/SourcesShared/ThemeManager.swift"), encoding: .utf8),
               let theme = try? String(contentsOf: root.appendingPathComponent("app/SourcesShared/Theme.swift"), encoding: .utf8) else {
             return check(false, "production glass sources are unreadable")
         }
@@ -277,6 +278,8 @@ enum GlassTierTests {
               "Effects Off removes the profile atmosphere")
         check(!glass.contains("liquidFillScale"), "no VortX fill is stacked over the system glass")
         unassignedGlassStopsAtFrost(root: root, glass: glass)
+        check(manager.contains("var focusRing: Color { imported?.focusRing ?? option.bright }"),
+              "the focus ring uses the imported colour or the built-in bright accent")
         buttonStyleShadows(theme: theme, glass: glass)
     }
 
@@ -320,8 +323,10 @@ enum GlassTierTests {
         check(primary.contains("GlassFocusOutline(") && primary.contains("if !ownsShadow"),
               "the primary action shows its focus as the outline where its glow is not drawn")
         let outline = bodies(of: "struct GlassFocusOutline: View", in: theme).first ?? ""
-        check(outline.contains("accentBright") && outline.contains("increaseContrast ? 3 : 2") && outline.contains(".padding(-"),
-              "the focus outline is 2px accentBright outside the shape, 3px under Increase Contrast")
+        check(outline.contains(".strokeBorder(ThemeManager.shared.focusRing, lineWidth: width)")
+              && outline.contains("let width: CGFloat = increaseContrast ? 3 : 2")
+              && outline.contains("let reach = Self.gap + width") && outline.contains(".padding(-reach)"),
+              "the focus ring stays outside the shape at 2pt, or 3pt under Increase Contrast")
     }
 
     /// Only a surface that names a Liquid-capable role reaches the system glass. `vortxGlass` and the shared

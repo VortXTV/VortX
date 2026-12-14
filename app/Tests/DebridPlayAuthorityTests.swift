@@ -594,10 +594,25 @@ enum DebridPlayAuthorityTests {
                   surface.components(separatedBy: "ref != nil || evidence == nil").count > count,
                   "manual taps retain provider attribution and stop before peer fallback")
         }
-        check(player.contains("sourceResolutionTask = resolutionTask") &&
-              player.components(separatedBy: "sourceResolutionTask?.cancel()").count ==
-                  player.components(separatedBy: "sourceSwitchGeneration &+= 1").count &&
-              player.contains("sourceTargetMeta?.videoId == target.videoId else { ref?.nativeUsenetLease?.close(); return }"),
+        let panel = source("app/SourcesTV/TVSourcePanelPolicy.swift")
+        let lines = player.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let advances = lines.components(separatedBy: "sourceSwitchGeneration &+= 1")
+        let cancellation = "sourceResolutionTask?.cancel() sourceResolutionTask = nil "
+        check(advances.count > 1 && advances.dropLast().allSatisfy { $0.hasSuffix(cancellation) } &&
+              lines.components(separatedBy: "sourceResolutionTask?.cancel()").count == advances.count &&
+              lines.contains("sourceResolutionTask = resolutionTask"),
+              "every source generation retires its previous resolution task")
+        check(lines.contains("return .init(titleID: target.libraryId, videoID: target.videoId,") &&
+              lines.contains("!leftPlayback && row.admits(current: sourcePanelTarget, revision: DebridKeys.shared.revision, claimedGeneration: claimedGeneration, groups: sourcePanelGroups)") &&
+              panel.contains("current.videoID == target.videoID") &&
+              panel.contains("current.episodeGeneration == target.episodeGeneration") &&
+              panel.contains("current.sourceGeneration == (claimedGeneration ?? target.sourceGeneration)") &&
+              panel.contains("self.revision == revision, owner.isCurrent"),
+              "the selected row must still belong to the same episode, generation and viewer")
+        let admit = "guard !Task.isCancelled, admitsSourcePanelRow(row, claimedGeneration: generation) else"
+        let resolve = "let ref = await resolvedEpisodeRef(for: stream, userInitiated: true, meta: target)"
+        check(lines.contains("\(admit) { return } \(resolve) \(admit) { ref?.nativeUsenetLease?.close() return }") &&
+              lines.contains("sourceGenerationAlreadyClaimed: true, addon: row.origin.addon, selectedBase: row.origin.id ) { ref?.nativeUsenetLease?.close() }"),
               "late source changes cancel earlier tasks and release rejected leases")
         check(player.contains("permitsProviderCreate: resolutionBudget.origin == .manual && index == 0") &&
               player.contains("play(episode: target, origin: .retry)") &&

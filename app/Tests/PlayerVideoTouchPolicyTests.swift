@@ -76,6 +76,14 @@
         policy.finished([20, 21])
         check(!policy.consumeTap(pinchHold), "releasing a hold never frees a pinch's cycle")
 
+        let swipe = policy.began([25])
+        check(policy.claimSwipe() == swipe, "one finger can claim a swipe")
+        policy.finished([25])
+        check(!policy.consumeTap(swipe), "a completed swipe cannot also toggle the controls")
+        let afterSwipe = policy.began([26])
+        policy.finished([26])
+        check(policy.consumeTap(afterSwipe), "the next independent tap still works")
+
         let vertical = policy.began([22])
         check(policy.claimSwipe() == vertical && policy.claimHold() == nil, "a vertical drag excludes a hold")
         _ = policy.began([23])
