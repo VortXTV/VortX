@@ -902,7 +902,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     settingsMenu.innerHTML = sections.join("");
     if (focused?.action === "player-speed" && ((focused.value === "faster" && rate >= 2) ||
       (focused.value === "slower" && rate <= 0.5))) focused.value = String(rate);
-    refocus(settingsMenu, focused);
+    // A profile change disables every speed button. Keep focus in the menu on a safe, selected item.
+    if (focused?.action === "player-speed" && !current) {
+      const selected = settingsMenu.querySelector<HTMLElement>('[data-action="player-aspect"][aria-checked="true"]');
+      (selected ?? $("pl-settings-btn"))?.focus();
+    } else refocus(settingsMenu, focused);
     if (focused?.action === "player-animation" && !settingsMenu.contains(document.activeElement)) $("pl-settings-btn")?.focus();
   };
   // The Timing snapshot identifies an app file. Only its exact, sole showing track is editable.

@@ -59,6 +59,7 @@ struct SettingsView: View {
     // Bumped when a PIN profile's shelf choice is stored. That choice lives under a per-profile key no @AppStorage
     // observes, so the row reads this to redraw with the value just stored.
     @State private var topShelfPinRevision = 0
+    @State private var topShelfRefreshStatus: String?
     @AppStorage("vortx.collections.refreshCadence") private var hubCadence = "daily"
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true
@@ -239,8 +240,6 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
-                // Keep the move state visible above both categories and global search results.
-                seedingBanner
                 searchSection
                 if isSearching {
                     if !hasAnySettingsMatch { noSettingsMatchSection }
@@ -430,60 +429,46 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Move seeding (Phase 0 of the com.vortx move)
-
-    /// The persistent Settings twin of the launch nag (MoveSeedingNagTV): while this Apple TV owes its
-    /// first VortX-account sync it prompts (the keyboard-free QR sign-in via LoginView, plus the QR
-    /// backup-direction flow); once seeded it confirms with the live last-sync time.
-    // Layout is the ORIGINAL inline builder (do not extract or wrap in an added VStack/Group: that
-    // changed the banner's proposed width, button width, and spatial-focus grouping). Type erasure is
-    // NOT applied here: the `section()` helper below returns AnyView, so this whole banner enters
-    // SettingsView.body as a single AnyView already, which is what bounds body's metadata. The nested
-    // conditional here forms only as `section`'s Content parameter, off body's own type. See
-    // DIS-260720-02 / FAIL-260720-114.
-    @ViewBuilder private var seedingBanner: some View {
-        section(String(localized: "Moving day")) {
-            if vortxSync.hasCompletedFirstSync {
-                HStack(spacing: Theme.Space.md) {
-                    Image(systemName: "checkmark.icloud.fill")
-                        .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(MoveSeeding.backedUpLine(
-                            synchronizationIsComplete: vortxSync.synchronizationIsComplete,
-                            pendingSettingsMessage: vortxSync.pendingSettingsMessage
-                        ))
-                            .font(Theme.Typography.body.weight(.semibold))
-                            .foregroundStyle(Theme.Palette.textPrimary)
-                        Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
-                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                    }
-                    Spacer(minLength: 0)
+    // Keep the live sync state with the backup actions, including changes still pending.
+    @ViewBuilder private var backupStatus: some View {
+        if vortxSync.hasCompletedFirstSync {
+            HStack(spacing: Theme.Space.md) {
+                Image(systemName: "checkmark.icloud.fill")
+                    .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(MoveSeeding.backedUpLine(
+                        synchronizationIsComplete: vortxSync.synchronizationIsComplete,
+                        pendingSettingsMessage: vortxSync.pendingSettingsMessage
+                    ))
+                        .font(Theme.Typography.body.weight(.semibold))
+                        .foregroundStyle(Theme.Palette.textPrimary)
+                    Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
+                        .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 }
-            } else {
-                Label(MoveSeeding.headline, systemImage: "shippingbox.fill")
-                    .font(Theme.Typography.body.weight(.semibold))
-                    .foregroundStyle(Theme.Palette.textPrimary)
-                Text(MoveSeeding.message)
-                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-                if vortxSync.isSignedIn {
-                    // Signed in but the first round-trip has not landed yet: offer the manual kick.
-                    Button {
-                        Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
-                    } label: {
-                        Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .buttonStyle(PrimaryActionStyle())
-                } else {
-                    NavigationLink { LoginView(account: account) } label: {
-                        Label("Sign in / Create account", systemImage: "person.crop.circle")
-                    }
-                    .buttonStyle(PrimaryActionStyle())
-                    NavigationLink { BackupExportView() } label: {
-                        Label("Back up this Apple TV", systemImage: "arrow.up.circle")
-                    }
-                    .buttonStyle(ChipButtonStyle(selected: false))
-                }
+                Spacer(minLength: 0)
             }
+        } else if vortxSync.isSignedIn {
+            Text(MoveSeeding.backedUpLine(
+                synchronizationIsComplete: false,
+                pendingSettingsMessage: vortxSync.pendingSettingsMessage
+            ))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            Button {
+                Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
+            } label: {
+                Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(PrimaryActionStyle())
+        } else {
+            Label(MoveSeeding.headline, systemImage: "icloud")
+                .font(Theme.Typography.body.weight(.semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+            Text(MoveSeeding.message)
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            NavigationLink { LoginView(account: account) } label: {
+                Label("Sign in / Create account", systemImage: "person.crop.circle")
+            }
+            .buttonStyle(PrimaryActionStyle())
         }
     }
 
@@ -1047,6 +1032,7 @@ struct SettingsView: View {
     private var appearanceSection: some View {
         section("Appearance") {
             ContinueWatchingSettingsView()
+            WatchPartySettingsToggle()
             ThemeAccentPicker(selection: $theme.accentID).focusSection()
             ThemeBackgroundPicker(oled: $theme.oled).focusSection()
             Text("Accent recolors focus, selection, and progress across the app. OLED Black uses true black, best on AMOLED panels.")
@@ -1259,14 +1245,34 @@ struct SettingsView: View {
                 Text("This profile has a PIN, and the TV Home screen is visible without it. VortX keeps this profile off that screen unless you choose Show. Changing or removing the PIN turns this off again.")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             }
+            Button {
+                topShelfRefreshStatus = TopShelfSnapshotWriter.refreshFromSettings()
+            } label: {
+                Label("Refresh TV Home screen", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            if let topShelfRefreshStatus {
+                Text(topShelfRefreshStatus)
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
         } else {
-            Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            if Self.isLite {
+                Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            } else {
+                missingShelfExtension
+            }
         }
     }
 
     /// Whether this app ships the Top Shelf extension. VortX Lite does not, by design.
     private static let shipsTopShelf = TopShelfSnapshot.topShelfBundle(for: .main) != nil
+    private static let isLite = TopShelfSnapshot.urlScheme == "vortx-lite"
+
+    private var missingShelfExtension: some View {
+        Text("This installation is missing the Top Shelf extension. Keep extensions enabled when signing and installing VortX.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+    }
 
     // MARK: Stream source preferences
 
@@ -1697,6 +1703,7 @@ struct SettingsView: View {
 
     private var backupSection: some View {
         section("Backup & Restore") {
+            backupStatus
             Text("A backup saves your profiles, theme, and player preferences so they travel with you and survive a future major update. On iPhone, iPad, and Mac you can save that to a file today.")
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textSecondary)

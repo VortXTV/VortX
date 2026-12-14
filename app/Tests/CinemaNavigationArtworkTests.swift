@@ -103,7 +103,7 @@ enum CinemaNavigationArtworkTests {
                    "actual accepted-image underlay covers the pan's exposed rightmost edge")
         }
 
-        for navigation in [80, 104] {
+        for navigation in [80, 104, 152, 180] {
             let shell = CinemaNavigationShell {
                 Color.red.frame(height: CGFloat(navigation))
             } content: {

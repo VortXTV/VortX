@@ -24,6 +24,9 @@ enum UIScreenshotSeamsContractTests {
             .components(separatedBy: "private struct iOSLoadingRow")[0]
         let sourceBadges = try String(contentsOfFile: "app/SourcesiOS/iOSSourceRowBadges.swift", encoding: .utf8)
         let compactLine = sourceBadges.components(separatedBy: "@ViewBuilder private var compactLine: some View {")[1]
+        let factsLine = try String(contentsOfFile: "app/SourcesShared/SourceRowBadges.swift", encoding: .utf8)
+            .components(separatedBy: "struct SourceRowFactsLine: View {")[1]
+            .components(separatedBy: "\n}\n")[0]
         let episodeCard = detail.components(separatedBy: "struct CinemaEpisodeRailCard: View {")[1]
             .components(separatedBy: "// MARK: - Per-episode source list")[0]
         let rowStyle = detail.components(separatedBy: "private struct iOSSourceRowFocusStyle: ButtonStyle {")[1]
@@ -78,7 +81,12 @@ enum UIScreenshotSeamsContractTests {
                      && !sourceLabel.contains("StreamRanking.flavorTags(") && !sourceLabel.contains("StreamRanking.sizeText(")
                      && !sourceBadges.contains("StreamRanking.flavorTags(") && !sourceBadges.contains("StreamRanking.sizeText(")
                      && sourceBadges.components(separatedBy: "if compactLabels { compactLine }").count == 2
-                     && compactLine.contains("facts.flavorTags") && compactLine.contains("facts.size")
+                     && compactLine.contains("SourceRowFactsLine(facts: facts)")
+                     && factsLine.contains("Text(verbatim: facts.factsLine)")
+                     && factsLine.contains("StreamRanking.spokenFacts(facts)")
+                     && !factsLine.contains("StreamRanking.rowFacts(")
+                     && !factsLine.contains("StreamRanking.flavorTags(") && !factsLine.contains("StreamRanking.sizeText(")
+                     && ranking.contains("flavorTags: parse.tags, size: parse.size")
                      && rowFacts.contains("rowParseCache.value(for: ScoreStreamKey(s))")
                      && viewerFirst.contains("guard !codes.isEmpty else { return [] }"),
                      "a source row parses each stream once and reuses it; the compact line adds no second parse")
@@ -89,6 +97,11 @@ enum UIScreenshotSeamsContractTests {
                      && rowStyle.contains(".overlay(") && rowStyle.contains(".animation(reduceMotion ? nil"),
                      "source rows retain focus feedback while using the contained tinted-glass recipe")
         precondition(detail.contains(".id(\"cinema-source-list\")")
+                     && detail.components(separatedBy: ".modifier(SourceReturnToTop())").count == 3
+                     && detail.contains("jump(Self.controls)")
+                     && detail.contains(".id(SourceReturnToTop.controls)")
+                     && detail.contains("if wg.rows.count < wg.group.streams.count")
+                     && detail.contains("showMoreButton(wg)")
                      && detail.contains("private static let sourceWindowInitial = 100")
                      && detail.contains("private static let sourceWindowStep = 100")
                      && detail.contains("LazyVStack(spacing: Theme.Space.sm)"),

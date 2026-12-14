@@ -54,6 +54,7 @@ struct WatchPartyChatTests {
     static func main() throws {
         try codec()
         content()
+        try namedMessages()
         try consentAndEcho()
         cancellation()
         accessAndExpiry()
@@ -130,6 +131,49 @@ struct WatchPartyChatTests {
         }
         f.receive("Hello there!", seq: 1)
         check(f.view!.lines.first?.text == "Hello there!")
+    }
+
+    private static func namedMessages() throws {
+        for bad in ["", " ", "HoSt", "Ｐａｒｔｙ ｍｅｍｂｅｒ", "VortX", "admin", "You", "Ｇｕｅｓｔ",
+                    "_name", "a@b", "a】 b", "abc\u{202e}", "hi१२३४५६७", String(repeating: "a", count: 21),
+                    String(repeating: "猫", count: 17)] {
+            check(WatchPartyChatWire.nickname(bad) == nil)
+        }
+        let nick = WatchPartyChatWire.nickname("  Ｒenée-२  ")
+        check(nick == "Renée-२")
+        check(WatchPartyChatWire.nickname("नमस्ते") == "नमस्ते")
+        check(WatchPartyChatWire.message(" ", nickname: nick) == nil)
+        check(WatchPartyChatWire.message("a.b", nickname: nick) == nil)
+        let body = String(repeating: "🍿", count: 58)
+        check(WatchPartyChatWire.message(body, nickname: "K")?.utf8.count == 240)
+        check(WatchPartyChatWire.message(body + "b", nickname: "K") == nil)
+        for raw in ["【Host】 hi", "【Ａ】 hello", "【】 body", "【R】   ", "hello"] {
+            let parts = WatchPartyChatWire.parts(raw)
+            check(parts.nickname == nil && parts.body == raw)
+        }
+        let f = Fixture()
+        f.enable()
+        let ticket = f.view!.ticket
+        let second = Fixture()
+        second.enable()
+        let key = f.chat.nicknameKey(ticket: ticket)
+        check(key != nil && key?.contains("privateID") == false && key != second.chat.nicknameKey(ticket: second.view!.ticket))
+        check(f.chat.acceptedNickname("privateID", ticket: ticket) == nil)
+        check(f.chat.acceptedNickname("Renée", ticket: UUID()) == nil)
+        check(!f.chat.write(ticket: ticket, text: "hello", nickname: "privateID"))
+        check(f.chat.write(ticket: ticket, text: "hello", nickname: nick))
+        let frame = try JSONSerialization.jsonObject(with: f.frames.last!.data) as! [String: Any]
+        check(frame.count == 3 && frame["nickname"] == nil)
+        let box = frame["ciphertext"] as! String
+        check(wire.open(box, sender: sender, sequence: 1) == "【Renée-२】 hello")
+        f.echo(box, from: sender, seq: 1)
+        let line = f.view!.lines.first!
+        let parts = WatchPartyChatWire.parts(line.text)
+        check(line.mine && parts.nickname == nick && parts.body == "hello")
+        f.grant = nil
+        check(f.chat.nicknameKey(ticket: ticket) == nil)
+        f.chat.update()
+        check(line.text.isEmpty)
     }
 
     private static func consentAndEcho() throws {

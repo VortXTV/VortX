@@ -26,12 +26,38 @@ struct ProbeState<Value> {
 struct PlayerTickStateTests {
     @MainActor static func main() {
         steadyTicksTouchNoState()
+        optionalMetadataRetriesStayBounded()
         forwardersKeepValueSemantics()
         autoSkipRendersOnlyVisibleChanges()
         bufferClockPublishesOnlyChanges()
         hoverPreviewForwardsToItsLeaf()
         upNextCountdownMatchesFormerFormula()
         print("PASS steady playback ticks write no view state; evidence, dwell, raw position, auto-skip, buffer and hover keep their semantics")
+    }
+
+    static func optionalMetadataRetriesStayBounded() {
+        let policy = PlayerMetadataRetry<Int>()
+        var audio = 0, previews = 0
+        for tick in 0..<240 {
+            let now = Double(tick) / 4
+            if policy.shouldRetryAudio(owner: 1, now: now) { audio += 1 }
+            if policy.shouldCheckPreview(owner: 1, hdr: true, now: now) {
+                policy.previewDenied(owner: 1, hdr: true, now: now)
+                previews += 1
+            }
+        }
+        precondition(audio == 10 && previews == 20)
+        precondition(!policy.shouldRetryAudio(owner: 1, now: 59.9))
+        policy.audioTracksChanged()
+        precondition(policy.shouldRetryAudio(owner: 1, now: 59.9))
+        precondition(!policy.shouldRetryAudio(owner: 1, now: 59.9))
+        precondition(policy.shouldRetryAudio(owner: 2, now: 59.9))
+        precondition(!policy.shouldCheckPreview(owner: 1, hdr: true, now: 59.9))
+        precondition(policy.shouldCheckPreview(owner: 2, hdr: true, now: 59.9))
+        precondition(policy.shouldCheckPreview(owner: 1, hdr: false, now: 59.9))
+        precondition(policy.shouldRetryAudio(owner: 2, now: 0))
+        precondition(policy.shouldCheckPreview(owner: 1, hdr: true, now: 0))
+        print("PASS 240 ticks with unknown audio and rejected HDR need 10 audio and 20 eligibility checks")
     }
 
     @MainActor static func steadyTicksTouchNoState() {

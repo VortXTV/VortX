@@ -31,4 +31,14 @@ enum UsenetProviderCopy {
 
     /// The line under the Settings link, or nil where the device streams usenet itself.
     static var settingsNote: String? { playsOnDevice ? nil : liteNote }
+
+    static func restrictionNote(canRequestLimits: Bool, active: Bool) -> String? {
+        guard playsOnDevice else { return nil }
+        if canRequestLimits {
+            return "If your player cannot enforce every enabled server role, it pauses playback from all saved servers. Turn off restricted servers to use just your unmetered primaries."
+        }
+        return active
+            ? "Saved Usenet playback is paused. Turn off all backup, metered and blocked servers to use your unmetered primaries. Your logins stay saved."
+            : "On this device, enabling a backup, metered or blocked server pauses playback from all saved servers, including your primaries."
+    }
 }

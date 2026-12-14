@@ -93,6 +93,9 @@ struct iOSRootView: View {
     @State private var controllerMenuOpen = false
     @State private var homeBrowse = false
     @State private var homeHasDestination = false
+    #if os(iOS)
+    @State private var partyActivation = UUID()
+    #endif
     @StateObject private var quickViewPresenter = CinemaQuickViewPresenter()
     @StateObject private var profileAuthentication = AccountAuthenticationPresentation()
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
@@ -106,7 +109,6 @@ struct iOSRootView: View {
     @FocusState private var macSearchFocused: Bool
     #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     // Reference state keeps high-frequency hero scroll progress scoped to the small artwork background
     // child; the root view itself does not subscribe to these per-scroll updates.
     @State private var navigationHeight: CGFloat = 80
@@ -206,6 +208,7 @@ struct iOSRootView: View {
 
     var body: some View {
         shellWithProfilePicker
+            .modifier(WatchPartyLifetime())
             .modifier(iOSPlaybackTitleQueueHost())
             // A shared VortX link opens its title page once the picker and any PIN are done.
             .modifier(iOSDeepLinkHost(pickerOwed: pickerOwed))
@@ -266,6 +269,8 @@ struct iOSRootView: View {
             macDesktopShell
             #else
             mobileCinematicShell
+                .environment(\.watchPartyActivation,
+                             launchReady && shellVisible && !playbackGate.playerActive ? $partyActivation : nil)
             #endif
         }
         .backgroundPreferenceValue(ControllerMenuShortcutKey.self) { available in
@@ -318,6 +323,10 @@ struct iOSRootView: View {
                 updateBanner
                 if launchReady, shellVisible, !playbackGate.playerActive {
                     NativeWatchedMigrationNotice()
+                    #if os(iOS)
+                    // Keep the invite sheet mounted across tab changes and iPad window resizing.
+                    WatchPartyEntry(activation: partyActivation)
+                    #endif
                 }
             }
         }
@@ -533,40 +542,77 @@ struct iOSRootView: View {
         }
     }
 
-    private var unifiedHomeContent: some View {
-        ZStack(alignment: .topLeading) {
-            if homeBrowse, !hideDiscoverTab {
-                iOSDiscoverView(isActive: true, onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
-            } else {
-                iOSHomeView(isActive: true, onBrowse: hideDiscoverTab ? nil : { homeBrowse = true },
-                            onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
-            }
-            if !compactPhoneHome, !hideDiscoverTab, !homeHasDestination {
-                HStack(spacing: Theme.Space.xs) {
-                    homeModeButton("Featured", discover: false)
-                    homeModeButton("Discover", discover: true)
+    @ViewBuilder private var unifiedHomeContent: some View {
+        if homeBrowse, !hideDiscoverTab {
+            iOSDiscoverView(isActive: true, onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
+        } else {
+            iOSHomeView(isActive: true, onBrowse: hideDiscoverTab ? nil : { homeBrowse = true },
+                        onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
+        }
+    }
+
+    private var usesPhoneToolbar: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        return false
+        #endif
+    }
+
+    private var showsHomeModes: Bool {
+        tab == .home && mergeHomeDiscover && !hideDiscoverTab && !homeHasDestination
+    }
+
+    @ViewBuilder private var browseActions: some View {
+        if !usesPhoneToolbar {
+            HStack(spacing: Theme.Space.xs) {
+                if showsHomeModes {
+                    HStack(spacing: Theme.Space.xs) {
+                        homeModeButton("Featured", discover: false)
+                        homeModeButton("Discover", discover: true)
+                    }
+                    .padding(6)
+                    #if os(macOS)
+                    .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
+                    #else
+                    .vortxGlass(in: Capsule())
+                    #endif
+                    .padding(.vertical, Theme.Space.xs)
+                } else {
+                    Spacer(minLength: 0)
                 }
-                // Compact phones use a navigation-bar Discover action instead of an overlay.
-                .padding(6)
-                .vortxGlass(in: Capsule())
-                .padding(.horizontal, compactPhoneHome ? 16 : Theme.Space.md)
-                .padding(.vertical, compactPhoneHome ? 2 : Theme.Space.xs)
+                #if os(iOS)
+                watchPartyControl
+                #endif
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Theme.Space.md)
+            #if os(iOS)
+            if !usesPhoneToolbar, launchReady, shellVisible, !playbackGate.playerActive {
+                WatchPartyBrowseStatus()
+            }
+            #endif
         }
     }
 
     private func homeModeButton(_ title: LocalizedStringKey, discover: Bool) -> some View {
         let selected = homeBrowse == discover
         return Button { homeBrowse = discover } label: {
-            Text(title)
-                .font(.system(size: compactPhoneHome ? 13 : 14,
-                              weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
-                .padding(.horizontal, compactPhoneHome ? 13 : Theme.Space.md)
-                .frame(minHeight: compactPhoneHome ? 36 : 44)
-                .background(selected ? Theme.Palette.accent : .clear, in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                Text(title)
+                    .padding(.horizontal, Theme.Space.md)
+                    .fixedSize()
+                Image(systemName: discover ? "safari" : "house.fill")
+            }
+            .font(.system(size: 14, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(selected ? Theme.Palette.accent : .clear, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityHint(discover ? "Browse genres and catalogs" : "Show featured titles")
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
@@ -668,7 +714,9 @@ struct iOSRootView: View {
                     CinemaNavigationShell {
                         cinematicTopBar
                     } content: {
+                        // Keep the native bar below the floating tabs even when the actions row is empty.
                         measuredTabContent.environment(\.cinemaNavigationArtworkInset, navigationHeight)
+                            .padding(.top, Theme.Space.xs)
                     }
                 } else {
                     CinemaCompactNavigationShell {
@@ -685,37 +733,33 @@ struct iOSRootView: View {
 
     private var measuredTabContent: some View {
         GeometryReader { geometry in
+            #if os(macOS)
             selectedTabContent
                 .environment(\.cinemaCardViewportWidth, geometry.size.width)
+            #else
+            VStack(spacing: 0) {
+                browseActions
+                selectedTabContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environment(\.cinemaCardViewportWidth, geometry.size.width)
+            }
+            #endif
+        }
+    }
+
+    @ViewBuilder private var watchPartyControl: some View {
+        if launchReady, shellVisible, !playbackGate.playerActive {
+            WatchPartyShellBar()
         }
     }
 
     private var cinematicTopBar: some View {
-        HStack(spacing: Theme.Space.sm) {
-            VortXWordmark(fontSize: 22).fixedSize()
-            horizontalTabBar
-            if controllerEnabled { controllerMenuButton }
-            profileSwitchButton
+        VStack(spacing: 0) {
+            cinematicNavigationRow
             #if os(macOS)
-            Button { macSearchPresented = true } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 44, height: 44)
-                    .vortxGlassDisc()
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Search movies or series")
-            .help("Search (⌘F)")
-            .popover(isPresented: $macSearchPresented) {
-                macTopBar.padding(Theme.Space.md)
-                    .onAppear { macSearchFocused = true }
-            }
+            if showsHomeModes { browseActions }
             #endif
         }
-        .frame(maxWidth: 1_200)
-        .padding(.horizontal, Theme.Space.md)
-        .padding(.vertical, Theme.Space.sm)
-        .frame(maxWidth: .infinity)
         .background {
             GeometryReader { geometry in
                 Color.clear.preference(key: CinemaNavigationHeightKey.self, value: geometry.size.height)
@@ -726,13 +770,46 @@ struct iOSRootView: View {
         }
     }
 
+    private var cinematicNavigationRow: some View {
+        HStack(spacing: Theme.Space.sm) {
+            VortXWordmark(fontSize: 22).fixedSize()
+            horizontalTabBar
+            if controllerEnabled { controllerMenuButton }
+            profileSwitchButton
+            #if os(macOS)
+            Button { macSearchPresented = true } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .vortxGlassControl(in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Search movies or series")
+            .help("Search (⌘F)")
+            .popover(isPresented: $macSearchPresented) {
+                macTopBar.padding(Theme.Space.md)
+                    .onAppear { macSearchFocused = true }
+            }
+            watchPartyControl
+            #endif
+        }
+        .frame(maxWidth: 1_200)
+        .padding(.horizontal, Theme.Space.md)
+        .padding(.vertical, Theme.Space.sm)
+        .frame(maxWidth: .infinity)
+    }
+
     private var horizontalTabBar: some View {
         ViewThatFits(in: .horizontal) {
             // A wide iPad/Mac capsule hugs its destinations instead of leaving an empty right tail.
             horizontalTabItems.fixedSize(horizontal: true, vertical: true)
             scrollingHorizontalTabBar
         }
+        #if os(macOS)
+        .vortxGlass(in: Capsule(), tone: .scrim, role: .chrome)
+        #else
         .vortxGlass(in: Capsule())
+        #endif
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main navigation")
     }
@@ -823,7 +900,13 @@ struct iOSRootView: View {
         #if os(macOS)
         EmptyView()
         #else
-        customTabBar
+        VStack(spacing: 0) {
+            if usesPhoneToolbar, launchReady, shellVisible, !playbackGate.playerActive {
+                WatchPartyBrowseStatus()
+                    .background(Theme.Palette.canvas)
+            }
+            customTabBar
+        }
         #endif
     }
 
@@ -847,17 +930,6 @@ struct iOSRootView: View {
         if hideLibraryTab { hidden.insert(.library) }
         if hideSearchTab { hidden.insert(.search) }
         return hidden
-    }
-
-    /// The phone-only Home chrome is deliberately keyed to the device idiom as well as the compact
-    /// width class. An iPad in Split View can be compact, but it keeps the existing tablet hero/header
-    /// treatment; the compact card is an iPhone presentation detail only.
-    private var compactPhoneHome: Bool {
-        #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .phone && horizontalSizeClass == .compact
-        #else
-        return false
-        #endif
     }
 
     private var customTabBar: some View {
@@ -909,7 +981,11 @@ struct iOSRootView: View {
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(Theme.Palette.textPrimary)
                 .frame(width: 44, height: 44)
+                #if os(macOS)
+                .vortxGlassControl(in: Circle())
+                #else
                 .vortxGlassDisc()
+                #endif
         }
         .buttonStyle(.plain)
         .disabled(!profiles.canRequestPicker)
@@ -1049,6 +1125,19 @@ struct iOSRootView: View {
     }
 }
 
+// NavigationStack can drop the tab bar's safe area in a pushed destination.
+// Measure the complete reservation, including an active party row and the home indicator.
+private enum CinemaCompactBottomInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var cinemaCompactBottomInset: CGFloat {
+        get { self[CinemaCompactBottomInsetKey.self] }
+        set { self[CinemaCompactBottomInsetKey.self] = newValue }
+    }
+}
+
 /// Shipping and offline render fixtures share the same inset owner, so the floating pill reserves
 /// scroll clearance while the screen's safe-area background can continue behind and around it.
 struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
@@ -1056,9 +1145,12 @@ struct CinemaCompactNavigationShell<Screen: View, Navigation: View>: View {
     @ViewBuilder let navigation: Navigation
 
     var body: some View {
-        screen
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
+        GeometryReader { viewport in
+            screen
+                .environment(\.cinemaCompactBottomInset, viewport.safeAreaInsets.bottom)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { navigation }
     }
 }
 
@@ -1242,7 +1334,6 @@ struct iOSHomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showSignIn = false
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
     @StateObject private var hero = FeaturedHeroModel()
@@ -1520,11 +1611,9 @@ struct iOSHomeView: View {
         return items
     }
 
-    /// The inset hero card is an iPhone-only Home presentation. iPad Split View can report a compact
-    /// width, but it keeps the existing full-width hero geometry and chrome.
     private var compactPhoneHome: Bool {
         #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .phone && horizontalSizeClass == .compact
+        return UIDevice.current.userInterfaceIdiom == .phone
         #else
         return false
         #endif
@@ -1727,7 +1816,7 @@ struct iOSHomeView: View {
             .onValueChange(of: macRailSeedKey) { _ in seedMacFocusIfNeeded() }
             #endif
             .background(homeAmbientCanvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Home"), isActive: isActive, showsPhoneParty: false)
             // iOS-only: a runtime insert/remove of this trailing toolbar item when sign-in flips also
             // trips the shared-window NSToolbar on macOS (same crash class as the principal item). On
             // macOS sign-in lives in Settings -> Account ("VortX account & sync").
@@ -1737,15 +1826,11 @@ struct iOSHomeView: View {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button(action: onBrowse) {
                             Label("Discover", systemImage: "safari")
-                                .labelStyle(.titleAndIcon)
+                                .labelStyle(.iconOnly)
                                 .font(.body.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .fixedSize(horizontal: false, vertical: true)
                                 .foregroundStyle(Theme.Palette.textPrimary)
-                                .padding(.horizontal, Theme.Space.sm)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .vortxGlassControl(in: Capsule(), shadow: .disc)
+                                .frame(width: 44, height: 44)
+                                .vortxGlassControl(in: Circle(), shadow: .disc)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Discover")
@@ -1755,7 +1840,10 @@ struct iOSHomeView: View {
                 // Always-present (never inserted/removed at runtime), so it never trips the NSToolbar churn
                 // the conditional Sign In item is guarded against below. iOS uses a UINavigationBar here, so
                 // it is safe regardless; the entry point on macOS is the inline button in the rail column.
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if UIDevice.current.userInterfaceIdiom == .phone, path.isEmpty {
+                        WatchPartyBrowseButton(iconOnly: true)
+                    }
                     Button { showCustomizeHome = true } label: { Image(systemName: "slider.horizontal.3") }
                         .accessibilityLabel(Text("Customize Home"))
                 }
@@ -3096,7 +3184,7 @@ struct iOSLibraryView: View {
             // Re-tapping the active Library tab scrolls back to the top.
             .scrollToTopOnBump(TabScrollKeys.library)
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Library"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -3645,7 +3733,7 @@ struct DownloadsView: View {
                 #if os(macOS)
                 if !readyOnly {
                     MacDownloadFolderButton()
-                        .buttonStyle(.bordered)
+                        .buttonStyle(ChipButtonStyle(profileTinted: true))
                 }
                 #endif
                 if !readyOnly {
@@ -4209,7 +4297,7 @@ struct iOSSearchView: View {
             .safeAreaInset(edge: .top, spacing: 0) { macInlineSearchField }
             #endif
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Search"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -4675,7 +4763,7 @@ struct iOSDiscoverView: View {
             .backToTopButton(key: TabScrollKeys.discover,
                              active: isActive && !(mergeDiscoverSearch && hasSearchQuery))
             .background(Theme.Palette.canvas.ignoresSafeArea())
-            .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive)
+            .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive, showsPhoneParty: path.isEmpty)
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.
@@ -5037,7 +5125,7 @@ struct iOSDiscoverFilterPanel: View {
             .padding(.vertical, Theme.Space.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         #if os(iOS)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -7290,20 +7378,29 @@ private struct PosterContextMenu: ViewModifier {
 
 // MARK: - Browse-screen chrome helpers (#46 wordmark, #53 scroll quiets the ambient hero)
 
+#if os(iOS)
+private struct CompactBrowseWordmark: ViewModifier {
+    @Environment(\.cinemaNavigationArtworkInset) private var shellBarHeight
+
+    func body(content: Content) -> some View {
+        if shellBarHeight == 0 { content }
+    }
+}
+#endif
+
 extension View {
     /// The accent-tinted brand wordmark in the navigation bar's principal slot, warm-white "Stremio"
     /// with an ember "X", in the serif wordmark face, replacing the plain stock `.navigationTitle`
     /// that fell back to flat white in dark mode (#46). Mirrors the tvOS `HomeView.header` wordmark.
-    /// The `pageTitle` is kept only as the bar's inline accessibility identity (and back-button
-    /// context); the visible principal item is always the wordmark, applied across Home / Discover /
-    /// Library / Search so the brand reads consistently.
+    /// The wide iPad shell already shows the wordmark, so its native bar keeps the page name.
+    /// Compact layouts use the wordmark here and retain the page title for Back and accessibility.
     /// `isActive` is the macOS guard: a `.principal` item is hoisted into the shared window titlebar,
     /// and all seven tab screens stay mounted at once (opacity-switched to preserve state), so without
     /// this gate every browse screen stamps its own wordmark and they tile ("StremioX"×4). The
     /// conditional lives *inside* `@ToolbarContentBuilder`, branching the whole view instead would
     /// change the NavigationStack's structural identity and reset its scroll/path on every tab switch.
     @ViewBuilder
-    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true) -> some View {
+    func stremioWordmarkTitle(_ pageTitle: String, isActive: Bool = true, showsPhoneParty: Bool = true) -> some View {
         // navigationTitle itself bridges into the single shared window toolbar on macOS, and with all
         // seven tab screens mounted at once (opacity-switched to preserve state) every browse screen
         // stamps its own title, so NSToolbar crashes inserting duplicate items (EXC_BREAKPOINT in
@@ -7323,6 +7420,12 @@ extension View {
                         VortXWordmark(fontSize: 26)
                             .padding(.horizontal, Theme.Space.xs)
                             .accessibilityAddTraits(.isHeader)
+                            .modifier(CompactBrowseWordmark())
+                    }
+                }
+                if isActive, showsPhoneParty, UIDevice.current.userInterfaceIdiom == .phone {
+                    ToolbarItem(placement: .primaryAction) {
+                        WatchPartyBrowseButton(iconOnly: true)
                     }
                 }
             }
@@ -7337,6 +7440,17 @@ extension View {
         self
         #endif
     }
+
+    #if os(iOS)
+    @ViewBuilder
+    func phonePartyTitle(_ title: String) -> some View {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            stremioWordmarkTitle(title)
+        } else {
+            self
+        }
+    }
+    #endif
 
     /// A scroll/drag on a browse screen quiets the ambient hero rotation; the model resumes it after a
     /// spell of inactivity (#53). Implemented as a non-blocking `simultaneousGesture` so it observes
@@ -7370,9 +7484,9 @@ extension View {
     /// dodge the Beta 7 crash), so a Mac user had no way to go back and the keyboard did nothing. This
     /// overlays an in-content Back affordance in the top-leading corner AND wires Escape + Cmd-[ to pop the
     /// NavigationStack. iOS keeps the system back button, so this is a no-op there.
-    @ViewBuilder func macBackAffordance() -> some View {
+    @ViewBuilder func macBackAffordance(reservingSpace: Bool = false) -> some View {
         #if os(macOS)
-        modifier(MacBackAffordance())
+        modifier(MacBackAffordance(reservingSpace: reservingSpace))
         #else
         self
         #endif
@@ -7406,26 +7520,22 @@ extension PushLink where Label == Text {
 /// view). The shortcut buttons are zero-size + hidden so they only register the key equivalents.
 private struct MacBackAffordance: ViewModifier {
     @Environment(\.dismiss) private var dismiss
-    func body(content: Content) -> some View {
-        content
-            .navigationBarBackButtonHidden(true)
-            .overlay(alignment: .topLeading) {
-                Button { dismiss() } label: {
-                    Label("Back", systemImage: "chevron.left")
-                        .labelStyle(.titleAndIcon)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.textPrimary)
-                        .padding(.horizontal, Theme.Space.sm)
-                        .padding(.vertical, 6)
-                        // Floating Back chrome over the detail content on the shared glass primitive: warm
-                        // glass + top highlight, Liquid Glass on macOS 26, opaque warm fallback under Reduce
-                        // Transparency. Matches the nav / transport discs (CircleIconDisc).
-                        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, Theme.Space.md)
-                .padding(.top, Theme.Space.md)
+    let reservingSpace: Bool
+
+    @ViewBuilder private func withBackButton(_ content: Content) -> some View {
+        if reservingSpace {
+            VStack(alignment: .leading, spacing: 0) {
+                backButton
+                content
             }
+        } else {
+            content.overlay(alignment: .topLeading) { backButton }
+        }
+    }
+
+    func body(content: Content) -> some View {
+        withBackButton(content)
+            .navigationBarBackButtonHidden(true)
             .background(
                 // Hidden key-equivalent buttons: Escape and Cmd-[ both pop, matching macOS conventions.
                 Group {
@@ -7434,6 +7544,21 @@ private struct MacBackAffordance: ViewModifier {
                 }
                 .frame(width: 0, height: 0)
             )
+    }
+
+    private var backButton: some View {
+        Button { dismiss() } label: {
+            Label("Back", systemImage: "chevron.left")
+                .labelStyle(.titleAndIcon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .padding(.horizontal, Theme.Space.sm)
+                .padding(.vertical, 6)
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, Theme.Space.md)
+        .padding(.top, Theme.Space.md)
     }
 }
 #endif

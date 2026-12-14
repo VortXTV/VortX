@@ -8,6 +8,8 @@ for restricted names, services, paths and secrets. A denied literal always
 fails, including in notices. Optional JSON arrays of exact reviewed values are
 hosts, member_names, android_exports, daemon_exports and relative_sha256.
 Reviewed hosts apply only to the pinned license and notices, never to code.
+Only the invitation kit can opt into binary_references_sha256. Its complete
+private inventory must match the independently reviewed commitment below.
 Keep both policy files owner-only outside the repository and SDK. No globs or
 regular expressions. Only a new receipt may be written. No matched text is logged.
 """
@@ -47,6 +49,10 @@ JNI |= {b"Java_com_vortx_android_engine_VortxServer_native" + name
         for name in b"Start Port BaseUrl Stop ProtectedV1 RecoverV1".split()}
 REPO = Path(__file__).resolve().parents[1]
 MIB = 1024 * 1024
+
+# Commit to the full independently checked private inventory without publishing
+# the binaries or their contents. Every new build needs a fresh review.
+BINARY_REFERENCE_SET = "c0571314c7c20e767c084fe6d61fa9faad5f1a1d2af9c7dd6f1400478aa058df"
 
 
 class Rejected(Exception):
@@ -90,15 +96,24 @@ def policy(path, root):
 def policies(args, root):
     forbidden = [word.strip().encode() for word in policy(args.denylist, root).splitlines() if word.strip()]
     check(0 < len(forbidden) <= 2048 and all(2 <= len(w) <= 2048 and b"\0" not in w for w in forbidden), "policy")
-    allowed = {key: set() for key in ("hosts", "member_names", "android_exports", "daemon_exports", "relative_sha256")}
+    allowed = {key: set() for key in ("hosts", "member_names", "android_exports", "daemon_exports",
+                                      "relative_sha256", "binary_references_sha256")}
     if args.allowlist:
         data = json.loads(policy(args.allowlist, root), object_pairs_hook=no_duplicate_keys)
         check(type(data) is dict and data.keys() <= allowed.keys(), "policy")
         for key, values in data.items():
             check(type(values) is list and len(values) <= 8192, "policy")
+            # Pinned credits may end a parenthesised link with no slash.
+            # Require the exact authority including punctuation, never a prefix.
+            pattern = r"[\w.$-]{1,254}\)" if key == "hosts" else None
             for item in values:
-                check(type(item) is str and re.fullmatch(r"[\w.$-]{1,255}", item, re.ASCII), "policy")
+                check(type(item) is str and (re.fullmatch(r"[\w.$-]{1,255}", item, re.ASCII) or
+                      (pattern and re.fullmatch(pattern, item, re.ASCII))), "policy")
                 allowed[key].add(item.encode("ascii"))
+            if key == "binary_references_sha256":
+                refs = allowed[key]
+                check(refs and len(refs) == len(values) and all(re.fullmatch(rb"[a-f0-9]{64}", x) for x in refs)
+                      and digest(b"\n".join(sorted(refs)) + b"\n") == BINARY_REFERENCE_SET, "binary-policy")
     return {value.lower() for value in forbidden}, allowed
 
 
@@ -117,12 +132,22 @@ SOURCE = re.compile(rb"(?:crates|src|library|registry/src)/[a-zA-Z0-9_.+/-]{1,51
 DEBUG = re.compile(rb"(?:^|[._])(?:debug|zdebug|stab|gdb|llvm|dwarf|gnu_debug|gnu\.lto|rustc|swift_ast)")
 
 
-def scan(data, forbidden, allowed, *, plist=False, pinned_attribution=False):
+def scan(data, forbidden, allowed, *, plist=False, pinned_attribution=False, binary_hash=None, view="raw"):
+    def reviewed(kind, match):
+        if not binary_hash:
+            return False
+        start, end = match.span()
+        record = f"v1 {binary_hash} {view} {kind} {start} {end - start} {digest(data[start:end])}"
+        return digest(record.encode("ascii")).encode("ascii") in allowed["binary_references_sha256"]
+
     folded = data.lower()
     for value in forbidden:
         check(value not in folded, "literal")
     for reason, pattern in SCANS:
-        check(not pattern.search(folded), reason)
+        for match in pattern.finditer(folded):
+            # Only the independently identified binary coincidences can pass.
+            # Literal denials, internal files and object metadata have no exception.
+            check(reason in ("credential", "private-host", "host-path") and reviewed(reason, match), reason)
     # Skip only the exact standard XML prologue in Info.plist for the URI check.
     # All bytes, including that prologue, still passed the literal and hazard checks.
     start = 0
@@ -134,20 +159,26 @@ def scan(data, forbidden, allowed, *, plist=False, pinned_attribution=False):
         address = match[1]
         check(b"@" not in address and len(address) < 512, "endpoint")
         host, sep, port = address.partition(b":")
-        check(pinned_attribution and host in allowed["hosts"] and (not sep or port.isdigit()), "endpoint")
+        check((pinned_attribution and host in allowed["hosts"] and
+               (not sep or (not host.endswith(b")") and port.isdigit())))
+              or reviewed("URL", match), "endpoint")
     found = set()
     for match in SOURCE.finditer(data):
         sha = digest(match[0])
-        check(sha.encode() in allowed["relative_sha256"], "source-name")
+        check(sha.encode() in allowed["relative_sha256"] and
+              (not binary_hash or reviewed("SOURCE", match)), "source-name")
         found.add(sha)
     return found
 
 
-def scan_bytes(data, forbidden, allowed, *, plist=False, pinned_attribution=False):
-    findings = scan(data, forbidden, allowed, plist=plist, pinned_attribution=pinned_attribution)
+def scan_bytes(data, forbidden, allowed, *, plist=False, pinned_attribution=False, binary=False):
+    binary_hash = digest(data) if binary and allowed.get("binary_references_sha256") else None
+    findings = scan(data, forbidden, allowed, plist=plist, pinned_attribution=pinned_attribution,
+                    binary_hash=binary_hash)
     # UTF-16LE/BE and adjacent zero-separated pieces in binary strings.
     if b"\x00" in data:
-        findings.update(scan(data.replace(b"\0", b""), forbidden, allowed))
+        findings.update(scan(data.replace(b"\0", b""), forbidden, allowed,
+                             binary_hash=binary_hash, view="nul_removed"))
     return findings
 
 
@@ -464,7 +495,7 @@ def verify(args):
         data = inspect_file(path, (384 if binary else 32) * MIB)
         hashes[key] = digest(data)
         try:
-            relative = scan_bytes(data, forbidden, allowed, plist=key == XC + "/Info.plist",
+            relative = scan_bytes(data, forbidden, allowed, binary=binary, plist=key == XC + "/Info.plist",
                                   pinned_attribution=attribution_pins.get(key) == hashes[key])
             exports = 0
             if key.endswith(".a"):

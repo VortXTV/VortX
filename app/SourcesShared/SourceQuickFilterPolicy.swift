@@ -1,5 +1,61 @@
 import Foundation
 
+/// A display budget for ranked, filtered results. Expanding one add-on must never take
+/// rows away from another. Remember the visible minimum by identity as late results arrive.
+struct SourceResultWindow: Equatable {
+    private(set) var requested: [String: Int] = [:]
+
+    mutating func showMore(id: String, shown: Int, total: Int, step: Int) {
+        guard shown < total, step > 0 else { return }
+        requested[id] = max(requested[id] ?? 0, shown + min(step, total - shown))
+    }
+
+    /// The shared button advances by one page of *unseen* rows, even after individual expansions.
+    mutating func showAcross(_ groups: [(id: String, shown: Int, total: Int)], step: Int) {
+        let additions = Self().takes(groups.map { ($0.id, max(0, $0.total - $0.shown)) }, limit: step)
+        for (group, extra) in zip(groups, additions) {
+            showMore(id: group.id, shown: group.shown, total: group.total, step: extra ?? 0)
+        }
+    }
+
+    /// Size and seeders on TV are a single global ordering. Add only the requested results
+    /// beyond the first page, preserving that order and every previously visible row.
+    func sortedRows<Row>(_ sorted: [Row], limit: Int, id: KeyPath<Row, String>) -> (rows: [Row], counts: [String: Int]) {
+        var rows = Array(sorted.prefix(limit))
+        var counts: [String: Int] = [:]
+        for row in rows { counts[row[keyPath: id], default: 0] += 1 }
+        if !requested.isEmpty {
+            for row in sorted.dropFirst(limit) {
+                let group = row[keyPath: id]
+                guard let wanted = requested[group], counts[group, default: 0] < wanted else { continue }
+                rows.append(row)
+                counts[group, default: 0] += 1
+            }
+        }
+        return (rows, counts)
+    }
+
+    /// nil denotes a collapsed section. Distribute unused shares in ranked order.
+    func takes(_ groups: [(id: String, count: Int?)], limit: Int) -> [Int?] {
+        var budget = max(0, limit)
+        let expanded = groups.reduce(0) { $0 + (($1.count ?? 0) > 0 ? 1 : 0) }
+        let share = max(1, budget / max(1, expanded))
+        var takes = groups.map { group -> Int? in
+            guard let count = group.count else { return nil }
+            let take = min(count, share, budget)
+            budget -= take
+            return take
+        }
+        for index in groups.indices {
+            guard let take = takes[index], let count = groups[index].count else { continue }
+            let extra = min(count - take, budget)
+            budget -= extra
+            takes[index] = max(take + extra, min(count, requested[groups[index].id] ?? 0))
+        }
+        return takes
+    }
+}
+
 /// A display-only projection of already admitted/ranked sources. Reported tags are not measured
 /// playback properties; missing range tags never imply SDR, and missing cache proof never means uncached.
 enum SourceQuickFilterPolicy {

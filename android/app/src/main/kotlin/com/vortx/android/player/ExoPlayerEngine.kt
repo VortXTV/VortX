@@ -654,7 +654,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             subtitleSelections.beginSource() == null) return
         pendingSidecar = null
         sidecarIdentities.reset()
-        load(playable, playWhenReady = true)
+        // PlaybackIntentController has already bound the foreground, focus and party intent.
+        // Keep it through prepare, including a follower waiting for the first host heartbeat.
+        load(playable, playWhenReady = player.playWhenReady)
     }
 
     private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null) {

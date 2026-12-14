@@ -460,6 +460,9 @@ final class ProfilePickerToolsController: ObservableObject {
     /// Foreground/PIN/route changes revoke the original operation without recapturing authority.
     func admissionDidChange(route id: UUID? = nil, revoked: Bool = false) {
         guard id == nil || routeID == id else { return }
+        // The foreground admission is a live reference. Redraw even when no file task
+        // needs cancellation or restore discovery.
+        objectWillChange.send()
         if let captured = operation {
             if revoked || !isCurrent(captured) {
                 if captured.routeID == routeID, captured.action == .restoreStatus {
@@ -737,10 +740,18 @@ final class ProfilePickerToolsController: ObservableObject {
 final class ProfilePickerToolsLease: ObservableObject {
     let routeID: UUID
     private let controller: ProfilePickerToolsController
-    init(routeID: UUID, controller: ProfilePickerToolsController) { self.routeID = routeID; self.controller = controller }
+    private let admission: ProfilePickerToolsRouteAdmission?
+    init(routeID: UUID, controller: ProfilePickerToolsController, admission: ProfilePickerToolsRouteAdmission? = nil) {
+        self.routeID = routeID
+        self.controller = controller
+        self.admission = admission
+    }
     deinit {
-        let original = routeID, controller = controller
-        Task { @MainActor in controller.dismiss(original) }
+        let original = routeID, controller = controller, admission = admission
+        Task { @MainActor in
+            admission?.retire()
+            controller.dismiss(original)
+        }
     }
 }
 #endif

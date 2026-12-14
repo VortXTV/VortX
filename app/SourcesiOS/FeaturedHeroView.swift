@@ -595,7 +595,12 @@ struct FeaturedHeroView: View {
                 // info/detail cue rather than a play triangle: a filled play icon here reads as "start
                 // playback" and contradicts both the label and the outcome (and VoiceOver reads "View
                 // Details" while the visual said play).
-                Label("View Details", systemImage: "info.circle.fill")
+                ViewThatFits(in: .horizontal) {
+                    Label("View Details", systemImage: "info.circle.fill").fixedSize()
+                    Text("Details").fixedSize()
+                    Image(systemName: "info.circle.fill")
+                }
+                    .accessibilityLabel("View Details")
                     .font(Theme.Typography.label.weight(.semibold))
                     .foregroundStyle(Theme.Palette.onAccent)
                     .padding(.horizontal, Theme.Space.lg)
@@ -682,7 +687,11 @@ struct FeaturedHeroView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .padding(.horizontal, Theme.Space.md)
                     .padding(.vertical, Theme.Space.sm)
+                    #if os(macOS)
+                    .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill, tone: .scrim, role: .chrome)
+                    #else
                     .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .pill)
+                    #endif
             }
             .buttonStyle(.plain)
         }

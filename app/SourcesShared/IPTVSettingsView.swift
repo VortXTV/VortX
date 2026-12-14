@@ -131,7 +131,7 @@ struct IPTVSettingsView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Theme.Space.sm)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(PrimaryActionStyle())
             .tint(Theme.Palette.accent)
             .disabled(isWorking || !canSubmit)
         }

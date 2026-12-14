@@ -1338,7 +1338,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
 
 class NativeBeta058Beta2Contract(NativeBeta058Contract):
-    """Only candidate 4 can supply Build 305. Reject all earlier Build 304 receipts."""
+    """Only candidate 4 can supply Build 306. Reject earlier receipts and local Build 305."""
 
     tag = "v0.5.8-beta.2"
     dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
@@ -1363,7 +1363,7 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
              "v0.5.8-beta.2-candidate.2": "808fb9722360c5cbb9afd08b5a0a89b4e3be53c8",
              "v0.5.8-beta.2-candidate.3": "c249b71e3f96576c4b6551bd671bee24ae3ae55b"}
     frozen_source = None
-    build = "305"
+    build = "306"
     engine = "e398eb352b9396ae02e86557a9edd191d51065e9"
     jni_totals = (119, 64)
     preflight_mode = "beta058-2-candidate-preflight"

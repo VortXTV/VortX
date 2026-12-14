@@ -138,6 +138,10 @@ enum VortxSyncSignpost {
     /// value type, marked as the SyncConvert interval. Nil when the file has no such carrier.
     static func carrier<Value: Decodable>(_ value: Any?, as type: Value.Type) throws -> Value? {
         guard let value else { return nil }
+        // JSONSerialization can raise an Objective-C exception for a top-level scalar.
+        guard value is [String: Any] || value is [Any] else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid account carrier"))
+        }
         return try interval("SyncConvert") { () throws -> Value in
             try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: value))
         }

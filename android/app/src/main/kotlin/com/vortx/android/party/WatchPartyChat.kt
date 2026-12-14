@@ -7,6 +7,55 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import org.json.JSONObject
 
+/** The optional label is part of the existing encrypted v1 text, never identity or room authority. */
+internal object WatchPartyNickname {
+    private val characters = Regex("""[\p{L}\p{Nd}][\p{L}\p{Nd}\p{M} _-]*""")
+    private val digits = Regex("""\p{Nd}{7}""")
+    private val reserved = listOf("You", "Host", "Guest", "Member", "Party member", "System", "Admin", "Moderator", "VortX")
+
+    fun canonical(raw: String): String? {
+        val value = Normalizer.normalize(raw, Normalizer.Form.NFKC).trim()
+        return value.takeIf {
+            it.codePointCount(0, it.length) in 1..20 && it.toByteArray().size <= 48 &&
+                characters.matches(it) && !digits.containsMatchIn(it) &&
+                reserved.none { role -> role.equals(value, ignoreCase = true) }
+        }
+    }
+
+    // Two three-byte brackets and one ASCII space are included in the 240-byte plaintext.
+    fun bodyLimit(name: String?) = if (name == null) 240 else 240 - 7 - name.toByteArray().size
+
+    fun tooLong(name: String?, body: String) = body.length > 240 || body.toByteArray().size > bodyLimit(name)
+
+    fun message(name: String?, body: String): String? {
+        if (tooLong(name, body) || body.isBlank()) return null
+        if (name == null) return body
+        if (canonical(name) != name) return null
+        return "【$name】 $body"
+    }
+
+    fun label(text: String, mine: Boolean): String {
+        val role = if (mine) "You" else "Member"
+        if (text.startsWith("【")) {
+            val end = text.indexOf("】 ")
+            if (end > 1) {
+                val name = text.substring(1, end)
+                val body = text.substring(end + 2)
+                if (message(name, body) == text) {
+                    // Isolate directionality for display only. Never derive the role from the name.
+                    return "$role · \u2068$name\u2069 — \u2068$body\u2069"
+                }
+            }
+        }
+        return "$role · $text"
+    }
+}
+
+internal fun WatchPartyOwnerStamp.allowsChatText(text: String): Boolean {
+    val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC)
+    return !normalized.contains(accountId, ignoreCase = true) && !normalized.contains(profileId, ignoreCase = true)
+}
+
 /** An opaque room key is already shared through the invite. No account key participates. */
 internal object WatchPartyChatWire {
     private val privateText = Regex("""[A-Za-z0-9_-]{22,}|[0-9]{7,}|[\p{L}\p{N}][.。][\p{L}\p{N}]""")
@@ -168,18 +217,16 @@ internal class WatchPartyChat(
         if (enabled && mode == Mode.OFF || !enabled && (mode == Mode.ON || mode == Mode.ENABLING)) request(enabled)
     }
 
-    private fun anonymous(text: String): Boolean {
-        val normalized = Normalizer.normalize(text, Normalizer.Form.NFKC)
-        return !normalized.contains(owner.accountId, ignoreCase = true) &&
-            !normalized.contains(owner.profileId, ignoreCase = true)
-    }
+    private fun anonymous(text: String) = owner.allowsChatText(text)
 
-    fun write(expected: Any, text: String): Boolean {
+    fun write(expected: Any, text: String, nickname: String? = null): Boolean {
         update()
         if (retired || expected !== ticket || device != Device.PHONE || mode != Mode.ON || sent == MAX_SAFE_INTEGER ||
-            sent > 0 && now() - lastSent < 2_000 || text.length > 240 || !anonymous(text)) return false
+            sent > 0 && now() - lastSent < 2_000) return false
+        val message = WatchPartyNickname.message(nickname, text) ?: return false
+        if (!anonymous(message)) return false
         val seq = sent + 1
-        val box = try { WatchPartyChatWire.seal(text, key, room, sender, seq) } catch (_: Exception) { return false }
+        val box = try { WatchPartyChatWire.seal(message, key, room, sender, seq) } catch (_: Exception) { return false }
         update()
         if (retired || ticket !== expected || device != Device.PHONE || mode != Mode.ON) return false
         sent = seq

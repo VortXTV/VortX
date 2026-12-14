@@ -10,6 +10,23 @@ struct MainThreadHangPolicy {
     /// One line per interval at most. A sustained stall storm would otherwise flood the 512 KiB log.
     static let minimumLogInterval: TimeInterval = 10
 
+    /// Distinguish time spent waiting for UIKit to deliver a remote press
+    /// from work in the synchronous handler. No key, title or absolute time
+    /// leaves the catcher. This does not measure the subsequent frame.
+    struct RemoteInput {
+        private var lastReport: TimeInterval?
+
+        mutating func observe(pressed: TimeInterval, received: TimeInterval, finished: TimeInterval) -> String? {
+            guard pressed > 0, received >= pressed, finished >= received,
+                  finished - pressed >= threshold, finished - pressed < 60,
+                  lastReport.map({ finished - $0 >= minimumLogInterval }) ?? true else { return nil }
+            lastReport = finished
+            let delivery = Int(((received - pressed) * 1_000).rounded())
+            let handler = Int(((finished - received) * 1_000).rounded())
+            return "remote input deliveryMs=\(delivery) handlerMs=\(handler)"
+        }
+    }
+
     /// Run-loop activities, as the watchdog's observers see them.
     enum Activity: Sendable {
         case entry, sources, commitStart, sleep, wake, exit

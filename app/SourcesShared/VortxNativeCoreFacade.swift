@@ -252,6 +252,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     // mutations like any transition, but it is not a new owner: metadata navigation stays admitted
     // because its projection is already fenced by account, profile and registry generation.
     private var pendingSyncMerges = 0
+    #if os(tvOS)
+    // A single waiter for the Home screen. It carries no artwork, playback data
+    // or write authority. A newer observation supersedes the same pending refresh.
+    private var topShelfAfterSync: (@MainActor @Sendable () -> Void)?
+    // A committed merge may have changed a PIN or Kids flag without changing
+    // the owner. Wait until ProfileStore has projected that exact revision.
+    private var pendingShelfProjection: UUID?
+    #endif
     private var pendingOwnerTransitions: Int { pendingProfileTransitions - pendingSyncMerges }
     private var accountEpoch = UUID()
     private var watchlistProfileGeneration = UUID()
@@ -810,9 +818,44 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     }
     private func fail(_ code: String) -> Bool { lock.lock(); failure = code; lock.unlock(); return false }
     /// Called under the facade lock in the same critical section that releases the transition.
+    #if os(tvOS)
+    var topShelfProjection: UUID? { lock.withLock { pendingShelfProjection } }
+
+    func didApplyShelfProjection(_ revision: UUID?) {
+        lock.withLock {
+            guard let revision, revision == pendingShelfProjection else { return }
+            pendingShelfProjection = nil
+            deliverShelfRefreshIfReady()
+        }
+    }
+
+    // Called while the facade lock is held. Always re-enter through the main
+    // queue so no writer or profile-store code runs under the lock.
+    private func deliverShelfRefreshIfReady() {
+        guard pendingSyncMerges == 0, pendingShelfProjection == nil,
+              let refresh = topShelfAfterSync else { return }
+        topShelfAfterSync = nil
+        DispatchQueue.main.async(execute: refresh)
+    }
+
+    func whenTopShelfSyncSettles(profileID: UUID, account: UUID,
+                                 refresh: @escaping @MainActor @Sendable () -> Void) -> Bool {
+        lock.withLock {
+            guard !closed, !checkpointReopenRequired, pendingOwnerTransitions == 0,
+                  pendingSyncMerges > 0 || pendingShelfProjection != nil, accountEpoch == account,
+                  values["native_state"]?["activeProfileId"] == .string(profileID.uuidString) else { return false }
+            topShelfAfterSync = refresh
+            return true
+        }
+    }
+    #endif
+
     private func releaseSyncMerge(_ syncMerge: Bool) {
         guard syncMerge else { return }
         pendingSyncMerges -= 1
+        #if os(tvOS)
+        deliverShelfRefreshIfReady()
+        #endif
         VXProbe.log("engine", "sync merge released pendingTransitions=\(pendingProfileTransitions) syncMerges=\(pendingSyncMerges)")
     }
     private func string(_ value: VortxJSON?) -> String? { if case .string(let text) = value { return text }; return nil }
@@ -1077,6 +1120,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                     // ownership. Their identity transition still requires one fenced ctx event.
                     if identityChanged { changedFields.insert("ctx") }
                     fields.forEach { self.values[$0.key] = $0.value }
+                    #if os(tvOS)
+                    if syncMerge { self.pendingShelfProjection = UUID() }
+                    #endif
                     let changed = changedFields.sorted()
                     return (fields, changed, changed.isEmpty ? nil : self.makeChangeReceipt(changed))
                 }
@@ -2153,7 +2199,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         let records = state["nativeSync"]?["libraries"]?[active]?["records"]
         return saved + VortxNativePreviouslyWatched.titles(playback: playback, excluding: savedIDs) { type, id in
-            try? records?[type + ":" + id]?["removedAt"]?.decode(UInt64.self)
+            records?[type + ":" + id]?["removedAt"]?.projectedUInt64
         }.map { libraryRow(id: $0.id, type: $0.type, name: $0.name, poster: $0.poster, previouslyWatched: true, resume: resumeByID[$0.id], formatter: formatter) }
     }
     /// `previouslyWatched` marks a watched-only row: listed in the Library, but not saved membership, so Detail
@@ -2193,8 +2239,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         if let requestedType, !availableTypes.contains(requestedType) { availableTypes.append(requestedType); availableTypes.sort() }
         var rows = all.enumerated().map { (index: $0.offset, row: $0.element) }
         if let requestedType { rows.removeAll { string($0.row["type"]) != requestedType } }
-        func watched(_ row: VortxJSON) -> Bool { (try? row["state"]?["flaggedWatched"]?.decode(UInt64.self)) ?? 0 > 0 }
-        func count(_ row: VortxJSON) -> UInt64 { (try? row["state"]?["timesWatched"]?.decode(UInt64.self)) ?? 0 }
+        func watched(_ row: VortxJSON) -> Bool { row["state"]?["flaggedWatched"]?.projectedUInt64 ?? 0 > 0 }
+        func count(_ row: VortxJSON) -> UInt64 { row["state"]?["timesWatched"]?.projectedUInt64 ?? 0 }
         switch sort {
         case "name": rows.sort { let left = string($0.row["name"]) ?? ""; let right = string($1.row["name"]) ?? ""; return left == right ? $0.index < $1.index : left.localizedCaseInsensitiveCompare(right) == .orderedAscending }
         case "namereverse": rows.sort { let left = string($0.row["name"]) ?? ""; let right = string($1.row["name"]) ?? ""; return left == right ? $0.index < $1.index : left.localizedCaseInsensitiveCompare(right) == .orderedDescending }
@@ -2261,13 +2307,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         return .object(fields)
     }
     private func isoTimestamp(_ value: VortxJSON?, formatter: ISO8601DateFormatter) -> VortxJSON {
-        guard let seconds = try? value?.decode(UInt64.self), seconds <= 253_402_300_799 else { return .null }
+        guard let seconds = value?.projectedUInt64, seconds <= 253_402_300_799 else { return .null }
         return .string(formatter.string(from: Date(timeIntervalSince1970: Double(seconds))))
     }
     private func playbackRow(_ row: VortxJSON, formatter: ISO8601DateFormatter) -> VortxJSON? {
         guard let id = string(row["metaId"]), let type = string(row["type"]), !type.isEmpty,
-              let offset = try? row["offsetMs"]?.decode(UInt64.self), let duration = try? row["durationMs"]?.decode(UInt64.self),
-              let count = try? row["timesWatched"]?.decode(UInt64.self), case .bool(let watched) = row["watched"] else { return nil }
+              let offset = row["offsetMs"]?.projectedUInt64, let duration = row["durationMs"]?.projectedUInt64,
+              let count = row["timesWatched"]?.projectedUInt64, case .bool(let watched) = row["watched"] else { return nil }
         return .object(["_id": .string(id), "type": .string(type), "name": row["name"] ?? .string(id), "poster": row["poster"] ?? .null,
                         "state": .object(["timeOffset": .unsigned(offset), "duration": .unsigned(duration),
                                           "video_id": row["videoId"] ?? .null, "lastWatched": isoTimestamp(row["updatedAt"], formatter: formatter),

@@ -254,6 +254,11 @@ struct RootView: View {
         /// Select on an ambient Continue Watching slide: the title page, playing as Library Play does.
         case ambientResume(AmbientResumeRoute)
 
+        var partyPage: WatchPartyPage? {
+            guard case let .deepLink(target, _) = self else { return nil }
+            return .tv(target.parkedAt)
+        }
+
         var id: ShellCoverID {
             switch self {
             case .deepLink(let target, let action): return .deepLink(type: target.type, id: target.id, action: action)
@@ -296,38 +301,41 @@ struct RootView: View {
                 // Hung on the shell child rather than on the ZStack because the profile picker's cover is
                 // already on the ZStack, and two presentation modifiers on ONE view do not both present.
                 .fullScreenCover(item: shellCoverBinding, onDismiss: acknowledgeShellCover) { cover in
-                    switch cover {
-                    case .deepLink(let target, let action):
-                        // A link never plays a title by itself: the page opens as any title page does, on the
-                        // episode and time a shared link names with Watch focused, and only a link presented as a
-                        // trailer hands it the one claim that lets it run its trailer.
-                        NavigationStack {
-                            DetailView(type: target.type, id: target.id,
-                                       initialResumeSeconds: target.startSeconds.map(Double.init),
-                                       linkEpisode: target.episode,
-                                       shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
-                        }
-                    case .queueDetail(let route):
-                        NavigationStack {
-                            DetailView(type: route.entry.candidate.type,
-                                       id: route.entry.candidate.contentID,
-                                       autoPlayOnAppear: true,
-                                       randomPlayIntent: route.intent,
-                                       playbackQueueToken: route.token,
-                                       initialVideoID: route.entry.candidate.videoIDHint)
-                                .safeAreaInset(edge: .top) { PlaybackTitleQueueRouteActions(routeID: route.id) }
-                        }
-                    case .queueEditor:
-                        PlaybackTitleQueueEditor()
-                    case .ambientResume(let route):
-                        NavigationStack {
-                            DetailView(type: route.type, id: route.contentID,
-                                       autoPlayOnAppear: true,
-                                       randomPlayIntent: route.intent,
-                                       initialResumeSeconds: route.resumeSeconds,
-                                       initialVideoID: route.videoID)
+                    Group {
+                        switch cover {
+                        case .deepLink(let target, let action):
+                            // A link never plays a title by itself: the page opens as any title page does, on the
+                            // episode and time a shared link names with Watch focused, and only a link presented as a
+                            // trailer hands it the one claim that lets it run its trailer.
+                            NavigationStack {
+                                DetailView(type: target.type, id: target.id,
+                                           initialResumeSeconds: target.startSeconds.map(Double.init),
+                                           linkEpisode: target.episode,
+                                           shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
+                            }
+                        case .queueDetail(let route):
+                            NavigationStack {
+                                DetailView(type: route.entry.candidate.type,
+                                           id: route.entry.candidate.contentID,
+                                           autoPlayOnAppear: true,
+                                           randomPlayIntent: route.intent,
+                                           playbackQueueToken: route.token,
+                                           initialVideoID: route.entry.candidate.videoIDHint)
+                                    .safeAreaInset(edge: .top) { PlaybackTitleQueueRouteActions(routeID: route.id) }
+                            }
+                        case .queueEditor:
+                            PlaybackTitleQueueEditor()
+                        case .ambientResume(let route):
+                            NavigationStack {
+                                DetailView(type: route.type, id: route.contentID,
+                                           autoPlayOnAppear: true,
+                                           randomPlayIntent: route.intent,
+                                           initialResumeSeconds: route.resumeSeconds,
+                                           initialVideoID: route.videoID)
+                            }
                         }
                     }
+                    .environment(\.watchPartyPage, cover.partyPage)
                 }
             if let req = presenter.request {
                 // #76: AVPlayer is now FIRST-CLASS under the full TVPlayerView chrome. Every request goes to
@@ -380,6 +388,7 @@ struct RootView: View {
         .fullScreenCover(isPresented: pickerPresented) {
             ProfilePickerView(authentication: profileAuthentication, pickerPresentation: profiles.pickerPresentation())
         }
+        .modifier(WatchPartyLifetime())
         .modifier(ProfilePickerRecoveryOffer(profiles: profiles, canPresent: presenter.request == nil && presentedShellCover == nil))
         .onAppear {
             syncShellCover()
@@ -688,7 +697,7 @@ struct RootTabView: View {
     let launchReady: Bool
 
     @Environment(\.scenePhase) private var scenePhase
-    @GlassEligibility private var glassEnabled
+    @GlassDeviceTier private var tabBarTier
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var updates = UpdateChecker.shared
@@ -698,6 +707,10 @@ struct RootTabView: View {
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
     @State private var selection = 0
+    @State private var homePartyActivation = UUID()
+    @ObservedObject private var partyLobby = WatchPartyLobby.shared
+    private var showsPartyTab: Bool { launchReady && partyLobby.eligible }
+
     // Per-tab identity token. Each tab owns its own NavigationStack whose pushed pages persist
     // while the tab stays alive (tvOS keeps tabs mounted). Bumping the token of the tab you LEAVE
     // changes that tab's view identity, so the next time you open it SwiftUI rebuilds it fresh at
@@ -752,6 +765,7 @@ struct RootTabView: View {
         case 4: return "Search"
         case 5: return "Settings"
         case 6: return "Live"
+        case 7: return "Watch Party"
         default: return "tab\(tag)"
         }
     }
@@ -776,9 +790,10 @@ struct RootTabView: View {
     /// Only the selected tab, and none while the player covers the shell, follows engine events live.
     private func engineVisible(_ tag: Int) -> Bool { selection == tag && presenter.request == nil }
 
-    var body: some View {
+    private var browsingTabs: some View {
         TabView(selection: selectionBinding) {
             HomeView(isActive: selection == 0).id(resetTokens[0])
+                .environment(\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)
                 .environment(\.engineObservationActive, engineVisible(0))
                 .tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
             // Discover / Live / Library / Search are the hideable tabs (#117): each drops out of the
@@ -813,20 +828,38 @@ struct RootTabView: View {
             SettingsView().id(resetTokens[5])
                 .environment(\.engineObservationActive, engineVisible(5))
                 .tabItem { Label("Settings", systemImage: "gearshape.fill") }.tag(5)
-        }
-        .tint(theme.accent)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if launchReady, presenter.request == nil {
-                NativeWatchedMigrationNotice()
+            if showsPartyTab {
+                ZStack {
+                    if engineVisible(7) {
+                        TVWatchPartyTab { selection = 0 }
+                    } else {
+                        Color.clear
+                    }
+                }
+                .tabItem { Label("Watch Party", systemImage: "person.2.fill") }.tag(7)
             }
         }
-        // Offline chip (#120): a quiet bottom capsule while the device has no network path. Pure
-        // signal (never focusable, never navigates); it clears on its own when connectivity returns,
-        // and online tabs stay reachable for cached browsing.
-        // STRUCTURE-DEPENDENT: the chip hides with the shell only because it lives INSIDE
-        // RootTabView, which RootView wraps in the shell-opacity gate (shellVisible); hoisting it to
-        // RootView's ZStack would strand a visible chip over the profile picker / player.
-        .overlay(alignment: .bottom) { offlineBanner }
+        .tint(theme.accent)
+    }
+
+    var body: some View {
+        // A TabView inset can cover the focused poster's caption on tvOS. Measure the
+        // entire tab above the notices so Home retains its full scrolling viewport.
+        VStack(spacing: 0) {
+            browsingTabs
+            offlineBanner
+            if launchReady, presenter.request == nil {
+                VStack(spacing: 0) {
+                    NativeWatchedMigrationNotice()
+                    // The room tab reviews invites itself. Other tabs retain one invisible presenter.
+                    if selection != 7 {
+                        WatchPartyEntry(activation: homePartyActivation)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Theme.Palette.canvas)
+            }
+        }
         .animation(.easeOut(duration: 0.25), value: connectivity.isOffline)
         // Offline-at-LAUNCH routing (#120): the monitor's FIRST verdict (and only that one) may move
         // the initial selection off Home to the Library tab, where the Downloads section
@@ -891,6 +924,10 @@ struct RootTabView: View {
             VXProbe.event("nav", "tab \(name)")
         }
         .onChange(of: launchReady) { _, _ in presentUpdateIfReady() }
+        .onChange(of: showsPartyTab) { _, visible in
+            if !visible, selection == 7 { selection = 0 }
+            applyTabBarAccent()
+        }
         .onChange(of: updates.available?.key) { _, _ in presentUpdateIfReady() }
         // A tvOS shell commonly stays mounted across background/foreground, so onAppear cannot be the only
         // automatic check trigger. The checker applies the hourly and single-flight gates itself.
@@ -927,7 +964,7 @@ struct RootTabView: View {
         // The mounted native bar does not rebuild with SwiftUI material changes. Refresh only its
         // appearance when glass, Performance Auto or system transparency changes effective eligibility.
         // This does not change selection/reset tokens or capture account/profile/theme preferences.
-        .onChange(of: glassEnabled) { _, _ in applyTabBarAccent() }
+        .onChange(of: tabBarTier) { _, _ in applyTabBarAccent() }
         // The active profile owns the theme: mirror Settings changes into it so they survive a switch.
         .onChange(of: theme.accentID) { applyTabBarAccent(); ProfileStore.shared.captureTheme() }
         .onChange(of: theme.oled) { applyTabBarAccent(); ProfileStore.shared.captureTheme() }
@@ -1014,38 +1051,32 @@ struct RootTabView: View {
     }
 
     private func applyTabBarAccent() {
-        // One observation drives both the background and every live bar's shadow in this pass.
-        let useGlass = glassEnabled
+        let tier = tabBarTier
         let item = UITabBarItemAppearance()
-        item.normal.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.textSecondary)]
-        item.normal.iconColor = UIColor(Theme.Palette.textSecondary)
+        let normalInk = tier == .liquid ? UIColor.white : UIColor(Theme.Palette.textSecondary)
+        item.normal.titleTextAttributes = [.foregroundColor: normalInk]
+        item.normal.iconColor = normalInk
         item.selected.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
         item.selected.iconColor = UIColor(Theme.Palette.onAccent)
         item.focused.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
         item.focused.iconColor = UIColor(Theme.Palette.onAccent)
         let appearance = UITabBarAppearance()
-        // Warm liquid-glass top nav (redesign Phase A): keep the system's blurred bar and give it the REAL
-        // VortX glass treatment, so the tvOS top nav reads as VortX glass and matches the Mac / iOS chrome.
-        // When glass is ineligible, stand down to an opaque warm surface for legibility. RE-SKIN ONLY: this
-        // changes the bar's BACKGROUND appearance; the native TabView, its focus engine, tab tags/order, and
-        // the ember selection indicator below are all untouched.
-        //
-        // This used to be `backgroundColor = fillUIColor(barFillAlpha)`, which was a colour WASH and nothing
-        // else: no top highlight, no shadow, and no visible surface either. The wash painted the bar with the
-        // fixed near-black SCRIM tone, but this bar floats over the app's OWN dark chrome, so the scrim
-        // dragged it toward the canvas it was already sitting on instead of raising it. Measured on Apple TV
-        // 4K: the bar rendered at a 1.002:1 contrast ratio against the canvas, i.e. the app's highest chrome
-        // was invisible, while an inline settings card behind it read at 1.102:1. The bar now takes the `.lift`
-        // tone AND its 1px lit top edge via `tabBarBackgroundImage()` (drawn, because a native bar cannot host
-        // a SwiftUI material), over the system blur that `configureWithDefaultBackground` supplies, so content
-        // scrolling behind the bar is still sampled. The drop shadow is applied per-bar in `retintTabBars`,
-        // where the real `UITabBar` layer is in hand.
-        if !useGlass {
+        // tvOS 26 draws glass underneath UITabBarAppearance. Even the default UIKit
+        // background adds a second dark material over the floating tab bar.
+        switch tier {
+        case .liquid:
+            appearance.backgroundColor = nil
+            appearance.backgroundEffect = nil
+            appearance.backgroundImage = nil
+        case .frost:
+            appearance.configureWithDefaultBackground()
+            appearance.backgroundEffect = UIBlurEffect(style: .dark)
+        case .tint:
+            appearance.configureWithTransparentBackground()
+            appearance.backgroundColor = UIColor(VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim))
+        case .solid:
             appearance.configureWithOpaqueBackground()
             appearance.backgroundColor = UIColor(Theme.Palette.surface1)
-        } else {
-            appearance.configureWithDefaultBackground()
-            appearance.backgroundImage = VortXGlass.tabBarBackgroundImage()
         }
         appearance.selectionIndicatorTintColor = UIColor(Theme.Palette.accent)
         appearance.inlineLayoutAppearance = item
@@ -1055,46 +1086,33 @@ struct RootTabView: View {
         UITabBar.appearance().scrollEdgeAppearance = appearance
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             for window in scene.windows {
-                retintTabBars(under: window.rootViewController, with: appearance, glassEnabled: useGlass)
+                retintTabBars(under: window.rootViewController, with: appearance, tier: tier)
             }
         }
     }
 
     private func retintTabBars(under controller: UIViewController?, with appearance: UITabBarAppearance,
-                               glassEnabled: Bool) {
+                               tier: VortXGlassTier) {
         guard let controller else { return }
         if let tabs = controller as? UITabBarController {
             tabs.tabBar.standardAppearance = appearance
             tabs.tabBar.scrollEdgeAppearance = appearance
-            applyTabBarShadow(to: tabs.tabBar, glassEnabled: glassEnabled)
+            applyTabBarShadow(to: tabs.tabBar, tier: tier)
             tabs.tabBar.setNeedsLayout()
         }
-        controller.children.forEach { retintTabBars(under: $0, with: appearance, glassEnabled: glassEnabled) }
-        retintTabBars(under: controller.presentedViewController, with: appearance, glassEnabled: glassEnabled)
+        controller.children.forEach { retintTabBars(under: $0, with: appearance, tier: tier) }
+        retintTabBars(under: controller.presentedViewController, with: appearance, tier: tier)
     }
 
-    /// Float the tvOS tab bar on the SAME drop shadow every other VortX glass surface casts.
-    ///
-    /// `UITabBarAppearance` has no drop-shadow knob at all (`shadowColor` / `shadowImage` are the 1px
-    /// separator line, not an elevation shadow), which is why the bar had none: a `UIBarAppearance` simply
-    /// cannot express one. The real `UITabBar` view is reachable here though, so the shadow goes on its
-    /// layer, reading its geometry straight from `VortXGlass.Shadow.bar` (the token the SwiftUI floating bar
-    /// / nav pill already uses) so the two stay in lockstep from ONE definition rather than drifting apart.
-    ///
-    /// `shadowPath` is deliberately left nil: Core Animation then derives the shadow from the layer's
-    /// composited alpha, which means it follows the bar's actual ROUNDED floating platter instead of the
-    /// square bounds a hand-built path would give. One bar, once per appearance pass, so the cost of the
-    /// alpha-derived shadow is irrelevant here. Skipped whenever glass is ineligible, where the bar stands down
-    /// to a flat opaque surface and a float shadow would be off-message.
-    private func applyTabBarShadow(to tabBar: UITabBar, glassEnabled: Bool) {
-        guard glassEnabled else {
+    /// Keep the system glass clear and give the floating menu a light shadow underneath.
+    private func applyTabBarShadow(to tabBar: UITabBar, tier: VortXGlassTier) {
+        guard tier != .solid else {
             tabBar.layer.shadowOpacity = 0
             return
         }
-        let shadow = VortXGlass.Shadow.bar
+        let shadow = tier == .liquid ? VortXGlass.Shadow.pill : VortXGlass.Shadow.bar
         tabBar.layer.shadowColor = UIColor(shadow.color).cgColor
-        // The alpha is already carried by the token's colour, so the layer's own opacity stays at full.
-        tabBar.layer.shadowOpacity = 1
+        tabBar.layer.shadowOpacity = tier == .liquid ? 0.45 : 1
         tabBar.layer.shadowRadius = shadow.radius
         tabBar.layer.shadowOffset = CGSize(width: shadow.x, height: shadow.y)
         tabBar.clipsToBounds = false
@@ -1150,5 +1168,42 @@ enum TabBarHealer {
             if let tabs = firstTabBarController(under: child) { return tabs }
         }
         return firstTabBarController(under: controller.presentedViewController)
+    }
+}
+
+/// A normal tab keeps remote navigation available while the lobby outlives the panel.
+private struct TVWatchPartyTab: View {
+    let onClose: () -> Void
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var lobby = WatchPartyLobby.shared
+    @State private var room: WatchPartyPanelModel?
+    @State private var mounted = false
+
+    var body: some View {
+        // tvOS can insert and remove a cached tab in one pass. Only a tab that
+        // survives that pass may claim the room and start an invitation review.
+        let ready = mounted && phase == .active
+        ZStack {
+            if let room, room === lobby.model {
+                TVWatchPartyRoomPresentation(model: room, onClose: onClose)
+            } else {
+                ProgressView("Checking Watch Party…")
+            }
+        }
+        .onAppear { mounted = true }
+        .task(id: ready) {
+            guard ready, !Task.isCancelled else { return }
+            guard let current = lobby.open() else { onClose(); return }
+            room = current
+        }
+        .onChange(of: lobby.model.map(ObjectIdentifier.init)) { _, _ in
+            if let room, room !== lobby.model { onClose() }
+        }
+        .onDisappear {
+            mounted = false
+            let previous = room
+            room = nil
+            previous?.closePanel()
+        }
     }
 }

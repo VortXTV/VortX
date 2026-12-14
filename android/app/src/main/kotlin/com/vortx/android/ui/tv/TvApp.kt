@@ -455,6 +455,9 @@ fun TvApp(
         val debridCredentialRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
         val sourceSettingsRevision by SourceSettingsRevision.observe(appContext).collectAsStateWithLifecycle()
         val detailSourceEpoch = "$debridOwnerEpoch:$debridCredentialRevision:$sourceSettingsRevision"
+        val partyRoom = com.vortx.android.party.rememberWatchPartyRoom(
+            syncManager, repo, television = true, detail, playing != null, playingMeta, detailSourceEpoch,
+        ) { item -> openDetail(item) }
         val detailVmOwner = rememberReplacingViewModelStoreOwner(
             detail?.let {
                 "$detailGeneration:${it.type}:${it.id}:${detailEpisodeRouteKey(it.preferredEpisode)}:$detailSourceEpoch:${it.continueWatchingAdmission?.let(System::identityHashCode)}"
@@ -781,6 +784,8 @@ fun TvApp(
             val queueMount = remember(playable) { pendingQueuePlay?.takeIf { pendingQueueAccepted && it.ownsMount(playable) } }
             DisposableEffect(queueMount) { onDispose { queueMount?.retireMount() } }
             PlayerScreen(
+                watchPartyRoom = partyRoom,
+                partySource = { playerVm?.partyAcceptedSource(it) },
                 playable = playable,
                 onDownloadedNaturalEnd = downloadedEnd@{ ended, admission ->
                     fun isCurrent() = admission.isCurrent() && ended === playable && playing === playable &&
@@ -976,7 +981,12 @@ fun TvApp(
                     ManualSourcePickOverlay(
                         sources = playerVm.manualSourceOptions(),
                         resolving = retryPlayback is Playback.Resolving,
-                        onPick = { if (ownsReplacement()) playerVm.play(it) },
+                        onPick = {
+                            if (ownsReplacement()) {
+                                partyRoom?.markManual(playerVm.selectedEpisodeId.value ?: playerVm.routeId)
+                                playerVm.play(it)
+                            }
+                        },
                         onRefind = {
                             if (ownsReplacement()) {
                                 playerVm.refreshSources()
@@ -1076,6 +1086,7 @@ fun TvApp(
                     }
                     TvDetailScreen(
                         viewModel = detailVm,
+                        partyRoom = partyRoom,
                         title = current.name,
                         onBack = {
                             detailVm.abandonPlaybackRoute()
@@ -1259,6 +1270,7 @@ fun TvApp(
                     onResume = ::openAmbientResume,
                 ) {
                     TvShell(
+                        partyRoom = partyRoom,
                         onLiveItem = ::openLiveItem,
                         onOpenProfilePickerTools = if (shellDestination == TvDestination.SETTINGS)
                             pickerRestoreStatusEntryAction(syncManager, pickerToolsModel.controller.restoreAvailable,

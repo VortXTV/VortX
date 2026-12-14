@@ -16,6 +16,13 @@ final class VortXLinkInbox: ObservableObject {
     }
 
     @Published private(set) var parked: Parked?
+    private(set) var revokedPartyPage: UUID?
+
+    func revokeParty(_ link: Parked) {
+        guard parked == link else { return }
+        revokedPartyPage = link.id
+        clear(link)
+    }
 
     /// Parks `url` when it is a VortX link and reports whether it was one; anything else is left alone. The log names
     /// what the link carries and never the title: a link says what a viewer chose.
@@ -69,6 +76,7 @@ struct iOSDeepLinkHost: ViewModifier {
                     iOSDetailView(id: parked.link.id, type: parked.link.type, title: "",
                                   initialResumeSeconds: parked.link.startSeconds.map(Double.init),
                                   linkEpisode: parked.link.episode)
+                        .environment(\.watchPartyPage, .apple(parked.id))
                 }
                 .interactiveDismissDisabled(gate.playerActive)
                 .onAppear { sheet.didAppear(parked.id) }
@@ -100,7 +108,10 @@ struct iOSDeepLinkHost: ViewModifier {
 
     /// Looks at the parked link with what the shell knows now, and moves the sheet toward the answer.
     private func synchronize() {
-        guard let parked = inbox.parked else { return }
+        guard let parked = inbox.parked else {
+            if !gate.playerActive, let id = inbox.revokedPartyPage, sheet.presented?.id == id { show(nil) }
+            return
+        }
         let outcome = VortXLinkAdmission.decide(pickerOwed: pickerOwed, needsPicker: profiles.needsPicker,
                                                 playerActive: gate.playerActive,
                                                 queueBusy: queue.route != nil || queue.editorID != nil,

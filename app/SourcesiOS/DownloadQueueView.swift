@@ -82,7 +82,7 @@ struct DownloadQueueView: View {
                     NavigationLink(value: iOSLibraryView.LibraryRoute.readyDownloads(viewer)) {
                         Label("Ready to watch", systemImage: "play.circle")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChipButtonStyle(profileTinted: true))
                 }
                 concurrencyCard(active: downloading.count, queued: queued.count)
 

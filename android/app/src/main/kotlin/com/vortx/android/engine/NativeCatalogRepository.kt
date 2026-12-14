@@ -6,6 +6,7 @@ import com.vortx.android.mediaserver.MediaServerOriginal
 import com.vortx.android.mediaserver.MediaServerSelection
 import com.vortx.android.mediaserver.MediaServerRepository
 
+import com.vortx.android.party.partyMatch
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.usenet.AddonUsenetStore
 
@@ -301,12 +302,13 @@ internal class NativeCatalogRepository(
         val slot: String,
         val prepared: Boolean,
         val downloadOnly: Boolean,
+        val partyLookup: Boolean = false,
     ) : SourcePreparation {
         val addons = registry(read)
         // Debugger-only aggregate for this accepted source request. Never used to select a source.
         var streamRowCounts: NativeStreamRows.Counts? = null
         // Capture nullable scope before any provider suspension; never retarget an absent participant.
-        val indexerScope = if (downloadOnly) null else nzbSourceAggregator?.captureNativeScope(read.owner)
+        val indexerScope = if (downloadOnly || partyLookup) null else nzbSourceAggregator?.captureNativeScope(read.owner)
         private var poolAuthorization: com.vortx.android.singularity.SourceIndexAuthorization? = null
         private var poolCaptureAttempted = false
         override val sourcePublicationId: String = java.util.UUID.randomUUID().toString()
@@ -449,6 +451,31 @@ internal class NativeCatalogRepository(
     override fun openSourcePreparation(type: MediaType, id: String, episode: Episode): SourcePreparation? {
         if (type != MediaType.SERIES || episode.id.isBlank()) return null
         return sourceContext(type, id, episode.id, episode, prepared = true)
+    }
+
+    /** A read-only party search gets its own slot, no indexer, server or pool. Never expose the
+     * resolver or replace the foreground player’s bindings. Only return settled comparison hints. */
+    internal suspend fun partySourceHints(target: com.vortx.android.party.PartyTarget,
+        current: () -> Boolean): Map<String, Int> {
+        val session = session()
+        val read = session.read()
+        check(current() && !parental(read) && sessionProvider() === session)
+        val lookup = session.owned(read.owner) {
+            SourceContext(session, read, target.type, target.id, target.episode?.id, target.episode,
+                "prepared-streams-${java.util.UUID.randomUUID()}", prepared = true, downloadOnly = false,
+                partyLookup = true)
+        }
+        return try {
+            check(current())
+            val update = lookup.updates().first { it.terminal }
+            check(current() && lookup.isCurrent() && !update.timedOut && update.loaded == update.total)
+            kotlinx.coroutines.withContext(Dispatchers.Default) {
+                update.groups.asSequence().flatMap { it.streams.asSequence() }
+                    .mapNotNull { it.partyMatch(target.mediaId) }.groupingBy { it }.eachCount()
+            }
+        } finally {
+            lookup.close()
+        }
     }
 
     /** Direct add-on files only. Never gives a failed row ownership of the active player's sources. */
@@ -1335,7 +1362,7 @@ internal class NativeCatalogRepository(
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
         }
-        if (!context.downloadOnly) context.capturePoolOnce()
+        if (!context.downloadOnly && !context.partyLookup) context.capturePoolOnce()
         val session = context.session; val read = context.read; val addons = context.addons
         val type = context.type; val id = context.id; val episodeId = context.episodeId
         val indexerScope = context.indexerScope
@@ -1392,6 +1419,13 @@ internal class NativeCatalogRepository(
                 episodeId != null && identityDetail.videos.any { it.id == episodeId &&
                     (context.episode == null || it.season == context.episode.season && it.episode == context.episode.episode) }
             } else episodeId == null || episodeId == id
+            if (context.partyLookup && terminal && type == MediaType.SERIES) {
+                val rows = checkNotNull(currentDetail).videos
+                val episode = checkNotNull(context.episode)
+                check(rows.singleOrNull { it.id == episode.id }?.let {
+                    it.season == episode.season && it.episode == episode.episode && it.releasedDate?.isAfter(java.time.Instant.now()) != true
+                } == true && rows.count { it.season == episode.season && it.episode == episode.episode } == 1)
+            }
             if (!approved) {
                 if (terminal) error("Stream identity is not in approved metadata")
                 return@publishIfLatestReceipt StreamLoadUpdate(emptyList(), update.settled, update.total, false)
@@ -1445,7 +1479,7 @@ internal class NativeCatalogRepository(
                 check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) { "Native resources unavailable" }
             }
             val bound = synchronized(this) {
-                if (detail != null && !context.downloadOnly) detailCache[type to id] = read.owner to detail
+                if (detail != null && !context.downloadOnly && !context.partyLookup) detailCache[type to id] = read.owner to detail
                 if (!initializedBindings) {
                     if (!context.prepared) {
                         foregroundSources?.takeIf { it !== context }?.retirePool()

@@ -20,8 +20,23 @@ backup=pathlib.Path("app/SourcesShared/SettingsBackup.swift").read_text()
 assert "fileDomain(full, badgeOwnerPrefix: badgeOwnerPrefix)" in backup, "file export must include per-profile badge choices"
 settings=pathlib.Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
 nag=pathlib.Path("app/SourcesiOS/MoveSeedingNagView.swift").read_text()
-assert settings.count("backupDocument = try BackupDocument.settings()")==2
-assert "backupDocument = try BackupDocument.settings()" in nag
+# Settings has one backup section. The launch prompt keeps its own file export.
+assert "case .backup: return AnyView(styledSettingsSection(backupSection))" in settings
+root=pathlib.Path("app/SourcesiOS/iOSRootView.swift").read_text()
+sheet=root.split(".sheet(isPresented: $showSeedingNag,",1)[1].split(".sheet(",1)[0]
+assert "}) { MoveSeedingNagView() }" in sheet and "case .nag: nag" in nag
+assert "styledSettingsSection(seedingSection)" not in settings
+for host,section,label in [(settings, "var backupSection: some View", 'Label("Create Backup"'),
+                           (nag, "var nag: some View", 'Text("Export backup instead"')]:
+    view=" ".join(host.split())
+    action=view.split(section,1)[1].split(label,1)
+    assert len(action)==2, f"missing export control in {section}"
+    button=action[0].rsplit("Button {",1)
+    document="backupDocument = try BackupDocument.settings()"
+    assert view.count("backupDocument =")==1 and len(button)==2, section
+    assert document+" showBackupExporter = true" in button[1], section
+    assert button[1].count("} label: {")==1 and button[1].rstrip().endswith("} label: {"), section
+    assert ".fileExporter(isPresented: $showBackupExporter, document: backupDocument," in view, section
 assert "badgeImportViewer = profiles.sourceBadgeViewer" in settings
 assert "badgeImportViewer?.prefixIfCurrent(profiles.sourceBadgeViewer)" in settings
 assert "CredentialScopeRegistry.shared.isSameOwner" in settings
@@ -106,15 +121,19 @@ enum StreamRanking {
 }
 SWIFT
 check() {
-    /usr/bin/nice -n 15 xcrun --sdk "$1" swiftc -typecheck -swift-version 6 -strict-concurrency=complete \
-      -target "$2" -module-cache-path "$dir/mc" "$dir/UIStubs.swift" \
+    local sdk="$1" target="$2"
+    shift 2
+    /usr/bin/nice -n 15 xcrun --sdk "$sdk" swiftc "$@" -swift-version 6 -strict-concurrency=complete \
+      -target "$target" -module-cache-path "$dir/mc" "$dir/UIStubs.swift" \
       app/SourcesShared/FlowLayout.swift app/SourcesShared/FullscreenPlaybackGate.swift app/SourcesShared/ThemeManager.swift \
       app/SourcesShared/VisualEffects.swift app/SourcesShared/ReducedMotion.swift app/Sources/Player/PerformanceMode.swift \
       app/SourcesShared/Theme.swift app/SourcesShared/GlassStyle.swift app/SourcesShared/ChipButtonStyle.swift \
       app/SourcesShared/SourceBadgeRules.swift app/SourcesShared/SourceBadgeGlyphs.swift app/SourcesShared/SourceBadgeColours.swift \
       app/SourcesShared/SourceRowBadges.swift app/SourcesShared/SourceBadgeSettings.swift
-    echo "Apple source badge settings and chooser type-checked on $2"
+    echo "Apple source badge settings and chooser type-checked on $target"
 }
-check appletvos arm64-apple-tvos18.0
-check iphoneos arm64-apple-ios16.0
-check macosx arm64-apple-macos14.0
+check appletvos arm64-apple-tvos18.0 -typecheck
+check iphoneos arm64-apple-ios16.0 -typecheck
+check macosx arm64-apple-macos14.0 -typecheck
+check macosx "$(uname -m)-apple-macos14.0" -parse-as-library app/Tests/MacSourceLayoutTests.swift -o "$dir/mac-rows"
+"$dir/mac-rows"

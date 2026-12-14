@@ -9,6 +9,7 @@ enum SourceQuickFilterTests {
         try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: fields))
     }
     static func main() {
+        sourceResultWindows()
         let unlabelled = stream(["url": "https://example.invalid/plain", "name": "Unknown"])
         let advertisedCache = stream(["url": "https://example.invalid/cached", "name": "Cached ⚡"])
         let first = stream(["infoHash": "ABC", "name": "same", "behaviorHints": ["filename": "DV HEVC"]])
@@ -158,6 +159,41 @@ enum SourceQuickFilterTests {
         expect(!TVDetailSourceColumnFocusPolicy.sourceRowOwnsUpEscape(at: 3, groupsCount: 2, hasQuickFilters: true),
                "deeper source rows retain native Up")
         print("Source quick-filter production policy and focus tests PASS")
+    }
+
+    private static func sourceResultWindows() {
+        var window = SourceResultWindow()
+        let mixed: [(id: String, count: Int?)] = [("a", 112), ("b", 1_600), ("c", 2), ("d", nil)]
+        expect(window.takes(mixed, limit: 100) == [65, 33, 2, nil], "small and collapsed groups share the initial page")
+        window.showMore(id: "a", shown: 65, total: 112, step: 100)
+        expect(window.takes(mixed, limit: 100) == [112, 33, 2, nil], "all 112 results without moving a sibling")
+        window.showMore(id: "b", shown: 33, total: 1_600, step: 100)
+        expect(window.takes(mixed, limit: 100) == [112, 133, 2, nil], "only the tapped add-on gains another page")
+        expect(window.takes([("b", 1_600), ("a", 112), ("late", 500)], limit: 100) == [133, 112, 33],
+               "late arrivals and reorder retain each expanded floor")
+        expect(window.takes([("b", 6), ("a", nil)], limit: 100) == [6, nil], "respect filtered and collapsed counts")
+        expect(window.takes([("b", 1_600)], limit: 100) == [133], "one add-on never loses a requested page")
+        expect(SourceResultWindow().takes([("a", 112), ("b", 112)], limit: 100) == [50, 50], "a new window starts fresh")
+        let many = (0..<105).map { (String($0), Optional(400)) }
+        expect(window.takes(many, limit: 100).compactMap { $0 }.reduce(0, +) == 100, "initial row cap with more groups than rows")
+        window.showMore(id: "104", shown: 0, total: 400, step: 100)
+        expect(window.takes(many, limit: 100)[104] == 100, "a header beyond the first page can be opened")
+        window.showAcross([("a", 112, 112), ("b", 133, 1_600), ("late", 33, 500)], step: 100)
+        expect(window.takes([("a", 112), ("b", 1_600), ("late", 500)], limit: 100) == [112, 183, 83],
+               "shared button adds exactly one page of unshown results after targeted expansion")
+        struct SortedRow { let id: String; let rank: Int }
+        let mixedSort = ["a", "b", "c", "c", "a", "c", "b", "a"].enumerated().map {
+            SortedRow(id: $0.element, rank: $0.offset)
+        }
+        var sorted = SourceResultWindow()
+        sorted.showMore(id: "a", shown: 1, total: 3, step: 100)
+        let extra = sorted.sortedRows(mixedSort, limit: 2, id: \.id)
+        expect(extra.rows.map(\.rank) == [0, 1, 4, 7] && extra.counts == ["a": 3, "b": 1],
+               "TV preserves global order without expanding other add-ons")
+        sorted.showMore(id: "c", shown: 0, total: 3, step: 100)
+        expect(sorted.sortedRows(mixedSort, limit: 2, id: \.id).rows.map(\.rank) == [0, 1, 2, 3, 4, 5, 7],
+               "TV makes fully hidden groups reachable in global order")
+        print("PASS source windows for 112 results, late arrivals, filtering, targeted expansion and TV sorting")
     }
 
     /// Counts the search label reads, which happen only while a row's search words are built.

@@ -711,39 +711,31 @@ private struct PlayerControlButton: View {
 
     var body: some View {
         Button(action: action) {
+            #if os(iOS)
+            Image(systemName: icon)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .playerControlSurface(in: Circle(), active: active)
+                .contentShape(Rectangle())
+            #else
             HStack(spacing: 7) {
                 #if os(macOS)
                 Image(systemName: icon).font(.system(size: 17, weight: .semibold))
+                Text(title).font(.system(size: 16, weight: .medium))
                 #else
                 Image(systemName: icon).font(.system(size: 15, weight: .semibold))
-                #endif
-                // #135: force a single line + allow the font to shrink instead of wrapping mid-word
-                // ("Spee d", "Subti tles") on the narrower iOS control-row width; macOS/tvOS already
-                // fit at full size so minimumScaleFactor is a no-op there.
-                #if os(macOS)
-                Text(title)
-                    .font(.system(size: 16, weight: .medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-                #else
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                    #if !os(iOS)
-                    .minimumScaleFactor(0.75)
-                    #endif
+                Text(title).font(.subheadline.weight(.medium))
                 #endif
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
             .padding(.horizontal, 12).padding(.vertical, 7)
             .frame(minHeight: 44)
-            #if os(iOS)
-            .fixedSize(horizontal: true, vertical: false)
-            #endif
             .playerControlSurface(in: RoundedRectangle(cornerRadius: 11, style: .continuous), active: active)
+            #endif
         }
-        // A player toolbar button must not inherit AppKit's rounded-rectangle Button chrome around the
-        // label. Its own Capsule/RoundedRectangle is the complete visual and hit surface.
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 }
 
@@ -777,28 +769,70 @@ private struct PlayerTransportToolbar: View {
     let episodes: PlayerControlButton?
     let chapters: PlayerControlButton?
     let watchParty: PlayerControlButton?
+    let partyChat: PlayerControlButton?
     let grab: PlayerControlButton
     let sleep: PlayerControlButton
 
+    #if os(iOS)
+    // Size the row against the actual video pane, which can shrink when chat opens.
+    // Reserve a whole slot for More only if an action would otherwise be clipped.
+    static func inlineCount(width: CGFloat, count: Int) -> Int {
+        guard width.isFinite, width > 0, count > 0 else { return 0 }
+        if width >= CGFloat(count) * 50 - 6 { return count }
+        let slots = max(1, Int((width + 6) / 50))
+        return slots - 1
+    }
+
+    private var touchButtons: [PlayerControlButton] {
+        [watchParty, partyChat, subtitles, audio, speed, sources, episodes, quality, chapters].compactMap { $0 }
+    }
+    #endif
+
     var body: some View {
         #if os(iOS)
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if let watchParty { watchParty }
-                subtitles
-                if let audio { audio }
-                speed
-                if let sources { sources }
-                if let episodes { episodes }
-                if let quality { quality }
-                if let chapters { chapters }
+        GeometryReader { bounds in
+            let controls = touchButtons
+            let inline = Self.inlineCount(width: bounds.size.width, count: controls.count)
+            HStack(spacing: 6) {
+                ForEach(controls.prefix(inline), id: \.icon) { button in
+                    button
+                }
+                if inline < controls.count {
+                    Menu {
+                        ForEach(controls.dropFirst(inline), id: \.icon) { button in
+                            Button(action: button.action) { Label(button.title, systemImage: button.icon) }
+                        }
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 44, height: 44)
+                            .playerControlSurface(in: Circle())
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("More playback controls")
+                }
             }
+            .frame(maxWidth: .infinity)
         }
-        .accessibilityLabel("Playback controls")
-        .accessibilityHint("Scroll for more playback controls")
+        .frame(height: 44)
         #else
+        ViewThatFits(in: .horizontal) {
+            desktopButtons
+            ScrollView(.horizontal, showsIndicators: false) {
+                desktopButtons.fixedSize(horizontal: true, vertical: false)
+            }
+            .accessibilityLabel("Playback controls")
+            .accessibilityHint("Scroll for more playback controls")
+        }
+        #endif
+    }
+
+    #if !os(iOS)
+    private var desktopButtons: some View {
         HStack(spacing: 0) {
             if let watchParty { watchParty; Spacer() }
+            if let partyChat { partyChat; Spacer() }
             speed
             Spacer()
             subtitles
@@ -815,8 +849,8 @@ private struct PlayerTransportToolbar: View {
             sleep
         }
         .padding(.horizontal, 8)
-        #endif
     }
+    #endif
 }
 
 private struct PlayerLiveIndicator: View {
@@ -1769,6 +1803,7 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 guard let self, self.enabled, let window = self.window, event.window === window,
+                      self.bounds.contains(self.convert(event.locationInWindow, from: nil)),
                       event.momentumPhase.isEmpty,
                       event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
                       abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
@@ -1850,12 +1885,10 @@ private struct PlayerTouchAspectButton: View {
 
     var body: some View {
         Button(action: toggle) {
-            HStack(spacing: 5) {
-                Image(systemName: "aspectratio")
-                Text(title).font(.caption.weight(.semibold))
-            }
-            .padding(.horizontal, 10).frame(height: 44)
-            .playerControlSurface(in: Capsule(), active: mode != "original")
+            Image(systemName: "aspectratio")
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .playerControlSurface(in: Circle(), active: mode != "original")
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Video size: \(title)")
@@ -1948,14 +1981,18 @@ private struct PlayerTouchHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                close
-                Spacer(minLength: 0)
-                pictureInPicture()
-                aspect
-                fullscreen
-                options
+            GeometryReader { bounds in
+                HStack(spacing: bounds.size.width < 300 ? 4 : 6) {
+                    close
+                    Spacer(minLength: 0)
+                    pictureInPicture()
+                    // The options menu also offers all aspect modes in a narrow chat split.
+                    if bounds.size.width >= 288 { aspect }
+                    fullscreen
+                    options
+                }
             }
+            .frame(height: 44)
             if !title.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.headline.weight(.semibold)).lineLimit(1)
@@ -2075,6 +2112,13 @@ private struct NativeDebridFreshLinkRecoveryState: Equatable {
     }
 }
 
+/// Let SwiftUI build the heavy player layers on separate body passes. A Group evaluates
+/// its closure immediately, stacking all the transport controls on the presentation frame.
+private struct PlayerLayer<Content: View>: View {
+    let render: @MainActor () -> Content
+    var body: some View { render() }
+}
+
 struct PlayerScreen: View {
     #if os(iOS) || os(macOS)
     private struct AVReplacementFirstFrameOwner: Equatable {
@@ -2141,6 +2185,8 @@ struct PlayerScreen: View {
     @State private var curBingeState: String? = nil
     @State private var manualSourceToRemember: (addon: String?, bingeGroup: String?)?
     @State private var observedAudioLanguage: String?
+    @State private var metadataRetry = PlayerMetadataRetry<PlayerLoadToken>()
+    @State private var episodeOrder = AppleEpisodeNavigationOrder<PlayerEpisodeRef>()
     @State private var pendingAutomaticAudioLanguage: String?
     @State private var incomingEpisodeChoice: SeriesSourceSticky.Snapshot?
     @State private var incomingAudioInventory = BingeAudioInventoryAdmission<PlayerLoadToken>()
@@ -2666,9 +2712,11 @@ struct PlayerScreen: View {
     @State private var showShare = false             // system share sheet
     @State private var showWatchParty = false
     @Environment(\.scenePhase) private var watchPartyScenePhase
+    @State private var watchPartySleepHold = false
     @State private var watchPartyEnabled = WatchPartyPanelModel.betaEnabled
     @State private var watchPartyOwnerGeneration = UUID()
     @State private var watchPartyPanelModel: WatchPartyPanelModel?
+    @ObservedObject private var partyLobby = WatchPartyLobby.shared
     /// Not observed: its sign-in publishers are subscribed explicitly (.onReceive), and observing the whole
     /// manager re-rendered this player on every sync status write during playback.
     private var watchPartyAuthOwner: VortXSyncManager { VortXSyncManager.shared }
@@ -3123,7 +3171,7 @@ struct PlayerScreen: View {
     // The body is split into three chained views because Xcode 26 cannot type-check the whole modifier
     // chain in reasonable time (Xcode 27 can). Order and behaviour are unchanged.
     private var playerSceneBase: some View {
-        Group {
+        PlayerLayer {
             // ONE full-chrome player for every stream on every platform (Gap 1). Adaptive-HLS (.m3u8) on iOS
             // used to mount the bare `HLSPlayerView` (no track selection / episode nav / skip pill / trickplay /
             // subtitle add-ons / speed / chapters / engine switch); it now flows through `mpvBody` -> the same
@@ -3148,26 +3196,29 @@ struct PlayerScreen: View {
         playerSceneBase
         .onValueChange(of: watchPartyScenePhase) { phase in
             watchPartyPanelModel?.setChatForeground(phase == .active)
+            if phase == .active { restoreWatchPartyPlayer() }
         }
-        .onValueChange(of: curMeta?.videoId) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: playbackSessionID) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: coordinator.player?.activeLoadToken) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: playbackMutationTarget) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: playbackExited) { _ in invalidateWatchPartyOwner() }
+        .onValueChange(of: watchPartyCommittedLoad) { _ in
+            invalidateWatchPartyOwner()
+            restoreWatchPartyPlayer()
+        }
+        .onAppear { restoreWatchPartyPlayer() }
+        .onReceive(WatchPartyLobby.shared.$connected.removeDuplicates().dropFirst().receive(on: DispatchQueue.main)) { connected in
+            if connected { restoreWatchPartyPlayer() }
+            else if !showWatchParty, watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
+        }
     }
 
     private var playerSceneWithPartyPlaybackObservers: some View {
         playerSceneWithPartyIdentityObservers
-        .onValueChange(of: switchingEpisode) { value in if value { invalidateWatchPartyOwner() } }
-        .onValueChange(of: pendingAdvance != nil) { value in if value { invalidateWatchPartyOwner() } }
-        .onValueChange(of: reconnecting) { value in if value { invalidateWatchPartyOwner() } }
-        .onValueChange(of: episodeSwitchGeneration) { _ in invalidateWatchPartyOwner() }
-        .onValueChange(of: sourceSwitchGeneration) { _ in invalidateWatchPartyOwner() }
+        .onReceive(WatchPartyPendingInvite.shared.$revision) { _ in
+            if WatchPartyPendingInvite.shared.hasInvite && !showWatchParty { beginWatchParty() }
+        }
     }
 
     private var playerSceneWithWatchPartyOwnership: some View {
         playerSceneWithPartyPlaybackObservers
-        .onReceive(ProfileStore.shared.$activeID) { _ in invalidateWatchPartyOwner() }
+        .onReceive(ProfileStore.shared.$activeID.dropFirst()) { _ in invalidateWatchPartyOwner() }
         .onReceive(watchPartyAuthOwner.$account) { account in
             // Published delivers before assignment. A refreshed name is still the same account.
             if account?.id != watchPartyAuthOwner.account?.id { invalidateWatchPartyOwner() }
@@ -3175,7 +3226,8 @@ struct PlayerScreen: View {
         .onReceive(watchPartyAuthOwner.$isSignedIn) { signedIn in
             if !signedIn { invalidateWatchPartyOwner() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: RemoteConfig.didInstall)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: RemoteConfig.didInstall)
+            .merge(with: NotificationCenter.default.publisher(for: WatchPartyPreference.changed))) { _ in
             watchPartyEnabled = WatchPartyPanelModel.betaEnabled
             if !watchPartyEnabled { invalidateWatchPartyOwner() }
         }
@@ -3193,7 +3245,45 @@ struct PlayerScreen: View {
         }
     }
 
+    private func playerChatTicket(eligible: @autoclosure () -> Bool) -> UUID? {
+        guard partyLobby.chatTicket != nil, !showWatchParty, !isLocked, !stillWatchingPrompt,
+              !playbackExited, !loadFailed, !castOwnsPlayback, watchPartyScenePhase == .active,
+              eligible() else { return nil }
+        return partyLobby.playerChatTicket(for: watchPartyOwnerGeneration, model: watchPartyPanelModel)
+    }
+
+    @ViewBuilder private func partyChatPane(_ ticket: UUID?) -> some View {
+        if let ticket, let model = watchPartyPanelModel {
+            WatchPartyPlayerChat(model: model, ticket: ticket, interaction: noteInteraction) {
+                partyLobby.toggleChat(ticket)
+                noteInteraction()
+            }
+            .padding(8)
+        }
+    }
+
     var body: some View {
+        // The keyboard can change the aspect ratio on iPad. Switch the layout
+        // in place so the player, focused editor and draft keep their identity.
+        GeometryReader { viewport in
+            let ticket = partyLobby.chatExpanded ? playerChatTicket(eligible: currentWatchPartyContext != nil) : nil
+            let size = viewport.size
+            // Leave at least 300 points beside the 268-point chat for all five transport buttons.
+            let stacked = size.width < 568 || size.width < size.height || (size.width < 620 && size.height >= 360)
+            let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            layout {
+                PlayerLayer { playerContent }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let ticket {
+                    partyChatPane(ticket)
+                        .frame(width: stacked ? nil : min(380, max(268, size.width * 0.30)),
+                               height: stacked ? min(400, max(200, size.height * 0.48), size.height * 0.66) : nil)
+                }
+            }
+        }
+    }
+
+    private var playerContent: some View {
         playerSceneWithWatchPartyOwnership
         // The timing notice and the ear bar: over the top of the picture, outside every alert, panel and
         // sheet. The notice is never focusable (design 5.10); the bar takes its own presses (design S3).
@@ -3614,7 +3704,7 @@ struct PlayerScreen: View {
             // A LOCKED player keeps them faded AND non-interactive regardless of controlsVisible; the
             // unlock chip below is the only interactive element until unlock.
             if !loadFailed {
-                controls.opacity(controlsVisible && !isLocked ? 1 : 0)
+                PlayerLayer { controls }.opacity(controlsVisible && !isLocked ? 1 : 0)
                     .allowsHitTesting(controlsVisible && !isLocked)
             }
 
@@ -4080,13 +4170,13 @@ struct PlayerScreen: View {
                         // A proof can arrive during the sheet animation. Cancel before dismissal starts.
                         watchPartyPanelModel.closePanel()
                         showWatchParty = false
-                    })
-                    .padding()
+                    }, onOpenTitle: { leavePlayback() }, onChooseSource: { openPanel(.sources) })
                 }
                 #if os(macOS)
-                .frame(minWidth: 520, minHeight: 560)
+                .modifier(MacWatchPartySheet())
                 #else
                 .presentationDragIndicator(.visible)
+                .vortxDialogSurface()
                 #endif
             }
         }
@@ -4970,7 +5060,8 @@ struct PlayerScreen: View {
                     if assetSanityAccepted, !effectivelyLive { armBingePrefetchIfEligible(position: d) }
                 }
                 if hasStartedPlaying, observedAudioLanguage == nil, incomingEpisodeChoice == nil,
-                   assetSanityAttempt.isAccepted(owner: event.loadToken) {
+                   assetSanityAttempt.isAccepted(owner: event.loadToken),
+                   metadataRetry.shouldRetryAudio(owner: event.loadToken, now: ProcessInfo.processInfo.systemUptime) {
                     rememberAcceptedSeriesChoice()
                 }
             }
@@ -5575,8 +5666,16 @@ struct PlayerScreen: View {
             isScrubbing: scrubbing,
             captureInFlight: localTrickplayCaptureInFlight
         ) else { return }
+        // A denied UHD capture never advances the success clock. Limit those
+        // synchronous media queries separately, always rechecking before a grab.
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let owner = coordinator.player?.activeLoadToken,
+              metadataRetry.shouldCheckPreview(owner: owner, hdr: isHDR, now: now) else { return }
         let captureDecision = currentLocalTrickplayCaptureDecision()
-        guard captureDecision.permitsLocalCapture else { return }
+        guard captureDecision.permitsLocalCapture else {
+            metadataRetry.previewDenied(owner: owner, hdr: isHDR, now: now)
+            return
+        }
         // Report item 8: withhold capture until first frame + display settle so its GPU work cannot land in
         // the startup/renegotiation window the diagnosed drop bursts cluster in. tvOS is the platform with a
         // real HDMI display-mode renegotiation; HDRDisplayMode.isSwitchSettled is a permanently-true no-op
@@ -6841,40 +6940,60 @@ struct PlayerScreen: View {
         publishWatchPartyControl(wasPaused ? "play" : "pause", position: currentTime)
     }
 
+    private var watchPartyCommittedLoad: WatchPartyPlayerLoad? {
+        guard watchPartyEnabled, !effectivelyLive, !playbackExited, !loadFailed, !switchingEpisode,
+              !stillWatchingPrompt, hasStartedPlaying, pendingAdvance == nil, supersededAdvance == nil,
+              !hasUncommittedIssuedMedia, !reconnecting, !isTrailer, !castOwnsPlayback,
+              speed == 1, !playbackSessionID.isEmpty, let meta = curMeta,
+              let load = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(load),
+              assetSanityAttempt.isAccepted(owner: load) else { return nil }
+        return .init(target: playbackMutationTarget, load: load, session: playbackSessionID, video: meta.videoId,
+                     source: sourceSwitchGeneration, episode: episodeSwitchGeneration, native: isAVPlayerActive)
+    }
+
     private var currentWatchPartyContext: WatchPartyClientSession.ApplyContext? {
-        guard watchPartyEnabled, !effectivelyLive, !playbackExited, !loadFailed, !switchingEpisode, !stillWatchingPrompt,
-              hasStartedPlaying, pendingAdvance == nil, !reconnecting, !isTrailer, !castOwnsPlayback,
-              speed == 1, !playbackSessionID.isEmpty, WatchPartyPanelModel.eligibleViewer,
-              let meta = curMeta, let loadToken = coordinator.player?.activeLoadToken,
+        guard WatchPartyLobby.shared.foreground, !stillWatchingPrompt, let committed = watchPartyCommittedLoad,
+              WatchPartyPanelModel.eligibleViewer,
               let auth = watchPartyAuthOwner.captureWatchPartyAuth(), auth.profileID == ProfileStore.shared.activeID,
-              let titleToken = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: meta.videoId),
+              let titleToken = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: committed.video),
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
         return WatchPartyClientSession.ApplyContext(target: playbackMutationTarget, auth: auth,
-            titleToken: titleToken, playbackSessionID: playbackSessionID, loadToken: loadToken,
+            titleToken: titleToken, playbackSessionID: playbackSessionID, loadToken: committed.load,
             localOwnerGeneration: watchPartyOwnerGeneration)
     }
 
-    private func makeWatchPartyPanelModel() -> WatchPartyPanelModel {
-        let model = WatchPartyPanelModel(chatWritable: true,
-            performPhoneControl: { [self] in applyWatchPartyPhoneCommand($0) },
-            performControl: { [self] control in applyWatchPartyControl(control) },
-            currentAuth: { watchPartyAuthOwner.captureWatchPartyAuth() },
-            currentContext: { [self] in currentWatchPartyContext },
-            inviteAllowed: WatchPartyPanelModel.inviteAdmission(),
-            localTitle: { [self] in
-                guard let meta = curMeta else { return nil }
-                return WatchPartyInviteLink.localTitle(name: meta.name, season: meta.season, episode: meta.episode)
-            },
-            currentPlaybackSnapshot: { [self] in currentWatchPartyPlaybackSnapshot },
-            ownerGeneration: { [self] in watchPartyOwnerGeneration },
-            ownerWillReconnect: { [self] in watchPartyOwnerGeneration = UUID() })
+    private func restoreWatchPartyPlayer() {
+        guard !watchPartySleepHold else { return }
+        if WatchPartyPendingInvite.shared.hasInvite && !showWatchParty { beginWatchParty(); return }
+        guard let model = WatchPartyLobby.shared.model, model.connected else { return }
+        attachWatchPartyPlayer(model)
+    }
+
+    private func attachWatchPartyPlayer(_ model: WatchPartyPanelModel) {
+        guard let witness = watchPartyCommittedLoad, currentWatchPartyContext != nil,
+              watchPartyScenePhase == .active, !model.owns(watchPartyOwnerGeneration) else { return }
+        let generation = watchPartyOwnerGeneration
+        watchPartyPanelModel = model
+        model.attach(generation, current: { [self] in
+            guard generation == watchPartyOwnerGeneration, witness == watchPartyCommittedLoad else { return nil }
+            return currentWatchPartyContext
+        }, snapshot: { [self] in currentWatchPartyPlaybackSnapshot }, title: { [self] in
+            guard let meta = curMeta else { return nil }
+            return WatchPartyInviteLink.localTitle(name: meta.name, season: meta.season, episode: meta.episode)
+        }, selection: { [self] in
+            guard let meta = curMeta, downloadedPlayback == nil, witness == watchPartyCommittedLoad else { return nil }
+            let details = core.metaDetails?.meta
+            let matching = details?.id == meta.libraryId ? details : nil
+            return WatchPartyCatalog.card(meta, overview: matching?.description, artwork: matching?.poster,
+                                          stream: curSourceStream)
+        }, performControl: { [self] in applyWatchPartyControl($0) },
+           performPhoneControl: { [self] in applyWatchPartyPhoneCommand($0) })
         if let controller = coordinator.player as? AVPlayerEngineController {
             model.observeChatPictureInPicture(
                 controller.$isPictureInPictureActive.combineLatest(controller.$pictureInPictureTransition)
                     .map { active, transition in active || transition != nil }
             )
-        }
-        return model
+        } else { model.setChatPictureInPicture(false) }
     }
 
     private var currentWatchPartyPlaybackSnapshot: WatchPartyWire.Control? {
@@ -6885,21 +7004,26 @@ struct PlayerScreen: View {
     }
 
     private func beginWatchParty() {
-        guard currentWatchPartyContext != nil else { return }
-        if watchPartyPanelModel == nil { watchPartyPanelModel = makeWatchPartyPanelModel() }
+        guard currentWatchPartyContext != nil, let room = WatchPartyLobby.shared.open() else { return }
+        watchPartySleepHold = false
+        attachWatchPartyPlayer(room)
+        guard room.owns(watchPartyOwnerGeneration) else { return }
         watchPartyPanelModel?.setChatForeground(watchPartyScenePhase == .active)
         showWatchParty = true
     }
 
     private func closeWatchPartyPanel() {
         watchPartyPanelModel?.closePanel()
-        if watchPartyPanelModel?.connected != true { watchPartyPanelModel = nil }
-        scheduleHide()
+        if watchPartyPanelModel?.connected != true { invalidateWatchPartyOwner() }
     }
 
     private func invalidateWatchPartyOwner() {
+        let old = watchPartyOwnerGeneration
         watchPartyOwnerGeneration = UUID()
-        watchPartyPanelModel?.cancelAndDisconnect()
+        if let model = watchPartyPanelModel, model.owns(old) {
+            if showWatchParty { model.closePanel() }
+            model.detach(old)
+        }
         watchPartyPanelModel = nil
         showWatchParty = false
     }
@@ -6935,7 +7059,7 @@ struct PlayerScreen: View {
 
     /// Called synchronously by V5 after admission. Do not await, enqueue, or publish this action again.
     private func applyWatchPartyControl(_ control: WatchPartyWire.Control) -> Bool {
-        guard let context = currentWatchPartyContext, control.mediaId == context.titleToken,
+        guard WatchPartyLobby.shared.foreground, let context = currentWatchPartyContext, control.mediaId == context.titleToken,
               let adjustment = WatchPartyPlaybackAdjustment(control, currentTime: currentTime, duration: duration)
         else { return false }
         if case .seek(let target) = adjustment {
@@ -6950,7 +7074,7 @@ struct PlayerScreen: View {
     }
 
     private func publishWatchPartyControl(_ action: String, position: Double) {
-        guard let model = watchPartyPanelModel, position.isFinite, position >= 0,
+        guard let model = watchPartyPanelModel, model.owns(watchPartyOwnerGeneration), position.isFinite, position >= 0,
               position <= 86_400 else { return }
         model.send(action, positionMs: Int64((position * 1_000).rounded()))
     }
@@ -8773,8 +8897,8 @@ struct PlayerScreen: View {
         // Language codes only: which audio the loaded file offers and which one playback selected.
         let loadedAudio = coordinator.player?.tracks(ofType: "audio") ?? []
         DiagnosticsLog.log("binge", "audio inventory=\(loadedAudio.map { $0.lang.isEmpty ? "?" : $0.lang }) selected=\(loadedAudio.first(where: { $0.selected })?.lang ?? "-") desired=\(seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).audioLanguage } ?? "-")")
-        // Re-read the selected audio after automatic selection; subtitle rows never enter this path.
-        if let selected = coordinator.player?.tracks(ofType: "audio").first(where: { $0.selected && $0.isSelectable }),
+        // The inventory above was read after automatic selection.
+        if let selected = loadedAudio.first(where: { $0.selected && $0.isSelectable }),
            pendingAutomaticAudioLanguage == nil || TrackSelector.matches(selected.lang, pendingAutomaticAudioLanguage ?? "") {
             rememberSeriesAudio(selected.lang, explicit: false)
         }
@@ -9176,6 +9300,7 @@ struct PlayerScreen: View {
                               preparedRemux: VortXPreparedRemuxAttachment? = nil,
                               expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                               finalTransport: URL? = nil) -> Bool {
+        if userInitiated { WatchPartyLobby.shared.sources.manualPick(videoID: curMeta?.videoId) }
         if skipDBPreviewing, pendingAdvance == nil { stopSkipDBPreview() }
         if userInitiated, loadFailed {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
@@ -9369,15 +9494,21 @@ struct PlayerScreen: View {
         return loadedSeriesEpisodes.count > episodes.count ? loadedSeriesEpisodes : episodes
     }
 
-    private var allEpisodeRefs: [PlayerEpisodeRef] {
-        navigationEpisodeSource.sorted {
-            let ls = $0.season ?? 0, rs = $1.season ?? 0
-            if ls != rs { return ls < rs }
-            let le = $0.episode ?? 0, re = $1.episode ?? 0
-            if le != re { return le < re }
-            return $0.id < $1.id
+    private var episodeSnapshot: AppleEpisodeNavigationOrder<PlayerEpisodeRef>.Snapshot {
+        episodeOrder.snapshot(navigationEpisodeSource, sorted: { source in
+            source.sorted {
+                let ls = $0.season ?? 0, rs = $1.season ?? 0
+                if ls != rs { return ls < rs }
+                let le = $0.episode ?? 0, re = $1.episode ?? 0
+                if le != re { return le < re }
+                return $0.id < $1.id
+            }
+        }) {
+            AppleManualEpisodeNavigationCandidate(id: $0.id, season: $0.season, episode: $0.episode)
         }
     }
+
+    private var allEpisodeRefs: [PlayerEpisodeRef] { episodeSnapshot.ordered }
 
     private var terminalEpisodeSource: [PlayerEpisodeRef] {
         authoritativeSeriesEpisodes ?? episodes
@@ -9684,8 +9815,8 @@ struct PlayerScreen: View {
     /// episode queued, a real runtime, the play head in the final stretch, and the user hasn't chosen to
     /// sit through the credits. nil hides the band. The EOF handler does the actual advance at 0.
     private var upNextRemaining: Int? {
-        guard hasStartedPlaying, !loadFailed, canNextEpisode, !upNextSuppressed,
-              !skipEditActive else { return nil }
+        guard hasStartedPlaying, !loadFailed, !upNextSuppressed, !skipEditActive,
+              let upNextRemainingSeconds, canNextEpisode else { return nil }
         return upNextRemainingSeconds
     }
 
@@ -9805,9 +9936,7 @@ struct PlayerScreen: View {
     }
 
     private var manualEpisodeNavigationInventory: [AppleManualEpisodeNavigationCandidate] {
-        allEpisodeRefs.map {
-            AppleManualEpisodeNavigationCandidate(id: $0.id, season: $0.season, episode: $0.episode)
-        }
+        episodeSnapshot.navigation
     }
 
     private var showsPreviousEpisodeControl: Bool {
@@ -10922,7 +11051,7 @@ struct PlayerScreen: View {
                     Button { retryPlaybackByUser() } label: { Label("Retry", systemImage: "arrow.clockwise").padding(6) }
                     Button { leavePlayback() } label: { Label("Back", systemImage: "chevron.left").padding(6) }
                 }
-                .buttonStyle(.borderedProminent).tint(Theme.Palette.accent).foregroundStyle(.white).padding(.top, 6)
+                .buttonStyle(PrimaryActionStyle()).padding(.top, 6)
             }
             .padding(40)
         }
@@ -10949,7 +11078,7 @@ struct PlayerScreen: View {
             #endif
 
             VStack(spacing: 0) {
-                topBar
+                PlayerLayer { topBar }
                 if showPlayerClock {
                     PlayerClockReadout()
                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -10957,9 +11086,9 @@ struct PlayerScreen: View {
                         .padding(.top, 4)
                 }
                 Spacer()
-                centerTransport
+                PlayerLayer { centerTransport }
                 Spacer()
-                bottomBar
+                PlayerLayer { bottomBar }
                     .background {
                         GeometryReader { geometry in
                             Color.clear.preference(key: PlayerBottomBarHeightKey.self,
@@ -11026,7 +11155,7 @@ struct PlayerScreen: View {
             title: curTitle, metadataPills: metadataPills,
             close: PlayerTouchIconButton(icon: "chevron.down", label: "Close player") { leavePlayback() },
             pictureInPicture: {
-                AnyView(HStack(spacing: 8) {
+                AnyView(HStack(spacing: 4) {
                     #if !CINEMA_UI_SMOKE_RENDERER
                     GoogleCastActionButton(enabled: true, action: beginGoogleCast).frame(width: 44, height: 44)
                     #endif
@@ -11666,6 +11795,9 @@ struct PlayerScreen: View {
 
     private var bottomTransportToolbar: PlayerTransportToolbar {
         let sourceGroups = currentSourceGroups
+        // Capture current playback and account ownership only once per toolbar update.
+        let partyAvailable = currentWatchPartyContext != nil
+        let chatTicket = playerChatTicket(eligible: partyAvailable)
         return PlayerTransportToolbar(
             speed: controlButton("speedometer", speed == 1.0 ? "Speed" : speedLabel(speed), active: speed != 1.0) { openPanel(.speed) },
             subtitles: controlButton("captions.bubble", "Subtitles") { openPanel(.subtitles) },
@@ -11675,8 +11807,15 @@ struct PlayerScreen: View {
             sources: PlayerSourceAvailability.hasAlternates(sourceGroups, playable: { playableURL(for: $0) != nil }) ? controlButton("rectangle.stack", "Sources") { openPanel(.sources) } : nil,
             episodes: isEpisodePlaybackContext ? controlButton("list.bullet", "Episodes") { openPanel(.episodes) } : nil,
             chapters: hasChapters ? controlButton("list.bullet.below.rectangle", "Chapters") { openPanel(.chapters) } : nil,
-            watchParty: currentWatchPartyContext == nil
+            watchParty: !partyAvailable
                 ? nil : controlButton("person.2.fill", "Watch Party") { beginWatchParty() },
+            partyChat: chatTicket.map { ticket in
+                controlButton("bubble.left.and.bubble.right", partyLobby.chatExpanded ? "Hide chat" : "Show chat",
+                              active: partyLobby.chatExpanded) {
+                    partyLobby.toggleChat(ticket)
+                    noteInteraction()
+                }
+            },
             grab: controlButton("camera.viewfinder", "Grab") { grabFrame() },
             sleep: controlButton(sleepArmed ? "moon.zzz.fill" : "moon.zzz", sleepLabel, active: sleepArmed) { openPanel(.sleep) }
         )
@@ -14063,7 +14202,8 @@ struct PlayerScreen: View {
         sleepTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled else { return }
-            // Retire the socket before pausing. A host heartbeat must never undo this timer.
+            // Detach the player before pausing. A host heartbeat must never undo this timer.
+            watchPartySleepHold = true
             if watchPartyPanelModel != nil { invalidateWatchPartyOwner() }
             if !isPaused { viewerPause() }
             sleepMinutes = nil; sleepDeadline = nil
@@ -15118,8 +15258,13 @@ struct PlayerScreen: View {
 
     private func refreshTracks() {
         let tracks = coordinator.player?.audioAndSubtitleTracks()
-        audioTracks = tracks?.audio ?? []
-        subtitleTracks = tracks?.subtitles ?? []
+        let audio = tracks?.audio ?? []
+        let subtitles = tracks?.subtitles ?? []
+        if audioTracks != audio {
+            audioTracks = audio
+            metadataRetry.audioTracksChanged()
+        }
+        if subtitleTracks != subtitles { subtitleTracks = subtitles }
         VXProbe.log("subs", "tracks loaded embedded=\(subtitleTracks.count) audio=\(audioTracks.count)")
     }
     private func refreshSoon() {

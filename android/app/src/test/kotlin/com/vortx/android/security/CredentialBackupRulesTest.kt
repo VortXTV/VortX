@@ -146,6 +146,8 @@ class CredentialBackupRulesTest {
             "vortx_caption_looks.xml",
             "vortx_track_priorities.xml",
             "vortx_torrent_order.xml",
+            // Watch Party visibility belongs to this installation, even across device transfer.
+            "vortx_watch_party_device.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles

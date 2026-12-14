@@ -57,7 +57,7 @@ struct iOSLiveView: View {
             // VortXGlass top-bar tint) like every other tab, so Live matches the tab bar instead of
             // falling back to a bare, unglassed system nav bar.
             #if os(iOS)
-            .stremioWordmarkTitle("Live TV")
+            .stremioWordmarkTitle("Live TV", showsPhoneParty: path.isEmpty)
             #endif
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 LiveChannelPage(id: item.id, type: item.type, title: item.name,

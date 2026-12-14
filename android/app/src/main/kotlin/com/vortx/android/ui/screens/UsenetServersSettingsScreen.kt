@@ -46,6 +46,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.R
+import com.vortx.android.config.RemoteConfig
+import com.vortx.android.engine.VortxServer
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.usenet.NativeNzbInputs
@@ -71,6 +73,13 @@ private val UsenetAutomaticUse.label: Int get() = when (this) {
     UsenetAutomaticUse.BACKUP -> R.string.usenet_usage_backup
 }
 
+internal fun savedServerRestrictionNote(servers: List<UsenetProviderServer>, canRequestLimits: Boolean): Int? = when {
+    servers.none { it.automaticUse != UsenetAutomaticUse.UNMETERED } -> null
+    canRequestLimits -> R.string.usenet_usage_limits_check
+    servers.any { it.restricted } -> R.string.usenet_usage_restricted_active
+    else -> R.string.usenet_usage_restricted_hint
+}
+
 /**
  * Reusable phone settings content for encrypted saved NNTP servers. It deliberately takes a constructed
  * [UsenetProviderStore] and an [onBack] callback: navigation remains owned by the app settings roots.
@@ -88,6 +97,8 @@ internal fun UsenetServersSettingsScreen(
     val renderedRead = read
     val renderedOwner = renderedRead.owner.takeUnless { renderedRead is UsenetProviderRead.UnavailableOrCorrupt }
     val renderedServers = (renderedRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()
+    val canRequestLimits = VortxServer.protectedTrial && VortxServer.protectedRuntime != null &&
+        RemoteConfig.isFeatureOn("protectedUsenetControl", false)
     var message by remember { mutableStateOf<String?>(null) }
     var editingId by remember { mutableStateOf<String?>(null) }
     var name by remember { mutableStateOf("") }
@@ -266,7 +277,12 @@ internal fun UsenetServersSettingsScreen(
                     })
                 }
             }
-            if (remember(renderedServers) { NativeNzbInputs.needsBackupPrimary(renderedServers) }) {
+            val restriction = savedServerRestrictionNote(renderedServers, canRequestLimits)
+            if (restriction != null) {
+                Text(stringResource(restriction), color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
+            if (canRequestLimits && remember(renderedServers) { NativeNzbInputs.needsBackupPrimary(renderedServers) }) {
                 Text(stringResource(R.string.usenet_usage_backup_primary), color = MaterialTheme.colorScheme.error)
             }
             message?.let { Text(it) }
@@ -339,7 +355,14 @@ internal fun UsenetServersSettingsScreen(
                     }
                 }
             }
-            Text(stringResource(R.string.usenet_usage_hint))
+            if (automaticUse != UsenetAutomaticUse.UNMETERED) {
+                if (canRequestLimits) {
+                    Text(stringResource(R.string.usenet_usage_limits_check))
+                    Text(stringResource(R.string.usenet_usage_hint))
+                } else {
+                    Text(stringResource(R.string.usenet_usage_restricted_hint), color = MaterialTheme.colorScheme.error)
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = ::saveEditor, enabled = renderedOwner != null) {
                     Text(when {

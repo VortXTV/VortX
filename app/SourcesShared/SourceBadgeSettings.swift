@@ -151,6 +151,7 @@ private struct SourceBadgePreview: View {
                 Text(verbatim: note).font(.footnote).fixedSize(horizontal: false, vertical: true)
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: sample.spoken))
     }
@@ -251,7 +252,7 @@ private struct SourceBadgeChooser: View {
             .buttonStyle(ChipButtonStyle())
             .focused($focused, equals: style)
             #else
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(PrimaryActionStyle())
             #endif
         }
     }
@@ -283,7 +284,7 @@ struct SourceBadgeSettings: View {
                     }
                 }
                 #if !os(tvOS)
-                .buttonStyle(.bordered)
+                .buttonStyle(ChipButtonStyle(profileTinted: true))
                 #endif
                 let palette = selected.style == "classic" ? nil :
                     SourceBadgeColours(theme: theme, style: selected.style, tints: selected.tints)
@@ -293,6 +294,7 @@ struct SourceBadgeSettings: View {
                 SourceBadgePreview(sample: .partial, palette: palette)
                 Text("How the details on each source look. Classic is today's look.")
                     .font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .disabled(profiles.sourceBadgeViewer == nil)
             if selected.style == "tinted" {

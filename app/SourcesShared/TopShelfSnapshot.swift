@@ -953,6 +953,37 @@ enum TopShelfSnapshot {
         readResult().items
     }
 
+    // The extension runs in another process. Leave one bounded, best-effort
+    // diagnostic for the next visit to Settings. It is advisory only and
+    // carries no owner, URL, item, count, invitation or credential.
+    enum ProviderOutput: String, Sendable { case rows, spotlight, empty, unavailable }
+
+    private static func providerReceipt(in container: URL) -> URL? {
+        let directory = storageDirectoryURL(inContainer: container)
+        guard isRealDirectory(container), isRealDirectory(directory.deletingLastPathComponent()),
+              isRealDirectory(directory) else { return nil }
+        return directory.appendingPathComponent("vortx-top-shelf-output-v1")
+    }
+
+    static func noteProviderOutput(_ output: ProviderOutput, inContainer container: URL? = containerURL) {
+        guard let container, let url = providerReceipt(in: container) else { return }
+        if let type = entryType(of: url), type != .typeRegular { return }
+        try? Data(output.rawValue.utf8).write(to: url, options: .atomic)
+    }
+
+    static func lastProviderOutput(inContainer container: URL? = containerURL, now: Date = Date()) -> ProviderOutput? {
+        guard let container, let url = providerReceipt(in: container),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let stamp = attributes[.modificationDate] as? Date,
+              (0...86_400).contains(now.timeIntervalSince(stamp)),
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 17), data.count <= 16,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return ProviderOutput(rawValue: text)
+    }
+
     /// Fixed diagnostic vocabulary only: no paths, payload values or underlying error text.
     enum ReadStatus: String, Sendable {
         case noContainer, invalidFile, unavailableFile, oversized, rejectedBytes

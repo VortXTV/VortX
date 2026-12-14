@@ -51,7 +51,7 @@ internal interface WatchPartyServiceTransport {
 /** This signal grants no room authority. Never reuse it across panel openings or join attempts. */
 internal object WatchPartyBeta {
     const val ROOT = "https://api.vortx.tv/v1/watch-parties-beta2"
-    private const val BUILD = 305
+    private const val BUILD = 306
 
     fun allowed(version: String, build: Int, feature: (String, Boolean) -> Boolean): Boolean =
         version == "0.5.8" && build == BUILD && feature("watchPartyBeta2", true)

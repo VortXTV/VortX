@@ -10,6 +10,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackIntentControllerTest {
+    @Test fun followerNeverIssuesPlayToNewOrReplacementDecoderBeforeFreshHostIntent() {
+        val subject = PlaybackIntentController()
+        for (attempt in 1..2) {
+            val next = RecordingEngine()
+            subject.beginReplacementSource(followingHost = true)
+            subject.bind(next)
+            assertEquals(listOf("pause"), next.actions)
+            assertTrue(subject.snapshot().blockers.isEmpty())
+            subject.userPlay()
+            assertEquals("play", next.actions.last())
+        }
+    }
+
     @Test fun `pause survives background foreground`() {
         val engine = RecordingEngine()
         val subject = PlaybackIntentController()

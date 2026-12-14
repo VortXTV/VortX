@@ -37,8 +37,25 @@ internal class ManagerWatchPartyAuthAuthority(private val manager: VortXSyncMana
     override fun isCurrent(snapshot: WatchPartyAuthSnapshot) = manager.isCurrentWatchPartyAuth(snapshot)
 }
 
+/** Player callbacks are valid only while this exact mount is attached to the room. */
+internal class WatchPartyPlayer(
+    val owner: () -> WatchPartyOwnerStamp?,
+    val snapshot: () -> WatchPartyWire.Control?,
+    val apply: (WatchPartyWire.Control, WatchPartyApplyPermit, WatchPartyClientPolicy) -> Boolean,
+    val phone: (WatchPartyOwnerStamp, String) -> Boolean,
+    val waiting: (Boolean) -> Unit,
+)
+
+internal enum class PartyStage { BROWSING, SELECTING, WATCHING }
+
+/** Display information only. No position, command, pending seek or reusable permit. */
+internal data class PartyPresence(val stage: PartyStage = PartyStage.BROWSING,
+    val mediaId: String = WatchPartyWire.LOBBY, val selection: WatchPartyWire.Selection? = null) {
+    override fun toString() = "PartyPresence($stage)"
+}
+
 /**
- * One ephemeral room per mounted player. Every state mutation is Main-serialized; auth, owner, socket,
+ * One ephemeral room per foreground viewer. Every state mutation is Main-serialized; auth, owner, socket,
  * and operation identity are rechecked after suspension. A failed transport requires an explicit fresh
  * join: a socket reconnect never inherits sequence, key application authority, or an old pending permit.
  */
@@ -56,6 +73,7 @@ internal class WatchPartyClientSession(
     },
     private val currentLeaderControl: () -> WatchPartyWire.Control? = { null },
     private val chatAccess: (WatchPartyOwnerStamp) -> WatchPartyChat.Access? = { null },
+    private val search: WatchPartySearch? = null,
     private val phoneControl: (WatchPartyOwnerStamp, String) -> Boolean = { _, _ -> false },
 ) {
     constructor(sync: VortXSyncManager, hosts: WatchPartyHostStore, currentOwner: () -> WatchPartyOwnerStamp?,
@@ -84,6 +102,13 @@ internal class WatchPartyClientSession(
     private val outgoing = Mutex()
     private val mutableState = MutableStateFlow(UiState())
     val state = mutableState.asStateFlow()
+    private val mutablePresence = MutableStateFlow(PartyPresence())
+    val presence = mutablePresence.asStateFlow()
+    private var player: WatchPartyPlayer? = null
+    private var boundPlayer: WatchPartyOwnerStamp? = null
+    private var publicationEpoch = Any()
+    private var hostChoice = WatchPartyWire.browse
+    private val lobby get() = owner?.titleToken == WatchPartyWire.LOBBY
     private val mutableChat = MutableStateFlow<WatchPartyChat.View?>(null)
     val chat = mutableChat.asStateFlow()
     private var conversation: WatchPartyChat? = null
@@ -135,6 +160,9 @@ internal class WatchPartyClientSession(
     /** The UI holds only an opaque, single-use reference. The parsed key never enters saved state. */
     class InviteReview
 
+    // A panel may still be composed when the device hides parties. Erase drafts in the same turn.
+    private val drafts = mutableSetOf<InviteDraft>()
+
     /** One editor lifetime, captured before the first paste. No room request until explicit confirmation. */
     inner class InviteDraft {
         private val originalOperation = operation
@@ -146,6 +174,10 @@ internal class WatchPartyClientSession(
         private var review: InviteReview? = null
         private var reviewedAt = 0L
         private var closed = false
+
+        init {
+            if (scope.isActive) drafts.add(this) else closed = true
+        }
 
         fun current(): Boolean {
             main()
@@ -264,6 +296,7 @@ internal class WatchPartyClientSession(
         fun close() {
             main()
             closed = true
+            drafts.remove(this)
             restore = null
             cancelPairing()
             pending?.erase()
@@ -279,6 +312,7 @@ internal class WatchPartyClientSession(
     private fun start(invite: WatchPartyInvite?, auth: WatchPartyAuthSnapshot?, owner: WatchPartyOwnerStamp?,
         restore: WatchPartyHostStore.Ticket? = null) {
         main()
+        if (!scope.isActive) { invite?.erase(); return }
         invalidate(UiState.Phase.IDLE)
         // Never recapture a replacement viewer on behalf of the person who accepted an invite.
         if (auth == null || owner == null || owner.accountId != auth.accountId || owner.profileId != auth.profileId ||
@@ -303,6 +337,7 @@ internal class WatchPartyClientSession(
                     invalidateIfCurrent(op, UiState.Phase.CLOSED); break
                 }
                 conversation?.update()
+                if (lobby && state.value.phase == UiState.Phase.CONNECTED) refreshPlayer()
             }
         }
         work = scope.launch {
@@ -368,6 +403,10 @@ internal class WatchPartyClientSession(
                 mutableState.value = UiState(UiState.Phase.CONNECTED, memberCount, leader, leader && now() < inviteDeadline,
                     resumeNotice = if (restore != null) ResumeNotice.RESUMED else null, canTakeBreak = hostTicket != null)
                 conversation?.update()
+                if (lobby) {
+                    refreshPlayer()
+                    if (!leader) observeGuest()
+                }
                 if (leader && lastReadySequence > coveredReadySequence) beginControlDrain(op, connected)
                 while (isActive) {
                     delay(WatchPartyClientPolicy.refreshDelay(now(), p.deadline))
@@ -556,21 +595,31 @@ internal class WatchPartyClientSession(
                 connected.send(frame)
             },
             control = { command ->
-                originalMember.leader && activeChat() != null && phoneControl(original, command)
+                originalMember.leader && activeChat() != null && if (lobby) {
+                    val stamp = boundPlayer
+                    stamp != null && stamp == playerOwner() && player?.phone?.invoke(stamp, command) == true
+                } else phoneControl(original, command)
             },
             show = { mutablePhone.value = it })
     }
 
     fun openPhone(ticket: Any): Boolean { main(); return phoneBridge?.open(ticket) == true }
     fun approvePhone(ticket: Any, controls: Boolean): Boolean {
-        main(); return phoneBridge?.approve(ticket, controls) == true
+        main()
+        if (controls && !canControlPhone()) return false
+        return phoneBridge?.approve(ticket, controls) == true
     }
+    // A host can approve playback while browsing. Only a currently bound player can act on a command.
+    fun canControlPhone(): Boolean = member?.leader == true && activeRoom() && (!lobby || boundPlayer == playerOwner())
     fun disconnectPhone(ticket: Any): Boolean { main(); return phoneBridge?.disconnect(ticket) == true }
     fun dismissPhoneSetup() { main(); phoneBridge?.dismissSetup() }
 
     fun chatVisible(view: WatchPartyChat.View): Boolean { main(); return conversation?.visible(view) == true }
     fun setChat(ticket: Any, enabled: Boolean) { main(); conversation?.set(ticket, enabled) }
-    fun sendChat(ticket: Any, text: String): Boolean { main(); return conversation?.write(ticket, text) == true }
+    fun sendChat(ticket: Any, text: String, nickname: String? = null): Boolean {
+        main()
+        return conversation?.write(ticket, text, nickname) == true
+    }
     fun pauseChat() { main(); conversation?.pause() }
 
     private fun acceptEvent(value: JSONObject, op: UUID, connected: WatchPartySocket) {
@@ -624,7 +673,7 @@ internal class WatchPartyClientSession(
             "sealed" -> {
                 val roomKey = key ?: error("Party ended")
                 val control = WatchPartyWire.open(value.strictString("ciphertext"), roomKey, room, term, sequence)
-                require(control.mediaId == owner?.titleToken)
+                if (!lobby) require(control.playback && control.mediaId == owner?.titleToken)
                 // A leader has already performed its own local command. Receiving its sealed echo
                 // advances the sequence but cannot seek again or fight playback intent.
                 if (member?.leader == true) {
@@ -633,6 +682,27 @@ internal class WatchPartyClientSession(
                         publication = null
                         waiting.completion.complete(true)
                     }
+                } else if (lobby) {
+                    // The sequenced state is admitted even without a mounted player. No pending
+                    // command survives a source change: a fresh heartbeat is required for that load.
+                    // The authenticated sequence was consumed above. A valid digest alone cannot
+                    // bind a different movie/episode to a card, lookup or a mounted player.
+                    if (control.selection != null && control.localTarget() == null) {
+                        show(WatchPartyWire.browse)
+                        player?.waiting?.invoke(true)
+                        return
+                    }
+                    show(control)
+                    refreshPlayer()
+                    val target = player
+                    if (target == null || !control.playback || boundPlayer?.titleToken != control.mediaId) {
+                        target?.waiting?.invoke(true)
+                        return
+                    }
+                    val permit = p.permit(control, now()) ?: return
+                    ensure(op, connected)
+                    if (target === player && playerOwner() == permit.owner && target.apply(control, permit, p) &&
+                        target === player && playerOwner() == permit.owner) target.waiting(false)
                 } else {
                     val permit = p.permit(control, now()) ?: error("Expired party control")
                     ensure(op, connected)
@@ -641,15 +711,116 @@ internal class WatchPartyClientSession(
             }
         }
     }
+    fun activeRoom(): Boolean = state.value.phase == UiState.Phase.CONNECTED &&
+        owned(operation) && socket?.isOpen() == true && policy?.live(now()) == true
+
+    private fun playerOwner(): WatchPartyOwnerStamp? {
+        val viewer = owner ?: return null
+        return player?.owner?.invoke()?.takeIf { it.sameViewer(viewer) && it.titleToken != WatchPartyWire.LOBBY }
+    }
+
+    fun attach(next: WatchPartyPlayer) {
+        main()
+        if (player === next) return
+        player?.waiting?.invoke(false)
+        player = next
+        refreshPlayer(replaced = true)
+    }
+
+    fun detach(retiring: WatchPartyPlayer) {
+        main()
+        if (player !== retiring) return
+        player = null
+        retiring.waiting(false)
+        refreshPlayer(replaced = true)
+    }
+
+    /** Replace the player synchronously. Only a completed pairing follows the party across loads. */
+    fun refreshPlayer(replaced: Boolean = false) {
+        if (!lobby || state.value.phase != UiState.Phase.CONNECTED) return
+        val next = playerOwner()
+        if (!replaced && boundPlayer == next) return
+        phoneBridge?.dismissSetup()
+        publicationEpoch = Any()
+        boundPlayer = next
+        policy?.bindPlayer(next)
+        if (state.value.followingHost) player?.waiting?.invoke(true)
+        if (member?.leader == true && activeRoom()) {
+            if (next != null) hostChoice = WatchPartyWire.browse
+            publishSnapshot()
+        }
+    }
+
+    private fun show(control: WatchPartyWire.Control) {
+        val stage = when (control.action) {
+            "browse" -> PartyStage.BROWSING
+            "select" -> PartyStage.SELECTING
+            else -> PartyStage.WATCHING
+        }
+        mutablePresence.value = PartyPresence(stage, control.mediaId, control.selection)
+        if (state.value.followingHost) observeGuest()
+    }
+
+    fun observeGuest() {
+        val op = operation
+        search?.observe(presence.value, now) {
+            op == operation && state.value.followingHost && activeRoom() && owner?.let(chatAccess) != null
+        }
+    }
+
+    fun pauseGuestLookup() = search?.pause()
+
+    /** Only an explicit host action can announce a detail page. Browsing never sends a preview. */
+    fun chooseForParty(choice: WatchPartyWire.Control): Boolean {
+        main()
+        if (!activeRoom() || !lobby || member?.leader != true || player != null ||
+            choice.action != "select" || choice.positionMs != 0L || choice.selection?.valid() != true ||
+            choice.selection.match != null || choice.localTarget() == null) return false
+        hostChoice = choice
+        publicationEpoch = Any()
+        publishSnapshot()
+        return true
+    }
+
+    fun browse() {
+        main()
+        if (!activeRoom() || !lobby || member?.leader != true || player != null || hostChoice == WatchPartyWire.browse) return
+        hostChoice = WatchPartyWire.browse
+        publicationEpoch = Any()
+        publishSnapshot()
+    }
+
+    private fun snapshot(): WatchPartyWire.Control? {
+        if (!lobby) return currentLeaderControl()
+        val current = playerOwner() ?: return hostChoice
+        if (current != boundPlayer) return hostChoice
+        return player?.snapshot?.invoke()?.takeIf {
+            it.playback && it.mediaId == current.titleToken && (it.selection == null || it.localTarget() != null)
+        } ?: hostChoice
+    }
+
+    private fun publishSnapshot() {
+        val connected = socket ?: return
+        val control = snapshot() ?: return
+        show(control)
+        pendingControl = control
+        beginControlDrain(operation, connected)
+    }
+
     /** User updates coalesce into one bounded slot; remote commands never echo through this seam. */
-    fun publish(action: String, positionMs: Long) {
+    fun publish(action: String, positionMs: Long, from: WatchPartyPlayer? = null) {
         main()
         val op = operation; val connected = socket ?: return
         val current = owner ?: return
         if (member?.leader != true || mutableState.value.phase != UiState.Phase.CONNECTED) return
         if (!owned(op)) { invalidateIfCurrent(op, UiState.Phase.CLOSED); return }
         require(action in setOf("play", "pause", "seek"))
-        pendingControl = WatchPartyWire.Control(action, current.titleToken, positionMs.coerceIn(0, 86_400_000))
+        val position = positionMs.coerceIn(0, 86_400_000)
+        pendingControl = if (lobby) {
+            if (from == null || from !== player || boundPlayer == null || playerOwner() != boundPlayer) return
+            val fresh = snapshot()?.takeIf { it.playback } ?: return
+            fresh.copy(action = action, positionMs = position).also(::show)
+        } else WatchPartyWire.Control(action, current.titleToken, position)
         beginControlDrain(op, connected)
     }
     private fun beginControlDrain(op: UUID, connected: WatchPartySocket) {
@@ -671,12 +842,12 @@ internal class WatchPartyClientSession(
                         ensure(op, connected)
                         val readyObligation = lastReadySequence
                         val needsReady = readyObligation > coveredReadySequence
-                        val control = if (needsReady) currentLeaderControl().also { pendingControl = null }
+                        val control = if (needsReady) snapshot().also { pendingControl = null }
                             else pendingControl.also { pendingControl = null }
-                        require(control != null && control.mediaId == owner?.titleToken)
+                        require(control != null && (lobby || control.mediaId == owner?.titleToken))
                         val applied = publishOnce(control, op, connected, readyObligation)
                         if (applied) coveredReadySequence = maxOf(coveredReadySequence, readyObligation)
-                        else pendingControl = currentLeaderControl()
+                        else pendingControl = snapshot()
                         // A stale grant or sent publish superseded by ordered readiness retries from a
                         // fresh reservation/current snapshot. It never reuses ciphertext or sequence.
                     }
@@ -692,6 +863,7 @@ internal class WatchPartyClientSession(
         connected: WatchPartySocket, sampledReadySequence: Long): Boolean {
         ensure(op, connected)
         val p = policy ?: error("Party ended"); require(p.live(now()))
+        val epoch = publicationEpoch
         check(reservation == null && publication == null)
         val wait = CompletableDeferred<Reservation>(); reservation = wait
         recentReservations.addLast(now())
@@ -705,11 +877,15 @@ internal class WatchPartyClientSession(
         // One outstanding reservation covers a burst of scrubs. A play/pause transition still has
         // its own place in the drain, and ordered member readiness always samples the real player.
         val refreshed = when {
-            lastReadySequence > sampledReadySequence -> currentLeaderControl()
+            lobby && (epoch !== publicationEpoch || playerOwner() != boundPlayer ||
+                control.playback && control.mediaId != boundPlayer?.titleToken) ->
+                snapshot().also { pendingControl = null }
+            lastReadySequence > sampledReadySequence -> snapshot()
             control.action == "seek" && pendingControl?.action == "seek" -> pendingControl.also { pendingControl = null }
             else -> control
         }
-        require(refreshed != null && refreshed.mediaId == owner?.titleToken)
+        require(refreshed != null && (lobby || refreshed.mediaId == owner?.titleToken))
+        if (lobby) show(refreshed)
         val ciphertext = WatchPartyWire.seal(refreshed, key ?: error("Party ended"), grant.room, grant.term, grant.sequence)
         ensure(op, connected)
         val pending = Publication(grant, ciphertext, CompletableDeferred()); publication = pending
@@ -870,6 +1046,13 @@ internal class WatchPartyClientSession(
     }
     private fun invalidate(phase: UiState.Phase) {
         main(); operation = UUID.randomUUID()
+        drafts.toList().forEach { it.close() }
+        boundPlayer = null
+        player?.waiting?.invoke(false)
+        publicationEpoch = Any()
+        hostChoice = WatchPartyWire.browse
+        mutablePresence.value = PartyPresence()
+        search?.clear()
         phoneBridge?.retire(); phoneBridge = null
         conversation?.retire(); conversation = null
         work?.cancel(); work = null; reader?.cancel(); reader = null; watchdog?.cancel(); watchdog = null

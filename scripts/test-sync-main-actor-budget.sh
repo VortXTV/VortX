@@ -17,9 +17,15 @@ check_step() {
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncOpen"' 1
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncParse"' 1
 # The nativeSync and nativeHostPreferences carriers of the receive, legacy conversion, restore and export merges.
-check_step VortXSyncManager.swift 'VortxSyncSignpost.carrier(' 7
+check_step VortXSyncManager.swift 'VortxSyncSignpost.carrier(' 1
+check_step VortxNativeOwnerHistoryIngress.swift 'VortxSyncSignpost.carrier(' 2
 check_step VortXSyncCrypto.swift 'interval("SyncConvert")' 1
-check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncExactParse"' 3
+check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncExactParse"' 0
+check_step VortxNativeOwnerHistoryIngress.swift 'VortxSyncSignpost.interval("SyncExactParse"' 2
+check_step VortXSyncManager.swift 'VortxNativeOwnerHistoryIngress.seed(' 2
+check_step VortXSyncManager.swift 'await VortxNativeOwnerHistoryIngress.shared.read(pt, decode: Self.decodeDecryptedSyncDocument)' 1
+check_step VortXSyncManager.swift 'let schemaBytes = received.exactSlices?.schema' 1
+check_step VortXSyncManager.swift 'read: received.preparedLegacy' 2
 check_step VortXSyncManager.swift 'VortxSyncSignpost.interval("SyncSeal"' 1
 # Profile baselines only ever run for a sync merge, so that step marks itself.
 check_step VortxNativeProfileEditHost.swift 'withIntervalSignpost("SyncBaselines", id: signposter.makeSignpostID())' 1
@@ -63,7 +69,7 @@ grep -q 'static func baselines' "$budget_dir/Baselines.swift" || { echo "baselin
 # Optimised, as the app ships.
 xcrun swiftc -O -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
     app/SourcesShared/VortXSyncCrypto.swift app/SourcesShared/VortxProfileOverlayWitness.swift \
-    app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/ProfileAddonPreferences.swift \
+    app/SourcesShared/OwnerHistoryExactJSON.swift app/SourcesShared/VortxNativeOwnerHistoryIngress.swift app/SourcesShared/ProfileAddonPreferences.swift \
     "$budget_dir/VortxJSON.swift" "$budget_dir/UserProfile.swift" "$budget_dir/Discovery.swift" \
     "$budget_dir/Baselines.swift" app/Tests/SyncMainActorBudgetTests.swift -o "$budget_dir/budget"
 "$budget_dir/budget"

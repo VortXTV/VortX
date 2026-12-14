@@ -180,6 +180,7 @@ fun TvDetailScreen(
     onShowQueue: (() -> Unit)? = null,
     /** A VortX link opened this page: Watch takes focus once it is ready, unless the viewer has moved. */
     focusWatchWhenReady: Boolean = false,
+    partyRoom: com.vortx.android.party.WatchPartyRoom? = null,
 ) {
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
@@ -210,6 +211,7 @@ fun TvDetailScreen(
     val playDownloaded: (DownloadRecord) -> Unit = { record ->
         val onReady = onPlayDownloaded
         if (onReady != null && beginDetailInteraction()) {
+            partyRoom?.markManual(record.videoId)
             viewModel.abandonPlaybackRoute()
             val preference = launchEnginePreference
             val episodeTitle = downloadDetail?.videos?.firstOrNull {
@@ -227,7 +229,10 @@ fun TvDetailScreen(
         action()
     }
     val beginManualPlayback: (() -> Unit) -> Unit = { action ->
-        if (onAutoWatchCancelled()) beginPlayback(action)
+        if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
+            beginPlayback(action)
+        }
     }
     val beginUnqueuedPlayback: (() -> Unit) -> Unit = { action ->
         if (onQueueInteraction()) beginPlayback(action)
@@ -235,6 +240,7 @@ fun TvDetailScreen(
     val beginPlaybackWithEngine: (PlayerEngineRouter.Override, () -> Unit) -> Unit = { engine, action ->
         downloadLaunch?.cancel()
         if (onAutoWatchCancelled()) {
+            partyRoom?.markManual(viewModel.selectedEpisodeId.value ?: viewModel.routeId)
             pendingLaunchEnginePreference = engine
             action()
         }
@@ -303,6 +309,7 @@ fun TvDetailScreen(
             // instead of retrying its failed metadata request.
             is UiState.Error -> TvError(meta.message, onRetry = viewModel::retryMeta)
             is UiState.Success -> TvDetailContent(
+                partyRoom = partyRoom,
                 viewModel = viewModel,
                 detail = meta.data,
                 torBoxStatuses = torBoxStatuses,
@@ -334,6 +341,7 @@ fun TvDetailScreen(
 
 @Composable
 private fun TvDetailContent(
+    partyRoom: com.vortx.android.party.WatchPartyRoom?,
     viewModel: DetailViewModel,
     detail: MetaDetail,
     torBoxStatuses: Map<String, TorBoxUsenetWaitBoard.Status>,
@@ -630,6 +638,11 @@ private fun TvDetailContent(
                     }
                 }
 
+                com.vortx.android.party.WatchPartyDetailActions(
+                    partyRoom, viewModel, detail, selectedEpisodeId, beginUnqueuedPlayback,
+                    choose = { if (onManualAction()) runCatching { sourcesFocus.requestFocus() } },
+                    showEntry = false,
+                )
                 viewModel.bestSource()?.let(torrentLabel)?.let { route ->
                     Text(route, style = VortXTheme.type.label)
                 }
@@ -642,6 +655,7 @@ private fun TvDetailContent(
                     contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
                 ) {
+                    if (partyRoom != null) item(key = "watch-party") { TvWatchPartyAction(partyRoom) }
                     item {
                         TraktManualCheckInAction(
                             detail = detail,

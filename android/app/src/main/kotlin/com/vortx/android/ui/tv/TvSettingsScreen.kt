@@ -605,7 +605,7 @@ fun TvSettingsScreen(
 
             if (show(
                     "appearance", "theme", "accent", "oled", "text size", "app language", "badge style", "badge colours",
-                    "home", "discover", "collections", "spoiler", "poster", "continue watching",
+                    "home", "discover", "collections", "spoiler", "poster", "continue watching", "watch party",
                     "streaming", "services",
                 )
             ) item {
@@ -615,6 +615,9 @@ fun TvSettingsScreen(
                         detail = stringResource(R.string.badge_appearance_detail),
                         onClick = { route = TvSettingsRoute.APPEARANCE },
                     )
+                    com.vortx.android.party.WatchPartySetting { label, detail, checked, change ->
+                        TvToggleRow(label, detail, checked) { change(!checked) }
+                    }
                     TvSettingsNavigationRow(
                         label = "Home & Discover",
                         detail = "Home rows, collections hub, and spoiler-safe mode.",

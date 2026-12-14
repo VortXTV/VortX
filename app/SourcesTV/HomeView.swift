@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// Native tvOS Home, driven by the **stremio-core** engine (via `CoreBridge`): a "Continue Watching"
@@ -120,14 +121,16 @@ struct HomeView: View {
             core: core, profiles: profiles, renderedHome: renderedContinueWatching
         )
         let renderedNextEpisodes = renderedContinueWatching.nextEpisodes.filter(TraktNextEpisodeHomeRow.permitsOpening)
+        // The focused Large poster and its caption need room to scale inside the rail mask.
+        let stripHeight: CGFloat = catalogPrefs.posterWidth == .large && !catalogPrefs.hidePosterLabels ? 520 : 470
         return NavigationStack {
             ZStack {
                 // The living backdrop: whichever poster is focused fills the screen with its
                 // artwork and details. Pure presentation, never focusable, so pressing up from
                 // the rails lands straight on the tab bar.
-                // detailsBottom = strip height (470) + a breathing gap, so the synopsis can never
+                // detailsBottom = strip height + a breathing gap, so the synopsis can never
                 // run into the rail header regardless of tab-bar safe-area shifts.
-                BrowseHeroBackdrop(model: focusModel, detailsBottom: 520) {
+                BrowseHeroBackdrop(model: focusModel, detailsBottom: stripHeight + 50) {
                     // #44: once focus SETTLES on a catalog item for ~3s, its muted FULL trailer fades in
                     // over the still backdrop but UNDER the logo / meta / synopsis (and under the rails), so
                     // the hero details stay visible OVER the clip exactly as they read over the still art.
@@ -158,11 +161,7 @@ struct HomeView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                         Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Home tab -> scroll here
-                        HStack {
-                            HomeSurpriseButton(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, Theme.Space.screenEdge)
+                        TVHomeActions(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
                         if !renderedContinueWatching.selection.items.isEmpty {
                             // The long-press menu is safe on every profile now: Details is pure
                             // navigation, and the dismiss routes into the overlay profile's own
@@ -220,7 +219,7 @@ struct HomeView: View {
                     .padding(.top, Theme.Space.sm)
                     .padding(.bottom, Theme.Space.xl)
                 }
-                .heroBottomStrip()
+                .heroBottomStrip(height: stripHeight)
                 // Re-selecting the active Home tab scrolls the rail strip back to the top.
                 .scrollToTopOnBump(TabScrollKeys.home)
                 .task(id: isActive && scenePhase == .active && continueWatchingSource == "trakt") {
@@ -296,6 +295,12 @@ struct HomeView: View {
         }
         .onChange(of: showCollectionsHub) { _, show in if show { collectionsHub.load() } }   // no clear() on toggle-off: render is gated on showCollectionsHub, and clear() blanked the shared hub for Discover too
         .onChange(of: core.boardRows.first?.id) { seed() }
+        // Built-in titles may arrive after an add-on has claimed the first
+        // row. Coalesce board work separately from hero selection.
+        .onReceive(core.$boardRows.dropFirst()) { _ in
+            guard isActive else { return }
+            TopShelfSnapshotWriter.publishAfterForYouSettles()
+        }
         .onChange(of: core.continueWatching.first?.id) { seed(); refreshTopPicks() }
         // The old `.onChange(of: core.revision)` hook observed every board/meta event. Observe the
         // durable history-receipt revision instead: Home first appearing after a board event reads the
@@ -707,6 +712,45 @@ struct HomeView: View {
     private var header: some View {
         VortXWordmark(fontSize: 42)
             .padding(.horizontal, Theme.Space.screenEdge)
+    }
+}
+
+private enum TVHomePartyActivationKey: EnvironmentKey {
+    static let defaultValue: Binding<UUID>? = nil
+}
+
+extension EnvironmentValues {
+    var tvHomePartyActivation: Binding<UUID>? {
+        get { self[TVHomePartyActivationKey.self] }
+        set { self[TVHomePartyActivationKey.self] = newValue }
+    }
+}
+
+/// Keep both actions together in the scrolling area. The shell owns the invite presentation.
+private struct TVHomeActions: View {
+    let isActive: Bool
+    let candidates: () -> HomeSurprisePool
+    let onOpen: (HomeSurpriseRoute) -> Void
+    @Environment(\.tvHomePartyActivation) private var activation
+    @ObservedObject private var lobby = WatchPartyLobby.shared
+
+    var body: some View {
+        HStack(spacing: Theme.Space.md) {
+            HomeSurpriseButton(isActive: isActive, candidates: candidates, onOpen: onOpen)
+            if isActive, lobby.eligible, let activation {
+                Button { activation.wrappedValue = UUID() } label: {
+                    Label("Watch Party", systemImage: "person.2.fill")
+                }
+                .buttonStyle(ChipButtonStyle(selected: lobby.connected, profileTinted: true))
+                .fixedSize()
+                .accessibilityHint("Start or join a party, or return to your room")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.screenEdge)
+        // The stack gap and the two insets clear the 50-point fade above the first row.
+        .padding(.top, Theme.Space.sm)
+        .focusSection()
     }
 }
 

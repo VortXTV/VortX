@@ -1507,6 +1507,7 @@ struct DetailView: View {
                                                                   type: m.type.isEmpty ? effectiveType : m.type,
                                                                   name: m.name, poster: m.poster,
                                                                   season: nil, episode: nil),
+                                               watchPartyOverview: m.description,
                                                titleMatchTarget: SourceTitleMatch.Target(title: m.name,
                                                    year: SourceTitleMatch.year(from: m.releaseInfo)),
                                                identityRoles: sourceIndexRoles,
@@ -1809,6 +1810,12 @@ struct DetailView: View {
                         TVDetailActionRow(spacing: Theme.Space.sm,
                                           accessibilityLabel: String(localized: "Trailer and title actions"),
                                           onMoveCommand: { direction in onDetailMove(direction, .secondary) }) {
+                            if let episode = primaryEpisode {
+                                WatchPartyEntry(meta: .init(libraryId: m.id, videoId: episode.id, type: "series",
+                                    name: m.name, poster: m.poster, season: episode.season, episode: episode.episode),
+                                    overview: episode.overview ?? m.description, artwork: m.poster,
+                                    onInteraction: { randomPlayIntent?.revoke() })
+                            }
                             // Library is the permanent secondary focus anchor. Trailer availability can change
                             // while metadata resolves, so it remains a neighbour rather than owning focus.
                             LibraryChip()
@@ -3119,6 +3126,7 @@ struct CoreEpisodeStreams: View {
                                    meta: PlaybackMeta(libraryId: meta.id, videoId: currentVideo.id, type: meta.type,
                                                       name: meta.name, poster: meta.poster,
                                                       season: currentVideo.season, episode: currentVideo.episode),
+                                   watchPartyOverview: currentVideo.overview ?? meta.description,
                                    titleMatchTarget: SourceTitleMatch.Target(title: meta.name,
                                        season: currentVideo.season, episode: currentVideo.episode),
                                    episodes: episodes,
@@ -3366,11 +3374,13 @@ struct FullBleedBackdrop: View {
 private typealias SourceRow = SourceQuickFilterPolicy.Row
 
 struct CoreStreamList: View {
+    @Environment(\.watchPartyPage) private var watchPartyPage
     @Environment(\.liveChannelPage) private var liveChannelPage
     let title: String
     /// The mounting detail/episode view's existing owner; never replace pending intent authority with a singleton.
     @ObservedObject var profiles: ProfileStore
     var meta: PlaybackMeta? = nil
+    var watchPartyOverview: String? = nil
     /// The mounting movie or episode owns the release target. Live pages leave it nil.
     var titleMatchTarget: SourceTitleMatch.Target? = nil
     var episodes: [CoreVideo] = []               // the season's episodes (series only), for the player's Prev/Next/Episodes
@@ -3476,7 +3486,7 @@ struct CoreStreamList: View {
     // Render only the top N ranked rows at a time; a popular title returns 4000+ sources and instantiating
     // every row (even lazily) plus reassigning identity ~4x/sec starved the tvOS focus engine. "Show more"
     // grows the window by a step. Ranking + auto-pick still run over the FULL list; this caps RENDERING only.
-    @State private var sourceRenderLimit = Self.sourceWindowInitial
+    @State private var sourceWindow = SourceResultWindow()
     private static let sourceWindowInitial = 100
     private static let sourceWindowStep = 100
     @State private var showQualityPicker = false   // level 1: pick a resolution tier
@@ -3666,6 +3676,87 @@ struct CoreStreamList: View {
         }
     }
 
+    private struct SourcePage: Identifiable {
+        let id: String
+        let addon: String
+        let shown: Int
+        let total: Int
+    }
+
+    private struct SourceDisplay {
+        var rows: [SourceRow] = []
+        var afterRow: [UUID: SourcePage] = [:]
+        var trailing: [SourcePage] = []
+        var unfinished: [SourcePage] = []
+    }
+
+    private func sourceDisplay(_ visible: [SourceQuickFilterPolicy.Group]) -> SourceDisplay {
+        guard showAllSources else { return SourceDisplay() }
+        var display = SourceDisplay()
+        var rows: [SourceRow] = []
+        var counts: [String: Int] = [:]
+        var lastRows: [String: UUID] = [:]
+        if sourceSort == .best {
+            let takes = sourceWindow.takes(visible.map { ($0.id, $0.rows.count) }, limit: Self.sourceWindowInitial)
+            for (g, take) in zip(visible, takes) {
+                let count = take ?? 0
+                let start = rows.count
+                for row in g.rows {
+                    if rows.count - start >= count { break }
+                    rows.append(row)
+                }
+                counts[g.id] = count
+                if count > 0 { lastRows[g.id] = g.rows[count - 1].id }
+            }
+        } else {
+            // Size and Seeders interleave add-ons. Keep one global order and put the
+            // named expansion buttons at its end, even for add-ons outside the first page.
+            let sorted = SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,
+                size: { (row: SourceRow) -> Double in StreamRanking.sizeForSort(row.stream) },
+                seeders: { (row: SourceRow) -> Int in StreamRanking.seedersForSort(row.stream) })
+            (rows, counts) = sourceWindow.sortedRows(sorted, limit: Self.sourceWindowInitial, id: \.groupID)
+        }
+        display.rows = rows
+        for group in visible {
+            let shown = counts[group.id] ?? 0
+            guard shown < group.rows.count else { continue }
+            let page = SourcePage(id: group.id, addon: group.group.addon, shown: shown, total: group.rows.count)
+            display.unfinished.append(page)
+            if let last = lastRows[group.id] { display.afterRow[last] = page }
+            else { display.trailing.append(page) }
+        }
+        return display
+    }
+
+    private var sourceBackToTop: some View {
+        Button {
+            parentFocusTarget?.wrappedValue = nil
+            sourceFocusTarget = nil
+            watchFocused = true
+        } label: {
+            Label("Back to top", systemImage: "arrow.up")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .accessibilityHint("Returns to the source controls.")
+    }
+
+    private func sourcePageButton(_ page: SourcePage) -> some View {
+        HStack(spacing: Theme.Space.md) {
+            Button {
+                sourceWindow.showMore(id: page.id, shown: page.shown, total: page.total, step: Self.sourceWindowStep)
+            } label: {
+                HStack(spacing: Theme.Space.sm) {
+                    Label("Show more", systemImage: "chevron.down").fixedSize()
+                    Text(verbatim: page.addon).lineLimit(1).truncationMode(.middle)
+                    Text("· \(page.shown) of \(page.total)").fixedSize()
+                }
+            }
+            .buttonStyle(ChipButtonStyle())
+            .accessibilityLabel("Show more from \(page.addon), \(page.shown) of \(page.total) shown")
+            sourceBackToTop.fixedSize()
+        }
+    }
+
     var body: some View {
         // While the player is up the tvOS shell stays MOUNTED behind it (RootView renders the player over an
         // opacity(0).disabled() RootTabView, it does not unmount the shell), so this body re-evaluates on every
@@ -3706,30 +3797,10 @@ struct CoreStreamList: View {
         let best = sourceList.best
         let streamCount = groups.reduce(0) { $0 + $1.streams.count }
         let visible = sourceList.quickFilterGroups.filter { sourceFilter == nil || $0.group.id == sourceFilter }
-        // Window the RENDERED rows: build at most `sourceRenderLimit` stable-id rows from the visible groups,
-        // stopping the moment the budget is hit (bounded string work, no matter how many thousand sources land).
-        // Ranking + auto-pick (playBest below) still read the FULL `groups`, never these windowed rows, so
-        // Watch-Now always picks the GLOBAL best, not the best of the first 100.
-        var rows: [SourceRow] = []
-        rows.reserveCapacity(sourceRenderLimit)
-        if sourceSort == .best {
-            buildRows: for g in visible {
-                for row in g.rows {
-                    rows.append(row)
-                    if rows.count >= sourceRenderLimit { break buildRows }
-                }
-            }
-        } else if showAllSources {
-            // Size and Seeders order the WHOLE filtered list across add-ons (one flat list on this screen),
-            // stable for ties and unknown values last, and only then take the render window. The rows are only
-            // drawn while the list is open, so a collapsed list never pays for the sort.
-            rows = Array(SourceSortPolicy.sorted(visible.flatMap(\.rows), by: sourceSort,
-                size: { (row: SourceRow) -> Double in StreamRanking.sizeForSort(row.stream) },
-                seeders: { (row: SourceRow) -> Int in StreamRanking.seedersForSort(row.stream) }).prefix(sourceRenderLimit))
-        }
-        let shownRows = rows
-        let visibleCount = visible.reduce(0) { $0 + $1.rows.count }   // total in the filtered view, for "Show more"
-        let hasMore = visibleCount > shownRows.count
+        // The display window never limits the ranked candidates for Watch or auto-pick.
+        let display = sourceDisplay(visible)
+        let shownRows = display.rows
+        let visibleCount = visible.reduce(0) { $0 + $1.rows.count }
         // Scope the readiness gate to THIS episode too (binge-desync fix): the unscoped progress counts every
         // episode's add-ons that ever loaded into meta_details, so a stale page would read "ready" off the
         // binge-advanced episode's counts and one press would resolve against streams that are not this
@@ -3762,6 +3833,22 @@ struct CoreStreamList: View {
             // In particular, the secondary row is not nested in `if let best`: a movie trailer remains
             // visible and playable while add-ons are loading, when no source is returned, and after a failed
             // source request.
+            if let meta, !isLive {
+                WatchPartySourceChoice(meta: meta, list: sourceList, pin: sourcePin, play: { stream, origin, grant in
+                    guard presenter.request == nil, playbackQueueToken == nil,
+                          targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration),
+                          playableURL(for: stream) != nil else { return }
+                    didAutoPick = true
+                    randomPlayIntent?.revoke()
+                    trackerPlaybackTask?.cancel()
+                    await playResolving(stream, explicit: !grant.automatic, startProposal: proposedInitialStart(fromStart: false),
+                                        sourceOrigin: origin, partyLaunch: grant)
+                }, chooseAnother: {
+                    randomPlayIntent?.revoke()
+                    didAutoPick = true
+                    showAllSources = true
+                })
+            }
             // PRIMARY: playback and source selection decisions. The same semantic row remains mounted while
             // the source state changes from loading -> ready -> failed, so its focus target never disappears.
             TVDetailActionRow(accessibilityLabel: String(localized: "Playback and source actions"),
@@ -3945,6 +4032,12 @@ struct CoreStreamList: View {
                         .buttonStyle(ChipButtonStyle())
                     }
                 }
+                if let meta, !isLive {
+                    WatchPartyEntry(meta: meta, overview: watchPartyOverview, artwork: meta.poster, onInteraction: {
+                        randomPlayIntent?.revoke()
+                        didAutoPick = true
+                    })
+                }
             }
 
             // SECONDARY: source-independent title actions are permanently mounted. Library is first and owns
@@ -4027,12 +4120,22 @@ struct CoreStreamList: View {
                                 } else {
                                     rowView
                                 }
+                                if let page = display.afterRow[row.id] {
+                                    sourcePageButton(page)
+                                }
                             }
-                            if hasMore {
-                                Button { sourceRenderLimit += Self.sourceWindowStep } label: {
-                                    Label("Show more · \(visibleCount - shownRows.count) more", systemImage: "chevron.down")
+                            ForEach(display.trailing) { page in sourcePageButton(page) }
+                            if display.unfinished.count > 1 {
+                                Button {
+                                    sourceWindow.showAcross(display.unfinished.map { ($0.id, $0.shown, $0.total) },
+                                                            step: Self.sourceWindowStep)
+                                } label: {
+                                    Label("Show more across add-ons", systemImage: "chevron.down")
                                 }
                                 .buttonStyle(ChipButtonStyle())
+                            }
+                            if let last = shownRows.last, display.afterRow[last.id] == nil && display.trailing.isEmpty {
+                                sourceBackToTop
                             }
                         }
                     }
@@ -4130,6 +4233,7 @@ struct CoreStreamList: View {
         // set) or backing out cancels/short-circuits it, leaving the full list.
         .task {
             guard !suppressPreferenceAutoPlay, randomPlayIntent == nil,
+                  !WatchPartyLobby.shared.isPartyPage(watchPartyPage),
                   initialTraktNextEpisodeOffer == nil,
                   SourcePreferences.shared.autoPickBest,
                   meta?.usesSeriesLifecycle == true,
@@ -4163,15 +4267,16 @@ struct CoreStreamList: View {
         .onChange(of: sourceIndex.streams.count, initial: false) { _, _ in scheduleSourceRefresh() }
         // Reset the render window when the list collapses (so re-expanding starts fresh at the top) or the
         // title changes (a new list should not inherit the previous title's expanded window).
-        .onChange(of: showAllSources, initial: false) { _, _ in if !showAllSources { sourceRenderLimit = Self.sourceWindowInitial } }
-        .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceRenderLimit = Self.sourceWindowInitial }
+        .onChange(of: showAllSources, initial: false) { _, _ in if !showAllSources { sourceWindow = SourceResultWindow() } }
+        .onChange(of: sourceList.quickFilters, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
         .onChange(of: sourceSort, initial: false) { _, _ in
-            sourceRenderLimit = Self.sourceWindowInitial
+            sourceWindow = SourceResultWindow()
             if SourcePreferences.shared.defaultSourceSort != sourceSort.rawValue {
                 SourcePreferences.shared.defaultSourceSort = sourceSort.rawValue
             }
         }
-        .onChange(of: meta?.libraryId, initial: false) { _, _ in sourceRenderLimit = Self.sourceWindowInitial }
+        .onChange(of: meta?.libraryId, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
+        .onChange(of: episodeStreamId, initial: false) { _, _ in sourceWindow = SourceResultWindow() }
         // Auxiliary contributors carry the exact title/episode token. Each owner clears the old publication
         // before loading a replacement, and SourceListModel checks the same token again before merging.
         .onAppear {
@@ -4668,6 +4773,7 @@ struct CoreStreamList: View {
         sourceOrigin: SourceOrigin? = nil
     ) {
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         trackerPlaybackTask?.cancel()
         randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
         // #95: a tapped TRAILER row (a Streailer/YouTube `ytId` source) is NOT a content stream. Route it to
@@ -4745,6 +4851,7 @@ struct CoreStreamList: View {
         fromStart: Bool = false,
         resumeSuggestion: AcceptedTrackerResume? = nil
     ) {
+        WatchPartyLobby.shared.sources.manualPick(videoID: meta?.videoId)
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
         guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
         trackerPlaybackTask?.cancel()
@@ -4953,9 +5060,14 @@ struct CoreStreamList: View {
         trackerResume: AcceptedTrackerResume? = nil,
         enginePreference: PlayerEngineRouter.Override? = nil,
         sourceOrigin: SourceOrigin? = nil,
-        randomAttempt: RandomPlayAttempt? = nil
+        randomAttempt: RandomPlayAttempt? = nil,
+        partyLaunch: WatchPartySourceLaunch? = nil
     ) async {
-        guard trackerChoiceIsCurrent(trackerResume) else { return }
+        var partyLaunchIsCurrent: Bool {
+            guard let partyLaunch else { return true }
+            return presenter.request == nil && partyLaunch.isCurrent
+        }
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         let targetHint = episodeHint
@@ -4980,7 +5092,10 @@ struct CoreStreamList: View {
         var torBoxWait: TorBoxUsenetWaitTicket?
         // Held until the play has started or given up, so a Ready offer is said only when it outlives the play.
         defer { torBoxWaits.finished(torBoxWait) }
-        if explicit, stream.isUsenet {
+        if partyLaunch?.automatic == true {
+            guard WatchPartyCatalog.directMedia(stream, episode: isEpisodePlayback) != nil else { return }
+            ref = nil
+        } else if explicit, stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=tv \(UsenetPlaybackDiagnostics.routes(stream))")
             torBoxWait = torBoxWaits.begin(for: stream)
@@ -5024,17 +5139,18 @@ struct CoreStreamList: View {
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
-            guard trackerChoiceIsCurrent(trackerResume) else { return }
+            guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
             let engineVideoID = bindEngine(to: stream, resolvedURL: ref.url, sourceOrigin: sourceOrigin)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
-            guard trackerChoiceIsCurrent(trackerResume) else { return }
+            guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
             guard let admittedStart = initialStartGate.admit(
                 startProposal,
                 currentSessionID: TraktAuth.storedSessionID
             ) else { return }
             // Clear the row only once the play has been admitted.
+            guard partyLaunchIsCurrent else { return }
             guard consumeRandomPlay(randomAttempt, ref: ref) else { return }
             randomHandedOff = true
             torBoxWait?.played()
@@ -5077,20 +5193,21 @@ struct CoreStreamList: View {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        guard trackerChoiceIsCurrent(trackerResume) else { return }
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)
-        guard trackerChoiceIsCurrent(trackerResume) else { return }
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         prepareTorrent(stream)
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
         guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
             sourcePlaybackMessage = MediaServerSource.staleSelectionMessage
             return
         }
-        guard trackerChoiceIsCurrent(trackerResume) else { return }
+        guard partyLaunchIsCurrent, trackerChoiceIsCurrent(trackerResume) else { return }
         guard let admittedStart = initialStartGate.admit(
             startProposal,
             currentSessionID: TraktAuth.storedSessionID
         ) else { return }
+        guard partyLaunchIsCurrent else { return }
         guard consumeRandomPlay(randomAttempt) else { return }
         presenter.request = PlaybackRequest(url: url, title: title, meta: meta, episodes: episodes,
                                             seriesInventoryAuthority: seriesInventoryAuthority,
@@ -5152,6 +5269,8 @@ struct CoreStreamList: View {
                         sourcePlayerMenu(stream, origin: origin)
                         Divider()
                         pinMenu(origin, stream)
+                        Divider()
+                        sourceBackToTop
                     }
                 // An NZB the viewer chose to wait for: progress, then Play now, under its own row.
                 if stream.isUsenet {
@@ -5165,6 +5284,7 @@ struct CoreStreamList: View {
             // label still dims and shows the lock icon, so it reads as non-playable.
             Button {} label: { streamLabel(addon, stream, enabled: false) }
                 .buttonStyle(RowFocusStyle())
+                .contextMenu { sourceBackToTop }
         }
     }
 

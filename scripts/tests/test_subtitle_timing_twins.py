@@ -68,7 +68,7 @@ EAR_BAR = "struct SubtitleEarTimingBar: View {"
 TV_PANEL = "private var optionsPanel: some View {"
 IOS_SHEET = "private func selectionSheet(_ p: Panel) -> some View {"
 TV_BODY = "    var body: some View {\n        playerSceneWithSessionObservers"
-IOS_BODY = "    var body: some View {\n        playerSceneWithWatchPartyOwnership"
+IOS_PLAYER_CONTENT = "    private var playerContent: some View {\n        playerSceneWithWatchPartyOwnership"
 DIMMING = ["Color.black", ".black.opacity", "scrim", "ignoresSafeArea", "maxHeight: .infinity", "dimm"]
 
 
@@ -280,8 +280,25 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         for name, text in (("PlayerScreen.swift", self.ios), ("TVPlayerView.swift", self.tv)):
             self.assertFalse_in("T_LINE_SEARCH", text, f"{name}: the picker's words stay in the picker")
 
+    def test_player_content_is_present_with_or_without_party_chat(self):
+        # Both the timing overlay and the file picker belong to the video, independent of the chat pane.
+        player = between(self.ios, ("struct PlayerScreen: View {", IOS_PLAYER_CONTENT))
+        body = declaration(player, "    var body: some View {")
+        layer = declaration(self.ios, "private struct PlayerLayer<Content: View>: View {")
+        self.assertEqual(declaration(layer, "var body: some View {"), "var body: some View { render() }")
+        layout = declaration(body, "layout {")
+        before, after = body.split(layout)
+        # Only local values may precede the layout. Gating the whole layout on chat hides the player too.
+        before = re.sub(r"//[^\n]*", "", before)
+        self.assertRegex(before, r"^\s*var body: some View \{\s+GeometryReader \{ viewport in\s+"
+                                 r"(?:let \w+ = [^{}\n]+\s+)+$")
+        self.assertEqual(after.split(), ["}", "}"])
+        self.assertRegex(layout, r"^layout \{\s+PlayerLayer \{ playerContent \}")
+        self.assertEqual(layout.count("PlayerLayer { playerContent }"), 1)
+        self.assertRegex(layout, r"if let ticket \{\s+partyChatPane\(ticket\)")
+
     def test_the_ear_bar_is_over_the_picture_outside_every_panel(self):
-        for name, text, panel, body in (("PlayerScreen.swift", self.ios, IOS_SHEET, IOS_BODY),
+        for name, text, panel, body in (("PlayerScreen.swift", self.ios, IOS_SHEET, IOS_PLAYER_CONTENT),
                                         ("TVPlayerView.swift", self.tv, TV_PANEL, TV_BODY)):
             self.assertFalse_in("SubtitleEarTimingBar(", declaration(text, panel), f"{name}: the bar is in a panel")
             host = declaration(text, body)
@@ -289,6 +306,7 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
             self.assertGreaterEqual(bar, 0, f"{name}: the bar is an overlay of the player body")
             overlay = host.rfind(".overlay(alignment: .top)", 0, bar)
             self.assertGreaterEqual(overlay, 0, f"{name}: the bar is aligned to the top of the picture")
+            self.assertRegex(host[overlay:bar], r"VStack\([^\n]+\) \{\s+if let ear = subtitleTiming\.earTool \{\s+$")
             for layer in DIMMING:
                 self.assertFalse_in(layer, host[overlay:bar + 400], f"{name}: the bar's host dims the picture")
 
@@ -318,8 +336,8 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreaterEqual(add, 0, "the subtitle list offers R_ADD_FILE")
         self.assertGreater(add, rows.find('String(localized: "Second subtitle")'), "the row is the list's last")
         self.assertEqual(rows.count("rs.append(", add), 0, "nothing is appended after the row")
-        self.assertTrue_in(".modifier(viewerSubtitleFileTargets)", declaration(self.ios, IOS_BODY),
-                           "the picker and the Mac drop sit on the player body")
+        self.assertTrue_in(".modifier(viewerSubtitleFileTargets)", declaration(self.ios, IOS_PLAYER_CONTENT),
+                           "the picker and the Mac drop sit on the video")
         self.assertTrue_in("ViewerSubtitleFileTargets(", declaration(self.ios, "private var viewerSubtitleFileTargets:"))
         opener = declaration(self.ios, "    private func openViewerSubtitleFile(")
         self.assertTrue_in("ViewerSubtitleFile.open(", opener, "the file is read off the main thread")

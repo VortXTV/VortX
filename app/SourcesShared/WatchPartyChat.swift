@@ -34,6 +34,35 @@ struct WatchPartyChatWire: CustomStringConvertible {
     }
 
     // Apply the same limits to authenticated incoming text. Never make a message an invite or link.
+    // The optional name travels inside the same encrypted v1 text. It never confers a role.
+    static func nickname(_ raw: String) -> String? {
+        guard raw.utf8.count <= 512 else { return nil }
+        let name = raw.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name.utf8.count <= 48, (1...20).contains(name.unicodeScalars.count),
+              name.range(of: #"\A[\p{L}\p{Nd}][\p{L}\p{Nd}\p{M} _-]*\z"#, options: .regularExpression) != nil,
+              name.range(of: #"\p{Nd}{7}"#, options: .regularExpression) == nil,
+              !["you", "host", "guest", "member", "party member", "system", "admin", "moderator", "vortx"]
+                .contains(name.lowercased()) else { return nil }
+        return name
+    }
+
+    static func message(_ text: String, nickname: String?) -> String? {
+        guard safe(text) else { return nil }
+        guard let nickname else { return text }
+        guard Self.nickname(nickname)?.utf8.elementsEqual(nickname.utf8) == true else { return nil }
+        let result = "【\(nickname)】 \(text)"
+        return safe(result) ? result : nil
+    }
+
+    static func parts(_ text: String) -> (nickname: String?, body: String) {
+        if text.hasPrefix("【"), let end = text.range(of: "】 ") {
+            let label = String(text[text.index(after: text.startIndex)..<end.lowerBound])
+            let body = String(text[end.upperBound...])
+            if message(body, nickname: label)?.utf8.elementsEqual(text.utf8) == true { return (label, body) }
+        }
+        return (nil, text)
+    }
+
     private static func safe(_ text: String) -> Bool {
         guard (1...240).contains(text.utf8.count) else { return false }
         let normalized = text.precomposedStringWithCompatibilityMapping
@@ -243,12 +272,30 @@ final class WatchPartyChat {
         sendSetting(enabled)
     }
 
+    private func canName(_ ticket: UUID) -> Bool {
+        guard wire != nil, self.ticket == ticket, mode == .on, grant?.canWrite == true,
+              access() == grant else { return false }
+        return true
+    }
+
+    func nicknameKey(ticket: UUID) -> String? {
+        guard canName(ticket) else { return nil }
+        let scope = Data("\(accountID)\u{0}\(profileID)".utf8)
+        return "vortx.party.nickname.v1." + Data(SHA256.hash(data: scope)).base64EncodedString()
+    }
+
+    func acceptedNickname(_ raw: String, ticket: UUID) -> String? {
+        guard canName(ticket), let name = WatchPartyChatWire.nickname(raw), anonymous(name) else { return nil }
+        return name
+    }
+
     @discardableResult
-    func write(ticket: UUID, text: String) -> Bool {
+    func write(ticket: UUID, text: String, nickname: String? = nil) -> Bool {
         update()
         guard self.ticket == ticket, mode == .on, grant?.canWrite == true,
               sent < WatchPartyChatWire.maximumSequence, sent == 0 || lastTime - lastSent >= 2_000,
-              anonymous(text), let box = wire?.seal(text, sender: sender, sequence: sent + 1) else { return false }
+              let message = WatchPartyChatWire.message(text, nickname: nickname), anonymous(message),
+              let box = wire?.seal(message, sender: sender, sequence: sent + 1) else { return false }
         update()
         guard self.ticket == ticket, mode == .on, grant?.canWrite == true else { return false }
         sent += 1

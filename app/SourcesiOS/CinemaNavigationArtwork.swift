@@ -61,14 +61,22 @@ struct CinemaNavigationShell<Navigation: View, Content: View>: View {
     }
 }
 
-/// OS 26 hands the bar to the system, which softly blurs whatever scrolls beneath it (the iOS bar
-/// treatment). Older systems and Reduce Transparency draw their own backdrop instead.
+/// The Mac menu and page picker each carry their own glass. Reserve their space without
+/// drawing a second, full-width surface or a scroll-edge blur across the artwork.
 private struct CinemaFloatingNavigationBar<Navigation: View>: ViewModifier {
     let navigation: Navigation
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, macOS 26.0, *), !reduceTransparency {
+        #if os(macOS)
+        if #available(macOS 26.0, *) {
+            content.safeAreaInset(edge: .top, spacing: 0) { navigation }
+                .scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            content.safeAreaInset(edge: .top, spacing: 0) { navigation }
+        }
+        #else
+        if #available(iOS 26.0, *), !reduceTransparency {
             content
                 .safeAreaBar(edge: .top, spacing: 0) { navigation }
                 .scrollEdgeEffectStyle(.soft, for: .top)
@@ -77,6 +85,7 @@ private struct CinemaFloatingNavigationBar<Navigation: View>: ViewModifier {
                 navigation.background { CinemaNavigationBackdrop(reduceTransparency: reduceTransparency) }
             }
         }
+        #endif
     }
 }
 

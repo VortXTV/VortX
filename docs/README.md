@@ -13,6 +13,7 @@
 ## Developing and contributing
 
 - [Contributing](../CONTRIBUTING.md): focused changes, testing, generated projects and licensing.
+- [Contributor engine](CONTRIBUTOR-ENGINE.md) explains how to request an invitation and test a local Apple or Android build.
 - [Building and source boundaries](BUILDING.md): what a public clone can build and what needs the VortX engine.
 - [Native release packaging](native-release-packaging.md): pinned inputs and the checks every release package passes.
 - [Design system](DESIGN-SYSTEM.md): the shared visual direction across TV, touch and pointer devices.

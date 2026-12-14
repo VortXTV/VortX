@@ -467,6 +467,29 @@ do {
     check(TopShelfSnapshot.read(from: file) == eight, "normal titles, artwork and progress are never compacted")
     check(TopShelfSnapshot.write([], to: file), "explicit privacy clear still replaces valid content")
 
+    // Extension feedback is optional, bounded and separate from the snapshot.
+    let fm = FileManager.default
+    let feedback = directory.appendingPathComponent("feedback", isDirectory: true)
+    let cache = TopShelfSnapshot.storageDirectoryURL(inContainer: feedback)
+    try! fm.createDirectory(at: cache, withIntermediateDirectories: true)
+    let receipt = cache.appendingPathComponent("vortx-top-shelf-output-v1")
+    check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == nil, "no invented provider response")
+    for output in [TopShelfSnapshot.ProviderOutput.rows, .spotlight, .empty, .unavailable] {
+        TopShelfSnapshot.noteProviderOutput(output, inContainer: feedback)
+        check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == output, "last extension output retained")
+    }
+    check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback, now: Date().addingTimeInterval(90_000)) == nil,
+          "a day-old provider response is not current")
+    try! Data(repeating: 0x41, count: 128).write(to: receipt)
+    check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == nil, "oversized provider response ignored")
+    try! fm.removeItem(at: receipt)
+    let witness = cache.appendingPathComponent("witness")
+    try! Data("empty".utf8).write(to: witness)
+    try! fm.createSymbolicLink(at: receipt, withDestinationURL: witness)
+    TopShelfSnapshot.noteProviderOutput(.rows, inContainer: feedback)
+    check(TopShelfSnapshot.lastProviderOutput(inContainer: feedback) == nil &&
+          (try? Data(contentsOf: witness)) == Data("empty".utf8), "no provider feedback through a symlink")
+
     // Diagnostic outcomes must not change the compatibility reader/writer or valid-empty semantics.
     let diagnosticFile = directory.appendingPathComponent("diagnostic.json")
     check(TopShelfSnapshot.readResult(from: nil).status == .noContainer,

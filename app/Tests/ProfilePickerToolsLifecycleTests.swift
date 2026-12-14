@@ -249,10 +249,17 @@ enum VortxAccountFileAccess { enum Failure: Error { case fixture } }
         }
         do {
             let h = Harness(); let old = await h.presentReady()
-            var lease: ProfilePickerToolsLease? = .init(routeID: old, controller: h.model)
+            let admission = ProfilePickerToolsRouteAdmission(isForeground: true)
+            var lease: ProfilePickerToolsLease? = .init(routeID: old, controller: h.model, admission: admission)
+            admission.setForeground(false)
+            check(!admission.permits && admission.isPresented, "a share cover keeps the route but suspends files")
+            admission.setForeground(true)
+            check(admission.permits, "return from a system sheet restores the current route")
             check(lease?.routeID == old, "presentation lease records its original route")
             let current = await h.presentReady(); h.model.begin(.download, route: current)
-            lease = nil; await settle { h.model.picker != nil }
+            lease = nil; await settle { h.model.picker != nil && !admission.isPresented }
+            admission.setForeground(true)
+            check(!admission.permits && !admission.isPresented, "retired route cannot reopen or share")
             check(h.model.picker?.routeID == current, "old presentation teardown cannot cancel a newer Tools route")
             h.model.cancel()
         }

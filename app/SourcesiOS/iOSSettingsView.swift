@@ -242,6 +242,7 @@ struct iOSSettingsView: View {
     /// The Mac keeps the exact same setting bindings, but scopes the dense desktop form to a real
     /// category so it is navigable rather than a single tall, narrow scrolling column.
     @State private var macSettingsCategory: MacSettingsCategory = .profile
+    @FocusState private var macSettingsSearchFocused: Bool
     #endif
 
     /// The phone keeps the Settings form tight and scannable. Regular iPad layouts and macOS have enough
@@ -264,10 +265,6 @@ struct iOSSettingsView: View {
             macSettingsShell
             #else
             Form {
-                // Phase-0 seeding banner for the com.vortx move (see MoveSeeding): pinned above the search
-                // field, ungated by the settings filter so the move state is ALWAYS inspectable here. Not
-                // launch-gated (unlike the nag sheet): signed-out it prompts, signed-in it confirms.
-                styledSettingsSection(seedingSection)
                 // Search field pinned at the top: typing filters the sections below (additive, the whole
                 // tree stays intact and returns the moment the field is cleared).
                 styledSettingsSection(searchSection)
@@ -275,30 +272,11 @@ struct iOSSettingsView: View {
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 }
-                // Each section's row cards use the brand surface, not the system grouped grey (#49
-                // follow-up): `.listRowBackground` on a Section repaints all its rows. Combined with
-                // `.scrollContentBackground(.hidden)` + the canvas background below, the cards now read
-                // as warm dark surfaces with canvas showing between them, matching the rest of the app
-                // (and identical on iPadOS, which shares this view). Each section is gated by
-                // `sectionMatches`, so an empty query shows the whole tree and a query keeps only the hits.
-                if sectionMatches(.profiles) { styledSettingsSection(profilesSection) }
-                if sectionMatches(.language) { styledSettingsSection(languageSection) }
-                if sectionMatches(.account) { styledSettingsSection(accountSection) }
-                if sectionMatches(.stremioMirror) { styledSettingsSection(stremioMirrorSection) }
-                if sectionMatches(.playback) { styledSettingsSection(playbackSection) }
-                if sectionMatches(.downloads) { styledSettingsSection(downloadsSection) }
-                if sectionMatches(.notifications) { styledSettingsSection(notificationsSection) }
-                if sectionMatches(.streams) { styledSettingsSection(streamsSection) }
-                if sectionMatches(.community) { styledSettingsSection(communitySection) }
-                if sectionMatches(.server) { styledSettingsSection(serverSection) }
-                if sectionMatches(.tabBar) { styledSettingsSection(tabBarSection) }
-                if sectionMatches(.appearance) { styledSettingsSection(appearanceSection) }
-                if sectionMatches(.audioSubtitle) { styledSettingsSection(audioSubtitleSection) }
-                if sectionMatches(.subtitle) { styledSettingsSection(subtitleSection) }
-                if sectionMatches(.advanced) { styledSettingsSection(advancedSection) }
-                if sectionMatches(.backup) { styledSettingsSection(backupSection) }
-                if sectionMatches(.about) { styledSettingsSection(aboutSection) }
-                if sectionMatches(.engine) { styledSettingsSection(engineSection) }
+                // Build one section at a time. A single Form tuple of every branch can
+                // exhaust the main thread stack as SwiftUI resolves its type on iPhone.
+                ForEach(SettingsSearchSection.allCases.filter(sectionMatches), id: \.self) { section in
+                    settingsSection(section)
+                }
             }
             // Grouped form style renders proper inset section cards + headers and a centered column
             // on macOS (the default macOS form style is the ugly full-width label-left layout). On the
@@ -313,6 +291,7 @@ struct iOSSettingsView: View {
             .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
             .frame(maxWidth: usesWideSettingsLayout ? 1120 : .infinity, alignment: .center)
             .padding(.horizontal, usesWideSettingsLayout ? Theme.Space.sm : 0)
+            .phonePartyTitle(String(localized: "Settings"))
             #endif
         }
             // The whole Form follows the app accent (#49): toggles, segmented selections, picker
@@ -579,13 +558,11 @@ struct iOSSettingsView: View {
                 .frame(width: 1)
                 .accessibilityHidden(true)
             Form {
-                styledSettingsSection(seedingSection)
-                styledSettingsSection(searchSection)
                 if isSearching && !hasAnySettingsMatch {
                     styledSettingsSection(noSettingsMatchRow)
                 } else {
                     ForEach(macVisibleSettingsSections, id: \.title) { section in
-                        macSettingsSection(section)
+                        settingsSection(section)
                     }
                 }
             }
@@ -593,11 +570,51 @@ struct iOSSettingsView: View {
             .scrollContentBackground(.hidden)
             .listRowInsets(settingsRowInsets)
             .modifier(MacSettingsTypography())
+            .safeAreaInset(edge: .top, spacing: 0) { macSettingsSearchField }
+            .onDisappear { macSettingsSearchFocused = false }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(VortXProfileGlassCanvas(tint: Theme.Palette.accent).ignoresSafeArea())
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.Palette.canvas.ignoresSafeArea())
+    }
+
+    // Keep a single native editor outside the Form's changing rows. The prompt,
+    // icon and spare space all belong to the same click target.
+    private var macSettingsSearchField: some View {
+        HStack(spacing: Theme.Space.sm) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .accessibilityHidden(true)
+            TextField("Search settings", text: $settingsQuery, prompt: Text("Search settings"))
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(Theme.Typography.body)
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .autocorrectionDisabled(true)
+                .focused($macSettingsSearchFocused)
+                .accessibilityLabel("Search settings")
+            if !settingsQuery.isEmpty {
+                Button {
+                    settingsQuery = ""
+                    macSettingsSearchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, Theme.Space.md)
+        .frame(maxWidth: .infinity, minHeight: 52)
+        .vortxGlassField(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { macSettingsSearchFocused = true })
+        .padding(.horizontal, Theme.Space.md)
+        .padding(.vertical, Theme.Space.sm)
+        .background(Theme.Palette.canvas)
     }
 
     private var macSettingsCategoryRail: some View {
@@ -617,6 +634,7 @@ struct iOSSettingsView: View {
             VStack(spacing: 4) {
                 ForEach(MacSettingsCategory.allCases) { category in
                     Button {
+                        macSettingsSearchFocused = false
                         macSettingsCategory = category
                         settingsQuery = ""
                     } label: {
@@ -663,31 +681,31 @@ struct iOSSettingsView: View {
         return macSettingsCategory.sections
     }
 
-    /// Typed section routing keeps the Form's compiler work bounded and prevents the Mac presentation
-    /// from growing a second copy of any settings control or binding.
-    @ViewBuilder private func macSettingsSection(_ section: SettingsSearchSection) -> some View {
+    #endif
+
+    // Erase each individual section before joining the branches, keeping both Forms shallow.
+    private func settingsSection(_ section: SettingsSearchSection) -> AnyView {
         switch section {
-        case .profiles: styledSettingsSection(profilesSection)
-        case .language: styledSettingsSection(languageSection)
-        case .account: styledSettingsSection(accountSection)
-        case .stremioMirror: styledSettingsSection(stremioMirrorSection)
-        case .playback: styledSettingsSection(playbackSection)
-        case .downloads: styledSettingsSection(downloadsSection)
-        case .notifications: styledSettingsSection(notificationsSection)
-        case .streams: styledSettingsSection(streamsSection)
-        case .community: styledSettingsSection(communitySection)
-        case .server: styledSettingsSection(serverSection)
-        case .tabBar: styledSettingsSection(tabBarSection)
-        case .appearance: styledSettingsSection(appearanceSection)
-        case .audioSubtitle: styledSettingsSection(audioSubtitleSection)
-        case .subtitle: styledSettingsSection(subtitleSection)
-        case .advanced: styledSettingsSection(advancedSection)
-        case .backup: styledSettingsSection(backupSection)
-        case .about: styledSettingsSection(aboutSection)
-        case .engine: styledSettingsSection(engineSection)
+        case .profiles: return AnyView(styledSettingsSection(profilesSection))
+        case .language: return AnyView(styledSettingsSection(languageSection))
+        case .account: return AnyView(styledSettingsSection(accountSection))
+        case .stremioMirror: return AnyView(styledSettingsSection(stremioMirrorSection))
+        case .playback: return AnyView(styledSettingsSection(playbackSection))
+        case .downloads: return AnyView(styledSettingsSection(downloadsSection))
+        case .notifications: return AnyView(styledSettingsSection(notificationsSection))
+        case .streams: return AnyView(styledSettingsSection(streamsSection))
+        case .community: return AnyView(styledSettingsSection(communitySection))
+        case .server: return AnyView(styledSettingsSection(serverSection))
+        case .tabBar: return AnyView(styledSettingsSection(tabBarSection))
+        case .appearance: return AnyView(styledSettingsSection(appearanceSection))
+        case .audioSubtitle: return AnyView(styledSettingsSection(audioSubtitleSection))
+        case .subtitle: return AnyView(styledSettingsSection(subtitleSection))
+        case .advanced: return AnyView(styledSettingsSection(advancedSection))
+        case .backup: return AnyView(styledSettingsSection(backupSection))
+        case .about: return AnyView(styledSettingsSection(aboutSection))
+        case .engine: return AnyView(styledSettingsSection(engineSection))
         }
     }
-    #endif
 
     // MARK: Profiles
 
@@ -769,57 +787,41 @@ struct iOSSettingsView: View {
         }
     }
 
-    // MARK: Move seeding (Phase 0 of the com.vortx move)
-
-    /// The persistent Settings twin of the launch nag (MoveSeedingNagView): while this device owes its
-    /// first VortX-account sync it prompts (sign-in + the file-backup decline path, both reusing the
-    /// flows this screen already owns); once seeded it confirms with the live last-sync time.
-    @ViewBuilder private var seedingSection: some View {
-        Section {
-            if vortxSync.hasCompletedFirstSync {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(MoveSeeding.backedUpLine(
-                            synchronizationIsComplete: vortxSync.synchronizationIsComplete,
-                            pendingSettingsMessage: vortxSync.pendingSettingsMessage
-                        )).font(.subheadline.weight(.semibold))
-                        Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "checkmark.icloud.fill").foregroundStyle(Theme.Palette.accent)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label(MoveSeeding.headline, systemImage: "shippingbox.fill")
-                        .font(.subheadline.weight(.semibold))
-                    Text(MoveSeeding.message)
+    // Keep the live sync state with the backup actions, including changes still pending.
+    @ViewBuilder private var backupStatus: some View {
+        if vortxSync.hasCompletedFirstSync {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(MoveSeeding.backedUpLine(
+                        synchronizationIsComplete: vortxSync.synchronizationIsComplete,
+                        pendingSettingsMessage: vortxSync.pendingSettingsMessage
+                    )).font(.subheadline.weight(.semibold))
+                    Text(MoveSeeding.lastSyncLine(vortxSync.lastSyncAt))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                if vortxSync.isSignedIn {
-                    // Signed in but the first round-trip has not landed yet: offer the manual kick.
-                    Button {
-                        Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
-                    } label: {
-                        Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                } else {
-                    PushLink("Sign in / Create account") { SyncSettingsView() }
-                        .font(.subheadline.weight(.semibold))
-                }
-                Button {
-                    do {
-                        backupDocument = try BackupDocument.settings()
-                        showBackupExporter = true
-                    } catch {
-                        backupAlert = BackupAlert(title: String(localized: "Backup Failed"), message: error.localizedDescription)
-                    }
-                } label: {
-                    Label("Export backup instead", systemImage: "arrow.up.doc")
-                }
+            } icon: {
+                Image(systemName: "checkmark.icloud.fill").foregroundStyle(Theme.Palette.accent)
             }
-        } header: {
-            Text("Moving day")
+        } else if vortxSync.isSignedIn {
+            Text(MoveSeeding.backedUpLine(
+                synchronizationIsComplete: false,
+                pendingSettingsMessage: vortxSync.pendingSettingsMessage
+            ))
+                .font(.subheadline).foregroundStyle(.secondary)
+            Button {
+                Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
+            } label: {
+                Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(MoveSeeding.headline, systemImage: "icloud")
+                    .font(.subheadline.weight(.semibold))
+                Text(MoveSeeding.message)
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            PushLink("Sign in / Create account") { SyncSettingsView() }
+                .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -889,6 +891,7 @@ struct iOSSettingsView: View {
     }
 
     @ViewBuilder private var playbackSection: some View {
+        let installedExternalPlayers = discoveredPlayers ?? []
         Section {
             if PlaybackSettings.directLinksOnlyForced {
                 // This build does not bundle the torrent engine: read-only, no toggle.
@@ -1061,6 +1064,9 @@ struct iOSSettingsView: View {
             }
         } header: {
             Text("Playback")
+                .onAppear {
+                    if discoveredPlayers == nil { discoveredPlayers = ExternalPlayer.installed }
+                }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(PlaybackSettings.directLinksOnlyForced
@@ -1216,9 +1222,9 @@ struct iOSSettingsView: View {
         .background(Theme.Palette.canvas.ignoresSafeArea())
     }
 
-    /// External players present on this device, the choices the "Play in" picker offers. Evaluated once
-    /// per view build; installing a new player after launch needs a Settings re-open to appear.
-    private var installedExternalPlayers: [ExternalPlayer.Target] { ExternalPlayer.installed }
+    // Defer synchronous application lookups until Playback becomes visible.
+    // Each Settings visit shares a single result between the picker and footer.
+    @State private var discoveredPlayers: [ExternalPlayer.Target]?
 
     private var effectiveDirectLinksOnly: Bool { PlaybackSettings.directLinksOnly }
 
@@ -2013,6 +2019,7 @@ struct iOSSettingsView: View {
     @ViewBuilder private var appearanceSection: some View {
         Section {
             ContinueWatchingSettingsView()
+            WatchPartySettingsToggle()
             BrowseAmbientSettings()
             Toggle("Quick view", isOn: $quickViewEnabled)
             Text("Open compact details before entering a full title page. Applies to catalog cards across Home and Discover.")
@@ -2037,7 +2044,7 @@ struct iOSSettingsView: View {
             PushLink("Streaming services") { iOSReorderServicesView() }
             PushLink("Discover & region") { iOSDiscoverSettingsView() }
             // The full "Upcoming" calendar (next air / release dates of library + watchlisted titles).
-            PushLink("Upcoming") { iOSUpcomingScreen() }
+            NavigationLink("Upcoming") { iOSUpcomingScreen() }
             // Fold Search into Discover (one combined surface with a search field above the browse) so the
             // tab bar is less cluttered on mobile. Default OFF, fully reversible; Search returns as its own tab.
             Toggle("Combine Discover & Search", isOn: $mergeDiscoverSearch)
@@ -2299,6 +2306,7 @@ struct iOSSettingsView: View {
 
     private var backupSection: some View {
         Section {
+            backupStatus
             Button {
                 do {
                     backupDocument = try BackupDocument.settings()
@@ -2443,7 +2451,7 @@ struct iOSSettingsView: View {
 /// case-insensitive substring of any title or row label. Keywords are stored lowercased so matching
 /// is a plain `contains` with no per-keystroke re-casing. Kept in sync with the sections `iOSSettingsView`
 /// actually renders (the tvOS `SettingsView` keeps its own equivalent list).
-private enum SettingsSearchSection: CaseIterable {
+private enum SettingsSearchSection: CaseIterable, Hashable {
     case profiles, language, account, stremioMirror, playback, downloads, notifications, streams,
          community, server, tabBar, appearance, audioSubtitle, subtitle, advanced, backup, about, engine
 
@@ -2505,7 +2513,7 @@ private enum SettingsSearchSection: CaseIterable {
                               "paired devices", "revoke", "seek anywhere", "use a mac", "mac as engine",
                               "pair a mac"]
         case .tabBar: return ["tab", "discover tab", "live tv tab", "library tab", "search tab"]
-        case .appearance: return ["editorial home rows", "collections on home", "collections on discover",
+        case .appearance: return ["watch party", "party chat", "invitations", "editorial home rows", "collections on home", "collections on discover",
                                   "refresh collections", "streaming services", "discover & region",
                                   "combine discover", "budget & box office", "spoiler", "blur", "poster style",
                                   "theme file", "import theme",
@@ -2629,7 +2637,7 @@ private struct MacDownloadLocationSettings: View {
                     .disabled(locations.selectedFolderName == nil)
                 MacDownloadFolderButton()
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(ChipButtonStyle(profileTinted: true))
         }
         .alert("Couldn’t choose download folder", isPresented: Binding(
             get: { chooseError != nil }, set: { if !$0 { chooseError = nil } }

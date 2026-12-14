@@ -480,3 +480,166 @@ for (const [reason, retire] of Object.entries({
     }
   });
 }
+
+for (const tv of [false, true]) {
+  test(`112 sources expand in place and return to the source controls on ${tv ? "TV" : "web"}`, async () => {
+    let calls = 0;
+    const source = titled("a", Array.from({ length: 112 }, (_, i) => `Film ${i} 1080p`));
+    source.addonName = "Cinema";
+    const host = await overlay({ tv, streams: async () => { calls++; return [source]; } });
+    try {
+      await openDetail(host, [], "movie", "tt1"); await flush();
+      await press(host, '[data-action="toggle-sources"]');
+      search(host, "1080p");
+      const more = '[data-action="source-more"]';
+      const stale = host.querySelector(more);
+      assert.ok(stale);
+      assert.match(stale.textContent, /Show more from Cinema/);
+      assert.match(host.textContent, /40 of 112 shown/);
+      await press(host, more);
+      assert.equal(host.querySelectorAll(".stream").length, 80);
+      assert.equal(focused(host).index, "40");
+      assert.match(host.textContent, /80 of 112 shown/);
+      assert.ok(host.querySelector('[data-action="source-page"][data-page="1"]'));
+      await handleDetailClick(stale);
+      assert.equal(host.querySelectorAll(".stream").length, 80);
+      await press(host, more);
+      assert.equal(focused(host).index, "80");
+      assert.equal(host.querySelectorAll(".stream").length, 112);
+      assert.equal(host.querySelector(more), null);
+      assert.match(host.querySelector(".source-return").textContent, /112 of 112 shown/);
+      assert.equal(host.querySelector(".source-pagination"), null, "all matches are already on screen");
+      const controls = host.querySelector(".source-search");
+      let scrolled = false;
+      controls.scrollIntoView = options => { scrolled = options.block === "start"; };
+      await press(host, '[data-action="source-top"]');
+      assert.ok(scrolled);
+      assert.equal(focused(host).action, "source-sort");
+      assert.equal(host.querySelector(".source-query").value, "1080p");
+      assert.equal(host.querySelectorAll(".stream").length, 112);
+      assert.equal(calls, 1);
+      assert.deepEqual(globalThis.tvFocusFixture.played, []);
+      await press(host, '.stream[data-index="111"]');
+      assert.deepEqual(globalThis.tvFocusFixture.played, [source.streams[111].url]);
+      await press(host, '[data-action="source-fewer"]');
+      assert.equal(host.querySelectorAll(".stream").length, 40);
+      await press(host, '[data-action="source-page"][data-page="1"]');
+      assert.match(host.textContent, /Sources 41–80 of 112/);
+      assert.equal(host.querySelectorAll(".stream").length, 40);
+      search(host, "noresults");
+      assert.equal(host.querySelector(more), null);
+      assert.equal(host.querySelector('[data-action="source-top"]'), null);
+      search(host, "1080p");
+      assert.equal(host.querySelectorAll(".stream").length, 40);
+    } finally { cleanUp(host); }
+  });
+}
+
+test("top three keeps duplicate installations and split sections independent, including the exact click", async () => {
+  const titles = Array.from({ length: 12 }, (_, i) => `${i < 6 ? "Direct" : "Uncached"} 1080p ${i + 1} GB`);
+  const a = titled("first", titles), b = titled("second", titles);
+  for (const group of [a, b]) {
+    group.transportUrl = "https://private.invalid/secret";
+    group.addonName = "Studio & Co";
+  }
+  const host = await overlay({ streams: async () => [a, b] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-separate"]');
+    await press(host, '[data-action="source-sort"][data-sort="size"]');
+    await press(host, '[data-action="source-limit"]');
+    const more = '[data-action="source-more"]';
+    const targets = host.querySelectorAll(more);
+    assert.equal(targets.length, 4);
+    for (const target of targets) {
+      assert.doesNotMatch(target.closest(".source-addon-page").innerHTML, /private\.invalid|secret|media\.invalid/);
+      assert.match(target.textContent, /Studio & Co/);
+    }
+    assert.match(targets[1].textContent, /Studio & Co \(2\)/);
+    await handleDetailClick(targets[1]); await flush();
+    const ids = () => host.querySelectorAll(".stream").map(n => n.dataset.group + "/" + n.dataset.index);
+    assert.deepEqual(ids().slice(0, 9), ["0/5","1/5","0/4","1/4","0/3","1/3","1/2","1/1","1/0"]);
+    assert.equal(ids().length, 15);
+    assert.equal(host.querySelectorAll(more).length, 3);
+    assert.equal(focused(host).group, "1");
+    assert.equal(focused(host).index, "2");
+    await press(host, '.stream[data-group="1"][data-index="0"]');
+    assert.equal(globalThis.tvFocusFixture.played.at(-1), b.streams[0].url);
+    await press(host, '[data-action="source-fewer"]');
+    assert.equal(ids().length, 12);
+    await press(host, more);
+    await press(host, '[data-action="source-sort"][data-sort="best"]');
+    assert.equal(ids().length, 12, "a new sort resets individual windows, not the top-three setting");
+  } finally { cleanUp(host); }
+});
+
+test("expanding an exact file leaves its alternatives closed, focusable and playable by the original index", async () => {
+  const source = titled("cinema", Array(42).fill("[RD+] WEB-DL"));
+  source.addonName = "https://private.invalid/secret";
+  source.streams.forEach((stream, i) => Object.assign(stream, {
+    url: "https://media.invalid/" + i + ".mp4", fileIdx: 0,
+    infoHash: "0123456789abcdef0123456789abcdef01234567", title: "Film 1080p",
+  }));
+  const host = await overlay({ streams: async () => [source] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    const footer = host.querySelector(".source-addon-page");
+    assert.doesNotMatch(footer.innerHTML, /private\.invalid|secret|media\.invalid|012345/);
+    assert.equal(footer.closest('[role="group"]'), null);
+    await press(host, '[data-action="source-more"]');
+    assert.equal(focused(host).action, "source-alternatives");
+    assert.equal(host.querySelectorAll('[data-action="source-alternatives"]').length, 1);
+    assert.equal(host.querySelector('.stream[data-index="41"]').disabled, true);
+    assert.deepEqual(globalThis.tvFocusFixture.played, []);
+    await press(host, '[data-action="source-alternatives"]');
+    await press(host, '.stream[data-index="41"]');
+    assert.deepEqual(globalThis.tvFocusFixture.played, [source.streams[41].url]);
+  } finally { cleanUp(host); }
+});
+
+test("top three counts a group crossing the 40-row boundary once, with the other groups unchanged", async () => {
+  const groups = Array.from({ length: 14 }, (_, i) => titled("studio" + i, Array(i === 13 ? 6 : 3).fill("1080p")));
+  const host = await overlay({ streams: async () => groups });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-limit"]');
+    assert.equal(host.querySelector(".source-count").textContent, "42 of 45 sources");
+    await press(host, '[data-action="source-more"]');
+    assert.equal(host.querySelector(".source-count").textContent, "45 of 45 sources");
+    assert.equal(host.querySelectorAll(".stream").length, 45);
+    assert.equal(host.querySelectorAll('.stream[data-group="13"]').length, 6);
+    await press(host, '[data-action="source-fewer"]');
+    assert.equal(host.querySelectorAll(".stream").length, 40);
+    await press(host, '[data-action="source-page"][data-page="1"]');
+    assert.deepEqual(host.querySelectorAll(".stream").map(n => n.dataset.index), ["1", "2"]);
+    await press(host, '[data-action="source-more"]');
+    assert.deepEqual(host.querySelectorAll(".stream").map(n => n.dataset.index), ["1", "2", "3", "4", "5"]);
+  } finally { cleanUp(host); }
+});
+
+test("112 matches can be read and collapsed from top three without leaving the selected add-on filter", async () => {
+  const a = titled("cinema", Array(112).fill("Movie 1080p")), b = titled("other", ["Movie 720p"]);
+  const host = await overlay({ streams: async () => [a, b] });
+  try {
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await press(host, '[data-action="toggle-sources"]');
+    await press(host, '[data-action="source-limit"]');
+    for (const n of [3, 43, 83, 112]) {
+      if (n > 3) await press(host, '[data-action="source-more"]');
+      assert.equal(host.querySelectorAll('.stream[data-group="0"]').length, n);
+      assert.equal(host.querySelectorAll('.stream[data-group="1"]').length, 1);
+      assert.match(host.textContent, new RegExp(n + " of 112 shown"));
+    }
+    await press(host, '[data-action="source-fewer"]');
+    assert.equal(host.querySelectorAll(".stream").length, 4);
+    await press(host, '[data-action="filter"][data-base="cinema"]');
+    await press(host, '[data-action="source-more"]');
+    await press(host, '[data-action="source-top"]');
+    assert.equal(focused(host).base, "cinema");
+    assert.equal(host.querySelectorAll(".stream").length, 80);
+    assert.equal(host.querySelector('.stream[data-group="1"]'), null);
+  } finally { cleanUp(host); }
+});

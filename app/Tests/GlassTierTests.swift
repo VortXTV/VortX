@@ -180,13 +180,13 @@ enum GlassTierTests {
     }
 
     /// r2 L6 and 2.4: VortX draws a shadow or glow of its own only on the tiers whose shadow layer is ours.
-    /// Frost and Tint use our tokens; on Liquid the system glass draws the only shadow (no double shadows);
+    /// Frost and Tint use our tokens; Liquid owns the shadow at the shared glass layer (no double shadows);
     /// Solid (Effects Off, Reduce Transparency, Increase Contrast) draws none.
     private static func ownedShadows() {
         check(!VortXGlassGate.ownsShadow(.solid), "Solid draws no shadow of ours")
         check(VortXGlassGate.ownsShadow(.tint), "Tint keeps our shadow tokens")
         check(VortXGlassGate.ownsShadow(.frost), "Frost keeps our shadow tokens")
-        check(!VortXGlassGate.ownsShadow(.liquid), "on Liquid the system glass draws the only shadow")
+        check(!VortXGlassGate.ownsShadow(.liquid), "Liquid owns the shadow at the shared glass layer")
     }
 
     // MARK: Contrast (WCAG, sRGB)
@@ -267,6 +267,8 @@ enum GlassTierTests {
         let system = bodies(of: "static func liquidGlass<", in: glass)
         check(system.count == 1, "one shared system-glass helper")
         for body in system {
+            check(body.components(separatedBy: ".shadow(").count == 2 && body.contains("#if os(macOS)"),
+                  "Mac controls share a single surface shadow")
             check(body.contains(".environment(\\.colorScheme, .dark)"), "the system glass is always dark")
             check(body.contains("#available(iOS 26.0, tvOS 26.0, macOS 26.0, *)"), "the system glass is OS 26 only")
         }
@@ -285,7 +287,7 @@ enum GlassTierTests {
 
     /// The shared button styles that wrap a glass preset add their own glow. They read the preset's tier and
     /// create a shadow only through `glassOwnedShadow` with `ownsShadow` of that tier, so Effects Off, Reduce
-    /// Transparency and Increase Contrast leave no shadow and Liquid keeps the system glass's shadow alone.
+    /// Transparency and Increase Contrast leave no shadow and Liquid keeps its shadow inside the shared glass helper.
     /// Where the primary action's focus glow is not drawn, its focus shows as the outline instead.
     private static func buttonStyleShadows(theme: String, glass: String) {
         let styles: [(name: String, marker: String, preset: String, tier: String)] = [

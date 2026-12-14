@@ -368,6 +368,23 @@ class DisclosureTest(unittest.TestCase):
         self.denylist.write_bytes(b"notice.invalid\n")
         self.invoke()
 
+    def test_credit_link_with_closing_parenthesis_requires_exact_review(self):
+        self.populate("android")
+        self.notices = b"Copyright (see https://credit.invalid)\n"
+        (self.sdk / gate.NOTICE).write_bytes(self.notices)
+        self.refresh()
+        self.allowed.write_text(json.dumps({"hosts": ["credit.invalid"]}))
+        self.assertIn("endpoint", self.invoke())
+        self.allowed.write_text(json.dumps({"hosts": ["credit.invalid)"]}))
+        self.invoke(ok=True)
+        for suffix in (b".other", b":443"):
+            self.notices = b"Copyright (see https://credit.invalid)" + suffix + b"\n"
+            (self.sdk / gate.NOTICE).write_bytes(self.notices)
+            self.refresh()
+            self.assertIn("endpoint", self.invoke())
+        self.allowed.write_text(json.dumps({"daemon_exports": ["credit.invalid)"]}))
+        self.assertIn("policy", self.invoke())
+
     def test_attribution_approval_never_authorizes_a_binary_endpoint(self):
         self.populate("android")
         self.notices = b"Attribution https://notice.invalid/terms\n"
@@ -387,6 +404,63 @@ class DisclosureTest(unittest.TestCase):
         path.write_bytes(original)
         self.refresh()
         self.invoke(ok=True)
+
+    def test_private_inventory_binds_the_whole_binary_view_location_and_bytes(self):
+        self.populate("android")
+        path = self.sdk / "jniLibs/x86_64/libvortx_ffi.so"
+        address = b"https://provider.invalid"
+        library = path.read_bytes() + b"\0" + address + b"/service\0"
+        path.write_bytes(library)
+        self.refresh()
+        self.invoke()
+
+        def reference(view, offset):
+            record = f"v1 {gate.digest(library)} {view} URL {offset} {len(address)} {gate.digest(address)}"
+            return gate.digest(record.encode("ascii"))
+
+        raw = reference("raw", library.index(address))
+        flat = reference("nul_removed", library.replace(b"\0", b"").index(address))
+        refs = sorted([raw, flat])
+        pin = gate.digest(("\n".join(refs) + "\n").encode("ascii"))
+        self.allowed.write_text(json.dumps({"binary_references_sha256": refs}))
+        self.assertIn("binary-policy", self.invoke())  # Self-approval is insufficient.
+        with patch.object(gate, "BINARY_REFERENCE_SET", pin):
+            self.invoke(ok=True)
+            for wrong in (refs[:-1], refs + [raw], [raw, "a" * 64], []):
+                self.allowed.write_text(json.dumps({"binary_references_sha256": wrong}))
+                self.assertIn("binary-policy", self.invoke())
+            self.allowed.write_text(json.dumps({"binary_references_sha256": refs}))
+            for changed in (library + b"\0", library.replace(address, address.upper()), library + address):
+                path.write_bytes(changed)
+                self.refresh()
+                self.assertIn("endpoint", self.invoke())
+            path.write_bytes(library)
+            self.refresh()
+            self.denylist.write_bytes(b"provider.invalid\n")
+            self.assertIn("literal", self.invoke())
+
+        for incomplete in ([raw], [flat], [raw, reference("nul_removed", 0)]):
+            self.allowed.write_text(json.dumps({"binary_references_sha256": incomplete}))
+            self.denylist.write_bytes(self.denied + b"\n")
+            wrong_pin = gate.digest(("\n".join(sorted(incomplete)) + "\n").encode("ascii"))
+            with patch.object(gate, "BINARY_REFERENCE_SET", wrong_pin):
+                self.assertIn("endpoint", self.invoke())
+
+    def test_private_review_never_skips_other_hazards_or_denials(self):
+        coincidence = b"key.local/"
+        data = b"prefix " + coincidence
+        pin = gate.digest(data)
+        record = f"v1 {pin} raw private-host 7 {len(coincidence)} {gate.digest(coincidence)}"
+        approved = {"binary_references_sha256": {gate.digest(record.encode("ascii")).encode("ascii")}}
+        self.assertEqual(gate.scan_bytes(data, set(), approved, binary=True), set())
+        with self.assertRaisesRegex(gate.Rejected, "literal"):
+            gate.scan_bytes(data, {coincidence}, approved, binary=True)
+        with self.assertRaisesRegex(gate.Rejected, "private-host"):
+            gate.scan_bytes(data, set(), approved, pinned_attribution=True)
+        for hazard in (b"token=abcdefghijklmnopqrst", b"new.internal/", b"/Users/name/",
+                       b"file.rmeta\0", b".git/config", b"https://user@host.invalid", b"api_key=" + b"x" * 32):
+            with self.assertRaises(gate.Rejected):
+                gate.scan_bytes(hazard, set(), approved, binary=True)
 
     def test_exact_layout_links_and_io_failures_block_every_pass(self):
         self.populate("android")

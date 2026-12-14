@@ -46,7 +46,7 @@ const tv = captured[0].bytes.toString(), models = captured[1].bytes.toString(), 
 let fixture = captured[3].bytes.toString();
 const markers = ['navigationEpisodeSource', 'allEpisodes', 'manualEpisodeNavigationInventory',
   'episodeIndex', 'hasNextEpisode', 'upNextRemaining', 'isCreditsUpNext'].map(name => '    private var ' + name + ':');
-for (const marker of markers.slice(0, 5)) if (member(tv, marker) !== member(fixture, marker)) throw Error('TV extraction differs: ' + marker);
+for (const marker of [markers[0], markers[3], markers[4]]) if (member(tv, marker) !== member(fixture, marker)) throw Error('TV extraction differs: ' + marker);
 for (const [source, marker] of [[models, '    var orderedBySeasonEpisode:'], [nav, '    static func currentIndex(']]) {
   if (member(source, marker) !== member(fixture, marker)) throw Error('Dependency extraction differs');
 }
@@ -59,8 +59,23 @@ if (mode === 'current') {
   if (!baselineStage.startsWith(parent + '/tv-upnext-precheck-20261019.')) throw Error('Wrong retained baseline');
   baseline = JSON.parse(fs.readFileSync(baselineStage + '/result.json'));
   if (!baseline.accepted || baseline.mode !== 'baseline' || baseline.inputs.length !== captured.length || baseline.inputs.some((x, i) => x.sha256 !== captured[i]?.sha256)) throw Error('Unaccepted baseline');
-  // Only these two source members differ from the historical baseline. Compile ACTUAL bodies.
-  for (const marker of markers.slice(5)) fixture = fixture.replace(member(fixture, marker), member(tv, marker));
+  // Keep the old fixture immutable. Compile actual accessors and the player-local
+  // ordering implementation. Compare value fields, excluding only the test meter.
+  fixture = fixture.replace('struct CoreVideo {', [
+    member(nav, 'final class AppleEpisodeNavigationOrder<'),
+    'struct CoreVideo: Equatable {',
+    '    static func == (a: Self, b: Self) -> Bool {',
+    '        a.rawID == b.rawID && a.rawSeason == b.rawSeason && a.rawEpisode == b.rawEpisode',
+    '    }'
+  ].join('\n'));
+  fixture = fixture.replace('final class Fixture {', [
+    'final class Fixture {',
+    '    private let episodeOrder = AppleEpisodeNavigationOrder<CoreVideo>()',
+    member(tv, '    private var episodeSnapshot:')
+  ].join('\n'));
+  for (const marker of [markers[1], markers[2], ...markers.slice(5)]) {
+    fixture = fixture.replace(member(fixture, marker), member(tv, marker));
+  }
 }
 const stage = fs.mkdtempSync(parent + '/tv-upnext-precheck-20261019.');
 for (const folder of ['home', 'tmp', 'cache']) fs.mkdirSync(stage + '/' + folder);
@@ -144,7 +159,8 @@ function ledgers(output) {
       if (/\/(far|suppressed|short60) /.test(current.value) &&
           (current.cost.some(n => n !== 0) || !prior.cost.some(n => n > 0))) throw Error('Required work reduction absent');
       if (/\/final20 /.test(current.value) &&
-          current.cost.some((n, j) => n <= 0 || n !== prior.cost[j])) throw Error('Required eligible lookup changed');
+          (current.cost[0] !== prior.cost[0] || current.cost[2] !== prior.cost[2] ||
+           current.cost[1] !== 0 || prior.cost[1] <= 0)) throw Error('Eligible lookup must check the current source and metadata without another sort');
     }
     result.accepted = unchanged() && !interrupted;
   } catch (error) { result.failure = String(error); }

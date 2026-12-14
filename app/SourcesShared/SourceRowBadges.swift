@@ -283,12 +283,12 @@ struct SourceBadgeLines: View {
     }
 
     private var wrapped: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            FlowLayout(spacing: 8, constrainOversizedItems: true) { head }
-            if !row.tail.isEmpty {
-                FlowLayout(spacing: 8, constrainOversizedItems: true) { pieces(row.tail, facts: true) }
-            }
+        FlowLayout(spacing: 8, constrainOversizedItems: true) {
+            head
+            pieces(row.tail, facts: true)
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder private var head: some View {

@@ -6,6 +6,7 @@ internal enum class PlaybackBlocker {
     CAST,
     AUDIO_FOCUS,
     STILL_WATCHING,
+    WATCH_PARTY,
     SYSTEM,
 }
 
@@ -97,7 +98,8 @@ internal class PlaybackIntentController(
      * unexpectedly start it.
      */
     @Synchronized
-    fun beginReplacementSource() = update(state.copy(sourceTerminal = false))
+    fun beginReplacementSource(followingHost: Boolean = false) =
+        update(state.copy(sourceTerminal = false, userWantsPlay = !followingHost && state.userWantsPlay))
 
     @Synchronized
     fun snapshot(): PlaybackIntentState = state

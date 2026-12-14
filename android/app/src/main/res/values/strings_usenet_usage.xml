@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="usenet_usage_intro">VortX tries unmetered primaries first, then eligible backups, in the order shown within each group. TLS logins stay encrypted on this device and are never displayed.</string>
+    <string name="usenet_usage_intro">List order sets the priority of your unmetered primaries. TLS logins stay encrypted on this device and are never displayed.</string>
+    <string name="usenet_usage_restricted_active">Saved Usenet playback is paused. Turn off all backup, metered and excluded servers to use your unmetered primaries. Your logins stay saved.</string>
+    <string name="usenet_usage_restricted_hint">On this device, enabling a backup, metered or excluded server pauses playback from all saved servers, including your primaries.</string>
+    <string name="usenet_usage_limits_check">If your player cannot enforce every enabled server role, it pauses playback from all saved servers. Turn off restricted servers to use just your unmetered primaries.</string>
     <string name="usenet_usage_title">Automatic use on this device</string>
     <string name="usenet_usage_unmetered">Unmetered primary</string>
     <string name="usenet_usage_backup">Backup for confirmed missing articles only</string>
@@ -8,5 +11,5 @@
     <string name="usenet_usage_metered">Metered</string>
     <string name="usenet_usage_excluded">Excluded</string>
     <string name="usenet_usage_saved">%1$s · %2$s</string>
-    <string name="usenet_usage_hint">A backup is used only when every primary confirms the same article is missing. Timeouts, sign-in failures and access denials never trigger a backup. Metered and excluded servers stay out of automatic playback. If your player cannot enforce these limits, turn off backups, metered and excluded servers to use your primaries.</string>
+    <string name="usenet_usage_hint">A backup is used only when every primary confirms the same article is missing. Timeouts, sign-in failures and access denials never trigger a backup. Metered and excluded servers stay out of automatic playback.</string>
 </resources>

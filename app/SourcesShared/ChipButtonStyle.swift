@@ -104,7 +104,7 @@ extension View {
 ///
 /// Now built on the shared glass primitive (`vortxGlassChip`), so every chip flips to VortX's glass
 /// elevation from one place. Three states, all warm-neutral with the ember accent reserved for meaning:
-/// - **idle**     → neutral glass pill, secondary text
+/// - **idle**     → neutral glass pill, primary text
 /// - **selected** → glass pill + ember overlay, ember text (pass `accent`/`accentText` to override, e.g. destructive)
 /// - **focused**  → ember ring + lift + brightened text ON TOP of the glass, unmistakable at ten feet
 struct ChipButtonStyle: ButtonStyle {
@@ -112,11 +112,12 @@ struct ChipButtonStyle: ButtonStyle {
     var profileTinted: Bool = false
     var accent: Color = Theme.Palette.accent
     var accentText: Color = Theme.Palette.accent
+    var font: Font? = nil
     private let focusMargin: CGFloat = 5
 
     func makeBody(configuration: Configuration) -> some View {
         Chip(selected: selected, profileTinted: profileTinted, accent: accent, accentText: accentText,
-             focusMargin: focusMargin, configuration: configuration)
+             font: font, focusMargin: focusMargin, configuration: configuration)
     }
 
     private struct Chip: View {
@@ -124,6 +125,7 @@ struct ChipButtonStyle: ButtonStyle {
         let profileTinted: Bool
         let accent: Color
         let accentText: Color
+        let font: Font?
         let focusMargin: CGFloat
         let configuration: ButtonStyleConfiguration
         @Environment(\.isFocused) private var focused: Bool
@@ -132,7 +134,7 @@ struct ChipButtonStyle: ButtonStyle {
 
         var body: some View {
             let styled = configuration.label
-                .font(Theme.Typography.label)
+                .font(font ?? Theme.Typography.label)
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.vertical, Theme.Space.xs + 2)
                 .foregroundStyle(textColor)
@@ -158,17 +160,12 @@ struct ChipButtonStyle: ButtonStyle {
         }
 
         private var textColor: Color {
-            if profileTinted { return Theme.Palette.textPrimary }
-            if selected { return accentText }
-            return focused ? Theme.Palette.textPrimary : Theme.Palette.textSecondary
+            if selected && !profileTinted { return accentText }
+            return Theme.Palette.textPrimary
         }
 
-        @ViewBuilder private var chipSurface: some View {
-            if profileTinted {
-                Color.clear.vortxGlassControl(in: Capsule(style: .continuous), active: selected)
-            } else {
-                Color.clear.vortxGlassChip(selected: selected, tint: accent)
-            }
+        private var chipSurface: some View {
+            Color.clear.vortxGlassChip(selected: selected, tint: profileTinted ? Theme.Palette.accent : accent)
         }
     }
 }

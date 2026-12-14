@@ -21,7 +21,7 @@ test("large bottom scrims are one policy with existing accessibility and reduced
     for (const value of [
         "case .touch: return requiresContrast ? 0.75 : 0.38",
         "case .desktop: return requiresContrast ? 0.38 : 0.24",
-        "case .television: return requiresContrast ? 0.90 : 0.58",
+        "case .television: return requiresContrast ? 0.90 : 0\n",
         "reduceTransparency || highContrast || !glassEnabled"
     ]) assert(policy.includes(value), `central scrim contract: ${value}`);
     assert(player.includes("VortXPlayerBackdrop(platform: .touch)"));
@@ -32,6 +32,10 @@ test("large bottom scrims are one policy with existing accessibility and reduced
         "@Environment(\\.colorSchemeContrast)", "VisualEffects.reducedForAuto",
         ".allowsHitTesting(false)", ".accessibilityHidden(true)"])
         assert(backdrop.includes(value), `backdrop contract: ${value}`);
+    assert(backdrop.includes("reduced: platform != .television && VisualEffects.reducedForAuto"),
+        "Auto Reduced must not request a high-contrast TV overlay");
+    assert(backdrop.includes("if platform != .television || requiresContrast {"),
+        "normal TV playback creates no gradient behind controls");
     assert(!backdrop.includes("glassEffect") && !backdrop.includes("Material"),
         "thinner TV gradient must not add backdrop material work");
 });
@@ -58,17 +62,25 @@ test("time-label protection hugs actual text before fixed widths, leaving the ti
         "TV cycling label and its credits line keep the protection");
     assert(tvTimeline.includes("TVPlayerTimeLabel("), "TV timeline renders the cycling label leaf");
     assert(tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                        .frame(width: sideWidth, alignment: .leading)'),
-        "TV elapsed-time capsule must hug text before its fixed layout width");
+        "TV elapsed-time protection must hug text before its fixed layout width");
     assert(!tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                .frame(maxHeight: .infinity'),
         "do not paint the entire timeline or expanding preview row");
     const protection = section(glass, "private struct VortXPlayerTimeLabelProtectionModifier:", '/// VortX "liquid glass"');
     assert(protection.includes("content.background {"));
     assert(protection.includes(".padding(.horizontal, -6).padding(.vertical, -2)"));
     assert(protection.includes(".allowsHitTesting(false)"));
-    assert(glass.includes("requiresContrast ? 1 : 0.62"));
-    // Full-white labels on the local capsule: source-token SDR-white bound only, no render claim.
-    const linear = c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-    assert(1.05 / (linear(1 - 0.62) + 0.05) >= 4.5);
+    assert(protection.includes("VisualEffects.glass(stored: glassChoice, reduced: false)"));
+    const [contrast, normal] = protection.split("} else {");
+    const fallback = contrast.match(/if requiresContrast \{\s*content\.background \{\s*RoundedRectangle\([^\n]*\)\s*\.fill\(Color\.(black)\)\s*\.padding/);
+    assert(fallback, "contrast mode keeps an opaque black backing");
+    assert.doesNotMatch(contrast, /\.opacity\(/);
+    // Bound only the SDR fallback tokens. Shadows over video require a render check.
+    const luminance = { black: 0, white: 1 };
+    assert((luminance.white + 0.05) / (luminance[fallback[1]] + 0.05) >= 4.5);
+    assert.match(normal, /content\s*\.shadow\(color: \.black\.opacity\(0\.95\), radius: 1\)\s*\.shadow\(color: \.black\.opacity\(0\.80\), radius: 2, y: 1\)/,
+        "normal mode needs both the tight outline and the offset shadow");
+    assert.doesNotMatch(normal, /background|RoundedRectangle|\.fill\(/,
+        "the ordinary clock has no rectangular backing or dark capsule");
 });
 
 test("desktop changes the actual rounded bottom backplate without moving its content", () => {

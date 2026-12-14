@@ -22,7 +22,12 @@ HELPERS = [TESTS / "PlaybackFacades.swift", TESTS / "ControlledTransport.swift"]
 CHAT_TESTS = Path("app/Tests/WatchPartyChatTests.swift")
 PHONE_TESTS = Path("app/Tests/WatchPartyPhoneTests.swift")
 WATCHED = COMMON + HELPERS + [CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swift",
-    SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift",
+    SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift", SOURCE / "WatchPartyLobby.swift",
+    SOURCE / "EpisodeSourceCollection.swift", Path("app/Tests/EpisodeSourceCollectionTests.swift"),
+    Path("app/SourcesiOS/iOSRootView.swift"), Path("app/SourcesTV/RootTabView.swift"),
+    Path("app/SourcesTV/HomeView.swift"),
+    Path("app/SourcesiOS/iOSDeepLinkHost.swift"), SOURCE / "SourceIndexContract.swift",
+    Path("app/SourcesiOS/iOSDetailView.swift"), Path("app/SourcesTV/DetailView.swift"),
     SOURCE / "RemoteConfig.swift", Path("app/Sources/PlayerScreen.swift"), Path("app/SourcesTV/TVPlayerView.swift"),
     SOURCE / "WatchPartyReplayObligation.swift", SOURCE / "WatchPartyInviteLink.swift",
     TESTS / "WatchPartyClientSessionAsyncTests.swift", TESTS / "WatchPartyPanelModelAsyncTests.swift",
@@ -91,10 +96,139 @@ def verify_player_entries(sources):
         if marker not in panel:
             raise RuntimeError("phone access needs QR, explicit role-based approval and revocation")
     unique(player, b'controller.$isPictureInPictureActive.combineLatest(controller.$pictureInPictureTransition)')
-    unique(tv, b'chatWritable: false')
+    lobby = sources[str(SOURCE / "WatchPartyLobby.swift")]
+    unique(lobby, b"#if os(tvOS)\n        let writable = false")
+    unique(lobby, b"WatchPartyPanelModel(chatWritable: writable")
+    opening = lobby[unique(lobby, b"func open() -> WatchPartyPanelModel? {"):].split(b"\n    }", 1)[0]
+    admission = unique(opening, b"\n        guard foreground, eligible, let auth = authentication() else { return nil }")
+    reuse = unique(opening, b"\n        if let model { return model }")
+    create = unique(opening, b"\n        let room = WatchPartyPanelModel(chatWritable: writable,")
+    store = unique(opening, b"\n        model = room")
+    if not admission < reuse < create < store < unique(opening, b"\n        return room"):
+        raise RuntimeError("opening Watch Party must reuse the current viewer's room before creating another")
+    for shell in ("app/SourcesiOS/iOSRootView.swift", "app/SourcesTV/RootTabView.swift"):
+        unique(sources[shell], b".modifier(WatchPartyLifetime())")
+    unique(sources["app/SourcesiOS/iOSRootView.swift"], b"WatchPartyShellBar()")
+    tv_root = sources["app/SourcesTV/RootTabView.swift"]
+    bar = tv_root[unique(tv_root, b'private func applyTabBarAccent()'):unique(tv_root, b'private func retintTabBars(')]
+    native = bar[unique(bar, b'case .liquid:'):unique(bar, b'case .frost:')]
+    for key in (b'backgroundColor', b'backgroundEffect', b'backgroundImage'):
+        if native.count(key) != 1 or key + b' = nil' not in native or b'configureWith' in native:
+            raise RuntimeError("the native tvOS glass bar must remain free of a second UIKit backdrop")
+    home = sources["app/SourcesTV/HomeView.swift"]
+    unique(tv_root, b".environment(\\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)")
+    unique(tv_root, b"if selection != 7 {\n                        WatchPartyEntry(activation: homePartyActivation)")
+    shell = tv_root[unique(tv_root, b"private var browsingTabs:"):unique(tv_root, b"// Back/Menu floor, depth-aware.")]
+    if any(x in shell for x in (b".safeAreaInset(edge: .bottom", b".overlay(alignment: .bottom",
+                                b"WatchPartyShellBar(", b"WatchPartyBrowseStatus(")):
+        raise RuntimeError("Apple TV must not put room controls below or over the focused content")
+    order = [unique(shell, marker) for marker in (b'.tag(5)', b'if showsPartyTab {', b'if engineVisible(7)',
+             b'TVWatchPartyTab {', b'Label("Watch Party", systemImage: "person.2.fill")', b'.tag(7)')]
+    if order != sorted(order):
+        raise RuntimeError("the gated party destination must follow Settings on Apple TV")
+    unique(tv_root, b"launchReady && partyLobby.eligible")
+    unique(tv_root, b"if !visible, selection == 7 { selection = 0 }")
+    unique(lobby, b"Color.clear.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)")
+    unique(lobby, b"if value != nil, lobby.eligible { open(announce: true) }")
+    entry = lobby[unique(lobby, b"struct WatchPartyEntry:"):unique(lobby, b"struct WatchPartyShellBar:")]
+    for marker in (b"private struct Panel: Identifiable", b"panel = Panel(room: model, choice: choice)",
+                   b"Binding(get: { panel }, set: { if $0 == nil { close() } })",
+                   b".sheet(item: panelBinding)", b".fullScreenCover(item: panelBinding)",
+                   b"WatchPartyRoomPanel(model: item.room", b"TVWatchPartyRoomPresentation(model: item.room",
+                   b"current.room.closePanel()", b"panel.room === lobby.model"):
+        unique(entry, marker)
+    if b"$presented" in entry or b"if let room {" in entry:
+        raise RuntimeError("the first open on a new screen must render an existing lobby without a second publication")
+    unique(home, b"let stripHeight: CGFloat = catalogPrefs.posterWidth == .large && !catalogPrefs.hidePosterLabels ? 520 : 470")
+    unique(home, b"BrowseHeroBackdrop(model: focusModel, detailsBottom: stripHeight + 50)")
+    rail = home[unique(home, b"let renderedNextEpisodes = renderedContinueWatching.nextEpisodes"):
+                unique(home, b".heroBottomStrip(height: stripHeight)")]
+    if unique(rail, b"TVHomeActions(isActive: isActive, candidates: homeSurpriseCandidates)") < unique(rail, b"LazyVStack("):
+        raise RuntimeError("the actions must scroll with the full-height Apple TV rails")
+    actions = home[unique(home, b"private struct TVHomeActions: View {"):].split(b"\n}\n", 1)[0]
+    order = [unique(actions, s) for s in (
+        b"HStack(", b"HomeSurpriseButton(", b"if isActive, lobby.eligible, let activation",
+        b"Button { activation.wrappedValue = UUID() }", b'Label("Watch Party", systemImage: "person.2.fill")',
+        b".focusSection()")]
+    if order != sorted(order) or any(view in home for view in (
+            b"WatchPartyEntry(", b"WatchPartyShellBar(", b"WatchPartyShellStatus(", b"WatchPartyBrowseStatus(")):
+        raise RuntimeError("Apple TV Home needs adjacent actions above the rows and a single shell presentation")
+    root = sources["app/SourcesiOS/iOSRootView.swift"]
+    unique(root, b"if launchReady, shellVisible, !playbackGate.playerActive {\n            WatchPartyShellBar()\n        }")
+    unique(root, b"WatchPartyEntry(activation: partyActivation)")
+    unique(root, b"if !usesPhoneToolbar {")
+    unique(root, b"if isActive, showsPhoneParty, UIDevice.current.userInterfaceIdiom == .phone {")
+    if b"if !usesPhoneToolbar ||" in root or root.count(b"WatchPartyBrowseButton(iconOnly: true)") != 2:
+        raise RuntimeError("the phone needs exactly one toolbar action on Home and the other primary tabs")
+    bottom = root[unique(root, b"private var bottomTabBarRow:"):unique(root, b"private var visibleTabs:")]
+    if unique(bottom, b"WatchPartyBrowseStatus()") > unique(bottom, b"customTabBar"):
+        raise RuntimeError("the connected status belongs above the iPhone tabs, outside pushed pages")
+    if root.count(b"WatchPartyBrowseStatus()") != 2:
+        raise RuntimeError("each device must have a single persistent status, without per-page copies")
+    status = lobby[unique(lobby, b"struct WatchPartyBrowseStatus:"):unique(lobby, b"struct WatchPartySelectionCard:")]
+    unique(status, b"if lobby.eligible, lobby.connected, let room = lobby.model")
+    for marker in (b'case "select"', b'case "watching"', b'Host is choosing a source', b'.privacySensitive()'):
+        unique(status, marker)
+    unique(lobby, b"struct WatchPartyBrowseButton: View {")
+    unique(root, b"VStack(spacing: 0) {\n                browseActions\n                selectedTabContent")
+    unique(root, b'homeModeButton("Discover", discover: true)')
+    if b"watchPartyControl" in root[unique(root, b"private var shellPresentation:"):unique(root, b"private var browseAmbientAllowed:")]:
+        raise RuntimeError("the party button must not cover the native navigation bar")
+    bar = root[unique(root, b"private var cinematicTopBar:"):unique(root, b"private var horizontalTabBar:")]
+    search = unique(bar, b".popover(isPresented: $macSearchPresented)")
+    if unique(bar, b"watchPartyControl\n            #endif") < search:
+        raise RuntimeError("the Mac party button belongs directly after Search")
+    shell_bar = lobby[unique(lobby, b"struct WatchPartyShellBar:"):unique(lobby, b"struct WatchPartyShellStatus:")]
+    desktop = shell_bar[unique(shell_bar, b"#if os(macOS)"):unique(shell_bar, b"#elseif os(iOS)")]
+    unique(desktop, b"WatchPartyEntry()")
+    unique(desktop, b"WatchPartyShellStatus(model: room)")
+    if b"Spacer(" in desktop:
+        raise RuntimeError("the Mac party button should hug the Search button")
+    for detail in ("app/SourcesiOS/iOSDetailView.swift", "app/SourcesTV/DetailView.swift"):
+        if sources[detail].count(b"WatchPartyEntry(meta:") < 2 or b"WatchPartySourceChoice(meta:" not in sources[detail]:
+            raise RuntimeError("both films and episodes need explicit lobby and guest source choices")
+    for source in (player, tv):
+        for marker in (b"model.attach(", b"model.detach(old)", b"WatchPartyLobby.shared.open()",
+                       b"restoreWatchPartyPlayer()", b"assetSanityAttempt.isAccepted(owner: load)",
+                       b"callbackBelongsToCommittedMedia(load)", b"onChooseSource: { openPanel(.sources) }"):
+            if marker not in source:
+                raise RuntimeError("the app-owned party must bind and revoke only a proved local player")
+        if b".cancelAndDisconnect()" in source:
+            raise RuntimeError("player changes cannot tear down the app-owned socket")
+    for marker in (b"VortXLink.titleShareURL", b"WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: video) == token",
+                   b"captureNativeEpisodeSourceRegistry()", b"ProfileStore.activeDisabledAddons()", b"access: .publicNetwork",
+                   b"list.playbackReceiptIsCurrent", b"SourceOrigin.current(for:", b'Button("Choose another source")'):
+        if marker not in lobby:
+            raise RuntimeError("guest lookup and choice must be current, scoped and viewer-controlled")
+    for page in ("app/SourcesiOS/iOSDeepLinkHost.swift", "app/SourcesTV/RootTabView.swift"):
+        unique(sources[page], b".environment(\\.watchPartyPage,")
+    unique(panel, b'Button("Leave party")')
+    for detail in ("app/SourcesiOS/iOSDetailView.swift", "app/SourcesTV/DetailView.swift"):
+        source = sources[detail]
+        for marker in (b"partyLaunch: grant", b"WatchPartyLobby.shared.sources.manualPick(videoID:",
+                       b"!WatchPartyLobby.shared.isPartyPage(watchPartyPage)",
+                       b"partyLaunch?.automatic == true", b"WatchPartyCatalog.directMedia("):
+            if marker not in source:
+                raise RuntimeError("guest launches and ordinary manual overrides must reach actual source screens")
+    for source in (player, tv):
+        unique(source, b"stream: curSourceStream)")
+        unique(source, b"guard !watchPartySleepHold else { return }")
+        if source.count(b"WatchPartyLobby.shared.foreground") < 2:
+            raise RuntimeError("background players cannot accept party mutations")
+    for marker in (b"SourceIndexContract.isPublicPooledHost", b"await AddonURLGuard.validate(url, access: .publicNetwork)",
+                   b"phase != .idle", b"viewport.isVisible", b"Play matching source", b"page == openedPage"):
+        if marker not in lobby:
+            raise RuntimeError("matching needs local current viewers, visible controls and public direct media")
     unique(panel, b'Button("Turn on chat")')
     unique(panel, b'Button("Mute and clear chat")')
-    unique(panel, b'Text(verbatim: line.text)')
+    messages = panel[unique(panel, b"private var messages: some View {"):].split(b"\n    }", 1)[0]
+    if not (unique(messages, b"let parts = WatchPartyChatWire.parts(line.text)") <
+            unique(messages, b"sender(line, nickname: parts.nickname)") <
+            unique(messages, b"Text(verbatim: parts.body)")):
+        raise RuntimeError("chat must render verified sender attribution and a verbatim message body")
+    for marker in (b'Text(verbatim: nickname).fontWeight(.semibold)', b'Text(line.mine ? "You" : "Party member")',
+                   b'let parts = WatchPartyChatWire.parts(latest.text)'):
+        unique(panel, marker)
     end_button = panel[unique(panel, b'model.endPartyForEveryone()'):].split(b'}', 1)[0]
     if b'onClose()' in end_button:
         raise RuntimeError("the panel must stay visible until End is acknowledged")
@@ -142,14 +276,43 @@ def verify_player_entries(sources):
         raise RuntimeError("only explicit system paste and private sharing are allowed")
     for marker in (b'controlButton("person.2.fill", "Watch Party") { beginWatchParty() }',
                    b'.sheet(isPresented: $showWatchParty, onDismiss: closeWatchPartyPanel)',
-                   b'if watchPartyPanelModel == nil { watchPartyPanelModel = makeWatchPartyPanelModel() }'):
+                   b'guard room.owns(watchPartyOwnerGeneration) else { return }'):
         unique(player, marker)
-    for marker in (b'if canOpenWatchParty { watchPartyShortcut }', b'case .watchParty: openWatchPartyPanel()',
-                   b'case .watchParty: return "Watch Party"', b'controls.append(.watchParty)',
-                   b'Label("Watch Party", systemImage: "person.2.fill")', b'let phone = model.phoneCodeURL'):
+    for marker in (b'if canOpenWatchParty { ctrlButton(.watchParty, "person.2.fill") }',
+                   b'case .watchParty: openWatchPartyPanel()', b'case .watchParty: return "Watch Party"',
+                   b'if canOpenWatchParty { c.append(.watchParty) }', b'case .watchParty: return "watch-party"',
+                   b'controls.append(contentsOf: buttonRow)', b'let phone = model.phoneCodeURL'):
         unique(tv, marker)
-    if tv.count(b'[Control.close, .watchParty, .timeLabel]') != 2:
-        raise RuntimeError("TV accessibility focus and activation must both reach Watch Party")
+    for order in ((b'var c: [Control] = [.settings]', b'if canOpenWatchParty { c.append(.watchParty) }',
+                   b'c.append(contentsOf: [.aspect, .playback])'),
+                  (b'ctrlButton(.settings, "gearshape.fill")', b'ctrlButton(.watchParty, "person.2.fill")',
+                   b'ctrlButton(.aspect, "aspectratio")')):
+        start, middle, finish = (unique(tv, marker) for marker in order)
+        if not start < middle < finish:
+            raise RuntimeError("TV party shortcut and D-pad order must agree between Settings and Aspect")
+    if (tv.count(b'[Control.close, .timeLabel] + buttonRow + [.scrub]') != 2
+            or b'controls.append(.watchParty)' in tv or b'watchPartyShortcut' in tv
+            or b'case .close, .watchParty:' in tv):
+        raise RuntimeError("TV accessibility focus and activation must reach a single transport shortcut")
+    panel_open = tv[unique(tv, b'private func openWatchPartyPanel()'):unique(tv, b'private func closeWatchPartyPanel()')]
+    if b'hideTask?.cancel()' in panel_open or b'if returnToShortcut && canOpenWatchParty {' not in tv:
+        raise RuntimeError("TV Watch Party must preserve auto-hide and restore eligible transport focus")
+    # First Select starts without a room. SwiftUI can defer a State read until the next render.
+    attach = tv[unique(tv, b'private func attachWatchPartyPlayer('):unique(tv, b'private func openWatchPartyPanel()')]
+    path = [unique(attach, key) for key in (b'let id = watchPartyOwner.bind(load: load, auth: auth)',
+            b'model.attach(id, current:', b'guard model.owns(id)', b'watchPartyModel = model')]
+    if path != sorted(path) or b'invalidateWatchParty()' in attach or b'watchPartyAuthWitness' in tv:
+        raise RuntimeError("first Select must bind a complete owner before publishing the room without resetting focus")
+    if unique(panel_open, b'attachWatchPartyPlayer(room)') >= unique(panel_open, b'showWatchParty = true'):
+        raise RuntimeError("direct activation must present the bound room")
+    context = tv[unique(tv, b'private func currentWatchPartyContext()'):unique(tv, b'private func restoreWatchPartyPlayer()')]
+    for marker in (b'watchPartyCommittedLoad == binding.load', b'binding.load.target.stillOwnsCurrentContext(core: core)',
+                   b'isCurrentWatchPartyAuth(binding.auth)', b'binding.auth.profileID == ProfileStore.shared.activeID',
+                   b'localOwnerGeneration: binding.generation'):
+        unique(context, marker)
+    detach = tv[unique(tv, b'private func detachWatchPartyPlayer()'):unique(tv, b'private func invalidateWatchParty()')]
+    if unique(detach, b'showWatchParty = false') >= unique(detach, b'watchPartyModel = nil'):
+        raise RuntimeError("a rejected rebind must leave the remote available when the panel has no model")
     print("player entries: Apple controls and beta-only admission verified", flush=True)
 
 
@@ -201,8 +364,12 @@ def main():
             model, model_record = prefix(before[str(SOURCE / "WatchPartyRoomPanel.swift")],
                 b"import SwiftUI\n", b"struct WatchPartyRoomPanel: View {\n",
                 (b"@MainActor\nfinal class WatchPartyPanelModel: ObservableObject {",))
+            intent, intent_record = prefix(before[str(SOURCE / "WatchPartyLobby.swift")],
+                b"import SwiftUI\nimport Combine\n", b"/// Only the page actually presented",
+                (b"struct WatchPartySourceLaunch {", b"final class WatchPartyGuestIntent {"))
+            intent_path = run / "WatchPartyGuestIntent.swift"
             auth_path, model_path = run / "AuthHelpers.swift", run / "WatchPartyPanelModel.swift"
-            for path, data in ((auth_path, auth), (model_path, model)):
+            for path, data in ((auth_path, auth), (model_path, model), (intent_path, intent)):
                 with path.open("xb") as stream:
                     stream.write(data)
                 if path.read_bytes() != data:
@@ -211,7 +378,9 @@ def main():
                                generatedPath=str(auth_path.relative_to(ROOT)))
             model_record.update(sourcePath=str(SOURCE / "WatchPartyRoomPanel.swift"),
                                 generatedPath=str(model_path.relative_to(ROOT)))
-            write_json(run / "sources.json", {"wholeSources": identities(before),
+            intent_record.update(sourcePath=str(SOURCE / "WatchPartyLobby.swift"),
+                                 generatedPath=str(intent_path.relative_to(ROOT)))
+            write_json(run / "sources.json", {"wholeSources": identities(before), "guestIntent": intent_record,
                 "auth": auth_record, "model": model_record, "sourceRewritten": False})
             compiler = subprocess.check_output(["/usr/bin/xcrun", "--find", "swiftc"], text=True).strip()
             sdk = subprocess.check_output(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
@@ -226,7 +395,7 @@ def main():
                 ("phone", [SOURCE / "WatchPartyPhone.swift", PHONE_TESTS]),
                 ("session", common + HELPERS + [TESTS / "WatchPartyClientSessionAsyncTests.swift"]),
                 ("model", common + [SOURCE / "WatchPartyReplayObligation.swift", SOURCE / "WatchPartyInviteLink.swift",
-                                    model_path.relative_to(ROOT)] + HELPERS + [TESTS / "WatchPartyPanelModelAsyncTests.swift"])]
+                                    model_path.relative_to(ROOT), intent_path.relative_to(ROOT)] + HELPERS + [TESTS / "WatchPartyPanelModelAsyncTests.swift"])]
             for name, sources in suites:
                 binary = run / (name + "-tests")
                 commands = [(name + "-compile", [compiler] + flags + [str(path) for path in sources] +

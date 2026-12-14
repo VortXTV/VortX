@@ -4,26 +4,31 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
-## 0.5.8 beta 2 - Watch Party, smarter Next and custom source badges - Unreleased
+## 0.5.8 Beta 2 (Build 306)
 
-Build 305 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs.
+[Read the full release notes](docs/releases/0.5.8-beta.2.md) for pairing instructions, platform differences, performance measurements and [contributor engine access](docs/CONTRIBUTOR-ENGINE.md).
 
 ### Watch Party
 
-- **Watch with friends.** Sign in with an adult profile and open the same film or episode at normal speed. Each person chooses their own stream. In the player, open **Watch Party** to host a room or review a friend’s invitation. Join partway through and you’ll catch up to the host, even if the video is paused.
-- **Invite someone from the sofa.** A private link works for up to 30 minutes and contains the room key. On TV, choose **Pair by phone**, scan the code, paste the link on your phone and confirm on the TV. The pairing code expires after two minutes.
-- **Take a break.** The host can return to the room for 24 hours from when it was created. Use the same device, account, profile and title, then share a fresh link. **End for everyone** closes the room early.
-- **Chat across Apple and Android.** Turn on chat to see new messages. To type on a phone while watching TV or using a Mac, choose **Chat on phone**. Scan the private code, tap **Connect to chat** and compare all six digits before approving on the player.
-- **Use your phone as the host remote.** Choose **Chat & controls** to play, pause or jump ten seconds in either direction. Return to the video and keep the phone page open. Guests can pair a phone for chat only. Muting chat disconnects the phone.
+- Start a party on Home or in the player. Choose a film or episode together and change titles without leaving the room. Everyone plays their own stream at 1×.
+- Share an invite privately. It carries the room key and lasts up to 30 minutes. Hosts can resume the room on the same device and profile for up to 24 hours from creation.
+- Show or hide chat during playback. Set a nickname for this profile or change it on a paired phone. Return to the same tab after a screen lock to reconnect.
+- Scan **Chat on phone** and compare all six digits. Hosts can approve **Chat & controls** to play, pause or jump ten seconds. Guests can pair for chat.
+- Turn off Watch Party in Appearance settings to leave the room and hide the controls on this device.
 
-Watch Party, chat and phone pairing are being tested separately. Their controls appear when the corresponding beta service is available.
+### Player and navigation
+
+- Open Watch Party directly from the bottom row on Apple TV. Time labels no longer cover the picture with a solid box in normal contrast mode.
+- On iPhone and iPad, the player uses icons and moves extra controls into a menu. The chat panel adapts to the available space.
+- Use Tools before picking a profile on iPhone. We fixed crashes in Settings and playback, prevented broken episode button labels and made room to scroll All sources above the menu.
+- Apple TV and Mac menus use clear glass with a light shadow. Large account updates run off the Apple UI thread. Android avoids sorting the same sources repeatedly.
 
 ### More changes
 
 - **Find a source faster.** Search by release name, change the colours and details shown on source badges and compare audio languages, quality and file size.
 - **Check the time.** Choose Total, Time left or Ends at. The finish estimate on Apple devices now accounts for playback speed.
 - **Share a title.** Scan a QR code on Apple TV to open the public title page on your phone. On iPhone, iPad or Mac you can also choose an alternate trailer when one is available.
-- **Change live channels** from the player, check the guide and set a reminder without going back to the channel list.
+- **Change live channels** from the player. Open the programme guide to check what’s on and set a reminder.
 
 ### Fixed
 

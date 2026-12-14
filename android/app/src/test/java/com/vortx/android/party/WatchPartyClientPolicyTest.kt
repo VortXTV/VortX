@@ -18,6 +18,23 @@ class WatchPartyClientPolicyTest {
     private fun proof(sequence: Long = 0, remaining: Long = 30_000) = WatchPartyProof(nonce, room, 1, sequence, remaining)
     private fun anchored(): WatchPartyClientPolicy = policy().also { assertTrue(it.acceptProof(proof(), nonce, 1000, 1100, true)) }
 
+    @Test fun aPlayerReattachedAfterAnotherEpisodeNeedsAFreshPermitForTheSameStamp() {
+        val policy = anchored()
+        val play = WatchPartyWire.Control("play", owner.titleToken, 100)
+        val stale = checkNotNull(policy.permit(play, 1200))
+        policy.bindPlayer(null)
+        assertNull(policy.permit(play, 1200))
+        policy.bindPlayer(owner.copy(profileLifetime = Any()))
+        assertNull(policy.permit(play, 1200))
+        policy.bindPlayer(owner.copy(titleToken = "different"))
+        policy.bindPlayer(owner)
+        assertFalse(policy.consume(stale, owner, 1200))
+        assertNull(policy.permit(WatchPartyWire.browse, 1200))
+        assertNull(policy.permit(play.copy(action = "select"), 1200))
+        val fresh = checkNotNull(policy.permit(play, 1200))
+        assertTrue(policy.consume(fresh, owner, 1200))
+    }
+
     @Test fun actualConnectedFrameDoesNotGrantLeaseOrApplyAuthority() {
         // Exact initial backend shape; `connected` is a transport acknowledgement, not a lease.
         val json = org.json.JSONObject("""{"kind":"connected","role":"leader","roomGeneration":"${room}","leaderTerm":1,"serverSequence":0}""")
