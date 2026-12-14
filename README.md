@@ -1,4 +1,8 @@
 <p align="center">
+  <strong><a href="docs/CONTRIBUTOR-ENGINE.md">Contributor engine</a></strong> · Request an invite to build and test the Apple or Android app locally.
+</p>
+
+<p align="center">
   <img src="docs/vortx-banner.svg" width="560" alt="VortX">
 </p>
 
@@ -185,7 +189,7 @@ The Apple apps use Swift and SwiftUI, the VortX engine, libmpv through MPVKit, A
 - [Documentation index](docs/README.md)
 - [Installation](docs/INSTALLING.md) and [help and diagnostics](docs/SUPPORT.md)
 - [Release artifacts](docs/RELEASE-ARTIFACTS.md) and [native packaging](docs/native-release-packaging.md)
-- [Building and source boundaries](docs/BUILDING.md)
+- [Contributor engine and access](docs/CONTRIBUTOR-ENGINE.md) · [Building and source boundaries](docs/BUILDING.md)
 - [Changelog](CHANGELOG.md), [roadmap](ROADMAP.md) and [contributing](CONTRIBUTING.md)
 
 ## Credits

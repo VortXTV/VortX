@@ -4,7 +4,7 @@ This public repository contains the app code and integration code. The VortX eng
 
 If you want to use VortX, install the [official packages](INSTALLING.md). Contributors can still review public code, documentation, policies and suitable fixture tests without engine access.
 
-A contributor kit supplies compiled libraries for local development under the [engine binary licence](../ENGINE-BINARY-LICENSE.md). Keep it outside the source tree. Use the kit matching the app revision and check its published digest before use. Do not upload the kit or builds containing it.
+The [contributor engine guide](CONTRIBUTOR-ENGINE.md) explains how to request compiled libraries for local development under the [engine binary licence](../ENGINE-BINARY-LICENSE.md). Use the kit matching the app revision. Check its digest against the value the maintainer gave you separately. Keep the kit outside the source tree and keep local builds private.
 
 ## Apple project generation
 
