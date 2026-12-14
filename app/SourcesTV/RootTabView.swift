@@ -707,6 +707,7 @@ struct RootTabView: View {
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
     @State private var selection = 0
+    @State private var homePartyActivation = UUID()
     // Per-tab identity token. Each tab owns its own NavigationStack whose pushed pages persist
     // while the tab stays alive (tvOS keeps tabs mounted). Bumping the token of the tab you LEAVE
     // changes that tab's view identity, so the next time you open it SwiftUI rebuilds it fresh at
@@ -788,6 +789,7 @@ struct RootTabView: View {
     var body: some View {
         TabView(selection: selectionBinding) {
             HomeView(isActive: selection == 0).id(resetTokens[0])
+                .environment(\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)
                 .environment(\.engineObservationActive, engineVisible(0))
                 .tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
             // Discover / Live / Library / Search are the hideable tabs (#117): each drops out of the
@@ -828,7 +830,13 @@ struct RootTabView: View {
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
                     NativeWatchedMigrationNotice()
-                    WatchPartyShellBar()
+                    // Keep invite review above Home's navigation stack, even when a detail is pushed.
+                    if selection == 0 {
+                        WatchPartyEntry(activation: homePartyActivation)
+                        WatchPartyBrowseStatus()
+                    } else {
+                        WatchPartyShellBar()
+                    }
                 }
             }
         }

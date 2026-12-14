@@ -158,11 +158,7 @@ struct HomeView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
                         Color.clear.frame(height: 0).scrollToTopAnchor()   // re-select Home tab -> scroll here
-                        HStack {
-                            HomeSurpriseButton(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, Theme.Space.screenEdge)
+                        TVHomeActions(isActive: isActive, candidates: homeSurpriseCandidates) { homeSurpriseRoute = $0 }
                         if !renderedContinueWatching.selection.items.isEmpty {
                             // The long-press menu is safe on every profile now: Details is pure
                             // navigation, and the dismiss routes into the overlay profile's own
@@ -707,6 +703,45 @@ struct HomeView: View {
     private var header: some View {
         VortXWordmark(fontSize: 42)
             .padding(.horizontal, Theme.Space.screenEdge)
+    }
+}
+
+private enum TVHomePartyActivationKey: EnvironmentKey {
+    static let defaultValue: Binding<UUID>? = nil
+}
+
+extension EnvironmentValues {
+    var tvHomePartyActivation: Binding<UUID>? {
+        get { self[TVHomePartyActivationKey.self] }
+        set { self[TVHomePartyActivationKey.self] = newValue }
+    }
+}
+
+/// Keep both actions together in the scrolling area. The shell owns the invite presentation.
+private struct TVHomeActions: View {
+    let isActive: Bool
+    let candidates: () -> HomeSurprisePool
+    let onOpen: (HomeSurpriseRoute) -> Void
+    @Environment(\.tvHomePartyActivation) private var activation
+    @ObservedObject private var lobby = WatchPartyLobby.shared
+
+    var body: some View {
+        HStack(spacing: Theme.Space.md) {
+            HomeSurpriseButton(isActive: isActive, candidates: candidates, onOpen: onOpen)
+            if isActive, lobby.eligible, let activation {
+                Button { activation.wrappedValue = UUID() } label: {
+                    Label("Watch Party", systemImage: "person.2.fill")
+                }
+                .buttonStyle(ChipButtonStyle(selected: lobby.connected, accentText: Theme.Palette.textPrimary))
+                .fixedSize()
+                .accessibilityHint("Start or join a party, or return to your room")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Theme.Space.screenEdge)
+        // The stack gap and the two insets clear the 50-point fade above the first row.
+        .padding(.top, Theme.Space.sm)
+        .focusSection()
     }
 }
 

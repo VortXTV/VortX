@@ -93,6 +93,9 @@ struct iOSRootView: View {
     @State private var controllerMenuOpen = false
     @State private var homeBrowse = false
     @State private var homeHasDestination = false
+    #if os(iOS)
+    @State private var partyActivation = UUID()
+    #endif
     @StateObject private var quickViewPresenter = CinemaQuickViewPresenter()
     @StateObject private var profileAuthentication = AccountAuthenticationPresentation()
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
@@ -106,7 +109,6 @@ struct iOSRootView: View {
     @FocusState private var macSearchFocused: Bool
     #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     // Reference state keeps high-frequency hero scroll progress scoped to the small artwork background
     // child; the root view itself does not subscribe to these per-scroll updates.
     @State private var navigationHeight: CGFloat = 80
@@ -267,6 +269,8 @@ struct iOSRootView: View {
             macDesktopShell
             #else
             mobileCinematicShell
+                .environment(\.watchPartyActivation,
+                             launchReady && shellVisible && !playbackGate.playerActive ? $partyActivation : nil)
             #endif
         }
         .backgroundPreferenceValue(ControllerMenuShortcutKey.self) { available in
@@ -319,10 +323,11 @@ struct iOSRootView: View {
                 updateBanner
                 if launchReady, shellVisible, !playbackGate.playerActive {
                     NativeWatchedMigrationNotice()
+                    #if os(iOS)
+                    // Keep the invite sheet mounted across tab changes and iPad window resizing.
+                    WatchPartyEntry(activation: partyActivation)
+                    #endif
                 }
-                #if !os(macOS)
-                watchPartyControl
-                #endif
             }
         }
         // Hide the whole shell (screens, tab bar, update banner) behind brand canvas while the launch
@@ -537,40 +542,69 @@ struct iOSRootView: View {
         }
     }
 
-    private var unifiedHomeContent: some View {
-        ZStack(alignment: .topLeading) {
-            if homeBrowse, !hideDiscoverTab {
-                iOSDiscoverView(isActive: true, onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
-            } else {
-                iOSHomeView(isActive: true, onBrowse: hideDiscoverTab ? nil : { homeBrowse = true },
-                            onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
-            }
-            if !compactPhoneHome, !hideDiscoverTab, !homeHasDestination {
-                HStack(spacing: Theme.Space.xs) {
-                    homeModeButton("Featured", discover: false)
-                    homeModeButton("Discover", discover: true)
+    @ViewBuilder private var unifiedHomeContent: some View {
+        if homeBrowse, !hideDiscoverTab {
+            iOSDiscoverView(isActive: true, onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
+        } else {
+            iOSHomeView(isActive: true, onBrowse: hideDiscoverTab ? nil : { homeBrowse = true },
+                        onNavigationDepthChanged: { homeHasDestination = $0 > 0 })
+        }
+    }
+
+    private var usesPhoneToolbar: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        return false
+        #endif
+    }
+
+    @ViewBuilder private var browseActions: some View {
+        if !usesPhoneToolbar || (tab != .home && tab != .discover) {
+            HStack(spacing: Theme.Space.xs) {
+                if tab == .home, mergeHomeDiscover, !hideDiscoverTab, !homeHasDestination {
+                    HStack(spacing: Theme.Space.xs) {
+                        homeModeButton("Featured", discover: false)
+                        homeModeButton("Discover", discover: true)
+                    }
+                    .padding(6)
+                    .vortxGlass(in: Capsule())
+                    .padding(.vertical, Theme.Space.xs)
+                } else {
+                    Spacer(minLength: 0)
                 }
-                // Compact phones use a navigation-bar Discover action instead of an overlay.
-                .padding(6)
-                .vortxGlass(in: Capsule())
-                .padding(.horizontal, compactPhoneHome ? 16 : Theme.Space.md)
-                .padding(.vertical, compactPhoneHome ? 2 : Theme.Space.xs)
+                #if os(iOS)
+                watchPartyControl
+                #endif
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Theme.Space.md)
+            #if os(iOS)
+            if !usesPhoneToolbar, launchReady, shellVisible, !playbackGate.playerActive {
+                WatchPartyBrowseStatus()
+            }
+            #endif
         }
     }
 
     private func homeModeButton(_ title: LocalizedStringKey, discover: Bool) -> some View {
         let selected = homeBrowse == discover
         return Button { homeBrowse = discover } label: {
-            Text(title)
-                .font(.system(size: compactPhoneHome ? 13 : 14,
-                              weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
-                .padding(.horizontal, compactPhoneHome ? 13 : Theme.Space.md)
-                .frame(minHeight: compactPhoneHome ? 36 : 44)
-                .background(selected ? Theme.Palette.accent : .clear, in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                Text(title)
+                    .padding(.horizontal, Theme.Space.md)
+                    .fixedSize()
+                Image(systemName: discover ? "safari" : "house.fill")
+            }
+            .font(.system(size: 14, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(selected ? Theme.Palette.accent : .clear, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Text(title))
+        .accessibilityHint(discover ? "Browse genres and catalogs" : "Show featured titles")
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
@@ -689,8 +723,12 @@ struct iOSRootView: View {
 
     private var measuredTabContent: some View {
         GeometryReader { geometry in
-            selectedTabContent
-                .environment(\.cinemaCardViewportWidth, geometry.size.width)
+            VStack(spacing: 0) {
+                browseActions
+                selectedTabContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .environment(\.cinemaCardViewportWidth, geometry.size.width)
+            }
         }
     }
 
@@ -834,7 +872,13 @@ struct iOSRootView: View {
         #if os(macOS)
         EmptyView()
         #else
-        customTabBar
+        VStack(spacing: 0) {
+            if usesPhoneToolbar, launchReady, shellVisible, !playbackGate.playerActive {
+                WatchPartyBrowseStatus()
+                    .background(Theme.Palette.canvas)
+            }
+            customTabBar
+        }
         #endif
     }
 
@@ -858,17 +902,6 @@ struct iOSRootView: View {
         if hideLibraryTab { hidden.insert(.library) }
         if hideSearchTab { hidden.insert(.search) }
         return hidden
-    }
-
-    /// The phone-only Home chrome is deliberately keyed to the device idiom as well as the compact
-    /// width class. An iPad in Split View can be compact, but it keeps the existing tablet hero/header
-    /// treatment; the compact card is an iPhone presentation detail only.
-    private var compactPhoneHome: Bool {
-        #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .phone && horizontalSizeClass == .compact
-        #else
-        return false
-        #endif
     }
 
     private var customTabBar: some View {
@@ -1253,7 +1286,6 @@ struct iOSHomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var accessibilityContrast
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showSignIn = false
     @State private var homeSurpriseRoute: HomeSurpriseRoute?
     @StateObject private var hero = FeaturedHeroModel()
@@ -1531,11 +1563,9 @@ struct iOSHomeView: View {
         return items
     }
 
-    /// The inset hero card is an iPhone-only Home presentation. iPad Split View can report a compact
-    /// width, but it keeps the existing full-width hero geometry and chrome.
     private var compactPhoneHome: Bool {
         #if os(iOS)
-        return UIDevice.current.userInterfaceIdiom == .phone && horizontalSizeClass == .compact
+        return UIDevice.current.userInterfaceIdiom == .phone
         #else
         return false
         #endif
@@ -1748,15 +1778,11 @@ struct iOSHomeView: View {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button(action: onBrowse) {
                             Label("Discover", systemImage: "safari")
-                                .labelStyle(.titleAndIcon)
+                                .labelStyle(.iconOnly)
                                 .font(.body.weight(.semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .fixedSize(horizontal: false, vertical: true)
                                 .foregroundStyle(Theme.Palette.textPrimary)
-                                .padding(.horizontal, Theme.Space.sm)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .vortxGlassControl(in: Capsule(), shadow: .disc)
+                                .frame(width: 44, height: 44)
+                                .vortxGlassControl(in: Circle(), shadow: .disc)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Discover")
@@ -1766,7 +1792,10 @@ struct iOSHomeView: View {
                 // Always-present (never inserted/removed at runtime), so it never trips the NSToolbar churn
                 // the conditional Sign In item is guarded against below. iOS uses a UINavigationBar here, so
                 // it is safe regardless; the entry point on macOS is the inline button in the rail column.
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if UIDevice.current.userInterfaceIdiom == .phone, path.isEmpty {
+                        WatchPartyBrowseButton(iconOnly: true)
+                    }
                     Button { showCustomizeHome = true } label: { Image(systemName: "slider.horizontal.3") }
                         .accessibilityLabel(Text("Customize Home"))
                 }
@@ -4687,6 +4716,15 @@ struct iOSDiscoverView: View {
                              active: isActive && !(mergeDiscoverSearch && hasSearchQuery))
             .background(Theme.Palette.canvas.ignoresSafeArea())
             .stremioWordmarkTitle(String(localized: "Discover"), isActive: isActive)
+            #if os(iOS)
+            .toolbar {
+                if UIDevice.current.userInterfaceIdiom == .phone, path.isEmpty {
+                    ToolbarItem(placement: .primaryAction) {
+                        WatchPartyBrowseButton(iconOnly: true)
+                    }
+                }
+            }
+            #endif
             .navigationDestination(for: FeaturedHeroItem.self) { item in
                 // Thread the hub card's already-resolved art so the detail hero never blanks while (or if)
                 // Cinemeta meta is nil for a new/unreleased title.

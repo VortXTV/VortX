@@ -491,43 +491,73 @@ struct WatchPartyEntry: View {
     var overview: String? = nil
     var artwork: String? = nil
     var onInteraction: () -> Void = {}
+    #if os(tvOS) || os(iOS)
+    var activation: UUID? = nil
+    #endif
     @ObservedObject private var lobby = WatchPartyLobby.shared
     @ObservedObject private var pending = WatchPartyPendingInvite.shared
-    @State private var presented = false
-    @State private var room: WatchPartyPanelModel?
-    @State private var choice: (WatchPartyWire.Selection, String)?
+    private struct Panel: Identifiable {
+        let id = UUID()
+        let room: WatchPartyPanelModel
+        let choice: (WatchPartyWire.Selection, String)?
+    }
+
+    @State private var panel: Panel?
+
+    // A new entry may open an existing room without a second model publication.
+    // Deliver the room with the presentation and handle swipe dismissal before dropping it.
+    private var panelBinding: Binding<Panel?> {
+        Binding(get: { panel }, set: { if $0 == nil { close() } })
+    }
 
     private func open(announce: Bool) {
-        guard !presented, let model = lobby.open() else { return }
+        guard panel == nil, let model = lobby.open() else { return }
         if announce { onInteraction() }
-        choice = nil
+        var choice: (WatchPartyWire.Selection, String)?
         if announce, let meta, let card = WatchPartyCatalog.card(meta, overview: overview, artwork: artwork),
            let token = WatchPartyClientSession.canonicalTitleToken(forPlaybackVideoID: meta.videoId) {
             choice = (card, token)
             if model.isHost { model.choose(card, mediaID: token) }
         }
-        room = model
-        presented = true
+        panel = Panel(room: model, choice: choice)
     }
 
     private func close() {
-        room?.closePanel()
-        presented = false
-        choice = nil
+        guard let current = panel else { return }
+        panel = nil
+        current.room.closePanel()
+    }
+
+    private var entryButton: some View {
+        Button { open(announce: true) } label: {
+            let choose = meta != nil && lobby.connected && lobby.model?.isHost == true
+            Label(choose ? "Choose for party" : "Watch Party", systemImage: "person.2.fill")
+                .font(.headline)
+        }
+        .buttonStyle(ChipButtonStyle(selected: lobby.connected))
+        .accessibilityHint("Start or join a party, or return to your room")
     }
 
     var body: some View {
         Group {
             if lobby.eligible {
-                Button { open(announce: true) } label: {
-                    let choose = meta != nil && lobby.connected && lobby.model?.isHost == true
-                    Label(choose ? "Choose for party" : "Watch Party", systemImage: "person.2.fill")
-                        .font(.headline)
+                #if os(tvOS) || os(iOS)
+                if activation != nil {
+                    // Home owns the visible action. Keep invite handling outside its scrolling content.
+                    Color.clear.frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
+                } else {
+                    entryButton
                 }
-                .buttonStyle(ChipButtonStyle(selected: lobby.connected))
-                .accessibilityHint("Start or join a party, or return to your room")
+                #else
+                entryButton
+                #endif
             }
         }
+        #if os(tvOS) || os(iOS)
+        .onValueChange(of: activation) { value in
+            if value != nil, lobby.eligible { open(announce: true) }
+        }
+        #endif
         .onValueChange(of: pending.revision) { _ in
             if meta == nil && pending.hasInvite { open(announce: false) }
         }
@@ -536,26 +566,27 @@ struct WatchPartyEntry: View {
             if eligible, meta == nil, pending.hasInvite { open(announce: false) }
         }
         .onValueChange(of: lobby.connected) { connected in
-            guard connected, presented, let room, room === lobby.model, room.isHost, let choice else { return }
-            room.choose(choice.0, mediaID: choice.1)
+            guard connected, let panel, panel.room === lobby.model, panel.room.isHost,
+                  let choice = panel.choice else { return }
+            panel.room.choose(choice.0, mediaID: choice.1)
         }
-        .onValueChange(of: lobby.model == nil) { absent in if absent && presented { close() } }
+        .onValueChange(of: lobby.model.map(ObjectIdentifier.init)) { _ in
+            if let panel, panel.room !== lobby.model { close() }
+        }
         #if os(tvOS)
-        .fullScreenCover(isPresented: $presented, onDismiss: close) {
-            if let room { TVWatchPartyRoomPresentation(model: room, onClose: close) }
+        .fullScreenCover(item: panelBinding) { item in
+            TVWatchPartyRoomPresentation(model: item.room, onClose: close)
         }
         #else
-        .sheet(isPresented: $presented, onDismiss: close) {
-            if let room {
-                ScrollView {
-                    WatchPartyRoomPanel(model: room, onClose: close).padding()
-                }
-                #if os(macOS)
-                .frame(minWidth: 520, minHeight: 560)
-                #else
-                .presentationDragIndicator(.visible)
-                #endif
+        .sheet(item: panelBinding) { item in
+            ScrollView {
+                WatchPartyRoomPanel(model: item.room, onClose: close).padding()
             }
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 560)
+            #else
+            .presentationDragIndicator(.visible)
+            #endif
         }
         #endif
     }
@@ -573,6 +604,8 @@ struct WatchPartyShellBar: View {
                     .frame(maxWidth: 160, alignment: .leading)
             }
         }
+        #elseif os(iOS)
+        WatchPartyBrowseButton()
         #else
         HStack(spacing: 12) {
             if lobby.connected, let room = lobby.model {
@@ -588,11 +621,86 @@ struct WatchPartyShellBar: View {
     }
 }
 
-private struct WatchPartyShellStatus: View {
-    @ObservedObject var model: WatchPartyPanelModel
+#if os(iOS)
+private enum WatchPartyActivationKey: EnvironmentKey {
+    static let defaultValue: Binding<UUID>? = nil
+}
+
+extension EnvironmentValues {
+    var watchPartyActivation: Binding<UUID>? {
+        get { self[WatchPartyActivationKey.self] }
+        set { self[WatchPartyActivationKey.self] = newValue }
+    }
+}
+
+struct WatchPartyBrowseButton: View {
+    var iconOnly = false
+    @Environment(\.watchPartyActivation) private var activation
+    @ObservedObject private var lobby = WatchPartyLobby.shared
+
     var body: some View {
-        let status = model.roomState?.selection?.title ??
-            (model.isHost ? "Choose a film or episode" : "Host is choosing what to watch")
+        if lobby.eligible, let activation {
+            let button = Button { activation.wrappedValue = UUID() } label: {
+                if iconOnly {
+                    Image(systemName: "person.2.fill")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                        .overlay(alignment: .topTrailing) {
+                            if lobby.connected {
+                                Circle().fill(Theme.Palette.accent).frame(width: 7, height: 7).padding(5)
+                            }
+                        }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        Label("Watch Party", systemImage: "person.2.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .fixedSize()
+                        Image(systemName: "person.2.fill")
+                    }
+                    .frame(minHeight: 24)
+                }
+            }
+            .accessibilityLabel("Watch Party")
+            .accessibilityHint(lobby.connected ? "Return to your room" : "Start or join a party")
+            if iconOnly {
+                button
+            } else {
+                button.buttonStyle(ChipButtonStyle(selected: lobby.connected))
+            }
+        }
+    }
+}
+#endif
+
+#if os(iOS) || os(tvOS)
+struct WatchPartyBrowseStatus: View {
+    @ObservedObject private var lobby = WatchPartyLobby.shared
+
+    var body: some View {
+        if lobby.eligible, lobby.connected, let room = lobby.model {
+            WatchPartyShellStatus(model: room)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.bottom, Theme.Space.xs)
+        }
+    }
+}
+#endif
+
+struct WatchPartyShellStatus: View {
+    @ObservedObject var model: WatchPartyPanelModel
+    private var status: String {
+        let activity: String
+        switch model.roomState?.action {
+        case "select": activity = model.isHost ? "Choose a source" : "Host is choosing a source"
+        case "watching": activity = "Now watching"
+        default: return model.isHost ? "Choose a film or episode" : "Host is choosing what to watch"
+        }
+        guard let title = model.roomState?.selection?.title, !title.isEmpty else { return activity }
+        return "\(activity) · \(title)"
+    }
+
+    var body: some View {
         HStack(spacing: 6) {
             Image(systemName: model.visibleChat?.mode == .on ? "bubble.left.and.bubble.right.fill" : "person.2.fill")
                 .foregroundStyle(Theme.Palette.accent)

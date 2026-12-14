@@ -25,6 +25,7 @@ WATCHED = COMMON + HELPERS + [CHAT_TESTS, PHONE_TESTS, SOURCE / "QRCodeImage.swi
     SOURCE / "VortXSyncManager.swift", SOURCE / "WatchPartyRoomPanel.swift", SOURCE / "WatchPartyLobby.swift",
     SOURCE / "EpisodeSourceCollection.swift", Path("app/Tests/EpisodeSourceCollectionTests.swift"),
     Path("app/SourcesiOS/iOSRootView.swift"), Path("app/SourcesTV/RootTabView.swift"),
+    Path("app/SourcesTV/HomeView.swift"),
     Path("app/SourcesiOS/iOSDeepLinkHost.swift"), SOURCE / "SourceIndexContract.swift",
     Path("app/SourcesiOS/iOSDetailView.swift"), Path("app/SourcesTV/DetailView.swift"),
     SOURCE / "RemoteConfig.swift", Path("app/Sources/PlayerScreen.swift"), Path("app/SourcesTV/TVPlayerView.swift"),
@@ -101,15 +102,55 @@ def verify_player_entries(sources):
     for shell in ("app/SourcesiOS/iOSRootView.swift", "app/SourcesTV/RootTabView.swift"):
         unique(sources[shell], b".modifier(WatchPartyLifetime())")
         unique(sources[shell], b"WatchPartyShellBar()")
+    tv_root = sources["app/SourcesTV/RootTabView.swift"]
+    home = sources["app/SourcesTV/HomeView.swift"]
+    unique(tv_root, b".environment(\\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)")
+    unique(tv_root, b"if selection == 0 {\n                        WatchPartyEntry(activation: homePartyActivation)\n                        WatchPartyBrowseStatus()\n                    } else {\n                        WatchPartyShellBar()")
+    unique(lobby, b"if value != nil, lobby.eligible { open(announce: true) }")
+    entry = lobby[unique(lobby, b"struct WatchPartyEntry:"):unique(lobby, b"struct WatchPartyShellBar:")]
+    for marker in (b"private struct Panel: Identifiable", b"panel = Panel(room: model, choice: choice)",
+                   b"Binding(get: { panel }, set: { if $0 == nil { close() } })",
+                   b".sheet(item: panelBinding)", b".fullScreenCover(item: panelBinding)",
+                   b"WatchPartyRoomPanel(model: item.room", b"TVWatchPartyRoomPresentation(model: item.room",
+                   b"current.room.closePanel()", b"panel.room === lobby.model"):
+        unique(entry, marker)
+    if b"$presented" in entry or b"if let room {" in entry:
+        raise RuntimeError("the first open on a new screen must render an existing lobby without a second publication")
+    rail = home[unique(home, b"let renderedNextEpisodes = renderedContinueWatching.nextEpisodes"):].split(b".heroBottomStrip()", 1)[0]
+    if unique(rail, b"TVHomeActions(isActive: isActive, candidates: homeSurpriseCandidates)") < unique(rail, b"LazyVStack("):
+        raise RuntimeError("the actions must scroll with the full-height Apple TV rails")
+    actions = home[unique(home, b"private struct TVHomeActions: View {"):].split(b"\n}\n", 1)[0]
+    order = [unique(actions, s) for s in (
+        b"HStack(", b"HomeSurpriseButton(", b"if isActive, lobby.eligible, let activation",
+        b"Button { activation.wrappedValue = UUID() }", b'Label("Watch Party", systemImage: "person.2.fill")',
+        b".focusSection()")]
+    if order != sorted(order) or any(view in home for view in (
+            b"WatchPartyEntry(", b"WatchPartyShellBar(", b"WatchPartyShellStatus(", b"WatchPartyBrowseStatus(")):
+        raise RuntimeError("Apple TV Home needs adjacent actions above the rows and a single shell presentation")
     root = sources["app/SourcesiOS/iOSRootView.swift"]
     unique(root, b"if launchReady, shellVisible, !playbackGate.playerActive {\n            WatchPartyShellBar()\n        }")
-    unique(root, b"#if !os(macOS)\n                watchPartyControl\n                #endif")
+    unique(root, b"WatchPartyEntry(activation: partyActivation)")
+    unique(root, b"if !usesPhoneToolbar || (tab != .home && tab != .discover) {")
+    bottom = root[unique(root, b"private var bottomTabBarRow:"):unique(root, b"private var visibleTabs:")]
+    if unique(bottom, b"WatchPartyBrowseStatus()") > unique(bottom, b"customTabBar"):
+        raise RuntimeError("the connected status belongs above the iPhone tabs, outside pushed pages")
+    if root.count(b"WatchPartyBrowseStatus()") != 2:
+        raise RuntimeError("each device must have a single persistent status, without per-page copies")
+    status = lobby[unique(lobby, b"struct WatchPartyBrowseStatus:"):unique(lobby, b"struct WatchPartySelectionCard:")]
+    unique(status, b"if lobby.eligible, lobby.connected, let room = lobby.model")
+    for marker in (b'case "select"', b'case "watching"', b'Host is choosing a source', b'.privacySensitive()'):
+        unique(status, marker)
+    unique(lobby, b"struct WatchPartyBrowseButton: View {")
+    unique(root, b"VStack(spacing: 0) {\n                browseActions\n                selectedTabContent")
+    unique(root, b'homeModeButton("Discover", discover: true)')
+    if b"watchPartyControl" in root[unique(root, b"private var shellPresentation:"):unique(root, b"private var browseAmbientAllowed:")]:
+        raise RuntimeError("the party button must not cover the native navigation bar")
     bar = root[unique(root, b"private var cinematicTopBar:"):unique(root, b"private var horizontalTabBar:")]
     search = unique(bar, b".popover(isPresented: $macSearchPresented)")
     if unique(bar, b"watchPartyControl\n            #endif") < search:
         raise RuntimeError("the Mac party button belongs directly after Search")
-    shell_bar = lobby[unique(lobby, b"struct WatchPartyShellBar:"):unique(lobby, b"private struct WatchPartyShellStatus:")]
-    desktop = shell_bar[unique(shell_bar, b"#if os(macOS)"):unique(shell_bar, b"#else")]
+    shell_bar = lobby[unique(lobby, b"struct WatchPartyShellBar:"):unique(lobby, b"struct WatchPartyShellStatus:")]
+    desktop = shell_bar[unique(shell_bar, b"#if os(macOS)"):unique(shell_bar, b"#elseif os(iOS)")]
     unique(desktop, b"WatchPartyEntry()")
     unique(desktop, b"WatchPartyShellStatus(model: room)")
     if b"Spacer(" in desktop:
