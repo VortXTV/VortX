@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p app/build
 usenet_recovery_dir=$(mktemp -d app/build/torbox-usenet-recovery.XXXXXX)
 usenet_resolver_source=app/SourcesShared/DebridResolver.swift
+# On the system Bash 3.2, nounset also rejects unguarded expansion of an empty array.
 baseline_flags=()
 selector_baseline=false
 case_args=()
@@ -44,12 +45,12 @@ fi
   done
   printf '%s\n' '}'
 } > "$usenet_recovery_dir/resolver.swift"
-xcrun swiftc -j 2 -parse-as-library -strict-concurrency=complete -warnings-as-errors "${baseline_flags[@]}" \
+xcrun swiftc -j 2 -parse-as-library -strict-concurrency=complete -warnings-as-errors ${baseline_flags[@]+"${baseline_flags[@]}"} \
   "$usenet_recovery_dir/resolver.swift" app/SourcesShared/TorBoxUsenetWire.swift app/SourcesShared/TorBoxUsenetWait.swift \
   app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/NativeTransportPolicy.swift \
   app/SourcesShared/DebridPublicURLPolicy.swift app/Tests/TorBoxUsenetRecoveryTests.swift \
   -o "$usenet_recovery_dir/recovery"
-"$usenet_recovery_dir/recovery" "${case_args[@]}"
+"$usenet_recovery_dir/recovery" ${case_args[@]+"${case_args[@]}"}
 if [[ $usenet_resolver_source == app/SourcesShared/DebridResolver.swift && ${#case_args[@]} == 0 ]]; then
   bash scripts/test-apple-debrid-play-authority.sh
 fi

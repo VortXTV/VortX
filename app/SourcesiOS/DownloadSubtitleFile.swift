@@ -78,23 +78,45 @@ struct DownloadSubtitleFile: Equatable, Sendable {
             && info.st_nlink == 1 && (info.st_mode & 0o7777) == 0o600
     }
 
+    #if os(macOS)
+    // An effective backup flag can be inherited from an ancestor. Verify the item's
+    // own sticky exclusion, through the directory descriptor, without following links.
+    static func isBackupMarker(_ data: Data) -> Bool {
+        var format = PropertyListSerialization.PropertyListFormat.binary
+        guard data.count <= 1024,
+              let value = try? PropertyListSerialization.propertyList(from: data, format: &format) as? String
+        else { return false }
+        return format == .binary && value == "com.apple.backupd"
+    }
+
+    static func hasOwnBackupExclusion(_ folder: URL) -> Bool {
+        let descriptor = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        let count = buffer.withUnsafeMutableBytes {
+            fgetxattr(descriptor, "com.apple.metadata:com_apple_backup_excludeItem", $0.baseAddress, $0.count, 0, 0)
+        }
+        return count > 0 && isBackupMarker(Data(buffer.prefix(count)))
+    }
+    #endif
+
     private static func excludeFromBackup(_ folder: URL) throws {
         #if os(macOS)
-        // Exclude this directory itself, even if an ancestor already excludes its contents.
-        guard CSBackupSetItemExcluded(folder as CFURL, true, false) == noErr else {
-            throw ViewerSubtitleFile.Failure.unreadable
-        }
+        let status = CSBackupSetItemExcluded(folder as CFURL, true, false)
+        guard status == noErr else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        guard hasOwnBackupExclusion(folder) else { throw CocoaError(.fileReadCorruptFile) }
         #else
         var target = folder
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try target.setResourceValues(values)
-        #endif
         var fresh = URL(fileURLWithPath: folder.path, isDirectory: true)
         fresh.removeAllCachedResourceValues()
         guard try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
             throw ViewerSubtitleFile.Failure.unreadable
         }
+        #endif
     }
 
     private var validFolder: Bool {
@@ -183,9 +205,11 @@ struct DownloadSubtitleFile: Equatable, Sendable {
             guard Self.isDirectory(folder) else { throw ViewerSubtitleFile.Failure.unreadable }
             try Self.excludeFromBackup(folder)
         }
-        guard validFolder, revision == previous, Self.isPrivateCaption(draft.url),
-              isCurrent(), rename(draft.url.path, url.path) == 0 else {
+        guard validFolder, revision == previous, Self.isPrivateCaption(draft.url), isCurrent() else {
             throw ViewerSubtitleFile.Failure.unreadable
+        }
+        guard rename(draft.url.path, url.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         NotificationCenter.default.post(name: Self.changed, object: nil)
     }

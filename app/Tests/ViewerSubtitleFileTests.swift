@@ -466,12 +466,9 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
 
 @MainActor private func downloadCompanions() {
     let manager = FileManager.default
-    // Foundation can choose the system temporary directory even when the runner sets TMPDIR.
-    guard let scratch = ProcessInfo.processInfo.environment["TMPDIR"], scratch.hasPrefix("/") else {
-        return check(false, "the runner provides an absolute fixture directory")
-    }
-    let root = URL(fileURLWithPath: scratch, isDirectory: true)
-        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    // The production draft also uses this directory. Keep both sides of rename on the same volume.
+    let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    var step = "setup"
     defer { try? manager.removeItem(at: root) }
     let id = UUID(), profile = UUID(), second = UUID()
     func slot(_ namespace: String = "account-a", _ viewer: UUID? = nil, _ cut: String = "cut1",
@@ -485,9 +482,12 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
               admitted: Bool = true) throws {
         try Sample.data(value).write(to: input)
         let prior = destination.revision
+        step = "stage"
         let draft = try destination.stage(input, language: language)
         defer { draft.discard() }
+        step = "commit"
         try destination.commit(draft, replacing: prior, isCurrent: { admitted })
+        step = "readback"
     }
     do {
         try manager.createDirectory(at: root, withIntermediateDirectories: true)
@@ -534,11 +534,29 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
               "the replaced companion remains a private regular file with mode 0600")
         let viewer = first.url.deletingLastPathComponent()
         for (label, folder) in [("library", viewer.deletingLastPathComponent()), ("viewer", viewer)] {
+            #if os(macOS)
+            check(DownloadSubtitleFile.hasOwnBackupExclusion(folder), "the \(label) directory has its own backup exclusion")
+            #else
             var fresh = URL(fileURLWithPath: folder.path, isDirectory: true)
             fresh.removeAllCachedResourceValues()
             let excluded = try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey])
             check(excluded.isExcludedFromBackup == true, "the \(label) directory is excluded from backup")
+            #endif
         }
+        #if os(macOS)
+        let unmarked = viewer.appendingPathComponent("unmarked", isDirectory: true)
+        try manager.createDirectory(at: unmarked, withIntermediateDirectories: false)
+        check(!DownloadSubtitleFile.hasOwnBackupExclusion(unmarked), "an ancestor cannot supply a direct exclusion")
+        try manager.removeItem(at: unmarked)
+        let alias = root.appendingPathComponent("alias")
+        try manager.createSymbolicLink(at: alias, withDestinationURL: viewer)
+        check(!DownloadSubtitleFile.hasOwnBackupExclusion(alias), "a symlink cannot supply a direct exclusion")
+        let wrong = try PropertyListSerialization.data(fromPropertyList: "wrong", format: .binary, options: 0)
+        let xml = try PropertyListSerialization.data(fromPropertyList: "com.apple.backupd", format: .xml, options: 0)
+        check([Data(), Data("bplist00".utf8), wrong, xml, Data(repeating: 1, count: 1025)].allSatisfy {
+            !DownloadSubtitleFile.isBackupMarker($0)
+        }, "missing, malformed, wrong, nonbinary and oversized exclusion markers are refused")
+        #endif
         try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: input.path)
         check(!DownloadSubtitleFile.isPrivateCaption(input), "a readable-by-others file cannot be committed")
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: input.path)
@@ -560,7 +578,9 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
         DownloadSubtitleFile.removeDownload(id, in: root)
         check(other.revision == nil && (try? Data(contentsOf: video)) == Sample.data("retained video"),
               "download deletion clears remaining companions without mutating the video")
-    } catch { check(false, "offline subtitle fixture completed") }
+    } catch {
+        check(false, "offline subtitle fixture failed at \(step) with code \((error as NSError).code)")
+    }
 }
 
 @MainActor private func downloadCompanionEntryPoints() {
