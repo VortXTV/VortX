@@ -1122,7 +1122,7 @@ class ProfileStore private constructor(context: Context) {
     private fun samePlayback(a: PlaybackPrefs?, b: PlaybackPrefs?): Boolean {
         if (a == null || b == null) return a == b
         return a.copy(maxFileSizeGB = null) == b.copy(maxFileSizeGB = null) &&
-            a.maxFileSizeGB?.toFloat() == b.maxFileSizeGB?.toFloat()
+            sameStoredFileLimit(a.maxFileSizeGB, b.maxFileSizeGB)
     }
 
     // ---- Persistence ----
@@ -1613,6 +1613,13 @@ class ProfileStore private constructor(context: Context) {
         /** The shared instance, or null before [init] (safe for early-boot wiring lambdas). */
         fun sharedOrNull(): ProfileStore? = instance
     }
+}
+
+/** Compare the values at the precision used by SharedPreferences, preserving an absent limit. */
+internal fun sameStoredFileLimit(left: Double?, right: Double?): Boolean = when {
+    left == null -> right == null
+    right == null -> false
+    else -> left.toFloat() == right.toFloat()
 }
 
 /** Pure clock fold shared by field selection and the persisted high-water mark. */

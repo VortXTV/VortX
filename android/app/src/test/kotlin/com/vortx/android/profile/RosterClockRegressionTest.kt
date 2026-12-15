@@ -10,6 +10,18 @@ import java.util.Date
 class RosterClockRegressionTest {
 
     @Test
+    fun playbackFileLimitRoundTripDoesNotAdvanceTheRoster() {
+        val stored = 1.1f
+        assertTrue(sameStoredFileLimit(1.1, stored.toDouble()))
+        assertFalse(sameStoredFileLimit(1.1, Math.nextUp(stored).toDouble()))
+        assertTrue(sameStoredFileLimit(null, null))
+        assertFalse(sameStoredFileLimit(null, 0.0))
+        assertFalse(sameStoredFileLimit(0.0, null))
+        assertTrue(sameStoredFileLimit(-0.0, 0.0))
+        assertFalse(sameStoredFileLimit(Double.NaN, Double.NaN))
+    }
+
+    @Test
     fun newerFractionWithinTheSameSecondWinsAndBecomesTheWatermark() {
         val fold = rosterClockDecision(localModified = 10.125, incomingModified = 10.875)
 

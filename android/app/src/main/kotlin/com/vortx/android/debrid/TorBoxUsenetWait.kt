@@ -34,7 +34,8 @@ internal class TorBoxUsenetProgress private constructor(
     val percent: Int? get() = fraction?.let { floor(it * 100).toInt() }
 
     override fun equals(other: Any?): Boolean = other is TorBoxUsenetProgress &&
-        other.stage == stage && other.fraction == fraction && other.secondsRemaining == secondsRemaining
+        other.stage == stage && java.util.Objects.equals(other.fraction, fraction) &&
+        other.secondsRemaining == secondsRemaining
 
     override fun hashCode(): Int = listOf(stage, fraction, secondsRemaining).hashCode()
 
@@ -51,7 +52,8 @@ internal class TorBoxUsenetProgress private constructor(
 
         fun of(stage: Stage, fraction: Double?, secondsRemaining: Int?) = TorBoxUsenetProgress(
             stage,
-            fraction?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0),
+            // Canonicalize negative zero so equal progress also has the same hash.
+            fraction?.takeIf { it.isFinite() }?.let { maxOf(0.0, minOf(it, 1.0)) },
             secondsRemaining?.takeIf { it in 1..LONGEST_USEFUL_ETA },
         )
 

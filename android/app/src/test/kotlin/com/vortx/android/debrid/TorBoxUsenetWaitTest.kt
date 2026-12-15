@@ -154,6 +154,22 @@ class TorBoxUsenetWaitTest {
     }
 
     @Test
+    fun progressComparesFractionValuesAndHashesEqualWaitsTogether() {
+        fun progress(fraction: Double?) =
+            TorBoxUsenetProgress.of(TorBoxUsenetProgress.Stage.DOWNLOADING, fraction, 45)
+
+        val first = progress(0.256)
+        val same = progress("0.256".toDouble())
+        assertEquals(first, same)
+        assertEquals(first.hashCode(), same.hashCode())
+        assertFalse(first == progress(0.257))
+        assertFalse(first == progress(null))
+        assertEquals(progress(null), progress(Double.NaN))
+        assertEquals(progress(-0.0), progress(0.0))
+        assertEquals(progress(-0.0).hashCode(), progress(0.0).hashCode())
+    }
+
+    @Test
     fun odditiesAreClampedOrLeftOut() {
         assertEquals(100, TorBoxUsenetProgress.observe("downloading", 1.7, null, false).percent)
         assertEquals(0, TorBoxUsenetProgress.observe("downloading", -0.2, null, false).percent)

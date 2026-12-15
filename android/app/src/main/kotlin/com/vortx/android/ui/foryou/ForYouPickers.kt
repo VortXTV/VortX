@@ -245,7 +245,8 @@ internal fun SmartCollectionEditor(
         }
         ChipGroup(stringResource(R.string.smart_collections_rating)) {
             listOf(null, 6.0, 7.0, 8.0).forEach { rating ->
-                chip(rating?.let { "%.0f+".format(it) } ?: any, rules.minRating == rating, { rules = rules.copy(minRating = rating) }, null)
+                val selected = java.util.Objects.equals(rules.minRating, rating)
+                chip(rating?.let { "%.0f+".format(it) } ?: any, selected, { rules = rules.copy(minRating = rating) }, null)
             }
         }
         ChipGroup(stringResource(R.string.smart_collections_type)) {
