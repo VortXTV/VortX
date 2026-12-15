@@ -1,44 +1,47 @@
 <p align="center">
-  <img src="docs/vortx-banner.svg" width="480" alt="VortX">
-</p>
-
-<h1 align="center">Everything. VortXed.</h1>
-<p align="center">Your library, your sources, your screen.</p>
-
-<p align="center">
-  <a href="https://github.com/VortXTV/VortX/releases/latest"><img src="https://img.shields.io/github/v/release/VortXTV/VortX?style=flat-square&amp;label=latest&amp;labelColor=201b16&amp;color=f59e0b" alt="Latest VortX release"></a>
-  <a href="https://github.com/VortXTV/VortX/releases"><img src="https://img.shields.io/github/downloads/VortXTV/VortX/total?style=flat-square&amp;label=downloads&amp;labelColor=201b16&amp;color=f59e0b" alt="All releases and downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/VortXTV/VortX?style=flat-square&amp;labelColor=201b16&amp;color=fdf6e3" alt="App licence"></a>
+  <a href="https://vortx.tv"><img src="https://raw.githubusercontent.com/VortXTV/.github/main/profile/vortx-vix.svg" width="100%" alt="VortX"></a>
 </p>
 
 <p align="center">
-  <strong><a href="#downloads">Downloads</a></strong> · <a href="docs/INSTALLING.md">Install</a> · <a href="#watch-party">Watch Party</a> · <a href="https://web.vortx.tv">Web player</a> · <a href="docs/CONTRIBUTOR-ENGINE.md">Contributor Engine</a>
+  <strong>One library for your TV, phone, tablet and Mac.</strong><br>
+  Play from your own add-ons and media servers. Pick up on another screen or watch together.
 </p>
 
-VortX brings your add-ons, debrid and Usenet services, and personal media servers into one player. Keep separate profiles, save titles to your Library and pick up on another screen with a VortX account.
+<p align="center">
+  <a href="#downloads"><img src="https://img.shields.io/badge/Download-Beta%202-d66a0b?style=for-the-badge&amp;logo=github&amp;logoColor=white&amp;labelColor=28212e" alt="Download VortX Beta 2"></a>
+  <a href="https://vortx.tv/docs/"><img src="https://img.shields.io/badge/VortX-Guide-007e83?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white&amp;labelColor=182c39" alt="Search the VortX guide"></a>
+  <a href="https://discord.gg/p4cyzFYfNm"><img src="https://img.shields.io/badge/Discord-Join%20VortX-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white&amp;labelColor=25212a" alt="Join the VortX Discord"></a>
+</p>
+<p align="center">
+  <a href="https://github.com/VortXTV/VortX/releases"><img src="https://img.shields.io/github/downloads/VortXTV/VortX/total?label=Downloads&amp;style=flat-square&amp;labelColor=262433&amp;color=ee862c" alt="GitHub downloads"></a>
+  <a href="https://github.com/VortXTV/VortX/stargazers"><img src="https://img.shields.io/github/stars/VortXTV/VortX?label=Stars&amp;style=flat-square&amp;labelColor=262433&amp;color=d6a337" alt="GitHub stars"></a>
+  <a href="https://github.com/VortXTV/VortX/forks"><img src="https://img.shields.io/github/forks/VortXTV/VortX?label=Forks&amp;style=flat-square&amp;labelColor=262433&amp;color=168070" alt="GitHub forks"></a>
+  <a href="https://github.com/VortXTV/VortX/graphs/contributors"><img src="https://img.shields.io/github/contributors/VortXTV/VortX?label=Contributors&amp;style=flat-square&amp;labelColor=262433&amp;color=4479c7" alt="GitHub contributors"></a>
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/p4cyzFYfNm"><img src="docs/vix-wave.png" width="48" align="middle" alt="Vix waving"></a>
+  <strong><a href="https://discord.gg/p4cyzFYfNm">Join the VortX Discord</a></strong> for setup help, beta testing and Watch Party meetups.<br>
+  <a href="docs/SUPPORT.md">Report a problem</a> · <a href="https://www.reddit.com/r/Vortx/">Reddit</a> · <a href="https://vortx.tv">Website</a> · <a href="https://github.com/VortXTV/VortX/wiki">Wiki</a>
+</p>
+
+<p align="center">
+  <a href="#downloads">Downloads</a> · <a href="#whats-new-in-beta-2">What’s new</a> · <a href="#watch-party">Watch Party</a> · <a href="https://web.vortx.tv/">Web player</a> · <a href="#contributor-engine">Contributor Engine</a> · <a href="LICENSE">License</a>
+</p>
 
 ## Downloads
 
 **[0.5.8 Beta 2 · Build 306](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.2)** · [Full release notes](docs/releases/0.5.8-beta.2.md) · [Checksums](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/SHA256SUMS.txt) · [Build provenance](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-Hosted-Direct-Beta-Provenance.json)
 
-| Device | Download | Requirements |
+| Device | Build 306 | Setup |
 | --- | --- | --- |
-| Apple TV | **[Full IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-v0.5.8-beta.2-ci.ipa)** · [Lite IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-lite-v0.5.8-beta.2-ci.ipa) | tvOS 18 or later |
-| iPhone and iPad | **[iOS IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-iOS-v0.5.8-beta.2-ci.ipa)** · [AltStore source](https://vortx.tv/altstore.json) | iOS or iPadOS 16 or later |
-| Mac | **[Apple silicon DMG](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-macOS-v0.5.8-beta.2-ci.dmg)** | macOS 14 or later |
-| Android TV, phones and tablets | **[Full APK with mpv](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-full-mpv-universal.apk)** · [Play APK with Media3](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-play-media3-universal.apk) | Android 8 or later · Technical preview |
-| Web | **[Open the player](https://web.vortx.tv)** | Modern browser · Direct streams |
+| Apple TV · tvOS 18+ | [Full IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-v0.5.8-beta.2-ci.ipa) · [Lite IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-lite-v0.5.8-beta.2-ci.ipa) | [Which edition?](https://vortx.tv/docs/apple-tv) |
+| iPhone & iPad · iOS or iPadOS 16+ | [IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-iOS-v0.5.8-beta.2-ci.ipa) · [AltStore source](https://vortx.tv/altstore.json) | [Install or refresh](https://vortx.tv/docs/iphone-ipad) |
+| Apple silicon Mac · macOS 14+ | [DMG](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-macOS-v0.5.8-beta.2-ci.dmg) | [Install on Mac](https://vortx.tv/docs/mac) |
+| Android phones, tablets & TV · Android 8+ · Preview | [Full APK with mpv](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-full-mpv-universal.apk) · [Play APK with Media3](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-play-media3-universal.apk) | [Choose a player](https://vortx.tv/docs/android) |
+| Browser | [Open the web player](https://web.vortx.tv/) | [Direct streams](https://vortx.tv/docs/web) |
 
-On Android TV, type **[dl.vortx.tv](https://dl.vortx.tv)** for the Build 306 Full APK. For AltStore or SideStore, add `https://vortx.tv/altstore.json` under **Browse → Sources → +**. The [installation guide](docs/INSTALLING.md) covers signing and updates. Prefer a stable build? [Get 0.5.7, Build 302](https://github.com/VortXTV/VortX/releases/tag/v0.5.7).
-
-<p align="center">
-  <a href="https://discord.gg/p4cyzFYfNm"><img src="docs/vix-wave.png" width="64" alt="Vix waving"></a><br>
-  <a href="https://discord.gg/p4cyzFYfNm"><img src="https://img.shields.io/badge/Discord-Join%20VortX-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white&amp;labelColor=25212a" alt="Join the VortX Discord"></a>
-</p>
-<p align="center">
-  <strong><a href="https://discord.gg/p4cyzFYfNm">Join the VortX Discord</a></strong> for setup help, beta testing and Watch Party meetups.<br>
-  <a href="docs/SUPPORT.md">Report a problem</a> · <a href="https://www.reddit.com/r/Vortx/">Reddit</a> · <a href="https://vortx.tv">Website</a>
-</p>
+On Android TV, enter **[dl.vortx.tv](https://dl.vortx.tv)** for the Build 306 Full APK. For AltStore or SideStore, add `https://vortx.tv/altstore.json` under **Browse → Sources → +**. The [installation guide](docs/INSTALLING.md) covers signing and updates.
 
 ## What’s new in Beta 2
 
@@ -60,7 +63,7 @@ Sign in with an adult profile and open **Watch Party** to start a room or join w
 3. Choose **Turn on chat** on Apple or **Turn on party chat** on Android. Use the player’s chat button to show or hide the panel without leaving the room. On TV, use a paired phone to send messages or change your nickname.
 4. **Use your phone.** Choose **Chat on phone**, scan the code and compare the six digits before approving. Hosts can choose **Chat & controls**. Guests can chat. After locking the phone, return to the same tab to reconnect.
 
-To leave and hide the controls on this device, turn off **Watch Party** in Appearance settings (**Show Watch Party** on Android). See the [room and pairing guide](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/docs/releases/0.5.8-beta.2.md#watch-party) for expiry, privacy and how to resume a party.
+To leave and hide the controls on this device, turn off **Watch Party** in Appearance settings (**Show Watch Party** on Android). See the [room and pairing guide](https://vortx.tv/docs/watch-party/) for expiry, privacy and how to resume a party.
 
 ## Which edition should I install?
 
@@ -193,7 +196,7 @@ Report security problems through [private vulnerability reporting](https://githu
 
 The Apple apps use Swift and SwiftUI, the VortX engine, libmpv through MPVKit, AVPlayer and AetherEngine. The Android app uses Kotlin and Jetpack Compose with the same engine. The [web app](webapp/README.md) plays in the browser and cannot do everything the apps can.
 
-- [Documentation index](docs/README.md)
+- [Searchable user guide](https://vortx.tv/docs/) · [Wiki](https://github.com/VortXTV/VortX/wiki) · [Documentation index](docs/README.md)
 - [Installation](docs/INSTALLING.md) and [help and diagnostics](docs/SUPPORT.md)
 - [Release artifacts](docs/RELEASE-ARTIFACTS.md) and [native packaging](docs/native-release-packaging.md)
 - [Contributor engine and access](docs/CONTRIBUTOR-ENGINE.md) · [Building and source boundaries](docs/BUILDING.md)
@@ -213,7 +216,7 @@ See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party notices. Cr
 
 ## License and independence
 
-The public application code is covered by the [license in LICENSE](LICENSE). The [contributor engine licence](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/ENGINE-BINARY-LICENSE.md) covers the compiled engine supplied separately to contributors. Third-party components retain their own licences. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Read [CONTRIBUTING.md](CONTRIBUTING.md) for the [CLA](CLA.md) requirement.
+The public application code is covered by the [license in LICENSE](LICENSE). The [contributor engine licence](ENGINE-BINARY-LICENSE.md) covers the compiled engine supplied separately to contributors. Third-party components retain their own licences. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Read [CONTRIBUTING.md](CONTRIBUTING.md) for the [CLA](CLA.md) requirement.
 
 VortX is independent and is not affiliated with or endorsed by Stremio, Apple or any content provider. It is a client for sources you supply, not a content host. See the [legal and third-party add-on policy](docs/LEGAL.md).
 
