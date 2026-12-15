@@ -1,4 +1,5 @@
 name: Release apps (iOS + tvOS + macOS)
+run-name: ${{ inputs.prerelease_id != '' && format('VortX prerelease {0}', inputs.prerelease_id) || '' }}
 
 # Builds the iOS + tvOS IPAs and the native macOS app from source on GitHub's
 # runners and hands the immutable bytes to the draft release lane (issue #7). The app sources, scripts
@@ -33,6 +34,11 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      prerelease_id:
+        description: "Optional public incremental beta ID. Dispatch on the exact reviewed beta tag with release_tag blank and publication off."
+        required: false
+        type: string
+        default: ""
       publish_existing_055:
         description: "One-shot, independently reviewed publication recovery for the existing 0.5.5/274 CI bytes. No app build. Only the pinned v0.5.5-publication.1 operational tag is admitted."
         required: false
@@ -102,7 +108,7 @@ permissions:
 jobs:
   publish-existing-055:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.publish_existing_055 == true &&
+      github.event_name == 'workflow_dispatch' && inputs.prerelease_id == '' && inputs.publish_existing_055 == true &&
       github.repository == 'VortXTV/VortX' && github.ref == 'refs/tags/v0.5.5-publication.1' &&
       inputs.release_tag == '' && inputs.resume_handoff == '' && inputs.recovery_source_commit == '' &&
       inputs.publish_release != true && inputs.tvos_test_only != true && inputs.native_only == true
@@ -229,6 +235,19 @@ jobs:
       # disk cleanup below, which compares real paths, keeps it.
       - name: Select the newest Xcode on the runner
         run: bash scripts/select-release-xcode.sh
+
+      - name: Bind the incremental prerelease to this exact dispatch
+        if: inputs.prerelease_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = VortXTV/VortX
+          test "$GITHUB_REF_TYPE" = tag
+          test "$(git rev-parse HEAD^{commit})" = "$GITHUB_SHA"
+          python3 -B scripts/verify_prerelease_build.py dispatch apple
 
       # Retain this historical step name: coordinator resumes authenticate it in original runs.
       - name: Validate immutable Beta 1 source recovery
@@ -369,6 +388,12 @@ jobs:
             {release_tag:"",recovery_source_commit:"",resume_handoff:"",
              mpvkit_artifacts_url:"",mpvkit_artifacts_sha256:"",release_id:"",altstore_note:""} as $empty_strings |
             ["native_only","publish_release","publish_existing_055","tvos_test_only","apple_only"] as $booleans |
+            # Keep the frozen 12-field dispatch for all non-incremental builds.
+            (if ($inputs | has("prerelease_id")) and $inputs.prerelease_id != "" then
+                if ($inputs.prerelease_id | type) == "string" and ($inputs.prerelease_id | test("^[1-9][0-9]*$"))
+                then {prerelease_id:$inputs.prerelease_id} else error("invalid prerelease ID") end
+             else {} end) as $incremental |
+            ($inputs | del(.prerelease_id)) as $inputs |
             if ($inputs | type) != "object" or
                ((($inputs | keys) - ($booleans + ($empty_strings | keys))) | length) != 0 or
                any($booleans[]; . as $key | ($inputs | has($key) | not) or
@@ -377,7 +402,7 @@ jobs:
                    ($inputs[$key] | type) != "string")
             then error("artifact-only dispatch has unknown, missing, or mistyped inputs")
             else {schemaVersion:1,event:$event,ref:$ref,sourceCommit:$source,workflowCommit:$workflow,
-                  runId:$run,attempt:$attempt,inputs:($empty_strings + $inputs)}
+                  runId:$run,attempt:$attempt,inputs:($empty_strings + $inputs + $incremental)}
             end' \
             > out/native-ci-dispatch.json
 
@@ -496,6 +521,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = refs/tags/v0.5.7
           jq -e '
+            (if .prerelease_id == "" then del(.prerelease_id) else . end) |
             ({recovery_source_commit:"", resume_handoff:"", mpvkit_artifacts_url:"",
               mpvkit_artifacts_sha256:"", altstore_note:""} + .) as $actual |
             ($actual.release_id | type == "string" and test("^[1-9][0-9]*$")) and
@@ -508,7 +534,7 @@ jobs:
           python3 -B -c "import runpy; runpy.run_path('scripts/verify-protected-apple-aether.py')['identity']()"
 
       - name: Verify protected Apple legacy archive recovery
-        if: github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -615,7 +641,7 @@ jobs:
           echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"
 
       - name: Verify protected Apple update checking and presentation
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -636,7 +662,7 @@ jobs:
           echo 'Apple update checker and presentation contracts: verified'
 
       - name: Verify protected Apple trailer seek containment
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -656,7 +682,7 @@ jobs:
           "$work/preview-seek-tests"
 
       - name: Verify protected Apple short playback history
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -1024,6 +1050,7 @@ jobs:
         id: aether_release
         if: github.event_name == 'workflow_dispatch' && inputs.recovery_source_commit == ''
         env:
+          PRERELEASE_ID: ${{ inputs.prerelease_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
@@ -1037,11 +1064,13 @@ jobs:
             *) echo "::error::unexpected Aether release mode '$MODE'"; exit 1 ;;
           esac
           if [ "$GITHUB_REF" != refs/tags/v0.5.7 ]; then
-            jq -e '.inputs == {
+            jq -e --arg id "$PRERELEASE_ID" '
+              (if $id == "" then {} else {prerelease_id:$id} end) as $incremental |
+              .inputs == ($incremental + {
               native_only:true, publish_release:false, publish_existing_055:false,
               tvos_test_only:false, apple_only:false, release_tag:"", recovery_source_commit:"",
               resume_handoff:"", mpvkit_artifacts_url:"", mpvkit_artifacts_sha256:"", release_id:"", altstore_note:""
-            }' out/native-ci-dispatch.json >/dev/null
+            })' out/native-ci-dispatch.json >/dev/null
           fi
           test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA"
           PACKAGES="$(mktemp -d "$RUNNER_TEMP/aether-protected-packages.XXXXXXXX")"
@@ -1938,7 +1967,7 @@ jobs:
       release_id: ${{ steps.identity.outputs.release_id }}
       apple_only: ${{ steps.identity.outputs.apple_only }}
     if: >-
-      always() && !cancelled() && github.event_name == 'workflow_dispatch' &&
+      always() && !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.prerelease_id &&
       github.ref != 'refs/tags/v0.5.6-beta.13' && inputs.release_tag != 'v0.5.6-beta.13' &&
       !startsWith(github.ref, 'refs/tags/v0.5.6-beta.13-candidate.') &&
       !startsWith(inputs.release_tag, 'v0.5.6-beta.13-candidate.') &&
@@ -2830,6 +2859,24 @@ jobs:
   # Neither path attaches assets, mutates main, promotes a feed, or republishes.
   # A separate opt-in lane below accepts only a local Apple direct-test manifest and verifies
   # the published bytes/routes; it never invokes the package builder or the feed coordinator.
+  verify-incremental-beta:
+    if: >-
+      github.event_name == 'release' &&
+      contains(github.event.release.body, 'vortx-distribution: incremental-beta')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the opted-in public prerelease before platform attachments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/verify_prerelease_build.py published
+
   verify-direct-apple-test:
     if: >-
       github.event_name == 'release' &&
@@ -2979,6 +3026,7 @@ jobs:
     if: >-
       always() && (
         (github.event_name == 'release' &&
+        !contains(github.event.release.body, 'vortx-distribution: incremental-beta') &&
         !contains(github.event.release.body, 'vortx-distribution: direct-test') &&
         !contains(github.event.release.body, 'vortx-distribution: hosted-direct-beta') &&
         !startsWith(github.event.release.tag_name, 'vendor-')) ||

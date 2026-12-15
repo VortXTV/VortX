@@ -139,6 +139,9 @@ on:
       - "scripts/tests/fixtures/torbox-wait-row-vectors.json"
       - "scripts/tests/fixtures/vortx-link-vectors.json"
       - "scripts/tests/test_apple_direct_test_release.py"
+      - "scripts/tests/test_prerelease_assets.py"
+      - "scripts/prerelease_assets.py"
+      - "scripts/verify_prerelease_build.py"
       - "scripts/tests/test_audio_recipe_twins.py"
       - "scripts/tests/test_device_codec_twins.py"
       - "scripts/tests/test_player_time_label_twins.py"
@@ -405,6 +408,9 @@ on:
       - "scripts/tests/fixtures/torbox-wait-row-vectors.json"
       - "scripts/tests/fixtures/vortx-link-vectors.json"
       - "scripts/tests/test_apple_direct_test_release.py"
+      - "scripts/tests/test_prerelease_assets.py"
+      - "scripts/prerelease_assets.py"
+      - "scripts/verify_prerelease_build.py"
       - "scripts/tests/test_audio_recipe_twins.py"
       - "scripts/tests/test_device_codec_twins.py"
       - "scripts/tests/test_player_time_label_twins.py"
@@ -906,6 +912,8 @@ jobs:
       - run: bash scripts/test-source-row-views.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 -B scripts/tests/test_source_badges_contract.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 -B scripts/tests/test_prerelease_assets.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 -B scripts/tests/test_apple_direct_test_release.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

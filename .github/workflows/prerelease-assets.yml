@@ -1,0 +1,113 @@
+name: Attach verified prerelease assets
+
+# A completed build can only nominate its own immutable handoff. This workflow and
+# its verifier come from main. Never check out the triggering run's head here.
+on:
+  workflow_run:
+    workflows: ["Release apps (iOS + tvOS + macOS)", "Release Android"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'VortXTV/VortX' && github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.head_repository.full_name == 'VortXTV/VortX' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.display_title, 'VortX prerelease ') &&
+      startsWith(github.event.workflow_run.head_branch, 'v') &&
+      contains(github.event.workflow_run.head_branch, '-beta.') &&
+      !contains(github.event.workflow_run.head_branch, '-candidate.') &&
+      (github.event.workflow_run.path == '.github/workflows/release-tvos.yml' ||
+       github.event.workflow_run.path == '.github/workflows/android-release.yml')
+    runs-on: ${{ github.event.workflow_run.path == '.github/workflows/release-tvos.yml' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      plan: ${{ steps.verify.outputs.plan }}
+      tag: ${{ steps.verify.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: github.event.workflow_run.path == '.github/workflows/android-release.yml'
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        if: github.event.workflow_run.path == '.github/workflows/android-release.yml'
+        with:
+          packages: "platform-tools platforms;android-37.2 build-tools;37.0.0"
+      - name: Pin the Android package inspector
+        if: github.event.workflow_run.path == '.github/workflows/android-release.yml'
+        run: |
+          set -euo pipefail
+          curl --fail --location --proto '=https' --proto-redir '=https' --max-time 90 --retry 2 \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar \
+            --output "$RUNNER_TEMP/bundletool.jar"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum --check
+          echo "BUNDLETOOL_JAR=$RUNNER_TEMP/bundletool.jar" >> "$GITHUB_ENV"
+          echo "APKSIGNER_BIN=$ANDROID_HOME/build-tools/37.0.0/apksigner" >> "$GITHUB_ENV"
+          echo "AAPT2_BIN=$ANDROID_HOME/build-tools/37.0.0/aapt2" >> "$GITHUB_ENV"
+      - name: Authenticate hosted run, private-engine test receipts and packages
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/verify_prerelease_build.py verify
+
+  # GitHub can suppress a job output after its producing step has succeeded.
+  # Fail explicitly in a job with no permissions before requesting release approval.
+  validate-output:
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      - name: Require the verified plan and the same tag as the completed run
+        env:
+          PLAN: ${{ needs.verify.outputs.plan }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYTHON'
+          import json, os
+          tag = os.environ["TAG"]
+          plan = json.loads(os.environ["PLAN"] or "{}")
+          if not tag or tag != os.environ["RUN_TAG"] or plan.get("tag") != tag:
+              raise SystemExit("Missing or inconsistent verified prerelease outputs")
+          PYTHON
+
+  attach:
+    needs: [verify, validate-output]
+    concurrency:
+      group: vortx-release-${{ needs.verify.outputs.tag }}
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    environment: release-approval
+    permissions:
+      actions: read
+      contents: write
+    timeout-minutes: 35
+    steps:
+      - name: Fetch only the digest-pinned writer from this trusted main revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/VortXTV/VortX/contents/scripts/prerelease_assets.py?ref=$GITHUB_SHA" > "$RUNNER_TEMP/writer.py"
+          echo "d20ae0a7191074b9265a80fd0619fcc8cd9774fa3440b7d693eb15043601a3f9  $RUNNER_TEMP/writer.py" | sha256sum --check
+      - name: Add missing assets and verify their public bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_PLAN: ${{ needs.verify.outputs.plan }}
+        run: python3 -I "$RUNNER_TEMP/writer.py"
