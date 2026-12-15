@@ -35,16 +35,18 @@ class GlassTokensParityTest {
     }
 
     @Test
-    fun onlyExpandedChatGetsHalfTintAndTheRoomLayerCountsOnce() {
+    fun onlyExpandedChatGets65PercentTintAndTheRoomLayerCountsOnce() {
         val glass = VortXGlass
-        assertEquals(0.50f, glass.partyChatFillAlpha, 0f)
+        assertEquals(0.65f, glass.partyChatFillAlpha, 0f)
+        assertEquals(0.80f, glass.partyChatControlAlpha, 0f)
+        assertEquals(3f / 7f, glass.nestedChatControlAlpha, 0.000001f)
         assertEquals(0.10f, glass.sidebarAlpha(expanded = false), 0f)
-        assertEquals(0.50f, glass.sidebarAlpha(expanded = true), 0f)
+        assertEquals(0.65f, glass.sidebarAlpha(expanded = true), 0f)
         for (accent in VortXAccents.curated.map { it.base } + listOf(Color.White, Color.Yellow, Color(0xFF17EAFE))) {
             val room = glass.fill(accent, glass.panelFillAlpha)
             val inline = glass.fill(accent, glass.inlineChatFillAlpha).compositeOver(room)
             val sidebar = glass.fill(accent, glass.sidebarAlpha(expanded = true))
-            assertEquals(accent.copy(alpha = 0.5f), sidebar)
+            assertEquals(accent.copy(alpha = 0.65f), sidebar)
             // Alpha is quantized independently for each sRGB layer.
             fun withinOneStep(a: Float, b: Float) =
                 kotlin.math.abs((a * 255).roundToInt() - (b * 255).roundToInt()) <= 1
@@ -53,6 +55,14 @@ class GlassTokensParityTest {
             assertTrue(withinOneStep(sidebar.green, inline.green))
             assertTrue(withinOneStep(sidebar.blue, inline.blue))
             for (layer in listOf(inline, sidebar)) {
+                val control = glass.fill(accent, glass.nestedChatControlAlpha).compositeOver(layer)
+                assertTrue(withinOneStep(0.80f, control.alpha))
+                assertTrue(withinOneStep(accent.red, control.red))
+                assertTrue(withinOneStep(accent.green, control.green))
+                assertTrue(withinOneStep(accent.blue, control.blue))
+                val background = control.compositeOver(Color.Black).luminance()
+                val label = glass.chatInk(accent, opaque = false, control = true).luminance()
+                assertTrue((maxOf(background, label) + 0.05f) / (minOf(background, label) + 0.05f) >= 4.5f)
                 val light = layer.compositeOver(Color.Black).luminance()
                 val ink = glass.chatInk(accent, opaque = false).luminance()
                 assertTrue((maxOf(light, ink) + 0.05f) / (minOf(light, ink) + 0.05f) >= 4.5f)
@@ -60,6 +70,11 @@ class GlassTokensParityTest {
         }
         assertEquals(Color.Black, glass.chatInk(Color.White, opaque = false))
         assertEquals(Color.White, glass.chatInk(Color.White, opaque = true))
+        assertEquals(Color.White, glass.chatInk(Color.White, opaque = true, control = true))
+        // The same accent can require different label colors on the panel and its controls.
+        val gray = Color(0xFFA0A0A0)
+        assertEquals(Color.White, glass.chatInk(gray, opaque = false))
+        assertEquals(Color.Black, glass.chatInk(gray, opaque = false, control = true))
     }
 
     @Test
@@ -69,7 +84,8 @@ class GlassTokensParityTest {
         for (contrast in listOf(false, true)) for (enabled in listOf(false, true)) {
             val opaque = VortXGlass.opaque(contrast, enabled)
             assertEquals(contrast || !enabled, opaque)
-            for (alpha in listOf(VortXGlass.pillFillAlpha, VortXGlass.partyChatFillAlpha, VortXGlass.inlineChatFillAlpha)) {
+            for (alpha in listOf(VortXGlass.pillFillAlpha, VortXGlass.partyChatFillAlpha,
+                VortXGlass.inlineChatFillAlpha, VortXGlass.nestedChatControlAlpha)) {
                 assertEquals(if (contrast || !enabled) panel else accent.copy(alpha = alpha),
                     VortXGlass.control(opaque, panel, accent, alpha))
             }
@@ -85,6 +101,7 @@ class GlassTokensParityTest {
         assertAlpha(alpha, "rowFocus", VortXGlass.rowFocusFillAlpha)
         assertAlpha(alpha, "panel", VortXGlass.panelFillAlpha)
         assertAlpha(alpha, "partyChat", VortXGlass.partyChatFillAlpha)
+        assertAlpha(alpha, "partyChatControl", VortXGlass.partyChatControlAlpha)
         assertAlpha(alpha, "badge", VortXGlass.badgeFillAlpha)
         assertAlpha(alpha, "field", VortXGlass.fieldFillAlpha)
         assertAlpha(alpha, "chipSelected", VortXGlass.chipSelectedAlpha)

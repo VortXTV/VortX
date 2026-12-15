@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Use the current profile accent over clear glass, 10% on regular surfaces and 50% in active Party chat. Focus adds a rim. Keep icons, text and shadows independent of the tint. Reduce Transparency, high contrast and explicitly disabled effects retain solid surfaces.",
+  "about": "Use the current profile accent over clear glass, 10% on regular surfaces, 65% in active Party chat and 80% on chat controls. Focus adds a rim. Keep icons, text and shadows independent of the tint. Reduce Transparency, high contrast and explicitly disabled effects retain solid surfaces.",
   "tests": {
     "apple": "app/Tests/GlassTokensParityTests.swift (scripts/test-glass-tokens.sh)",
     "android": "android/app/src/test/kotlin/com/vortx/android/ui/theme/GlassTokensParityTest.kt",
@@ -36,7 +36,8 @@
     "rimBottom": [0.949, 0.925, 0.886]
   },
   "alpha": {
-    "partyChat": 0.50,
+    "partyChat": 0.65,
+    "partyChatControl": 0.80,
     "bar": 0.10,
     "pill": 0.10,
     "card": 0.10,

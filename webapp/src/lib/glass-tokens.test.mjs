@@ -94,9 +94,11 @@ test('the ink floors protect text on a neutral black surround', () => {
 
 test('one profile tint serves controls, menus, dialogs, fields and notices', () => {
   const { liquidTint, tintAlpha } = tokens.legibility;
+  const chat = { partyChat: 0.65, partyChatControl: 0.80 };
+  assert.equal(tokens.alpha.partyChatControl, chat.partyChatControl);
   for (const group of [tokens.alpha, liquidTint, tintAlpha]) {
     for (const [name, value] of Object.entries(group)) {
-      if (name !== 'about') assert.equal(value, name === 'partyChat' ? 0.5 : 0.1, name);
+      if (name !== 'about') assert.equal(value, chat[name] ?? 0.1, name);
     }
   }
   for (const selector of ['.brandbar', '.btn-primary', '.field', '.settings-select', '.search-suggest',

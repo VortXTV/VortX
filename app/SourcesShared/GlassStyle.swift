@@ -127,8 +127,11 @@ private struct VortXPlayerTimeLabelProtectionModifier: ViewModifier {
 /// One layer of the current profile’s accent. Party chat needs extra contrast for reading.
 enum VortXGlass {
     static let normalTint = 0.10
-    static let partyChatTint = 0.50
-    // A room panel already supplies normalTint. Composite to 50% in total.
+    static let partyChatTint = 0.65
+    static let partyChatControlTint = 0.80
+    // The field or button sits on the chat panel, even when chat is inside the room.
+    static let nestedPartyControlTint = (partyChatControlTint - partyChatTint) / (1 - partyChatTint)
+    // A room panel already supplies normalTint. Composite to 65% in total.
     static let nestedPartyChatTint = (partyChatTint - normalTint) / (1 - normalTint)
     static let inkShadowAlpha = 0.98
     static let frostOpacity = 0.12
@@ -741,7 +744,16 @@ private struct GlassAncestorKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct PartyChatSurfaceKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
+    fileprivate var onPartyChatSurface: Bool {
+        get { self[PartyChatSurfaceKey.self] }
+        set { self[PartyChatSurfaceKey.self] = newValue }
+    }
+
     // Only one layer samples and tints a backdrop. A control inside a panel keeps its own edge.
     var hasGlassAncestor: Bool {
         get { self[GlassAncestorKey.self] }
@@ -749,7 +761,21 @@ extension EnvironmentValues {
     }
 }
 
+// Clip the translated shadow at the original panel boundary so its upper edge
+// cannot show through the translucent face as a second, dark inner rim.
+private struct PanelShadowBounds<Panel: Shape>: Shape {
+    let panel: Panel
+    let outset: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path(rect)
+        path.addPath(panel.path(in: rect.insetBy(dx: outset, dy: outset)))
+        return path
+    }
+}
+
 private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.onPartyChatSurface) private var onPartyChat
     @Environment(\.hasGlassAncestor) private var nested
     let shape: S
     let fillAlpha: Double
@@ -794,9 +820,18 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
                     .background {
                         if !nested && shadow.radius > 0 {
                             // A soft shadow from the perimeter leaves the video clear at the centre.
-                            shape.strokeBorder(shadow.color, lineWidth: min(3, shadow.radius * 0.25))
+                            let lift = shape.strokeBorder(shadow.color, lineWidth: min(3, shadow.radius * 0.25))
                                 .blur(radius: min(10, shadow.radius * 0.5))
                                 .offset(x: shadow.x * 0.5, y: shadow.y * 0.5)
+                            if role == .panel {
+                                let outset = shadow.radius + max(abs(shadow.x), abs(shadow.y)) * 0.5
+                                lift.padding(outset)
+                                    .clipShape(PanelShadowBounds(panel: shape, outset: outset),
+                                               style: FillStyle(eoFill: true))
+                                    .padding(-outset)
+                            } else {
+                                lift
+                            }
                         }
                     }
                     .overlay { shape.strokeBorder(VortXGlass.highlight(highlightTop), lineWidth: VortXGlass.rimWidth) }
@@ -814,6 +849,8 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
         if nested {
             if partyChat {
                 shape.fill(Theme.Palette.accent.opacity(VortXGlass.nestedPartyChatTint))
+            } else if onPartyChat && role == .chrome {
+                shape.fill(Theme.Palette.accent.opacity(VortXGlass.nestedPartyControlTint))
             } else {
                 Color.clear
             }
@@ -1149,7 +1186,7 @@ extension View {
 
     @ViewBuilder func vortxPartyChatPanel(active: Bool = true) -> some View {
         if active {
-            self.vortxGlassInk()
+            self.environment(\.onPartyChatSurface, true)
                 .modifier(VortXGlassModifier(shape: RoundedRectangle(cornerRadius: 24, style: .continuous),
                                              fillAlpha: VortXGlass.panelFillAlpha, highlightTop: 0.14,
                                              shadow: .panel, role: .panel, tone: .scrim, partyChat: true))

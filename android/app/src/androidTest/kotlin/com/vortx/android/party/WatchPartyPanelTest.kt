@@ -431,17 +431,23 @@ class WatchPartyPanelTest {
         }
     }
 
-    @Test fun brightChatUsesDarkInkAndLeavesControlsAtTenPercent() {
+    @Test fun brightChatUsesDarkInkAndOnlyActiveControlsReachEightyPercent() {
         compose.setContent {
             VortXTheme(useProfileTheme = false) {
                 val controls = Color.White.copy(alpha = 0.10f)
                 val palette = VortXTheme.colors.copy(accent = Color.White, control = controls)
                 CompositionLocalProvider(LocalVortXColors provides palette, LocalGlassOpaque provides false) {
-                    PartyChatContent {
+                    PartyChatContent(expanded = false) {
                         assertEquals(controls, VortXTheme.colors.control)
+                    }
+                    PartyChatContent {
+                        val expected = Color.White.copy(alpha = 3f / 7f)
+                        assertEquals(expected, VortXTheme.colors.control)
+                        assertEquals(Color.Black, VortXTheme.colors.textPrimary)
                         assertEquals(Color.Black, androidx.compose.material3.MaterialTheme.colorScheme.onSurface)
                         PartyChatLines(listOf(WatchPartyChat.Line("Bright theme", false, 1L)), tv = false)
                     }
+                    assertEquals(controls, VortXTheme.colors.control)
                 }
             }
         }

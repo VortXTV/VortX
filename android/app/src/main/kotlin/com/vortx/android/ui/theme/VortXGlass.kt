@@ -35,11 +35,12 @@ object VortXGlass {
 
     fun sidebarAlpha(expanded: Boolean): Float = if (expanded) partyChatFillAlpha else panelFillAlpha
 
-    // At 50% a very light custom tint can make even a black backdrop bright. Use dark
+    // A light custom tint can make even a black backdrop bright. Use dark
     // ink when it already wins there, and keep the glyph shadow over moving pictures.
-    fun chatInk(accent: Color, opaque: Boolean): Color {
+    fun chatInk(accent: Color, opaque: Boolean, control: Boolean = false): Color {
         if (opaque) return Color.White
-        val minimum = fill(accent, partyChatFillAlpha).compositeOver(Color.Black).luminance()
+        val total = if (control) partyChatControlAlpha else partyChatFillAlpha
+        val minimum = fill(accent, total).compositeOver(Color.Black).luminance()
         return if (minimum > 0.179f) Color.Black else Color.White
     }
 
@@ -53,8 +54,11 @@ object VortXGlass {
     const val cardFillAlpha = 0.10f
     const val rowFocusFillAlpha = 0.10f
     const val panelFillAlpha = 0.10f
-    const val partyChatFillAlpha = 0.50f
-    // The room already has a panel. Composite this layer over it to reach 50% exactly.
+    const val partyChatFillAlpha = 0.65f
+    const val partyChatControlAlpha = 0.80f
+    // Buttons and fields add only the missing tint over an already tinted chat panel.
+    const val nestedChatControlAlpha = (partyChatControlAlpha - partyChatFillAlpha) / (1f - partyChatFillAlpha)
+    // The room already has a panel. Composite this layer over it to reach 65% exactly.
     const val inlineChatFillAlpha = (partyChatFillAlpha - panelFillAlpha) / (1f - panelFillAlpha)
     const val badgeFillAlpha = 0.10f
     const val fieldFillAlpha = 0.10f

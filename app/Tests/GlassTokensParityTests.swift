@@ -42,6 +42,7 @@ enum GlassTokensParityTests {
             ("rowFocus", VortXGlass.rowFocusFillAlpha), ("panel", VortXGlass.panelFillAlpha),
             ("badge", VortXGlass.badgeFillAlpha), ("field", VortXGlass.fieldFillAlpha),
             ("chipSelected", VortXGlass.chipSelectedAlpha), ("partyChat", VortXGlass.partyChatTint),
+            ("partyChatControl", VortXGlass.partyChatControlTint),
         ]
         expectKeys(alpha, shared.map(\.0), "shared alpha")
         shared.forEach { equal(number(alpha, $0.0), $0.1, "alpha.\($0.0)") }

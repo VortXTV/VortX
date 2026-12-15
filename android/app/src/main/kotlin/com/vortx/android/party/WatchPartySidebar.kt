@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
@@ -54,6 +55,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.vortx.android.player.findActivity
 import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.theme.vortxGlass
 
 internal fun partySidebarAllowed(
@@ -178,19 +181,20 @@ private fun PartyChatSidebar(
                         if (chat.tv && returnFocus != null) left = returnFocus
                     }
                     ChatAction(if (chat.expanded) Icons.Filled.Close else Icons.Filled.ChatBubbleOutline,
-                        if (chat.expanded) "Hide party chat" else "Show party chat", entry, ::toggle)
+                        if (chat.expanded) "Hide party chat" else "Show party chat", chat.expanded, entry, ::toggle)
                     if (chat.expanded) {
                         Text("Chat", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                         var focused by remember { mutableStateOf(false) }
                         TextButton(
                             onClick = { returnToVideo(); chat.onMute() },
+                            colors = glassButtonColors(),
                             modifier = Modifier.onFocusChanged { focused = it.isFocused }
-                                .border(2.dp, if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent, MaterialTheme.shapes.medium)
+                                .border(2.dp, if (focused) VortXTheme.colors.textPrimary else Color.Transparent, MaterialTheme.shapes.medium)
                                 .semantics { contentDescription = "Mute and clear chat" },
                             contentPadding = PaddingValues(horizontal = 6.dp),
                         ) {
                             Text("Mute and clear", style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface)
+                                color = VortXTheme.colors.textPrimary)
                         }
                     }
                 }
@@ -209,10 +213,14 @@ private fun PartyChatSidebar(
 }
 
 @Composable
-private fun ChatAction(icon: ImageVector, label: String, modifier: Modifier, onClick: () -> Unit) {
+private fun ChatAction(icon: ImageVector, label: String, expanded: Boolean, modifier: Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
-    IconButton(onClick, modifier.size(48.dp).onFocusChanged { focused = it.isFocused }
-        .border(2.dp, if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent, MaterialTheme.shapes.medium)) {
-        Icon(icon, contentDescription = label, tint = MaterialTheme.colorScheme.onSurface)
+    val ink = if (expanded) VortXTheme.colors.textPrimary else MaterialTheme.colorScheme.onSurface
+    IconButton(
+        onClick, modifier.size(48.dp).onFocusChanged { focused = it.isFocused }
+            .border(2.dp, if (focused) ink else Color.Transparent, MaterialTheme.shapes.medium),
+        colors = if (expanded) chatIconColors() else IconButtonDefaults.iconButtonColors(),
+    ) {
+        Icon(icon, contentDescription = label, tint = ink)
     }
 }

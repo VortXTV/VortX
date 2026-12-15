@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.background
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
@@ -246,24 +248,26 @@ private enum class RoomStyle { PRIMARY, OUTLINED, TEXT }
 
 @Composable
 private fun RoomAction(label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
-    style: RoomStyle = RoomStyle.PRIMARY, onClick: () -> Unit) {
+    style: RoomStyle = RoomStyle.PRIMARY, chat: Boolean = false, onClick: () -> Unit) {
     if (!LocalTvRoom.current) {
         when (style) {
             RoomStyle.PRIMARY -> GlassButton(onClick, modifier, enabled) { Text(label) }
             RoomStyle.OUTLINED -> OutlinedButton(onClick, modifier, enabled, colors = glassButtonColors()) { Text(label) }
-            RoomStyle.TEXT -> TextButton(onClick, modifier, enabled) { Text(label) }
+            RoomStyle.TEXT -> if (chat) ChatTextButton(label, enabled, modifier, onClick)
+                else TextButton(onClick, modifier, enabled) { Text(label) }
         }
         return
     }
     var focused by remember { mutableStateOf(false) }
+    val ink = if (chat) VortXTheme.colors.textPrimary else Color.White
     Button(onClick, modifier.heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }, enabled,
         colors = ButtonDefaults.buttonColors(
             containerColor = VortXTheme.colors.control,
             disabledContainerColor = VortXTheme.colors.control,
-            contentColor = Color.White,
+            contentColor = ink,
         ),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        border = if (focused) BorderStroke(3.dp, Color.White) else BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
+        border = if (focused) BorderStroke(3.dp, ink) else BorderStroke(1.dp, ink.copy(alpha = 0.6f)),
     ) {
         Text(label, style = MaterialTheme.typography.labelLarge.copy(color = LocalContentColor.current,
             fontSize = 17.sp, lineHeight = 22.sp))
@@ -645,13 +649,20 @@ private fun PartyChatPanel(session: WatchPartyClientSession, names: WatchPartyNi
             RoomAction("Cancel chat request", style = RoomStyle.TEXT) { session.setChat(view.ticket, false) }
         WatchPartyChat.Mode.MUTING -> Text("Turning off chat…")
         WatchPartyChat.Mode.ON -> {
-            companion?.let { PartyChatPhone(session, it) }
-            RoomAction("Mute and clear chat", style = RoomStyle.TEXT) { session.setChat(view.ticket, false) }
+            // Keep the separate approval and QR windows outside the active chat palette.
+            val inlinePhone = companion?.takeIf {
+                it.phase == WatchPartyPhone.Phase.AVAILABLE || it.phase == WatchPartyPhone.Phase.LINKED
+            }
+            if (inlinePhone == null) companion?.let { PartyChatPhone(session, it) }
             val palette = VortXTheme.colors
             val tint = VortXGlass.control(rememberGlassOpaque(), palette.surface1, palette.accent, VortXGlass.inlineChatFillAlpha)
             PartyChatContent {
                 Column(Modifier.fillMaxWidth().background(tint, MaterialTheme.shapes.medium).padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    inlinePhone?.let { PartyChatPhone(session, it) }
+                    RoomAction("Mute and clear chat", style = RoomStyle.TEXT, chat = true) {
+                        session.setChat(view.ticket, false)
+                    }
                     if (phone) {
                         CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
                             key(view.ticket, names) { PartyChatComposer(session, view, names) }
@@ -672,14 +683,52 @@ private fun PartyChatPanel(session: WatchPartyClientSession, names: WatchPartyNi
 internal fun PartyChatContent(expanded: Boolean = true, content: @Composable () -> Unit) {
     val palette = VortXTheme.colors
     val scheme = MaterialTheme.colorScheme
-    val ink = if (expanded) VortXGlass.chatInk(palette.accent, rememberGlassOpaque()) else scheme.onSurface
-    val chatScheme = remember(scheme, ink, expanded) {
-        if (expanded) scheme.copy(primary = ink, onSurface = ink, onSurfaceVariant = ink) else scheme
+    val opaque = rememberGlassOpaque()
+    val ink = if (expanded) VortXGlass.chatInk(palette.accent, opaque) else scheme.onSurface
+    val chatPalette = remember(palette, expanded, opaque) {
+        if (!expanded) palette else {
+            val label = VortXGlass.chatInk(palette.accent, opaque, control = true)
+            palette.copy(
+                control = VortXGlass.control(opaque, palette.surface1, palette.accent, VortXGlass.nestedChatControlAlpha),
+                textPrimary = label, textTertiary = label.copy(alpha = 0.68f),
+            )
+        }
     }
-    val chatPalette = remember(palette, ink) { palette.copy(textPrimary = ink) }
+    val chatScheme = remember(scheme, ink, chatPalette, expanded) {
+        if (expanded) scheme.copy(primary = chatPalette.textPrimary, onSurface = ink, onSurfaceVariant = ink) else scheme
+    }
     MaterialTheme(colorScheme = chatScheme) {
         CompositionLocalProvider(LocalContentColor provides ink, LocalVortXColors provides chatPalette, content = content)
     }
+}
+
+@Composable
+private fun ChatTextButton(label: String, enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    TextButton(onClick, modifier, enabled, colors = glassButtonColors()) {
+        Text(label, color = LocalContentColor.current)
+    }
+}
+
+@Composable
+internal fun chatIconColors() = IconButtonDefaults.iconButtonColors(
+    containerColor = VortXTheme.colors.control,
+    contentColor = VortXTheme.colors.textPrimary,
+    disabledContainerColor = VortXTheme.colors.control,
+    disabledContentColor = VortXTheme.colors.textTertiary,
+)
+
+@Composable
+private fun chatFieldColors(hasText: Boolean) = VortXTheme.colors.let { colors ->
+    OutlinedTextFieldDefaults.colors(
+        focusedContainerColor = colors.control, unfocusedContainerColor = colors.control,
+        disabledContainerColor = colors.control, errorContainerColor = colors.control,
+        focusedTextColor = colors.textPrimary, unfocusedTextColor = colors.textPrimary,
+        disabledTextColor = colors.textTertiary, errorTextColor = colors.textPrimary,
+        focusedBorderColor = colors.textPrimary, unfocusedBorderColor = colors.textPrimary.copy(alpha = 0.60f),
+        cursorColor = colors.textPrimary, errorCursorColor = colors.textPrimary,
+        unfocusedLabelColor = if (hasText) MaterialTheme.colorScheme.onSurface else colors.textPrimary,
+        focusedLabelColor = MaterialTheme.colorScheme.onSurface,
+    )
 }
 
 @Composable
@@ -725,6 +774,7 @@ internal fun PartyChatComposer(
             val valid = names.allowed(candidate)
             OutlinedTextField(
                 value = candidate,
+                colors = chatFieldColors(candidate.isNotEmpty()),
                 onValueChange = { candidate = if (it.length <= 240) it else "" },
                 label = { Text("Nickname") }, singleLine = true, enabled = !busy,
                 isError = candidate.isNotEmpty() && valid == null,
@@ -734,13 +784,14 @@ internal fun PartyChatComposer(
             Text("Saved only for this profile on this device. Everyone in chat sees it on your new messages.")
             if (valid == null) Text("Use 1–20 characters, up to 48 bytes. Start with a letter or number. Avoid roles, account details and long numbers.")
             Row {
-                TextButton(enabled = !busy && valid != null, onClick = { valid?.let(::save) }) { Text("Save") }
-                TextButton(enabled = !busy, onClick = { save(null) }) { Text("Clear") }
-                TextButton(enabled = !busy, onClick = { editing = false; candidate = "" }) { Text("Cancel") }
+                ChatTextButton("Save", !busy && valid != null) { valid?.let(::save) }
+                ChatTextButton("Clear", !busy) { save(null) }
+                ChatTextButton("Cancel", !busy) { editing = false; candidate = "" }
             }
         } else if (!compact) {
-            TextButton(enabled = !busy, onClick = { candidate = nickname.orEmpty(); editing = true }) {
-                Text(nickname?.let { "Edit nickname · $it" } ?: "Add a nickname")
+            ChatTextButton(nickname?.let { "Edit nickname · $it" } ?: "Add a nickname", !busy) {
+                candidate = nickname.orEmpty()
+                editing = true
             }
         }
         nameError?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
@@ -753,13 +804,14 @@ internal fun PartyChatComposer(
         if (!rejected && text == draft) draft = ""
     }
     if (!compact) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextButton(enabled = !busy, onClick = { send("Ready!") }) { Text("Ready!") }
-        TextButton(enabled = !busy, onClick = { send("Pause please") }) { Text("Pause please") }
+        ChatTextButton("Ready!", !busy) { send("Ready!") }
+        ChatTextButton("Pause please", !busy) { send("Pause please") }
     }
     val canSend = !busy && !tooLong && draft.isNotBlank()
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
             value = draft,
+            colors = chatFieldColors(draft.isNotEmpty()),
             onValueChange = {
                 overflow = it.length > 240
                 if (!overflow) draft = it
@@ -772,11 +824,13 @@ internal fun PartyChatComposer(
             keyboardActions = KeyboardActions(onSend = { if (!tooLong) send(draft) }),
             modifier = Modifier.weight(1f),
         )
-        if (compact) IconButton(onClick = { send(draft) }, enabled = canSend) {
+        if (compact) IconButton(onClick = { send(draft) }, enabled = canSend, colors = chatIconColors()) {
             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message")
         }
     }
-    if (!compact) GlassButton(onClick = { send(draft) }, enabled = canSend) { Text("Send message") }
+    if (!compact) GlassButton(onClick = { send(draft) }, enabled = canSend) {
+        Text("Send message", color = LocalContentColor.current)
+    }
     if (tooLong) Text("Message too long. Use up to ${WatchPartyNickname.bodyLimit(nickname)} bytes with your current chat name.")
     else if (rejected) Text("Leave out links, invites and account details. Wait two seconds between messages.")
 }
@@ -813,7 +867,7 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
     fun disconnect() { session.disconnectPhone(view.ticket) }
     when (view.phase) {
         WatchPartyPhone.Phase.AVAILABLE -> {
-            RoomAction("Chat on phone") { session.openPhone(view.ticket) }
+            RoomAction("Chat on phone", chat = true) { session.openPhone(view.ticket) }
             Text("Scan a private QR code and check the six digits here. No app needed on the phone.")
         }
         WatchPartyPhone.Phase.OPENING, WatchPartyPhone.Phase.SCAN ->
@@ -856,14 +910,14 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
                 else "Phone connected for chat only.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             Text("Keep the phone tab open. Muting chat or leaving the party disconnects the phone.")
             if (view.host && !view.remote && session.canControlPhone()) {
-                RoomAction("Pair again with controls", style = RoomStyle.OUTLINED) {
+                RoomAction("Pair again with controls", style = RoomStyle.OUTLINED, chat = true) {
                     if (session.disconnectPhone(view.ticket)) {
                         session.phone.value?.takeIf { it.phase == WatchPartyPhone.Phase.AVAILABLE }
                             ?.let { session.openPhone(it.ticket) }
                     }
                 }
             }
-            RoomAction("Disconnect phone", style = RoomStyle.OUTLINED, onClick = ::disconnect)
+            RoomAction("Disconnect phone", style = RoomStyle.OUTLINED, chat = true, onClick = ::disconnect)
         }
     }
 }

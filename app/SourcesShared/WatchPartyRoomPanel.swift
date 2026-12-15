@@ -1751,7 +1751,6 @@ private struct WatchPartyChatSection: View {
                         Text("Party chat").font(PartyPanelStyle.heading).fixedSize()
                         Text("Chat").font(PartyPanelStyle.heading).lineLimit(1).minimumScaleFactor(0.7)
                     }
-                    .vortxGlassInk()
                     .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
                     if chat.canWrite && !editingName {
@@ -1990,13 +1989,13 @@ private struct WatchPartyChatSection: View {
             }
             .id(line.id)
             .accessibilityElement(children: .combine)
+            .vortxGlassInk()
             #if os(tvOS)
             .frame(maxWidth: .infinity, alignment: .leading)
             .font(PartyPanelStyle.detail)
             .fixedSize(horizontal: false, vertical: true)
             .padding(hideChat == nil ? 14 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .vortxGlassInk()
             .overlay {
                 if focusedMessage == line.id {
                     RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.Palette.accent, lineWidth: 3)
@@ -2011,7 +2010,7 @@ private struct WatchPartyChatSection: View {
 
     private var chatTitle: some View {
         Label("Party chat", systemImage: "bubble.left.and.bubble.right")
-            .font(PartyPanelStyle.heading).accessibilityAddTraits(.isHeader)
+            .font(PartyPanelStyle.heading).vortxGlassInk().accessibilityAddTraits(.isHeader)
     }
 
     @ViewBuilder private var chatToggle: some View {

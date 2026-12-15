@@ -155,9 +155,9 @@ enum ProfileGlassControlRenderingTests {
         for id in ["ocean", "crimson", "gold"] {
             ThemeManager.shared.accentID = id
             let accent = NSColor(Theme.Palette.accent).usingColorSpace(.sRGB)!
-            let expected = NSColor(srgbRed: 0.5 + 0.5 * accent.redComponent,
-                                   green: 0.5 + 0.5 * accent.greenComponent,
-                                   blue: 0.5 + 0.5 * accent.blueComponent, alpha: 1)
+            let expected = NSColor(srgbRed: 0.35 + 0.65 * accent.redComponent,
+                                   green: 0.35 + 0.65 * accent.greenComponent,
+                                   blue: 0.35 + 0.65 * accent.blueComponent, alpha: 1)
             let sidebar = render(ZStack {
                 Color.white
                 Color.clear.frame(width: 144, height: 88).vortxPartyChatPanel()
@@ -168,7 +168,28 @@ enum ProfileGlassControlRenderingTests {
                     .frame(width: 144, height: 88).vortxGlassPanel(in: RoundedRectangle(cornerRadius: 16))
             }, width: 180, height: 110)
             let centre = rgb(sidebar, 90, 55)
-            check(delta(centre, expected) < 0.07, "chat uses half of the active profile accent in \(id) sampled \(centre) expected \(expected)")
+            let control = NSColor(srgbRed: 0.2 + 0.8 * accent.redComponent,
+                                  green: 0.2 + 0.8 * accent.greenComponent,
+                                  blue: 0.2 + 0.8 * accent.blueComponent, alpha: 1)
+            let chatControls = HStack(spacing: 8) {
+                Color.clear.frame(width: 44, height: 32)
+                    .vortxGlassControl(in: RoundedRectangle(cornerRadius: 10))
+                Color.clear.frame(width: 32, height: 32).vortxGlassControl(in: Circle())
+            }.frame(width: 122, height: 66).vortxPartyChatPanel()
+            let actions = render(ZStack { Color.white; chatControls }, width: 180, height: 110)
+            let inlineActions = render(ZStack {
+                Color.white
+                chatControls.frame(width: 162, height: 100).vortxGlassPanel(in: RoundedRectangle(cornerRadius: 16))
+            }, width: 180, height: 110)
+            for bitmap in [actions, inlineActions] {
+                for x in [70, 116] {
+                    let sample = rgb(bitmap, x, 55)
+                    check(delta(sample, control) < 0.07, "chat controls use 80% total in \(id), sampled \(sample), expected \(control)")
+                }
+            }
+            let topBand = (17...26).map { delta(rgb(sidebar, 90, $0), centre) }
+            check(topBand.max()! < 0.04, "drop shadow stays outside the top of chat in \(id) sampled \(topBand)")
+            check(delta(centre, expected) < 0.07, "chat uses 65% of the active profile accent in \(id) sampled \(centre) expected \(expected)")
             check(delta(centre, rgb(inline, 90, 55)) < 0.04, "inline chat counts the outer tint once in \(id) sampled \(rgb(inline, 90, 55)) expected \(centre)")
         }
 
