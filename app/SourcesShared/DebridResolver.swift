@@ -390,20 +390,28 @@ enum DebridResolve {
             .split(separator: "/").map(String.init).filter { $0 != "." }
     }
 
-    static func episodeMatches(_ file: DebridFile, episode: DebridEpisode?) -> Bool {
+    static func episodeMatches(_ file: DebridFile, episode: DebridEpisode?, directRow: Bool = false) -> Bool {
         guard let episode else { return true }
         guard let expected = EpisodePlaybackIdentity.provenEpisodeNumbers(
             season: episode.season, episode: episode.episode
         ) else { return false }
         let pattern = #"(?i)(?<![0-9])(?:s([0-9]{1,4})e([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
-        let continuation = #"(?i)^(?:[\s._+&\p{Pd}]*(?:e(?:p(?:isode)?)?|x)[\s._\p{Pd}]*[0-9]{1,4}|[\s._]*[\p{Pd}+&][\s._]*[0-9]{1,4}|[\s._\p{Pd}]*(?:and|to)[\s._\p{Pd}]+(?:e)?[0-9]{1,4})(?:[^a-z0-9]|$)"#
+        let continuation = #"(?i)^(?:[\s._+&\p{Pd}]*(?:e(?:p(?:isode)?)?|x)[\s._\p{Pd}]*[0-9]{1,4}|[\s._]*[\p{Pd}+&][\s._]*[0-9]{1,4}|[\s._\p{Pd}]*(?:and|to)[\s._\p{Pd}]+(?:e)?[0-9]{1,4})(?:v[0-9]{1,2})?(?:[^a-z0-9]|$)"#
         guard let expression = try? NSRegularExpression(pattern: pattern) else { return false }
         func matchesRecognizableEpisode(in name: String) -> Bool? {
             let text = name as NSString
             let matches = expression.matches(in: name, range: NSRange(location: 0, length: text.length))
             guard matches.count <= 1 else { return false }
             guard let match = matches.first else { return nil }
-            let suffix = text.substring(from: NSMaxRange(match.range))
+            var suffix = text.substring(from: NSMaxRange(match.range))
+            // Strip only a bounded revision and a separated encoder token. Keep
+            // inspecting the rest of the suffix for ranges and second episodes.
+            if let tag = suffix.range(of: #"(?i)^v[0-9]{1,2}(?![a-z0-9])"#, options: .regularExpression) {
+                suffix.removeSubrange(tag)
+            }
+            if let tag = suffix.range(of: #"(?i)^[ ._]+x26[45](?![a-z0-9])"#, options: .regularExpression) {
+                suffix.removeSubrange(tag)
+            }
             if let first = suffix.utf8.first,
                (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
                 return false
@@ -411,7 +419,10 @@ enum DebridResolve {
             if suffix.range(of: continuation, options: .regularExpression) != nil {
                 // An add-on can name both the catalogue episode and an independently supplied
                 // absolute episode. Do not infer an absolute number from an ambiguous range.
+                // On direct rows the same add-on supplies both fields. An adjacent end
+                // point can be the end of a range even when the filename repeats it.
                 guard let source = episode.sourceFilename, let absolute = absoluteNumber(source),
+                      !directRow || absolute - 1 > expected.episode,
                       let dual = suffix.range(of: #"^\s+\p{Pd}\s+0*\#(absolute)(?=[ ._\[]|$)"#,
                                               options: .regularExpression),
                       suffix[dual.upperBound...].range(of: continuation, options: .regularExpression) == nil else { return false }

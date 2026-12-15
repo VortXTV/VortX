@@ -53,7 +53,7 @@ class WatchedReleaseProofTest {
         val alternate = row.copy(id = "b", nativePlaybackToken = "new", url = "https://media.invalid/2")
         val ledger = FailedReleaseRows()
         fun choices(source: StreamSource, now: Long = 1L) =
-            proof.eligible(listOf(group.copy(streams = listOf(source))), sameEpisode = true,
+            proof.eligible(listOf(group.copy(streams = listOf(source))), successor = null,
                 cacheRevision = 2L, releases = UsenetReleaseMemory.Snapshot.EMPTY, failed = { ledger.contains("one", it, now) })
         assertEquals(listOf(alternate), choices(alternate).single().streams)
         assertTrue(choices(alternate.copy(videoSize = 5)).isEmpty())
@@ -77,7 +77,7 @@ class WatchedReleaseProofTest {
         val original = mounted.copy(providerRenewal = receipt(3))
         val proof = requireNotNull(WatchedRelease.capture(torrent, original, 1080, "en", 2L))
         assertEquals(listOf(torrent), proof.eligible(listOf(group.copy(streams = listOf(torrent))),
-            true, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.single().streams)
+            null, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.single().streams)
         assertTrue(proof.permits(original.copy(url = "https://media.invalid/refreshed")))
         assertFalse(proof.permits(original.copy(providerRenewal = receipt(4))))
         assertFalse(proof.permits(original.copy(providerRenewal = null)))
@@ -94,6 +94,23 @@ class WatchedReleaseProofTest {
         assertNotNull(capture(confirmed))
     }
 
+    @Test fun anExplicitSingleAudioCodeCanCarryTheLanguageButACaptionOrMixedRowCannot() {
+        assertNotNull(capture(row.copy(title = "Show 1080p WEB-DL Audio: ENG")))
+        assertNotNull(capture(row.copy(title = "Show 1080p English Audio: ENG", filename = "Show.S01E01.1080p.mkv")))
+        assertNotNull(capture(row.copy(title = "Show 1080p ENGLISH Audio AAC")))
+        assertNull(capture(row.copy(title = "Show 1080p Audio: UND", description = "Audio: ENG"), audio = null))
+        assertNull(capture(row.copy(title = "Show 1080p Audio: TAM", description = "Audio: ENG"), audio = null))
+        for (conflict in listOf("Audio: [JPN]", "Audio:\tJPN", "Audio: (TAM)", "Audio: [ENG] / [JPN]")) {
+            assertNull(conflict, capture(row.copy(title = "Show 1080p Audio: ENG", description = conflict), audio = null))
+        }
+        assertNotNull(capture(row.copy(title = "Show 1080p WEB-DL Audio: JPN"), audio = "ja"))
+        for (label in listOf("ENG", "Audio: JPN + ENG", "Audio: ENG / JPN", "Audio: JPN Subs ENG",
+            "Audio: TAM; Audio: ENG", "Audio: UND\nAudio: ENG", "Audio: ENG; JPN",
+            "Audio: ENG / TAM", "Audio: ENG / UND", "Audio: ENG-JPN", "Audio: ENG JPN", "Audio: ENG / French",
+            "Audio: ENG Subtitles", "Audio: ENGdub", "French Audio: ENG"))
+            assertNull(label, capture(row.copy(title = "Show 1080p WEB-DL $label"), audio = null))
+    }
+
     @Test fun subtitleContextDoesNotProveAudioAtCaptureOrAdvance() {
         val proof = requireNotNull(capture())
         for (tags in listOf("French audio English subtitles", "English Subs", "Subs: English", "English.cc",
@@ -103,7 +120,7 @@ class WatchedReleaseProofTest {
             assertNull(tags, capture(mixed, audio = null))
             val alternate = mixed.copy(id = "another", nativePlaybackToken = "next", videoHash = null,
                 url = "https://media.invalid/next")
-            assertTrue(tags, proof.eligible(listOf(group.copy(streams = listOf(alternate))), false, 2L,
+            assertTrue(tags, proof.eligible(listOf(group.copy(streams = listOf(alternate))), Episode("2", "Second", 1, 2), 2L,
                 UsenetReleaseMemory.Snapshot.EMPTY) { false }.isEmpty())
         }
         assertNotNull(capture(row.copy(title = "Show 1080p WEB-DL English Audio")))
@@ -118,7 +135,7 @@ class WatchedReleaseProofTest {
                 url = source.url?.let { "https://media.invalid/rotated" },
                 videoHash = source.videoHash?.uppercase(), infoHash = source.infoHash?.uppercase())
             fun admits(item: StreamSource) = proof.eligible(listOf(group.copy(streams = listOf(item))),
-                false, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.isNotEmpty()
+                Episode("2", "Second", 1, 2), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.isNotEmpty()
             assertFalse(admits(repeated))
             if (source.fileIdx != null) assertTrue(admits(repeated.copy(fileIdx = 4)))
         }

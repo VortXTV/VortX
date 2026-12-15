@@ -28,6 +28,17 @@ class DebridFileSelectionTest {
         )
     }
 
+    @Test fun codecAndRevisionSuffixesCannotStandInForOtherEpisodes() {
+        fun accepted(name: String) = DebridFileSelection.pick(listOf(video(id = 2, name = name, size = 700)),
+            DebridResolver.Episode(1, 2), providerFileIdx = null, requireEpisodeMatch = true)?.id
+        for (name in listOf("Show.S01E02.x265.1080p.mkv", "Show.S01E02 x264.mkv", "Show.S01E02v2.mkv",
+            "Show.S01E02.x265-10bit.mkv", "Show.S01E02 - 4K.mkv"))
+            assertEquals(name, 2, accepted(name))
+        for (name in listOf("Show.S01E01.x265.mkv", "Show.S01E02x03.mkv", "Show.S01E02.x03.mkv",
+            "Show.S01E02-03.x265.mkv", "Show.S01E02E03.x265.mkv", "Show.S01E02v2-03.mkv",
+            "Show.S01E02.x265.S01E03.mkv", "Show.S01E02v2-E03v2.mkv", "Show.S01E02.x2650.mkv")) assertNull(name, accepted(name))
+    }
+
     @Test
     fun episodeTokensAreDigitBounded() {
         val prefixCollisions = listOf(

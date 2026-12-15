@@ -3,6 +3,7 @@ package com.vortx.android.engine
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.singularity.LanguageIndexClient
 import com.vortx.android.sources.ResolvedPin
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourcePinStore
@@ -286,6 +287,48 @@ object StreamRanking {
     /// The stream's quality text, exposed for source-continuity hints (the "rememberedQuality" the player
     /// carries between episodes). Mirrors Apple `signature`.
     fun signature(s: StreamSource): String = qualityText(s)
+
+    // Reuse the ranker's source ladder when a broad bingeGroup covers several editions.
+    private fun sourceGrade(text: String): Int? = when {
+        text.contains("remux") -> 230
+        text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, """b[dr][ .\-_]?rip""") -> 150
+        boundedMatch(text, """web[ .\-_]?dl""") -> 75
+        boundedMatch(text, """web[ .\-_]?rip""") -> 50
+        boundedMatch(text, "web") -> 75
+        text.contains("hdtv") -> -150
+        boundedMatch(text, """dvd[ .\-_]?rip""") -> -200
+        text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, "pdtv") -> -300
+        else -> null
+    }
+
+    internal data class EpisodeFile(val height: Int?, val grade: Int?, val team: String?) {
+        fun accepts(next: EpisodeFile, floor: Int, multiple: Boolean = false): Boolean =
+            (next.height == null || next.height >= floor) &&
+                (grade == null || if (next.grade == null) !multiple else next.grade >= grade) &&
+                (team == null || if (next.team == null) !multiple else team == next.team)
+
+        fun retaining(previous: EpisodeFile?) = copy(grade = grade ?: previous?.grade, team = team ?: previous?.team)
+    }
+
+    /** Restrict to explicit technical file tags. Never parse the playback link or a bare episode number. */
+    internal fun episodeFile(stream: StreamSource): EpisodeFile {
+        val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+        val name = stripTemplateBlobs(base.lowercase())
+        val sizes = re("""(?<![a-z0-9])(?:[0-9]{3,5}x|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])""")
+        val height = sizes.findAll(name).minOfOrNull { it.groupValues[1].toInt() }
+            ?: if (boundedMatch(name, "4k|uhd")) 2160 else null
+        val grade = sourceGrade(name) ?: sourceGrade(technicalTags(signature(stream)))
+        return EpisodeFile(height, grade, fileTeam(name))
+    }
+
+    private fun fileTeam(file: String): String? {
+        val prefix = firstMatch(file, """(?<=^\[)[a-z][a-z0-9]{2,23}(?:-raws)?(?=\][ ._-])""")
+        val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)""")?.substringAfterLast('-')
+        return listOfNotNull(prefix, suffix).filterNot { value ->
+            re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
+                langTokens.values.any { value in it }
+        }.distinct().sorted().joinToString("|").ifEmpty { null }
+    }
 
     /// Prefer the next episode from the same release family as what is playing: same resolution and flavor
     /// usually means the same release group, which the provider often already has hot. Mirrors Apple
@@ -748,8 +791,28 @@ object StreamRanking {
         if (boundedMatch(text, """(?:multi|hard|soft)?[ ._-]?sub(?:s|bed|titles?|titling)?|cc|sdh|captions?|vostfr|korsub|legendado""") ||
             text.contains("中字") || text.contains("字幕")) return null
         val tags = streamTechnicalTags(source)
+        // Only an explicit audio field can turn an ISO code into track evidence.
+        var labeled: String? = null
+        if ("audio" in text) {
+            val field = re("""(?<![a-z0-9])audio[\t\p{Zs}.:_=\[(-]+([a-z]{2,3})(?![a-z0-9])""")
+            val values = listOfNotNull(source.title, source.description, source.quality, source.filename)
+            for (value in values) {
+                // Keep the field boundaries. Audio: ENG must not consume the start
+                // of a filename, nor can a second or unknown code be discarded.
+                val normalized = stripTemplateBlobs(value.lowercase())
+                for (match in field.findAll(normalized)) {
+                    val raw = match.groupValues[1]
+                    if (raw in setOf("aac", "ac3", "dts", "hdr", "web")) continue
+                    val language = LanguageIndexClient.foldLanguage(raw) ?: return null
+                    if (language !in langTokens || labeled != null && labeled != language) return null
+                    val end = normalized.substring(match.range.last + 1).trimStart(' ', '\t', ']', ')').firstOrNull()
+                    if (end != null && end !in "\r\n") return null
+                    labeled = language
+                }
+            }
+        }
         return langTokens.keys.singleOrNull { code ->
-            langTokens.getValue(code).any { token ->
+            code == labeled || langTokens.getValue(code).any { token ->
                 token !in subtitleContextTokens && token.any(Char::isLetter) && boundedMatch(tags, token)
             }
         }
@@ -1260,14 +1323,7 @@ object StreamRanking {
         val text = qualityText(source)
         var score = resolution(text)
         // Source ladder: STRICT, the dominant within-resolution key (a remux must beat a bigger WEB-DL).
-        if (text.contains("remux")) score += 230
-        else if (text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, """b[dr][ .\-_]?rip""")) score += 150
-        else if (boundedMatch(text, """web[ .\-_]?dl""")) score += 75
-        else if (boundedMatch(text, """web[ .\-_]?rip""")) score += 50
-        else if (boundedMatch(text, "web")) score += 75
-        else if (text.contains("hdtv")) score -= 150
-        else if (boundedMatch(text, """dvd[ .\-_]?rip""")) score -= 200
-        else if (text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, "pdtv")) score -= 300
+        score += sourceGrade(text) ?: 0
         // Video range: DV > HDR10+ > HDR10/HLG > SDR. DV uses the wide predicate the router trusts.
         if (isDolbyVisionText(text)) score += 45
         else if (text.contains("hdr10+") || text.contains("hdr10plus")) score += 24

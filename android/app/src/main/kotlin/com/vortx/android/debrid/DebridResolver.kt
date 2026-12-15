@@ -146,20 +146,27 @@ internal object DebridFileSelection {
         Regex("""(?i)(?<![0-9])([0-9]{1,2})x([0-9]{1,3})(?![0-9])"""),
         Regex("""(?i)(?<![0-9])season[ ._-]+([0-9]+)[ ._-]+episode[ ._-]+([0-9]+)"""),
     )
-    private val continuation = Regex("""(?i)^(?:[ ._-]*(?:s[0-9]+e|episode|ep?|x)[ ._-]*|[ ._]*[-+&][ ._]*)(?:[0-9]{1,3})(?![0-9pi])""")
+    private val continuation = Regex("""(?i)^(?:[ ._\p{Pd}]*(?:s[0-9]+e|episode|ep?|x|and|to)[ ._\p{Pd}]*|[ ._]*[\p{Pd}+&][ ._]*)[0-9]{1,4}(?:v[0-9]{1,2})?(?![a-z0-9])""")
+    private val versionTag = Regex("""(?i)^v[0-9]{1,2}(?![a-z0-9])""")
+    private val codecTag = Regex("""(?i)^[ ._]+x26[45](?![a-z0-9])""")
+
+    /** True for an explicit basename match, false for a contradiction, null for no basename evidence. */
+    fun episodeClaim(name: String, target: DebridResolver.Episode): Boolean? {
+        val basename = maxOf(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1
+        var matched = false
+        for (format in episodeTokens) for (token in format.findAll(name)) {
+            if (token.groupValues[1].toIntOrNull() != target.season ||
+                token.groupValues[2].toIntOrNull() != target.episode) return false
+            val suffix = name.substring(token.range.last + 1).replaceFirst(versionTag, "").replaceFirst(codecTag, "")
+            if (suffix.firstOrNull()?.isLetterOrDigit() == true || continuation.containsMatchIn(suffix)) return false
+            if (token.range.first >= basename) matched = true
+        }
+        return true.takeIf { matched }
+    }
 
     private fun consistentEpisode(file: DebridResolver.DebridFile, target: DebridResolver.Episode): Boolean {
-        var matched = false
-        for (name in listOf(file.name, file.shortName).distinct()) {
-            val basename = maxOf(name.lastIndexOf('/'), name.lastIndexOf('\\')) + 1
-            for (format in episodeTokens) for (token in format.findAll(name)) {
-                if (token.groupValues[1].toIntOrNull() != target.season ||
-                    token.groupValues[2].toIntOrNull() != target.episode ||
-                    continuation.containsMatchIn(name.substring(token.range.last + 1))) return false
-                if (token.range.first >= basename) matched = true
-            }
-        }
-        return matched
+        val claims = listOf(file.name, file.shortName).distinct().map { episodeClaim(it, target) }
+        return true in claims && false !in claims
     }
 
     private fun episodePatterns(season: Int, episode: Int): List<Regex> =

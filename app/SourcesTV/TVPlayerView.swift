@@ -413,11 +413,13 @@ struct TVPlayerView: View {
         // The decoded picture is what was watched. The label caps an automatic floor, so the release on screen
         // stays admissible next episode, and seeds a first anchor of unknown size.
         let label = stream.flatMap { StreamRanking.knownResolution(StreamRanking.signature($0)) }
+        let file = stream.map(StreamRanking.episodeFile)
         guard SeriesSourceSticky.recordWatchedClass(
             seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,
             decodedResolution: decoded, labelResolution: label, addon: origin?.addon,
             bingeGroup: stream?.behaviorHints?.bingeGroup, installation: origin?.installation ?? "",
-            displayedHeight: summary?.height
+            displayedHeight: summary?.height, sourceGrade: file?.grade?.rawValue,
+            releaseTeamKey: file?.teamKey, numberedFileKey: file?.numberedFileKey
         ) else { return }
         if incomingEpisodeChoice != nil { incomingEpisodeChoice = SeriesSourceSticky.currentSnapshot(for: key) }
         invalidateNextEpisodePreparation(reason: "watched source class changed")
@@ -5790,20 +5792,17 @@ struct TVPlayerView: View {
         guard origin.installation == choice.installation, currentStream?.behaviorHints?.bingeGroup == choice.bingeGroup,
               let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
-        let eligible = StreamRanking.automaticEpisodeGroups(
-            proof.groups(currentSourceGroups, directOnly: true), qualityFloor: choice.resolution,
-            keepInstantSource: keepInstant, allowDebridResolution: false
-        )
         let target = pendingAdvance?.meta ?? curMeta
-        let remaining = eligible.map { group in
-            CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter { s in
-                guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
-                      WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
-                      !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage) else { return false }
-                guard let url = playableURL(for: s) else { return false }
-                return url != curURL && !exhaustedURLs.contains(url)
-            })
+        let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil) { s in
+            guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
+                  WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
+                  !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
+                  let url = playableURL(for: s) else { return false }
+            return url != curURL && !exhaustedURLs.contains(url)
         }
+        let remaining = StreamRanking.automaticEpisodeGroups(
+            eligible, qualityFloor: choice.resolution, keepInstantSource: keepInstant, allowDebridResolution: false
+        )
         // QUALITY-DROP CAP (auto path): never plunge more than one resolution tier below the best CACHED
         // option that exists (the "picked/expected 4K, silently got 480p" report). Prefer candidates within
         // one tier of the best cached resolution; fall back to the unfiltered ranking only when the cap
@@ -13196,6 +13195,7 @@ struct TVPlayerView: View {
               ) else { return }
         let ref = ready.debridRef
         let rawTorrent = ready.isRawTorrent
+        let file = StreamRanking.episodeFile(ready.stream)
         PreparedEpisodePickStore.record(PreparedEpisodePick(
             seriesID: meta.libraryId, originVideoID: originVideoID,
             videoID: meta.videoId, url: ready.url.absoluteString, title: title ?? meta.name,
@@ -13212,7 +13212,9 @@ struct TVPlayerView: View {
             supplyingAddon: ready.addon, watchedClass: choice.watchedClass?.rawValue,
             installation: ready.addonBase.flatMap { PlaybackInstallation.token(for: $0, profile: choice.profile) },
             measuredResolution: choice.measuredResolution, displayedHeight: choice.displayedHeight,
-            preparedForKids: kidsAtRank
+            preparedForKids: kidsAtRank,
+            fileEvidence: .init(height: file.height, sourceGrade: file.grade?.rawValue,
+                                releaseTeamKey: file.teamKey, numberedFileKey: file.numberedFileKey)
         ), profileID: ProfileStore.shared.activeID)
     }
 

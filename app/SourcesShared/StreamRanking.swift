@@ -215,6 +215,76 @@ enum StreamRanking {
     /// The stream's quality text, exposed for source-continuity hints.
     static func signature(_ s: CoreStream) -> String { qualityText(s) }
 
+    /// The base rank and automatic continuity share this ladder. Persist the name so
+    /// tuning a weight cannot change the meaning of an existing watched choice.
+    enum SourceGrade: String, Sendable {
+        case remux, bluRay, webDL, webRip, hdtv, dvdRip, tvRip
+
+        var bonus: Int {
+            switch self {
+            case .remux: 230
+            case .bluRay: 150
+            case .webDL: 75
+            case .webRip: 50
+            case .hdtv: -150
+            case .dvdRip: -200
+            case .tvRip: -300
+            }
+        }
+    }
+
+    private static func sourceGrade(_ text: String) -> SourceGrade? {
+        if text.contains("remux") { return .remux }
+        if text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, #"b[dr][ .\-_]?rip"#) { return .bluRay }
+        if boundedMatch(text, #"web[ .\-_]?dl"#) { return .webDL }
+        if boundedMatch(text, #"web[ .\-_]?rip"#) { return .webRip }
+        if boundedMatch(text, "web") { return .webDL }
+        if text.contains("hdtv") { return .hdtv }
+        if boundedMatch(text, #"dvd[ .\-_]?rip"#) { return .dvdRip }
+        if text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, "pdtv") { return .tvRip }
+        return nil
+    }
+
+    /// Extra evidence inside a sometimes very broad add-on bingeGroup. Never parse
+    /// transport URLs or treat a bare episode number as a resolution.
+    struct EpisodeFile: Sendable {
+        let height: Int?
+        let grade: SourceGrade?
+        let teamKey: String?
+        let numberedFileKey: String?
+    }
+
+    static func episodeFile(_ stream: CoreStream) -> EpisodeFile {
+        let base = stream.behaviorHints?.filename?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
+        let name = stripTemplateBlobs(base?.lowercased() ?? "")
+        // A lower explicit size in the basename wins over marketing labels such as UHD.
+        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}x|(?=[0-9]{3,4}p))(2160|1440|1080|720|576|540|480|360|240)p?(?![a-z0-9])"#)
+        let height = sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
+            Range(match.range(at: 1), in: name).flatMap { Int(name[$0]) }
+        }.min() ?? (boundedMatch(name, "4k|uhd") ? 2160 : nil)
+        let grade = sourceGrade(name) ?? sourceGrade(technicalTags(signature(stream)))
+        func key(_ value: String) -> String {
+            Data(SHA256.hash(data: Data(value.utf8)).prefix(16)).base64EncodedString()
+        }
+        // Recognise a repeat without guessing how absolute episodes map to seasons.
+        let numbered = matches(name, #"(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)"#)
+        return EpisodeFile(height: height, grade: grade, teamKey: fileTeam(name).map(key),
+                           numberedFileKey: numbered ? key(name) : nil)
+    }
+
+    private static func fileTeam(_ file: String) -> String? {
+        // Fansub prefix or a terminal scene suffix after a codec. Bracketed
+        // checksums, language, audio and encoding tags are not team names.
+        let prefix = firstMatch(file, #"(?<=^\[)[a-z][a-z0-9]{2,23}(?:-raws)?(?=\][ ._-])"#)
+        let suffix = firstMatch(file, #"(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)"#)?
+            .split(separator: "-").last.map(String.init)
+        let teams = Set([prefix, suffix].compactMap { $0 }.filter { value in
+            !matches(value, #"^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$"#)
+                && !langTokens.values.contains { $0.contains(value) }
+        })
+        return teams.isEmpty ? nil : teams.sorted().joined(separator: "|")
+    }
+
     /// Prefer the next episode from the same release family as what is playing:
     /// same resolution and flavor usually means the same release group, which the
     /// provider often already has hot.
@@ -720,14 +790,7 @@ enum StreamRanking {
         // a bigger WEB-DL). The gaps (remux->bluray 80, bluray->web 75) both exceed the most a lower
         // source can earn from features + size (56 + 12 = 68), so source type strictly outranks them.
         // remux > bluray > web-dl > webrip > hdtv > dvdrip > tv captures.
-        if text.contains("remux") { score += 230 }
-        else if text.contains("bluray") || text.contains("blu-ray") || boundedMatch(text, #"b[dr][ .\-_]?rip"#) { score += 150 }
-        else if boundedMatch(text, #"web[ .\-_]?dl"#) { score += 75 }
-        else if boundedMatch(text, #"web[ .\-_]?rip"#) { score += 50 }
-        else if boundedMatch(text, "web") { score += 75 }   // scene bare "WEB" tag = WEB-DL
-        else if text.contains("hdtv") { score -= 150 }
-        else if boundedMatch(text, #"dvd[ .\-_]?rip"#) { score -= 200 }
-        else if text.contains("tvrip") || text.contains("satrip") || boundedMatch(text, #"pdtv"#) { score -= 300 }
+        score += sourceGrade(text)?.bonus ?? 0
         // Video range, fine-grained: DV > HDR10+ > HDR10/HLG > SDR. Checked specific-first so HDR10+
         // is not swallowed by the generic "hdr" test. Any HDR is effectively strict over SDR.
         //
@@ -952,19 +1015,31 @@ enum StreamRanking {
             && continuityLanguageMismatch(tags: streamTechnicalTags(stream), code: code)
     }
 
-    /// Whether `tags` positively claim exactly one audio language other than `code`.
+    /// Positive audio evidence for automatic playback, independent of source score bonuses.
     static func advertisesAudio(_ stream: CoreStream, language: String) -> Bool {
         advertisesAudio(in: streamTechnicalTags(stream), language: language)
     }
 
     static func advertisesAudio(in text: String, language: String) -> Bool {
-        claimsAudioLanguage(withoutSubtitleLabels(technicalTags(text.lowercased())), AudioLanguagePolicy.canonical(language))
+        let code = AudioLanguagePolicy.canonical(language)
+        let raw = technicalTags(text.lowercased())
+        let tags = withoutSubtitleLabels(raw)
+        if (langTokens[code] ?? []).contains(where: {
+            !subtitleContextTokens.contains($0) && boundedMatch(tags, $0)
+        }) { return true }
+        // Isolated ISO codes can be release groups. Require an explicit audio
+        // field, still present after removing any subtitle lists.
+        guard let aliases = audioAliases[code], tags.contains("audio") else { return false }
+        let field = #"audio[ .:_=-]+(?:\#(audioCode)[ \t]*[+/,&|][ \t]*){0,11}(?:\#(aliases))"#
+        return boundedMatch(raw, field) && boundedMatch(tags, field)
     }
 
     private static let audioAliases: [String: String] = ["en": "en|eng", "fr": "fr|fre|fra", "ja": "ja|jpn",
                                         "es": "es|spa", "de": "de|ger|deu", "it": "it|ita",
                                         "pt": "pt|por", "hi": "hi|hin", "ko": "ko|kor",
                                         "zh": "zh|chi|zho", "ar": "ar|ara", "ru": "ru|rus"]
+
+    private static let audioCode = "(?:" + audioAliases.values.sorted().joined(separator: "|") + ")"
 
     private static let subtitleLabelPattern: String = {
         let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }

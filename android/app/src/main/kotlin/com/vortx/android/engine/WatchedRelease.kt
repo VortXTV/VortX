@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.debrid.DebridFileSelection
+import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.ProviderRenewal
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
@@ -59,6 +61,7 @@ internal class WatchedRelease private constructor(
     private val tier: Tier,
     private val renewal: ProviderRenewal?,
     private val floor: Int,
+    private val watchedFile: StreamRanking.EpisodeFile,
 ) {
     private enum class Tier { DIRECT, CACHED, PEER, OWNED }
 
@@ -69,27 +72,45 @@ internal class WatchedRelease private constructor(
     /** One eligible row only. Check uniqueness before any handle deduplication or quality scoring. */
     fun eligible(
         groups: List<StreamGroup>,
-        sameEpisode: Boolean,
+        successor: Episode?,
         cacheRevision: Long,
         releases: UsenetReleaseMemory.Snapshot,
         failed: (StreamSource) -> Boolean,
     ): List<StreamGroup> {
         val group = groups.singleOrNull { g -> g.streams.any { it.sourceInstallation === source.sourceInstallation } }
             ?.takeIf { it.base.isNotBlank() } ?: return emptyList()
-        val candidate = group.streams.singleOrNull { row ->
+        val expected = successor?.let { DebridResolver.Episode(it.season, it.episode) }
+        val rows = group.streams.asSequence().filter { row ->
             row.sourceInstallation === source.sourceInstallation && !row.nativePlaybackToken.isNullOrBlank() &&
                 source.bingeGroup == row.bingeGroup && !failed(row) &&
                 StreamRanking.releaseVerdict(row, releases) != UsenetReleaseMemory.Verdict.DEAD &&
                 StreamRanking.knownResolution(row)?.let { quality(it) >= floor } == true &&
                 language == StreamRanking.continuityLanguage(row) &&
-                (if (sameEpisode) sameFile(row) else distinctEpisode(row)) &&
-                (if (sameEpisode && row.nativePlaybackToken == source.nativePlaybackToken) row == source
+                (if (expected == null) sameFile(row) else distinctEpisode(row, expected)) &&
+                (if (expected == null && row.nativePlaybackToken == source.nativePlaybackToken) row == source
                 else tier != Tier.OWNED && accessTier(row, cacheRevision) == tier)
+        }
+        // When the add-on groups different editions, an unlabelled row cannot win
+        // solely because another team or a lower source was filtered out.
+        val candidate = if (expected == null) rows.singleOrNull() else {
+            val candidates = rows.iterator()
+            if (!candidates.hasNext()) return emptyList()
+            val first = candidates.next()
+            val multiple = candidates.hasNext()
+            (sequenceOf(first) + candidates.asSequence()).singleOrNull {
+                watchedFile.accepts(StreamRanking.episodeFile(it), floor, multiple)
+            }
         } ?: return emptyList()
         return listOf(group.copy(streams = listOf(candidate)))
     }
 
-    private fun distinctEpisode(row: StreamSource): Boolean {
+    private fun distinctEpisode(row: StreamSource, expected: DebridResolver.Episode): Boolean {
+        val filename = row.filename?.substringAfterLast('/')?.substringAfterLast('\\')
+        if (filename != null && absoluteEpisode.containsMatchIn(filename) &&
+            filename.equals(source.filename?.substringAfterLast('/')?.substringAfterLast('\\'), ignoreCase = true)) return false
+        if (listOfNotNull(filename, row.title, row.description).any {
+                DebridFileSelection.episodeClaim(it, expected) == false
+            }) return false
         if (row.nativePlaybackToken == source.nativePlaybackToken || row.url != null && row.url == source.url) return false
         if (!source.videoHash.isNullOrBlank() && row.videoHash.equals(source.videoHash, ignoreCase = true)) return false
         if (!source.infoHash.isNullOrBlank() && row.infoHash.equals(source.infoHash, ignoreCase = true) &&
@@ -106,6 +127,7 @@ internal class WatchedRelease private constructor(
     }
 
     companion object {
+        private val absoluteEpisode = Regex("""(?i)(?:^|\s+\p{Pd}\s+)[0-9]{1,4}(?:v[0-9]+)?(?=[ ._\[]|$)""")
         private fun quality(value: Int) = if (value == 4000) 2160 else value
         private fun accessTier(row: StreamSource, cacheRevision: Long): Tier? = when {
             row.isUsenet || row.isYouTubeTrailer || row.communityJsTransport -> null
@@ -118,7 +140,8 @@ internal class WatchedRelease private constructor(
         }
 
         fun capture(source: StreamSource, playable: Playable, height: Int, audio: String?, cacheRevision: Long,
-                    decodedClass: Int = height): WatchedRelease? {
+                    decodedClass: Int = height,
+                    file: StreamRanking.EpisodeFile = StreamRanking.episodeFile(source)): WatchedRelease? {
             if (height <= 0 || source.sourceInstallation == null || source.nativePlaybackToken.isNullOrBlank() ||
                 source.bingeGroup.isNullOrBlank() || playable.isLive || playable.isTrailer || !playable.providerIsCurrent()) return null
             val target = playable.watchPartyVideoId?.takeIf(String::isNotBlank) ?: return null
@@ -130,7 +153,7 @@ internal class WatchedRelease private constructor(
                 else -> accessTier(source, cacheRevision) ?: return null
             }
             val floor = maxOf(height, quality(decodedClass), quality(StreamRanking.knownResolution(source) ?: return null))
-            return WatchedRelease(source, target, height, language, tier, playable.providerRenewal, floor)
+            return WatchedRelease(source, target, height, language, tier, playable.providerRenewal, floor, file)
         }
     }
 }

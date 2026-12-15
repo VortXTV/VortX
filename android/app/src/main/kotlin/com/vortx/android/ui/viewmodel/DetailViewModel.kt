@@ -1084,6 +1084,7 @@ class DetailViewModel(
         val playable: Playable,
         val owner: ContinueWatchingOwner,
         val access: AutomaticAccess,
+        val file: StreamRanking.EpisodeFile,
         var height: Int = 0,
         var decodedClass: Int = 0,
     )
@@ -1109,7 +1110,14 @@ class DetailViewModel(
         val owner = repo.continueWatchingOwner()
         if (context.nativeSessionRevision != owner.revision || context.owner.profileId != owner.profileId ||
             context.videoId != playable.watchPartyVideoId) return null
-        return AcceptedMount(source, playable, owner, automaticAccess() ?: return null,
+        val access = automaticAccess() ?: return null
+        val previous = acceptedMount?.takeIf {
+            playable.bingeMeasuredHeight != null && it.owner == owner && it.access.accepts(access) &&
+                it.source.sourceInstallation === source.sourceInstallation && !source.bingeGroup.isNullOrBlank() &&
+                it.source.bingeGroup == source.bingeGroup
+        }
+        val file = StreamRanking.episodeFile(source).retaining(previous?.file)
+        return AcceptedMount(source, playable, owner, access, file,
             playable.bingeMeasuredHeight ?: 0, playable.bingeQualityFloor ?: 0)
     }
 
@@ -1156,7 +1164,9 @@ class DetailViewModel(
         fun eligible(groups: List<StreamGroup>): List<StreamGroup> {
             if (!current()) return emptyList()
             val now = System.nanoTime() / 1_000_000L
-            return proof.eligible(groups, sameEpisode, DebridKeys.credentialRevision.value,
+            val next = if (sameEpisode) null else (_meta.value as? UiState.Success)?.data?.videos
+                ?.singleOrNull { it.id == target } ?: return emptyList()
+            return proof.eligible(groups, next, DebridKeys.credentialRevision.value,
                 UsenetReleaseMemory.installed()?.snapshot() ?: _releaseMemory.value) { row ->
                 val sameRow = row.nativePlaybackToken == proof.source.nativePlaybackToken
                 (sameEpisode && sameRow != exactRetry) || failedRows.contains(target, row, now)
@@ -1175,7 +1185,7 @@ class DetailViewModel(
         if (mount.access.profile !== access.profile || mount.access.credentialRevision != access.credentialRevision ||
             mount.access.metered != access.metered) return null
         val proof = WatchedRelease.capture(mount.source, mount.playable, mount.height, access.language,
-            DebridKeys.credentialRevision.value, mount.decodedClass) ?: return null
+            DebridKeys.credentialRevision.value, mount.decodedClass, mount.file) ?: return null
         return AutomaticChoice(mount, proof, access, target, exactRetry).takeIf { it.current() }
     }
 

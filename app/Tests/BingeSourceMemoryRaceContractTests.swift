@@ -613,6 +613,67 @@ enum BingeSourceMemoryRaceContractTests {
         guard let token, let proof = anchor(token, installed) else {
             expect(false, "admit one exact installation"); return
         }
+        func namedFile(_ name: String) -> CoreStream {
+            stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"2160p WEB-DL English","behaviorHints":{"bingeGroup":"cut","filename":"\#(name)"}}"#)
+        }
+        expect(!proof.admits(namedFile("Series.S01E02.720p.WEB-DL.x265-TEAM.mkv"), directOnly: true),
+               "a high add-on label cannot hide an explicitly smaller file inside the same binge group")
+        expect(proof.admits(namedFile("Series - 720 [2160p].mkv"), directOnly: true),
+               "an absolute episode number is not a quality downgrade")
+        let watchedFile = StreamRanking.episodeFile(namedFile("Show.S01E01.2160p.BluRay.x264-TEAM.mkv"))
+        guard let fileProof = WatchedRelease(installed: installed, profile: profile, installation: token, addon: "Same",
+                                            release: "cut", language: "en", resolution: 2160, measured: 2160, instant: true,
+                                            sourceGrade: watchedFile.grade?.rawValue, releaseTeamKey: watchedFile.teamKey) else {
+            expect(false, "watching a named release establishes a floor"); return
+        }
+        let named = namedFile("Show.S01E02.2160p.BluRay.x265-Team.mkv")
+        expect(fileProof.admits(named, directOnly: true), "codec and case may change inside the same edition")
+        expect(fileProof.admits(namedFile("Show.S01E02.4K.BluRay.x265-TEAM.mkv")), "4K remains equivalent to 2160p")
+        for bad in ["Show.S01E02.2160p.WEB-DL.x265-TEAM.mkv", "Show.S01E02.2160p.BluRay.x265-OTHER.mkv",
+                    "Show.S01E02.UHD.BluRay.1080p.x265-TEAM.mkv", "Show.S01E02.BluRay.1920x1080.x265-TEAM.mkv",
+                    "Show.S01E02.2160p.BluRay.720p.x265-TEAM.mkv", "Show.S01E02.BluRay.x265-OTHER.mkv",
+                    "[Other] Show - 02 [2160p.BluRay].x265-Else.mkv"] {
+            expect(!fileProof.admits(namedFile(bad), directOnly: true), "reject contradictory release evidence in \(bad)")
+        }
+        let web = WatchedRelease(installed: installed, profile: profile, installation: token, addon: "Same",
+                                 release: "cut", language: "en", resolution: 2160, measured: 2160, instant: true,
+                                 sourceGrade: "webDL")
+        expect(web?.admits(namedFile("Show.S01E02.WEBRip.2160p.x265-TEAM.mkv")) == false,
+               "the real WEBRip tag before the resolution overrides the display label")
+        expect(proof.admits(namedFile("Show {bad('720p')} S01E02.2160p.mkv")), "unexpanded formatter values are ignored")
+        for tag in ["DualAudio", "MultiSubs", "UHD", "ENG", "HEVC", "AAC", "FECAB438"] {
+            expect(StreamRanking.episodeFile(namedFile("[\(tag)] Show - 02 [1080p].mkv")).teamKey == nil,
+                   "technical and audio prefix \(tag) is not a team")
+        }
+        let team = StreamRanking.episodeFile(namedFile("[Group-Raws] Show - 01 [1080p].mkv")).teamKey
+        expect(team != nil && team == StreamRanking.episodeFile(namedFile("[group-raws] Show - 02 [1080p].mkv")).teamKey,
+               "same fansub prefix is stable across episode and case")
+        for filename in ["Show.S01E02.x265.2160p.mkv", "Show.S01E02 x264.mkv", "Show.S01E02v2.2160p.mkv"] {
+            expect(WatchedRelease.matchesEpisode(namedFile(filename), season: 1, episode: 2),
+                   "an encoder or file revision is not an extra episode in \(filename)")
+        }
+        for filename in ["Show.S01E01.x265.2160p.mkv", "Show.S01E02x03.mkv", "Show.S01E02.x03.mkv",
+                         "Show.S01E02-03.x265.mkv", "Show.S01E02E03.x265.mkv", "Show.S01E02v2-03.mkv",
+                         "Show.S01E02v2-E03v2.mkv", "Show.S01E02.x265.E03v2.mkv",
+                         "Show.S01E02.x265.S01E03.mkv", "Show.S01E02.x2650.mkv"] {
+            expect(!WatchedRelease.matchesEpisode(namedFile(filename), season: 1, episode: 2),
+                   "a wrong or multi-episode file cannot become a positive match in \(filename)")
+        }
+        var saved = PreparedEpisodePick(seriesID: "fixture", originVideoID: "e1", videoID: "e2",
+            url: "https://fixture.invalid/e2.mkv", title: "Title", name: "Series", type: "series",
+            season: 1, episode: 2, poster: nil, qualityText: "2160p English", bingeGroup: "cut",
+            headers: nil, torrent: false, infoHash: nil, fileIdx: nil, debridService: nil, debridFileId: nil,
+            debridTorrentId: nil, preparedAt: Date(), stickyAddon: "Same", stickyBingeGroup: "cut",
+            stickyAudioLanguage: "en", stickyResolution: 2160, installation: token)
+        expect(!fileProof.admits(saved: saved) && proof.admits(saved: saved), "legacy pick cannot bypass a newer file anchor")
+        saved.fileEvidence = .init(height: 2160, sourceGrade: "bluRay", releaseTeamKey: watchedFile.teamKey)
+        expect(fileProof.admits(saved: saved), "a matching saved file can still start immediately")
+        saved.fileEvidence = .init(height: 720, sourceGrade: "bluRay", releaseTeamKey: watchedFile.teamKey)
+        expect(!fileProof.admits(saved: saved), "a saved high label cannot hide the file's lower resolution")
+        saved.fileEvidence = .init(height: 2160, sourceGrade: "webDL", releaseTeamKey: watchedFile.teamKey)
+        expect(!fileProof.admits(saved: saved), "saved source quality is checked again at handoff")
+        saved.fileEvidence = .init(height: 2160, sourceGrade: "bluRay", releaseTeamKey: "different")
+        expect(!fileProof.admits(saved: saved), "saved team is checked again at handoff")
         expect(anchor(nil, installed) == nil && anchor(nil, [installed[1]])?.installation == token,
                "legacy names bind only against a unique installation")
         expect(anchor(token, [installed[0]]) == nil && PlaybackInstallation.token(for: wanted, profile: "other") != token,
@@ -634,6 +695,31 @@ enum BingeSourceMemoryRaceContractTests {
                && !proof.admitsPrepared(watched, url: URL(string: watched.url!)!, base: other)
                && !proof.admitsPrepared(watched, url: URL(string: expired.url!)!, base: wanted),
                "retained picks are checked again against the actual installation and exact link")
+        let dualNumber = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"Show S01E02 - 014 2160p English","behaviorHints":{"bingeGroup":"cut","filename":"[Fansub] Show - 014 [2160p].mkv"}}"#)
+        let unconfirmed = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"Show S01E02 - 014 2160p English","behaviorHints":{"bingeGroup":"cut","filename":"Show S01E02 - 014.mkv"}}"#)
+        let differentAbsolute = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"Show S01E02 - 015 2160p English","behaviorHints":{"bingeGroup":"cut","filename":"Show - 014.mkv"}}"#)
+        let numericUrl = stream(#"{"url":"https://fixture.invalid/2.mkv","name":"Show S01E02 - 014 2160p English","description":"1.4 GB English","behaviorHints":{"bingeGroup":"cut","filename":"[Fansub] Show - 014 [2160p].mkv"}}"#)
+        let adjacent = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"Show S01E02 - 03 2160p English","behaviorHints":{"bingeGroup":"cut","filename":"Show - 03.mkv"}}"#)
+        expect(WatchedRelease.matchesEpisode(numericUrl, season: 1, episode: 2),
+               "a URL handle and a decimal file size are not competing absolute episode numbers")
+        expect(!WatchedRelease.matchesEpisode(adjacent, season: 1, episode: 2),
+               "an adjacent end of a range is not independent absolute evidence")
+        let misleadingYear = stream(#"{"url":"https://fixture.invalid/e2.mkv","name":"Show - 2024 / Show S01E02 - 03 2160p English","behaviorHints":{"bingeGroup":"cut","filename":"Show - 03.mkv"}}"#)
+        expect(!WatchedRelease.matchesEpisode(misleadingYear, season: 1, episode: 2),
+               "an earlier number cannot disguise an adjacent range in the episode suffix")
+        expect(WatchedRelease.matchesEpisode(dualNumber, season: 1, episode: 2)
+               && !WatchedRelease.matchesEpisode(unconfirmed, season: 1, episode: 2)
+               && !WatchedRelease.matchesEpisode(differentAbsolute, season: 1, episode: 2),
+               "an independent filename can confirm an absolute episode label but a range never confirms itself")
+        for label in ["Audio: ENG", "Audio ENG + JPN", "Audio: JPN / ENG"] {
+            let row = stream(#"{"url":"https://fixture.invalid/a.mkv","name":"2160p \#(label)","behaviorHints":{"bingeGroup":"cut"}}"#)
+            expect(proof.admits(row) && StreamRanking.advertisesAudio(in: StreamRanking.signature(row), language: "en"),
+                   "explicit audio field \(label) works for live and retained picks")
+        }
+        for label in ["ENG", "Englishman", "Audio: JPN Subs: ENG", "Audio: ENG Subs", "Audio: ENGdub", "Audio: JPN [ENG subtitles]"] {
+            expect(!StreamRanking.advertisesAudio(in: "2160p \(label)", language: "en"),
+                   "no English audio inferred from \(label)")
+        }
         let subtitleLabels: [(String, String)] = [
             ("hi", "English audio Hindi subs"), ("en", "French audio English.Subs"),
             ("en", "French audio CC: English"), ("it", "English audio Subtitles: Italian"),
@@ -682,6 +768,35 @@ enum BingeSourceMemoryRaceContractTests {
         func fromChosen(_ rows: [CoreStream]) -> CoreStreamSourceGroup {
             CoreStreamSourceGroup(id: wanted, addon: "Same", streams: rows)
         }
+        let unnamed = stream(#"{"url":"https://fixture.invalid/q.mkv","name":"2160p BluRay English","behaviorHints":{"bingeGroup":"cut"}}"#)
+        let wrongTeam = stream(#"{"url":"https://fixture.invalid/r.mkv","name":"2160p BluRay English","behaviorHints":{"bingeGroup":"cut","filename":"Show.S01E02.2160p.BluRay.x265-OTHER.mkv"}}"#)
+        expect(fileProof.groups([fromChosen([unnamed, named])]).first?.streams == [named],
+               "the proven team outranks an interchangeable label even when the anonymous row came first")
+        expect(fileProof.groups([fromChosen([unnamed, wrongTeam])]).isEmpty,
+               "a contradicted team cannot make an unnamed safe-looking row win")
+        expect(fileProof.groups([fromChosen([unnamed])]).first?.streams == [unnamed],
+               "a single sparse sibling can still continue the watched group")
+        expect(fileProof.preparedRow(in: [fromChosen([unnamed, named])], url: URL(string: unnamed.url!)!,
+                                     season: 1, episode: 2) == nil,
+               "an older unlabelled URL cannot bypass a better identified sibling at handoff")
+        expect(fileProof.groups([fromChosen([unnamed, named])], directOnly: true) { $0 != named }.first?.streams == [unnamed],
+               "an exhausted candidate cannot suppress the only available sibling on retry")
+        let absoluteSource = namedFile("[Group-Raws] Show - 014v2 [2160p].mkv")
+        let number = StreamRanking.episodeFile(absoluteSource).numberedFileKey
+        let absoluteProof = WatchedRelease(installed: installed, profile: profile, installation: token, addon: "Same",
+                                           release: "cut", language: "en", resolution: 2160, measured: 2160,
+                                           instant: true, numberedFileKey: number)
+        let repeated = namedFile("Folder/[Group-Raws] Show - 014v2 [2160p].mkv")
+        expect(number != nil && absoluteProof?.admits(repeated) == false &&
+               absoluteProof?.groups([fromChosen([repeated])], advancing: true).isEmpty == true &&
+               absoluteProof?.groups([fromChosen([repeated])]).isEmpty == false &&
+               absoluteProof?.admits(namedFile("[Group-Raws] Show - 015 [2160p].mkv")) == true &&
+               StreamRanking.episodeFile(namedFile("video.mkv")).numberedFileKey == nil,
+               "the current numbered file remains retryable but a new URL cannot make it a new episode")
+        let freshCodec = namedFile("Series.S01E02.x265.2160p.BluRay.mkv")
+        expect(fileProof.preparedRow(in: [fromChosen([freshCodec])], url: URL(string: freshCodec.url!)!,
+                                     season: 1, episode: 2)?.streams == [freshCodec],
+               "a refreshed x265 row remains usable by the exact prepared episode")
         // A manual E1 -> E2 advance owns a small, exact set. The full sources
         // panel for E2 can time out on that installation while others answer.
         let partial = CoreStreamSourceGroup(id: other, addon: "Same", streams: [different])
