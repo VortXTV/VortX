@@ -135,23 +135,32 @@ private enum PlayerAccentControlsReduceTransparencyTests {
             let normalActiveProminentBright = pixel(render(AccentProbe(reduceTransparency: false,
                                                                        disabled: false, active: true,
                                                                        prominent: true, backdrop: .white)))
-
-            // The normal path must preserve white-glyph readability over a bright video frame in all
-            // off/selected/prominent combinations. This intentionally remains a 4.5:1 assertion.
+            // The blank centre tracks the video. Darken the pixels immediately next to
+            // the glyph instead of using an opaque, full-button contrast plate.
             for value in [normalOffBright, normalActiveBright,
                           normalProminentBright, normalActiveProminentBright] {
-                if whiteContrast(value) < 4.5 {
-                    print("DIAG bright face \(accent.id): \(value) contrast=\(whiteContrast(value))")
-                    fflush(stdout)
-                }
-                precondition(whiteContrast(value) >= 4.5,
-                             "white player controls must keep 4.5:1 contrast over bright video (\(accent.id))")
+                precondition(near(value.red, 0.90 + 0.10 * CGFloat(accent.base.0), tolerance: 0.035)
+                          && near(value.green, 0.90 + 0.10 * CGFloat(accent.base.1), tolerance: 0.035)
+                          && near(value.blue, 0.90 + 0.10 * CGFloat(accent.base.2), tolerance: 0.035),
+                             "one ten percent profile accent (\(accent.id), \(value))")
+            }
+            precondition(distance(normalOffDark, normalOffBright) > 2.0)
+            precondition(distance(normalOffDark, normalActiveDark) < 0.025)
+            let brightGlyph = render(AccentProbe(reduceTransparency: false, disabled: false,
+                                                  glyph: true, backdrop: .white))
+            assertWhiteGlyph(pixel(brightGlyph), label: "glass glyph (\(accent.id))")
+            // A narrow row just above the plus crossbar crosses both edges of its stem.
+            for sign in [-1, 1] {
+                let surround = (1...6).map { whiteContrast(pixel(brightGlyph, x: 90 + sign * $0, y: 49)) }
+                precondition(surround.max() ?? 0 >= 4.5,
+                             "ink edge must clear 4.5:1 over white (\(accent.id), \(surround))")
             }
 
-            // Selection is profile-tinted in both normal and accessibility fallbacks. Compare the same
-            // accent/state/backdrop rather than relying on a blue-channel predicate that only works for Ocean.
-            precondition(distance(normalOffDark, normalActiveDark) > 0.008,
-                         "normal off/selected controls must retain an accent cue (\(accent.id))")
+            func edge(_ active: Bool, reduced: Bool = false, contrast: ColorSchemeContrast = .standard) -> RGBA {
+                pixel(render(AccentProbe(reduceTransparency: reduced, disabled: false,
+                                         active: active, contrast: contrast, backdrop: darkBackdrop)), x: 31)
+            }
+            precondition(distance(edge(false), edge(true)) > 0.05, "selected rim cue (\(accent.id))")
 
             let reducedOffDark = pixel(render(AccentProbe(reduceTransparency: true, disabled: false,
                                                           backdrop: darkBackdrop)))
@@ -180,10 +189,10 @@ private enum PlayerAccentControlsReduceTransparencyTests {
                                   label: "increased-contrast off face (\(accent.id))")
             assertOpaqueInvariant(increasedActiveDark, increasedActiveBright,
                                   label: "increased-contrast selected face (\(accent.id))")
-            precondition(distance(reducedOffDark, reducedActiveDark) > 0.008,
-                         "Reduce Transparency must preserve the selected accent cue (\(accent.id))")
-            precondition(distance(increasedOffDark, increasedActiveDark) > 0.008,
-                         "increased contrast must preserve the selected accent cue (\(accent.id))")
+            precondition(distance(edge(false, reduced: true), edge(true, reduced: true)) > 0.05,
+                         "Reduce Transparency must preserve the selected rim (\(accent.id))")
+            precondition(distance(edge(false, contrast: .increased), edge(true, contrast: .increased)) > 0.05,
+                         "increased contrast must preserve the selected rim (\(accent.id))")
 
             // Disabled controls intentionally drop the active tint and keep their readable white glyph dimming.
             let disabledOff = pixel(render(AccentProbe(reduceTransparency: true, disabled: true,

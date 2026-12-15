@@ -310,7 +310,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
       <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
-      <div class="pl-rate-pill" id="pl-rate" aria-hidden="true" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
+      <div class="pl-rate-pill" id="pl-rate" aria-hidden="true" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
       <div id="pl-seek-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       <div id="pl-rate-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;

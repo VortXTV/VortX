@@ -2,6 +2,7 @@ package com.vortx.android.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -267,7 +268,8 @@ private fun GuideCell(
             .height(ROW_HEIGHT)
             .padding(horizontal = 1.dp, vertical = 2.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (onAir) colors.accent.copy(alpha = 0.24f) else colors.surface1)
+            .background(colors.control)
+            .then(if (onAir) Modifier.border(1.dp, colors.accent, RoundedCornerShape(8.dp)) else Modifier)
             .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
             .semantics(mergeDescendants = true) {
                 customActions = actions

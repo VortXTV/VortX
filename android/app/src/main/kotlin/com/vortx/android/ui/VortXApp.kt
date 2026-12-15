@@ -2669,7 +2669,7 @@ private fun CinemaCompactNavigation(
     val itemColors = NavigationBarItemDefaults.colors(
         selectedIconColor = colors.accentBright,
         selectedTextColor = colors.accentBright,
-        indicatorColor = colors.accentSoft,
+        indicatorColor = Color.Transparent,
         unselectedIconColor = colors.textSecondary,
         unselectedTextColor = colors.textSecondary,
     )

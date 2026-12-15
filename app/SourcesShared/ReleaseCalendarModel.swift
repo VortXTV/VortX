@@ -808,8 +808,7 @@ struct UpcomingView: View {
                                     .opacity(days.contains(date) ? 1 : 0)
                             }
                             .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(chosen ? Theme.Palette.accent.opacity(0.22) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: Theme.Radius.chip))
+                            .vortxGlassActive(chosen, in: RoundedRectangle(cornerRadius: Theme.Radius.chip))
                             .contentShape(Rectangle())
                         }
                         #if os(tvOS)

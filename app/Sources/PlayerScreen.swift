@@ -552,7 +552,7 @@ private struct PlayerChapterStepButtons: View {
             .buttonStyle(.plain).disabled(next == nil)
             .skipDBTooltip("Next chapter")
         }
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        .vortxGlassControl(in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -609,6 +609,7 @@ private struct PlayerControlSurfaceModifier<S: InsettableShape>: ViewModifier {
     let active: Bool
 
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.hasGlassAncestor) private var onGlass
     @Environment(\.playerControlReduceTransparencyOverride) private var reduceTransparencyOverride
     @Environment(\.colorSchemeContrast) private var systemContrast
     @Environment(\.playerControlContrastOverride) private var contrastOverride
@@ -622,58 +623,33 @@ private struct PlayerControlSurfaceModifier<S: InsettableShape>: ViewModifier {
     private var contrast: ColorSchemeContrast { contrastOverride ?? systemContrast }
 
     func body(content: Content) -> some View {
-        content
+        let opaque = VortXPlayerChromePolicy.requiresContrast(
+            reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
+            glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false))
+        return content
             .foregroundStyle(foreground)
-            .background { surface }
-            .overlay { shape.strokeBorder(border, lineWidth: 1) }
-            .clipShape(shape)
-            .contentShape(shape)
-            .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, x: 0, y: shadowY)
-    }
-
-    /// Profile-tinted glass inside the exact disc/pill silhouette. The accent sits UNDER a dark veil:
-    /// a tint on top lifts light accents (Mono, Gold) over a white frame below 4.5:1 for white glyphs,
-    /// while tint-then-veil keeps every accent readable and reads as a deep shade of the profile colour.
-    /// Accessibility keeps a dark, fully opaque readable face.
-    @ViewBuilder private var surface: some View {
-        ZStack {
-            if reduceTransparency
-                || !VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto)
-                || contrast == .increased || !isEnabled {
-                shape.fill(neutral)
-                if isEnabled { shape.fill(Theme.Palette.accent.opacity(active ? 0.22 : 0.12)) }
-            } else {
-                if #available(iOS 26.0, macOS 26.0, *) {
-                    // Clear Liquid Glass tinted with the profile accent, so the edges and refraction carry it.
-                    // macOS keeps the same glass without the interactive variant: its pointer tracking ran a
-                    // per-frame interaction update on the main thread for every visible control during
-                    // playback. The pressed state still reads through `active` and the button style.
-                    #if os(macOS)
-                    shape.fill(.clear)
-                        .glassEffect(.clear.tint(Theme.Palette.playerGlassAccent.opacity(active ? 0.45 : 0.30)), in: shape)
-                        .environment(\.colorScheme, .dark)
-                    #else
-                    shape.fill(.clear)
-                        .glassEffect(.clear.tint(Theme.Palette.playerGlassAccent.opacity(active ? 0.45 : 0.30)).interactive(), in: shape)
-                        .environment(\.colorScheme, .dark)
-                    #endif
+            .vortxGlassInk()
+            .background {
+                if opaque {
+                    shape.fill(neutral)
+                } else if onGlass {
+                    // The Mac toolbar already owns the glass. Only draw this button's rim and ink.
+                    Color.clear
+                } else if VisualEffects.reducedForAuto && glassChoice != "on" {
+                    shape.fill(VortXGlass.fill())
+                } else if #available(iOS 26.0, macOS 26.0, tvOS 26.0, *) {
+                    VortXGlass.liquidGlass(Color.clear, in: shape, interactive: isEnabled)
                 } else {
-                    shape.fill(.ultraThinMaterial)
-                        .environment(\.colorScheme, .dark)
+                    shape.fill(.ultraThinMaterial).opacity(VortXGlass.frostOpacity)
+                        .overlay { shape.fill(VortXGlass.fill()) }
                 }
-                shape.fill(Theme.Palette.playerGlassAccent.opacity(VortXPlayerChromePolicy.controlTintAlpha(
-                    active: active, crimson: Theme.Palette.playerGlassUsesCrimson)))
-                shape.fill(neutral.opacity(VortXPlayerChromePolicy.controlVeilAlpha(
-                    crimson: Theme.Palette.playerGlassUsesCrimson)))
-                // Specular top light: the lit-glass sheen, kept off the lower half where the label sits.
-                shape.fill(LinearGradient(colors: [.white.opacity(0.13), .white.opacity(0)],
-                                          startPoint: .top, endPoint: .center))
             }
-        }
-        .clipShape(shape)
+            .overlay { shape.strokeBorder(border, lineWidth: active || contrast == .increased ? 2 : 0.7) }
+            .contentShape(shape)
+            .shadow(color: .black.opacity(isEnabled ? 0.22 : 0.08), radius: 4, y: 2)
     }
 
-    // The accessibility face remains opaque. The shared policy thins only Crimson's normal veil.
+    // Reserve the solid face for explicit accessibility or glass-off settings.
     private var neutral: Color { Color(.sRGB, white: 0.08, opacity: 1) }
 
     private var foreground: Color {
@@ -681,17 +657,13 @@ private struct PlayerControlSurfaceModifier<S: InsettableShape>: ViewModifier {
     }
 
     private var border: LinearGradient {
-        // A bright white rim at the top fading into the accent: the lit edge of Liquid Glass.
-        let top = contrast == .increased ? 0.48 : active && isEnabled ? 0.62 : prominent ? 0.46 : 0.40
-        let tint: Color = contrast == .increased ? .white : Theme.Palette.playerGlassAccent
-        return LinearGradient(colors: [Color.white.opacity(top),
-                                       tint.opacity(active && isEnabled ? 0.40 : top * 0.45)],
-                              startPoint: .top, endPoint: .bottom)
+        let edge = active && isEnabled ? Theme.Palette.playerGlassAccent : Color.white
+        let strong = contrast == .increased || (active && isEnabled)
+        return LinearGradient(colors: [edge.opacity(strong ? 1 : prominent ? 0.46 : 0.38),
+                                       edge.opacity(strong ? 0.72 : 0.08),
+                                       edge.opacity(strong ? 0.94 : 0.18)],
+                              startPoint: .topLeading, endPoint: .bottomTrailing)
     }
-
-    private var shadowOpacity: Double { isEnabled ? 0.16 : 0.08 }
-    private var shadowRadius: CGFloat { prominent ? 4 : 2 }
-    private var shadowY: CGFloat { 1 }
 }
 
 private extension View {
@@ -783,6 +755,13 @@ private struct PlayerTransportToolbar: View {
         return slots - 1
     }
 
+    // The full row gets two thumb groups. A narrow pane keeps every target at 44 pt,
+    // including the overflow action, before giving spare width to the middle gap.
+    static func buttonGap(width: CGFloat, slots: Int) -> CGFloat {
+        guard slots > 1, width.isFinite else { return 0 }
+        return min(16, max(6, (width - 44 * CGFloat(slots)) / CGFloat(slots - 1)))
+    }
+
     private var touchButtons: [PlayerControlButton] {
         [watchParty, partyChat, subtitles, audio, speed, sources, episodes, quality, chapters].compactMap { $0 }
     }
@@ -793,11 +772,24 @@ private struct PlayerTransportToolbar: View {
         GeometryReader { bounds in
             let controls = touchButtons
             let inline = Self.inlineCount(width: bounds.size.width, count: controls.count)
-            HStack(spacing: 6) {
-                ForEach(controls.prefix(inline), id: \.icon) { button in
-                    button
+            let slots = inline + (inline < controls.count ? 1 : 0)
+            let split = (slots + 1) / 2
+            let gap = Self.buttonGap(width: bounds.size.width, slots: slots)
+            HStack(spacing: 0) {
+                ForEach(controls.prefix(inline).indices, id: \.self) { index in
+                    if index == split {
+                        Spacer(minLength: gap)
+                    } else if index > 0 {
+                        Color.clear.frame(width: gap).allowsHitTesting(false)
+                    }
+                    controls[index]
                 }
                 if inline < controls.count {
+                    if inline == split {
+                        Spacer(minLength: gap)
+                    } else if inline > 0 {
+                        Color.clear.frame(width: gap).allowsHitTesting(false)
+                    }
                     Menu {
                         ForEach(controls.dropFirst(inline), id: \.icon) { button in
                             Button(action: button.action) { Label(button.title, systemImage: button.icon) }
@@ -813,6 +805,7 @@ private struct PlayerTransportToolbar: View {
                     .accessibilityLabel("More playback controls")
                 }
             }
+            .frame(maxWidth: 880)
             .frame(maxWidth: .infinity)
         }
         .frame(height: 44)
@@ -1018,7 +1011,7 @@ private struct PlayerHoldSpeedPill: View {
             .font(.subheadline.weight(.semibold).monospacedDigit())
             .foregroundStyle(.white)
             .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(Capsule().fill(.black.opacity(0.6)))
+            .vortxGlassInk().vortxGlassToast(in: Capsule())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(hold.pill.accessibility)
     }
@@ -1442,7 +1435,11 @@ private struct PlayerVideoTouchPolicy<TouchID: Hashable> {
             if feedback == nil {
                 let label = UILabel()
                 label.textColor = .white
-                label.backgroundColor = .black.withAlphaComponent(0.8)
+                let opaque = !VisualEffects.glassEnabled || UIAccessibility.isReduceTransparencyEnabled
+                    || UIAccessibility.isDarkerSystemColorsEnabled
+                label.backgroundColor = opaque ? .black : VortXGlass.fillUIColor(VortXGlass.normalTint)
+                label.shadowColor = .black
+                label.shadowOffset = CGSize(width: 0, height: 1)
                 label.layer.cornerRadius = 10
                 label.clipsToBounds = true
                 label.font = .preferredFont(forTextStyle: .headline)
@@ -1849,7 +1846,7 @@ private struct PlayerSizeModeFeedback: View {
         Text(title)
             .font(.subheadline.weight(.medium)).foregroundStyle(.white)
             .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(.black.opacity(0.65), in: Capsule())
+            .vortxGlassInk().vortxGlassToast(in: Capsule())
             .allowsHitTesting(false)
             .task(id: title) {
                 try? await Task.sleep(for: .seconds(1.6))
@@ -1958,7 +1955,7 @@ private struct PlayerTouchOptionsButton: View {
             .popover(isPresented: $presented, arrowEdge: .top) {
                 #if os(iOS)
                 if #available(iOS 16.4, *) {
-                    content().presentationCompactAdaptation(.popover)
+                    content().vortxDialogSurface().presentationCompactAdaptation(.popover)
                 } else {
                     content()
                 }
@@ -2021,11 +2018,15 @@ private struct PlayerTouchTransport: View {
     let toggle: () -> Void
 
     var body: some View {
-        HStack(spacing: 14) {
-            if let previous { previous }
-            if !live {
-                PlayerTouchIconButton(icon: "gobackward.\(seekStep)", label: "Skip back \(seekStep) seconds", action: backward)
+        HStack(spacing: 8) {
+            HStack(spacing: 12) {
+                if let previous { previous }
+                if !live {
+                    PlayerTouchIconButton(icon: "gobackward.\(seekStep)", label: "Skip back \(seekStep) seconds", action: backward)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
             Button(action: toggle) {
                 Image(systemName: paused ? "play.fill" : "pause.fill")
                     .font(.system(size: 32, weight: .semibold))
@@ -2034,11 +2035,17 @@ private struct PlayerTouchTransport: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(paused ? "Play" : "Pause")
-            if !live {
-                PlayerTouchIconButton(icon: "goforward.\(seekStep)", label: "Skip forward \(seekStep) seconds", action: forward)
+
+            HStack(spacing: 12) {
+                if !live {
+                    PlayerTouchIconButton(icon: "goforward.\(seekStep)", label: "Skip forward \(seekStep) seconds", action: forward)
+                }
+                if let next { next }
             }
-            if let next { next }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
+        .frame(maxWidth: 820)
+        .padding(.horizontal, 10)
     }
 }
 
@@ -3258,6 +3265,24 @@ struct PlayerScreen: View {
                 partyLobby.toggleChat(ticket)
                 noteInteraction()
             }
+            .background {
+                // The split layout reserves the whole picture for video. Give the clear
+                // sidebar real title artwork to refract without running a second video.
+                Group {
+                    if let poster = curMeta?.poster {
+                        FallbackArtwork(urls: [poster], maxPixel: 320)
+                            .scaleEffect(1.12)
+                            .blur(radius: 16)
+                            .opacity(0.62)
+                    } else {
+                        RadialGradient(colors: [Theme.Palette.textPrimary.opacity(0.08), .clear],
+                                       center: .topTrailing, startRadius: 0, endRadius: 500)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
             .padding(8)
         }
     }
@@ -4045,7 +4070,7 @@ struct PlayerScreen: View {
             revalidateMountOnForeground(suspendedFor: suspended, playHeadAtSuspension: playHead)
         }
         #endif
-        .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0) }
+        .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0).vortxDialogSurface() }
         .confirmationDialog("Play in another app", isPresented: $showExternalChooser,
                             titleVisibility: .visible) {
             ForEach(externalChooserTargets) { target in
@@ -5935,7 +5960,7 @@ struct PlayerScreen: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8).padding(.vertical, 4)
-                .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .vortxGlassInk().vortxGlassToast(in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .shadow(color: .black.opacity(0.5), radius: 8, y: 4)
     }
@@ -9862,7 +9887,7 @@ struct PlayerScreen: View {
             } label: {
                 Text("Watch Credits").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 9)
-                    .background(.white.opacity(0.18), in: Capsule())
+                    .vortxGlassControl(in: Capsule())
             }
             .buttonStyle(.plain)
             Button {
@@ -9872,9 +9897,9 @@ struct PlayerScreen: View {
                 goToNextEpisode()
             } label: {
                 Label("Play Now", systemImage: "play.fill").font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.Palette.onAccent)
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 16).padding(.vertical, 9)
-                    .background(Theme.Palette.accent, in: Capsule())
+                    .vortxGlassControl(in: Capsule(), active: true)
             }
             .buttonStyle(.plain)
         }
@@ -9896,7 +9921,7 @@ struct PlayerScreen: View {
     /// after a long unattended stretch so a stream does not play all night; Continue resumes, Stop leaves.
     private var stillWatchingOverlay: some View {
         ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea()
+            VortXModalShield().ignoresSafeArea()
             VStack(spacing: 6) {
                 Text("Still watching?")
                     .font(.title2.weight(.bold)).foregroundStyle(.white)
@@ -9907,15 +9932,15 @@ struct PlayerScreen: View {
                     Button { stopStillWatching() } label: {
                         Text("Stop").font(.headline.weight(.semibold)).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).padding(.vertical, 12)
-                            .background(.white.opacity(0.18), in: Capsule())
+                            .vortxGlassControl(in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Stop watching")
                     Button { continueStillWatching() } label: {
                         Label("Continue", systemImage: "play.fill").font(.headline.weight(.semibold))
-                            .foregroundStyle(Theme.Palette.onAccent)
+                            .foregroundStyle(.white)
                             .frame(maxWidth: .infinity).padding(.vertical, 12)
-                            .background(Theme.Palette.accent, in: Capsule())
+                            .vortxGlassControl(in: Capsule(), active: true)
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut(.defaultAction)   // Return / primary click = keep watching (macOS + HW keyboard)
@@ -11036,7 +11061,7 @@ struct PlayerScreen: View {
 
     private var loadErrorOverlay: some View {
         ZStack {
-            Color.black.opacity(0.92).ignoresSafeArea()
+            VortXModalShield().ignoresSafeArea()
             VStack(spacing: 18) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 46)).foregroundStyle(.yellow)
                 Text(failedEpisodeResolutionID != nil ? "This episode didn't load"
@@ -11053,7 +11078,9 @@ struct PlayerScreen: View {
                 }
                 .buttonStyle(PrimaryActionStyle()).padding(.top, 6)
             }
-            .padding(40)
+            .padding(32)
+            .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .padding(8)
         }
         .transition(.opacity)
     }
@@ -11922,7 +11949,7 @@ struct PlayerScreen: View {
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(.white.opacity(0.15), in: Capsule())
+                    .vortxGlassControl(in: Capsule())
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -11961,7 +11988,7 @@ struct PlayerScreen: View {
                     .buttonStyle(.plain)
                     .skipDBTooltip("Add a custom end time")
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    .vortxGlassControl(in: RoundedRectangle(cornerRadius: 6))
                 } else {
                     Text(String(format: "%.1fs", max(0, segDuration)))
                         .font(.caption2.monospacedDigit())
@@ -12075,9 +12102,9 @@ struct PlayerScreen: View {
                     } label: {
                         Text(alreadySubmitted ? "Resubmit" : "Submit")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(.black)
+                            .foregroundStyle(alreadySubmitted ? Color.yellow : Color.white)
                             .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(alreadySubmitted ? Color.yellow : Color.white, in: Capsule())
+                            .vortxGlassControl(in: Capsule(), active: true)
                     }
                     .buttonStyle(.plain)
                     .disabled(skipDBIssue(meta) != nil)
@@ -12097,7 +12124,7 @@ struct PlayerScreen: View {
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
-            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            .vortxGlassControl(in: RoundedRectangle(cornerRadius: 8))
         )
     }
 
@@ -12137,7 +12164,7 @@ struct PlayerScreen: View {
                 }
             }
             .padding(.horizontal, 7).padding(.vertical, 4)
-            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+            .vortxGlassControl(in: RoundedRectangle(cornerRadius: 7))
         )
     }
 
@@ -12149,7 +12176,7 @@ struct PlayerScreen: View {
             Text(label)
                 .font(.system(size: 9, weight: .semibold).monospacedDigit())
                 .frame(width: 20, height: 20)
-                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                .vortxGlassControl(in: RoundedRectangle(cornerRadius: 4))
                 .foregroundStyle(.white)
         }
         .buttonStyle(.plain)
@@ -12175,7 +12202,7 @@ struct PlayerScreen: View {
                             .font(.system(size: 10))
                             .lineLimit(1)
                             .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 4))
+                            .vortxGlassControl(in: RoundedRectangle(cornerRadius: 4))
                             .foregroundStyle(.white)
                             .fixedSize()
                             .offset(y: -20)
@@ -14058,7 +14085,7 @@ struct PlayerScreen: View {
 
     private func selectionSheet(_ p: Panel) -> some View {
         ZStack(alignment: .bottom) {
-            Color.black.opacity(0.4).ignoresSafeArea().onTapGesture { close() }
+            VortXModalShield().ignoresSafeArea().onTapGesture { close() }
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Text(p.title).font(.headline).foregroundStyle(.white)
@@ -14162,7 +14189,7 @@ struct PlayerScreen: View {
                         }
                     }
                     .padding(.horizontal).padding(.vertical, 13)
-                    .background(row.selected ? Theme.Palette.accentSoft : Color.clear)
+                    .vortxGlassActive(row.selected, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
                     .contentShape(Rectangle())
                 }
             }

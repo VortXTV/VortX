@@ -61,7 +61,7 @@ import SwiftUI
                 .padding(Theme.Space.screenInset)
             }
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         .task { imports.reload(); await defaults.loadIfNeeded() }
         .onDisappear {
             saveTask?.cancel()

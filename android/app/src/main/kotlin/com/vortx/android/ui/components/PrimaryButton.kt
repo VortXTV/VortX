@@ -26,12 +26,9 @@ import com.vortx.android.ui.theme.VortXMotion
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassProminent
-import com.vortx.android.ui.theme.vortxShadow
 
-/// The ONE gold CTA (DESIGN-SYSTEM.md §3 "Primary button"): accent fill, on-accent text, control
-/// radius, an optional leading icon, `15dp/32dp` padding. A screen has exactly one of these live at a
-/// time (§1 principle 2 "One primary action") — everything else is a [Chip]. Press = scale(.97);
-/// disabled/[loading] drop to a muted surface2 fill with no shadow, per spec.
+/// A primary action uses an accent rim and bright ink. Disabled or loading buttons keep their shape
+/// and tint, with subdued text and no shadow.
 @Composable
 fun PrimaryButton(
     text: String,
@@ -51,15 +48,12 @@ fun PrimaryButton(
         animationSpec = VortXMotion.stateAware(reduced),
         label = "primaryButtonScale",
     )
-    val fill = if (active) colors.accent else colors.surface2
-    val ink = if (active) colors.onAccent else colors.textTertiary
+    val fill = colors.control
+    val ink = if (active) colors.textPrimary else colors.textTertiary
 
     Row(
         modifier = modifier
             .scale(scale)
-            // Active = ember glass (prominent), keeping the accent glow it always cast; disabled/loading stay
-            // the flat muted surface2 slab (a stood-down state is not glass), per spec.
-            .then(if (active) Modifier.vortxShadow(VortXTheme.elevation.glow(colors.accent, alpha = 0.30f), VortXShapes.control) else Modifier)
             .then(
                 if (active) {
                     Modifier.vortxGlassProminent(shape = VortXShapes.control, tint = colors.accent)

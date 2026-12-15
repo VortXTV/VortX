@@ -34,6 +34,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -73,6 +74,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -145,6 +147,8 @@ import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
 import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.rememberGlassOpaque
 import com.vortx.android.ui.theme.vortxGlass
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
@@ -482,17 +486,13 @@ internal fun PlayerChrome(
     }
 
     Box(modifier = modifier) {
-        // Top scrim so the title, back button, and controls stay legible over bright video.
+        // Title and time use local shadows. Reserve the extra gradient for increased contrast.
         // Gated (with the transport bar below) on [controlsVisible]: this pair is what auto-hides.
         if (controlsVisible) Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)
-                    )
-                )
+                .playerContrastGradient(top = true)
                 .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 8.dp, vertical = 8.dp),
         ) {
@@ -502,7 +502,7 @@ internal fun PlayerChrome(
                 // jump from an icon to a scrubber or a background touch target on wide TV panels.
                 modifier = if (isTvPlayer) Modifier.focusGroup() else Modifier,
             ) {
-                IconButton(
+                PlaybackIconButton(
                     onClick = onBack,
                     modifier = if (isTvPlayer) {
                         Modifier
@@ -524,6 +524,7 @@ internal fun PlayerChrome(
                 }
                 Text(
                     text = playable.title,
+                    style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 16.sp,
@@ -2445,7 +2446,7 @@ private fun SubtitleLinePickerSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = if (waiting) 0f else 0.4f))
+            .background(if (!waiting && rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent)
             .clickable(onClick = onDismiss),
     ) {
         Column(
@@ -2571,7 +2572,7 @@ private fun ControlSelectionSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.4f))
+            .background(if (rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent)
             .clickable(onClick = onDismiss),
     ) {
         Column(
@@ -2752,7 +2753,7 @@ private fun VolumeSheet(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.4f))
+            .background(if (rememberGlassOpaque()) Color.Black.copy(alpha = 0.4f) else Color.Transparent)
             .clickable(onClick = onDismiss),
     ) {
         Column(
@@ -2900,7 +2901,7 @@ private fun PlayerErrorOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.85f)),
+            .background(if (rememberGlassOpaque()) Color.Black else Color.Transparent),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -2908,9 +2909,11 @@ private fun PlayerErrorOverlay(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.padding(24.dp),
         ) {
-            Text("This source didn't play", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("This source didn't play", style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+                color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(
                 detail ?: "It may be offline or unsupported. Pick another source to keep watching.",
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White.copy(alpha = 0.75f),
                 fontSize = 14.sp,
             )
@@ -3011,11 +3014,7 @@ private fun TransportBar(
 
     Column(
         modifier = modifier
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))
-                )
-            )
+            .playerContrastGradient(top = false)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .then(if (isTvPlayer) Modifier.focusGroup() else Modifier),
@@ -3051,7 +3050,7 @@ private fun TransportBar(
                 )
             },
         ) {
-            IconButton(
+            PlaybackIconButton(
                 onClick = onTogglePause,
                 modifier = Modifier
                     .then(
@@ -3077,7 +3076,7 @@ private fun TransportBar(
             // slider on a known duration.
             val backIcon = if (backStepMs >= 30_000L) Icons.Filled.Replay30 else Icons.Filled.Replay10
             val forwardIcon = if (seekStepSeconds >= 30) Icons.Filled.Forward30 else Icons.Filled.Forward10
-            IconButton(
+            PlaybackIconButton(
                 onClick = { onSeekBy(-backStepMs) },
                 enabled = duration > 0L,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
@@ -3088,7 +3087,7 @@ private fun TransportBar(
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
                 )
             }
-            IconButton(
+            PlaybackIconButton(
                 onClick = { onSeekBy(seekStepMs) },
                 enabled = duration > 0L,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
@@ -3106,7 +3105,7 @@ private fun TransportBar(
             if (chapters.size >= 2) {
                 val prevTarget = prevChapterTargetMs(chapters, position)
                 val nextTarget = nextChapterTargetMs(chapters, position)
-                IconButton(
+                PlaybackIconButton(
                     onClick = { prevTarget?.let(onSeek) },
                     enabled = prevTarget != null,
                     modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
@@ -3117,7 +3116,7 @@ private fun TransportBar(
                         tint = if (prevTarget != null) Color.White else Color.White.copy(alpha = 0.4f),
                     )
                 }
-                IconButton(
+                PlaybackIconButton(
                     onClick = { nextTarget?.let(onSeek) },
                     enabled = nextTarget != null,
                     modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
@@ -3130,6 +3129,7 @@ private fun TransportBar(
                 }
             }
             Text(
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 text = formatTime(if (scrubbing && duration > 0L) (scrubValue * duration).toLong() else position),
                 color = Color.White,
                 fontSize = 12.sp,
@@ -3251,6 +3251,32 @@ private fun tvOverlayFocusTrapModifier(isTvPlayer: Boolean): Modifier =
 
 /// One control-cluster icon button (white, or [tint]-highlighted when its state is active).
 @Composable
+private fun Modifier.playerContrastGradient(top: Boolean): Modifier {
+    if (!rememberGlassOpaque()) return this
+    val edge = Color.Black.copy(alpha = if (top) 0.55f else 0.6f)
+    val stops = if (top) listOf(edge, Color.Transparent) else listOf(Color.Transparent, edge)
+    return background(Brush.verticalGradient(stops))
+}
+
+@Composable
+private fun PlaybackIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    IconButton(
+        onClick = onClick,
+        modifier = modifier.onFocusChanged { focused = it.isFocused }
+            .vortxGlass(CircleShape, shadow = VortXGlass.Shadow.disc,
+                activeFill = if (focused) VortXTheme.colors.accentBright else null),
+        enabled = enabled,
+        content = content,
+    )
+}
+
+@Composable
 private fun ChromeIcon(
     icon: ImageVector,
     description: String,
@@ -3258,7 +3284,7 @@ private fun ChromeIcon(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    IconButton(onClick = onClick, modifier = modifier) {
+    PlaybackIconButton(onClick = onClick, modifier = modifier) {
         Icon(imageVector = icon, contentDescription = description, tint = tint)
     }
 }

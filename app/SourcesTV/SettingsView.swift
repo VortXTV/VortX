@@ -917,7 +917,7 @@ struct SettingsView: View {
                 Text(serverBadgeText)
                     .font(Theme.Typography.eyebrow).tracking(1)
                     .padding(.horizontal, 12).padding(.vertical, 5)
-                    .background(Theme.Palette.surface3, in: Capsule())
+                    .vortxGlassControl(in: Capsule())
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
 
@@ -1855,7 +1855,7 @@ private struct TogglePill: View {
                 .tracking(1)
             ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(isOn ? Theme.Palette.accent.opacity(0.24) : Theme.Palette.surface3)
+                    .strokeBorder(isOn ? Theme.Palette.accent : Theme.Palette.textTertiary, lineWidth: 1.5)
                     .frame(width: 64, height: 34)
                 Circle()
                     .fill(isOn ? Theme.Palette.accent : Theme.Palette.textTertiary)
@@ -1866,7 +1866,7 @@ private struct TogglePill: View {
         .foregroundStyle(isOn ? Theme.Palette.accent : Theme.Palette.textSecondary)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Theme.Palette.surface2, in: Capsule(style: .continuous))
+        .vortxGlassControl(in: Capsule(style: .continuous))
     }
 }
 
@@ -1880,7 +1880,7 @@ private struct UnavailableBadge: View {
             .foregroundStyle(Theme.Palette.textSecondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Theme.Palette.surface2, in: Capsule(style: .continuous))
+            .vortxGlassControl(in: Capsule(style: .continuous))
     }
 }
 

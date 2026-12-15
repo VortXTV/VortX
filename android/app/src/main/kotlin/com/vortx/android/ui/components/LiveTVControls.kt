@@ -214,7 +214,7 @@ fun LiveNumberOverlay(input: LiveNumberInput, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
-            .background(colors.surface2)
+            .background(colors.control)
             .padding(horizontal = 20.dp, vertical = 12.dp)
             .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Assertive },
         horizontalAlignment = Alignment.End,
@@ -261,7 +261,7 @@ fun LiveReminderBanner(
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
-            .background(colors.surface1)
+            .background(colors.control)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),

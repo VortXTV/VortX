@@ -1,5 +1,6 @@
 package com.vortx.android.party
 
+import androidx.compose.ui.graphics.Color
 import com.vortx.android.sync.VortXCrypto
 import javax.crypto.Cipher
 import javax.crypto.Mac
@@ -286,6 +287,23 @@ class WatchPartyPhoneTest {
         assertNull(phoneSeekTarget("forward10", 0L, 0L))
     }
 
+    @Test fun onlyTheDisplayedChatQrIncludesTheResolvedRgbFragment() {
+        val fixture = Fixture()
+        fixture.scan()
+        val original = checkNotNull(fixture.view?.qr)
+        val accent = Color(0x400AB5EC)
+        val displayed = original.withChatAccent(accent)
+        assertTrue(displayed == original + "&accent=0AB5EC")
+        assertTrue(original == fixture.view?.qr)
+        assertTrue(displayed == displayed.withChatAccent(Color.White))
+        assertNull(null.withChatAccent(accent))
+        for (other in listOf("/invite#", "/join#")) {
+            val link = original.replace("/chat#", other)
+            assertTrue(link == link.withChatAccent(accent))
+        }
+        assertFalse(fixture.sent.any { it.has("accent") })
+    }
+
     @Test fun actualPhoneButtonsAndAuthenticatedCommandsReachTheSameBoundPlayerPaths() {
         fun source(relative: String): String {
             val path = "src/main/kotlin/com/vortx/android/$relative.kt"
@@ -294,7 +312,7 @@ class WatchPartyPhoneTest {
         val panel = source("party/WatchPartyPanel").substringAfter("private fun PartyChatPhone(").substringBefore("private fun PartyQrDialog(")
         for (fragment in listOf("session.openPhone(view.ticket)", "session.approvePhone(view.ticket, controls = false)",
             "if (view.host)", "session.approvePhone(view.ticket, controls = true)", "session.disconnectPhone(view.ticket)",
-            "PartyQrDialog(view.qr", "properties = secureDialog", "Chat only", "Allow chat", "Deny")) assertTrue(panel.contains(fragment))
+            "PartyQrDialog(view.qr.withChatAccent(VortXTheme.colors.accent)", "properties = secureDialog", "Chat only", "Allow chat", "Deny")) assertTrue(panel.contains(fragment))
         assertFalse(panel.contains("ClipboardManager"))
         assertFalse(panel.contains("rememberSaveable"))
         val player = source("player/PlayerScreen").substringAfter("val applyPhoneCommand by").substringBefore("val currentSleepParty by")

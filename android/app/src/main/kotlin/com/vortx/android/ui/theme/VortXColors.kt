@@ -29,6 +29,7 @@ data class VortXColors(
     val onAccent: Color,
     val danger: Color,
     val oled: Boolean,
+    val control: Color = VortXGlass.fill(accent, VortXGlass.pillFillAlpha),
 )
 
 /// Fixed brand constants (never accent- or theme-dependent): DESIGN-SYSTEM.md §2 table.

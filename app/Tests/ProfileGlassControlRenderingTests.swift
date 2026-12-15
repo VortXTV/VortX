@@ -129,21 +129,56 @@ enum ProfileGlassControlRenderingTests {
                         if reduced || contrast {
                             check(delta(a, b) < 0.025 && b.alphaComponent >= 0.98,
                                   "opaque \(option.id)/oled=\(oled)/active=\(active)/\(mode) ignores backdrop")
+                            let fg = luminance(foreground), bg = luminance(b)
+                            check((max(fg, bg) + 0.05) / (min(fg, bg) + 0.05) >= 4.5,
+                                  "accessible control ink in \(option.id)/\(mode)")
+                        } else {
+                            check(delta(a, b) > 2.30 && b.redComponent > 0.78,
+                                  "glass keeps the scene visible in \(option.id)/active=\(active)")
                         }
-                        let fg = luminance(foreground), bg = luminance(b)
-                        check((max(fg, bg) + 0.05) / (min(fg, bg) + 0.05) >= 4.5,
-                              "readable ordinary control ink over bright backdrop in \(option.id)/\(mode)")
                     }
                 }
             }
         }
-        ThemeManager.shared.accentID = "ocean"
-        let blue = rgb(render(face(active: false, reduced: true, contrast: false, enabled: true, backdrop: .black),
-                              width: 180, height: 110), 90, 55)
-        ThemeManager.shared.accentID = "crimson"
-        let red = rgb(render(face(active: false, reduced: true, contrast: false, enabled: true, backdrop: .black),
-                             width: 180, height: 110), 90, 55)
-        check(delta(blue, red) > 0.025, "production control face resolves the live profile accent")
+        for enabled in [true, false] {
+            ThemeManager.shared.accentID = "ocean"
+            let blue = render(face(active: true, reduced: false, contrast: false, enabled: enabled, backdrop: .white),
+                              width: 180, height: 110)
+            ThemeManager.shared.accentID = "crimson"
+            let red = render(face(active: true, reduced: false, contrast: false, enabled: enabled, backdrop: .white),
+                             width: 180, height: 110)
+            check(delta(rgb(blue, 31, 55), rgb(red, 31, 55)) > 0.25, "selection follows the live profile rim")
+            check(delta(rgb(blue, 90, 55), rgb(red, 90, 55)) > 0.06 && rgb(red, 90, 55).redComponent > 0.78,
+                  "enabled and disabled glass follows the profile colour")
+        }
+
+        for id in ["ocean", "crimson", "gold"] {
+            ThemeManager.shared.accentID = id
+            let accent = NSColor(Theme.Palette.accent).usingColorSpace(.sRGB)!
+            let expected = NSColor(srgbRed: 0.5 + 0.5 * accent.redComponent,
+                                   green: 0.5 + 0.5 * accent.greenComponent,
+                                   blue: 0.5 + 0.5 * accent.blueComponent, alpha: 1)
+            let sidebar = render(ZStack {
+                Color.white
+                Color.clear.frame(width: 144, height: 88).vortxPartyChatPanel()
+            }, width: 180, height: 110)
+            let inline = render(ZStack {
+                Color.white
+                Color.clear.frame(width: 60, height: 42).vortxPartyChatPanel()
+                    .frame(width: 144, height: 88).vortxGlassPanel(in: RoundedRectangle(cornerRadius: 16))
+            }, width: 180, height: 110)
+            let centre = rgb(sidebar, 90, 55)
+            check(delta(centre, expected) < 0.07, "chat uses half of the active profile accent in \(id) sampled \(centre) expected \(expected)")
+            check(delta(centre, rgb(inline, 90, 55)) < 0.04, "inline chat counts the outer tint once in \(id) sampled \(rgb(inline, 90, 55)) expected \(centre)")
+        }
+
+        let nested = render(ZStack {
+            Color.white
+            Color.clear.frame(width: 60, height: 42).vortxGlassControl(in: Capsule())
+                .frame(width: 144, height: 88).vortxGlassPanel(in: RoundedRectangle(cornerRadius: 16))
+        }, width: 180, height: 110)
+        check(delta(rgb(nested, 90, 55), rgb(nested, 42, 55)) < 0.03,
+              "a control inside a glass panel does not darken its center a second time")
 
         let inset = ShellLayout()
         let shell = CinemaCompactNavigationShell {
@@ -155,8 +190,15 @@ enum ProfileGlassControlRenderingTests {
         check(margin.redComponent > 0.85 && margin.blueComponent > 0.85,
               "outside floating pill remains the screen backdrop, not the black parent")
         check(bitmap.pixelsWide == 390 && bitmap.pixelsHigh == 844, "navigation inset preserves exact viewport")
-        check(margin.alphaComponent >= 0.98 && delta(margin, rgb(bitmap, 190, 815)) > 0.25,
-              "an opaque backdrop and the pill are both visible")
+        // Compare in ImageRenderer's output colour space, including its wide-gamut conversion.
+        let reference = renderShell(ZStack {
+            Color(.sRGB, red: 1, green: 0, blue: 1)
+            Theme.Palette.accent.opacity(0.1)
+        })
+        let expectedMenu = rgb(reference, 190, 815)
+        let pill = rgb(bitmap, 190, 815)
+        check(margin.alphaComponent >= 0.98 && delta(margin, pill) > 0.08 && delta(pill, expectedMenu) < 0.07,
+              "the pill shows the profile at 10% over magenta, sampled \(pill) expected \(expectedMenu)")
         check(inset.menuHeight > 0 && inset.reserved == inset.menuHeight && inset.viewport + inset.reserved == 844,
               "the compact screen reserves the measured navigation height")
         try bitmap.representation(using: .png, properties: [:])!

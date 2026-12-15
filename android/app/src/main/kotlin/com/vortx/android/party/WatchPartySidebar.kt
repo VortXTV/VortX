@@ -2,7 +2,7 @@ package com.vortx.android.party
 
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +53,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.vortx.android.player.findActivity
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.vortxGlass
 
 internal fun partySidebarAllowed(
     view: WatchPartyChat.View?, connected: Boolean, owner: Boolean, current: Boolean, phone: WatchPartyPhone.Phase?,
@@ -160,40 +162,47 @@ private fun PartyChatSidebar(
         modifier = modifier.onFocusChanged {
             active = it.hasFocus
             onFocusChange(it.hasFocus)
-        }.focusGroup(),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = .96f),
+        }.focusGroup().vortxGlass(
+            shape = MaterialTheme.shapes.medium,
+            fillAlpha = VortXGlass.sidebarAlpha(chat.expanded),
+            shadow = VortXGlass.Shadow.panel,
+        ),
+        color = Color.Transparent,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         shape = MaterialTheme.shapes.medium,
     ) {
-        Column {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val entry = Modifier.focusRequester(toggleFocus).focusProperties {
-                    if (chat.tv && returnFocus != null) left = returnFocus
-                }
-                ChatAction(if (chat.expanded) Icons.Filled.Close else Icons.Filled.ChatBubbleOutline,
-                    if (chat.expanded) "Hide party chat" else "Show party chat", entry, ::toggle)
-                if (chat.expanded) {
-                    Text("Chat", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                    var focused by remember { mutableStateOf(false) }
-                    TextButton(
-                        onClick = { returnToVideo(); chat.onMute() },
-                        modifier = Modifier.onFocusChanged { focused = it.isFocused }
-                            .background(if (focused) Color.White else Color.Transparent, MaterialTheme.shapes.medium)
-                            .semantics { contentDescription = "Mute and clear chat" },
-                        contentPadding = PaddingValues(horizontal = 6.dp),
-                    ) {
-                        Text("Mute and clear", style = MaterialTheme.typography.labelMedium,
-                            color = if (focused) Color.Black else MaterialTheme.colorScheme.onSurface)
+        PartyChatContent(expanded = chat.expanded) {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val entry = Modifier.focusRequester(toggleFocus).focusProperties {
+                        if (chat.tv && returnFocus != null) left = returnFocus
+                    }
+                    ChatAction(if (chat.expanded) Icons.Filled.Close else Icons.Filled.ChatBubbleOutline,
+                        if (chat.expanded) "Hide party chat" else "Show party chat", entry, ::toggle)
+                    if (chat.expanded) {
+                        Text("Chat", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                        var focused by remember { mutableStateOf(false) }
+                        TextButton(
+                            onClick = { returnToVideo(); chat.onMute() },
+                            modifier = Modifier.onFocusChanged { focused = it.isFocused }
+                                .border(2.dp, if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent, MaterialTheme.shapes.medium)
+                                .semantics { contentDescription = "Mute and clear chat" },
+                            contentPadding = PaddingValues(horizontal = 6.dp),
+                        ) {
+                            Text("Mute and clear", style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface)
+                        }
                     }
                 }
-            }
-            if (chat.expanded && protectedChatWindow()) {
-                Column(Modifier.fillMaxWidth().weight(1f).focusGroup().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PartyChatLines(chat.view.lines, tv = chat.tv)
+                if (chat.expanded && protectedChatWindow()) {
+                    Column(Modifier.fillMaxWidth().weight(1f).focusGroup().verticalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PartyChatLines(chat.view.lines, tv = chat.tv)
+                    }
+                    if (chat.tv) {
+                        Text("Send from your paired phone.", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                    } else Column(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) { chat.composer() }
                 }
-                if (chat.tv) {
-                    Text("Send from your paired phone.", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
-                } else Column(Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) { chat.composer() }
             }
         }
     }
@@ -203,7 +212,7 @@ private fun PartyChatSidebar(
 private fun ChatAction(icon: ImageVector, label: String, modifier: Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     IconButton(onClick, modifier.size(48.dp).onFocusChanged { focused = it.isFocused }
-        .background(if (focused) Color.White else Color.Transparent, MaterialTheme.shapes.medium)) {
-        Icon(icon, contentDescription = label, tint = if (focused) Color.Black else MaterialTheme.colorScheme.onSurface)
+        .border(2.dp, if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent, MaterialTheme.shapes.medium)) {
+        Icon(icon, contentDescription = label, tint = MaterialTheme.colorScheme.onSurface)
     }
 }

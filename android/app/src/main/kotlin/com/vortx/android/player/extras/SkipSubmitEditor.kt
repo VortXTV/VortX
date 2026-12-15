@@ -1,6 +1,7 @@
 package com.vortx.android.player.extras
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +33,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.formatTime
 import com.vortx.android.skip.SkipDBClient
 import com.vortx.android.skip.SkipTimestampService
+import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -150,7 +152,7 @@ fun SkipSubmitEditor(
                 .align(Alignment.Center)
                 .fillMaxWidth(0.92f)
                 .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF15171B))
+                .background(VortXTheme.colors.control)
                 .verticalScroll(rememberScrollState())
                 .padding(20.dp)
                 // Swallow taps so a click inside the panel does not dismiss via the scrim.
@@ -177,12 +179,13 @@ fun SkipSubmitEditor(
                     val selected = kind == candidate
                     Text(
                         text = candidate.label,
-                        color = if (selected) Color.Black else Color.White,
+                        color = Color.White,
                         fontSize = 13.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) emberAccent else Color.White.copy(alpha = 0.10f))
+                            .background(VortXTheme.colors.control)
+                            .then(if (selected) Modifier.border(2.dp, emberAccent, RoundedCornerShape(8.dp)) else Modifier)
                             .clickable {
                                 editRevision++
                                 kind = candidate
@@ -266,7 +269,7 @@ private fun NudgeChip(label: String, accent: Color, onClick: () -> Unit) {
         fontSize = 12.sp,
         modifier = Modifier
             .clip(RoundedCornerShape(6.dp))
-            .background(Color.White.copy(alpha = 0.10f))
+            .background(VortXTheme.colors.control)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
@@ -283,12 +286,13 @@ private fun PanelButton(
 ) {
     Text(
         text = label,
-        color = if (filled) Color.Black else Color.White,
+        color = Color.White,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(if (filled) accent.copy(alpha = if (enabled) 1f else 0.4f) else Color.White.copy(alpha = 0.12f))
+            .background(VortXTheme.colors.control)
+            .then(if (filled) Modifier.border(1.dp, accent.copy(alpha = if (enabled) 1f else 0.4f), RoundedCornerShape(10.dp)) else Modifier)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 10.dp),
     )

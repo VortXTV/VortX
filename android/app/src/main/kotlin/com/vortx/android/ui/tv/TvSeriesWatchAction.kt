@@ -39,7 +39,7 @@ internal fun TvSeriesWatchAction(viewModel: DetailViewModel, detail: MetaDetail,
     fun dismiss() { if (!busy) { plan = null; failed = false } }
     if (pending != null || busy || failed) {
         Dialog(onDismissRequest = ::dismiss) {
-            Column(Modifier.background(VortXTheme.colors.surface1).verticalScroll(rememberScrollState()).padding(24.dp),
+            Column(Modifier.background(VortXTheme.colors.control).verticalScroll(rememberScrollState()).padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 val message = when {
                     busy -> stringResource(R.string.tv_series_busy)

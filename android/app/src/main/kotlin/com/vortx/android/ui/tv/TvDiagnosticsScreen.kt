@@ -141,10 +141,11 @@ private fun TvDiagnosticRow(label: String, value: String, onClick: () -> Unit = 
         modifier = Modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(

@@ -413,7 +413,7 @@ internal fun TvNavRail(
 ) {
     val colors = VortXTheme.colors
     LazyColumn(
-        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth).background(colors.surface1),
+        modifier = Modifier.fillMaxHeight().width(TvDimens.railWidth).background(colors.control),
         contentPadding = PaddingValues(vertical = TvDimens.edge, horizontal = VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
     ) {
@@ -434,11 +434,11 @@ private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, descr
     val colors = VortXTheme.colors
     var focused by remember { mutableStateOf(false) }
     // Colors are set explicitly off (focused, selected) rather than leaned on the tv content-color local,
-    // matching the rest of ui/tv/: focus wins (onAccent over the accent fill), then selection (bright), then
+    // matching the rest of ui/tv/: focus wins, then selection, then
     // the resting secondary tone.
     val content = when {
-        focused -> colors.onAccent
-        selected -> colors.textPrimary
+        focused -> colors.textPrimary
+        selected -> colors.accentBright
         else -> colors.textSecondary
     }
     Surface(
@@ -449,10 +449,11 @@ private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, descr
             .semantics { if (description != null) stateDescription = description },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) colors.surface3 else Color.Transparent,
+            containerColor = colors.control,
             contentColor = content,
-            focusedContainerColor = colors.accent,
-            focusedContentColor = colors.onAccent,
+            focusedContainerColor = colors.control,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(
@@ -483,17 +484,22 @@ private fun TvNavItem(label: String, icon: ImageVector, selected: Boolean, descr
 internal fun TvWatchPartyAction(room: WatchPartyRoom) {
     val state by room.session.state.collectAsStateWithLifecycle()
     var focused by remember(room) { mutableStateOf(false) }
-    val ink = if (focused) Color.Black else Color.White
+    val ink = if (focused) Color.White else VortXTheme.colors.textPrimary
     Surface(
         onClick = room::open,
         modifier = Modifier.onFocusChanged { focused = it.isFocused }
             .semantics { stateDescription = state.partyActionDescription },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = Color.Black.copy(alpha = 0.58f),
+            containerColor = VortXTheme.colors.control,
             contentColor = Color.White,
-            focusedContainerColor = Color.White,
-            focusedContentColor = Color.Black,
+            focusedContainerColor = VortXTheme.colors.control,
+            focusedContentColor = Color.White,
+            disabledContainerColor = VortXTheme.colors.control,
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)), shape = VortXShapes.pill),
+            focusedBorder = Border(BorderStroke(3.dp, Color.White), shape = VortXShapes.pill),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
     ) {

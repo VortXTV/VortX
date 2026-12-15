@@ -179,7 +179,7 @@ internal fun TvPlayLinkSheet(onPlay: (Playable) -> Unit, onDismiss: () -> Unit) 
                 .fillMaxWidth()
                 .padding(TvDimens.edge)
                 .clip(VortXShapes.card)
-                .background(colors.surface1)
+                .background(colors.control)
                 .padding(VortXTheme.spacing.xl),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
@@ -285,7 +285,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
         modifier = Modifier
             .fillMaxWidth()
             .clip(VortXShapes.card)
-            .background(colors.surface1)
+            .background(colors.control)
             .padding(VortXTheme.spacing.md),
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {

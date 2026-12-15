@@ -22,6 +22,7 @@ import SwiftUI
 extension View {
     // Unrelated material implementation is deliberately not part of this focused gate.
     func vortxGlassControl<S: InsettableShape>(in shape: S, active: Bool) -> some View { self }
+    func vortxGlassInk() -> some View { self }
     func vortxGlassChip(selected: Bool, tint: Color) -> some View { self }
 }
 

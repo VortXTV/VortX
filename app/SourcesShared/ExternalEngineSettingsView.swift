@@ -312,7 +312,7 @@ struct ExternalEngineSettingsView: View {
                 .keyboardType(.URL)
                 #endif
                 .padding(Theme.Space.sm)
-                .background(Theme.Palette.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+                .vortxGlassControl(in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
 
             Button {
                 beginPairing(address: manualHost, displayName: manualHost.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -393,7 +393,7 @@ struct ExternalEngineSettingsView: View {
                 #endif
                 .padding(Theme.Space.md)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.Palette.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                .vortxGlassControl(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
 
                 if let pairingError {
                     Label(pairingError, systemImage: "exclamationmark.triangle.fill")
@@ -427,10 +427,8 @@ struct ExternalEngineSettingsView: View {
         }
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 420)
-        .background(Theme.Palette.canvas)
-        #else
-        .background(Theme.Palette.canvas.ignoresSafeArea())
         #endif
+        .vortxDialogSurface()
     }
 
     /// Keep only decimal digits, capped at the protocol's code length. Written against
@@ -540,7 +538,7 @@ struct VortXEngineCapabilityChips: View {
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(Theme.Palette.surface2, in: Capsule(style: .continuous))
+                        .vortxGlassControl(in: Capsule(style: .continuous))
                 }
             }
         }

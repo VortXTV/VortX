@@ -416,10 +416,11 @@ private fun TvWhosWatchingTile(
             .testTag("tv-picker-${profile.id}"),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = Color.Transparent,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface2,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
         border = ClickableSurfaceDefaults.border(
@@ -454,7 +455,7 @@ private fun TvWhosWatchingTile(
                             .align(Alignment.BottomEnd)
                             .size(34.dp)
                             .clip(CircleShape)
-                            .background(colors.surface1),
+                            .background(colors.control),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -470,7 +471,7 @@ private fun TvWhosWatchingTile(
                             .align(Alignment.BottomEnd)
                             .size(34.dp)
                             .clip(CircleShape)
-                            .background(colors.surface1),
+                            .background(colors.control),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -495,7 +496,7 @@ private fun TvWhosWatchingTile(
                 Box(
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(colors.accentSoft)
+                        .background(colors.control)
                         .padding(horizontal = VortXTheme.spacing.sm, vertical = 2.dp),
                 ) {
                     Text("Kids", style = VortXTheme.type.eyebrow.copy(color = colors.accent))
@@ -523,10 +524,11 @@ private fun TvPickerActionTile(
             .testTag("tv-picker-${action.key}"),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = Color.Transparent,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface2,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
         border = ClickableSurfaceDefaults.border(
@@ -545,7 +547,7 @@ private fun TvPickerActionTile(
                 modifier = Modifier
                     .size(avatarSideDp.dp)
                     .clip(VortXShapes.card)
-                    .background(colors.surface2),
+                    .background(colors.control),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
@@ -587,7 +589,7 @@ internal fun TvWhosWatchingPinGate(profile: UserProfile, onUnlock: () -> Unit, o
         Column(
             modifier = Modifier
                 .clip(RoundedCornerShape(24.dp))
-                .background(colors.surface1)
+                .background(colors.control)
                 .padding(VortXTheme.spacing.lg)
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -638,10 +640,11 @@ private fun TvPinKey(label: String, onClick: () -> Unit, enabled: Boolean = true
         modifier = modifier.then(if (wide) Modifier.fillMaxWidth() else Modifier.size(width = 76.dp, height = 56.dp)),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (enabled) colors.surface2 else colors.surface1,
+            containerColor = colors.control,
             contentColor = if (enabled) colors.textPrimary else colors.textTertiary,
-            focusedContainerColor = colors.accent,
-            focusedContentColor = colors.onAccent,
+            focusedContainerColor = colors.control,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
         border = ClickableSurfaceDefaults.border(

@@ -171,7 +171,7 @@ struct PlaybackTitleQueueRouteActions: View {
             }
             .font(.callout)
             .padding(.horizontal, 24).padding(.vertical, 12)
-            .background(.ultraThinMaterial)
+            .vortxGlassStrip(edge: .bottom)
             .disabled(gate.playerActive || !queue.canEditQueue)
             .alert("Playback queue", isPresented: Binding(
                 get: { message != nil }, set: { if !$0 { message = nil } }

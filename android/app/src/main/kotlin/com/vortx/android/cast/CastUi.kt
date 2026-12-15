@@ -69,10 +69,10 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.PlayerEngine
 import com.vortx.android.player.PlayerTrack
 import com.vortx.android.player.formatTime
+import com.vortx.android.ui.theme.VortXTheme
 
 // Player chrome is always presented over video on a dark ground, so the cast surfaces paint their own dark
 // obsidian panels rather than borrowing the app's theme tokens (which target the light browse shell).
-private val CastPanel = Color(0xF2140F0D)
 private val CastScrim = Color(0xF20E0B0A)
 
 /// The Cast button for the player chrome, mirroring the Apple in-player AirPlay route-picker button. Self-
@@ -162,7 +162,7 @@ internal fun CastRouteChooserSheet(
     }
 
     Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(16.dp), color = CastPanel) {
+        Surface(shape = RoundedCornerShape(16.dp), color = VortXTheme.colors.control) {
             Column(modifier = Modifier.padding(20.dp).widthIn(min = 280.dp).verticalScroll(rememberScrollState())) {
                 Text(
                     text = stringResource(R.string.cast_choose_device),

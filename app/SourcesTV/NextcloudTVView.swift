@@ -65,7 +65,7 @@ struct NextcloudTVView: View {
             .frame(width: 1140, alignment: .leading)
             .padding(Theme.Space.xl)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         .task {
             while !Task.isCancelled {
                 session.checkLifetime()

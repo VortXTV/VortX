@@ -130,7 +130,7 @@ private fun BadgePanel(tv: Boolean, close: () -> Unit, content: @Composable Colu
         ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { body() }
     } else {
         Dialog(onDismissRequest = close) {
-            Surface(shape = RoundedCornerShape(20.dp), color = VortXTheme.colors.surface1) { body() }
+            Surface(shape = RoundedCornerShape(20.dp), color = VortXTheme.colors.control) { body() }
         }
     }
 }
@@ -163,14 +163,14 @@ private fun BadgeButton(label: String, onClick: () -> Unit, modifier: Modifier =
     val shape = RoundedCornerShape(12.dp)
     Row(modifier.heightIn(min = 48.dp)
         .onFocusChanged { focused = it.isFocused }
-        .background(if (chosen) colors.accent else colors.surface1, shape)
+        .background(colors.control, shape)
         .border(if (focused) 3.dp else 1.dp,
-            if (focused) colors.textPrimary else if (quiet) Color.Transparent else colors.hairline, shape)
+            if (focused) colors.textPrimary else if (chosen) colors.accentBright else if (quiet) Color.Transparent else colors.hairline, shape)
         .semantics { role = Role.Button; selected = chosen }
         .badgeClick(onClick).padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, style = VortXTheme.type.label, color = when {
-            chosen -> colors.onAccent
+            chosen -> colors.accentBright
             quiet -> colors.textSecondary
             else -> colors.textPrimary
         })

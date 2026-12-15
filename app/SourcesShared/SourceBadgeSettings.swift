@@ -6,7 +6,7 @@ import UIKit
 import AppKit
 #endif
 
-private extension SourceBadgeColours {
+extension SourceBadgeColours {
     @MainActor static func resolved(_ colour: Color) -> String {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         #if canImport(UIKit)
@@ -20,21 +20,11 @@ private extension SourceBadgeColours {
 
     @MainActor init(theme: ThemeManager, style: String, tints: [String: String]) {
         let accent = Self.resolved(theme.accent)
-        #if os(tvOS)
-        let surface = Self.resolved(theme.surface1)
-        let highlighted = Self.resolved(theme.surface2)
-        let glass = false
-        #else
-        // The plate itself stays translucent. Choose its ink against the
-        // glass that the row draws at rest and when focused or hovered.
-        func glassSurface(_ alpha: Double) -> String {
-            let veil = Self.mix(Self.resolved(theme.glassVeil), alpha, Self.resolved(theme.canvas))
-            return Self.mix("#FFFFFF", 0.05, Self.mix(accent, 0.06, veil))
-        }
-        let surface = glassSurface(0.50)
-        let highlighted = glassSurface(0.64)
-        let glass = true
-        #endif
+        // The selected rim does not change the ink background.
+        let glass = VisualEffects.glassEnabled
+        let surface = glass ? Self.mix(accent, VortXGlass.normalTint, Self.resolved(theme.canvas))
+                            : Self.resolved(theme.surface1)
+        let highlighted = glass ? surface : Self.resolved(theme.surface2)
         self.init(accent: accent, glass: glass, style: style, tints: tints, surface: surface, highlightedSurface: highlighted)
     }
 }
@@ -235,6 +225,7 @@ private struct SourceBadgeChooser: View {
         #elseif os(macOS)
         .frame(width: 540, height: 520)
         #endif
+        .vortxDialogSurface()
         .transaction { if reduceMotion { $0.disablesAnimations = true } }
     }
 

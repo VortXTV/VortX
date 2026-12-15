@@ -40,10 +40,13 @@ struct GoogleCastPlaybackOverlay: View {
             ScrollView {
             VStack(spacing: 24) {
                 HStack {
-                    Button("Close player", action: close).frame(minHeight: 44)
+                    Button("Close player", action: close).padding(.horizontal, 10).frame(minHeight: 44)
+                        .vortxGlassControl(in: Capsule())
                     Spacer()
                     GoogleCastActionButton(enabled: true, action: {}).frame(width: 44, height: 44)
-                    Button("Stop casting") { manager.stopCasting() }.frame(minHeight: 44)
+                        .vortxGlassControl(in: Circle())
+                    Button("Stop casting") { manager.stopCasting() }.padding(.horizontal, 10).frame(minHeight: 44)
+                        .vortxGlassControl(in: Capsule())
                 }
                 Spacer()
                 Image(systemName: "tv.and.wifisignal").font(.system(size: 52))
@@ -54,13 +57,16 @@ struct GoogleCastPlaybackOverlay: View {
                     HStack(spacing: 32) {
                         Button { manager.seek(to: max(0, manager.state.position - 10)) } label: {
                             Image(systemName: "gobackward.10").font(.largeTitle).frame(width: 60, height: 60)
+                                .vortxGlassControl(in: Circle())
                         }.accessibilityLabel("Skip back 10 seconds")
                         Button { manager.togglePause() } label: {
                             Image(systemName: manager.state.paused ? "play.fill" : "pause.fill")
                                 .font(.largeTitle).frame(width: 60, height: 60)
+                                .vortxGlassControl(in: Circle())
                         }.accessibilityLabel(manager.state.paused ? "Play" : "Pause")
                         Button { manager.seek(to: manager.state.position + 10) } label: {
                             Image(systemName: "goforward.10").font(.largeTitle).frame(width: 60, height: 60)
+                                .vortxGlassControl(in: Circle())
                         }.accessibilityLabel("Skip forward 10 seconds")
                     }
                     switch manager.state.caption {
@@ -75,7 +81,8 @@ struct GoogleCastPlaybackOverlay: View {
                             manager.useSelectedCaption(.offer(owner: owner, ids: ids))
                         }
                         .disabled(manager.state.choosingCaption)
-                        .frame(minHeight: 44)
+                        .padding(.horizontal, 16).frame(minHeight: 44)
+                        .vortxGlassControl(in: Capsule())
                     }
                     if manager.state.duration > 0 {
                         Slider(value: Binding(get: { scrubbing ? seekTarget : manager.state.position }, set: { seekTarget = $0 }),
@@ -93,7 +100,7 @@ struct GoogleCastPlaybackOverlay: View {
             .padding(24).frame(maxWidth: .infinity, minHeight: 280)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black).foregroundStyle(.white)
+            .background(Theme.Palette.canvas).foregroundStyle(Theme.Palette.textPrimary)
             .buttonStyle(.plain)
         }
     }

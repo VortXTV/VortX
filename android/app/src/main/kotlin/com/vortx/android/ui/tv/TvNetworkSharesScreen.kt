@@ -218,10 +218,11 @@ private fun TvShareRow(icon: ImageVector, title: String, detail: String?, onClic
         modifier = Modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         border = ClickableSurfaceDefaults.border(
             focusedBorder = Border(BorderStroke(TvDimens.focusBorder, colors.accentBright), shape = VortXShapes.control),

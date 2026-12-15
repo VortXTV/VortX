@@ -780,7 +780,7 @@ private fun LanguagePriorityEditor(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(VortXTheme.radius.card))
-                        .background(colors.surface2)
+                        .background(colors.control)
                         .padding(VortXTheme.spacing.xs),
                     verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                 ) {

@@ -131,7 +131,7 @@ struct LiveReminderBanner: View {
                 .buttonStyle(ChipButtonStyle(selected: !watchable))
         }
         .padding(Theme.Space.sm)
-        .background(Theme.Palette.surface1, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .onAppear { announce(reminder, started: started) }
     }
 
@@ -223,7 +223,7 @@ struct LiveChannelNumberOverlay: View {
                 caption.font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary).lineLimit(1)
             }
             .padding(Theme.Space.sm)
-            .background(Theme.Palette.surface1, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+            .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.updatesFrequently)
             .allowsHitTesting(false)

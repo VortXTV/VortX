@@ -336,10 +336,11 @@ private fun TvChannelCard(
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = colors.surface1,
+                containerColor = colors.control,
                 contentColor = colors.textPrimary,
-                focusedContainerColor = colors.surface1,
+                focusedContainerColor = colors.control,
                 focusedContentColor = colors.textPrimary,
+                disabledContainerColor = colors.control,
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = TvDimens.focusScale),
             border = ClickableSurfaceDefaults.border(

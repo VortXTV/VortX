@@ -6,12 +6,21 @@ import com.vortx.android.profile.PlaybackPrefs
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sync.VortXSyncDoc
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.File
 
 /** Runs the fixtures the Apple twin also runs, so both platforms score every case the same way (#172). */
 class SourceTitleMatchTest {
+    private val previousReading = StreamRanking.reading()
+
+    @After
+    fun restoreReading() {
+        // assemble installs its 2160p exclusion for later lookups in the same process.
+        StreamRanking.installReading(previousReading)
+    }
+
     @Test
     fun `scores match the shared fixtures`() {
         val fixture = fixture()

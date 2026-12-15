@@ -111,7 +111,7 @@ def verify_player_entries(sources):
     unique(sources["app/SourcesiOS/iOSRootView.swift"], b"WatchPartyShellBar()")
     tv_root = sources["app/SourcesTV/RootTabView.swift"]
     bar = tv_root[unique(tv_root, b'private func applyTabBarAccent()'):unique(tv_root, b'private func retintTabBars(')]
-    native = bar[unique(bar, b'case .liquid:'):unique(bar, b'case .frost:')]
+    native = bar[unique(bar, b'case .liquid:'):unique(bar, b'case .frost, .tint:')]
     for key in (b'backgroundColor', b'backgroundEffect', b'backgroundImage'):
         if native.count(key) != 1 or key + b' = nil' not in native or b'configureWith' in native:
             raise RuntimeError("the native tvOS glass bar must remain free of a second UIKit backdrop")

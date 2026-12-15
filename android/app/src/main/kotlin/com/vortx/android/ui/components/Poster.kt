@@ -72,7 +72,7 @@ internal fun BoxScope.SavedPosterBadge(type: String, id: String) {
         contentDescription = "Saved in Library",
         tint = Color.White,
         modifier = Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = 6.dp)
-            .size(22.dp).background(Color.Black.copy(alpha = 0.8f), CircleShape).padding(3.dp),
+            .size(22.dp).background(VortXTheme.colors.control, CircleShape).padding(3.dp),
     )
 }
 
@@ -310,10 +310,7 @@ fun LoadingRail(title: String = "Loading your library", modifier: Modifier = Mod
     }
 }
 
-/// How a [Badge] reads. [Neutral] is warm glass with secondary text (add-on name, TORRENT, the range and
-/// audio pills). [Status] carries meaning through the accent tint with cream text (the cached badge); cream
-/// rather than accent text keeps it above 4.5:1 on every accent. [Quality] is the status pair plus a thin
-/// edge in the solid accent colour, the only edged pill, so the quality reads first without a new colour.
+/// Neutral badges have secondary text. Status and quality use primary text, with an accent edge for quality.
 enum class BadgeStyle { Neutral, Status, Quality }
 
 /// A small capsule label, e.g. the add-on name or a "TORRENT" tag on a source row: now the VortX glass
@@ -322,7 +319,7 @@ enum class BadgeStyle { Neutral, Status, Quality }
 @Composable
 fun Badge(text: String, modifier: Modifier = Modifier, style: BadgeStyle = BadgeStyle.Neutral) {
     val colors = VortXTheme.colors
-    val tint = colors.accent.copy(alpha = 0.22f)
+    val tint = colors.control
     androidx.compose.material3.Text(
         text = text.uppercase(),
         style = VortXTheme.type.eyebrow.copy(

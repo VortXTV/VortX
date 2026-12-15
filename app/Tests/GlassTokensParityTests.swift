@@ -41,7 +41,7 @@ enum GlassTokensParityTests {
             ("bar", VortXGlass.barFillAlpha), ("pill", VortXGlass.pillFillAlpha), ("card", VortXGlass.cardFillAlpha),
             ("rowFocus", VortXGlass.rowFocusFillAlpha), ("panel", VortXGlass.panelFillAlpha),
             ("badge", VortXGlass.badgeFillAlpha), ("field", VortXGlass.fieldFillAlpha),
-            ("chipSelected", VortXGlass.chipSelectedAlpha),
+            ("chipSelected", VortXGlass.chipSelectedAlpha), ("partyChat", VortXGlass.partyChatTint),
         ]
         expectKeys(alpha, shared.map(\.0), "shared alpha")
         shared.forEach { equal(number(alpha, $0.0), $0.1, "alpha.\($0.0)") }
@@ -111,8 +111,7 @@ enum GlassTokensParityTests {
         check(VortXGlass.liquidTintSecondary >= (number(tint, "secondary") ?? 1), "Apple's secondary tint is not below the shared one")
     }
 
-    /// Spec 9.1 item 2: every text-bearing scrim token clears 4.5:1 over the worst backdrop for every ink it
-    /// may carry, computed from the file alone, and the floors are the real thresholds.
+    /// Derive the required local ink protection separately from the fixed face tint.
     private static func legibility(_ tokens: [String: Any], _ apple: [String: Any]) {
         let legibility = object(tokens, "legibility")
         let color = object(tokens, "color")
@@ -157,9 +156,11 @@ enum GlassTokensParityTests {
             ("tintAlpha.bar", number(tint, "bar"), webSecondary),
             ("platform.apple.tintAlphaText", number(apple, "tintAlphaText"), appleSecondary),
         ]
+        equal(VortXGlass.normalTint, 0.10, "VortX keeps a single 10% tint")
         for (name, alpha, ink) in cases {
-            guard let alpha else { check(false, "\(name) is missing"); continue }
-            check(ratio(alpha, ink) >= minimum, "\(name) \(alpha) gives \(String(format: "%.2f", ratio(alpha, ink))):1 for its ink")
+            equal(alpha, 0.10, "\(name) keeps the same face across all roles")
+            check(ratio(VortXGlass.inkShadowAlpha, ink) >= minimum,
+                  "\(name) local ink shadow must provide enough coverage")
         }
     }
 
@@ -173,16 +174,17 @@ enum GlassTokensParityTests {
         let tiers = (tokens["tiers"] as? [String]) ?? []
         check(tiers == VortXGlassTier.allCases.map(\.tokenName), "tiers list matches VortXGlassTier order")
 
-        // Spec 9.1 item 2: a lift tone never reaches an over-media role. Roles that can float over art or video
-        // are scrim (or the accent for the primary action) in the file and over media in code, and no role
-        // that reaches Liquid is lift.
+        // Roles identify over-media surfaces even when their tint is identical.
         let tones = object(tokens, "roleTone").filter { $0.key != "about" }
         expectKeys(tones, VortXGlassRole.allCases.map(\.rawValue), "roleTone")
         for role in VortXGlassRole.allCases {
             let tone = string(tones, role.rawValue)
             check(tone == VortXGlassGate.toneToken(role), "roleTone.\(role.rawValue) is \(VortXGlassGate.toneToken(role)) in code")
             check((tone != "lift") == VortXGlassGate.overMedia(role), "roleTone.\(role.rawValue) agrees with overMedia in code")
-            if string(caps, role.rawValue) == "liquid" { check(tone != "lift", "\(role.rawValue) reaches Liquid, so it is never lift") }
+            if string(caps, role.rawValue) == "liquid" {
+                equal(VortXGlass.liquidTintAlpha(1, ink: VortXGlassGate.defaultInk(role)), 0.10,
+                      "\(role.rawValue) cannot increase the tint")
+            }
         }
         let unassigned = object(apple, "unassignedRole")
         check(string(unassigned, "cap") == VortXGlassGate.roleCap(nil).tokenName, "platform.apple.unassignedRole.cap matches the gate")

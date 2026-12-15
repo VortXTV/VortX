@@ -92,7 +92,7 @@ struct SavedPlaylistLibraryView: View {
                     .font(.callout)
                     .padding(12)
                     .frame(maxWidth: .infinity)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    .vortxGlassListRow(in: RoundedRectangle(cornerRadius: 12))
                     .padding()
                     .accessibilityAddTraits(.updatesFrequently)
             }

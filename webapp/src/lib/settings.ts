@@ -375,6 +375,7 @@ export function applyColours(accent: Pick<Accent, "base" | "bright" | "onAccent"
   const root = document.documentElement;
   root.style.setProperty("--accent", accent.base);
   root.style.setProperty("--accent-bright", accent.bright);
+  root.style.setProperty("--accent-glass", hexToRgba(accent.base, 0.10));
   root.style.setProperty("--accent-soft", hexToRgba(accent.base, 0.18));
   root.style.setProperty("--accent-tint", hexToRgba(accent.base, 0.22));
   root.style.setProperty("--on-accent", accent.onAccent);

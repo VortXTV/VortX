@@ -1,18 +1,80 @@
 package com.vortx.android.ui.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import kotlin.math.roundToInt
 
 /// Parity contract between the shared glass tokens (docs/design/glass-tokens.json) and the Android glass
-/// constants. It fails when a value drifts from the shared file. It does not render anything, and the
-/// Android glass rendering is unchanged by it.
+/// constants, plus checks on the normal and accessible material paths.
 class GlassTokensParityTest {
     private val tokens = JSONObject(tokensFile().readText())
     private val android = tokens.getJSONObject("platform").getJSONObject("android")
+
+    @Test
+    fun oneProfileTintIncludingSelectionAndPrimaryActions() {
+        val glass = VortXGlass
+        for (accent in VortXAccents.curated.map { it.base } + Color(0xFF0BA1CE)) {
+            val expected = accent.copy(alpha = 0.10f)
+            for (alpha in listOf(glass.barFillAlpha, glass.pillFillAlpha, glass.cardFillAlpha, glass.rowFocusFillAlpha,
+                glass.panelFillAlpha, glass.badgeFillAlpha, glass.fieldFillAlpha, glass.chipSelectedAlpha,
+                glass.prominentTintAlpha)) {
+                assertEquals(0.10f, alpha, 0f)
+                assertEquals(expected, glass.control(false, Color.Red, accent, alpha))
+            }
+        }
+        for (accent in VortXAccents.curated) {
+            assertEquals(accent.base.copy(alpha = 0.10f), vortxColors(accent, oled = false).control)
+        }
+        assertEquals(0f, glass.sheenTopAlpha, 0f)
+    }
+
+    @Test
+    fun onlyExpandedChatGetsHalfTintAndTheRoomLayerCountsOnce() {
+        val glass = VortXGlass
+        assertEquals(0.50f, glass.partyChatFillAlpha, 0f)
+        assertEquals(0.10f, glass.sidebarAlpha(expanded = false), 0f)
+        assertEquals(0.50f, glass.sidebarAlpha(expanded = true), 0f)
+        for (accent in VortXAccents.curated.map { it.base } + listOf(Color.White, Color.Yellow, Color(0xFF17EAFE))) {
+            val room = glass.fill(accent, glass.panelFillAlpha)
+            val inline = glass.fill(accent, glass.inlineChatFillAlpha).compositeOver(room)
+            val sidebar = glass.fill(accent, glass.sidebarAlpha(expanded = true))
+            assertEquals(accent.copy(alpha = 0.5f), sidebar)
+            // Alpha is quantized independently for each sRGB layer.
+            fun withinOneStep(a: Float, b: Float) =
+                kotlin.math.abs((a * 255).roundToInt() - (b * 255).roundToInt()) <= 1
+            assertTrue(withinOneStep(sidebar.alpha, inline.alpha))
+            assertTrue(withinOneStep(sidebar.red, inline.red))
+            assertTrue(withinOneStep(sidebar.green, inline.green))
+            assertTrue(withinOneStep(sidebar.blue, inline.blue))
+            for (layer in listOf(inline, sidebar)) {
+                val light = layer.compositeOver(Color.Black).luminance()
+                val ink = glass.chatInk(accent, opaque = false).luminance()
+                assertTrue((maxOf(light, ink) + 0.05f) / (minOf(light, ink) + 0.05f) >= 4.5f)
+            }
+        }
+        assertEquals(Color.Black, glass.chatInk(Color.White, opaque = false))
+        assertEquals(Color.White, glass.chatInk(Color.White, opaque = true))
+    }
+
+    @Test
+    fun highContrastAndEffectsOffHaveIndependentSolidFallbacks() {
+        val panel = Color(0xFF1C1B19)
+        val accent = Color(0xFF168BE1)
+        for (contrast in listOf(false, true)) for (enabled in listOf(false, true)) {
+            val opaque = VortXGlass.opaque(contrast, enabled)
+            assertEquals(contrast || !enabled, opaque)
+            for (alpha in listOf(VortXGlass.pillFillAlpha, VortXGlass.partyChatFillAlpha, VortXGlass.inlineChatFillAlpha)) {
+                assertEquals(if (contrast || !enabled) panel else accent.copy(alpha = alpha),
+                    VortXGlass.control(opaque, panel, accent, alpha))
+            }
+        }
+    }
 
     @Test
     fun sharedFillAlphasMatch() {
@@ -22,6 +84,7 @@ class GlassTokensParityTest {
         assertAlpha(alpha, "card", VortXGlass.cardFillAlpha)
         assertAlpha(alpha, "rowFocus", VortXGlass.rowFocusFillAlpha)
         assertAlpha(alpha, "panel", VortXGlass.panelFillAlpha)
+        assertAlpha(alpha, "partyChat", VortXGlass.partyChatFillAlpha)
         assertAlpha(alpha, "badge", VortXGlass.badgeFillAlpha)
         assertAlpha(alpha, "field", VortXGlass.fieldFillAlpha)
         assertAlpha(alpha, "chipSelected", VortXGlass.chipSelectedAlpha)
@@ -31,7 +94,7 @@ class GlassTokensParityTest {
     @Test
     fun scrimInkAndRimColoursMatch() {
         val color = tokens.getJSONObject("color")
-        assertEquals("scrim", color.getString("scrim").uppercase(), hex(VortXGlass.fillColor))
+        assertEquals("scrim", color.getString("scrim").uppercase(), hex(VortXGlass.scrimColor))
         val ink = vortxColors(VortXAccents.vortx, oled = true)
         assertEquals("inkPrimary", color.getString("inkPrimary").uppercase(), hex(ink.textPrimary))
         assertEquals("inkSecondary", android.getString("inkSecondary").uppercase(), hex(ink.textSecondary))

@@ -138,6 +138,7 @@ struct ChipButtonStyle: ButtonStyle {
                 .padding(.horizontal, Theme.Space.md)
                 .padding(.vertical, Theme.Space.xs + 2)
                 .foregroundStyle(textColor)
+                .vortxGlassInk()
                 // The one glass chip path: neutral glass base, plus the parameterized ember overlay when
                 // selected (the style's `accent`, so a destructive / warn chip keeps its own tint). The
                 // ember focus ring + scale below still ride ON TOP of the glass.

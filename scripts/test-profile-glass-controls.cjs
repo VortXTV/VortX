@@ -48,6 +48,8 @@ ${block(manager, 'struct AccentOption:')}
   ${accents}
   ${members}
 }
+${block(root, 'private enum CinemaCompactBottomInsetKey:')}
+${block(root, 'extension EnvironmentValues {')}
 ${shell}
 ${block(root, 'struct CinemaTabBarChrome<')}
 ${block(root, 'struct CinemaCompactTabLabel:')}

@@ -406,12 +406,16 @@ enum PlayerBottomBarConstructionProbe {
             precondition(PlayerTransportToolbar.inlineCount(width: width, count: 9) == 0)
         }
         precondition(PlayerTransportToolbar.inlineCount(width: .greatestFiniteMagnitude, count: 9) == 9)
-        for width: CGFloat in [236, 268, 288, 343, 358, 393, 408, 443, 444, 812] {
+        for width: CGFloat in [236, 268, 288, 343, 358, 393, 408, 443, 444, 812, 880, 956] {
             for count in 1...9 {
                 let shown = PlayerTransportToolbar.inlineCount(width: width, count: count)
                 let slots = shown + (shown < count ? 1 : 0)
                 precondition(shown >= min(2, count) && shown <= count)
-                precondition(CGFloat(slots * 44 + (slots - 1) * 6) <= width)
+                let gap = PlayerTransportToolbar.buttonGap(width: width, slots: slots)
+                let used = CGFloat(slots * 44) + CGFloat(slots - 1) * gap
+                precondition(slots == 1 ? gap == 0 : (6...16).contains(gap))
+                precondition(used <= width + 0.001)
+                if slots > 1 && width >= 812 { precondition(min(width, 880) - used > 250) }
                 precondition(shown == count || CGFloat((slots + 1) * 44 + slots * 6) > width)
             }
         }
@@ -532,6 +536,12 @@ final class PlayerBottomBarProbeDelegate: NSObject, UIApplicationDelegate {
                 var screen = PlayerScreen()
                 screen.currentWatchPartyContext = WatchPartyApplyContext()
                 screen.playerChatTicket = 3
+                screen.audioTracks = [1]
+                screen.hasMultipleQualities = true
+                screen.isEpisodePlaybackContext = true
+                screen.hasAlternateSources = true
+                screen.currentSourceGroups = [CoreStreamSourceGroup(streams: [CoreStream(), CoreStream()])]
+                screen.hasChapters = true
                 screen.timePosClock.position = 900
                 PlayerBottomBarConstructionProbe.host(ProbeTouchChrome(screen: screen),
                     width: UIScreen.main.bounds.width, height: UIScreen.main.bounds.height)

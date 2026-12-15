@@ -100,7 +100,7 @@ import Combine
             .padding(Theme.Space.screenInset)
             .frame(maxWidth: 1_000, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         .task { if refresh { input.refresh(onFinish: onFinish) } }
         .onDisappear { input.cancel() }
         .onReceive(input.$retired) { if $0 { onFinish() } }

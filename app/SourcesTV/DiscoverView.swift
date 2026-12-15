@@ -308,7 +308,7 @@ struct DiscoverFilterPanel: View {
             .padding(.vertical, Theme.Space.xl)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
     }
 
     // MARK: sections

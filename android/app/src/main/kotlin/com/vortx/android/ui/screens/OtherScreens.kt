@@ -975,7 +975,7 @@ private fun RemoveBadge(onClick: () -> Unit, modifier: Modifier = Modifier) {
         modifier = modifier
             .size(26.dp)
             .clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(VortXTheme.colors.control)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

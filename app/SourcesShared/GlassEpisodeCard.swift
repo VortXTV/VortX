@@ -53,7 +53,7 @@ struct GlassEpisodeCard: View {
                 .clipped()
                 .overlay(alignment: .top) { chips }
                 .overlay(alignment: .bottom) { progressBar }
-            panel
+            panel.vortxGlassInk()
         }
         .frame(width: width, alignment: .leading)
         .background { panelBackground }
@@ -189,8 +189,7 @@ struct GlassEpisodeCard: View {
                     .scaleEffect(1.6)
                     .blur(radius: tenFoot ? 26 : 30, opaque: true)
                     .saturation(1.3)
-                Color.black.opacity(0.42)
-                LinearGradient(colors: [Color.white.opacity(0.06), .clear], startPoint: .top, endPoint: .center)
+                VortXGlass.fill()
             }
             .clipped()
             .allowsHitTesting(false)
@@ -234,7 +233,6 @@ struct GlassChip: View {
     var systemImage: String? = nil
     var prominent = false
     var tenFoot = false
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         HStack(spacing: tenFoot ? 8 : 6) {
@@ -245,23 +243,12 @@ struct GlassChip: View {
                 Text(text).font(.system(size: tenFoot ? 17 : 13, weight: .semibold))
             }
         }
-        .foregroundStyle(prominent ? Theme.Palette.onAccent : .white)
+        .foregroundStyle(.white)
         .padding(.horizontal, tenFoot ? 14 : 10)
         .frame(height: tenFoot ? 38 : 28)
-        .background {
-            let shape = Capsule(style: .continuous)
-            ZStack {
-                if reduceTransparency || !VisualEffects.glassEnabled {
-                    shape.fill(prominent ? Theme.Palette.accent : Color.black.opacity(0.72))
-                } else {
-                    shape.fill(.ultraThinMaterial)
-                    shape.fill(prominent ? Theme.Palette.accent.opacity(0.86) : Color.black.opacity(0.36))
-                    shape.fill(VortXGlass.sheen)
-                }
-            }
-            .overlay { shape.strokeBorder(VortXGlass.highlight(0.18), lineWidth: 1) }
-        }
-        .environment(\.colorScheme, .dark)
+        .vortxGlassInk()
+        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
+        .vortxGlassActive(prominent, in: Capsule())
         .accessibilityElement(children: .combine)
     }
 }
@@ -331,27 +318,14 @@ struct TitleExtraCard: View {
 /// The round glass play button over a thumbnail, tinted with the accent.
 struct GlassPlayDisc: View {
     let size: CGFloat
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        ZStack {
-            if reduceTransparency || !VisualEffects.glassEnabled {
-                Circle().fill(Color.black.opacity(0.7))
-            } else {
-                Circle().fill(.ultraThinMaterial)
-                Circle().fill(Theme.Palette.accent.opacity(0.30))
-                Circle().fill(Color.black.opacity(0.22))
-                Circle().fill(VortXGlass.sheen)
-            }
-            Image(systemName: "play.fill")
-                .font(.system(size: size * 0.36, weight: .bold))
-                .foregroundStyle(.white)
-                .offset(x: size * 0.03)
-        }
-        .frame(width: size, height: size)
-        .overlay { Circle().strokeBorder(VortXGlass.highlight(0.2), lineWidth: 1) }
-        .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
-        .environment(\.colorScheme, .dark)
+        Image(systemName: "play.fill")
+            .font(.system(size: size * 0.36, weight: .bold))
+            .foregroundStyle(.white)
+            .offset(x: size * 0.03)
+            .frame(width: size, height: size)
+            .vortxGlassDisc(in: Circle())
         .accessibilityHidden(true)
     }
 }

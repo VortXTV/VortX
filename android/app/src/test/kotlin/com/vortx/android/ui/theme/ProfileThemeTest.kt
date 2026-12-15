@@ -96,20 +96,18 @@ class ProfileThemeTest {
             val notes = mutableListOf<ThemeFileNote>()
             val palette = ProfilePalette.project(ThemeFile.validate(data) as ThemeFileResult.Accepted, notes)
             val c = palette.colors
+            assertEquals(c.accent.copy(alpha = 0.10f), c.control)
             assertTrue(notes.contains(ThemeFileNote("contrastLightened", "accentBright")))
             if (accent == "#8A8A8A") assertTrue(notes.contains(ThemeFileNote("contrastLightened", "accent")))
-            val chipTint = c.accent.copy(alpha = VortXGlass.chipSelectedAlpha)
-            val sheen = Color.White.copy(alpha = VortXGlass.sheenTopAlpha)
             for (panel in listOf(c.canvas, c.surface1, c.surface2, c.surface3)) {
-                val glass = VortXGlass.fill(VortXGlass.pillFillAlpha).compositeOver(panel)
-                for (background in listOf(c.accentSoft.compositeOver(panel), chipTint.compositeOver(panel),
-                    chipTint.compositeOver(glass), chipTint.compositeOver(sheen.compositeOver(glass)))) {
+                val button = VortXGlass.fill(c.accent, VortXGlass.prominentTintAlpha).compositeOver(panel)
+                val selected = VortXGlass.fill(c.accent, VortXGlass.chipSelectedAlpha).compositeOver(panel)
+                for (background in listOf(panel, c.accentSoft.compositeOver(panel), button, selected)) {
                     assertTrue(ratio(c.accent, background) >= 4.5)
                     assertTrue(ratio(c.accentBright, background) >= 4.5)
                 }
-                val button = c.accent.copy(alpha = VortXGlass.prominentTintAlpha)
-                    .compositeOver(VortXGlass.fill(0.30f).compositeOver(panel))
-                assertTrue(ratio(c.onAccent, button) >= 4.5)
+                assertTrue(ratio(c.textPrimary, button) >= 4.5)
+                assertTrue(ratio(c.onAccent, c.accent) >= 4.5)
             }
             val restored = ThemeFile.validate(palette.encoded) as ThemeFileResult.Accepted
             assertEquals(c, ProfilePalette.project(restored, mutableListOf()).colors)

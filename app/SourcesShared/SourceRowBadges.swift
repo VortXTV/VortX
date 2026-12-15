@@ -32,13 +32,13 @@ struct SourceRowBadge: View {
         switch style {
         case .neutral:
             label.foregroundStyle(Theme.Palette.textSecondary)
-                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
         case .status:
             label.foregroundStyle(Theme.Palette.textPrimary)
-                .background(Theme.Palette.accent.opacity(0.22), in: Capsule())
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
         case .quality:
             label.foregroundStyle(Theme.Palette.textPrimary)
-                .background(Theme.Palette.accent.opacity(0.22), in: Capsule())
+                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
                 .overlay(Capsule().strokeBorder(Theme.Palette.accent, lineWidth: Self.qualityEdgeWidth))
         }
     }

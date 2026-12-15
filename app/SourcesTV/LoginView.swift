@@ -25,7 +25,7 @@ struct LoginView: View {
 
     var body: some View {
         ZStack {
-            Theme.Palette.canvas.ignoresSafeArea()
+            VortXPageCanvas()
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: Theme.Space.lg) {

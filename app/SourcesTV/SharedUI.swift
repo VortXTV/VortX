@@ -985,7 +985,7 @@ struct PosterCard: View {
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 // glass-Browse: the on-poster badge alpha (never the poster image itself),
                                 // so the resume timecode reads as VortX chrome instead of a flat black pill.
-                                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
+                                .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat, role: .badge)
                                 .padding(Theme.Space.sm)
                                 .accessibilityLabel("Resumes at \(timecode)")
                         }

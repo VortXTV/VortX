@@ -147,7 +147,7 @@ fun AddonsScreen(
                     Text(stringResource(R.string.addon_update_confirm_cancel), color = colors.textSecondary)
                 }
             },
-            containerColor = colors.surface2,
+            containerColor = colors.control,
         )
     }
 
@@ -523,7 +523,7 @@ private fun ChangeAddonUrlDialog(
                 Text("Cancel", color = colors.textSecondary)
             }
         },
-        containerColor = colors.surface2,
+        containerColor = colors.control,
     )
 }
 

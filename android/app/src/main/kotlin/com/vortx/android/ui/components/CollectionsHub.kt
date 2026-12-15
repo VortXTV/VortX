@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -43,6 +42,7 @@ import com.vortx.android.home.CollectionsHubTarget
 import com.vortx.android.home.CollectionsHubTile
 import com.vortx.android.metadata.ProviderBrandLogo
 import com.vortx.android.model.MetaItem
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 
 @Composable
@@ -73,7 +73,7 @@ internal fun CollectionsHub(
         HubTileRow(stringResource(R.string.collections_group_genres), snapshot.genres, onOpen)
         HubTileRow(stringResource(R.string.collections_group_decades), snapshot.decades, onOpen)
         onImportedCollections?.let { open ->
-            Button(onClick = open, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
+            GlassButton(onClick = open, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                 Text(stringResource(R.string.xperience_title))
             }
         }
@@ -121,7 +121,7 @@ private fun ProviderLoadError(onRetry: () -> Unit) {
                 style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
                 modifier = Modifier.weight(1f),
             )
-            Button(onClick = onRetry) { Text(stringResource(R.string.collections_action_retry)) }
+            GlassButton(onClick = onRetry) { Text(stringResource(R.string.collections_action_retry)) }
         }
     }
 }
@@ -155,7 +155,7 @@ private fun HubTile(tile: CollectionsHubTile, onOpen: (CollectionsHubTarget) -> 
     Card(
         onClick = { onOpen(tile.target) },
         modifier = Modifier.width(178.dp).aspectRatio(16f / 9f),
-        colors = CardDefaults.cardColors(containerColor = VortXTheme.colors.surface2),
+        colors = CardDefaults.cardColors(containerColor = VortXTheme.colors.control),
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // A streaming-service tile with a curated brand style is drawn as a full-bleed brand fill with
@@ -221,7 +221,7 @@ internal fun CollectionsBrowseScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            Button(onClick = onBack) { Text(stringResource(R.string.collections_action_back)) }
+            GlassButton(onClick = onBack) { Text(stringResource(R.string.collections_action_back)) }
             Text(state.target?.title?.resolve().orEmpty(), style = VortXTheme.type.screenTitle)
         }
         LazyRow(
@@ -230,7 +230,7 @@ internal fun CollectionsBrowseScreen(
         ) {
             items(state.categories, key = CollectionsHubCategory::id) { category ->
                 val title = stringResource(category.titleResource)
-                Button(
+                GlassButton(
                     onClick = { onCategory(category) },
                     enabled = !state.loading || category == state.selectedCategory,
                 ) {
@@ -277,7 +277,7 @@ internal fun CollectionsBrowseScreen(
                 }
                 if (state.hasMore || (state.error != null && state.items.isNotEmpty())) {
                     item {
-                        Button(onClick = onLoadMore, enabled = !state.loading) {
+                        GlassButton(onClick = onLoadMore, enabled = !state.loading) {
                             Text(
                                 when {
                                     state.loading -> stringResource(R.string.collections_loading)

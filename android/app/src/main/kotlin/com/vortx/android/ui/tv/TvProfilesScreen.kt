@@ -369,8 +369,8 @@ internal fun TvProfileButton(label: String, detail: String? = null, enabled: Boo
     val colors = VortXTheme.colors
     Surface(onClick = onClick, enabled = enabled, modifier = modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
-        colors = ClickableSurfaceDefaults.colors(containerColor = colors.surface1, contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3, focusedContentColor = colors.textPrimary),
+        colors = ClickableSurfaceDefaults.colors(containerColor = colors.control, contentColor = colors.textPrimary,
+            focusedContainerColor = colors.control, focusedContentColor = colors.textPrimary, disabledContainerColor = colors.control),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(focusedBorder = Border(BorderStroke(2.dp, colors.accentBright), shape = VortXShapes.control))) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {

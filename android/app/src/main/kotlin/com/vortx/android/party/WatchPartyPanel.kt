@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.os.PersistableBundle
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
 import androidx.compose.foundation.layout.Column
@@ -91,6 +93,12 @@ import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.vortx.android.party.WatchPartyClientSession.EndNotice
 import com.vortx.android.party.WatchPartyClientSession.ResumeNotice
 import com.vortx.android.party.WatchPartyClientSession.UiState.Phase
+import com.vortx.android.ui.theme.GlassButton
+import com.vortx.android.ui.theme.LocalVortXColors
+import com.vortx.android.ui.theme.VortXGlass
+import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassButtonColors
+import com.vortx.android.ui.theme.rememberGlassOpaque
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -119,10 +127,11 @@ internal fun WatchPartyButton(session: WatchPartyClientSession, modifier: Modifi
     Button(
         onClick = open,
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (focused) Color.White else Color.Black.copy(alpha = 0.76f),
-            contentColor = if (focused) Color.Black else Color.White,
+            containerColor = VortXTheme.colors.control,
+            disabledContainerColor = VortXTheme.colors.control,
+            contentColor = Color.White,
         ),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.72f)),
+        border = if (focused) BorderStroke(3.dp, Color.White) else BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
         modifier = modifier.onFocusChanged { focused = it.isFocused }.semantics { stateDescription = state.partyStatus },
     ) {
@@ -240,8 +249,8 @@ private fun RoomAction(label: String, modifier: Modifier = Modifier, enabled: Bo
     style: RoomStyle = RoomStyle.PRIMARY, onClick: () -> Unit) {
     if (!LocalTvRoom.current) {
         when (style) {
-            RoomStyle.PRIMARY -> Button(onClick, modifier, enabled) { Text(label) }
-            RoomStyle.OUTLINED -> OutlinedButton(onClick, modifier, enabled) { Text(label) }
+            RoomStyle.PRIMARY -> GlassButton(onClick, modifier, enabled) { Text(label) }
+            RoomStyle.OUTLINED -> OutlinedButton(onClick, modifier, enabled, colors = glassButtonColors()) { Text(label) }
             RoomStyle.TEXT -> TextButton(onClick, modifier, enabled) { Text(label) }
         }
         return
@@ -249,11 +258,12 @@ private fun RoomAction(label: String, modifier: Modifier = Modifier, enabled: Bo
     var focused by remember { mutableStateOf(false) }
     Button(onClick, modifier.heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }, enabled,
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (focused) Color.White else Color.Black.copy(alpha = 0.72f),
-            contentColor = if (focused) Color.Black else Color.White,
+            containerColor = VortXTheme.colors.control,
+            disabledContainerColor = VortXTheme.colors.control,
+            contentColor = Color.White,
         ),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
+        border = if (focused) BorderStroke(3.dp, Color.White) else BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
     ) {
         Text(label, style = MaterialTheme.typography.labelLarge.copy(color = LocalContentColor.current,
             fontSize = 17.sp, lineHeight = 22.sp))
@@ -429,7 +439,7 @@ private fun PartyLobby(
                     ready == null -> Text("Checking Watch Party…")
                     ready == false -> {
                         Text("Watch Party is unavailable right now. Check your connection and try again.")
-                        Button(onClick = { retry++ }, modifier = Modifier.focusRequester(firstAction)) { Text("Try again") }
+                        GlassButton(onClick = { retry++ }, modifier = Modifier.focusRequester(firstAction)) { Text("Try again") }
                     }
                     joining -> {
                         PartyInviteInput(draft, tv, firstAction, pair = { error = null; pairing = true }) {
@@ -448,15 +458,15 @@ private fun PartyLobby(
                         }
                         if (resumable) {
                             Text("Your previous party may still be open. Resume it and send a new invite.")
-                            Button(onClick = { if (!draft.resume()) resumable = false },
+                            GlassButton(onClick = { if (!draft.resume()) resumable = false },
                                 modifier = Modifier.fillMaxWidth().focusRequester(firstAction)) { Text("Resume party") }
                         }
                         Text("Invite friends now or while you watch. Chat as you browse, then pick a title and choose a source on each device. Playback stays in sync at 1×.")
-                        Button(onClick = { if (!draft.create()) expired = true },
+                        GlassButton(onClick = { if (!draft.create()) expired = true },
                             modifier = Modifier.fillMaxWidth().then(if (resumable) Modifier else Modifier.focusRequester(firstAction))) {
                             Text("Start a party")
                         }
-                        OutlinedButton(onClick = { joining = true }, modifier = Modifier.fillMaxWidth()) { Text("Join a party") }
+                        OutlinedButton(onClick = { joining = true }, modifier = Modifier.fillMaxWidth(), colors = glassButtonColors()) { Text("Join a party") }
                         Text("Parties last up to 24 hours. Private links last up to 30 minutes. The host can send a new one without restarting.")
                     }
                 }
@@ -491,7 +501,7 @@ private fun PartyReview(localVideo: String, decline: () -> Unit, confirm: () -> 
             TextButton(onClick = decline, modifier = Modifier.focusRequester(cancelFocus)) { Text("Decline") }
             LaunchedEffect(cancelFocus) { cancelFocus.requestFocus() }
         },
-        confirmButton = { Button(onClick = confirm) { Text("Join party") } },
+        confirmButton = { GlassButton(onClick = confirm) { Text("Join party") } },
     )
 }
 
@@ -504,12 +514,12 @@ private fun PartyInviteInput(
     var input by remember(draft) { mutableStateOf("") }
     var tooLong by remember(draft) { mutableStateOf(false) }
     if (tv) {
-        Button(onClick = pair, modifier = Modifier.fillMaxWidth().focusRequester(firstAction)) { Text("Pair by phone") }
+        GlassButton(onClick = pair, modifier = Modifier.fillMaxWidth().focusRequester(firstAction)) { Text("Pair by phone") }
         Text("Scan a code with your phone, or enter the host’s invite on this TV.")
     } else {
         Text("Copy the host’s private link, then paste it here. You’ll review it before joining.")
     }
-    Button(onClick = {
+    GlassButton(onClick = {
         if (draft.current()) {
             // Plain text only. Never resolve a content URI, start another app or read on focus.
             val raw = runCatching {
@@ -543,7 +553,7 @@ private fun PartyInviteInput(
         val raw = input
         input = ""
         review(draft.preview(raw))
-    }, enabled = input.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Review invite") }
+    }, enabled = input.isNotEmpty(), modifier = Modifier.fillMaxWidth(), colors = glassButtonColors()) { Text("Review invite") }
 }
 
 @Composable
@@ -637,16 +647,38 @@ private fun PartyChatPanel(session: WatchPartyClientSession, names: WatchPartyNi
         WatchPartyChat.Mode.ON -> {
             companion?.let { PartyChatPhone(session, it) }
             RoomAction("Mute and clear chat", style = RoomStyle.TEXT) { session.setChat(view.ticket, false) }
-            if (phone) {
-                CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
-                    key(view.ticket, names) { PartyChatComposer(session, view, names) }
+            val palette = VortXTheme.colors
+            val tint = VortXGlass.control(rememberGlassOpaque(), palette.surface1, palette.accent, VortXGlass.inlineChatFillAlpha)
+            PartyChatContent {
+                Column(Modifier.fillMaxWidth().background(tint, MaterialTheme.shapes.medium).padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (phone) {
+                        CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+                            key(view.ticket, names) { PartyChatComposer(session, view, names) }
+                        }
+                    } else if (companion == null) {
+                        Text("You can read chat on TV. To send a message, join on your phone or tablet.")
+                    }
+                    if (!phone && companion != null) Text("Set or change your nickname on the paired phone.")
+                    PartyChatLines(view.lines)
                 }
-            } else if (companion == null) {
-                Text("You can read chat on TV. To send a message, join on your phone or tablet.")
             }
-            if (!phone && companion != null) Text("Set or change your nickname on the paired phone.")
-            PartyChatLines(view.lines)
         }
+    }
+}
+
+/** Scope chat ink to the live messages and composer. Invitations and pairing dialogs retain normal chrome. */
+@Composable
+internal fun PartyChatContent(expanded: Boolean = true, content: @Composable () -> Unit) {
+    val palette = VortXTheme.colors
+    val scheme = MaterialTheme.colorScheme
+    val ink = if (expanded) VortXGlass.chatInk(palette.accent, rememberGlassOpaque()) else scheme.onSurface
+    val chatScheme = remember(scheme, ink, expanded) {
+        if (expanded) scheme.copy(primary = ink, onSurface = ink, onSurfaceVariant = ink) else scheme
+    }
+    val chatPalette = remember(palette, ink) { palette.copy(textPrimary = ink) }
+    MaterialTheme(colorScheme = chatScheme) {
+        CompositionLocalProvider(LocalContentColor provides ink, LocalVortXColors provides chatPalette, content = content)
     }
 }
 
@@ -744,7 +776,7 @@ internal fun PartyChatComposer(
             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message")
         }
     }
-    if (!compact) Button(onClick = { send(draft) }, enabled = canSend) { Text("Send message") }
+    if (!compact) GlassButton(onClick = { send(draft) }, enabled = canSend) { Text("Send message") }
     if (tooLong) Text("Message too long. Use up to ${WatchPartyNickname.bodyLimit(nickname)} bytes with your current chat name.")
     else if (rejected) Text("Leave out links, invites and account details. Wait two seconds between messages.")
 }
@@ -758,13 +790,22 @@ internal fun PartyChatLines(lines: List<WatchPartyChat.Line>, tv: Boolean = Loca
             // Focus brings each message into the TV viewport. A message is never a button.
             var focused by remember { mutableStateOf(false) }
             Text(
-                label, color = if (focused) Color.Black else MaterialTheme.colorScheme.onSurface,
+                label, color = if (focused && MaterialTheme.colorScheme.onSurface != Color.Black) Color.White
+                    else MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.focusable()
-                    .background(if (focused) Color.White else Color.Transparent, MaterialTheme.shapes.small)
+                    .border(2.dp, if (focused) MaterialTheme.colorScheme.onSurface else Color.Transparent, MaterialTheme.shapes.small)
                     .padding(12.dp),
             )
-        } else Text(label)
+        } else Text(label, color = MaterialTheme.colorScheme.onSurface)
     }
+}
+
+/** The optional RGB hint belongs only in the displayed companion fragment, never in a ticket or invite. */
+internal fun String?.withChatAccent(accent: Color): String? {
+    if (this == null || accent == Color.Unspecified ||
+        !startsWith("https://party.vortx.tv/chat#v=1&room=") || contains("&accent=")) return this
+    val rgb = (accent.toArgb() and 0xFFFFFF).toString(16).padStart(6, '0').uppercase()
+    return this + "&accent=" + rgb
 }
 
 @Composable
@@ -776,7 +817,7 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
             Text("Scan a private QR code and check the six digits here. No app needed on the phone.")
         }
         WatchPartyPhone.Phase.OPENING, WatchPartyPhone.Phase.SCAN ->
-            PartyQrDialog(view.qr, "Chat on phone",
+            PartyQrDialog(view.qr.withChatAccent(VortXTheme.colors.accent), "Chat on phone",
                 "Scan with your phone’s camera, then tap Connect. Approve only if both codes match. ${view.secondsLeft} seconds left.",
                 "Cancel pairing", ::disconnect)
         WatchPartyPhone.Phase.APPROVE, WatchPartyPhone.Phase.APPROVING -> {
@@ -793,11 +834,11 @@ private fun PartyChatPhone(session: WatchPartyClientSession, view: WatchPartyPho
                             Text("Only approve if you see these digits on your phone. The phone can read and send new chat messages.")
                             if (view.host && session.canControlPhone()) Text("Controls let this phone play, pause or skip during this party, including future episodes. Controls wait while you browse.")
                             Text("${view.secondsLeft} seconds left.")
-                            Button(onClick = { session.approvePhone(view.ticket, controls = false) },
+                            GlassButton(onClick = { session.approvePhone(view.ticket, controls = false) },
                                 modifier = Modifier.fillMaxWidth()) { Text(if (view.host) "Chat only" else "Allow chat") }
                             if (view.host && session.canControlPhone()) {
                                 OutlinedButton(onClick = { session.approvePhone(view.ticket, controls = true) },
-                                    modifier = Modifier.fillMaxWidth()) { Text("Chat & controls") }
+                                    modifier = Modifier.fillMaxWidth(), colors = glassButtonColors()) { Text("Chat & controls") }
                             }
                         }
                     }
@@ -838,7 +879,7 @@ private fun PartyQrDialog(link: String?, title: String, instructions: String, di
                 val details: @Composable () -> Unit = {
                     Text(title, style = MaterialTheme.typography.titleLarge)
                     Text(if (link == null) "Preparing a private code…" else instructions)
-                    Button(onClick = close, modifier = Modifier.focusRequester(safeFocus)) { Text(dismiss) }
+                    GlassButton(onClick = close, modifier = Modifier.focusRequester(safeFocus)) { Text(dismiss) }
                     LaunchedEffect(safeFocus) { safeFocus.requestFocus() }
                 }
                 if (maxHeight < 450.dp && maxWidth >= 380.dp) {

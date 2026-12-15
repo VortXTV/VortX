@@ -59,6 +59,7 @@ import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassButtonColors
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -260,8 +261,7 @@ private fun NzbIndexerEditor(
                                 }
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = if (testing) buttonText else "$buttonText. $hint" },
-                    ) {
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = if (testing) buttonText else "$buttonText. $hint" }, colors = glassButtonColors()) {
                         if (testing) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(VortXTheme.spacing.xs))

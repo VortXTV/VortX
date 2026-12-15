@@ -360,8 +360,8 @@ private struct LiveGuideRow: View {
             }
             .padding(.horizontal, Theme.Space.xs)
             .frame(width: max(cell.width - 4, 0), height: LiveGuideMetrics.rowHeight - 6, alignment: .leading)
-            .background(onAir ? Theme.Palette.accent.opacity(0.24) : Theme.Palette.surface1,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+            .vortxGlassActive(onAir, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .padding(.horizontal, 2)
         }
         .guideCellStyle()
@@ -375,7 +375,7 @@ private struct LiveGuideRow: View {
             Text(title).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
                 .padding(.horizontal, Theme.Space.sm)
                 .frame(width: max(trackWidth - 4, 0), height: LiveGuideMetrics.rowHeight - 6, alignment: .leading)
-                .background(Theme.Palette.surface1, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 .padding(.horizontal, 2)
         }
         .guideCellStyle()

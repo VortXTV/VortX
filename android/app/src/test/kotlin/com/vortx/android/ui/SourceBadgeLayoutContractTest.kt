@@ -32,12 +32,13 @@ class SourceBadgeLayoutContractTest {
     }
 
     @Test
-    fun `status and quality badges read cream on the accent tint and only quality carries an edge`() {
+    fun `status and quality badges read cream on clear glass and only quality carries an edge`() {
         val badge = read(ui + "components/Poster.kt").substringAfter("fun Badge(").substringBefore("\n}\n")
         assertTrue(badge.contains("if (style == BadgeStyle.Neutral) colors.textSecondary else colors.textPrimary"))
+        assertTrue(badge.contains("val tint = colors.control"))
         assertTrue(badge.contains("BadgeStyle.Status -> Modifier.background(tint, VortXShapes.pill)"))
         assertTrue(badge.contains(".border(1.dp, colors.accent, VortXShapes.pill)"))
-        assertFalse("No accent text on the accent tint", badge.contains("color = if (prominent) accent"))
+        assertFalse("No accent text on clear glass", badge.contains("color = if (prominent) accent"))
     }
 
     @Test
@@ -51,7 +52,8 @@ class SourceBadgeLayoutContractTest {
         assertTrue(meta.contains("StreamRanking.seedersText(it)"))
         assertTrue(row.contains("edge = colors.accent"))
         assertTrue(row.contains("FlowRow("))
-        assertTrue(row.contains("tint = if (focused) colors.canvas else colors.surface3"))
+        assertTrue(row.contains("tint = colors.control"))
+        assertFalse(row.contains("tint = if (focused) colors.canvas else colors.surface3"))
         assertTrue(row.contains("text = facts.tvTailLine"))
         assertFalse(row.contains("flavorTags.take(3)"))
         assertFalse("No textTertiary on TV rows", row.contains("textTertiary"))
@@ -59,7 +61,7 @@ class SourceBadgeLayoutContractTest {
     }
 
     @Test
-    fun `android TV depth row speaks the formats spelled out and draws Instant cream on the accent tint`() {
+    fun `android TV depth row speaks the formats spelled out and draws Instant cream on clear glass`() {
         val list = read(ui + "tv/TvSourceList.kt")
         val row = list.substringAfter("private fun TvSourceDepthRow(").substringBefore("DropdownMenu(")
         assertTrue("The label spells the formats out", row.contains("StreamRanking.spokenRowFacts(facts)"))
@@ -70,8 +72,8 @@ class SourceBadgeLayoutContractTest {
         assertTrue("The row Surface carries the label", row.contains("contentDescription = spokenLabel"))
         assertTrue("Instant and Pinned stay a state", row.contains("stateDescription = spokenState"))
         assertTrue(
-            "Instant reads cream on the accent tint with no edge",
-            row.contains("TvSourceBadge(text = \"Instant\", tint = colors.accent.copy(alpha = 0.22f), onTint = colors.textPrimary)"),
+            "Instant reads cream on clear glass with no edge",
+            row.contains("TvSourceBadge(text = \"Instant\", tint = colors.control, onTint = colors.textPrimary)"),
         )
         assertFalse("No light ink on the bright accent fill", row.contains("text = \"Instant\", tint = colors.accentBright"))
         val phone = read(ui + "components/SourceRow.kt")

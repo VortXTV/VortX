@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassPanel
 import com.vortx.android.ui.theme.vortxGlassProminent
 
@@ -116,7 +117,7 @@ fun StillWatchingOverlay(
                     fontSize = 15.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
-                        .background(Color.White.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
+                        .background(VortXTheme.colors.control, RoundedCornerShape(999.dp))
                         .clickable(onClick = onStop)
                         .padding(horizontal = 22.dp, vertical = 12.dp),
                 )

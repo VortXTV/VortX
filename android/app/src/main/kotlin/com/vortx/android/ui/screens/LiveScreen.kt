@@ -215,7 +215,7 @@ private fun ChannelTile(item: MetaItem, state: LiveTVPreferences.State, live: Li
             modifier = Modifier
                 .size(CHANNEL_TILE_SIZE.dp)
                 .clip(VortXShapes.card)
-                .background(colors.surface1)
+                .background(colors.control)
                 .border(0.5.dp, colors.hairline, VortXShapes.card),
             contentAlignment = Alignment.Center,
         ) {

@@ -110,11 +110,7 @@ struct UpdatePromptView: View {
         #else
         .frame(maxWidth: maxCardWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #if os(iOS)
         .vortxDialogSurface()
-        #else
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        #endif
         #endif
         .tint(Theme.Palette.accent)
         .onDisappear { openRequest = nil }

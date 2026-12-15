@@ -2208,7 +2208,7 @@ private fun SeasonPosterTile(
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
                         .size(20.dp)
-                        .background(Color.White, CircleShape),
+                        .background(colors.control, CircleShape),
                 )
             }
         }

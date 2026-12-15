@@ -43,7 +43,7 @@ struct CinemaQuickViewOverlay: View {
         if let presentation = presenter.presentation {
             GeometryReader { geometry in
                 ZStack {
-                    Color.black.opacity(0.58)
+                    VortXModalShield()
                         .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .onTapGesture { presenter.close() }
@@ -56,8 +56,7 @@ struct CinemaQuickViewOverlay: View {
                         .id(presentation.id)
                         .frame(width: frame.width, height: frame.height)
                         .clipShape(shape)
-                        .vortxGlass(in: shape, fillAlpha: 0.12, tone: .scrim, materialOpacity: 0.42)
-                        .shadow(color: .black.opacity(0.4), radius: 30, y: 16)
+                        .vortxGlassPanel(in: shape)
                         .accessibilityAddTraits(.isModal)
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height)
@@ -308,8 +307,7 @@ struct CinemaQuickView: View {
                 .frame(minWidth: 148, minHeight: 46)
         }
         .buttonStyle(.plain)
-        .vortxGlassTintedSurface(in: Capsule(), fillAlpha: 0.22, tintAlpha: 0.12,
-                                highlight: 0.16, tone: .scrim, contained: true, forceOpaque: requiresContrast)
+        .vortxGlassControl(in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.Palette.accent.opacity(0.72), lineWidth: 1))
         .accessibilityHint("Opens this title's playback options")
     }
@@ -322,8 +320,7 @@ struct CinemaQuickView: View {
                 .frame(minWidth: 148, minHeight: 46)
         }
         .buttonStyle(.plain)
-        .vortxGlassTintedSurface(in: Capsule(), fillAlpha: 0.16, tintAlpha: 0.03,
-                                highlight: 0.12, tone: .scrim, contained: true, forceOpaque: requiresContrast)
+        .vortxGlassControl(in: Capsule())
         .overlay(Capsule().strokeBorder(Theme.Palette.accent.opacity(0.48), lineWidth: 1))
         .accessibilityHint("Opens the full title page and its source list")
     }
@@ -341,8 +338,7 @@ struct CinemaQuickView: View {
             .frame(width: 46, height: 46)
         }
         .buttonStyle(.plain)
-        .vortxGlassTintedSurface(in: Circle(), fillAlpha: 0.16, tintAlpha: 0.03,
-                                tone: .scrim, contained: true, forceOpaque: requiresContrast)
+        .vortxGlassControl(in: Circle(), active: isWatchlisted)
         .disabled(!supportsWatchlist || watchlistAction.isRunning)
         .accessibilityLabel(watchlistAction.isRunning ? "Saving watchlist" : (isWatchlisted ? "Remove from Watchlist" : "Add to Watchlist"))
     }
@@ -393,10 +389,8 @@ struct CinemaQuickView: View {
             }
         }
         .padding(Theme.Space.md)
-        // A flat local wash protects captions when this rail scrolls over the bright side of the art.
-        // It adds no second material blur; accessibility contrast retains an opaque warm scrim.
-        .background(VortXGlass.fill(requiresContrast ? 1 : 0.72, tone: .scrim),
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .vortxGlassInk()
+        .vortxGlassPanel(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
     private func refreshWatchlist() {

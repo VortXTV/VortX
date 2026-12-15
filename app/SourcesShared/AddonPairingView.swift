@@ -84,14 +84,8 @@ struct AddonPairingView: View {
         }
         #if os(macOS)
         .frame(minWidth: 560, minHeight: 620)
-        .vortxDialogSurface()
-        #else
-        #if os(iOS)
-        .vortxDialogSurface()
-        #else
-        .background(Theme.Palette.canvas.ignoresSafeArea())
         #endif
-        #endif
+        .vortxDialogSurface()
     }
 
     /// Done reflects the batch: disabled + "Installing…" while a valid submission is still resolving /

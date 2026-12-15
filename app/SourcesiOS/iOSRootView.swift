@@ -284,6 +284,7 @@ struct iOSRootView: View {
                     items: controllerTabs.map { .init(id: $0.rawValue, title: $0.title, icon: $0.inactiveIcon) },
                     current: controllerCurrentTab.rawValue, choose: chooseControllerTab,
                     cancel: { controllerMenuOpen = false })
+                    .vortxDialogSurface()
             }
         }
         .onValueChange(of: controllerMenuAllowed) { if !$0 { controllerMenuOpen = false } }
@@ -605,9 +606,10 @@ struct iOSRootView: View {
                 Image(systemName: discover ? "safari" : "house.fill")
             }
             .font(.system(size: 14, weight: selected ? .semibold : .medium))
-            .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
+            .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+            .vortxGlassInk()
             .frame(minWidth: 44, minHeight: 44)
-            .background(selected ? Theme.Palette.accent : .clear, in: Capsule())
+            .vortxGlassActive(selected, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -788,6 +790,7 @@ struct iOSRootView: View {
             .help("Search (⌘F)")
             .popover(isPresented: $macSearchPresented) {
                 macTopBar.padding(Theme.Space.md)
+                    .vortxDialogSurface()
                     .onAppear { macSearchFocused = true }
             }
             watchPartyControl
@@ -874,12 +877,11 @@ struct iOSRootView: View {
                     .font(.system(size: 14, weight: selected ? .semibold : .medium))
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
+            .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+            .vortxGlassInk()
             .padding(.horizontal, 14)
             .frame(minHeight: 44)
-            .background {
-                Capsule().fill(selected ? Theme.Palette.accent : .clear)
-            }
+            .vortxGlassActive(selected, in: Capsule())
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -903,7 +905,6 @@ struct iOSRootView: View {
         VStack(spacing: 0) {
             if usesPhoneToolbar, launchReady, shellVisible, !playbackGate.playerActive {
                 WatchPartyBrowseStatus()
-                    .background(Theme.Palette.canvas)
             }
             customTabBar
         }
@@ -1019,7 +1020,7 @@ struct iOSRootView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .background {
-                Theme.Palette.surface1
+                Color.clear.vortxGlassStrip(edge: .top)
                     .overlay(alignment: .bottom) {
                         Rectangle().fill(Theme.Palette.hairline).frame(height: 0.5)
                     }
@@ -1060,7 +1061,7 @@ struct iOSRootView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 10)
             .background {
-                Theme.Palette.surface2
+                Color.clear.vortxGlassStrip(edge: .top)
                     .overlay(alignment: .bottom) {
                         Rectangle().fill(Theme.Palette.hairline).frame(height: 0.5)
                     }
@@ -1190,8 +1191,9 @@ struct CinemaCompactTabLabel: View {
                 .frame(height: 22)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 3)
-                .background { if selected { Capsule().fill(Theme.Palette.accent) } }
-                .foregroundStyle(selected ? Theme.Palette.onAccent : Theme.Palette.textSecondary)
+                .vortxGlassActive(selected, in: Capsule())
+                .foregroundStyle(selected ? Theme.Palette.textPrimary : Theme.Palette.textSecondary)
+            .vortxGlassInk()
                 .overlay(alignment: .topTrailing) {
                     if let downloadBadge, downloadBadge > 0 {
                         Text(downloadBadge > 9 ? "9+" : "\(downloadBadge)")
@@ -1854,7 +1856,7 @@ struct iOSHomeView: View {
                 }
             }
             #endif
-            .sheet(isPresented: $showSignIn) { iOSSignInView() }
+            .sheet(isPresented: $showSignIn) { iOSSignInView().vortxDialogSurface() }
             .sheet(isPresented: $showCustomizeHome) { HomeRailEditorView() }
             .alert("Playback unavailable", isPresented: Binding(get: { unavailableContinueWatching != nil }, set: { if !$0 { unavailableContinueWatching = nil } })) {
                 Button("OK", role: .cancel) { unavailableContinueWatching = nil }
@@ -2772,7 +2774,7 @@ struct HomeRailEditorView: View {
                 Section {
                     ForEach(prefs.arrange(defaults)) { rail in
                         railRow(rail)
-                            .listRowBackground(Theme.Palette.surface1)
+                            .listRowBackground(Color.clear.vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control)))
                             .listRowSeparator(.hidden)
                     }
                     .onMove { prefs.moveRails(fromOffsets: $0, toOffset: $1, defaults: defaults) }
@@ -2790,11 +2792,11 @@ struct HomeRailEditorView: View {
                     Button(role: .destructive) { prefs.reset() } label: {
                         Label("Reset to default", systemImage: "arrow.counterclockwise")
                     }
-                    .listRowBackground(Theme.Palette.surface1)
+                    .listRowBackground(Color.clear.vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control)))
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .vortxDialogSurface()
             #if os(iOS)
             .navigationTitle("Customize Home")
             .navigationBarTitleDisplayMode(.inline)
@@ -3215,7 +3217,7 @@ struct iOSLibraryView: View {
         }
 
         .sheet(isPresented: $showAccountRecovery) {
-            ProfileAccountRecoveryView().environmentObject(vortxSync)
+            ProfileAccountRecoveryView().environmentObject(vortxSync).vortxDialogSurface()
         }
 
         // BEGIN RANDOM PICK LIBRARY LIFECYCLE
@@ -4412,7 +4414,6 @@ struct iOSSearchView: View {
         .padding(.horizontal, Theme.Space.md)
         .padding(.vertical, Theme.Space.sm)
         .frame(maxWidth: .infinity)
-        .background(Theme.Palette.canvas)
     }
     #endif
 
@@ -4448,7 +4449,6 @@ struct iOSSearchView: View {
         .vortxGlassField(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .padding(.horizontal, Theme.Space.md)
         .padding(.vertical, Theme.Space.xs)
-        .background(Theme.Palette.canvas)
     }
 
     #endif
@@ -5954,7 +5954,7 @@ private struct iOSOpenLinkView: View {
         }
         .padding(Theme.Space.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         .onAppear { saved = SavedLinksStore.all(profileID: ProfileStore.shared.activeID) }
         // Closing the sheet mid-resolve must stop the magnet fetch, otherwise it would fire onPlay and
         // present the player after the user already backed out.
@@ -7179,7 +7179,7 @@ private struct CinemaPosterCardBody: View {
                             // tvOS twin (SharedUI) reaches the same place via `opaqueTVFill`, which is pinned
                             // to `.scrim`; iOS renders the real glass, so it has to say so explicitly.
                             .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat,
-                                        tone: .scrim)
+                                        tone: .scrim, role: .badge)
                             .padding(5)
                         }
                     }
@@ -7194,7 +7194,7 @@ private struct CinemaPosterCardBody: View {
                                 // glass-Browse: same on-poster badge alpha as the rating badge above, and
                                 // `.scrim` for the same reason: white timecode laid straight on poster art.
                                 .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat,
-                                            tone: .scrim)
+                                            tone: .scrim, role: .badge)
                                 .padding(5)
                                 // Lift clear of the 4pt progress stripe pinned to the very bottom.
                                 .padding(.bottom, 4)

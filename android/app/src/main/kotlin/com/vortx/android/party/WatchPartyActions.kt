@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Group
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -35,7 +34,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.MetaDetail
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.Playback
 import kotlinx.coroutines.delay
@@ -72,7 +73,7 @@ internal fun WatchPartyDetailActions(room: WatchPartyRoom?, vm: DetailViewModel,
             if (showEntry) WatchPartyButton(session, compact = true, open = room::open)
             if (state.phase == WatchPartyClientSession.UiState.Phase.CONNECTED && state.leader && target != null) {
                 val selected = presence.mediaId == target.mediaId && presence.stage == PartyStage.SELECTING
-                Button(onClick = {
+                GlassButton(onClick = {
                     if (vm.isRouteAdmissionCurrent() && vm.selectedEpisodeId.value == selectedEpisode &&
                         session.chooseForParty(target)) choose()
                 }, enabled = choosing && !selected) {
@@ -145,13 +146,13 @@ internal fun WatchPartyDetailActions(room: WatchPartyRoom?, vm: DetailViewModel,
             val bounds = coordinates.boundsInWindow()
             visible = coordinates.isAttached && coordinates.size.width > 1 && coordinates.size.height > 1 &&
                 bounds.width >= coordinates.size.width - 1 && bounds.height >= coordinates.size.height - 1
-        }) {
+        }, colors = glassButtonColors()) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("Choose another source")
                 if (seconds > 0) Text("Matching source starts in $seconds s")
             }
         }
-        if (candidate != null) Button(onClick = { start(false) }) { Text("Play matching source") }
+        if (candidate != null) GlassButton(onClick = { start(false) }) { Text("Play matching source") }
     }
 }
 
@@ -169,7 +170,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.WatchPartyWaiting(
         PartyStage.SELECTING -> "Host is choosing a source"
         PartyStage.WATCHING -> if (presence.mediaId == localTitle) return else "Host started another title"
     }
-    Button(onClick = open, modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)) {
+    GlassButton(onClick = open, modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)) {
         Text("$label · View party")
     }
 }

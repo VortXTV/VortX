@@ -2386,7 +2386,7 @@ struct iOSDetailView: View {
             case .success(let img): img.resizable().aspectRatio(contentMode: .fill)
             default:
                 ZStack {
-                    Theme.Palette.surface2
+                    Color.clear.vortxGlassListRow(in: Circle())
                     Text(member.name.split(separator: " ").prefix(2).compactMap { $0.first.map(String.init) }.joined())
                         .font(Theme.Typography.label.weight(.semibold))
                         .foregroundStyle(Theme.Palette.textTertiary)

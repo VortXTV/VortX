@@ -1,8 +1,6 @@
 package com.vortx.android.ui.components
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -27,15 +25,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.vortx.android.ui.theme.VortXMotion
-import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassChip
 
 /// The single secondary control for the whole app (DESIGN-SYSTEM.md §3 "Chip"): Quality, Sources,
 /// Trailer, Save, Share, season, filters, type switch, nav links all render through this ONE
 /// component, so "selected" never means two different things on two different screens.
-/// - idle: surface2 fill, secondary text.
-/// - [selected]: accentSoft fill + accentBright text + inset 1px accent ring.
+/// The idle and selected controls share a tint. [selected] adds an accent ring and bright label.
 /// [accent]/[accentText] let a destructive chip (e.g. "Remove") override the ring/text color while
 /// keeping the same shape and fill logic — still never a second visual language.
 ///
@@ -74,13 +70,7 @@ fun Chip(
     Row(
         modifier = modifier
             .scale(scale)
-            // Glass chip base: idle = warm glass pill, selected = glass pill + ember tint. The 1px accent
-            // ring below stays as the selected affordance (part of the VortX selection language), riding on
-            // top of the glass.
             .vortxGlassChip(selected = selected, tint = accent)
-            .then(
-                if (selected) Modifier.border(BorderStroke(1.dp, accent), VortXShapes.chip) else Modifier,
-            )
             .then(
                 if (onLongClick != null) {
                     Modifier.combinedClickable(

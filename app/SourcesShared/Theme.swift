@@ -18,9 +18,7 @@ enum Theme {
         @MainActor static var surface2: Color { ThemeManager.shared.surface2 } // chips, controls
         @MainActor static var surface3: Color { ThemeManager.shared.surface3 } // hover / selected fill
         @MainActor static var hairline: Color { ThemeManager.shared.hairline } // dividers only
-        /// The translucent glass LIFT tone (see `ThemeManager.glassVeil`). Exposed here so the glass reads it
-        /// through the same `Theme.Palette` door as the surfaces it is an elevation step of.
-        @MainActor static var glassVeil: Color { ThemeManager.shared.glassVeil }
+
         static let textPrimary   = rgb(0.965, 0.945, 0.914) // #F6F1E9
         static let textSecondary = rgb(0.737, 0.694, 0.631) // #BCB1A1
         static let textTertiary  = rgb(0.620, 0.580, 0.520) // #9E9485, raised from #8C8273 so 10-11pt text clears 4.5:1 on the warm canvas across all 8 accents
@@ -261,13 +259,10 @@ private struct PrimaryActionContent: View {
             VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
         let label = configuration.label
             .font(font ?? Theme.Typography.label)
-            .foregroundStyle(Theme.Palette.onAccent)
+            .foregroundStyle(deviceTier == .solid ? Theme.Palette.onAccent : .white)
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.md)
-            // Prominent ember GLASS (was a solid accent fill): translucent + Liquid-Glass on OS 26, still
-            // ember-forward, still AA-legible (onAccent on a near-opaque accent tint). The focus brighten
-            // flows through the tint (accentBright on focus); the scale below is kept, and the glow only
-            // where VortX owns the shadow.
+            // The transparent primary face takes its accent on the rim.
             .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous),
                                  tint: active ? Theme.Palette.accentBright : Theme.Palette.accent)
             .overlay {
@@ -450,12 +445,10 @@ struct HeroPlayButtonStyle: ButtonStyle {
                 VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
             let label = configuration.label
                 .font(Theme.Typography.cardTitle.weight(.bold))
-                .foregroundStyle(Theme.Palette.onAccent)
+                .foregroundStyle(deviceTier == .solid ? Theme.Palette.onAccent : .white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Theme.Space.md)
-                // Prominent ember GLASS hero CTA (was a solid accent fill): translucent + Liquid-Glass on
-                // OS 26, still ember-forward and AA-legible; the focus brighten flows through the tint, and
-                // the press scale below is kept, and the resting / hover glow only where VortX owns the shadow.
+                // Preserve label contrast independently of the selected profile accent.
                 .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous),
                                      tint: glassTint)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
@@ -509,7 +502,7 @@ struct GlassEligibility: DynamicProperty {
         _ = performanceChoice
         #endif
         return !reduceTransparency && contrast != .increased
-            && VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto)
+            && VisualEffects.glass(stored: glassChoice, reduced: false)
     }
 }
 
@@ -541,12 +534,7 @@ struct GlassDeviceTier: DynamicProperty {
     var increaseContrast: Bool { contrast == .increased }
 }
 
-/// Apple's Liquid Glass belongs on CHROME that floats OVER content: the player transport buttons, the hero
-/// back / overflow discs, floating pills and cards. It never goes on scrolling content, poster art, or an
-/// opaque background. The tier gate decides: Liquid applies the system glass to the content; Frost keeps
-/// the caller's own material fallback (already shaped); Tint is the warm scrim without any blur; Solid
-/// (Effects Off, Reduce Transparency, Increase Contrast, reduced Auto) is an opaque surface1 with no
-/// glass created.
+/// Frost and Tint share a neutral fill. The accessibility fallback stays solid.
 struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
     let shape: GlassShape
     let interactive: Bool
@@ -558,25 +546,20 @@ struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         switch min(deviceTier, VortXGlassGate.roleCap(.chrome)) {
         case .liquid: liquidLayer(content)
-        case .frost: content.background { fallback }
-        case .tint: content.background { tintLayer }
+        case .frost, .tint: content.vortxGlassInk().background { tintLayer }
         case .solid: content.background { solidLayer }
         }
     }
 
-    /// The shared system glass, tinted with the scrim at the floor for the chrome's ink (r2 C10): an
-    /// untinted glass over a bright frame leaves a label at about 1.3:1. The helper keeps the plain variant
-    /// on tvOS (driven by the remote) and macOS (pointer tracking ran a per-frame main-thread update).
     private func liquidLayer(_ content: Content) -> some View {
-        VortXGlass.liquidGlass(content, in: shape,
-                               glassTint: VortXGlass.fill(VortXGlass.liquidTintAlpha(0, ink: ink), tone: .scrim),
-                               interactive: interactive)
+        VortXGlass.liquidGlass(content.vortxGlassInk(), in: shape, interactive: interactive)
+            .overlay { shape.stroke(VortXGlass.highlight(0.18), lineWidth: 1).allowsHitTesting(false) }
+            .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
     }
 
-    /// Constrained devices with Glass On: the chrome's scrim without a live blur, at no less than the T1
-    /// alpha for its ink.
     private var tintLayer: some View {
-        shape.fill(VortXGlass.fill(max(VortXGlass.discFillAlpha, VortXGlass.tintAlphaFloor(ink)), tone: .scrim))
+        shape.fill(VortXGlass.fill())
+            .overlay { shape.stroke(VortXGlass.highlight(0.18), lineWidth: 1) }
     }
 
     private var solidLayer: some View { shape.fill(Theme.Palette.surface1) }

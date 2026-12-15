@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.sync.PickerAccountSnapshot
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.tv.TvProfileButton
 import com.vortx.android.ui.viewmodel.ProfilePickerToolsViewModel
 
@@ -270,7 +271,7 @@ internal fun ProfilePickerToolsSurface(
                 Modifier.focusRequester(firstFocus).testTag("picker-tools-back"), onClick = onBack)
             if (showFeedback) {
                 Surface(Modifier.widthIn(max = 680.dp).fillMaxWidth().bringIntoViewRequester(feedback),
-                    color = colors.surface2, contentColor = colors.textPrimary, shape = VortXTheme.shapes.control) {
+                    color = colors.control, contentColor = colors.textPrimary, shape = VortXTheme.shapes.control) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         state.restoreStatus?.let { status ->
                             Text(status.message, style = VortXTheme.type.body,
@@ -445,10 +446,11 @@ internal fun PickerToolsButton(label: String, isTv: Boolean, enabled: Boolean, m
     } else if (primary) {
         val colors = VortXTheme.colors
         Button(enabled = enabled, modifier = modifier, onClick = onClick,
-            colors = ButtonDefaults.buttonColors(containerColor = colors.surface3, contentColor = colors.textPrimary)) {
+            colors = ButtonDefaults.buttonColors(containerColor = colors.control, contentColor = colors.textPrimary,
+                disabledContainerColor = colors.control)) {
             Text(label)
         }
-    } else OutlinedButton(enabled = enabled, modifier = modifier, onClick = onClick) { Text(label) }
+    } else OutlinedButton(enabled = enabled, modifier = modifier, onClick = onClick, colors = glassButtonColors()) { Text(label) }
 }
 private fun pickerActivity(context: Context): Activity? {
     var next = context

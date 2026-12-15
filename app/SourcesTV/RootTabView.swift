@@ -1056,10 +1056,11 @@ struct RootTabView: View {
         let normalInk = tier == .liquid ? UIColor.white : UIColor(Theme.Palette.textSecondary)
         item.normal.titleTextAttributes = [.foregroundColor: normalInk]
         item.normal.iconColor = normalInk
-        item.selected.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
-        item.selected.iconColor = UIColor(Theme.Palette.onAccent)
-        item.focused.titleTextAttributes = [.foregroundColor: UIColor(Theme.Palette.onAccent)]
-        item.focused.iconColor = UIColor(Theme.Palette.onAccent)
+        let selectedInk = tier == .solid ? UIColor(Theme.Palette.onAccent) : .white
+        item.selected.titleTextAttributes = [.foregroundColor: selectedInk]
+        item.selected.iconColor = selectedInk
+        item.focused.titleTextAttributes = [.foregroundColor: selectedInk]
+        item.focused.iconColor = selectedInk
         let appearance = UITabBarAppearance()
         // tvOS 26 draws glass underneath UITabBarAppearance. Even the default UIKit
         // background adds a second dark material over the floating tab bar.
@@ -1068,17 +1069,15 @@ struct RootTabView: View {
             appearance.backgroundColor = nil
             appearance.backgroundEffect = nil
             appearance.backgroundImage = nil
-        case .frost:
-            appearance.configureWithDefaultBackground()
-            appearance.backgroundEffect = UIBlurEffect(style: .dark)
-        case .tint:
+        case .frost, .tint:
             appearance.configureWithTransparentBackground()
             appearance.backgroundColor = UIColor(VortXGlass.fill(VortXGlass.tintAlphaText, tone: .scrim))
         case .solid:
             appearance.configureWithOpaqueBackground()
             appearance.backgroundColor = UIColor(Theme.Palette.surface1)
         }
-        appearance.selectionIndicatorTintColor = UIColor(Theme.Palette.accent)
+        let active = UIColor(Theme.Palette.accent)
+        appearance.selectionIndicatorTintColor = tier == .solid ? active : active.withAlphaComponent(VortXGlass.normalTint)
         appearance.inlineLayoutAppearance = item
         appearance.stackedLayoutAppearance = item
         appearance.compactInlineLayoutAppearance = item

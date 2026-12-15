@@ -74,7 +74,7 @@ struct TrailerEmbedCover: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(12)
-                    .background(.black.opacity(0.55), in: Circle())
+                    .vortxGlassDisc(in: Circle())
             }
             .buttonStyle(.plain)
             .padding(Theme.Space.md)

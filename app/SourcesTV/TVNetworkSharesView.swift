@@ -52,7 +52,7 @@ struct TVNetworkSharesView: View {
             .padding(.vertical, Theme.Space.lg)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
-        .sheet(isPresented: $adding) { TVAddNetworkShareView() }
+        .sheet(isPresented: $adding) { TVAddNetworkShareView().vortxDialogSurface() }
         .sheet(item: $nextcloud) { NextcloudTVView(viewer: $0) }
         .confirmationDialog("Remove this share?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible) {

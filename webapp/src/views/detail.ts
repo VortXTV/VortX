@@ -2197,8 +2197,7 @@ function holdSources(owner: DetailState, unresolved = false): void {
     // visible above the active player without covering its controls.
     const note = document.createElement("p");
     note.setAttribute("role", "status");
-    Object.assign(note.style, { position: "absolute", zIndex: "3", bottom: "7rem", left: "0", right: "0",
-      textAlign: "center", pointerEvents: "none", background: "rgba(0,0,0,.75)" });
+    note.className = "pl-source-note";
     note.textContent = "This torrent does not identify a playable file. Go back and choose another source.";
     player.appendChild(note);
     setTimeout(() => note.remove(), 5000);

@@ -143,10 +143,11 @@ fun TvPosterCard(
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             shape = ClickableSurfaceDefaults.shape(shape = cardShape),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = colors.surface2,
+                containerColor = colors.control,
                 contentColor = colors.textPrimary,
-                focusedContainerColor = colors.surface2,
+                focusedContainerColor = colors.control,
                 focusedContentColor = colors.textPrimary,
+                disabledContainerColor = colors.control,
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = TvDimens.focusScale),
             border = ClickableSurfaceDefaults.border(
@@ -231,10 +232,11 @@ fun TvSourceRow(
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(
@@ -278,7 +280,7 @@ fun TvSourceRow(
 }
 
 /// The primary Watch/Resume call-to-action on the TV Detail page: a focusable accent pill that runs
-/// [DetailViewModel.playBest]. Focus brightens the fill to accentBright and scales it up.
+/// [DetailViewModel.playBest]. Focus brightens the outline and scales it up.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 fun TvPlayButton(
@@ -296,10 +298,15 @@ fun TvPlayButton(
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.accent,
-            contentColor = colors.onAccent,
-            focusedContainerColor = colors.accentBright,
-            focusedContentColor = colors.onAccent,
+            containerColor = colors.control,
+            contentColor = colors.textPrimary,
+            focusedContainerColor = colors.control,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
+        ),
+        border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, colors.accentBright), shape = VortXShapes.pill),
+            focusedBorder = Border(BorderStroke(3.dp, Color.White), shape = VortXShapes.pill),
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
     ) {
@@ -307,11 +314,11 @@ fun TvPlayButton(
             modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(imageVector = VortXIcons.playFill, contentDescription = null, tint = colors.onAccent)
+            Icon(imageVector = VortXIcons.playFill, contentDescription = null, tint = colors.textPrimary)
             Spacer(Modifier.width(10.dp))
             Text(
                 text = label,
-                style = VortXTheme.type.body.copy(color = colors.onAccent, fontWeight = FontWeight.SemiBold),
+                style = VortXTheme.type.body.copy(color = colors.textPrimary, fontWeight = FontWeight.SemiBold),
             )
         }
     }
@@ -387,8 +394,8 @@ fun TvError(message: String, onRetry: () -> Unit, modifier: Modifier = Modifier)
 
 /// One focusable filter/recent chip for the TV browse surfaces (Discover type/catalog/genre pivots,
 /// Library type/sort pivots, Search recents). Same tv `Surface` focus model as the poster/source tiles
-/// (accent ring + D-pad-center click), pill-shaped. A selected chip fills accent so the current pivot
-/// reads from the couch; focus brightens it. This is the 10-foot analogue of the phone
+/// (accent ring + D-pad-center click), pill-shaped. An accent rim marks the selection so the current pivot
+/// reads from the couch. Focus thickens the outline. This is the 10-foot analogue of the phone
 /// [com.vortx.android.ui.components.Chip], driven by the SAME option data.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -413,13 +420,16 @@ fun TvFilterChip(
         },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.pill),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = if (selected) colors.accent else colors.surface2,
-            contentColor = if (selected) colors.onAccent else colors.textSecondary,
-            focusedContainerColor = if (selected) colors.accentBright else colors.surface3,
-            focusedContentColor = if (selected) colors.onAccent else colors.textPrimary,
+            containerColor = colors.control,
+            contentColor = if (selected) colors.accentBright else colors.textSecondary,
+            focusedContainerColor = colors.control,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.05f),
         border = ClickableSurfaceDefaults.border(
+            border = Border(BorderStroke(1.dp, if (selected) colors.accentBright else Color.Transparent),
+                shape = VortXShapes.pill),
             focusedBorder = Border(
                 border = BorderStroke(2.dp, colors.accentBright),
                 shape = VortXShapes.pill,

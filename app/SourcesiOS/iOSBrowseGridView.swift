@@ -772,7 +772,7 @@ struct iOSReorderServicesView: View {
             Section {
                 ForEach(model.providers) { provider in
                     serviceRow(provider)
-                        .listRowBackground(Theme.Palette.surface1)
+                        .listRowBackground(Color.clear.vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control)))
                         .listRowSeparator(.hidden)
                 }
                 .onMove(perform: move)
@@ -793,7 +793,7 @@ struct iOSReorderServicesView: View {
                 if addable.isEmpty {
                     Text(loadingAll ? "Loading services..." : "No more services to add.")
                         .foregroundStyle(Theme.Palette.textSecondary)
-                        .listRowBackground(Theme.Palette.surface1)
+                        .listRowBackground(Color.clear.vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control)))
                 } else {
                     ForEach(addable) { provider in
                         HStack(spacing: Theme.Space.md) {
@@ -805,7 +805,7 @@ struct iOSReorderServicesView: View {
                             }
                             .buttonStyle(.borderless)   // stays tappable while the list is in edit mode
                         }
-                        .listRowBackground(Theme.Palette.surface1)
+                        .listRowBackground(Color.clear.vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.control)))
                         .listRowSeparator(.hidden)
                     }
                 }

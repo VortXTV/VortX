@@ -231,7 +231,7 @@ struct LibraryView: View {
         }
 
         .sheet(isPresented: $showAccountRecovery) {
-            ProfileAccountRecoveryView().environmentObject(vortxSync)
+            ProfileAccountRecoveryView().environmentObject(vortxSync).vortxDialogSurface()
         }
 
         // BEGIN RANDOM PICK LIBRARY LIFECYCLE

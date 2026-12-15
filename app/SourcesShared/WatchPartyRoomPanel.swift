@@ -1258,6 +1258,8 @@ struct WatchPartyRoomPanel: View {
             if !model.isPairingChatPhone, model.connected, let chat = model.visibleChat, model.isAvailable || chat.mode != .off {
                 Divider()
                 WatchPartyChatSection(model: model, chat: chat)
+                    .padding(chat.mode == .on ? 12 : 0)
+                    .vortxPartyChatPanel(active: chat.mode == .on)
                     .id(chat.ticket)
                     .privacySensitive()
             }
@@ -1592,14 +1594,11 @@ private struct TVPartyButtonStyle: ButtonStyle {
             configuration.label
                 .font(Theme.Typography.cardTitle)
                 .multilineTextAlignment(.center)
-                .foregroundStyle(focused ? (destructive ? Color.white : Theme.Palette.onAccent) : Theme.Palette.textPrimary)
+                .foregroundStyle(Theme.Palette.textPrimary)
                 .padding(.horizontal, 20)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, minHeight: 60)
-                .background {
-                    if focused { shape.fill(tint) }
-                    else { Color.clear.vortxGlassControl(in: shape) }
-                }
+                .vortxGlassControl(in: shape)
                 .overlay(shape.strokeBorder(focused ? tint : .clear, lineWidth: 3).padding(-4))
                 .opacity(!enabled ? 0.5 : configuration.isPressed ? 0.75 : 1)
                 .contentShape(shape)
@@ -1658,7 +1657,12 @@ private struct WatchPartyPhoneSetup: View {
         .task {
             guard model.chatPhone === phone else { return }
             if let url = phone.url {
-                guard let result = QRCodeImage.make(url.absoluteString) else { model.cancelChatPhone(); return }
+                // Only the displayed QR carries this colour. It stays in the local fragment.
+                let colour = SourceBadgeColours.resolved(Theme.Palette.accent).dropFirst()
+                guard let result = QRCodeImage.make(url.absoluteString + "&accent=" + colour) else {
+                    model.cancelChatPhone()
+                    return
+                }
                 image = result
             }
             focusChat = phone.state == .confirming
@@ -1690,7 +1694,7 @@ struct WatchPartyPlayerChat: View {
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 #endif
-                .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .vortxPartyChatPanel()
                 .accessibilityIdentifier("watch-party.chat.sidebar")
         }
     }
@@ -1747,6 +1751,7 @@ private struct WatchPartyChatSection: View {
                         Text("Party chat").font(PartyPanelStyle.heading).fixedSize()
                         Text("Chat").font(PartyPanelStyle.heading).lineLimit(1).minimumScaleFactor(0.7)
                     }
+                    .vortxGlassInk()
                     .accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 0)
                     if chat.canWrite && !editingName {
@@ -1991,7 +1996,7 @@ private struct WatchPartyChatSection: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(hideChat == nil ? 14 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.Palette.textPrimary.opacity(hideChat == nil ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 16))
+            .vortxGlassInk()
             .overlay {
                 if focusedMessage == line.id {
                     RoundedRectangle(cornerRadius: 16).strokeBorder(Theme.Palette.accent, lineWidth: 3)

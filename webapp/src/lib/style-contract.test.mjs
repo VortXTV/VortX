@@ -46,7 +46,7 @@ test('chip base styling has one shared owner instead of a discarded duplicate', 
   assert.equal([...css.matchAll(/(?:^|\})\s*\.chip\s*\{/g)].length, 0,
     'A standalone chip base duplicates the later design-system definition');
   for (const declaration of ['display: inline-flex', 'gap: 0.45rem',
-    'padding: 0.62rem 1rem', 'background: var(--surface-2)', 'color: var(--text)']) {
+    'padding: 0.62rem 1rem', 'background: var(--glass-fill)', 'color: var(--text)']) {
     assert.ok(shared.includes(declaration), `Missing chip contract: ${declaration}`);
   }
 });
@@ -56,7 +56,7 @@ test('disabled chips override selected, hover and press affordances together', (
   const disabled = /\.btn-chip:disabled,\s*\.chip:disabled\s*\{([^}]+)\}/.exec(css);
   assert.ok(selected >= 0 && disabled, 'Retain selected and shared disabled states');
   assert.ok(disabled.index > selected, 'Disabled styling must follow selected styling');
-  for (const declaration of ['background: var(--surface-2)', 'color: var(--muted)',
+  for (const declaration of ['background: var(--glass-fill)', 'color: var(--muted)',
     'box-shadow: none', 'cursor: default', 'transform: none']) {
     assert.ok(disabled[1].includes(declaration), `Missing disabled contract: ${declaration}`);
   }

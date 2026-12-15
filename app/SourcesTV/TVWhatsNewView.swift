@@ -100,8 +100,7 @@ private struct ChangelogSectionCard: View {
         }
         .padding(Theme.Space.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(focused ? Theme.Palette.surface2 : Theme.Palette.surface1,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+        .vortxGlassRow(focused: focused)
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .strokeBorder(Theme.Palette.accent, lineWidth: focused ? 3 : 0)

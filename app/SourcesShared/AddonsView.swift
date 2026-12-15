@@ -378,9 +378,9 @@ struct AddonsView: View {
             }
             .sheet(isPresented: $showPairing) { AddonPairingView() }
             #if os(tvOS)
-            .fullScreenCover(isPresented: $showSignIn) { LoginView(account: account) }
+            .fullScreenCover(isPresented: $showSignIn) { LoginView(account: account).vortxDialogSurface() }
             #else
-            .sheet(isPresented: $showSignIn) { iOSSignInView() }
+            .sheet(isPresented: $showSignIn) { iOSSignInView().vortxDialogSurface() }
             #endif
             .confirmationDialog("Add-on already installed", isPresented: $showUpdateConfirm, titleVisibility: .visible) {
                 Button("Update") { runInstall(replacingExisting: true) }
@@ -985,11 +985,7 @@ private struct ConfigureAddonView: View {
         .vortxDialogSurface()
         #else
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #if os(iOS)
         .vortxDialogSurface()
-        #else
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        #endif
         #endif
     }
 
@@ -1069,11 +1065,7 @@ private struct EditAddonURLView: View {
         .vortxDialogSurface()
         #else
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #if os(iOS)
         .vortxDialogSurface()
-        #else
-        .background(Theme.Palette.canvas.ignoresSafeArea())
-        #endif
         #endif
     }
 

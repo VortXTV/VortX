@@ -1367,9 +1367,7 @@ struct TVPlayerView: View {
                     .padding(.vertical, Theme.Space.md)
                     .frame(maxWidth: 900)
                     // Floating engine note over the video: Liquid Glass on tvOS 26, the frosted material below.
-                    .glassChrome(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)) {
-                        RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).fill(.ultraThinMaterial)
-                    }
+                    .vortxGlassToast(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .padding(.top, Theme.Space.xl)
                     .transition(.opacity)
@@ -1636,7 +1634,7 @@ struct TVPlayerView: View {
 
     var body: some View {
         playerSceneWithSessionObservers
-        .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0) }
+        .sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0).vortxDialogSurface() }
         // The timing notice and the ear bar: over the top of the picture, outside every panel. The notice is
         // never focusable (design 5.10); the remote reaches the bar through handlePress (design S3).
         .overlay(alignment: .top) {
@@ -4087,26 +4085,18 @@ struct TVPlayerView: View {
         let d: CGFloat = big ? 92 : 64
         return Image(systemName: icon)
             .font(.system(size: big ? 38 : 26, weight: .semibold))
-            .foregroundStyle(sel
-                ? (Theme.Palette.playerGlassUsesCrimson ? Color.white : Theme.Palette.canvas)
-                : Theme.Palette.textPrimary)
+            .foregroundStyle(.white)
+            .vortxGlassInk()
             .frame(width: d, height: d)
             .background { ctrlButtonBackground(sel) }
             .scaleEffect(accessibilityReduceMotion ? 1.0 : (sel ? 1.12 : 1.0))
             .animation(accessibilityReduceMotion ? nil : .easeOut(duration: 0.18), value: sel)
     }
 
-    /// The SELECTED (remote-focused) button keeps the solid accent fill: that bold ember disc IS the
-    /// 10-foot focus indicator and must stay legible from the couch, so it is deliberately not softened.
-    /// The RESTING discs wear the shared VortX glass (mockup transport discs), which renders warm glass on
-    /// older tvOS and upgrades to Apple Liquid Glass on tvOS 26, matching the nav chrome. Background only:
-    /// the remote-driven `selected` focus state and navigation are untouched.
     @ViewBuilder private func ctrlButtonBackground(_ selected: Bool) -> some View {
-        if selected {
-            Circle().fill(Theme.Palette.playerGlassAccent)
-        } else {
-            Circle().fill(.clear).vortxGlass(in: Circle(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .disc)
-        }
+        Color.clear
+            .vortxGlass(in: Circle(), fillAlpha: VortXGlass.discFillAlpha, shadow: .disc, role: .chrome)
+            .vortxGlassActive(selected, tint: Theme.Palette.playerGlassAccent, in: Circle())
     }
 
     // MARK: - Options panel (audio / subtitles / episodes), driven by optionRow
@@ -6228,23 +6218,23 @@ struct TVPlayerView: View {
                                     HStack {
                                         if let badges = row.sourceBadges, badges.palette != nil {
                                             badges.line
-                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.textPrimary)
                                                 .environment(\.sourceBadgeHighlighted, i == optionRow)
                                         } else {
                                             Text(row.label).lineLimit(1)
-                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.textPrimary)
                                         }
                                         Spacer()
                                         if row.isSelected {
                                             Image(systemName: "checkmark")
-                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.accent)
+                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.accent)
                                         } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
                                             Text(row.detail)
-                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas.opacity(0.85) : Theme.Palette.textSecondary)
+                                                .foregroundStyle(i == optionRow ? .white : Theme.Palette.textSecondary)
                                         }
                                     }
                                     .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
-                                    .background(i == optionRow ? Theme.Palette.accent : Color.clear)
+                                    .vortxGlassActive(i == optionRow, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                                     .opacity(row.isEnabled ? 1 : 0.55)
                                     .id(i)
@@ -11351,14 +11341,12 @@ struct TVPlayerView: View {
             Text(title).lineLimit(1)
         }
         .font(.headline.weight(.semibold))
-        .foregroundStyle(highlighted ? Theme.Palette.onAccent : Theme.Palette.textPrimary)
+        .foregroundStyle(highlighted ? .white : Theme.Palette.textPrimary)
         .padding(.horizontal, horizontalPadding).padding(.vertical, verticalPadding)
         // Highlighted (Play Now / focused) stays a prominent solid-ember pill for 10-foot legibility;
         // the idle pill (Watch Credits) rides the warm glass. The opaque accent layer sits above the
         // glass so, when highlighted, it reads as solid ember rather than tinted glass.
-        .background { if highlighted { Capsule().fill(Theme.Palette.accent) } }
-        .vortxGlass(in: Capsule(), fillAlpha: VortXGlass.pillFillAlpha, shadow: .flat)
-        .overlay(Capsule().stroke(Theme.Palette.canvas, lineWidth: highlighted ? 3 : 0))
+        .vortxGlassControl(in: Capsule(), active: highlighted)
         .scaleEffect(accessibilityReduceMotion ? 1.0 : (highlighted ? 1.06 : 1.0))
         .fixedSize(horizontal: true, vertical: false)
     }
@@ -14728,7 +14716,8 @@ struct TVPlayerView: View {
             .foregroundStyle(Theme.Palette.textPrimary)
             .padding(.horizontal, 18)
             .frame(height: 54)
-            .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .vortxGlassInk()
+            .vortxGlassToast(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Theme.Palette.textPrimary.opacity(0.18), lineWidth: 1))
     }
@@ -14745,7 +14734,8 @@ struct TVPlayerView: View {
                 .foregroundStyle(Theme.Palette.textPrimary)
         }
         .padding(6)
-        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .vortxGlassInk()
+        .vortxGlassToast(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
             .stroke(Theme.Palette.textPrimary.opacity(0.18), lineWidth: 1))
         .shadow(color: .black.opacity(0.45), radius: 12, y: 6)
@@ -14931,10 +14921,10 @@ struct TVPlayerView: View {
 
     /// "Still watching?" modal: a dimming scrim plus a centered warm-glass card with Continue / Stop. Raised
     /// after a long unattended stretch so a stream does not play all night; the two pills mirror the Up Next
-    /// band's focus styling (highlighted = solid ember). Left/Right move focus, Select activates.
+    /// band's focus styling (highlighted with an accent rim). Left/Right move focus, Select activates.
     private var stillWatchingOverlay: some View {
         ZStack {
-            Color.black.opacity(0.6).ignoresSafeArea()
+            VortXModalShield().ignoresSafeArea()
             VStack(spacing: Theme.Space.md) {
                 Text("Still watching?")
                     .font(.title.weight(.bold)).foregroundStyle(Theme.Palette.textPrimary)
@@ -15985,13 +15975,9 @@ private struct TVPlayerTimeLabel: View {
                 // The selected label wears the same solid accent pill as a selected transport disc, the 10-foot
                 // focus mark; at rest it keeps the time label protection over bright pictures.
                 Text(label.text).font(.callout.monospacedDigit())
-                    .foregroundStyle(focused
-                        ? (Theme.Palette.playerGlassUsesCrimson ? Color.white : Theme.Palette.canvas)
-                        : Color.white)
+                    .foregroundStyle(.white)
                     .padding(.horizontal, focused ? 14 : 0).padding(.vertical, focused ? 4 : 0)
-                    .background {
-                        if focused { Capsule().fill(Theme.Palette.playerGlassAccent) }
-                    }
+                    .vortxGlassActive(focused, tint: Theme.Palette.playerGlassAccent, in: Capsule())
                     .vortxPlayerTimeLabelProtection()
                     .scaleEffect(reduceMotion || !focused ? 1 : 1.08, anchor: .trailing)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: focused)

@@ -71,6 +71,7 @@ import com.vortx.android.player.warm.SourceWarmer
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.posterMenuFor
 import com.vortx.android.ui.prefs.PosterStylePreferences
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.HomeViewModel
 import kotlinx.coroutines.delay
@@ -470,7 +471,7 @@ private fun TvCatalogRow(
         TvCatalogHeader(catalog, onSeeAll = { onBrowseCatalog(catalog, seeAllFocus) }, seeAllFocus = seeAllFocus)
         catalog.statusMessage?.let { Text(it, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = TvDimens.edge)) }
         if (onEndReached != null && showEmptyCatalogContinuation(catalog)) {
-            androidx.compose.material3.Button(onClick = onEndReached, modifier = Modifier.padding(horizontal = TvDimens.edge)) {
+            GlassButton(onClick = onEndReached, modifier = Modifier.padding(horizontal = TvDimens.edge)) {
                 Text("Continue catalog")
             }
         }
@@ -599,7 +600,7 @@ private fun TvCatalogWall(
                         val seeAllFocus = remember(catalog.id) { FocusRequester() }
                         TvCatalogHeader(catalog, edgePadding = false, onSeeAll = { onBrowseCatalog(catalog, seeAllFocus) }, seeAllFocus = seeAllFocus)
                         if (showEmptyCatalogContinuation(catalog)) {
-                            androidx.compose.material3.Button(onClick = { onLoadRowPage(catalog) }) { Text("Continue catalog") }
+                            GlassButton(onClick = { onLoadRowPage(catalog) }) { Text("Continue catalog") }
                         }
                     }
                     val visibleItems = tvHomeItems(catalog.items)

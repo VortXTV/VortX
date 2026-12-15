@@ -55,7 +55,7 @@ internal class ProfilePalette private constructor(val colors: VortXColors, val e
             fun color(hex: String) = Color(0xff000000L or hex.drop(1).toLong(16))
             val ink = rgb(ThemeFile.INKS.getValue("inkDark"))
             val text = rgb(ThemeFile.INKS.getValue("textTertiary"))
-            // Android uses tertiary labels on all panels and one ink on both Material button fills.
+            // Tertiary labels must remain readable on every panel and dark ink on solid accent swatches.
             fun readable(first: ThemeFileRgb, second: ThemeFileRgb) =
                 ThemeFileColor.contrast(first, second) >= ThemeFile.TEXT_CONTRAST_FLOOR
             fun adjust(field: String, hex: String, lighter: Boolean, passes: (ThemeFileRgb) -> Boolean): String {
@@ -67,25 +67,18 @@ internal class ProfilePalette private constructor(val colors: VortXColors, val e
             val highlight = adjust("surface3", c.surface3, false) { readable(it, text) }
             val defaults = vortxColors(VortXAccents.default, oled = true)
             val surfaces = listOf(color(c.canvas), color(c.surface1), color(panel), color(highlight))
-            val sheen = Color.White.copy(alpha = VortXGlass.sheenTopAlpha)
-            val chipBases = surfaces.flatMap { surface ->
-                val glass = VortXGlass.fill(VortXGlass.pillFillAlpha).compositeOver(surface)
-                listOf(surface, glass, sheen.compositeOver(glass))
-            }
             fun channels(value: Color) = ThemeFileRgb((255 * value.red).roundToInt(),
                 (255 * value.green).roundToInt(), (255 * value.blue).roundToInt())
             fun backgrounds(tint: Color): List<ThemeFileRgb> {
                 val soft = tint.copy(alpha = defaults.accentSoft.alpha)
-                val selected = tint.copy(alpha = VortXGlass.chipSelectedAlpha)
+                val selected = VortXGlass.fill(tint, VortXGlass.chipSelectedAlpha)
                 return listOf(ink) + surfaces.map(::channels) + surfaces.map { channels(soft.compositeOver(it)) } +
-                    chipBases.map { channels(selected.compositeOver(it)) }
+                    surfaces.map { channels(selected.compositeOver(it)) }
             }
-            // The base colours both the label and its background. Solve that first, then use
-            // the resulting tint for the bright label. Black bounds the darkest button backdrop.
+            // Accents mark clear controls and remain the fill of opaque swatches.
             val accent = adjust("accent", c.accent, true) { candidate ->
                 val tint = Color(candidate.r, candidate.g, candidate.b)
-                val button = tint.copy(alpha = VortXGlass.prominentTintAlpha).compositeOver(Color.Black)
-                readable(ink, channels(button)) && backgrounds(tint).all { readable(candidate, it) }
+                readable(ink, candidate) && backgrounds(tint).all { readable(candidate, it) }
             }
             val fills = backgrounds(color(accent))
             val bright = adjust("accentBright", c.accentBright, true) { candidate ->
@@ -99,6 +92,7 @@ internal class ProfilePalette private constructor(val colors: VortXColors, val e
             )
             val colors = defaults.copy(
                 accent = color(accent), accentBright = color(bright), onAccent = color(saved.colors.onAccent),
+                control = VortXGlass.fill(color(accent), VortXGlass.pillFillAlpha),
                 accentSoft = color(accent).copy(alpha = defaults.accentSoft.alpha), canvas = color(c.canvas),
                 surface1 = color(c.surface1), surface2 = color(panel), surface3 = color(highlight),
                 hairline = color(c.hairline), oled = theme.chrome == ThemeFileChrome.Oled,

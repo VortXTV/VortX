@@ -1,5 +1,6 @@
 package com.vortx.android.ui.tv
 
+import androidx.compose.foundation.border
 import com.vortx.android.ratings.VortXRatingsClient
 import com.vortx.android.ratings.MdbListRatings
 import com.vortx.android.ratings.EpisodeScores
@@ -250,8 +251,9 @@ private fun TvSeasonPosterTile(
             modifier = modifier.fillMaxWidth().aspectRatio(2f / 3f),
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.chip),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = colors.surface2,
-                focusedContainerColor = colors.surface3,
+                containerColor = colors.control,
+                focusedContainerColor = colors.control,
+                disabledContainerColor = colors.control,
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
             border = ClickableSurfaceDefaults.border(
@@ -293,7 +295,7 @@ private fun TvSeasonPosterTile(
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
                             .size(22.dp)
-                            .background(Color.White, CircleShape),
+                            .background(colors.control, CircleShape),
                     )
                 }
             }
@@ -341,10 +343,11 @@ private fun TvEpisodeCard(
                 .focusProperties { up = upFocusRequester },
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = colors.surface1,
+                containerColor = colors.control,
                 contentColor = colors.textPrimary,
-                focusedContainerColor = colors.surface3,
+                focusedContainerColor = colors.control,
                 focusedContentColor = colors.textPrimary,
+                disabledContainerColor = colors.control,
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = 1.04f),
             border = ClickableSurfaceDefaults.border(
@@ -392,12 +395,13 @@ private fun TvEpisodeCard(
                                 .align(Alignment.BottomStart)
                                 .padding(8.dp)
                                 .clip(VortXShapes.pill)
-                                .background(colors.accent)
+                                .background(colors.control)
+                                .border(1.dp, colors.accentBright, VortXShapes.pill)
                                 .padding(horizontal = 10.dp, vertical = 2.dp),
                         ) {
                             Text(
                                 text = "Selected",
-                                style = VortXTheme.type.eyebrow.copy(color = colors.onAccent),
+                                style = VortXTheme.type.eyebrow.copy(color = colors.textPrimary),
                             )
                         }
                     }
@@ -550,10 +554,11 @@ internal fun TvCastTile(member: CastMember, onTap: (() -> Unit)?) {
             onClick = onTap,
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = Color.Transparent,
+                containerColor = colors.control,
                 contentColor = colors.textPrimary,
-                focusedContainerColor = colors.surface3,
+                focusedContainerColor = colors.control,
                 focusedContentColor = colors.textPrimary,
+                disabledContainerColor = colors.control,
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = 1.06f),
             border = ClickableSurfaceDefaults.border(

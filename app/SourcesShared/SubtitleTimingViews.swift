@@ -18,7 +18,7 @@ struct SubtitleTimingNoticeView: View {
                 .lineLimit(2)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(.black.opacity(0.72), in: Capsule())
+                .vortxGlassInk().vortxGlassToast(in: Capsule())
                 .allowsHitTesting(false)
                 .accessibilityAddTraits(.isStaticText)
                 .transition(.opacity)
@@ -254,7 +254,7 @@ struct SubtitleLinePickerView: View {
         .padding(.leading, Theme.Space.md)
         .padding(.trailing, Theme.Space.xs)
         .frame(minHeight: 40)
-        .background(Theme.Palette.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+        .vortxGlassControl(in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
         #endif
     }
 
@@ -313,13 +313,12 @@ struct SubtitleLinePickerView: View {
     private func lineLabel(_ text: String, focused: Bool) -> some View {
         Text(text)
             .font(Theme.Typography.body)
-            .foregroundStyle(focused ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+            .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.xs)
-            .background(focused ? Theme.Palette.accent : Color.clear,
-                        in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+            .vortxGlassActive(focused, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
             .contentShape(Rectangle())
             .accessibilityAddTraits(focused ? .isSelected : [])
     }
@@ -364,7 +363,7 @@ struct SubtitleEarTimingBar: View {
         }
         .padding(.horizontal, Theme.Space.md)
         .padding(.vertical, Theme.Space.sm)
-        .background(.ultraThinMaterial, in: Capsule())
+        .vortxGlassControl(in: Capsule())
         .environment(\.colorScheme, .dark)
         .transition(.opacity)
     }
@@ -456,11 +455,11 @@ private struct SubtitleToolChip: View {
     var body: some View {
         Text(title)
             .font(Theme.Typography.label.weight(.semibold))
-            .foregroundStyle(lit ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+            .foregroundStyle(Theme.Palette.textPrimary)
             .lineLimit(1)
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.xs)
-            .background(lit ? Theme.Palette.accent : Theme.Palette.surface2, in: Capsule())
+            .vortxGlassControl(in: Capsule(), active: lit)
             .overlay { Capsule().strokeBorder(Theme.Palette.textPrimary, lineWidth: held ? 3 : 0) }
     }
 }

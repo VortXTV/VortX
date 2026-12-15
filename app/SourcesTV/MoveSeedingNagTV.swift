@@ -29,7 +29,7 @@ struct MoveSeedingNagTV: View {
                 .padding(.horizontal, Theme.Space.xl)
                 .padding(.vertical, Theme.Space.md)
             }
-            .background(Theme.Palette.canvas.ignoresSafeArea())
+            .vortxDialogSurface()
         }
         .presentationSizing(.page)
     }

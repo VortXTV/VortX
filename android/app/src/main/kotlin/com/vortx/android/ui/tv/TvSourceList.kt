@@ -745,7 +745,7 @@ private fun TvTorBoxWaitStrip(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(colors.surface1, VortXShapes.control)
+            .background(colors.control, VortXShapes.control)
             .border(1.dp, tint.copy(alpha = 0.5f), VortXShapes.control)
             .padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
@@ -802,10 +802,11 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
         modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) onFocused() },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.accent.copy(alpha = 0.22f),
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.accent,
-            focusedContentColor = colors.onAccent,
+            focusedContainerColor = colors.control,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(
@@ -838,10 +839,10 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            TvSourceBadge(text = "BEST", tint = colors.accentBright, onTint = colors.onAccent)
+            TvSourceBadge(text = "BEST", tint = colors.control, onTint = colors.accentBright)
             if (cached) {
                 val art = LocalBadgeArt.current
-                if (art == null) TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+                if (art == null) TvSourceBadge(text = "Instant", tint = colors.control, onTint = colors.accentBright)
                 else SourceBadge(art, "cached", "showsCached on Android TV")
             }
         }
@@ -984,10 +985,11 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
         modifier = modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.chip),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface2,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.01f),
         border = ClickableSurfaceDefaults.border(
@@ -1064,8 +1066,6 @@ private fun TvSourceDepthRow(
         "Pinned".takeIf { pinned },
         release?.let(::sourceRowSpokenRelease),
     ).joinToString(", ")
-    // The neutral pills sit on surface3 at rest; a focused row is itself surface3, so they switch to canvas
-    // there to keep their shape.
     var focused by remember { mutableStateOf(false) }
     Box {
         Surface(
@@ -1084,10 +1084,11 @@ private fun TvSourceDepthRow(
                 },
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
             colors = ClickableSurfaceDefaults.colors(
-                containerColor = colors.surface1,
+                containerColor = colors.control,
                 contentColor = colors.textPrimary,
-                focusedContainerColor = colors.surface3,
+                focusedContainerColor = colors.control,
                 focusedContentColor = colors.textPrimary,
+                disabledContainerColor = colors.control,
             ),
             scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
             border = ClickableSurfaceDefaults.border(
@@ -1128,7 +1129,7 @@ private fun TvSourceDepthRow(
                         facts.quality?.let { quality ->
                             TvSourceBadge(
                                 text = quality,
-                                tint = colors.accent.copy(alpha = 0.22f),
+                                tint = colors.control,
                                 onTint = colors.textPrimary,
                                 edge = colors.accent,
                             )
@@ -1158,31 +1159,29 @@ private fun TvSourceDepthRow(
                         if (release != null) {
                             TvSourceBadge(
                                 text = release,
-                                tint = if (focused) colors.canvas else colors.surface3,
+                                tint = colors.control,
                                 onTint = colors.textPrimary,
                             )
                         }
-                        // Cream on the accent tint, no edge, like the phone's cached badge: at least 6.2:1 for
-                        // every accent at rest and focused (light ink on the bright Crimson fill was 2.6:1).
                         if (cached && art != null) {
                             SourceBadge(art, "cached", "showsCached on Android TV", if (focused) colors.surface3 else colors.surface1, spokenByRow = true)
                         } else if (cached) {
-                            TvSourceBadge(text = "Instant", tint = colors.accent.copy(alpha = 0.22f), onTint = colors.textPrimary)
+                            TvSourceBadge(text = "Instant", tint = colors.control, onTint = colors.textPrimary)
                         }
                         if (pinned) {
-                            TvSourceBadge(text = "Pinned", tint = colors.accent, onTint = colors.onAccent)
+                            TvSourceBadge(text = "Pinned", tint = colors.control, onTint = colors.accentBright)
                         }
                         if (art != null) {
                             facts.pills.forEach { pill ->
                                 SourceBadge(art, "pill", pill, spokenByRow = true) {
-                                    TvSourceBadge(pill, if (focused) colors.canvas else colors.surface3, colors.textSecondary)
+                                    TvSourceBadge(pill, colors.control, colors.textSecondary)
                                 }
                             }
                             facts.tvTail.forEach { SourceBadge(art, "fact", it, spokenByRow = true) }
                         } else facts.pills.forEach { pill ->
                             TvSourceBadge(
                                 text = pill,
-                                tint = if (focused) colors.canvas else colors.surface3,
+                                tint = colors.control,
                                 onTint = colors.textSecondary,
                             )
                         }

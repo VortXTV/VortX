@@ -614,7 +614,6 @@ struct iOSSettingsView: View {
         .simultaneousGesture(TapGesture().onEnded { macSettingsSearchFocused = true })
         .padding(.horizontal, Theme.Space.md)
         .padding(.vertical, Theme.Space.sm)
-        .background(Theme.Palette.canvas)
     }
 
     private var macSettingsCategoryRail: some View {
@@ -669,7 +668,7 @@ struct iOSSettingsView: View {
                 .padding(.bottom, Theme.Space.md)
         }
         .frame(minWidth: 200, idealWidth: 224, maxWidth: 248, maxHeight: .infinity, alignment: .leading)
-        .background(Theme.Palette.surface1.opacity(0.72))
+        .vortxGlassStrip(edge: .trailing)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Settings categories")
     }
@@ -1219,7 +1218,7 @@ struct iOSSettingsView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
     }
 
     // Defer synchronous application lookups until Playback becomes visible.
@@ -1508,7 +1507,7 @@ struct iOSSettingsView: View {
                     .font(.caption2.weight(.bold))
                     .tracking(1)
                     .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Theme.Palette.surface3, in: Capsule())
+                    .vortxGlassControl(in: Capsule())
                     .foregroundStyle(.secondary)
             }
 

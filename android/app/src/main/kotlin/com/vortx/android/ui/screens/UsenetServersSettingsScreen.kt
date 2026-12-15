@@ -12,7 +12,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -50,6 +49,7 @@ import com.vortx.android.config.RemoteConfig
 import com.vortx.android.engine.VortxServer
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileStore
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.usenet.NativeNzbInputs
 import com.vortx.android.usenet.RepairOptIn
 import com.vortx.android.usenet.UsenetAutomaticUse
@@ -364,7 +364,7 @@ internal fun UsenetServersSettingsScreen(
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = ::saveEditor, enabled = renderedOwner != null) {
+                GlassButton(onClick = ::saveEditor, enabled = renderedOwner != null) {
                     Text(when {
                         editing == null -> "Add server"
                         !editing.useSSL -> stringResource(R.string.usenet_tls_save)

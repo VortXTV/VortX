@@ -74,7 +74,6 @@ struct ProfilePickerToolsView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Theme.Space.sm)
                 .focusSection()
-                .background(Theme.Palette.canvas)
             }
             #else
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -82,7 +81,6 @@ struct ProfilePickerToolsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, Theme.Space.xl)
                     .padding(.vertical, Theme.Space.sm)
-                    .background(Theme.Palette.canvas)
             }
             #endif
         }
@@ -91,7 +89,6 @@ struct ProfilePickerToolsView: View {
         // need a viewport that fits inside the smallest supported app window.
         .frame(width: 640, height: 520)
         #endif
-        .background(Theme.Palette.canvas.ignoresSafeArea())
         // Explicit Back always remains available, including while a provider ignores cancellation.
         .interactiveDismissDisabled(true)
         #if os(iOS) || os(macOS)

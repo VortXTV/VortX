@@ -142,7 +142,7 @@ private struct TVSearchContent: View {
                         Label(directLinksOnly ? "Play a direct link" : "Play a link or magnet", systemImage: "link")
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
-                    .sheet(isPresented: $showOpenLink) { OpenLinkView() }
+                    .sheet(isPresented: $showOpenLink) { OpenLinkView().vortxDialogSurface() }
 
                     #if !VORTX_NO_EMBEDDED_SERVER
                     NavigationLink { DebridLibraryView() } label: {

@@ -80,7 +80,7 @@ struct SyncSettingsView: View {
             .padding(.vertical, Theme.Space.xl)
             .frame(maxWidth: 720, alignment: .leading)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .background(VortXPageCanvas())
         .interactiveDismissDisabled(authentication.blocksDismissal)
         .navigationBarBackButtonHidden(authentication.blocksDismissal)
         .sheet(item: $qrPresentation) { presentation in
@@ -242,7 +242,7 @@ struct SyncSettingsView: View {
             }
             .padding(Theme.Space.lg)
         }
-        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .vortxDialogSurface()
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 520)
         #endif
@@ -286,7 +286,7 @@ struct SyncSettingsView: View {
                 .selectableText()
                 .padding(Theme.Space.md)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.Palette.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                .vortxGlassListRow(in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             Button("I saved it") { completeAuthentication(acknowledgingCode: true) }
                 .buttonStyle(PrimaryActionStyle())
                 .disabled(working || authentication.reconciling)

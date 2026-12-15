@@ -1,11 +1,17 @@
 package com.vortx.android.ui.theme
 
-import android.os.Build
 import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -13,71 +19,50 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
-/// VortX "liquid glass" for Android: the warm-dark translucent material that is VortX's ELEVATION
-/// LANGUAGE across the app's chrome, ported from the Apple app's `GlassStyle.swift` (`VortXGlass`).
-/// It is a warm translucent fill over the content behind it, a 1px lit top-edge highlight, and a soft
-/// drop shadow, so every raised chrome surface (nav/top bars, chips, rows, primary actions, panels,
-/// fields, toasts, badges) reads as one system instead of a run of unrelated fills.
-///
-/// PLATFORM NOTE (blur): Apple's material blurs the live backdrop behind the surface. Stable Jetpack
-/// Compose has no first-class backdrop blur without an extra dependency (Haze) or a captured backdrop,
-/// and [androidx.compose.ui.draw.blur] blurs a node's OWN content (which would smear the chrome's text),
-/// so it is deliberately NOT used over chrome here. On Android the frosted, see-through quality is
-/// carried by the translucent warm fill (the color behind bleeds through) plus the lit top edge and the
-/// soft shadow. The API-31 gate ([rememberGlassOpaque]) still governs the look exactly as the spec asks:
-/// on Android 12+ (and no reduce-transparency) the surface is TRANSLUCENT glass; on API 26 to 30, or when
-/// the accessibility reduce-transparency proxy is set, it stands down to an OPAQUE warm surface so the
-/// chrome stays legible, mirroring Apple's Reduce-Transparency fallback.
-///
-/// Still deliberately NOT for scrolling poster art, backdrops, cast headshots, or episode thumbnails:
-/// those keep their solid fills / images so their legibility contract holds. Glass is chrome only.
+/// Chrome uses one profile accent tint on every supported Android version. Solid canvas, media,
+/// subtitle styling and QR codes have separate contrast requirements. No backdrop capture.
 object VortXGlass {
+    val scrimColor = Color.Black
+    fun fill(accent: Color, alpha: Float): Color = accent.copy(alpha = alpha)
+    fun opaque(highContrast: Boolean, glassEnabled: Boolean): Boolean = highContrast || !glassEnabled
+    fun control(opaque: Boolean, fallback: Color, accent: Color, alpha: Float = pillFillAlpha): Color =
+        if (opaque) fallback.copy(alpha = 1f) else fill(accent, alpha)
 
-    /// The warm near-black glass fill (Apple mockups: `rgba(20,17,16,~.5)`, that is `#141110`). A FIXED
-    /// sRGB color, NOT the user-themeable [VortXColors.canvas], so the glass reads warm even under the
-    /// OLED true-black chrome setting: a stable identity surface rather than the app background.
-    val fillColor = Color(0xFF141110)
+    fun sidebarAlpha(expanded: Boolean): Float = if (expanded) partyChatFillAlpha else panelFillAlpha
 
-    /// The warm-dark translucent glass fill at a given [alpha].
-    fun fill(alpha: Float): Color = fillColor.copy(alpha = alpha)
+    // At 50% a very light custom tint can make even a black backdrop bright. Use dark
+    // ink when it already wins there, and keep the glyph shadow over moving pictures.
+    fun chatInk(accent: Color, opaque: Boolean): Color {
+        if (opaque) return Color.White
+        val minimum = fill(accent, partyChatFillAlpha).compositeOver(Color.Black).luminance()
+        return if (minimum > 0.179f) Color.Black else Color.White
+    }
 
-    // Default fill alphas per surface, matching the Apple presets (bar ~.55, pill/field ~.5).
-    const val barFillAlpha = 0.55f
-    const val pillFillAlpha = 0.50f
-    /// Inline scroll-column cards / rows: the same warm fill a touch lighter than a floating pill, since
-    /// these sit ON the canvas rather than floating high over content.
-    const val cardFillAlpha = 0.50f
-    /// The focused / selected state of a glass row: a small alpha lift over [cardFillAlpha] so the row
-    /// brightens under focus the way the old opaque surface1 to surface2 step did.
-    const val rowFocusFillAlpha = 0.64f
-    /// Large modal / side-panel glass: HIGH alpha so text stays legible even when the panel floats over
-    /// bright, moving video (a hero backdrop or the player), where a thin fill would wash out.
-    const val panelFillAlpha = 0.74f
-    /// On-poster / on-video badges: higher alpha than a pill so the badge holds its own against saturated
-    /// artwork or a hot video frame underneath.
-    const val badgeFillAlpha = 0.72f
-    /// Text-entry field glass: tuned higher than a pill so typed text keeps contrast over the fill.
-    const val fieldFillAlpha = 0.62f
-    /// The accent tint alpha for the PROMINENT (primary-action) glass: kept in the GLASS range (not near
-    /// opaque) so the button reads as tinted ember GLASS while the onAccent label still clears contrast.
-    /// Under the opaque fallback the tint is forced to 1.0 so the CTA stays a solid, maximally legible slab.
-    const val prominentTintAlpha = 0.66f
-    /// The selected-chip ember tint alpha, composited OVER the warm glass fill.
-    const val chipSelectedAlpha = 0.20f
-
-    /// The interior "lit frost" sheen composited over the warm fill on the translucent path only: a soft
-    /// white top-down gradient that fades out by the vertical midpoint, giving the surface a lit, liquid
-    /// quality without any blur. Skipped on the opaque fallback (the solid surface needs no sheen).
-    val sheen: Brush = Brush.verticalGradient(
-        0f to Color.White.copy(alpha = sheenTopAlpha),
-        0.5f to Color.Transparent,
+    // Elevation belongs to the perimeter. Text alone carries its own shadow over bright frames.
+    val inkShadow = androidx.compose.ui.graphics.Shadow(
+        scrimColor.copy(alpha = 0.92f), androidx.compose.ui.geometry.Offset(0f, 1f), 3f,
     )
 
+    const val barFillAlpha = 0.10f
+    const val pillFillAlpha = 0.10f
+    const val cardFillAlpha = 0.10f
+    const val rowFocusFillAlpha = 0.10f
+    const val panelFillAlpha = 0.10f
+    const val partyChatFillAlpha = 0.50f
+    // The room already has a panel. Composite this layer over it to reach 50% exactly.
+    const val inlineChatFillAlpha = (partyChatFillAlpha - panelFillAlpha) / (1f - panelFillAlpha)
+    const val badgeFillAlpha = 0.10f
+    const val fieldFillAlpha = 0.10f
+    const val prominentTintAlpha = 0.10f
+    const val chipSelectedAlpha = 0.10f
+
     /// Named rim and sheen values shared with docs/design/glass-tokens.json (the parity test reads both).
-    const val sheenTopAlpha = 0.06f
+    const val sheenTopAlpha = 0f
     const val rimTopAlpha = 0.14f
     const val rimBottomFactor = 0.42f
     val rimBottom = Color(0.949f, 0.925f, 0.886f)
@@ -106,13 +91,7 @@ object VortXGlass {
     }
 }
 
-/// The Android reduce-transparency signal. Android has no first-class "reduce transparency" toggle like
-/// iOS, so the closest PUBLIC accessibility preference is used as the proxy: "High contrast text", which
-/// the users who most need maximal chrome legibility enable. When set, glass stands down to an opaque warm
-/// surface. Read once via [remember]; a runtime toggle takes effect on the next recomposition.
-///
-/// TODO(a11y): adopt a first-class reduce-transparency signal if Android exposes one, or surface an in-app
-/// "reduce transparency" toggle, and OR it in here. Until then this is the honest available proxy.
+/// Android exposes High contrast text as a proxy for reducing transparency.
 @Composable
 fun rememberReduceTransparency(): Boolean {
     val context = LocalContext.current
@@ -126,22 +105,49 @@ fun rememberReduceTransparency(): Boolean {
 /// so an absent key simply reads "off" rather than throwing.
 private const val HIGH_TEXT_CONTRAST_ENABLED = "high_text_contrast_enabled"
 
-/// The single gate every glass preset shares: the surface renders OPAQUE (a solid warm fallback) when the
-/// device is below Android 12 (API 31, where the translucent-glass era begins) OR when the reduce-
-/// transparency proxy is set, and TRANSLUCENT glass otherwise. This is the Android analogue of Apple's
-/// one OS-gate-plus-Reduce-Transparency fallback, so the upgrade and the fallback are identical across
-/// every preset instead of re-derived per modifier.
+internal val LocalGlassOpaque = staticCompositionLocalOf<Boolean?> { null }
+
 @Composable
-fun rememberGlassOpaque(): Boolean {
-    // Settings > Effects and performance > Glass and blur off is the in-app reduce-transparency switch.
-    val effectsGlass = com.vortx.android.ui.prefs.currentVisualEffects().glass
-    return Build.VERSION.SDK_INT < Build.VERSION_CODES.S || rememberReduceTransparency() || !effectsGlass
+fun rememberGlassOpaque(): Boolean = LocalGlassOpaque.current ?: VortXGlass.opaque(
+    rememberReduceTransparency(), com.vortx.android.ui.prefs.currentVisualEffects().glass,
+)
+
+@Composable
+internal fun glassButtonColors() = ButtonDefaults.buttonColors(
+    containerColor = VortXTheme.colors.control,
+    contentColor = VortXTheme.colors.textPrimary,
+    disabledContainerColor = VortXTheme.colors.control,
+    disabledContentColor = VortXTheme.colors.textTertiary,
+)
+
+@Composable
+internal fun GlassButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = ButtonDefaults.shape,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val focused = interactions.collectIsFocusedAsState().value
+    Button(
+        onClick = onClick,
+        interactionSource = interactions,
+        modifier = modifier,
+        enabled = enabled,
+        shape = shape,
+        colors = glassButtonColors(),
+        border = when {
+            !enabled -> BorderStroke(1.dp, VortXTheme.colors.hairline)
+            focused -> BorderStroke(3.dp, VortXTheme.colors.textPrimary)
+            else -> BorderStroke(1.dp, VortXTheme.colors.accentBright)
+        },
+        elevation = ButtonDefaults.elevatedButtonElevation(),
+        content = content,
+    )
 }
 
-/// Apply the VortX glass material in [shape]: a soft drop [shadow], the warm translucent fill (or the
-/// opaque warm fallback per [rememberGlassOpaque]), an optional interior sheen, an optional [activeFill]
-/// selection tint composited above the fill but below the content, and the 1px lit top edge. [fillAlpha] /
-/// [highlight] / [shadow] tune it per surface (defaults suit a floating bar or pill).
+/// A selected or primary action changes the rim, without another layer under the label.
 @Composable
 fun Modifier.vortxGlass(
     shape: Shape,
@@ -150,66 +156,39 @@ fun Modifier.vortxGlass(
     shadow: VortXElevationSpec = VortXGlass.Shadow.bar,
     activeFill: Color? = null,
 ): Modifier {
-    val opaque = rememberGlassOpaque()
-    val surface1 = VortXTheme.colors.surface1
-    // Translucent path uses the fixed warm fill; the opaque fallback uses the themeable warm surface1
-    // (matching Apple's Reduce-Transparency branch, which fills with `surface1`).
-    val fillColor = if (opaque) surface1 else VortXGlass.fill(fillAlpha)
-    return this
-        .vortxShadow(shadow, shape)
-        .clip(shape)
-        .background(fillColor, shape)
-        .then(if (!opaque) Modifier.background(VortXGlass.sheen, shape) else Modifier)
-        // The selection tint sits ABOVE the warm fill and sheen but still inside the background subtree, so
-        // it stays below the content. Rendered in both modes so the cue survives the opaque fallback too.
-        .then(if (activeFill != null) Modifier.background(activeFill, shape) else Modifier)
-        .border(1.dp, VortXGlass.highlightBrush(highlight), shape)
+    val colors = VortXTheme.colors
+    val fill = VortXGlass.control(rememberGlassOpaque(), colors.surface1, colors.accent, fillAlpha)
+    val base = this.vortxShadow(shadow, shape).clip(shape).background(fill, shape)
+    return if (activeFill != null) base.border(2.dp, activeFill, shape)
+        else base.border(1.dp, VortXGlass.highlightBrush(highlight), shape)
 }
 
-/// The PROMINENT variant for a primary action (Play / Resume): the same API-31 gate plus opaque fallback,
-/// tinted with a GLASS-range [tint] over a warm frost base so the button reads as tinted ember GLASS
-/// rather than a flat slab, while the onAccent label stays legible over it. Under the opaque fallback the
-/// tint is forced to 1.0 so the CTA falls back to a solid, maximally legible ember surface (never a neutral
-/// chip). No drop shadow of its own: the calling button style owns the glow.
 @Composable
 fun Modifier.vortxGlassProminent(
     shape: Shape,
     tint: Color = VortXTheme.colors.accent,
     highlight: Float = 0.18f,
 ): Modifier {
-    val opaque = rememberGlassOpaque()
-    return this
-        .clip(shape)
-        // Warm frost base under the ember tint on the translucent path, so the tint reads as glass rather
-        // than a near-flat ember. Skipped on the opaque fallback (the solid tint carries the whole fill).
-        .then(if (!opaque) Modifier.background(VortXGlass.fill(0.30f), shape) else Modifier)
-        .background(tint.copy(alpha = if (opaque) 1f else VortXGlass.prominentTintAlpha), shape)
-        .border(1.dp, VortXGlass.highlightBrush(highlight), shape)
+    return vortxGlass(shape, VortXGlass.prominentTintAlpha, highlight, VortXGlass.Shadow.pill, tint)
 }
 
-/// The ONE chip path: the neutral glass base plus a parameterized ember tint. Idle = glass pill; [selected]
-/// = glass pill + the [tint] ember composited above the warm fill but below the label (accent by default;
-/// a destructive tint is supported). No drop shadow: chips sit inline, and their press scale / ring ride
-/// on top from the [com.vortx.android.ui.components.Chip] call site.
 @Composable
 fun Modifier.vortxGlassChip(
     selected: Boolean,
     tint: Color = VortXTheme.colors.accent,
 ): Modifier = vortxGlass(
     shape = VortXShapes.chip,
-    fillAlpha = VortXGlass.pillFillAlpha,
+    fillAlpha = if (selected) VortXGlass.chipSelectedAlpha else VortXGlass.pillFillAlpha,
     shadow = VortXGlass.Shadow.flat,
-    activeFill = if (selected) tint.copy(alpha = VortXGlass.chipSelectedAlpha) else null,
+    activeFill = if (selected) tint else null,
 )
 
-/// A list-row / stream-row glass fill. [focused] lifts the fill alpha so the row brightens on focus the
-/// way the old surface1 to surface2 step did. Keeps a soft card shadow so the row still reads lifted (the
-/// Android rows have no separate focus-lift owner, unlike the Apple `RowFocusStyle`).
 @Composable
 fun Modifier.vortxGlassRow(focused: Boolean = false): Modifier = vortxGlass(
     shape = VortXShapes.card,
     fillAlpha = if (focused) VortXGlass.rowFocusFillAlpha else VortXGlass.cardFillAlpha,
     shadow = VortXGlass.Shadow.card,
+    activeFill = if (focused) VortXTheme.colors.accentBright else null,
 )
 
 /// A text-entry field glass, tuned ([VortXGlass.fieldFillAlpha]) so typed text keeps contrast over the fill.
@@ -217,7 +196,7 @@ fun Modifier.vortxGlassRow(focused: Boolean = false): Modifier = vortxGlass(
 fun Modifier.vortxGlassField(shape: Shape = VortXShapes.control): Modifier =
     vortxGlass(shape = shape, fillAlpha = VortXGlass.fieldFillAlpha, shadow = VortXGlass.Shadow.pill)
 
-/// A high-alpha large modal / side-panel glass that stays legible over bright, moving video.
+/// Panels keep the same tint as controls, with a deeper outside shadow.
 @Composable
 fun Modifier.vortxGlassPanel(shape: Shape): Modifier =
     vortxGlass(shape = shape, fillAlpha = VortXGlass.panelFillAlpha, shadow = VortXGlass.Shadow.panel)
@@ -227,14 +206,11 @@ fun Modifier.vortxGlassPanel(shape: Shape): Modifier =
 fun Modifier.vortxGlassToast(shape: Shape): Modifier =
     vortxGlass(shape = shape, fillAlpha = VortXGlass.fieldFillAlpha, shadow = VortXGlass.Shadow.toast)
 
-/// A full-width, edge-flush strip (the native top / bottom bars): the shared warm fill with a TOP-only 1px
-/// lit line (no side or bottom border), so the strip reads as flush chrome rather than a floating card.
-/// Follows the same API-31 gate: translucent glass on Android 12+, opaque warm surface1 otherwise.
+/// A full-width strip keeps its lit top edge.
 @Composable
 fun Modifier.vortxGlassStrip(fillAlpha: Float = VortXGlass.barFillAlpha): Modifier {
-    val opaque = rememberGlassOpaque()
-    val surface1 = VortXTheme.colors.surface1
-    val fill = if (opaque) surface1 else VortXGlass.fill(fillAlpha)
+    val colors = VortXTheme.colors
+    val fill = VortXGlass.control(rememberGlassOpaque(), colors.surface1, colors.accent, fillAlpha)
     return this.drawBehind {
         drawRect(color = fill)
         // The 1px lit top edge, drawn flush along the top so the strip stays edge-to-edge chrome.

@@ -63,11 +63,9 @@ private struct BackToTopButton: ViewModifier {
                     Button { TabScrollToTop.shared.bump(key) } label: {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 17, weight: .heavy))
-                            .foregroundStyle(Theme.Palette.canvas)
+                            .foregroundStyle(.white)
                             .frame(width: 46, height: 46)
-                            .background(Theme.Palette.accent, in: Circle())
-                            .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.38), radius: 9, y: 3)
+                            .vortxGlassControl(in: Circle(), active: true)
                     }
                     // Only ever MOUNTED on iOS (iOSRootView), where `.plain` was correct, but this file
                     // compiles into VortXTV too, so `.plain` here would trip the tvOS guard in

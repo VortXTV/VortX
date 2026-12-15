@@ -148,10 +148,11 @@ private fun TvStoreRow(
         modifier = Modifier.fillMaxWidth(),
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.surface3,
+            focusedContainerColor = colors.control,
             focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
         border = ClickableSurfaceDefaults.border(
@@ -199,7 +200,7 @@ internal fun TvAddonConfigureDialog(addon: InstalledAddon, onDismiss: () -> Unit
         Column(
             modifier = Modifier
                 .clip(RoundedCornerShape(20.dp))
-                .background(colors.surface1)
+                .background(colors.control)
                 .padding(VortXTheme.spacing.xl),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
@@ -242,10 +243,11 @@ internal fun TvAddonActionButton(label: String, onClick: () -> Unit, modifier: M
         modifier = modifier,
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
-            containerColor = colors.surface1,
+            containerColor = colors.control,
             contentColor = colors.textPrimary,
-            focusedContainerColor = colors.accent,
-            focusedContentColor = colors.onAccent,
+            focusedContainerColor = colors.control,
+            focusedContentColor = colors.textPrimary,
+            disabledContainerColor = colors.control,
         ),
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.03f),
         border = ClickableSurfaceDefaults.border(

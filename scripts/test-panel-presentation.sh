@@ -41,7 +41,7 @@ if (!/Button\s*\{\s*showSignIn = true\s*\}\s*label:\s*\{\s*Label\("Sign In",/.te
 }
 // A successful sign-in replaces the hint before the recovery acknowledgement can be dismissed.
 const presentations = addonBody.slice(addonBody.indexOf('.background(Theme.Palette.canvas'));
-if (!/#if os\(tvOS\)\s*\.fullScreenCover\(isPresented: \$showSignIn\)\s*\{\s*LoginView\(account: account\)\s*\}\s*#else\s*\.sheet\(isPresented: \$showSignIn\)\s*\{\s*iOSSignInView\(\)\s*\}\s*#endif/.test(presentations)) {
+if (!/#if os\(tvOS\)\s*\.fullScreenCover\(isPresented: \$showSignIn\)\s*\{\s*LoginView\(account: account\)\.vortxDialogSurface\(\)\s*\}\s*#else\s*\.sheet\(isPresented: \$showSignIn\)\s*\{\s*iOSSignInView\(\)\.vortxDialogSurface\(\)\s*\}\s*#endif/.test(presentations)) {
   throw new Error('The shared panel must host the existing sign-in flow outside its signed-out content');
 }
 const settingsTypography = block(settings, 'private struct MacSettingsTypography:')

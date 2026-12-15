@@ -4,7 +4,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -28,6 +27,7 @@ import com.vortx.android.sources.SourcePatternList
 import com.vortx.android.sources.SourcePatternStore
 import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.sources.sourceLimitViewer
+import com.vortx.android.ui.theme.GlassButton
 import com.vortx.android.ui.theme.VortXTheme
 
 @Composable
@@ -97,7 +97,7 @@ internal fun PatternListEditor(
             maxLines = 5,
             modifier = Modifier.fillMaxWidth().testTag("pattern-input"),
         )
-        Button(
+        GlassButton(
             modifier = Modifier.testTag("pattern-preview"),
             enabled = !oversized,
             onClick = {
@@ -134,7 +134,7 @@ internal fun PatternListEditor(
                     )
                 }
             }
-            Button(
+            GlassButton(
                 modifier = Modifier.testTag("pattern-apply"),
                 onClick = {
                     message = if (preview == next && onApply(next)) R.string.patterns_saved else R.string.patterns_failed

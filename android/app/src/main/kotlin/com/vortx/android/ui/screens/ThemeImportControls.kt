@@ -51,6 +51,7 @@ import com.vortx.android.ui.theme.ThemeFileNote
 import com.vortx.android.ui.theme.ThemeFileRefusal
 import com.vortx.android.ui.theme.ThemeFileResult
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.glassButtonColors
 import com.vortx.android.ui.theme.readTheme
 import java.util.Locale
 import java.util.UUID
@@ -259,6 +260,5 @@ private fun ThemeButton(id: Int, enabled: Boolean, action: () -> Unit) {
         onClick = action,
         enabled = enabled,
         modifier = Modifier.padding(horizontal = 8.dp).heightIn(min = 48.dp).onFocusChanged { focused = it.isFocused }
-            .border(2.dp, if (focused) VortXTheme.colors.textPrimary else Color.Transparent, VortXTheme.shapes.control),
-    ) { Text(stringResource(id)) }
+            .border(2.dp, if (focused) VortXTheme.colors.textPrimary else Color.Transparent, VortXTheme.shapes.control), colors = glassButtonColors()) { Text(stringResource(id)) }
 }

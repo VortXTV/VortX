@@ -602,21 +602,11 @@ struct FeaturedHeroView: View {
                 }
                     .accessibilityLabel("View Details")
                     .font(Theme.Typography.label.weight(.semibold))
-                    .foregroundStyle(Theme.Palette.onAccent)
+                    .foregroundStyle(.white)
                     .padding(.horizontal, Theme.Space.lg)
                     .padding(.vertical, Theme.Space.sm + 2)
-                    // macOS: the primary hero CTA rides the shared PROMINENT ember-glass preset (translucent +
-                    // Liquid-Glass on OS 26) instead of a raw solid accent fill, matching the detail hero's
-                    // Watch CTA. Keeps the ember tint (default) and the onAccent label for AA contrast; the
-                    // resting glow shadow is preserved. iOS/iPad keep the solid accent pill unchanged.
-                    #if os(macOS)
-                    .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous))
-                    .shadow(color: Theme.Palette.accent.opacity(0.35), radius: 18, y: 8)
-                    #else
-                    .background(Theme.Palette.accent,
-                                in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous))
-                    .shadow(color: Theme.Palette.accent.opacity(0.35), radius: 18, y: 8)
-                    #endif
+                    .vortxGlassControl(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous),
+                                       active: true)
             }
             .buttonStyle(.plain)
 

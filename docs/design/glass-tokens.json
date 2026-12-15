@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Shared glass tokens for every VortX app. Each platform has a parity test that reads this file and fails when its own constants drift. Values under 'platform' are deliberate per-platform differences that a later wave converges; change them here and in the code together.",
+  "about": "Use the current profile accent over clear glass, 10% on regular surfaces and 50% in active Party chat. Focus adds a rim. Keep icons, text and shadows independent of the tint. Reduce Transparency, high contrast and explicitly disabled effects retain solid surfaces.",
   "tests": {
     "apple": "app/Tests/GlassTokensParityTests.swift (scripts/test-glass-tokens.sh)",
     "android": "android/app/src/test/kotlin/com/vortx/android/ui/theme/GlassTokensParityTest.kt",
@@ -10,15 +10,15 @@
   "roleCaps": {
     "chrome": "liquid",
     "primaryAction": "liquid",
-    "panel": "frost",
-    "toast": "frost",
-    "field": "frost",
+    "panel": "liquid",
+    "toast": "liquid",
+    "field": "liquid",
     "content": "frost",
     "badge": "frost",
     "strip": "frost"
   },
   "roleTone": {
-    "about": "What each role composites against. Roles that can float over poster art or video are scrim (the primary action carries the accent); only roles that sit on VortX's own canvas are lift. A lift tone is never assigned to an over-media role, and no role that reaches liquid is lift.",
+    "about": "Roles identify where contrast and accent cues are needed. A role never adds a second tint.",
     "chrome": "scrim",
     "primaryAction": "accent",
     "panel": "scrim",
@@ -29,21 +29,22 @@
     "strip": "scrim"
   },
   "color": {
-    "scrim": "#141110",
+    "scrim": "#000000",
     "inkPrimary": "#F6F1E9",
     "rimContrast": "#BCB1A1",
     "rimContrastAlpha": 0.70,
     "rimBottom": [0.949, 0.925, 0.886]
   },
   "alpha": {
-    "bar": 0.55,
-    "pill": 0.50,
-    "card": 0.50,
-    "rowFocus": 0.64,
-    "panel": 0.74,
-    "badge": 0.72,
-    "field": 0.62,
-    "chipSelected": 0.20
+    "partyChat": 0.50,
+    "bar": 0.10,
+    "pill": 0.10,
+    "card": 0.10,
+    "rowFocus": 0.10,
+    "panel": 0.10,
+    "badge": 0.10,
+    "field": 0.10,
+    "chipSelected": 0.10
   },
   "rim": {
     "defaultTop": 0.14,
@@ -64,46 +65,46 @@
     "control": 14
   },
   "legibility": {
-    "about": "The smallest scrim alpha over a pure white backdrop at which each ink still reaches 4.5:1. Liquid tints must sit at or above these floors for the ink a surface carries, and the liquid tint is always the scrim. inkSecondaryApple is #BCB1A1, the secondary ink Apple and Android still draw.",
+    "about": "Reference contrast requirements for local ink protection on bright media. These values apply to the immediate text or icon surround. They must never darken an entire control or panel.",
     "worstBackdrop": "#FFFFFF",
     "minimumRatio": 4.5,
     "floor": {
-      "white": 0.575,
-      "inkPrimary": 0.609,
-      "inkSecondaryWeb": 0.700,
-      "inkSecondaryApple": 0.782
+      "white": 0.535,
+      "inkPrimary": 0.567,
+      "inkSecondaryWeb": 0.651,
+      "inkSecondaryApple": 0.728
     },
     "liquidTint": {
-      "glyph": 0.58,
-      "primary": 0.61,
-      "secondary": 0.70
+      "glyph": 0.10,
+      "primary": 0.10,
+      "secondary": 0.10
     },
     "tintAlpha": {
-      "about": "Tint (T1) alphas for over-media roles on constrained devices, where no blur sits under the fill. Text assumes #D4CFC1; bars also take their ink's alpha.",
-      "glyph": 0.62,
-      "label": 0.66,
-      "text": 0.74,
-      "bar": 0.76
+      "about": "Constrained devices skip backdrop blur and keep the same profile tint.",
+      "glyph": 0.10,
+      "label": 0.10,
+      "text": 0.10,
+      "bar": 0.10
     }
   },
   "platform": {
     "apple": {
       "inkSecondary": "#BCB1A1",
-      "liquidTintSecondary": 0.782,
-      "tintAlphaText": 0.83,
+      "liquidTintSecondary": 0.10,
+      "tintAlphaText": 0.10,
       "unassignedRole": {
-        "about": "A vortxGlass surface that has not named its role yet: capped at frost, treated as over media, held to the secondary-ink floor.",
+        "about": "Surfaces without a role default to lightweight glass with secondary ink protection.",
         "cap": "frost",
         "tone": "scrim",
         "ink": "secondary"
       },
       "alpha": {
-        "disc": 0.66,
-        "prominentTint": 0.90,
+        "disc": 0.10,
+        "prominentTint": 0.10,
         "cinemaTint": 0.10,
-        "active": 0.16
+        "active": 0.10
       },
-      "sheenTop": 0.09,
+      "sheenTop": 0.0,
       "rimTopScale": 1.9,
       "rimTopMax": 0.42,
       "rimMidFactor": 0.30,
@@ -119,9 +120,9 @@
     "android": {
       "inkSecondary": "#BCB1A1",
       "alpha": {
-        "prominentTint": 0.66
+        "prominentTint": 0.10
       },
-      "sheenTop": 0.06,
+      "sheenTop": 0.0,
       "rimTopScale": 1.0,
       "radiusPill": 999,
       "shadowElevationDp": {
@@ -137,7 +138,7 @@
       "inkSecondary": "#D4CFC1",
       "radiusPill": 999,
       "tabBar": {
-        "fill": [33, 28, 22, 0.72],
+        "fill": [217, 119, 6, 0.10],
         "blurPx": 22,
         "saturate": 1.3
       }

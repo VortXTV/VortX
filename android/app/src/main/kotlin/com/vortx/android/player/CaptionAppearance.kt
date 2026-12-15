@@ -128,7 +128,7 @@ internal fun CaptionEditor(onClose: () -> Unit, preview: @Composable () -> Unit,
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         BoxWithConstraints(
             Modifier.fillMaxSize().padding(16.dp).clip(RoundedCornerShape(VortXTheme.radius.card))
-                .background(VortXTheme.colors.surface1).padding(12.dp),
+                .background(VortXTheme.colors.control).padding(12.dp),
         ) {
             if (maxWidth > maxHeight) {
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {

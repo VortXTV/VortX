@@ -179,7 +179,7 @@ fun TorBoxWaitStrip(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.surface2, shape)
+            .background(colors.control, shape)
             .border(1.dp, tint.copy(alpha = 0.5f), shape)
             .padding(VortXTheme.spacing.sm),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),

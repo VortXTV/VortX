@@ -131,10 +131,10 @@ struct DownloadQualityPickerView: View {
         Text("Recommended")
             .font(Theme.Typography.eyebrow)
             .textCase(.uppercase)
-            .foregroundStyle(Theme.Palette.onAccent)
+            .foregroundStyle(Theme.Palette.textPrimary)
             .padding(.horizontal, Theme.Space.xs)
             .padding(.vertical, 2)
-            .background(Capsule(style: .continuous).fill(Theme.Palette.accent))
+            .vortxGlassControl(in: Capsule(style: .continuous), active: true)
     }
 
     /// The audio-language + estimated-size line. Languages are the codes the source text advertises (via the

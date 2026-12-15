@@ -32,7 +32,7 @@ struct NativeWatchedMigrationNotice: View {
             }
             .padding(Theme.Space.md)
             .foregroundStyle(Theme.Palette.textPrimary)
-            .background(Theme.Palette.surface1)
+            .vortxGlassStrip(edge: .top)
             .onDisappear(perform: cancelRetry)
             .onValueChange(of: sync.account?.id) { _ in cancelRetry() }
             .onValueChange(of: profiles.activeID) { _ in cancelRetry() }

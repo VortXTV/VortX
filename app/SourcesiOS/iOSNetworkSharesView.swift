@@ -35,7 +35,7 @@ struct iOSNetworkSharesView: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .navigationTitle(Text("Network shares"))
-        .sheet(isPresented: $adding) { iOSAddNetworkShareView() }
+        .sheet(isPresented: $adding) { iOSAddNetworkShareView().vortxDialogSurface() }
         .confirmationDialog("Remove this share?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible) {
             Button("Remove", role: .destructive) { if let share = removing { store.remove(share) }; removing = nil }

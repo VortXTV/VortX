@@ -67,16 +67,15 @@ html.tv {
   color: var(--text);
 }
 
-/* Tabs: a filled focus pill so the current tab is obvious from across the room. */
+/* A consistent bright focus ring, with a second inner edge on the active tab. */
 .tv .tab:focus {
   color: var(--text);
-  background: rgba(255, 255, 255, 0.1);
   outline: 3px solid var(--accent-bright);
   outline-offset: 2px;
 }
 .tv .tab.active:focus {
-  color: var(--on-accent);
-  background: var(--accent);
+  color: var(--text);
+  box-shadow: var(--glass-active);
 }
 
 /* Slightly larger rail titles + poster names for couch legibility. */
