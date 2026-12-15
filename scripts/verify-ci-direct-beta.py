@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import pyexpat
 import re
 import selectors
 import shutil
@@ -25,7 +26,6 @@ import sys
 import tempfile
 import time
 import urllib.request
-import xml.etree.ElementTree as ET
 import zipfile
 
 REPO = "VortXTV/VortX"
@@ -876,6 +876,56 @@ def protected_apple_gate(contents, pointer, tag, source):
             "assertionCounts": {label: gate["fixtures"][label]["passLines"] for label in fixtures}}
 
 
+def junit_cases(raw, class_name, count):
+    """Read only the direct test cases in one bounded Gradle suite."""
+    require(0 < len(raw) <= 4 * 1024**2, "invalid JUnit XML size")
+    text = raw.decode("utf-8")
+    require("\0" not in text and "<!DOCTYPE" not in text and "<!ENTITY" not in text, "unsupported JUnit XML declarations")
+    cases = set()
+    depth = elements = 0
+
+    def reject(*_):
+        raise ValueError("unsupported JUnit XML declaration or namespace")
+
+    def declaration(version, encoding, standalone):
+        require(version == "1.0" and (encoding or "utf-8").lower() == "utf-8", "unsupported JUnit XML encoding")
+
+    def start(tag, attrs):
+        nonlocal depth, elements
+        depth += 1
+        elements += 1
+        require(depth <= 32 and elements <= 65536 and len(attrs) <= 64, "JUnit XML limits exceeded")
+        require("}" not in tag and tag not in ("failure", "error", "skipped", "disabled"), "invalid JUnit result")
+        if depth == 1:
+            require(tag == "testsuite" and attrs.get("name") == class_name and attrs.get("tests") == str(count)
+                    and all(attrs.get(key) == "0" for key in ("skipped", "failures", "errors"))
+                    and attrs.get("disabled", "0") == "0", "Android JUnit suite differs")
+        elif tag == "testcase":
+            name = attrs.get("name")
+            require(depth == 2 and attrs.get("classname") == class_name and attrs.get("status", "run") == "run"
+                    and name and name not in cases and len(cases) < count, "Android JUnit case differs")
+            cases.add(name)
+        else:
+            require(tag != "testsuite", "nested JUnit suite")
+
+    def end(tag):
+        nonlocal depth
+        depth -= 1
+
+    parser = pyexpat.ParserCreate(encoding="UTF-8", namespace_separator="}")
+    parser.SetParamEntityParsing(pyexpat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartDoctypeDeclHandler = parser.EntityDeclHandler = parser.ExternalEntityRefHandler = reject
+    parser.StartNamespaceDeclHandler = parser.ProcessingInstructionHandler = reject
+    parser.XmlDeclHandler = declaration
+    parser.StartElementHandler, parser.EndElementHandler = start, end
+    try:
+        parser.Parse(text, True)
+    except pyexpat.ExpatError:
+        raise ValueError("malformed JUnit XML") from None
+    require(len(cases) == count, "Android JUnit exact roster differs")
+    return cases
+
+
 def protected_android_gate(contents, tag, source):
     reports = "reports/native-sync-host/"
     toolchain = "nightly-2026-12-13" if tag == NATIVE_058_BETA2_TAG else "nightly-2026-07-19"
@@ -898,17 +948,9 @@ def protected_android_gate(contents, tag, source):
     for class_name, count in classes.items():
         name = f"TEST-{class_name}.xml"
         raw = contents["test-results/testPlayDebugUnitTest/" + name]
-        text = raw.decode("utf-8")
-        require("\0" not in text and "<!DOCTYPE" not in text and "<!ENTITY" not in text, "unsupported JUnit XML declarations")
-        suite = ET.fromstring(text)
-        cases = {node.get("name") for node in suite.findall("testcase") if node.get("classname") == class_name and
-                 node.get("status", "run") == "run" and node.get("name")}
+        cases = junit_cases(raw, class_name, count)
         required = names[class_name]
-        require(suite.tag == "testsuite" and suite.get("name") == class_name and suite.get("tests") == str(count) and
-                len(cases) == len(suite.findall("testcase")) == count and
-                all(suite.get(key) == "0" for key in ("skipped", "failures", "errors")) and suite.get("disabled", "0") == "0" and
-                not any(node.tag in ("failure", "error", "skipped", "disabled") for node in suite.iter()) and
-                isinstance(required, list) and len(set(required)) == len(required) == subset.get(class_name, 0) and
+        require(isinstance(required, list) and len(set(required)) == len(required) == subset.get(class_name, 0) and
                 set(required) <= cases, "Android JUnit exact roster or real JNI subset differs")
         if tag == NATIVE_058_BETA2_TAG and class_name == MUTATION_JNI_CLASS:
             require(BETA058_2_MUTATION_CASES <= set(required), "Android Beta 2 mutation cases missing")
@@ -1504,6 +1546,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, zipfile.BadZipFile, ET.ParseError) as error:
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
         print(f"CI direct beta verification failed: {error}", file=sys.stderr)
         raise SystemExit(1)

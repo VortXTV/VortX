@@ -97,7 +97,7 @@ test("a first load that never answers ends with the network message and a Refres
   assert.equal(requests.length, 1);
   t.mock.timers.tick(20_000);
   await flush();
-  assert.match(section.innerHTML, new RegExp(fixture.copy.network.replace(/[.]/g, "\\.")));
+  assert.ok(section.innerHTML.includes(fixture.copy.network));
   assert.match(section.innerHTML, /data-mdblist-refresh/);
 });
 

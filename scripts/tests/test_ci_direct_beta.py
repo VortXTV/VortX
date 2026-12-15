@@ -1130,6 +1130,38 @@ class NativeBeta058Contract(NativeBeta12Contract):
         contents["reports/native-sync-host/host-jni-accepted.json"] = json.dumps(accepted).encode()
         return contents
 
+    def test_junit_rejects_structural_and_encoding_ambiguity(self):
+        case = b'<testcase classname="A" name="one"/>'
+        raw = (b'<testsuite name="A" tests="1" failures="0" errors="0" skipped="0">' + case +
+               b'<system-out><![CDATA[<error/>]]></system-out></testsuite>')
+        self.assertEqual(MODULE.junit_cases(raw, "A", 1), {"one"})
+        for invalid in (raw[:-1], raw + raw, raw + b"\0", raw + b"\xff", raw.decode().encode("utf-16"),
+                        b'<?xml version="1.0" encoding="ISO-8859-1"?>' + raw,
+                        b'<!DOCTYPE testsuite [<!ENTITY value "x">]>' + raw,
+                        b'<!DOCTYPE testsuite SYSTEM "file:///invalid">' + raw,
+                        raw.replace(case, case + case), raw.replace(case, b"<wrap>" + case + b"</wrap>"),
+                        raw.replace(case, b"<wrap>" * 33 + case + b"</wrap>" * 33),
+                        raw.replace(case, case.replace(b'classname="A"', b'classname="B"')),
+                        raw.replace(case, case.replace(b'/>', b' status="skipped"/>')),
+                        raw.replace(b'tests="1"', b'tests="1" disabled="1"'),
+                        raw.replace(b'tests="1"', b'tests="1" tests="1"'),
+                        raw.replace(case, case + b'<x:failure xmlns:x="urn:invalid"/>'), raw.replace(case, case + b"<xml:failure/>"),
+                        raw + b" " * (4 * 1024**2)):
+            with self.subTest(length=len(invalid)), self.assertRaises(ValueError):
+                MODULE.junit_cases(invalid, "A", 1)
+        for flag in (b"error", b"failure", b"skipped", b"disabled"):
+            nested = case.replace(b"/>", b"><details><" + flag + b"/></details></testcase>")
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                MODULE.junit_cases(raw.replace(case, nested), "A", 1)
+
+    def test_junit_requires_original_bytes_even_when_case_names_match(self):
+        classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        contents = self.jni_contents(self.tag, self.source, classes, subset, self.engine)
+        path = next(name for name in contents if name.endswith(".xml"))
+        contents[path] += b"\n"
+        with self.assertRaisesRegex(ValueError, "original JUnit bytes"):
+            MODULE.protected_android_gate(contents, self.tag, self.source)
+
     def test_android_gate_requires_the_eleven_class_roster_on_the_new_engine(self):
         classes, subset, executed, real = MODULE.jni_tables(self.tag)
         contents = self.jni_contents(self.tag, self.source, classes, subset, self.engine)

@@ -127,16 +127,16 @@ function extract(root,directory,f1Baseline=false){
  assert(install.includes('try installationSource.withActive { result = bindFacade() }'));
  installation=installation.replace('// @@ACTUAL_CORE_INSTALLATION@@',install+'\n'+select(S+'CoreBridge.swift','    @MainActor private func retireFailedNativeInstallation('));
  output('ActualCoreInstallationWithSyntheticFacade.swift',installation);
- let oauth=read('app/Tests/ProviderOAuthCloudClearSeams.swift');
+ let providerFixtureSource=read('app/Tests/ProviderOAuthCloudClearSeams.swift');
  for(const [name,slot] of [['TraktAuth','TRAKT'],['SIMKLAuth','SIMKL']]) {
-  const marker='// @@ACTUAL_'+slot+'_CLOUD_CLEAR@@'; assert.equal(oauth.split(marker).length,2);
+  const marker='// @@ACTUAL_'+slot+'_CLOUD_CLEAR@@'; assert.equal(providerFixtureSource.split(marker).length,2);
   const members=['    private func clearCredentialsAndPublishBoundary(', '    func applyNativeCredentialClear(',
    '    private func acquirePublicationBoundary(', '    private func performCredentialBoundary(',
    '    private func acquireCredentialBoundary(', '    private func releaseCredentialBoundary(', '    private func finishSessionWrite('];
   if(name==='TraktAuth') members.push('    private func waitForSessionWrites(');
-  oauth=oauth.replace(marker,members.map(anchor=>select(S+name+'.swift',anchor)).join('\n'));
+  providerFixtureSource=providerFixtureSource.replace(marker,members.map(anchor=>select(S+name+'.swift',anchor)).join('\n'));
  }
- output('ActualOAuthCloudClearWithSyntheticIO.swift',oauth);
+ output('ActualOAuthCloudClearWithSyntheticIO.swift',providerFixtureSource);
  read('test/account-file-local-adoption-inputs.cjs');read('test/xperience-harness-inputs.cjs');
  const manifest={wholeFiles,compilerInputs,generated,declarations,f1Baseline,frozenExternalInputs,
   journalSelection:f1Baseline?{kind:'exact-immutable-v1-for-F1-negative-control',path:baselineJournal,sha256:baselineJournalSHA256}:{kind:'actual-current-source',path:S+'VortxAccountFileRestoreJournal.swift'},

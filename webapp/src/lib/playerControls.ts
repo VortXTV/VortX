@@ -879,7 +879,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         ${checked === undefined ? 'role="menuitem"' : `role="menuitemcheckbox" aria-checked="${checked}"`}${disabled ? " disabled" : ""}>${label}</button>`;
     const remember = current && speed.remembered();
     const note = !current ? "Reopen playback to change speed." : !enabled ? "Speed requires on-demand video." : speedNote;
-    sections.push(`<div class="pl-menu-h">Speed · ${rateText()}</div>${explanation(note)}
+    sections.push(`<div class="pl-menu-h">Speed · ${escapeHtml(rateText())}</div>${explanation(note)}
       ${control("slower", "Slower by 0.05×", !enabled || rate <= 0.5)}
       ${control("faster", "Faster by 0.05×", !enabled || rate >= 2)}
       ${control("remember", "Remember speed on this device · " + (remember ? "On" : "Off"),
@@ -1400,7 +1400,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const speedCurrent = () => !disposed && (ctx.canSeek?.() ?? true) && speed.current();
   // HLS live playlists can have a finite sliding window. Wait for on-demand evidence.
   const onDemand = () => !ctx.live && Number.isFinite(video.duration) && video.duration > 0 && (!hls || hls.latestLevelDetails?.live === false);
-  const rateText = () => Number.isFinite(video.playbackRate) ? video.playbackRate + "×" : "Unknown";
+  const rateText = () => {
+    const rate = video.playbackRate;
+    return Number.isFinite(rate) ? rate + "×" : "Unknown";
+  };
   const unavailable = "That speed is unavailable.";
   let speedNote = "";
   let speedReady = false;

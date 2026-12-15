@@ -91,10 +91,12 @@ jobs:
       # CodeQL only extracts Kotlin from a compilation it traces. This task configures the Android
       # modules and compiles the Play variant without invoking the private-engine release pipeline.
       # --no-build-cache keeps the restored Gradle home from ever replacing this compile with a cache hit.
+      # Use the supported Kotlin and Compose compiler only for these two traced invocations.
+      # Release validation compiles and runs the recovery tests with the shipping version too.
       - name: Compile Android Kotlin for CodeQL
         id: android_compile
         working-directory: android
-        run: ./gradlew :app:compilePlayDebugKotlin -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true --no-build-cache --no-daemon --stacktrace
+        run: ./gradlew :app:compilePlayDebugKotlin -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true --init-script ../.github/codeql/kotlin.gradle --no-build-cache --no-daemon --stacktrace
 
       # Gradle uses current app/test dependencies from this checked-out source.
       - name: Test Android sync and account recovery
@@ -102,6 +104,7 @@ jobs:
         run: >-
           ./gradlew :app:testPlayDebugUnitTest
           -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true
+          --init-script ../.github/codeql/kotlin.gradle --no-build-cache
           --tests com.vortx.android.sync.AndroidRealtimeSyncTest
           --tests com.vortx.android.engine.SourceTitleMatchTest
           --tests com.vortx.android.engine.NativePlaylistTest

@@ -23,7 +23,6 @@ import secrets
 import stat
 import struct
 import sys
-from xml.parsers.expat import ExpatError
 import zipfile
 
 
@@ -159,14 +158,25 @@ def check_library(data, size, group):
 
 def check_plist(data):
     # A compact round trip excludes duplicate keys, ignored tags and hidden metadata.
-    require(len(data) <= 64 * 1024 and data.startswith(b"<?xml"), "expected XML framework metadata")
-    doc = plistlib.loads(data, fmt=plistlib.FMT_XML)
+    # Only plistlib's fixed XML prologue and Apple DTD are valid. No field needs an entity.
+    prefix = plistlib.dumps({}).partition(b"<plist ")[0]
+    require(len(data) <= limit(FRAMEWORK + "/Info.plist") and data.startswith(prefix + b"<plist "),
+            "expected XML framework metadata")
+    body = data[len(prefix):]
+    require(body.count(b"<") <= 512 and not any(token in body for token in (b"\0", b"<!", b"<?", b"&")),
+            "unsafe framework metadata")
+    try:
+        doc = plistlib.loads(body, fmt=plistlib.FMT_XML)
+    except Exception:
+        # plistlib exposes different parser and scalar errors for malformed XML.
+        raise ManifestError("malformed framework metadata") from None
     require(isinstance(doc, dict) and set(doc) == {"AvailableLibraries", "CFBundlePackageType", "XCFrameworkFormatVersion"}
             and doc["CFBundlePackageType"] == "XFWK" and doc["XCFrameworkFormatVersion"] == "1.0"
             and isinstance(doc["AvailableLibraries"], list), "invalid framework metadata")
     missing = set(APPLE_SLICES)
     for lib in doc["AvailableLibraries"]:
-        require(isinstance(lib, dict) and lib.get("LibraryIdentifier") in missing, "unknown or duplicate slice")
+        require(isinstance(lib, dict) and isinstance(lib.get("LibraryIdentifier"), str)
+                and lib["LibraryIdentifier"] in missing, "unknown or duplicate slice")
         group = lib["LibraryIdentifier"]
         missing.remove(group)
         expected = dict(LibraryIdentifier=group, HeadersPath="Headers", LibraryPath="libvortx_ffi.a",
@@ -203,6 +213,8 @@ def check_member(name, data, size, options):
 
 
 def limit(name):
+    if name.endswith("/Info.plist"):
+        return 64 * 1024
     if name.endswith((".a", ".so")) or name == SERVER:
         return MAX_ASSET_BYTES - 1
     return 16 * MIB if name == NOTICES else MIB
@@ -472,7 +484,7 @@ def main(argv=None):
         return 0
     except ManifestError as error:
         print("Bundle rejected.", error, file=sys.stderr)
-    except (OSError, ValueError, TypeError, OverflowError, RuntimeError, IndexError, ExpatError,
+    except (OSError, ValueError, TypeError, OverflowError, RuntimeError, IndexError,
             struct.error, zipfile.BadZipFile, zipfile.LargeZipFile):
         print("Bundle rejected. Check the files, layout and destination.", file=sys.stderr)
     return 1

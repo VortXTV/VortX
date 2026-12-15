@@ -354,11 +354,12 @@ test("malformed preferences and a denied save never manufacture a chosen speed",
   ui.choose("1.75");
   ui.choose("remember");
   const [key] = rateKeys()[0];
-  for (const value of ["1.01", "3", "1e0", "NaN", "<script>"]) {
+  for (const value of ["1.01", "3", "1e0", "NaN", "<script>", "<SCRIPT>"]) {
     localStorage.values.set(key, value);
     assert.equal((await ui.play("E2")).playbackRate, 1);
     assert.equal(ui.button("remember").getAttribute("aria-checked"), "false");
-    assert.doesNotMatch(ui.open().innerHTML, /<script>/);
+    assert.equal(ui.open().querySelector("script"), null);
+    assert.match(ui.open().textContent, /Speed · 1×/);
   }
   localStorage.fault = (op, name) => { if (op === "before-set" && name === key) throw Error("full"); };
   ui.choose("remember");

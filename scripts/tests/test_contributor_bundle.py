@@ -262,6 +262,29 @@ class ContributorBundleTests(unittest.TestCase):
         info.write_bytes(plistlib.dumps(doc))
         self.cli("receipt", self.root, ok=False)
 
+    def test_framework_plist_rejects_declarations_before_parsing_and_normalizes_errors(self):
+        self.tree("apple")
+        raw = (self.framework / "Info.plist").read_bytes()
+        self.assertEqual(bundle.limit(bundle.FRAMEWORK + "/Info.plist"), 64 * 1024)
+        with mock.patch.object(plistlib, "loads", wraps=plistlib.loads) as parse:
+            bundle.check_plist(raw)
+            self.assertTrue(parse.call_args.args[0].startswith(b"<plist "))
+        for altered in (raw.replace(b"UTF-8", b"UTF-16"), raw.replace(b"Apple//DTD", b"Other//DTD"),
+                        raw.replace(b"<dict>", b"<!DOCTYPE plist><dict>", 1),
+                        raw.replace(b"<dict>", b'<!ENTITY value "x"><dict>', 1),
+                        raw.replace(b"<dict>", b"<?other x?><dict>", 1), raw.replace(b"XFWK", b"&#88;FWK"),
+                        raw.replace(b"XFWK", b"X\0FWK"), raw + b" " * 65536, raw + b"<dict/>" * 512):
+            with self.subTest(length=len(altered)), mock.patch.object(plistlib, "loads") as parse:
+                with self.assertRaises(bundle.ManifestError):
+                    bundle.check_plist(altered)
+                parse.assert_not_called()
+        field = b"<key>CFBundlePackageType</key>\n\t<string>XFWK</string>"
+        self.assertIn(field, raw)
+        for altered in (raw[:-10], raw + b"\n", raw.replace(field, field + b"\n\t" + field),
+                        raw.replace(b"<string>ios-arm64</string>", b"<array/>", 1)):
+            with self.subTest(length=len(altered)), self.assertRaises(bundle.ManifestError):
+                bundle.check_plist(altered)
+
     def test_digest_pin_and_parent_paths_before_unpack(self):
         self.tree()
         self.pack()
