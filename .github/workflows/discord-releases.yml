@@ -88,8 +88,11 @@ jobs:
           check(dest.get("channel_id") == channel and dest.get("name") == "VortX Releases")
           # No release body, user text, draft or unverified download URL is forwarded.
           version = tag[1:].replace("-beta.", " Beta ").replace("-alpha.", " Alpha ").replace("-rc.", " RC ")
+          # Only the default Users role in VortX. Never parse release text for mentions.
+          users_role = "1582394603678605402"
           message = {
-              "allowed_mentions": {"parse": []},
+              "content": f"<@&{users_role}>",
+              "allowed_mentions": {"parse": [], "roles": [users_role]},
               "embeds": [{
                   "title": "VortX " + version,
                   "url": link,
@@ -99,6 +102,8 @@ jobs:
           }
           sent = request(host, path + "?wait=true", message)
           check(sent.get("channel_id") == channel and sent.get("webhook_id") == dest["id"])
-          check(sent.get("mention_everyone") is False and not sent.get("mentions") and not sent.get("mention_roles"))
+          check(sent.get("mention_everyone") is False and sent.get("mentions") == [])
+          check(sent.get("content") == message["content"] and sent.get("mention_roles") == [users_role])
+          check(not sent.get("flags", 0) & (1 << 12))  # SUPPRESS_NOTIFICATIONS
           print("Verified delivery of", tag)
           PY
