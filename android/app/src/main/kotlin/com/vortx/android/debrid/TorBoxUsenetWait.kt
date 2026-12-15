@@ -4,7 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import java.security.MessageDigest
+import okio.ByteString.Companion.encodeUtf8
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -179,11 +179,10 @@ internal class TorBoxUsenetWait(
 
         /**
          * The release a wait belongs to: the NZB's own hash when the source carried one, else the md5 of its link
-         * (TorBox's usenet key). The same key the resolver looks the job up by.
+         * (TorBox's wire format). Used only for provider lookups, never for integrity or authentication.
          */
         fun key(nzbUrl: String, knownHash: String?): String =
-            knownHash?.lowercase() ?: MessageDigest.getInstance("MD5").digest(nzbUrl.toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
+            knownHash?.lowercase() ?: nzbUrl.encodeUtf8().md5().hex()
     }
 }
 

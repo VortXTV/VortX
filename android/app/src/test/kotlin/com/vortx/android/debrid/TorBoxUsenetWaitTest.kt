@@ -173,9 +173,8 @@ class TorBoxUsenetWaitTest {
         val owner = "owner-a"
         val key = TorBoxUsenetWait.key("https://indexer.invalid/get/1", "Fixture-Hash")
         assertEquals("fixture-hash", key)
-        val md5 = java.security.MessageDigest.getInstance("MD5").digest("https://indexer.invalid/get/1".toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        assertEquals("keyed like TorBox's own usenet hash", md5, TorBoxUsenetWait.key("https://indexer.invalid/get/1", null))
+        assertEquals("717fcb83be64de10c3453acf1bce296f", TorBoxUsenetWait.key("https://indexer.invalid/get/1", null))
+        assertEquals("09209693f5e2c35bab6c0c1efc31a316", TorBoxUsenetWait.key("https://indexer.invalid/α/雪?x=1+2", null))
         val first = board.begin(key, owner)
         assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status(key, owner))
         val progress = TorBoxUsenetProgress.observe("downloading", 0.4, 60.0, false)

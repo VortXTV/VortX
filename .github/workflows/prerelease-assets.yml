@@ -105,7 +105,7 @@ jobs:
           set -euo pipefail
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/VortXTV/VortX/contents/scripts/prerelease_assets.py?ref=$GITHUB_SHA" > "$RUNNER_TEMP/writer.py"
-          echo "d20ae0a7191074b9265a80fd0619fcc8cd9774fa3440b7d693eb15043601a3f9  $RUNNER_TEMP/writer.py" | sha256sum --check
+          echo "c0ab6d969688717b8e758637931d9172fb7d609ec5de8204f6731a205b7b3cdf  $RUNNER_TEMP/writer.py" | sha256sum --check
       - name: Add missing assets and verify their public bytes
         env:
           GH_TOKEN: ${{ github.token }}

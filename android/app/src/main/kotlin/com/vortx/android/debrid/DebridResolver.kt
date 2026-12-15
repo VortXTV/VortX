@@ -28,7 +28,6 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -1019,9 +1018,7 @@ internal class DebridResolver(
 
     /// The md5 (hex) of an nzb link: TorBox's usenet cache identifier (the usenet twin of the torrent
     /// infohash). Mirrors the Apple `TorBoxUsenetResolver.identifier(forNzbURL:)`.
-    fun usenetIdentifier(nzbUrl: String): String =
-        MessageDigest.getInstance("MD5").digest(nzbUrl.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+    fun usenetIdentifier(nzbUrl: String): String = TorBoxUsenetWait.key(nzbUrl, null)
 
     /// Which nzb md5s the user's TorBox usenet account has cached, md5 -> files. Empty (no-op) with no TorBox
     /// key. Never throws (fail-soft). Runs on IO. Mirrors the Apple usenet checkCache.

@@ -2,6 +2,8 @@
 """Verify protected arm64 Aether linkage and bind the Mac kit across final signing."""
 import argparse
 import hashlib
+import importlib.abc
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -126,9 +128,20 @@ def native_normalizer():
     actual_blob = subprocess.check_output(["git", "hash-object", "--stdin"], input=source, timeout=60).decode().strip()
     require(actual_blob == run("git", "rev-parse", "HEAD:scripts/verify-native-apple-package.py"),
             "staged native package verifier differs from the candidate source")
-    scope = {"__name__": "vortx_native_package_verifier", "__file__": str(path)}
-    exec(compile(source, str(path), "exec", dont_inherit=True), scope)
-    return scope["unsigned_hash"]
+
+    # Load only the authenticated buffer. A second open could import a swapped file or stale bytecode.
+    class VerifiedSource(importlib.abc.SourceLoader):
+        def get_filename(self, fullname):
+            return str(path)
+
+        def get_data(self, filename):
+            require(filename == str(path), "unexpected native verifier input")
+            return source
+
+    spec = importlib.util.spec_from_loader("vortx_native_package_verifier", VerifiedSource())
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    return verifier.unsigned_hash
 
 
 def identity():

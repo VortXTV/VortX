@@ -25,7 +25,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import zipfile
 
 REPO = "VortXTV/VortX"
@@ -444,14 +443,21 @@ def api_download(endpoint, destination, limit, accept=None):
 
 
 def public_download(tag, name, destination, size, expected_sha):
-    # Deliberately no GH_TOKEN or Authorization header on public tag downloads.
+    # Keep public readback anonymous even on machines with a customized curl configuration.
+    tag_version(tag)
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid public asset name")
     url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
-    with urllib.request.urlopen(url, timeout=90) as source, destination.open("xb") as target:
+    command = ["curl", "-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "4",
+               "--proto", "=https", "--proto-redir", "=https", "--max-time", "600",
+               "--max-filesize", str(positive(size)), "--", url]
+    with destination.open("xb") as target, subprocess.Popen(
+            command, stdout=subprocess.PIPE, env={"PATH": os.environ["PATH"]}) as download:
         count = 0
-        while chunk := source.read(1024**2):
+        while chunk := download.stdout.read(1024**2):
             count += len(chunk)
             require(count <= size, "public response is larger than the authenticated asset")
             target.write(chunk)
+        require(download.wait() == 0, "public tag download failed")
     require(count == size and digest(destination) == expected_sha, "public tag download bytes differ")
 
 

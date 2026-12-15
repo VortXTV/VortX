@@ -142,6 +142,28 @@ def step_block(workflow, name):
     return match.group(1)
 
 
+class NativeNormalizer(unittest.TestCase):
+    def test_imports_only_the_checked_bytes_and_rejects_a_modified_verifier(self):
+        original = ROOT / "scripts/verify-native-apple-package.py"
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+                os.environ, {"NATIVE_PACKAGE_VERIFIER_DIR": directory}):
+            staged = Path(directory) / original.name
+            staged.write_bytes(original.read_bytes())
+            read = VERIFIER.read_bounded
+
+            def swap_after_read(path):
+                data = read(path)
+                path.write_text("raise RuntimeError('unverified bytes imported')")
+                return data
+
+            with mock.patch.object(VERIFIER, "read_bounded", side_effect=swap_after_read):
+                normalize = VERIFIER.native_normalizer()
+            self.assertEqual(normalize.__name__, "unsigned_hash")
+            self.assertEqual(normalize.__module__, "vortx_native_package_verifier")
+            with self.assertRaisesRegex(ValueError, "differs from the candidate source"):
+                VERIFIER.native_normalizer()
+
+
 class ResolutionCase(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

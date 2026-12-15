@@ -6,7 +6,6 @@ and verifies its digest. Never import code from a build or extract a whole ZIP.
 from __future__ import annotations
 
 import hashlib
-import http.client
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,6 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import urllib.request
 import zipfile
 
 REPO = "VortXTV/VortX"
@@ -143,7 +141,7 @@ def digest(path):
 def extract(plan, directory):
     archive = directory / "handoff.zip"
     # curl never forwards the authorization header to the redirected storage host.
-    subprocess.run(["curl", "--silent", "--show-error", "--fail", "--location", "--proto", "=https",
+    subprocess.run(["curl", "-q", "--silent", "--show-error", "--fail", "--location", "--proto", "=https",
                     "--proto-redir", "=https", "--max-time", "600", "--max-filesize", str(plan["archive_size"]),
                     "--header", "@-", "--output", str(archive),
                     f"https://api.github.com/repos/{REPO}/actions/artifacts/{plan['artifact']}/zip"],
@@ -160,27 +158,36 @@ def extract(plan, directory):
 
 
 def upload(rid, file):
-    # The endpoint is fixed. A duplicate name can only be accepted by the subsequent digest check.
-    client = http.client.HTTPSConnection("uploads.github.com", timeout=300)
-    try:
-        with file.open("rb") as body:
-            client.request("POST", f"/repos/{REPO}/releases/{rid}/assets?name={file.name}", body, {
-                "User-Agent": "VortX-prerelease", "Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                "Content-Type": "application/octet-stream", "Content-Length": str(file.stat().st_size)})
-            response = client.getresponse()
-            require(response.status in (201, 422), f"asset upload failed for {file.name} (HTTP {response.status})")
-    finally:
-        client.close()
+    # Stream the file with a known length. Never follow redirects with the release credential.
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", file.name), "invalid asset name")
+    url = f"https://uploads.github.com/repos/{REPO}/releases/{positive(rid)}/assets?name={file.name}"
+    token = os.environ["GH_TOKEN"]
+    require(token and not re.search(r"\s", token), "invalid upload credential")
+    code = subprocess.check_output([
+        "curl", "-q", "--silent", "--show-error", "--proto", "=https", "--max-time", "600",
+        "--request", "POST", "--upload-file", str(file), "--header", "Content-Type: application/octet-stream",
+        "--header", "@-", "--output", os.devnull, "--write-out", "%{http_code}", "--", url,
+    ], input=f"Authorization: Bearer {token}\n".encode(), env={"PATH": os.environ["PATH"]})
+    # A duplicate is accepted only if the next inventory and public readback match our original bytes.
+    require(code in (b"201", b"422"), f"asset upload failed for {file.name}")
 
 
 def readback(tag, file):
+    version(tag)
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", file.name), "invalid asset name")
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{file.name}"
+    expected = positive(file.stat().st_size)
     size, hashed = 0, hashlib.sha256()
-    with urllib.request.urlopen(f"https://github.com/{REPO}/releases/download/{tag}/{file.name}", timeout=180) as stream:
-        while chunk := stream.read(1024**2):
+    command = ["curl", "-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "4",
+               "--proto", "=https", "--proto-redir", "=https", "--max-time", "600",
+               "--max-filesize", str(expected), "--", url]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, env={"PATH": os.environ["PATH"]}) as download:
+        while chunk := download.stdout.read(1024**2):
             size += len(chunk)
-            require(size <= file.stat().st_size, "public asset exceeds approved size")
+            require(size <= expected, "public asset exceeds approved size")
             hashed.update(chunk)
-    require(size == file.stat().st_size and hashed.hexdigest() == digest(file), f"public bytes differ for {file.name}")
+        require(download.wait() == 0, f"public read failed for {file.name}")
+    require(size == expected and hashed.hexdigest() == digest(file), f"public bytes differ for {file.name}")
 
 
 def attach(plan, directory):

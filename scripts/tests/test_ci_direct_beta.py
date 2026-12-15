@@ -5,6 +5,7 @@ Run by scripts/test-release-orchestration-contracts.sh in the source-contracts w
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -44,7 +45,48 @@ def frozen_file(test, tag, commit, path):
     return shown.stdout
 
 
+def check_public_transport(test, read, expected_url):
+    with mock.patch.object(subprocess, "Popen") as start:
+        process = start.return_value.__enter__.return_value
+        for content, code, error in ((b"ABC", 0, None), (b"ABC", 1, "failed"), (b"ABCD", 0, "larger|exceeds"),
+                                     (b"AB", 0, "differ"), (b"XYZ", 0, "differ")):
+            process.stdout = io.BytesIO(content)
+            process.wait.return_value = code
+            if error:
+                with test.assertRaisesRegex(ValueError, error):
+                    read()
+            else:
+                read()
+            command = start.call_args.args[0]
+            test.assertEqual(command[:2], ["curl", "-q"])
+            test.assertEqual(command[-2:], ["--", expected_url])
+            test.assertEqual(set(start.call_args.kwargs["env"]), {"PATH"})
+            test.assertNotIn("--header", command)
+            test.assertIn("--fail", command)
+            for option, value in (("--proto", "=https"), ("--proto-redir", "=https"), ("--max-filesize", "3")):
+                test.assertEqual(command[command.index(option) + 1], value)
+
+
 class HostedDirectBetaContract(unittest.TestCase):
+    def test_anonymous_public_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "sums.txt"
+            tag = "v0.5.8-beta.2"
+            proof = hashlib.sha256(b"ABC").hexdigest()
+
+            def read():
+                target.unlink(missing_ok=True)
+                MODULE.public_download(tag, target.name, target, 3, proof)
+
+            check_public_transport(self, read, f"https://github.com/VortXTV/VortX/releases/download/{tag}/sums.txt")
+            with mock.patch.object(subprocess, "Popen") as start:
+                with self.assertRaises(ValueError):
+                    MODULE.public_download(tag, "sums?token=1", target, 3, proof)
+                with self.assertRaises(FileExistsError):
+                    MODULE.public_download(tag, target.name, target, 3, proof)
+                start.assert_not_called()
+
+
     def test_engine_pin_is_exact_tag_bound_without_fallback(self):
         self.assertEqual(MODULE.ENGINE, "a3169f338f3f05da4ad3adb39a1e557c3ddcac33")
         self.assertEqual(MODULE.expected_engine("v0.5.6-beta.3"), "a3169f338f3f05da4ad3adb39a1e557c3ddcac33")

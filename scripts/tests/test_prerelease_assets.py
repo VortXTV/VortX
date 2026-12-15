@@ -218,6 +218,48 @@ class Frameworks(unittest.TestCase):
                     verify.frameworks(key, proof, payload, app)
 
 
+class Transport(unittest.TestCase):
+    def test_public_readback_is_anonymous_bounded_and_checked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "SHA256SUMS-apple.txt"
+            file.write_bytes(b"ABC")
+            fixtures.check_public_transport(self, lambda: assets.readback(TAG, file),
+                                            f"https://github.com/VortXTV/VortX/releases/download/{TAG}/{file.name}")
+            with patch.object(subprocess, "Popen") as start:
+                with self.assertRaises(ValueError):
+                    assets.readback(TAG + "/other", file)
+                start.assert_not_called()
+
+    def test_upload_is_create_only_and_does_not_redirect_or_expose_credentials(self):
+        file = Path("VortX-ios.ipa")
+        with patch.dict(os.environ, {"GH_TOKEN": "fixture-only"}), patch.object(subprocess, "check_output") as send:
+            for code in (b"201", b"422"):
+                send.return_value = code
+                assets.upload(RID, file)
+            command = send.call_args.args[0]
+            self.assertEqual(command[:2], ["curl", "-q"])
+            self.assertEqual(command[-1],
+                             f"https://uploads.github.com/repos/VortXTV/VortX/releases/{RID}/assets?name={file.name}")
+            self.assertEqual(command[command.index("--proto") + 1], "=https")
+            self.assertEqual(command[command.index("--request") + 1], "POST")
+            self.assertEqual(command[command.index("--upload-file") + 1], str(file))
+            self.assertNotIn("--location", command)
+            self.assertNotIn("-L", command)
+            self.assertNotIn("fixture-only", str(command))
+            self.assertEqual(set(send.call_args.kwargs["env"]), {"PATH"})
+            self.assertEqual(send.call_args.kwargs["input"], b"Authorization: Bearer fixture-only\n")
+            for code in (b"200", b"302", b"401", b"500"):
+                send.return_value = code
+                with self.assertRaises(ValueError):
+                    assets.upload(RID, file)
+            send.reset_mock()
+            with self.assertRaises(ValueError):
+                assets.upload(RID, Path("bad.ipa&name=other.ipa"))
+            with self.assertRaises(ValueError):
+                assets.upload(True, file)
+            send.assert_not_called()
+
+
 class Workflow(unittest.TestCase):
     def test_completion_does_not_run_untrusted_code_or_modify_release_state(self):
         text = (ROOT / ".github/workflows/prerelease-assets.yml").read_text()
