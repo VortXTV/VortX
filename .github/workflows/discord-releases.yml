@@ -1,0 +1,104 @@
+name: Discord release announcements
+
+on:
+  # Run on main after the release checks. Never execute code from the triggering build.
+  workflow_run:
+    workflows: ["Release apps (iOS + tvOS + macOS)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Public VortX release tag to announce
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  announce:
+    if: >-
+      github.repository == 'VortXTV/VortX' &&
+      github.repository_id == '1261501126' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == '1' &&
+      ((github.event_name == 'workflow_dispatch' && github.actor_id == '50227842' &&
+        github.triggering_actor == 'mamaclapper') ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'release' &&
+        github.event.workflow_run.workflow_id == 293211344 &&
+        github.event.workflow_run.run_attempt == 1 &&
+        github.event.workflow_run.head_repository.id == 1261501126 &&
+        github.event.workflow_run.conclusion == 'success' &&
+        startsWith(github.event.workflow_run.head_branch, 'v')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: discord-public-releases
+    steps:
+      - name: Announce a verified public version in the release channel
+        env:
+          RELEASE_TAG: ${{ github.event.workflow_run.head_branch || inputs.tag }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import http.client
+          import json
+          import os
+          import re
+
+          def check(condition):
+              if not condition:
+                  raise SystemExit("Release or channel verification failed.")
+
+          def request(host, path, message=None):
+              conn = http.client.HTTPSConnection(host, timeout=20)
+              try:
+                  data = json.dumps(message).encode() if message else None
+                  conn.request("POST" if message else "GET", path, data, {
+                      "User-Agent": "VortX-Release-Notices",
+                      "Content-Type": "application/json",
+                  })
+                  result = conn.getresponse()
+                  check(result.status == 200)
+                  return json.loads(result.read(2_000_000))
+              except Exception:
+                  # The request path is a channel credential. Never print exceptions or retry a POST.
+                  raise SystemExit("Could not verify delivery. Check the channel before retrying.") from None
+              finally:
+                  conn.close()
+
+          tag = os.environ["RELEASE_TAG"]
+          check(re.fullmatch(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:-(?:alpha|beta|rc)\.[0-9]{1,4})?", tag))
+          repo = "VortXTV/VortX"
+          link = f"https://github.com/{repo}/releases/tag/{tag}"
+          release = request("api.github.com", f"/repos/{repo}/releases/tags/{tag}")
+          check(release.get("tag_name") == tag and release.get("draft") is False)
+          check(release.get("html_url") == link and release.get("published_at"))
+          check(os.environ["GITHUB_EVENT_NAME"] in ("workflow_run", "workflow_dispatch"))
+          check(os.environ["GITHUB_REF"] == "refs/heads/main")
+
+          host = "discord.com"
+          hook = os.environ.pop("DISCORD_WEBHOOK")
+          check(re.fullmatch(r"https://discord\.com/api/webhooks/[0-9]{17,20}/[a-zA-Z0-9_.-]{50,160}", hook))
+          path = hook.removeprefix("https://discord.com")
+          dest = request(host, path)
+          channel = "1582171545982472192"
+          check(dest.get("id") == path.split("/")[3] and dest.get("application_id") is None)
+          check(dest.get("type") == 1 and dest.get("guild_id") == "1349583288917950494")
+          check(dest.get("channel_id") == channel and dest.get("name") == "VortX Releases")
+          # No release body, user text, draft or unverified download URL is forwarded.
+          version = tag[1:].replace("-beta.", " Beta ").replace("-alpha.", " Alpha ").replace("-rc.", " RC ")
+          message = {
+              "allowed_mentions": {"parse": []},
+              "embeds": [{
+                  "title": "VortX " + version,
+                  "url": link,
+                  "color": 0xF59E0B,
+                  "description": f"[Read the release notes and get the official downloads]({link})",
+              }],
+          }
+          sent = request(host, path + "?wait=true", message)
+          check(sent.get("channel_id") == channel and sent.get("webhook_id") == dest["id"])
+          check(sent.get("mention_everyone") is False and not sent.get("mentions") and not sent.get("mention_roles"))
+          print("Verified delivery of", tag)
+          PY

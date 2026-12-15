@@ -1,8 +1,8 @@
-# Contributor engine
+# Contributor Engine
 
 Want to test a change to the Apple or Android app? You can request a compiled copy of the VortX engine for local development. The kit is available by invitation. The engine source stays private.
 
-**[Request access in GitHub Discussions](https://github.com/VortXTV/VortX/discussions)**. Tell us which platform you work on and what you plan to change. A link to an existing issue or pull request helps. Keep account details, logs and download links out of the discussion.
+**[Request access in GitHub Discussions](https://github.com/orgs/VortXTV/discussions/335)**. Tell us which platform you work on and what you plan to change. A link to an existing issue or pull request helps. Keep account details, logs and download links out of the discussion.
 
 If you just want to watch, [install VortX](INSTALLING.md). You can also [contribute](../CONTRIBUTING.md) documentation, review code and run many tests without a kit.
 
@@ -17,15 +17,17 @@ Both build tools use Python 3.11 or later and a macOS sandbox. Prepare the platf
 
 ## From invitation to local build
 
-1. Read the [engine binary licence](../ENGINE-BINARY-LICENSE.md). Keep the archive, its licence and third-party notices in a private directory outside the repository.
+1. Read the [engine binary licence](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/ENGINE-BINARY-LICENSE.md). Keep the archive, its licence and third-party notices in a private directory outside the repository.
 2. Check out the **app revision** in your invitation. The tools take a separate **engine revision** as `--revision`. Check the archive and compatibility record against the SHA-256 values supplied separately by a maintainer. Stop if a value differs.
-3. Follow the unpacking instructions in the invitation. Run the [kit verifier](../scripts/verify-local-engine-kit.py) and the [Apple](../scripts/check-local-apple-engine-link.py) or [Android](../scripts/link-local-android-engine.py) link check. These confirm that your tools can use the engine.
+3. Follow the unpacking instructions in the invitation. Run the [kit verifier](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/scripts/verify-local-engine-kit.py) and the [Apple](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/scripts/check-local-apple-engine-link.py) or [Android](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/scripts/link-local-android-engine.py) link check. These confirm that your tools can use the engine.
 4. Use a fresh private build directory for the full Debug build. The commands below list the required inputs. Your invitation explains where to find each one.
 
 ```sh
 python3 -IB scripts/build-local-apple-app.py --help
 python3 -IB scripts/build-local-android-app.py --help
 ```
+
+Use the scripts from your invited revision. The links above show the [Build 306 public source](https://github.com/VortXTV/VortX/tree/v0.5.8-beta.2) for reference.
 
 The local tools keep release signing off. The Apple linker can add an ad hoc signature. Android APKs use a separate application ID and need local signing before installation. A successful build checks that the app links to the matching engine. Test the behaviour you changed separately, and say which devices you used.
 

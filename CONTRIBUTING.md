@@ -51,11 +51,11 @@ fix(ios): stop the player straddling the previous title
 chore: bump the fetch script pins
 ```
 
-### Using a contributor kit
+### Using the Contributor Engine
 
-The [contributor engine guide](docs/CONTRIBUTOR-ENGINE.md) explains how to request access, choose a platform and check a local build.
+[Request a kit in the access discussion](https://github.com/orgs/VortXTV/discussions/335) and read the [local build guide](docs/CONTRIBUTOR-ENGINE.md). You can contribute documentation and run many tests without a kit.
 
-If you receive a kit, read the [engine binary licence](ENGINE-BINARY-LICENSE.md) before building. Keep the kit and any apps you build with it local. Share your app source changes and test results without attaching binaries, credentials or private logs.
+Read the [engine binary licence](ENGINE-BINARY-LICENSE.md) before building. Keep the kit and any apps you build with it local. Share your app source changes and test results without attaching binaries, credentials or private logs.
 
 ### Engine source never reaches this repo
 

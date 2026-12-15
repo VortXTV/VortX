@@ -1,41 +1,55 @@
 <p align="center">
-  <strong><a href="docs/CONTRIBUTOR-ENGINE.md">Contributor engine</a></strong> · Request an invite to build and test the Apple or Android app locally.
+  <img src="docs/vortx-banner.svg" width="480" alt="VortX">
+</p>
+
+<h1 align="center">Everything. VortXed.</h1>
+<p align="center">Your library, your sources, your screen.</p>
+
+<p align="center">
+  <a href="https://github.com/VortXTV/VortX/releases/latest"><img src="https://img.shields.io/github/v/release/VortXTV/VortX?style=flat-square&amp;label=latest&amp;labelColor=201b16&amp;color=f59e0b" alt="Latest VortX release"></a>
+  <a href="https://github.com/VortXTV/VortX/releases"><img src="https://img.shields.io/github/downloads/VortXTV/VortX/total?style=flat-square&amp;label=downloads&amp;labelColor=201b16&amp;color=f59e0b" alt="All releases and downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/VortXTV/VortX?style=flat-square&amp;labelColor=201b16&amp;color=fdf6e3" alt="App licence"></a>
 </p>
 
 <p align="center">
-  <img src="docs/vortx-banner.svg" width="560" alt="VortX">
+  <strong><a href="#downloads">Downloads</a></strong> · <a href="docs/INSTALLING.md">Install</a> · <a href="#watch-party">Watch Party</a> · <a href="https://web.vortx.tv">Web player</a> · <a href="docs/CONTRIBUTOR-ENGINE.md">Contributor Engine</a>
 </p>
+
+VortX brings your add-ons, debrid and Usenet services, and personal media servers into one player. Keep separate profiles, save titles to your Library and pick up on another screen with a VortX account.
+
+## Downloads
+
+**[0.5.8 Beta 2 · Build 306](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.2)** · [Full release notes](docs/releases/0.5.8-beta.2.md) · [Checksums](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/SHA256SUMS.txt) · [Build provenance](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-Hosted-Direct-Beta-Provenance.json)
+
+| Device | Download | Requirements |
+| --- | --- | --- |
+| Apple TV | **[Full IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-v0.5.8-beta.2-ci.ipa)** · [Lite IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-lite-v0.5.8-beta.2-ci.ipa) | tvOS 18 or later |
+| iPhone and iPad | **[iOS IPA](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-iOS-v0.5.8-beta.2-ci.ipa)** · [AltStore source](https://vortx.tv/altstore.json) | iOS or iPadOS 16 or later |
+| Mac | **[Apple silicon DMG](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-macOS-v0.5.8-beta.2-ci.dmg)** | macOS 14 or later |
+| Android TV, phones and tablets | **[Full APK with mpv](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-full-mpv-universal.apk)** · [Play APK with Media3](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-play-media3-universal.apk) | Android 8 or later · Technical preview |
+| Web | **[Open the player](https://web.vortx.tv)** | Modern browser · Direct streams |
+
+On Android TV, type **[dl.vortx.tv](https://dl.vortx.tv)** for the Build 306 Full APK. For AltStore or SideStore, add `https://vortx.tv/altstore.json` under **Browse → Sources → +**. The [installation guide](docs/INSTALLING.md) covers signing and updates. Prefer a stable build? [Get 0.5.7, Build 302](https://github.com/VortXTV/VortX/releases/tag/v0.5.7).
 
 <p align="center">
-  <strong>Everything. VortXed.</strong><br>
-  Your library, your sources, your screen.
+  <a href="https://discord.gg/p4cyzFYfNm"><img src="docs/vix-wave.png" width="64" alt="Vix waving"></a><br>
+  <a href="https://discord.gg/p4cyzFYfNm"><img src="https://img.shields.io/badge/Discord-Join%20VortX-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white&amp;labelColor=25212a" alt="Join the VortX Discord"></a>
 </p>
-
 <p align="center">
-  <a href="https://github.com/VortXTV/VortX/releases/latest"><img src="https://img.shields.io/github/v/release/vortxtv/VortX?label=latest&color=4c8dff" alt="Latest release"></a>
-  <a href="https://github.com/VortXTV/VortX/releases"><img src="https://img.shields.io/github/downloads/vortxtv/VortX/total?color=4c8dff" alt="Downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/vortxtv/VortX?color=4c8dff" alt="License"></a>
-  <img src="https://img.shields.io/badge/platforms-tvOS%20%C2%B7%20iOS%20%C2%B7%20iPadOS%20%C2%B7%20macOS%20%C2%B7%20Android%20%C2%B7%20Web-4c8dff" alt="Platforms">
+  <strong><a href="https://discord.gg/p4cyzFYfNm">Join the VortX Discord</a></strong> for setup help, beta testing and Watch Party meetups.<br>
+  <a href="docs/SUPPORT.md">Report a problem</a> · <a href="https://www.reddit.com/r/Vortx/">Reddit</a> · <a href="https://vortx.tv">Website</a>
 </p>
 
-# VortX
-
-VortX is a media app for **Apple TV, iPhone, iPad, Mac, Android phones, tablets and TVs**, with a **web app** in your browser. Bring your add-ons, debrid and Usenet services and personal media servers, pick a source and keep your profiles, Library and progress together with a VortX account.
-
-**VortX is Apple first.** Android is available as a technical preview, so expect missing features and rough edges compared with the Apple apps.
-
-**[Download VortX](https://github.com/VortXTV/VortX/releases/latest)** · **[Installation guide](docs/INSTALLING.md)** · **[Web app](https://web.vortx.tv)** · **[Website](https://vortx.tv)** · **[Report a problem](docs/SUPPORT.md)** · **[Community](https://www.reddit.com/r/Vortx)**
-
-## VortX 0.5.8 Beta 2
-
-**[Download Build 306](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.2)** for Apple TV, iPhone, iPad, Mac and Android. See the [full Beta 2 notes](docs/releases/0.5.8-beta.2.md) for device support, fixes and performance measurements. The previous stable release is [0.5.7, Build 302](https://github.com/VortXTV/VortX/releases/tag/v0.5.7).
+## What’s new in Beta 2
 
 - **Watch Party** lets you browse together, chat and follow the host’s playback. Each viewer chooses their own stream.
 - **Next** looks for the add-on, release, quality and audio you last chose, including changes you made during an episode.
 - **Sources** lets you search release names, customise badges and expand results from one add-on.
 - **Playback controls** fit smaller screens. Apple devices process large account updates in the background, and Android reuses sorted results when the list stays the same.
 
-Building the app? [Request a contributor engine kit](docs/CONTRIBUTOR-ENGINE.md) for Apple or Android. An invitation includes the compiled libraries, compatibility details and verification steps.
+### Contributor Engine
+
+Building the Apple or Android app? [Request a development kit](https://github.com/orgs/VortXTV/discussions/335) with your platform and the change you want to test. Approved contributors receive compiled libraries and checks for the matching app revision. The [kit guide](docs/CONTRIBUTOR-ENGINE.md) explains how to verify the download and run a local build.
 
 ## Watch Party
 
@@ -43,24 +57,14 @@ Sign in with an adult profile and open **Watch Party** to start a room or join w
 
 1. **Invite friends.** Share the link privately. It contains the room key and lasts up to 30 minutes. On TV, **Pair by phone** lets you enter a friend’s invitation on your phone.
 2. **Pick a title.** Guests see the host’s choice and use their own sources. Choose the same cut at 1× speed. The host controls playback.
-3. **Turn on chat** to show or hide the chat panel during playback. Choose a nickname and change it whenever you like. Closing the panel keeps you in the room.
+3. Choose **Turn on chat** on Apple or **Turn on party chat** on Android. Use the player’s chat button to show or hide the panel without leaving the room. On TV, use a paired phone to send messages or change your nickname.
 4. **Use your phone.** Choose **Chat on phone**, scan the code and compare the six digits before approving. Hosts can choose **Chat & controls**. Guests can chat. After locking the phone, return to the same tab to reconnect.
 
-To leave and hide the controls on this device, turn off **Watch Party** in Appearance settings (**Show Watch Party** on Android). See the [room and pairing guide](docs/releases/0.5.8-beta.2.md#watch-party) for expiry, privacy and how to resume a party.
+To leave and hide the controls on this device, turn off **Watch Party** in Appearance settings (**Show Watch Party** on Android). See the [room and pairing guide](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/docs/releases/0.5.8-beta.2.md#watch-party) for expiry, privacy and how to resume a party.
 
-## Choose your download
+## Which edition should I install?
 
-| Device | Package | Minimum system |
-| --- | --- | --- |
-| iPhone and iPad | `VortX-iOS-<tag>-ci.ipa` | iOS or iPadOS 16 |
-| Apple TV | `VortX-tvOS-<tag>-ci.ipa` (VortX) or `VortX-tvOS-lite-<tag>-ci.ipa` (VortX Lite) | tvOS 18 |
-| Mac with Apple silicon | `VortX-macOS-<tag>-ci.dmg` | macOS 14 |
-| Android phone, tablet and TV | `...-mpv-universal.apk` (mpv player) or `...-play-media3-universal.apk` (Media3 player) | Android 8.0 (API 26) |
-| Any modern browser | [web.vortx.tv](https://web.vortx.tv), nothing to install | |
-
-The Apple IPAs need a sideloading tool that can sign them. Apple has not checked the Mac app, so macOS warns you the first time you open it; the [Mac guide](https://github.com/VortXTV/VortX/wiki/Install-on-Mac) shows how to get past that. Each Android APK contains both the phone and the TV interface, so there is no separate phone or TV download. The `.aab` file is for store distribution and cannot be installed directly.
-
-### Apple TV: VortX or VortX Lite?
+### Apple TV
 
 | | VortX | VortX Lite |
 | --- | --- | --- |
@@ -69,13 +73,11 @@ The Apple IPAs need a sideloading tool that can sign them. Apple has not checked
 | Top Shelf on the Apple TV Home Screen | Yes | No |
 | Best for | Playing every kind of source | Sources that already arrive as direct links |
 
-VortX also offers **Direct Links Only** in Settings. A direct link does not guarantee privacy, availability or permission to view the content. VortX and VortX Lite are separate apps: installing one does not replace the other or move its device settings.
+The Full app also offers **Direct Links Only** in Settings. Full and Lite install separately and keep their own settings. Both IPAs need signing. For dynamic Top Shelf, the signer must keep the extension and shared storage. [Check your Apple TV setup](docs/INSTALLING.md#top-shelf-on-apple-tv).
 
-### Android editions
+### Android
 
-Download [Beta 2 Full with mpv](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-full-mpv-universal.apk) or [Beta 2 Play with Media3](https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-0.5.8-play-media3-universal.apk).
-
-Both Android packages run on phones, tablets and Android TV. The mpv package uses the mpv player and can also use Media3. The Media3 package uses only Android's Media3 player. Keep the same package and signer when you update.
+Both Android packages run on phones, tablets and Android TV. The mpv package uses the mpv player and can also use Media3. The Media3 package uses only Android's Media3 player. Keep the same package and signer when you update. Install an APK on your device. The AAB is for store distribution.
 
 ### The web app
 
@@ -174,15 +176,9 @@ These screenshots are from an earlier version of the Apple TV app. Controls and 
 
 Start with the [installation guide](docs/INSTALLING.md). Download from the **official GitHub release**, check its version, and use the same app and signing setup when you update. You do not need to uninstall first.
 
-On Mac, drag VortX from the DMG into Applications. If macOS blocks the official download, use **System Settings > Privacy & Security > Open Anyway**, or clear the download flag with:
+Sign the iOS and tvOS IPAs with a compatible tool. On an Apple silicon Mac, drag VortX from the DMG into Applications. The app uses an ad hoc signature and macOS may warn you on first launch. [Check the package and follow the Mac steps](docs/INSTALLING.md#mac).
 
-```sh
-xattr -dr com.apple.quarantine /Applications/VortX.app
-```
-
-This only removes the download flag. It does not notarize the app or prove that it is safe.
-
-For the current version, use the [Android direct download](https://dl.vortx.tv/apk) or add the [VortX source](https://vortx.tv/altstore.json) to AltStore. To get a specific version or keep your existing Android edition, use the links on its [GitHub release page](https://github.com/VortXTV/VortX/releases).
+For the latest builds, use the [Android direct download](https://dl.vortx.tv/apk), [AltStore and SideStore source](altstore/README.md) or [GitHub releases](https://github.com/VortXTV/VortX/releases).
 
 ## Security and privacy
 
@@ -217,7 +213,7 @@ See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party notices. Cr
 
 ## License and independence
 
-The public application code is covered by the [license in LICENSE](LICENSE). The [contributor engine licence](ENGINE-BINARY-LICENSE.md) covers the compiled engine supplied separately to contributors. Third-party components retain their own licences. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Contributions require the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+The public application code is covered by the [license in LICENSE](LICENSE). The [contributor engine licence](https://github.com/VortXTV/VortX/blob/v0.5.8-beta.2/ENGINE-BINARY-LICENSE.md) covers the compiled engine supplied separately to contributors. Third-party components retain their own licences. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Read [CONTRIBUTING.md](CONTRIBUTING.md) for the [CLA](CLA.md) requirement.
 
 VortX is independent and is not affiliated with or endorsed by Stremio, Apple or any content provider. It is a client for sources you supply, not a content host. See the [legal and third-party add-on policy](docs/LEGAL.md).
 
