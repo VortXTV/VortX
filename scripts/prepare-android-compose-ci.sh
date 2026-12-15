@@ -10,7 +10,7 @@ mkdir -m 700 "$repo"
 fetch() {
     local path="$1" digest="$2" base
     mkdir -p "$repo/${path%/*}"
-    for base in https://repo.maven.apache.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+    for base in https://maven-central.storage-download.googleapis.com/maven2 https://repo.maven.apache.org/maven2; do
         if curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 \
             --retry 2 --retry-delay 2 "$base/$path" -o "$repo/$path"; then
             (cd "$repo" && printf '%s  %s\n' "$digest" "$path" | shasum -a 256 -c -) || return 1
@@ -28,11 +28,20 @@ fetch "$plugin.pom" ea9cea121c2fd86b5bad62b73ceef932f7eaa11971f49aa38de444a67d7a
 fetch "$plugin.module" 79ac80f92e657691d9aa840ecf2e0b0182ccad9bdad1f21d823a9d6f2e3cbc0d
 fetch "$plugin-gradle96.jar" a552f954c37ab24436c5890438afddad07e854131f15e1cce8cae2225d51996d
 
-# Restrict the runner-local repository to these two coordinates. Keep project repositories untouched.
+# Restrict the runner-local repository to these two coordinates. Do not alter the project's settings file.
 init="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
 mkdir -p "$init"
 cat > "$init/vortx-compose.init.gradle" <<'GRADLE'
 beforeSettings { settings ->
+    // A shared runner can hit Central's HTTP 429 during plugin or library resolution.
+    // Keep Google Android first and the regular Central endpoint as the fallback for mirror misses.
+    [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repos ->
+        repos.google()
+        repos.maven {
+            name = "CentralMirror"
+            url = "https://maven-central.storage-download.googleapis.com/maven2/"
+        }
+    }
     settings.pluginManagement.repositories {
         exclusiveContent {
             forRepository {

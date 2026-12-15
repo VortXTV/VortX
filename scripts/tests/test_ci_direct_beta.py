@@ -1388,10 +1388,18 @@ printf 'invalid marker' > "$2"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((sandbox / "init.d").exists())
                 attempts = (sandbox / "attempts").read_text().splitlines()
-                self.assertIn("https://repo.maven.apache.org/maven2/", attempts[0])
+                self.assertIn("https://maven-central.storage-download.googleapis.com/maven2/", attempts[0])
                 self.assertEqual(len(attempts), 2 if failure == "missing" else 1)
                 if failure == "missing":
-                    self.assertIn("https://maven-central.storage-download.googleapis.com/maven2/", attempts[1])
+                    self.assertIn("https://repo.maven.apache.org/maven2/", attempts[1])
+
+    def test_ci_mirrors_both_plugin_and_project_transitive_resolution(self):
+        prepare = (ROOT / "scripts/prepare-android-compose-ci.sh").read_text()
+        init = prepare.split("<<'GRADLE'\n", 1)[1].split("\nGRADLE", 1)[0]
+        self.assertIn("[settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories]", init)
+        self.assertLess(init.index("repos.google()"), init.index("repos.maven {"))
+        self.assertIn('url = "https://maven-central.storage-download.googleapis.com/maven2/"', init)
+        self.assertIn('includeVersion("org.jetbrains.kotlin", "compose-compiler-gradle-plugin", "2.5.0")', init)
 
     def test_android_release_builds_both_editions_with_one_compiler_at_a_time(self):
         # Full and Play both compile the TV UI. Parallel release compilers exhausted the runner heap.
