@@ -123,22 +123,23 @@ class RosterClockRegressionTest {
         assertEquals(50.875, transition.effectiveModified, 0.0)
 
         var replaced = false
-        var adopted: Double? = null
+        val adopted = mutableListOf<Double>()
         var pushCount = 0
         applyRosterPullMergeTransition(
             transition = transition,
             replaceProfiles = { replaced = true },
-            adoptWatermark = { adopted = it },
+            adoptWatermark = { adopted += it },
             schedulePush = { pushCount += 1 },
         )
         assertFalse(replaced)
-        assertEquals(50.875, requireNotNull(adopted), 0.0)
+        val watermark = adopted.single()
+        assertEquals(50.875, watermark, 0.0)
         assertEquals(0, pushCount)
 
         val republished = SettingsBackup.settingsBlobFor(
             pulledBlob = null,
             roster = transition.profiles,
-            rosterModifiedSeconds = requireNotNull(adopted),
+            rosterModifiedSeconds = watermark,
             bundleId = "com.vortx.android",
             now = Date(0L),
         )
