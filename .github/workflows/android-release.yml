@@ -80,7 +80,8 @@ jobs:
                 refs/tags/v0.5.8-beta.2-candidate.1:v0.5.8-beta.2-candidate.1|\
                 refs/tags/v0.5.8-beta.2-candidate.2:v0.5.8-beta.2-candidate.2|\
                 refs/tags/v0.5.8-beta.2-candidate.3:v0.5.8-beta.2-candidate.3|\
-                refs/tags/v0.5.8-beta.2-candidate.4:v0.5.8-beta.2-candidate.4) ;;
+                refs/tags/v0.5.8-beta.2-candidate.4:v0.5.8-beta.2-candidate.4|\
+                refs/tags/v0.5.8-beta.2-candidate.5:v0.5.8-beta.2-candidate.5) ;;
                 *) echo "::error::Protected candidate ref and input must match an exact reviewed pair"; exit 1 ;;
               esac
               [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REPOSITORY" == VortXTV/VortX &&
@@ -257,7 +258,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5'
         working-directory: android
         timeout-minutes: 15
         env:
@@ -304,7 +306,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5'
         working-directory: android
         timeout-minutes: 20
         env:
@@ -336,7 +339,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.1 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
             suites+=(
               diagnostics.DiagnosticExportTest
               profile.ProfileSelectionWiringTest
@@ -356,12 +360,14 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.1 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
             test -s "$VORTX_JNI_LIBRARY" && test ! -L "$VORTX_JNI_LIBRARY"
             test "$(sha256sum "$VORTX_JNI_LIBRARY" | cut -d' ' -f1)" = "$VORTX_JNI_EXPECTED_SHA256"
             export VORTX_JNI_SYNC=1
             if [[ "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
-                  "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ]]; then
+                  "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
+                  "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
               export VORTX_EXPECT_ARCHIVE_REPLAY=1
               export VORTX_EXPECT_EDITION_RESUME=1
             fi
@@ -376,7 +382,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.1 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
             suites+=(player.PlayerTvExitContractTest)
           fi
           reports=app/build/test-results/testPlayDebugUnitTest
@@ -439,7 +446,7 @@ jobs:
           VORTX_KEYSTORE_PASSWORD: ${{ secrets.VORTX_KEYSTORE_PASSWORD }}
           VORTX_KEY_ALIAS: ${{ secrets.VORTX_KEY_ALIAS }}
           VORTX_KEY_PASSWORD: ${{ secrets.VORTX_KEY_PASSWORD }}
-        run: ./gradlew :app:assembleFullRelease :app:assemblePlayRelease :app:bundlePlayRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleFullRelease :app:assemblePlayRelease :app:bundlePlayRelease --no-daemon --max-workers=1 --no-parallel -Pkotlin.compiler.execution.strategy=in-process --stacktrace
 
       - name: Verify native-only engine in every Android artifact
         run: |

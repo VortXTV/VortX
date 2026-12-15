@@ -35,14 +35,15 @@ CHECKER = load("ci_direct_beta", "scripts/verify-ci-direct-beta.py")
 SOURCE = "a" * 40
 # Frozen: 0.5.8 Beta 1 is built from this ref on the AetherEngine 7.53.0 graph; its map entry never changes.
 CANDIDATE = "refs/tags/v0.5.8-beta.1-candidate.3"
-BETA2 = "refs/tags/v0.5.8-beta.2-candidate.4"
-BETA2_782 = ("refs/tags/v0.5.8-beta.2-candidate.2", "refs/tags/v0.5.8-beta.2-candidate.3", BETA2)
+BETA2 = "refs/tags/v0.5.8-beta.2-candidate.5"
+BETA2_782 = ("refs/tags/v0.5.8-beta.2-candidate.2",
+               "refs/tags/v0.5.8-beta.2-candidate.3", "refs/tags/v0.5.8-beta.2-candidate.4", BETA2)
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
 BETA1_PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
 BETA2_PRIOR = "refs/tags/v0.5.8-beta.2-candidate.1"
 PRIOR = (*BETA1_PRIOR, BETA2_PRIOR)
 # Unreviewed refs that must fail closed in every gate.
-UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.5",
+UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.6",
               "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.1")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",

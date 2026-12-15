@@ -124,7 +124,7 @@ jobs:
           VORTX_KEYSTORE_PASSWORD: vortx-adhoc-ci-store
           VORTX_KEY_ALIAS: adhoc-release
           VORTX_KEY_PASSWORD: vortx-adhoc-ci-store
-        run: ./gradlew :app:assembleFullRelease :app:assemblePlayRelease :app:bundlePlayRelease --no-daemon --stacktrace
+        run: ./gradlew :app:assembleFullRelease :app:assemblePlayRelease :app:bundlePlayRelease --no-daemon --max-workers=1 --no-parallel -Pkotlin.compiler.execution.strategy=in-process --stacktrace
 
       - name: Check player startup caller contracts
         run: |
