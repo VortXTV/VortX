@@ -124,8 +124,11 @@ internal class NextVideoBuffer private constructor(
     fun deliveryLifetime(nowMs: Long): Long? =
         expiry?.takeIf { byteCount.toLong() != length }?.minus(nowMs)
 
-    fun canContinue(nowMs: Long, marginMs: Long = 120_000L): Boolean =
-        deliveryLifetime(nowMs)?.let { it > marginMs } ?: true
+    fun canContinue(nowMs: Long): Boolean =
+        deliveryLifetime(nowMs)?.let { it > CONTINUATION_MARGIN_MS } ?: true
+
+    fun sameOpening(other: NextVideoBuffer): Boolean =
+        file == other.file && prefix.contentEquals(other.prefix) && suffix.contentEquals(other.suffix)
 
     fun reader() = requests.reader { !unavailable }
 
@@ -169,6 +172,9 @@ internal class NextVideoBuffer private constructor(
     private data class Entity(val length: Long, val validator: String?)
 
     companion object {
+        // Allow for uncached reads and initial seeks after the switch.
+        const val CONTINUATION_MARGIN_MS = 120_000L
+
         private const val CHUNK = 64 * 1024
         private const val HEAD = 8 shl 20
         private const val TAIL = 1 shl 20

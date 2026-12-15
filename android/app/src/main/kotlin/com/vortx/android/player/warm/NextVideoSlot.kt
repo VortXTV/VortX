@@ -66,7 +66,7 @@ internal class NextVideoSlot(
                 try {
                     val video = NextVideoBuffer.load(reads, selected.url, expectedSize)
                     reads.checkCurrent()
-                    if (!canRequest()) throw java.io.IOException("Preparation expired")
+                    if (!canRequest() || held?.confirms(video) == false) throw java.io.IOException("Preparation expired")
                     reads.pendingAccess = null
                     val player = NextVideoPlayback(reads, video, wallMs)
                     candidate = player

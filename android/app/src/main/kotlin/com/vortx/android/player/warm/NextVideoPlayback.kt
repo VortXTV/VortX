@@ -20,10 +20,9 @@ internal class NextVideoPlayback(
     private val wallMs: () -> Long = System::currentTimeMillis,
 ) : AutoCloseable {
     private val lifetime = video.deliveryLifetime(wallMs())
-    private val margin = lifetime?.let { (it / 2).coerceIn(10_000L, 120_000L) } ?: 120_000L
 
     // Don't burn the one renewal of a short-lived signed CDN route several minutes too early.
-    val renewWithinMs = lifetime?.let { (it - margin - 8_000L).coerceIn(5_000L, 90_000L) } ?: Long.MAX_VALUE
+    val renewWithinMs = lifetime?.let { (it - NextVideoBuffer.CONTINUATION_MARGIN_MS - 8_000L).coerceIn(5_000L, 90_000L) } ?: Long.MAX_VALUE
 
     private val path = "/${UUID.randomUUID()}/${UUID.randomUUID()}"
     private val listener = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
@@ -37,7 +36,8 @@ internal class NextVideoPlayback(
     private val readers = linkedMapOf<Socket, NextVideoRequests>()
     @Volatile private var attached: Playable? = null
     val bytes get() = video.byteCount
-    fun usable(): Boolean = !listener.isClosed && !video.unavailable && video.canContinue(wallMs(), margin)
+    fun confirms(replacement: NextVideoBuffer) = video.sameOpening(replacement)
+    fun usable(): Boolean = !listener.isClosed && !video.unavailable && video.canContinue(wallMs())
 
     @Synchronized
     fun attach(incoming: Playable, timeMs: Long): Playable? {

@@ -154,7 +154,7 @@ class NextVideoSlotTest {
     }
 
     @Test fun aShortSignedLinkUsesItsLastRefreshNearTheHandoff() = runBlocking {
-        for (lifetime in listOf(90_000L, 180_000L)) {
+        for (lifetime in listOf(150_000L, 180_000L)) {
             val large = EpisodeOrigin((9 shl 20) + 128)
             var wall = 1_750_000_000_000L
             val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
@@ -220,7 +220,7 @@ class NextVideoSlotTest {
         } finally { pending.close() }
     }
 
-    @Test fun thirtySecondLinkIsFreshAtTheActualHandoffAfterThePhoneCountdown() = runBlocking {
+    @Test fun partialThirtySecondLinkLeavesThePlayerOnItsOriginalRoute() = runBlocking {
         val large = EpisodeOrigin((9 shl 20) + 128)
         var wall = 1_750_000_000_000L
         val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
@@ -235,8 +235,35 @@ class NextVideoSlotTest {
         wall += 6_000L
         val accepted = slot.adopt(incoming, true)
         try {
-            assertTrue(accepted.playbackLease is NextVideoPlayback)
-            assertEquals(2, large.requests.count { it.url.host == "addon.example" })
+            assertSame(incoming, accepted)
+            assertNull(accepted.transportUrl)
+            assertEquals(1, large.requests.count { it.url.host == "addon.example" })
         } finally { accepted.playbackLease?.close() }
+    }
+
+    @Test fun aSameLengthDifferentEditionCannotReplaceThePreloadedFileOnRenewal() = runBlocking {
+        for (changed in listOf("validator", "prefix", "suffix")) {
+            val large = EpisodeOrigin((9 shl 20) + 128)
+            var wall = 1_750_000_000_000L
+            val slot = NextVideoSlot("e2", selected, null, nowMs = { clock }, wallMs = { wall },
+                connection = { _, valid -> large.connection(valid) })
+            large.redirect = "https://media.example/file?expires=${wall + 180_000L}"
+            requireNotNull(slot.start(this)).join()
+            wall += 340_000
+            clock += 340_000
+            when (changed) {
+                "validator" -> large.edit = { header("ETag", "\"different\"") }
+                "prefix" -> large.data[35]++
+                "suffix" -> large.data[large.data.lastIndex]++
+            }
+            large.redirect = "https://media.example/file?expires=${wall + 180_000L}"
+            requireNotNull(slot.start(this, pos = 520_000)).join()
+            val next = slot.adopt(incoming, true)
+            try {
+                assertSame(incoming, next)
+                assertNull(next.transportUrl)
+                assertEquals(2, large.requests.count { it.url.host == "addon.example" })
+            } finally { next.playbackLease?.close() }
+        }
     }
 }
