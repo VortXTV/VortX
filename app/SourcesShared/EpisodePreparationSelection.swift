@@ -150,6 +150,67 @@ struct WatchedRelease: Sendable {
         return match
     }
 
+    /// The picker must show only the latest replies. Store continuity evidence
+    /// separately so an omitted, possibly expired URL cannot become selectable.
+    struct Panel {
+        let titleID: String
+        let videoID: String
+        let groups: [CoreStreamSourceGroup]
+        let evidence: [CoreStreamSourceGroup]
+    }
+
+    static func episodePanel(titleID: String, videoID: String, groups: [CoreStreamSourceGroup],
+                             previous: Panel?, stream: CoreStream?, url: URL?, resolvedHash: String?,
+                             profile: String?, installation: String?) -> Panel {
+        guard let previous, let profile, previous.titleID == titleID, previous.videoID == videoID else {
+            return Panel(titleID: titleID, videoID: videoID, groups: groups, evidence: groups)
+        }
+        let proof = refreshingPanel(groups, previous: previous.evidence, stream: stream, url: url,
+                                    resolvedHash: resolvedHash, profile: profile, installation: installation)
+        return Panel(titleID: titleID, videoID: videoID, groups: groups, evidence: proof)
+    }
+
+    /// The sources panel can finish with only other add-ons' replies. It must not
+    /// erase the row proving which release is on screen. Never restore alternatives
+    /// or resolve conflicting evidence in favour of the older list.
+    static func refreshingPanel(_ fresh: [CoreStreamSourceGroup], previous: [CoreStreamSourceGroup],
+                                stream: CoreStream?, url: URL?, resolvedHash: String?, profile: String,
+                                installation: String?) -> [CoreStreamSourceGroup] {
+        guard !fresh.isEmpty else { return previous }
+        guard let stream, let installation,
+              mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash,
+                            groups: previous, profile: profile, selectedInstallation: installation) != nil,
+              let prior = previous.first(where: {
+                  PlaybackInstallation.token(for: $0.id, profile: profile) == installation && $0.streams.contains(stream)
+              }) else { return fresh }
+        var slot: Int?
+        for (index, group) in fresh.enumerated() {
+            guard PlaybackInstallation.token(for: group.id, profile: profile) == installation else { continue }
+            if group.streams.contains(where: { sameMount($0, stream: stream, url: url, resolvedHash: resolvedHash) }) {
+                // The refresh already speaks for this identity. Duplicate or
+                // contradictory rows must still fail mountedOrigin's check.
+                return fresh
+            }
+            if slot == nil { slot = index }
+        }
+        var result = fresh
+        if let slot {
+            let group = result[slot]
+            result[slot] = CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [stream] + group.streams)
+        } else {
+            result.append(CoreStreamSourceGroup(id: prior.id, addon: prior.addon, streams: [stream]))
+        }
+        return result
+    }
+
+    private static func sameMount(_ row: CoreStream, stream: CoreStream, url: URL?, resolvedHash: String?) -> Bool {
+        if let resolvedHash, !resolvedHash.isEmpty {
+            return row.infoHash?.lowercased() == resolvedHash.lowercased() && row.fileIdx == stream.fileIdx
+        }
+        guard let url else { return false }
+        return row.url.flatMap(URL.init(string:)) == url
+    }
+
     static func mountedOrigin(stream: CoreStream?, url: URL?, resolvedHash: String?,
                               groups: [CoreStreamSourceGroup], profile: String,
                               selectedInstallation: String? = nil) -> (addon: String, installation: String)? {
@@ -159,11 +220,7 @@ struct WatchedRelease: Sendable {
             let token = PlaybackInstallation.token(for: group.id, profile: profile)
             if let selectedInstallation, token != selectedInstallation { continue }
             for row in group.streams {
-                if let resolvedHash, !resolvedHash.isEmpty {
-                    guard row.infoHash?.lowercased() == resolvedHash.lowercased(), row.fileIdx == stream.fileIdx else { continue }
-                } else {
-                    guard let url, row.url.flatMap(URL.init(string:)) == url else { continue }
-                }
+                guard sameMount(row, stream: stream, url: url, resolvedHash: resolvedHash) else { continue }
                 // Count collisions on the mounted identity before trusting a reconstructed first row.
                 guard match == nil, let token, row == stream else { return nil }
                 match = (group.addon, token)

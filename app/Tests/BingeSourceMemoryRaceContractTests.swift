@@ -682,6 +682,57 @@ enum BingeSourceMemoryRaceContractTests {
         func fromChosen(_ rows: [CoreStream]) -> CoreStreamSourceGroup {
             CoreStreamSourceGroup(id: wanted, addon: "Same", streams: rows)
         }
+        // A manual E1 -> E2 advance owns a small, exact set. The full sources
+        // panel for E2 can time out on that installation while others answer.
+        let partial = CoreStreamSourceGroup(id: other, addon: "Same", streams: [different])
+        let realURL = URL(string: watched.url!)!
+        func panel(_ fresh: [CoreStreamSourceGroup], old: [CoreStreamSourceGroup]? = nil,
+                   selected: String? = token, owner: String = profile) -> [CoreStreamSourceGroup] {
+            let previous = old ?? [fromChosen([watched, smaller])]
+            return WatchedRelease.refreshingPanel(fresh, previous: previous, stream: watched, url: realURL,
+                resolvedHash: nil, profile: owner, installation: selected)
+        }
+        func anchored(_ groups: [CoreStreamSourceGroup]) -> Bool {
+            WatchedRelease.mountedOrigin(stream: watched, url: realURL, resolvedHash: nil,
+                                         groups: groups, profile: profile, selectedInstallation: token)?.installation == token
+        }
+        let issued = WatchedRelease.Panel(titleID: "show", videoID: "E2", groups: [fromChosen([watched])],
+                                         evidence: [fromChosen([watched])])
+        func refresh(_ prior: WatchedRelease.Panel?, title: String = "show", video: String = "E2") -> WatchedRelease.Panel {
+            WatchedRelease.episodePanel(titleID: title, videoID: video, groups: [partial], previous: prior,
+                stream: watched, url: realURL, resolvedHash: nil, profile: profile, installation: token)
+        }
+        let updated = refresh(issued)
+        expect(updated.groups == [partial] && anchored(updated.evidence) && anchored(refresh(updated).evidence),
+               "the omitted link can prove the playing release but cannot be selected again")
+        expect(!anchored(refresh(nil).evidence) && !anchored(refresh(issued, title: "different").evidence)
+            && !anchored(refresh(issued, video: "E3").evidence),
+               "a retired owner or another title or episode never inherits the mount")
+        let afterTimeout = panel([partial])
+        expect(anchored(afterTimeout) && WatchedRelease.isSuccessor("E3", after: "E2",
+                in: [("E1", 1, 1), ("E2", 1, 2), ("E3", 1, 3)]),
+               "a partial E2 panel must preserve the watched release for E3")
+        expect(afterTimeout.contains(partial) && afterTimeout.filter { $0.id == wanted }.flatMap(\.streams) == [watched],
+               "keep fresh alternatives and only the exact mounted row from an omitted installation")
+        let siblingPanel = panel([fromChosen([different]), partial])
+        expect(anchored(siblingPanel) && siblingPanel.count == 2 &&
+               siblingPanel.first?.streams.contains(different) == true && !siblingPanel.flatMap(\.streams).contains(smaller),
+               "an incomplete same-origin answer retains the mount without reviving omitted alternatives")
+        let full = [partial, fromChosen([different, watched])]
+        expect(panel(full) == full && panel(afterTimeout) == afterTimeout,
+               "complete and repeated panel refreshes do not duplicate the winner")
+        expect(!anchored(panel([fromChosen([contradiction])])) &&
+               !anchored(panel([fromChosen([watched, contradiction])])) &&
+               !anchored(panel([partial], old: [fromChosen([watched, watched])])) &&
+               !anchored(panel([partial], old: [fromChosen([different])])) &&
+               !anchored(panel([partial], selected: nil)) && !anchored(panel([partial], owner: "other")),
+               "a panel cannot manufacture proof for a conflict, duplicate, absent row, stale profile or missing installation")
+        let indexed = WatchedRelease.refreshingPanel([fromChosen([sibling])], previous: [fromChosen([confirmed])],
+            stream: confirmed, url: nil, resolvedHash: "abcdef", profile: profile, installation: token)
+        expect(indexed.first?.streams == [confirmed, sibling] &&
+               WatchedRelease.refreshingPanel([fromChosen([wrongFile])], previous: indexed, stream: confirmed,
+                   url: nil, resolvedHash: "abcdef", profile: profile, installation: token) == [fromChosen([wrongFile])],
+               "an indexed file is identified by hash and index, including conflicting replies")
         expect(proof.groups([fromChosen([watched, contradiction])]).isEmpty
                && proof.groups([fromChosen([contradiction]), fromChosen([watched])]).isEmpty,
                "a conflicting URL on the same installation is rejected before release filtering")

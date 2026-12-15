@@ -456,6 +456,18 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         check(!admission.contains("core.loadMeta") && admission.contains("EpisodeSourceCollection.$receipt.withValue") && admission.contains("sourceReceipt.groups ?? fallback"), "player admission consumes owned sources without shared detail mutation")
         check(admission.range(of: "let issued = switchStream(")!.lowerBound < admission.range(of: "deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil")!.lowerBound, "prepared command issues before alternative collection is scheduled")
         check(!admission.contains("hydrateEpisodeSources(es.meta"), "alternative collection never races the incoming episode's cold open")
+        for host in [player, tv] {
+            let origin = region(host, "private var mountedOrigin:", "private var ownsWatchedRelease:")
+            let refresh = region(host, "private func retainEpisodeSources(", "\n    }\n")
+            check(origin.contains(".evidence") && origin.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
+                && refresh.contains("episodePanel") && refresh.contains("isolatedEpisodeSourceOwner?.isCurrent == true")
+                && refresh.contains("mountedInstallation") && refresh.contains("curSourceStream"),
+                "a partial refresh keeps accepted evidence under the same episode, profile and installation")
+            check(host.contains("episode advance declined reason="), "a refused transition names the failed gate without a URL")
+        }
+        check(player.contains("owner: owner, refreshing: true)") &&
+              tv.contains("owner: sourceOwner, refreshing: true)") && tv.contains("owner: owner, refreshing: true)"),
+              "both post-advance refreshes and TV background refresh protect the mounted proof")
         let advanceCommit = region(player, "private func commitPendingAdvanceOnFirstFrame(", "/// FOREGROUND RECONCILE")
         let loadFailure = region(player, "private func handleLoadFailure(", "guard autoRetryCount < maxAutoRetries")
         check(advanceCommit.contains("startDeferredEpisodeSourceHydration(for: pending.meta.videoId)")

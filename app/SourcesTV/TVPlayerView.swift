@@ -373,9 +373,16 @@ struct TVPlayerView: View {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
         let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
+        let evidence: [CoreStreamSourceGroup]
+        if let meta = pendingAdvance?.meta ?? curMeta, let panel = isolatedEpisodeSources[meta.videoId] {
+            guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return nil }
+            evidence = panel.evidence
+        } else {
+            evidence = currentSourceGroups
+        }
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            groups: currentSourceGroups, profile: profile, selectedInstallation: mountedInstallation
+            groups: evidence, profile: profile, selectedInstallation: mountedInstallation
         )
     }
 
@@ -4703,18 +4710,27 @@ struct TVPlayerView: View {
     }
 
     private var sourceTargetMeta: PlaybackMeta? { pendingAdvance?.meta ?? curMeta }
-    @State private var isolatedEpisodeSources: [String: (titleID: String, groups: [CoreStreamSourceGroup])] = [:]
+    @State private var isolatedEpisodeSources: [String: WatchedRelease.Panel] = [:]
     @State private var isolatedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var directResumeSourceTask: Task<Void, Never>?
     @State private var directResumeSourceGeneration = UUID()
     @State private var sourcePanelRequest: TVSourcePanelPolicy.Target?
     @State private var preparedSourceRequest: TVSourcePanelPolicy.Target?
 
-    private func retainEpisodeSources(_ groups: [CoreStreamSourceGroup], titleID: String, videoID: String, owner: EpisodeSourceOwner) {
+    private func retainEpisodeSources(_ groups: [CoreStreamSourceGroup], titleID: String, videoID: String,
+                                      owner: EpisodeSourceOwner, refreshing: Bool = false) {
         guard owner.isCurrent else { return }
-        isolatedEpisodeSources = isolatedEpisodeSourceOwner?.isCurrent == true
-            ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
-        isolatedEpisodeSources[videoID] = (titleID, groups)
+        let stillCurrent = isolatedEpisodeSourceOwner?.isCurrent == true
+        let media = pendingAdvance?.meta ?? curMeta
+        let sameMount = refreshing && stillCurrent && media?.libraryId == titleID && media?.videoId == videoID
+        let prior = sameMount ? isolatedEpisodeSources[videoID] : nil
+        let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
+        let panel = WatchedRelease.episodePanel(
+            titleID: titleID, videoID: videoID, groups: groups, previous: prior,
+            stream: curSourceStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
+            profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation)
+        isolatedEpisodeSources = stillCurrent ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
+        isolatedEpisodeSources[videoID] = panel
         isolatedEpisodeSourceOwner = owner
         refreshSourceOptionCounts()
         refreshOpenSourcePanel()
@@ -4731,7 +4747,9 @@ struct TVPlayerView: View {
     private var currentSourceGroups: [CoreStreamSourceGroup] {
         guard downloadedPlayback == nil else { return [] }
         if isEpisodePlaybackContext, let id = sourceTargetMeta?.videoId {
-            if let owned = isolatedEpisodeSources[id] { return isolatedEpisodeSourceOwner?.isCurrent == true ? owned.groups : [] }
+            if let owned = isolatedEpisodeSources[id] {
+                return owned.titleID == sourceTargetMeta?.libraryId && isolatedEpisodeSourceOwner?.isCurrent == true ? owned.groups : []
+            }
             return core.streamGroups(forStreamId: id)
         }
         if let id = sourceTargetMeta?.videoId {
@@ -11470,7 +11488,9 @@ struct TVPlayerView: View {
                 season: current.season, episode: current.episode, title: current.name,
                 providers: owner.providers(seriesID: current.libraryId, videoID: current.videoId), wantedAddon: choice.addon, deadline: deadline,
                 isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
-            if !groups.isEmpty { retainEpisodeSources(groups, titleID: current.libraryId, videoID: current.videoId, owner: owner) }
+            if !groups.isEmpty {
+                retainEpisodeSources(groups, titleID: current.libraryId, videoID: current.videoId, owner: owner, refreshing: true)
+            }
         }
     }
 
@@ -11768,8 +11788,10 @@ struct TVPlayerView: View {
 
     /// Automatic boundary advance must remain a no-op until a real successor is already known. It must not
     /// create the manual inventory intent, because a late inventory refresh after EOF cannot start playback.
-    private func playNext() {
-        if let i = episodeIndex, i + 1 < allEpisodes.count { play(episode: allEpisodes[i + 1], origin: .automatic) }
+    @discardableResult
+    private func playNext() -> Bool {
+        guard let i = episodeIndex, i + 1 < allEpisodes.count else { return false }
+        return play(episode: allEpisodes[i + 1], origin: .automatic)
     }
 
     private func playPrevious() {
@@ -11859,8 +11881,7 @@ struct TVPlayerView: View {
             if stillWatchingPromptEnabled, consecutiveAutoAdvances >= max(1, stillWatchingAfterEpisodes) {
                 presentStillWatching(pendingAdvance: true)
             } else {
-                playNext()
-                return true
+                return playNext()
             }
             return false
         }
@@ -12135,11 +12156,12 @@ struct TVPlayerView: View {
     /// then reload mpv. If the next episode was prepared in the background, it issues its
     /// already-ranked best source without another source or debrid resolution. The single live player still
     /// mounts and decodes that source here.
+    @discardableResult
     private func play(episode v: CoreVideo, retryingAudio: Bool = false,
-                      origin: EpisodeResolutionBudget.Origin = .manual) {
+                      origin: EpisodeResolutionBudget.Origin = .manual) -> Bool {
         episodeInventoryUnavailable = false
         playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
-        guard let m = curMeta, !leftPlayback else { return }
+        guard let m = curMeta, !leftPlayback else { return false }
         // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
         let advancesEpisode = v.id != m.videoId
         cancelDirectResumeInventoryRefresh()
@@ -12155,15 +12177,17 @@ struct TVPlayerView: View {
                 "binge",
                 "episode reentry ignored target=\(VXProbeRedaction.identityToken(v.id)); pending resolution retained"
             )
-            return
+            return true
         }
         failedEpisodeResolutionTarget = v
-        guard ownsWatchedRelease, origin != .automatic || WatchedRelease.isSuccessor(
+        let ownsRelease = ownsWatchedRelease
+        guard ownsRelease, origin != .automatic || WatchedRelease.isSuccessor(
             v.id, after: m.videoId, in: allEpisodes.map { ($0.id, $0.season, $0.episode) }
         ) else {
+            DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
             loadErrorMsg = "Go back and select a source for this episode."
             presentTerminalLoadFailure()
-            return
+            return false
         }
         let choice = continuityChoice
         if languageRejectedEpisodeID != v.id || !retryingAudio {
@@ -12276,11 +12300,11 @@ struct TVPlayerView: View {
             ) else {
                 discardPreparedEpisode(pre, reason: "episode admission rejected duplicate media")
                 pendingAdvance = nil
-                if restoreSupersededAdvance() { return }
+                if restoreSupersededAdvance() { return false }
                 switchingEpisode = false; reconnecting = false
                 loadErrorMsg = "That episode resolved to the current episode's file."
                 presentTerminalLoadFailure()
-                return
+                return false
             }
             episodeResolutionTask = Task { @MainActor in
                 guard episodeSwitchIsCurrent(
@@ -12447,10 +12471,10 @@ struct TVPlayerView: View {
                     deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice?.addon, ordinary: SourceSettlementPolicy.maximumWait),
                     isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: preparedSourcesCurrent),
                    preparedSourcesCurrent(), !groups.isEmpty {
-                    retainEpisodeSources(groups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
+                    retainEpisodeSources(groups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner, refreshing: true)
                 }
             }
-            return
+            return true
         }
 
         episodeResolutionTask = Task { @MainActor in
@@ -12635,6 +12659,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             switchingEpisode = false   // fallback resolve gave up: re-arm so the user can retry
         }
+        return true
     }
 
     /// FIRST-FRAME COMMIT of a binge advance (the single publish point of the unified current-episode

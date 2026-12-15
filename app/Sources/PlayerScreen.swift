@@ -2706,7 +2706,7 @@ struct PlayerScreen: View {
     /// Wall-clock time the retained value was prepared; consumption rejects it after thirty minutes.
     @State private var preparedEpisodeReadyAt: Date?
     @State private var preparedEpisodeSourceOwner: EpisodeSourceOwner?
-    @State private var isolatedEpisodeSources: [String: [CoreStreamSourceGroup]] = [:]
+    @State private var isolatedEpisodeSources: [String: WatchedRelease.Panel] = [:]
     @State private var isolatedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var episodeSourceHydrationTask: Task<Void, Never>?
     /// Alternate-source hydration parked by an issued advance until the incoming file's first frame (or its
@@ -5489,8 +5489,8 @@ struct PlayerScreen: View {
                     presentStillWatching(pendingNext: allEpisodeRefs[i + 1].id)
                 } else {
                     BingeHandoff.recorder.armAtEOF()
-                    keepsBingePrefetch = true
-                    goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)
+                    keepsBingePrefetch = goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)
+                    if !keepsBingePrefetch && !loadFailed && !playbackExited { presentUnavailableEpisodeInventory() }
                 }
             } else if hasNext, !skipEditActive {
                 onNext()                                  // legacy non-episode caller (in-place)
@@ -8940,9 +8940,16 @@ struct PlayerScreen: View {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
         let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
+        let evidence: [CoreStreamSourceGroup]
+        if let meta = pendingAdvance?.meta ?? curMeta, let panel = isolatedEpisodeSources[meta.videoId] {
+            guard panel.titleID == meta.libraryId, isolatedEpisodeSourceOwner?.isCurrent == true else { return nil }
+            evidence = panel.evidence
+        } else {
+            evidence = currentSourceGroups
+        }
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            groups: currentSourceGroups, profile: profile, selectedInstallation: mountedInstallation
+            groups: evidence, profile: profile, selectedInstallation: mountedInstallation
         )
     }
 
@@ -10681,6 +10688,7 @@ struct PlayerScreen: View {
                 metadataResolver: loadEpisodeWithMetadata
             )
         guard !playbackExited, resolverRoute != nil else {
+            if !playbackExited { DiagnosticsLog.log("binge", "episode advance declined reason=missing-route") }
             return false
         }
         loadFailed = false
@@ -10709,9 +10717,11 @@ struct PlayerScreen: View {
             languageRejectedStreams = []
         }
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
-        guard ownsWatchedRelease, !autoAdvance || origin == .languageRecovery || WatchedRelease.isSuccessor(
+        let ownsRelease = ownsWatchedRelease
+        guard ownsRelease, !autoAdvance || origin == .languageRecovery || WatchedRelease.isSuccessor(
             videoId, after: curMeta?.videoId, in: allEpisodeRefs.map { ($0.id, $0.season, $0.episode) }
         ) else {
+            DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release"))
             loadErrorMsg = "Go back and select a source for this episode."
             presentTerminalLoadFailure()
             return false
@@ -10982,7 +10992,7 @@ struct PlayerScreen: View {
                 let winner = CoreStreamSourceGroup(id: baseID, addon: es.supplyingAddon ?? choice?.addon ?? "",
                                                    streams: [es.stream] + siblings)
                 let fallback = [winner] + es.preparedAlternatives.filter { $0.id != baseID }
-                retainEpisodeSources(sourceReceipt.groups ?? fallback, videoID: es.meta.videoId, owner: sourceOwner)
+                retainEpisodeSources(sourceReceipt.groups ?? fallback, titleID: es.meta.libraryId, videoID: es.meta.videoId, owner: sourceOwner)
                 // Keep the small prepared set through first-frame validation. Fetch the full panel only
                 // after commit or load failure so it never competes with the incoming file's cold open.
                 deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil
@@ -14850,11 +14860,20 @@ struct PlayerScreen: View {
 
     // MARK: - Source switching
 
-    private func retainEpisodeSources(_ groups: [CoreStreamSourceGroup], videoID: String, owner: EpisodeSourceOwner) {
+    private func retainEpisodeSources(_ groups: [CoreStreamSourceGroup], titleID: String, videoID: String,
+                                      owner: EpisodeSourceOwner, refreshing: Bool = false) {
         guard owner.isCurrent else { return }
-        isolatedEpisodeSources = isolatedEpisodeSourceOwner?.isCurrent == true
-            ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
-        isolatedEpisodeSources[videoID] = groups
+        let stillCurrent = isolatedEpisodeSourceOwner?.isCurrent == true
+        let media = pendingAdvance?.meta ?? curMeta
+        let sameMount = refreshing && stillCurrent && media?.libraryId == titleID && media?.videoId == videoID
+        let prior = sameMount ? isolatedEpisodeSources[videoID] : nil
+        let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
+        let panel = WatchedRelease.episodePanel(
+            titleID: titleID, videoID: videoID, groups: groups, previous: prior,
+            stream: curSourceStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
+            profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation)
+        isolatedEpisodeSources = stillCurrent ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
+        isolatedEpisodeSources[videoID] = panel
         isolatedEpisodeSourceOwner = owner
     }
 
@@ -14886,7 +14905,9 @@ struct PlayerScreen: View {
                 providers: owner.providers(seriesID: target.libraryId, videoID: target.videoId), wantedAddon: choice.addon, deadline: deadline,
                 isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
             // Preserve a prepared winner if alternatives are unavailable; never clear a usable selected row.
-            if !groups.isEmpty { retainEpisodeSources(groups, videoID: target.videoId, owner: owner) }
+            if !groups.isEmpty {
+                retainEpisodeSources(groups, titleID: target.libraryId, videoID: target.videoId, owner: owner, refreshing: true)
+            }
         }
     }
 
@@ -14898,8 +14919,8 @@ struct PlayerScreen: View {
         guard downloadedPlayback == nil else { return [] }
         let target = pendingAdvance?.meta ?? curMeta
         if let meta = target, isEpisodePlaybackContext {
-            if let groups = isolatedEpisodeSources[meta.videoId] {
-                return isolatedEpisodeSourceOwner?.isCurrent == true ? groups : []
+            if let panel = isolatedEpisodeSources[meta.videoId] {
+                return panel.titleID == meta.libraryId && isolatedEpisodeSourceOwner?.isCurrent == true ? panel.groups : []
             }
             return core.streamGroups(forStreamId: meta.videoId)
         }
