@@ -940,7 +940,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertEqual(step("android-release.yml", MODULE.BETA13_ANDROID_BACKUP_CAS).count(ref), 1)
         # The if-list, extended, JNI and TV suite conditions, plus the new host capabilities on Beta 2.
         capabilities = candidate in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4",
-                                     "v0.5.8-beta.2-candidate.5")
+                                     "v0.5.8-beta.2-candidate.5", "v0.5.8-beta.2-candidate.6")
         self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref),
                          5 if capabilities else 4)
         self.assertEqual(MODULE.BETA058_ANDROID_SUITES,
@@ -1339,17 +1339,59 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
 
 class NativeBeta058Beta2Contract(NativeBeta058Contract):
-    """Only candidate 5 can supply Build 306. Reject earlier receipts and local Build 305."""
+    """Only candidate 6 can supply Build 306. Reject earlier receipts and local Build 305."""
 
     tag = "v0.5.8-beta.2"
     dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
-    candidate = "v0.5.8-beta.2-candidate.5"
-    alternates = ("v0.5.8-beta.2-candidate.2", "v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4")
-    unreviewed = "v0.5.8-beta.2-candidate.6"
+    candidate = "v0.5.8-beta.2-candidate.6"
+    alternates = ("v0.5.8-beta.2-candidate.2", "v0.5.8-beta.2-candidate.3",
+                  "v0.5.8-beta.2-candidate.4", "v0.5.8-beta.2-candidate.5")
+    unreviewed = "v0.5.8-beta.2-candidate.7"
 
     @property
     def aether_graph(self):
         return MODULE.BETA058_2_AETHER_PACKAGES
+
+    def test_compose_resolution_is_identical_before_tests_and_release(self):
+        step = "Prepare verified Kotlin Compose plugin for Android CI"
+        for filename in ("android-release.yml", "release-packaging-validation.yml"):
+            with self.subTest(workflow=filename):
+                workflow = (ROOT / ".github/workflows" / filename).read_text()
+                marker = "      - name: " + step + "\n"
+                self.assertEqual(workflow.count(marker), 1)
+                before, after = workflow.split(marker)
+                self.assertIn("uses: gradle/actions/setup-gradle@", before)
+                self.assertNotIn("./gradlew ", before)
+                self.assertNotIn("scripts/test-android-native-sync-host.sh", before)
+                self.assertTrue(after.startswith("        run: bash scripts/prepare-android-compose-ci.sh\n\n"))
+        required, _ = MODULE.job_contract("android", self.tag)
+        self.assertIn(step, required)
+        self.assertNotIn(step, MODULE.job_contract("android", NativeBeta058Contract.tag)[0])
+
+    def test_compose_preparation_rejects_bad_bytes_and_unavailable_markers(self):
+        script = ROOT / "scripts/prepare-android-compose-ci.sh"
+        for failure in ("tamper", "missing"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                sandbox = Path(temp)
+                curl = sandbox / "curl"
+                curl.write_text("""#!/bin/bash
+set -eu
+echo "$@" >> "$RUNNER_TEMP/attempts"
+if [[ "$FAILURE" == missing ]]; then exit 22; fi
+while [[ "$1" != -o ]]; do shift; done
+printf 'invalid marker' > "$2"
+""")
+                curl.chmod(0o700)
+                env = {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": temp, "GRADLE_USER_HOME": temp,
+                       "PATH": temp + os.pathsep + os.environ["PATH"], "FAILURE": failure}
+                result = subprocess.run(["bash", str(script)], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((sandbox / "init.d").exists())
+                attempts = (sandbox / "attempts").read_text().splitlines()
+                self.assertIn("https://repo.maven.apache.org/maven2/", attempts[0])
+                self.assertEqual(len(attempts), 2 if failure == "missing" else 1)
+                if failure == "missing":
+                    self.assertIn("https://maven-central.storage-download.googleapis.com/maven2/", attempts[1])
 
     def test_android_release_builds_both_editions_with_one_compiler_at_a_time(self):
         # Full and Play both compile the TV UI. Parallel release compilers exhausted the runner heap.
@@ -1375,13 +1417,14 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
              "v0.5.8-beta.2-candidate.1": "44375796520459fee7cdf55e4715fa81d0177f0a",
              "v0.5.8-beta.2-candidate.2": "808fb9722360c5cbb9afd08b5a0a89b4e3be53c8",
              "v0.5.8-beta.2-candidate.3": "c249b71e3f96576c4b6551bd671bee24ae3ae55b",
-             "v0.5.8-beta.2-candidate.4": "5c9ea91bef90d1d081b694aa777f54bc7543a5c1"}
+             "v0.5.8-beta.2-candidate.4": "5c9ea91bef90d1d081b694aa777f54bc7543a5c1",
+             "v0.5.8-beta.2-candidate.5": "b537769078f6d94debcfd02d6deed6b1bcb9823d"}
     frozen_source = None
     build = "306"
     engine = "e398eb352b9396ae02e86557a9edd191d51065e9"
     jni_totals = (119, 64)
     preflight_mode = "beta058-2-candidate-preflight"
-    rejected_candidates = ("1", "2", "3", "4", "6", "9")
+    rejected_candidates = ("1", "2", "3", "4", "5", "7", "9")
 
     def test_protected_regressions_require_both_engine_capabilities_after_digest_from_candidate_3(self):
         workflow = (ROOT / ".github/workflows/android-release.yml").read_text()
@@ -1398,7 +1441,8 @@ python3 -c 'import os; print(*(os.environ.get(k, "absent") for k in ("VORTX_JNI_
             library.write_bytes(b"host digest fixture")
             env = {"PATH": os.environ["PATH"], "VORTX_JNI_LIBRARY": str(library),
                    "VORTX_JNI_EXPECTED_SHA256": hashlib.sha256(library.read_bytes()).hexdigest()}
-            for ref, expected in ((self.candidate, "1 1 1"), ("v0.5.8-beta.2-candidate.4", "1 1 1"),
+            for ref, expected in ((self.candidate, "1 1 1"), ("v0.5.8-beta.2-candidate.5", "1 1 1"),
+                                  ("v0.5.8-beta.2-candidate.4", "1 1 1"),
                                   ("v0.5.8-beta.2-candidate.3", "1 1 1"),
                                   ("v0.5.8-beta.2-candidate.2", "1 absent absent"),
                                   ("v0.5.8-beta.2-candidate.1", "1 absent absent"),
@@ -1408,7 +1452,8 @@ python3 -c 'import os; print(*(os.environ.get(k, "absent") for k in ("VORTX_JNI_
                     result = subprocess.run(["bash", "-euc", probe], cwd=temp, env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), expected)
-            for ref in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4", self.candidate):
+            for ref in ("v0.5.8-beta.2-candidate.3", "v0.5.8-beta.2-candidate.4",
+                        "v0.5.8-beta.2-candidate.5", self.candidate):
                 env.update(GITHUB_REF="refs/tags/" + ref, VORTX_JNI_EXPECTED_SHA256="0" * 64)
                 with self.subTest(bad_digest=ref):
                     self.assertNotEqual(subprocess.run(["bash", "-euc", probe], cwd=temp, env=env,

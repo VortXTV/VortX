@@ -65,6 +65,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
+      - name: Prepare verified Kotlin Compose plugin for Android CI
+        run: bash scripts/prepare-android-compose-ci.sh
+
       - name: Install Android NDK (must match ndkVersion in app/build.gradle.kts)
         run: |
           yes | sdkmanager "ndk;30.0.16248370"

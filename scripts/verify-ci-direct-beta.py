@@ -59,8 +59,8 @@ PROTECTED_RELEASES = {
     NATIVE_BETA15_TAG: ("v0.5.6-beta.15-candidate.6", "301", "beta15-candidate-preflight"),
     # Candidate 1 was cancelled and candidate 2 failed its tvOS build. Only candidate 3 can back Build 303.
     NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.3", "303", "beta058-1-candidate-preflight"),
-    # Candidate 4 failed Android compilation. Only candidate 5 can back Build 306.
-    NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.5", "306", "beta058-2-candidate-preflight"),
+    # Candidate 5 failed Compose resolution before Android tests and signing.
+    NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.6", "306", "beta058-2-candidate-preflight"),
 }
 NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
 NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
@@ -593,6 +593,8 @@ def job_contract(lane, tag):
                      else (BETA14_ANDROID_REGRESSIONS,))
     if tag in BETA15_APPLE_TAGS and lane == "apple":
         required += (BETA15_APPLE_UPDATE, BETA15_APPLE_TRAILER, BETA15_APPLE_SHORT_HISTORY)
+    if tag == NATIVE_058_BETA2_TAG and lane == "android":
+        required += ("Prepare verified Kotlin Compose plugin for Android CI",)
     return required, skipped
 
 

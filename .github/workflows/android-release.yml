@@ -81,7 +81,8 @@ jobs:
                 refs/tags/v0.5.8-beta.2-candidate.2:v0.5.8-beta.2-candidate.2|\
                 refs/tags/v0.5.8-beta.2-candidate.3:v0.5.8-beta.2-candidate.3|\
                 refs/tags/v0.5.8-beta.2-candidate.4:v0.5.8-beta.2-candidate.4|\
-                refs/tags/v0.5.8-beta.2-candidate.5:v0.5.8-beta.2-candidate.5) ;;
+                refs/tags/v0.5.8-beta.2-candidate.5:v0.5.8-beta.2-candidate.5|\
+                refs/tags/v0.5.8-beta.2-candidate.6:v0.5.8-beta.2-candidate.6) ;;
                 *) echo "::error::Protected candidate ref and input must match an exact reviewed pair"; exit 1 ;;
               esac
               [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REPOSITORY" == VortXTV/VortX &&
@@ -155,6 +156,9 @@ jobs:
       # The committed wrapper remains the Gradle version authority. This action supplies caching only.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Prepare verified Kotlin Compose plugin for Android CI
+        run: bash scripts/prepare-android-compose-ci.sh
 
       - name: Install Android NDK (must match ndkVersion in app/build.gradle.kts)
         run: |
@@ -259,7 +263,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.6'
         working-directory: android
         timeout-minutes: 15
         env:
@@ -307,7 +312,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.4' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.5' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.6'
         working-directory: android
         timeout-minutes: 20
         env:
@@ -340,7 +346,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.6 ]]; then
             suites+=(
               diagnostics.DiagnosticExportTest
               profile.ProfileSelectionWiringTest
@@ -361,13 +368,15 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.6 ]]; then
             test -s "$VORTX_JNI_LIBRARY" && test ! -L "$VORTX_JNI_LIBRARY"
             test "$(sha256sum "$VORTX_JNI_LIBRARY" | cut -d' ' -f1)" = "$VORTX_JNI_EXPECTED_SHA256"
             export VORTX_JNI_SYNC=1
             if [[ "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
                   "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
-                  "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
+                  "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ||
+                  "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.6 ]]; then
               export VORTX_EXPECT_ARCHIVE_REPLAY=1
               export VORTX_EXPECT_EDITION_RESUME=1
             fi
@@ -383,7 +392,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.2 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.3 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.4 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.5 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.2-candidate.6 ]]; then
             suites+=(player.PlayerTvExitContractTest)
           fi
           reports=app/build/test-results/testPlayDebugUnitTest
