@@ -19,6 +19,16 @@
       "versions": [
         {
           "version": "0.5.8",
+          "buildVersion": "306",
+          "date": "2026-12-15",
+          "localizedDescription": "Start a Watch Party before you pick a film, chat while you watch and use your phone as the host’s remote. Next remembers your stream. Search sources by name, customise badges and try the updated player controls.",
+          "downloadURL": "https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-iOS-v0.5.8-beta.2-ci.ipa",
+          "size": 76425520,
+          "sha256": "b74b2a4ab0fa80f758f6a897dea4229a044903403cac270ed3d67847f1771cc1",
+          "minOSVersion": "16.0"
+        },
+        {
+          "version": "0.5.8",
           "buildVersion": "303",
           "date": "2026-12-12",
           "localizedDescription": "Subtitle timing, remembered usenet releases, a Top Shelf spotlight and Android sign-in fixes.",
@@ -86,16 +96,6 @@
           "size": 65845928,
           "sha256": "64c4dd2d66030d7c278c86893012f972bf20452edee3fec6713b6309bf619ff7",
           "minOSVersion": "16.0"
-        },
-        {
-          "version": "0.4.0",
-          "buildVersion": "258",
-          "date": "2026-10-03",
-          "localizedDescription": "Apple build 258: repaired iPhone/iPad startup, cleaner touch player, real Wave seek styles, pinch Fit/Fill, clear add-on tabs and unobscured navigation/Search.",
-          "downloadURL": "https://github.com/VortXTV/VortX/releases/download/v0.4.0-beta.20/VortX-iOS-v0.4.0-beta.20-ci.ipa",
-          "size": 65759856,
-          "sha256": "e7330dd0aed6d8a33122a4bfa569b049f9ab72ee66c3f1d18771dc4d02682cb8",
-          "minOSVersion": "16.0"
         }
       ]
     },
@@ -110,6 +110,16 @@
       "category": "entertainment",
       "screenshotURLs": [],
       "versions": [
+        {
+          "version": "0.5.8",
+          "buildVersion": "306",
+          "date": "2026-12-15",
+          "localizedDescription": "Start a Watch Party before you pick a film, chat while you watch and use your phone as the host’s remote. Next remembers your stream. Search sources by name, customise badges and try the updated player controls.",
+          "downloadURL": "https://github.com/VortXTV/VortX/releases/download/v0.5.8-beta.2/VortX-tvOS-v0.5.8-beta.2-ci.ipa",
+          "size": 71330357,
+          "sha256": "d10482c926d9337bd4e92b666d55a27ed032cb694694e55f3c9dcdcc07f77dae",
+          "minOSVersion": "18.0"
+        },
         {
           "version": "0.5.8",
           "buildVersion": "303",
@@ -178,16 +188,6 @@
           "downloadURL": "https://github.com/VortXTV/VortX/releases/download/v0.4.0-beta.21/VortX-tvOS-v0.4.0-beta.21-ci.ipa",
           "size": 65365086,
           "sha256": "28a7146459064831576c045c4004bc9f79347c0d99ee02b6f928784ac7433eff",
-          "minOSVersion": "18.0"
-        },
-        {
-          "version": "0.4.0",
-          "buildVersion": "258",
-          "date": "2026-10-03",
-          "localizedDescription": "Apple build 258: repaired iPhone/iPad startup, cleaner touch player, real Wave seek styles, pinch Fit/Fill, clear add-on tabs and unobscured navigation/Search.",
-          "downloadURL": "https://github.com/VortXTV/VortX/releases/download/v0.4.0-beta.20/VortX-tvOS-v0.4.0-beta.20-ci.ipa",
-          "size": 65323795,
-          "sha256": "51c7845b3017e719de1dd99f4d89f2299dd3a6d58186d92899258caa8d9fb011",
           "minOSVersion": "18.0"
         }
       ]
