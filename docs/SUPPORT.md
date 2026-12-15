@@ -1,5 +1,7 @@
 # Help and diagnostics
 
+[Search the guide](https://vortx.tv/docs/) · [Troubleshooting](https://vortx.tv/docs/troubleshooting/) · [Watch Party help](https://vortx.tv/docs/watch-party/)
+
 [Join the VortX Discord](https://discord.gg/p4cyzFYfNm) for setup help and device discussions. Share the device, OS, build and the last step that worked. Keep raw logs, account details and Watch Party links private.
 
 For ordinary bugs, use [GitHub Issues](https://github.com/VortXTV/VortX/issues). For ideas, use [Discussions](https://github.com/VortXTV/VortX/discussions). For security vulnerabilities, use [private vulnerability reporting](https://github.com/VortXTV/VortX/security/advisories/new).

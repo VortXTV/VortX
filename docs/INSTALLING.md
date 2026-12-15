@@ -1,5 +1,7 @@
 # Install and update VortX
 
+[Apple TV](https://vortx.tv/docs/apple-tv) · [iPhone and iPad](https://vortx.tv/docs/iphone-ipad) · [Mac](https://vortx.tv/docs/mac) · [Android](https://vortx.tv/docs/android) · [Web](https://vortx.tv/docs/web) · [Discord](https://discord.gg/p4cyzFYfNm)
+
 Download only from the [official VortX releases](https://github.com/VortXTV/VortX/releases). For a particular beta, open its named release page and use the assets on that page. A website link, update feed or download redirect can follow a different channel.
 
 ## Pick the right package

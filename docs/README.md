@@ -1,5 +1,7 @@
 # VortX documentation
 
+[Search the VortX guide](https://vortx.tv/docs/) · [Browse the wiki](https://github.com/VortXTV/VortX/wiki) · [Watch Party setup](https://vortx.tv/docs/watch-party/)
+
 ## Using VortX
 
 - [Build 306 and Watch Party](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.2) · [Join VortX on Discord](https://discord.gg/p4cyzFYfNm)
