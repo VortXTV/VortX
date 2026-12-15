@@ -962,8 +962,22 @@ class DebridPlaybackProvenanceTest {
             override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) { returned.add(block) }
         }
         val coordinator = DebridCoordinator(account.resolver, account.keys)
-        val pending = async(caller) { runCatching { coordinator.resolveLibraryItem(item) } }
-        checkNotNull(returned.poll(5, java.util.concurrent.TimeUnit.SECONDS)).run()
+        // A direct Premiumize link can finish on IO before withContext even suspends.
+        // Hold the resolver's final provider check until the caller has yielded.
+        val callerYielded = java.util.concurrent.CountDownLatch(1)
+        val pending = async(caller) {
+            runCatching {
+                withProviderPlay({
+                    check(callerYielded.await(5, java.util.concurrent.TimeUnit.SECONDS)) { "Caller did not suspend" }
+                    true
+                }) { coordinator.resolveLibraryItem(item) }
+            }
+        }
+        try {
+            checkNotNull(returned.poll(5, java.util.concurrent.TimeUnit.SECONDS)).run()
+        } finally {
+            callerYielded.countDown()
+        }
         val handoff = checkNotNull(returned.poll(5, java.util.concurrent.TimeUnit.SECONDS))
         check(account.keys.setKey(DebridService.PREMIUMIZE, "replacement"))
         handoff.run()
